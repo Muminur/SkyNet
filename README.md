@@ -107,7 +107,7 @@ SkyNet is moving to **one native Rust codebase** on Windows: no Python runtime t
 | Linux client: X11 and Wayland | ✅ In the repo, preview ([`clients/linux`](clients/README.md)) |
 | Safety gate and command-line parser in Rust, checked case by case against the reference rules | ✅ In the repo ([`clients/brain`](clients/brain)) |
 | Full brain in Rust: models, memory, speech, Live mode, MCP | 🚧 In progress |
-| Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 In progress |
+| Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 Built and unit-tested ([`clients/app`](clients/app/README.md)); first runs on a real desktop next |
 | Companion overlay and drawing, voice and Live in the app, Drive mode with consent | 🗓️ Planned |
 | Signed installer | 🗓️ Planned |
 
