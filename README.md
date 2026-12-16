@@ -1,31 +1,157 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/skynet-logo-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/skynet-logo-light.png">
-    <img src="assets/skynet-logo-light.png" alt="SkyNet" width="320">
-  </picture>
-</h1>
-
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="assets/skynet-banner.svg" alt="SkyNet: Talk. It clicks. The open-source OpenAI Skydive alternative for Windows, built in Rust." width="100%">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
-
 <p align="center">
-  <img src="assets/skynet-hook-talk-small.gif" alt="SkyNet in motion: you say what you want, and the SkyNet companion flies to the right spot on screen and does it." width="420">
+  <img src="https://img.shields.io/badge/Windows-native%20Rust%20app%20in%20progress-0078D6?style=for-the-badge&logo=windows" alt="Windows: native Rust app in progress">
+  <img src="https://img.shields.io/badge/Built%20with-Rust-B7410E?style=for-the-badge&logo=rust" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/macOS-14%2B-111111?style=for-the-badge&logo=apple" alt="macOS 14 or later">
+</p>
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/models-OpenAI%20%7C%20Anthropic%20%7C%20Gemini%20%7C%20OpenRouter%20%7C%20local-8b5cf6?style=flat-square" alt="Models: OpenAI, Anthropic, Gemini, OpenRouter, local">
+  <img src="https://img.shields.io/badge/Linux-preview-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux preview">
+  <img src="https://img.shields.io/badge/MCP-server-f97316?style=flat-square" alt="MCP server">
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-ff69b4?style=flat-square" alt="PRs welcome"></a>
 </p>
 
-SkyNet is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+<h3 align="center">You talk. It clicks. On Windows, in Rust, with any model.</h3>
 
-## Install
+<p align="center">
+  <b>SkyNet</b> is an open-source voice and screen agent. Say what you want, and it watches your screen,<br>
+  plans with the model <i>you</i> pick, and clicks, types and scrolls for you, with a safety gate on every step.
+</p>
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux clients are in preview and are built from source ([see below](#windows-linux)).
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#why-skynet-on-windows">Why Windows</a> ·
+  <a href="#built-in-rust-for-speed">Rust</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#use-any-model">Models</a> ·
+  <a href="#safety">Safety</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-No ready-made downloads are published yet: there is no DMG, one-line installer, MSI, AppImage or Homebrew package for SkyNet so far. Build it from source.
+---
 
-From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
+<a id="why-skynet-on-windows"></a>
+## 🪂 Why SkyNet on Windows
+
+OpenAI Skydive brought "talk to your computer and it acts" to the ChatGPT desktop app, but only on macOS with Apple silicon, only with OpenAI models, and only on a paid plan (as of December 2026). **SkyNet is the open-source alternative, built for Windows first**: free, MIT licensed, any model, including one running on your own machine.
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### 🎙️ Talk, it clicks
+Hold the talk key and say it. SkyNet starts acting **while you are still talking**: each command runs the moment its line is written.
+
+</td>
+<td width="33%" valign="top">
+
+### ⚡ Rust-fast
+The Windows and Linux clients, the safety gate and the command parser are Rust. Instant commands like "scroll down" run in about **a millisecond** with no model call.
+
+</td>
+<td width="33%" valign="top">
+
+### 🧠 Any model
+OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM, or your ChatGPT plan through the Codex CLI. One `vendor:model` string.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🛡️ Safety in code
+Sends, deletes, payments and passwords always ask first. Raw risky text is blocked by rules, not by asking the model nicely. **Esc twice** stops everything.
+
+</td>
+<td valign="top">
+
+### 🫥 Works in the background
+Background mode acts inside the target app through UI Automation while **your pointer stays put**. Dry-run shows what it would do and clicks nothing.
+
+</td>
+<td valign="top">
+
+### 🔌 Agent-ready
+`skynet mcp` lets Claude Code, Codex or Cursor watch the screen and act through the same safety gate.
+
+</td>
+</tr>
+</table>
+
+### SkyNet vs OpenAI Skydive
+
+| | **SkyNet** | OpenAI Skydive |
+|---|---|---|
+| 💸 Price | **Free**, you pay only your model usage | ChatGPT Pro, from $100 a month |
+| 🔓 Open source | **Yes, MIT** | No |
+| 🧠 Models | **Any**: OpenAI, Anthropic, Gemini, OpenRouter, local | OpenAI only |
+| 🪟 Windows | **Preview today, native Rust app in progress** | Not yet |
+| 🍎 macOS | Yes, native app | Yes, Apple silicon |
+| 🐧 Linux | Preview | No |
+| 🔌 MCP server for other agents | **Yes** | No |
+
+<sub>Details for OpenAI Skydive as of December 2026. SkyNet is an independent project and is not affiliated with OpenAI.</sub>
+
+<a id="built-in-rust-for-speed"></a>
+## 🦀 Built in Rust for speed
+
+SkyNet is moving to **one native Rust codebase** on Windows: no Python runtime to install, one small binary, and direct Windows APIs for capture, accessibility and input.
+
+| Part | Status |
+|---|---|
+| Windows client: Windows.Graphics.Capture, UI Automation, background messages, `SendInput`, low-level hooks | ✅ In the repo, preview ([`clients/windows`](clients/windows/README.md)) |
+| Linux client: X11 and Wayland | ✅ In the repo, preview ([`clients/linux`](clients/README.md)) |
+| Safety gate and command-line parser in Rust, checked case by case against the reference rules | ✅ In the repo ([`clients/brain`](clients/brain)) |
+| Full brain in Rust: models, memory, speech, Live mode, MCP | 🚧 In progress |
+| Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 In progress |
+| Companion overlay and drawing, voice and Live in the app, Drive mode with consent | 🗓️ Planned |
+| Signed installer | 🗓️ Planned |
+
+Why it feels fast, on every platform:
+
+- ⚡ **Continuous screen, not screenshot turns.** Frames stream in as the screen changes, downscaled and timestamped.
+- 🧵 **Commands run line by line.** The first click runs while the model is still writing the second line.
+- 🎯 **Quick judgments on a decision model.** Yes/no questions go to a model built for them, not the big planner.
+- 🛡️ **Risk checks overlap with streaming.** Each command is checked as soon as its line arrives.
+
+Measured numbers: [BENCHMARKS.md](BENCHMARKS.md) (`make bench-speed`, offline, no model or network).
+
+<a id="quick-start"></a>
+## 🚀 Quick start
+
+No ready-made downloads are published yet. Build from source in a few minutes.
+
+<details open>
+<summary><b>🪟 Windows (preview)</b></summary>
+
+Needs [Rust](https://rustup.rs) with the MSVC toolchain and Python 3.11+ (the brain still runs on Python until the Rust brain lands).
+
+```powershell
+git clone https://github.com/Muminur/SkyNet; cd SkyNet
+python -m venv .venv; .venv\Scripts\pip install -e .
+$env:GEMINI_API_KEY = "..."                       # or any provider key, see "Use any model"
+.venv\Scripts\skynet serve --provider gemini:gemini-3.1-flash-lite   # the brain, on 127.0.0.1:8765
+```
+
+In a second terminal:
+
+```powershell
+cargo run --release --manifest-path clients/Cargo.toml -p skynet-windows -- --text "open Notepad and type hello"
+cargo run --release --manifest-path clients/Cargo.toml -p skynet-windows -- --mode background --text "search for Jev"
+```
+
+Dry-run is the default, so the first run only shows what it would do. Modes: `dry-run`, `background`, `guide` (explain and point, never act). Drive mode arrives with the native app's consent flow. Details: [`clients/windows/README.md`](clients/windows/README.md).
+
+</details>
+
+<details>
+<summary><b>🍎 macOS 14+ (Apple silicon)</b></summary>
+
+Needs the Command Line Tools (`xcode-select --install`, no Xcode) and Python 3.11+ or [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/Muminur/SkyNet && cd SkyNet
@@ -33,51 +159,89 @@ make app                      # Python brain in .venv + SkyNet.app, one command
 open app/build/SkyNet.app
 ```
 
-The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: SkyNet plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
+The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom, then runs a **dry run** that clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network. Intel Macs are not supported ([FAQ](#faq)).
 
-To try the same demo from the command line, run `skynet run --provider fake:demo --decider local --text hi`. If the demo's usual click falls outside the screenshot, it uses the center instead.
+</details>
 
-Terminal only, no app:
+<details>
+<summary><b>🐧 Linux (preview)</b></summary>
 
 ```bash
-make demo                     # scripted dry run, no key needed
-make doctor                   # what is missing, and how to fix it, in plain words
+git clone https://github.com/Muminur/SkyNet && cd SkyNet
+make brain-only                                   # Python brain in .venv
+cargo run --manifest-path clients/Cargo.toml -p skynet-linux -- --fake --text "show me a dry run"
 ```
 
-To test provider access, run `skynet doctor --ping`. This sends a short text request to each
-supported provider with a key and may incur charges. It uses your configured model for a matching
-text provider and defaults for the others. To test just one model, use
-`skynet doctor --ping --ping-spec gemini:YOUR_MODEL_ID`. A ping that returns no text within
-20 tokens is inconclusive about model access and appears as a failed check.
+X11 and Wayland backends, AppImage packaging and end-to-end tests: [`clients/README.md`](clients/README.md).
 
-## How it works
+</details>
+
+<details>
+<summary><b>⌨️ Command line only, no key</b></summary>
+
+```bash
+skynet run --provider fake:demo --decider local --text hi   # scripted demo, no key, no network
+skynet doctor                                               # what is missing, and how to fix it
+```
+
+</details>
+
+<a id="how-it-works"></a>
+## 🧭 How it works
 
 <p align="center">
-  <img src="assets/skynet-feature-how-it-works.png" alt="How SkyNet works: the screen stream and voice feed a planner model that writes one command per line, a fast decision model answers quick questions, each line passes a safety gate and goes to the executor on your Mac, and fresh frames flow back. Esc twice stops everything; touching the mouse or keyboard pauses it.">
+  <img src="assets/skynet-feature-how-it-works.png" alt="How SkyNet works: the screen stream and voice feed a planner model that writes one command per line, a fast decision model answers quick questions, each line passes a safety gate and goes to the executor, and fresh frames flow back. Esc twice stops everything; touching the mouse or keyboard pauses it." width="90%">
 </p>
 
 ```mermaid
 flowchart LR
-    S[Screen stream<br/>change-gated, timestamped] --> P
-    V[Voice<br/>partial transcripts] --> D
-    D{Decision model<br/>for me? done? risky?} --> P
-    P[Planner model<br/>one command per line] -->|each line as it is written| G
+    S[🖥️ Screen stream<br/>change-gated, timestamped] --> P
+    V[🎙️ Voice<br/>partial transcripts] --> D
+    D{⚡ Decision model<br/>for me? done? risky?} --> P
+    P[🧠 Planner model<br/>one command per line] -->|each line as it is written| G
     D --> G
-    G[Safety gate<br/>rules, risk, confirmation] --> E[Executor<br/>mouse and keyboard]
-    E --> M[Your Mac]
+    G[🛡️ Safety gate<br/>rules, risk, confirmation] --> E[🦀 Executor<br/>UI Automation, mouse, keyboard]
+    E --> M[💻 Your PC]
     M -->|fresh frames| S
     U[You: Esc twice,<br/>mouse or keyboard] -.->|stop or pause| E
 ```
 
-## Features
+```mermaid
+flowchart TB
+    subgraph PC["Your computer"]
+      W["🪟 skynet-windows (Rust)"]
+      L["🐧 skynet-linux (Rust)"]
+      A["🍎 SkyNet.app (Swift)"]
+      B["🧠 Brain on 127.0.0.1<br/>planner · decision model · safety gate · tasks"]
+      W & L & A <-->|loopback WebSocket| B
+    end
+    B <-->|HTTPS, only to the model you picked| C["☁️ or 🏠 your model<br/>OpenAI · Anthropic · Gemini · OpenRouter · local"]
+```
+
+### Four modes. You stay in charge.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/skynet-readme-hero-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/skynet-readme-hero-light.png">
-    <img src="assets/skynet-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the SkyNet cursor moving to the search field of a contacts app on a Mac.">
-  </picture>
+  <img src="assets/skynet-feature-modes.png" alt="Three of the modes. Dry-run shows what it would do and clicks nothing. Background works inside the target app; your pointer never moves. Drive uses your real mouse and keyboard; move to take over." width="90%">
 </p>
+
+| Mode | What it does |
+|---|---|
+| 🧪 **Dry-run** | Plans on your real screen and shows where it would act. Clicks nothing. |
+| 🫥 **Background** | Acts inside the target app while your pointer stays put. |
+| 🚗 **Drive** | Uses your real mouse and keyboard. Touch either to take over. |
+| 🧑‍🏫 **Guide** | Explains, points and draws on screen. Never acts. |
+
+<p align="center">
+  <img src="assets/skynet-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons." width="45%">
+  <img src="assets/skynet-app-onboarding-light.png" alt="SkyNet onboarding: Pick a model, with a provider menu and the Demo option that needs no key." width="45%">
+</p>
+
+<p align="center">
+  <img src="assets/skynet-app-states-dark.png" alt="The SkyNet companion in seven states: Idle, Listening, Thinking, Working, Paused, Error and Done." width="90%">
+</p>
+
+<a id="features"></a>
+## ✨ Features
 
 - **Native macOS app.** A menu-bar app with push to talk (hold the talk shortcut, ⌃Space by default), an on-screen companion that shows where it is about to act, and four input modes: Dry-run, Background (works inside another app while your pointer stays put), Drive, and Guide (explains, points and draws, never acts). See [The macOS app](#the-macos-app).
 - **Spoken replies, off by default.** Answers are written on screen. Turn on Speak replies (Settings > Voice) and every reply is spoken as it arrives, on your Mac with no key and no network. An OpenAI voice is optional. The talk shortcut (⌃Space by default) or Esc stops it at once.
@@ -96,7 +260,14 @@ flowchart LR
 - **Brain server.** `skynet serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
 - **Out of your way.** The app acts in Background mode by default and asks only before sending, deleting, paying or entering a password. Esc twice stops everything. The command line stays dry-run unless you pass `--live`. See [Safety](#safety).
 
-## Command line
+<a id="guide"></a>
+## 📚 Guide
+
+Everything below is reference. Open what you need.
+
+<a id="command-line"></a>
+<details>
+<summary><b>⌨️ Command line</b></summary>
 
 `make app` (or `make brain-only` to skip the app) puts the `skynet` command in `.venv`. To install by hand instead:
 
@@ -162,7 +333,11 @@ skynet notes                                                         # list them
 skynet notes remove Mail                                             # or: skynet notes clear
 ```
 
-## Live mode (preview)
+</details>
+
+<a id="live-mode-preview"></a>
+<details>
+<summary><b>📡 Live mode (preview)</b></summary>
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
 
@@ -175,16 +350,11 @@ Turn it on with **Live** in the app's popover, or headless with `app/build/skyne
 
 Live mode is a preview. Results with real models are still being measured, and the OpenAI Realtime backend has not been run against the live API yet.
 
-## The macOS app
+</details>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/skynet-app-popover-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/skynet-app-popover-light.png">
-    <img src="assets/skynet-app-popover-light.png" alt="The SkyNet menu-bar popover: a field to ask SkyNet to do something with a Control-Space hint, the Dry-run, Background and Drive mode switch, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
-  </picture>
-  <img src="assets/skynet-app-onboarding-light.png" alt="SkyNet onboarding, step 4 of 6: Pick a model, with a provider menu, the model name, a field to paste the key into the Keychain, and a link to use the Demo model instead." width="440">
-</p>
+<a id="the-macos-app"></a>
+<details>
+<summary><b>🍎 The macOS app</b></summary>
 
 SkyNet for Mac is a menu-bar app in `app/` (Swift, macOS 14 or later). It captures the screen, streams it with your voice to the SkyNet brain, and runs the brain's commands. Build it with the Command Line Tools; Xcode is not needed.
 
@@ -228,10 +398,6 @@ If screen capture cannot start, the overlay says why. Check Screen Recording for
 
 **Four modes.** Pick one in the popover.
 
-<p align="center">
-  <img src="assets/skynet-feature-modes.png" alt="Three modes. Dry-run shows what it would do and clicks nothing. Background works inside the target app and your pointer never moves. Drive uses your real mouse and keyboard, and you move to take over. Esc twice stops everything.">
-</p>
-
 | Mode | What it does | Your pointer | When you touch the mouse or keyboard |
 |---|---|---|---|
 | Dry-run | Plans the input and shows the companion at the target. Posts nothing. | untouched | the current command stops |
@@ -243,15 +409,7 @@ In Drive and Dry-run, moving the mouse or typing can interrupt a request while t
 
 In every mode, **Esc twice** within one second stops everything. Actions that need your confirmation show a countdown pill with Cancel and Now:
 
-<p align="center">
-  <img src="assets/skynet-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons, while the paused SkyNet companion waits on the Search button." width="600">
-</p>
-
 The companion shows what SkyNet is doing at a glance:
-
-<p align="center">
-  <img src="assets/skynet-app-states-dark.png" alt="The SkyNet companion in seven states: Idle follows your cursor, Listening shows rings that follow your voice, Thinking shimmers, Working flies and leaves a trail, Paused is amber and still, Error shakes once with a plain message, Done has landed and verified.">
-</p>
 
 In Background mode, SkyNet checks that Cmd+A selected the entire text field before replacing its contents.
 
@@ -270,7 +428,11 @@ Swift tests run offline (no capture, no microphone, no posted input; one test st
 cd app && ./scripts/test.sh                # use this rather than plain `swift test` with only the Command Line Tools
 ```
 
-## Use it from other agents (MCP)
+</details>
+
+<a id="use-it-from-other-agents-mcp"></a>
+<details>
+<summary><b>🔌 Use it from other agents (MCP)</b></summary>
 
 `skynet mcp` serves MCP over stdio. For HTTP, set `SKYNET_MCP_TOKEN` to a random secret generated with `openssl rand -hex 32`, start `skynet mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `http://127.0.0.1:8766/mcp`. Put your provider keys in the environment the server starts in. If a client cannot find `skynet`, use the full path from `command -v skynet`.
 
@@ -309,7 +471,11 @@ Tools:
 
 Run `skynet serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
 
-## Use any model
+</details>
+
+<a id="use-any-model"></a>
+<details>
+<summary><b>🧠 Use any model</b></summary>
 
 | Provider string | Uses |
 |---|---|
@@ -339,39 +505,19 @@ Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by de
 | `whisper:small` | 250 MB | 99 languages, weaker on single words |
 | `whisper:turbo` | 1.1 GB | 99 languages, slow on Intel Macs |
 
-In the app, download and pick one in Settings > Voice. From the command line: `skynet speech-model install parakeet:v3`, then `skynet serve --stt parakeet:v3`. The speech engine (ONNX Runtime, about 121 MB) comes with SkyNet.dmg; a source install adds it when its Python is 3.12 or 3.13 (`make app`, or `pip install -e '.[local-stt]'`). Nothing installs Python packages later: Settings > Voice only downloads the model. While a model here is in use, your voice stays on this Mac and Live mode stays off. Files come from Hugging Face, pinned to a revision and checked by SHA-256; a copy already downloaded by Handy is reused. After that, transcription is offline. Parakeet and Canary are by NVIDIA (CC BY 4.0), Whisper by OpenAI; the ONNX files are by istupakov and onnx-community.
+In the app, download and pick one in Settings > Voice. From the command line: `skynet speech-model install parakeet:v3`, then `skynet serve --stt parakeet:v3`. The speech engine (ONNX Runtime, about 121 MB) is added by a source install when its Python is 3.12 or 3.13 (`make app`, or `pip install -e '.[local-stt]'`). Nothing installs Python packages later: Settings > Voice only downloads the model. While a model here is in use, your voice stays on this Mac and Live mode stays off. Files come from Hugging Face, pinned to a revision and checked by SHA-256; a copy already downloaded by Handy is reused. After that, transcription is offline. Parakeet and Canary are by NVIDIA (CC BY 4.0), Whisper by OpenAI; the ONNX files are by istupakov and onnx-community.
 
 To remove a downloaded model, run `skynet speech-model remove <model>`, for example `skynet speech-model remove parakeet:v3`. If Windows says a file is in use, close the program using the model and retry. The command prints `missing` once the model folder is gone.
 
-Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
+Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`.
 
 Pointer lane (optional): with `SKYNET_POINTER=dexter` and `SKYNET_DEXTER_URL=ws://host:port/ws` pointing at a running Dexter-1 server, the planner can write `point "Click the \"Apply\" button"` and a small pointer model finds the target. The clicks, scrolls and drags it returns go through the same safety gate and modes. It only sees frames of the one app the client targets. On an M1 Pro (MLX) a step takes about 0.95 s; a 4090-class GPU is built for about 0.13 s. `skynet doctor` checks the connection. The instruction text and the app's frames go to that server: for a remote one use `wss://` or an SSH tunnel and set `DEXTER_SERVER_KEY` (server) and `SKYNET_DEXTER_KEY` (SkyNet); `ws://` to another host is refused unless `SKYNET_DEXTER_ALLOW_CLEARTEXT=1`.
 
-## Why it feels fast
+</details>
 
-- **Continuous screen, not screenshot turns.** Frames stream in as the screen changes, so the planner always sees a recent picture without waiting for a capture step.
-- **Commands dispatched line by line.** The first click runs while the model is still writing the second line.
-- **Quick judgments on a decision model.** Yes/no and pick-one questions go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
-- **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
-
-Measured from the end of speech to feedback, the first action and the first answer: [BENCHMARKS.md](BENCHMARKS.md). The benchmark runs offline with no model or network (`make bench-speed`), and the page is rendered from the committed raw runs.
-
-## SkyNet compared
-
-<p align="center">
-  <img src="assets/skynet-feature-compare.png" alt="SkyNet compared with the two products in the table below on open source, models, platforms and price. SkyNet: MIT, any model, macOS, free apart from your model usage.">
-</p>
-
-| | SkyNet | OpenAI Skydive | HeyClicky |
-|---|---|---|---|
-| Open source | Yes, MIT | No | No (an old MIT snapshot exists) |
-| Models | Any: OpenAI, Anthropic, Gemini, OpenRouter, local | OpenAI only | Chosen by the vendor |
-| Platforms | macOS; Windows and Linux in preview | macOS | macOS and Windows |
-| Price | Free, you pay your model usage | ChatGPT Pro, from $100 a month | Free tier, $20 and $100 plans |
-
-Details for other products as of December 2026.
-
-## Command grammar
+<a id="command-grammar"></a>
+<details>
+<summary><b>📝 Command grammar</b></summary>
 
 ```
 move X Y            click X Y [left|right|middle] [xN]     double X Y
@@ -409,7 +555,11 @@ Coordinates are screenshot pixels; the executor maps them to screen points. When
 
 For models that use a 0–1000 grid, Guide scales each point of a pen or marker stroke to the screenshot. It clips the bounds of boxes, highlights, ellipses and eraser marks to the frame. If both ends of a line or arrow land on one pixel, Guide rejects it.
 
-## What leaves your computer
+</details>
+
+<a id="what-leaves-your-computer"></a>
+<details>
+<summary><b>🔒 What leaves your computer</b></summary>
 
 While SkyNet runs, it streams your screen to the model you pick, like other screen agents. The first time, one screen says so before any frame is sent: "SkyNet sends your screen, your voice and the text of the app you are using to <provider>, while it is running." You accept it once. While it is connected, the menu bar shows what goes where: "Screen → OpenAI" while it works for you, "Shared with OpenAI when you ask" while idle, and "OpenRouter (Google model)" when a router passes your request on.
 
@@ -428,7 +578,10 @@ While SkyNet runs, it streams your screen to the model you pick, like other scre
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
-## Safety
+</details>
+
+<a id="safety"></a>
+## 🛡️ Safety
 
 SkyNet acts for you and stays out of your way, and you can always stop it:
 
@@ -442,7 +595,8 @@ SkyNet acts for you and stays out of your way, and you can always stop it:
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
-## FAQ
+<a id="faq"></a>
+## ❓ FAQ
 
 **Do I need an API key?** Not to try it: the Demo model is scripted and runs offline, and a local model through Ollama needs no key. For real work, one OpenRouter key gives you most models; OpenAI, Anthropic and Gemini keys work directly.
 
@@ -460,17 +614,23 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 <a id="windows-linux"></a>**Windows or Linux?** In preview. The Windows and Linux clients are Rust programs in [`clients/`](clients/README.md) that connect to the same brain as the Mac app. Build them with `make build-clients`; the Windows MSI packaging and the Linux AppImage are described in [`clients/windows/README.md`](clients/windows/README.md) and [`clients/README.md`](clients/README.md). Neither is published as a download yet, and both need more testing on real machines. A Windows client in Rust with the same features as the Mac app is in progress.
 
-<a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). SkyNet does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
+<a id="intel-mac"></a>**Intel Mac?** Not supported, and not tested. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). SkyNet does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 
-## Roadmap
+<a id="roadmap"></a>
+## 🗺️ Roadmap
 
-- Signed and notarized app downloads, so you do not need to build the app yourself.
-- A Windows client in Rust with the same features as the macOS app.
-- MCP server: more tools and remote brains.
-- More providers and decision backends.
-- Published latency benchmarks across models.
+- [x] Rename to SkyNet, with a clean MIT codebase
+- [x] Windows and Linux clients in Rust (preview)
+- [x] Safety gate and command parser in Rust
+- [ ] Full brain in Rust: one native binary, no Python on Windows
+- [ ] Native Windows tray app: popover, onboarding, settings, confirm prompt
+- [ ] Companion overlay, drawing, voice and Live mode in the Windows app
+- [ ] Drive mode on Windows with a consent flow
+- [ ] Signed installers and downloads for Windows and macOS
+- [ ] More providers, decision backends and MCP tools
 
-## Contributing
+<a id="contributing"></a>
+## 🤝 Contributing
 
 Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep this safe to run on people's machines.
 
@@ -478,8 +638,11 @@ Pull requests are welcome. Tests run offline with no network and no real input. 
 make test                     # Python tests, then Swift tests (Swift needs a Mac)
 ```
 
-## License
+<a id="license"></a>
+## 📄 License
 
 MIT. See [LICENSE](LICENSE).
 
 The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.
+
+<p align="center"><b>⭐ If SkyNet saves you clicks, star the repo so others find it.</b></p>
