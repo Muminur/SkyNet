@@ -79,8 +79,13 @@ pass: `cargo +stable-x86_64-pc-windows-msvc test -p skynet-brain --features
 onnx --locked`. On the GNU toolchain it type-checks with `cargo check -p
 skynet-brain --features onnx,ort/alternative-backend`.
 Without the feature an installed model reports NO_RUNTIME as before.
-Parity with onnx-asr is not verified yet: the package is not installed
-here, and no model has been downloaded to compare on.
+Measured on a 4-core Windows 10 PC (release build), a 4.1 s clip of
+Windows text-to-speech: Parakeet v3, the default on-device model, 2.6 s
+once loaded (10.6 s with the first load); Whisper small 14 s, word for word.
+Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
+model and WAV of your choice. Parity with onnx-asr is not checked (it is
+not installed here). The app should load the model in the background when
+on-device voice is on (Windows app Phase 3).
 
 ### MCP and the command line
 
