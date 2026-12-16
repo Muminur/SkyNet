@@ -1,0 +1,26 @@
+# skynet-app: SkyNet for Windows (`skynet.exe`)
+
+The tray app. A click on the SkyNet icon opens the popover: ask field, mode
+switch (Dry-run, Background, Guide), task list and Stop. Settings holds the
+model, the safety checker, API keys, the confirmation countdown and launch
+at login.
+
+| Part | File | What it does |
+|---|---|---|
+| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
+| Keys | `secrets.rs` | Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
+| Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
+| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs |
+| Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
+| Disclosure | `disclosure.rs` | Shown once before anything is shared |
+| Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| UI | `main.rs` | Slint windows and the tray icon |
+
+Everything that decides something is tested with fakes on any OS:
+
+```
+cargo test --manifest-path clients/Cargo.toml -p skynet-app --locked
+```
+
+Drive mode stays off until its consent flow (Phase 4). The UI has not yet
+run on a real Windows desktop.
