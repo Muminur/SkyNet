@@ -49,6 +49,10 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user about one `confirm.request` (the app's confirm pill) and
+/// returns their answer; it may block until they answer or time runs out.
+pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -77,6 +81,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Answers confirmations under `ConfirmPolicy::Ask`.
+    confirmer: Option<Confirmer>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -106,6 +112,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -320,7 +327,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && match self.cfg.confirm {
+                        ConfirmPolicy::Deny => false,
+                        ConfirmPolicy::Approve => true,
+                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(r)),
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -492,6 +504,35 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Who answers confirmations under `ConfirmPolicy::Ask`.
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// The app's Stop button: what is in flight is dropped and the brain
+    /// stops the task, like user input taking over, but the session stays
+    /// usable for the next request (Esc twice ends it for good).
+    pub fn cancel(&mut self) -> Result<(), String> {
+        let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: stopped by the user".into()),
+            observed: None,
+        }));
+        let nack = InputNack {
+            scope: NackScope::UserInput,
+            cmd_ids,
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()
     }
 
     /// Feed everything the user did since the last poll to the session.
