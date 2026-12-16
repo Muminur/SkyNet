@@ -16,6 +16,19 @@ at login.
 | Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 | UI | `main.rs` | Slint windows and the tray icon |
 
+| Light | Dark |
+|---|---|
+| ![Popover](../../assets/windows/popover-light.png) | ![Popover, dark](../../assets/windows/popover-dark.png) |
+| ![Confirm pill](../../assets/windows/confirm-pill-light.png) | ![Confirm pill, dark](../../assets/windows/confirm-pill-dark.png) |
+| ![Settings](../../assets/windows/settings-light.png) | ![Settings, dark](../../assets/windows/settings-dark.png) |
+| ![Disclosure](../../assets/windows/disclosure-light.png) | ![Disclosure, dark](../../assets/windows/disclosure-dark.png) |
+
+The look follows the Mac app: the orange canopy accent, rounded cards, a
+segmented mode switch, task cards with state chips and a confirm pill with a
+countdown ring. Light and dark follow Windows (Settings > Personalization >
+Colors). `skynet --shots DIR` renders every window in both themes as PNGs
+(how the pictures above were made); nothing is started or sent.
+
 Everything that decides something is tested with fakes on any OS:
 
 ```

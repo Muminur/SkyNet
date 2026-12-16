@@ -31,139 +31,220 @@ mod app {
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::{Settings, disclosure, login, mode_of, paths};
+    use skynet_app::ui::{ConfirmPill, Disclosure, Popover, Row, SettingsWindow, Theme};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-    slint::slint! {
-        import { Button, LineEdit, ComboBox, ListView, CheckBox, SpinBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
+    /// What Windows reports about the screen and the theme.
+    mod system {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+        use windows::core::HSTRING;
 
-        export struct Row { title: string, state: string }
+        /// Apps in dark mode (Settings > Personalization > Colors).
+        pub fn dark() -> bool {
+            let mut v = 1u32;
+            let mut size = 4u32;
+            // SAFETY: reads one DWORD into `v`.
+            let e = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    &HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                    &HSTRING::from("AppsUseLightTheme"),
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some((&mut v as *mut u32).cast()),
+                    Some(&mut size),
+                )
+            };
+            e.is_ok() && v == 0
+        }
 
-        export component Popover inherits Window {
-            title: "SkyNet";
-            width: 380px;
-            min-height: 440px;
-            always-on-top: true;
-            in property <string> status: "Starting";
-            in property <string> message;
-            in property <[Row]> tasks;
-            in-out property <int> mode-index: 0;
-            in-out property <string> app-name;
-            callback ask(string);
-            callback stop();
-            callback mode-changed(int);
-            callback app-changed(string);
-            callback open-settings();
-            VerticalBox {
-                HorizontalBox {
-                    Text { text: "SkyNet"; font-size: 18px; font-weight: 700; vertical-alignment: center; }
-                    Text { text: root.status; horizontal-alignment: right; vertical-alignment: center; color: #6b7280; }
+        /// The window titled `title` as it is on screen (PrintWindow), RGBA.
+        pub fn capture(title: &str) -> Result<(u32, u32, Vec<u8>), String> {
+            use windows::Win32::Graphics::Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
+                DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+            };
+            use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+            // SAFETY: plain GDI calls on a window of this process; every
+            // handle made here is released before returning.
+            unsafe {
+                let hwnd = FindWindowW(None, &HSTRING::from(title)).map_err(|e| e.to_string())?;
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).map_err(|e| e.to_string())?;
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let screen = GetDC(None);
+                let mem = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, w, h);
+                let old = SelectObject(mem, bmp.into());
+                let printed = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                };
+                let mut px = vec![0u8; (w * h * 4) as usize];
+                SelectObject(mem, old);
+                let lines = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                if !printed || lines == 0 {
+                    return Err("the window could not be captured".into());
                 }
-                ask-field := LineEdit {
-                    placeholder-text: "Ask SkyNet to do something";
-                    accepted(text) => { root.ask(text); self.text = ""; }
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2); // BGRA to RGBA
+                    p[3] = 255;
                 }
-                HorizontalBox {
-                    ComboBox {
-                        model: ["Dry-run", "Background", "Guide"];
-                        current-index <=> root.mode-index;
-                        selected(v) => { root.mode-changed(self.current-index); }
-                    }
-                    if root.mode-index == 1: LineEdit {
-                        placeholder-text: "App (e.g. Notepad)";
-                        text: root.app-name;
-                        accepted(t) => { root.app-changed(t); }
-                    }
-                }
-                if root.message != "": Text { text: root.message; wrap: word-wrap; color: #b45309; }
-                ListView {
-                    min-height: 200px;
-                    for t in root.tasks: HorizontalBox {
-                        Text { text: t.title; overflow: elide; }
-                        Text { text: t.state; color: #6b7280; horizontal-alignment: right; }
-                    }
-                }
-                HorizontalBox {
-                    Button { text: "Stop"; clicked => { root.stop(); } }
-                    Button { text: "Settings"; clicked => { root.open-settings(); } }
-                }
-                Text { text: "Esc twice stops everything."; font-size: 11px; color: #6b7280; }
+                Ok((w as u32, h as u32, px))
             }
         }
 
-        export component ConfirmPill inherits Window {
-            title: "SkyNet asks";
-            width: 420px;
-            height: 64px;
-            always-on-top: true;
-            no-frame: true;
-            in property <string> summary;
-            in property <int> seconds;
-            callback cancel();
-            callback now();
-            callback hover(bool);
-            ta := TouchArea {
-                changed has-hover => { root.hover(self.has-hover); }
-                HorizontalBox {
-                    Text { text: root.seconds; font-weight: 700; vertical-alignment: center; }
-                    Text { text: root.summary + " in " + root.seconds + " s"; vertical-alignment: center; overflow: elide; }
-                    Button { text: "Cancel"; primary: true; clicked => { root.cancel(); } }
-                    Button { text: "Now"; clicked => { root.now(); } }
-                }
-            }
+        /// The primary screen without the taskbar, in physical pixels.
+        pub fn work_area() -> (i32, i32, i32, i32) {
+            let mut r = RECT::default();
+            // SAFETY: fills `r`.
+            let ok = unsafe {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut r as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+            };
+            if ok.is_ok() { (r.left, r.top, r.right, r.bottom) } else { (0, 0, 1280, 720) }
         }
+    }
 
-        export component Disclosure inherits Window {
-            title: "SkyNet";
-            width: 520px;
-            in property <string> heading;
-            in property <[string]> points;
-            callback accept();
-            callback quit();
-            VerticalBox {
-                Text { text: root.heading; font-size: 18px; font-weight: 700; }
-                for p in root.points: Text { text: "• " + p; wrap: word-wrap; }
-                HorizontalBox {
-                    Button { text: "Quit"; clicked => { root.quit(); } }
-                    Button { text: "I understand, continue"; primary: true; clicked => { root.accept(); } }
-                }
+    /// The popover above the tray, at the bottom right of the work area.
+    fn show_popover(p: &Popover) {
+        p.global::<Theme>().set_dark(system::dark());
+        let _ = p.show();
+        let size = p.window().size();
+        let margin = (12.0 * p.window().scale_factor()) as i32;
+        let (_, _, right, bottom) = system::work_area();
+        p.window().set_position(slint::PhysicalPosition::new(
+            right - size.width as i32 - margin,
+            bottom - size.height as i32 - margin,
+        ));
+    }
+
+    /// The confirm pill at the bottom centre, above the taskbar.
+    fn show_pill(w: &ConfirmPill) {
+        w.global::<Theme>().set_dark(system::dark());
+        w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
+        let _ = w.show();
+        w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
+        let size = w.window().size();
+        let (left, _, right, bottom) = system::work_area();
+        let margin = (24.0 * w.window().scale_factor()) as i32;
+        w.window().set_position(slint::PhysicalPosition::new(
+            left + (right - left - size.width as i32) / 2,
+            bottom - size.height as i32 - margin,
+        ));
+    }
+
+    /// Save a window as a PNG (`--shots`).
+    fn snapshot(w: &slint::Window, path: &std::path::Path) -> Result<(), String> {
+        let buf = w.take_snapshot().map_err(|e| e.to_string())?;
+        let png = skynet_app::png::encode_rgba(buf.width(), buf.height(), buf.as_bytes());
+        std::fs::write(path, png).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// `--shots DIR`: every window with sample content, light then dark,
+    /// saved as PNGs; then quit. Nothing is started or sent.
+    fn shots(dir: std::path::PathBuf) -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let popover = Popover::new().map_err(|e| e.to_string())?;
+        popover.set_status("Waiting for you".into());
+        popover.set_mode_index(1);
+        popover.set_app_name("Notepad".into());
+        let rows = vec![
+            Row { title: "Search for Jev in the directory".into(), state: "active".into() },
+            Row { title: "Open the Downloads folder".into(), state: "done".into() },
+            Row { title: "Rename the report to Q4 final".into(), state: "stopped".into() },
+        ];
+        popover.set_tasks(ModelRc::new(VecModel::from(rows)));
+        let pill = ConfirmPill::new().map_err(|e| e.to_string())?;
+        pill.set_summary("Press Send in Mail".into());
+        pill.set_seconds(3);
+        pill.set_fraction(0.62);
+        pill.window().set_size(slint::LogicalSize::new(460.0, 56.0));
+        let settings = SettingsWindow::new().map_err(|e| e.to_string())?;
+        let names: Vec<SharedString> = KEYS.iter().map(|(l, _)| (*l).into()).collect();
+        settings.set_key_names(ModelRc::new(VecModel::from(names)));
+        settings.set_provider("anthropic:claude-sonnet-5-5".into());
+        settings.set_decider("local".into());
+        settings.set_key_status("Saved: Anthropic".into());
+        settings.set_key_index(2);
+        let disclosure_w = Disclosure::new().map_err(|e| e.to_string())?;
+        disclosure_w.set_heading(disclosure::TITLE.into());
+        let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
+        disclosure_w.set_points(ModelRc::new(VecModel::from(points)));
+
+        type Step = Box<dyn Fn() -> Result<(), String>>;
+        let mut steps: Vec<Step> = vec![];
+        for (dark, theme) in [(false, "light"), (true, "dark")] {
+            macro_rules! shot {
+                ($w:expr, $name:expr) => {{
+                    let (w, path) = ($w.as_weak(), dir.join(format!("{}-{theme}.png", $name)));
+                    let w2 = w.clone();
+                    steps.push(Box::new(move || {
+                        let w = w2.upgrade().ok_or("gone")?;
+                        w.global::<Theme>().set_dark(dark);
+                        w.show().map_err(|e| e.to_string())
+                    }));
+                    steps.push(Box::new(move || {
+                        let w = w.upgrade().ok_or("gone")?;
+                        snapshot(w.window(), &path)?;
+                        w.hide().map_err(|e| e.to_string())
+                    }));
+                }};
             }
+            shot!(popover, "popover");
+            {
+                let (w, path) = (pill.as_weak(), dir.join(format!("confirm-pill-{theme}.png")));
+                let w2 = w.clone();
+                steps.push(Box::new(move || {
+                    let w = w2.upgrade().ok_or("gone")?;
+                    show_pill(&w);
+                    w.global::<Theme>().set_dark(dark);
+                    Ok(())
+                }));
+                steps.push(Box::new(move || {
+                    let (pw, ph, px) = system::capture("SkyNet asks")?;
+                    std::fs::write(&path, skynet_app::png::encode_rgba(pw, ph, &px)).map_err(|e| e.to_string())?;
+                    w.upgrade().ok_or("gone")?.hide().map_err(|e| e.to_string())
+                }));
+            }
+            shot!(settings, "settings");
+            shot!(disclosure_w, "disclosure");
         }
-
-        export component SettingsWindow inherits Window {
-            title: "SkyNet Settings";
-            width: 460px;
-            in-out property <string> provider;
-            in-out property <string> decider;
-            in-out property <int> countdown: 3;
-            in-out property <bool> confirmations: true;
-            in-out property <bool> at-login;
-            in property <[string]> key-names;
-            in property <string> key-status;
-            in-out property <int> key-index: 0;
-            callback save();
-            callback save-key(int, string);
-            callback delete-key(int);
-            VerticalBox {
-                Text { text: "Model"; font-weight: 700; }
-                LineEdit { text <=> root.provider; placeholder-text: "vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite"; }
-                LineEdit { text <=> root.decider; placeholder-text: "Safety checker, e.g. local"; }
-                Text { text: "Keys (stored in Windows Credential Manager)"; font-weight: 700; }
-                HorizontalBox {
-                    ComboBox { model: root.key-names; current-index <=> root.key-index; }
-                    key := LineEdit { input-type: password; placeholder-text: "Paste the key"; }
+        let steps = Rc::new(std::cell::RefCell::new(steps.into_iter()));
+        let failed: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
+        let timer = slint::Timer::default();
+        {
+            let (steps, failed) = (steps.clone(), failed.clone());
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
+                match steps.borrow_mut().next() {
+                    Some(step) => {
+                        if let Err(e) = step() {
+                            *failed.borrow_mut() = Some(e);
+                            let _ = slint::quit_event_loop();
+                        }
+                    }
+                    None => {
+                        let _ = slint::quit_event_loop();
+                    }
                 }
-                HorizontalBox {
-                    Button { text: "Save key"; clicked => { root.save-key(root.key-index, key.text); key.text = ""; } }
-                    Button { text: "Remove key"; clicked => { root.delete-key(root.key-index); } }
-                }
-                Text { text: root.key-status; color: #6b7280; }
-                Text { text: "Safety"; font-weight: 700; }
-                CheckBox { text: "Ask before sending, deleting, paying or entering credentials"; checked <=> root.confirmations; }
-                HorizontalBox { Text { text: "Countdown (s)"; vertical-alignment: center; } SpinBox { minimum: 1; maximum: 10; value <=> root.countdown; } }
-                CheckBox { text: "Start SkyNet when I sign in"; checked <=> root.at-login; }
-                Button { text: "Save"; primary: true; clicked => { root.save(); } }
-                Text { text: "Built with Slint (royalty-free license)."; font-size: 10px; color: #9ca3af; }
-            }
+            });
+        }
+        slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+        match failed.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -196,22 +277,16 @@ mod app {
     }
 
     fn icon() -> tray_icon::Icon {
-        // A filled circle in SkyNet blue, 32x32, drawn here (no image file).
-        let mut rgba = vec![0u8; 32 * 32 * 4];
-        for y in 0..32 {
-            for x in 0..32 {
-                let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-                if dx * dx + dy * dy <= 14.0 * 14.0 {
-                    let i = (y * 32 + x) * 4;
-                    rgba[i..i + 4].copy_from_slice(&[0x25, 0x63, 0xeb, 0xff]);
-                }
-            }
-        }
-        tray_icon::Icon::from_rgba(rgba, 32, 32).expect("a valid icon")
+        tray_icon::Icon::from_rgba(skynet_app::icon::drop_rgba(32), 32, 32).expect("a valid icon")
     }
 
     pub fn run() -> Result<(), String> {
-        let tray_only = std::env::args().any(|a| a == "--tray");
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--shots") {
+            let dir = args.get(i + 1).cloned().unwrap_or_else(|| "shots".into());
+            return shots(dir.into());
+        }
+        let tray_only = args.iter().any(|a| a == "--tray");
         let settings_path = paths::settings_file();
         let settings = Rc::new(std::cell::RefCell::new(Settings::load(&settings_path)?));
         let keys: Arc<dyn KeyStore> = Arc::new(CredentialStore);
@@ -224,6 +299,14 @@ mod app {
         popover.set_tasks(ModelRc::from(tasks_model.clone()));
         popover.set_mode_index(MODES.iter().position(|m| *m == settings.borrow().mode).unwrap_or(0) as i32);
         popover.set_app_name(settings.borrow().app.clone().into());
+        {
+            let pw = popover.as_weak();
+            popover.on_hide_me(move || {
+                if let Some(p) = pw.upgrade() {
+                    let _ = p.hide();
+                }
+            });
+        }
 
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
@@ -340,6 +423,7 @@ mod app {
             popover.on_open_settings(move || {
                 fill();
                 if let Some(w) = sw.upgrade() {
+                    w.global::<Theme>().set_dark(system::dark());
                     let _ = w.show();
                 }
             });
@@ -431,7 +515,7 @@ mod app {
                         if p.window().is_visible() {
                             let _ = p.hide();
                         } else {
-                            let _ = p.show();
+                            show_popover(&p);
                         }
                     }
                 }
@@ -440,8 +524,9 @@ mod app {
                         Some(s) => {
                             w.set_summary(s.summary.into());
                             w.set_seconds(s.remaining_s.ceil() as i32);
+                            w.set_fraction((s.remaining_s / s.total_s.max(0.001)) as f32);
                             if !w.window().is_visible() {
-                                let _ = w.show();
+                                show_pill(&w);
                             }
                         }
                         None if w.window().is_visible() => {
@@ -456,6 +541,7 @@ mod app {
         // The disclosure once, then the brain.
         if disclosure::needed(settings.borrow().disclosure) {
             let d = Disclosure::new().map_err(|e| e.to_string())?;
+            d.global::<Theme>().set_dark(system::dark());
             d.set_heading(disclosure::TITLE.into());
             let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
             d.set_points(ModelRc::new(VecModel::from(points)));
@@ -469,7 +555,7 @@ mod app {
                     let _ = d.hide();
                 }
                 if let Some(p) = pw.upgrade() {
-                    let _ = p.show();
+                    show_popover(&p);
                 }
             });
             d.on_quit(|| {
@@ -479,7 +565,7 @@ mod app {
         } else {
             start(settings.borrow().clone());
             if !tray_only {
-                popover.show().map_err(|e| e.to_string())?;
+                show_popover(&popover);
             }
         }
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
