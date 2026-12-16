@@ -73,13 +73,14 @@ front ends (own FFT and Slaney filters), the NeMo and Whisper tokenizers,
 and greedy Parakeet TDT, Canary AED and Whisper decoding over a model
 trait; all unit-tested. `speech_onnx.rs` runs the networks with ort
 2.0.0-rc.10 (approved 2026-12-16) behind `--features onnx`, off by
-default: ort's prebuilt ONNX Runtime exists for the MSVC toolchain only,
-so it builds once `link.exe` and the Windows SDK are installed (the GNU
-build reports "downloaded binaries not available"). It type-checks with
-`cargo check -p skynet-brain --features onnx,ort/alternative-backend`.
+default: ort's prebuilt ONNX Runtime exists for the MSVC toolchain only.
+With Visual Studio's C++ tools installed it builds and the brain's tests
+pass: `cargo +stable-x86_64-pc-windows-msvc test -p skynet-brain --features
+onnx --locked`. On the GNU toolchain it type-checks with `cargo check -p
+skynet-brain --features onnx,ort/alternative-backend`.
 Without the feature an installed model reports NO_RUNTIME as before.
-Parity with onnx-asr is not verified yet (the package is not installed
-here, and the models cannot run until the runtime does).
+Parity with onnx-asr is not verified yet: the package is not installed
+here, and no model has been downloaded to compare on.
 
 ### MCP and the command line
 
