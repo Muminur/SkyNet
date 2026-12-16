@@ -355,8 +355,14 @@ impl WhisperTokens {
         Ok(t)
     }
 
+    /// A special token's id: `added_tokens.json`, else `vocab.json` (where
+    /// `<|endoftext|>` lives).
     pub fn id(&self, name: &str) -> Result<i64, String> {
-        self.special.get(name).copied().ok_or_else(|| format!("the tokenizer has no {name}"))
+        self.special
+            .get(name)
+            .copied()
+            .or_else(|| self.tokens.iter().find(|(_, t)| t.as_str() == name).map(|(id, _)| *id))
+            .ok_or_else(|| format!("the tokenizer has no {name}"))
     }
 
     /// Language tokens (`<|en|>` ...): id -> code.
@@ -376,7 +382,7 @@ impl WhisperTokens {
 
     /// Byte-level BPE to text, special tokens dropped.
     pub fn decode(&self, ids: &[i64]) -> String {
-        let eot = self.special.get("<|endoftext|>").copied().unwrap_or(i64::MAX);
+        let eot = self.id("<|endoftext|>").unwrap_or(i64::MAX);
         let table = byte_decoder();
         let bytes: Vec<u8> = ids
             .iter()
