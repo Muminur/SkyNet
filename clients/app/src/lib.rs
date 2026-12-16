@@ -6,13 +6,16 @@
 //! with fakes on any OS; `main.rs` only draws it and calls Windows.
 
 pub mod disclosure;
+pub mod icon;
 pub mod login;
 pub mod paths;
 pub mod pill;
+pub mod png;
 pub mod secrets;
 pub mod session;
 pub mod settings;
 pub mod supervisor;
+pub mod ui;
 
 pub use settings::Settings;
 
