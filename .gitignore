@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.coverage
+.scratch/
+
+# Rust
+clients/target/
+target/
+
+# Swift / macOS app
+app/.build/
+app/build/
+.DS_Store
+
+# Build output
+dist/
+
+# Local secrets
+.env
+.env.*

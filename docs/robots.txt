@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://muminur.github.io/SkyNet/sitemap.xml
