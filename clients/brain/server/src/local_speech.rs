@@ -163,9 +163,9 @@ pub fn installed(m: &LocalModel) -> bool {
         .all(|(n, _, size, _)| std::fs::metadata(d.join(n)).is_ok_and(|md| md.is_file() && md.len() == *size))
 }
 
-/// Whether an inference runtime is built in (not yet).
+/// Whether an inference runtime is built in (the `onnx` feature).
 pub fn runtime_available() -> bool {
-    false
+    cfg!(feature = "onnx")
 }
 
 /// Why this model cannot run now, or None.
@@ -241,6 +241,30 @@ fn file_chunks(p: &Path) -> Result<Box<dyn Iterator<Item = Result<Vec<u8>, Strin
 
 /// Copy (from `copies`, folders that may hold the same files) or download
 /// the model. `progress` gets 0..1.
+/// Where a redirect points: absolute https only, or a path on huggingface.co.
+pub fn redirect_target(location: &str) -> Option<String> {
+    if location.starts_with('/') {
+        return Some(format!("https://huggingface.co{location}"));
+    }
+    location.starts_with("https://").then(|| location.to_string())
+}
+
+/// GET a model file, following Hugging Face's redirects (to its resolve
+/// cache and CDN), at most five, https only. Every file is still checked
+/// against its pinned SHA-256, wherever it came from.
+fn fetch(url: &str) -> Result<crate::http::Response, String> {
+    let mut url = url.to_string();
+    for _ in 0..=5 {
+        let resp = crate::http::get(&url, &[], Some(std::time::Duration::from_secs(30)))?;
+        if !(300..400).contains(&resp.status) {
+            return Ok(resp);
+        }
+        let location = resp.header("location").ok_or("a redirect without a location")?;
+        url = redirect_target(location).ok_or("a redirect away from https")?;
+    }
+    Err("too many redirects".into())
+}
+
 pub fn install(m: &LocalModel, copies: &[PathBuf], mut progress: impl FnMut(f64)) -> Result<PathBuf, String> {
     let folder = model_dir(m);
     std::fs::create_dir_all(&folder).map_err(|e| format!("Cannot create the speech model folder: {e}"))?;
@@ -263,8 +287,8 @@ pub fn install(m: &LocalModel, copies: &[PathBuf], mut progress: impl FnMut(f64)
         }
         if !ok {
             let url = format!("https://huggingface.co/{}/resolve/{}/{}", m.repo, m.revision, remote);
-            let mut resp = crate::http::get(&url, &[], Some(std::time::Duration::from_secs(30)))
-                .map_err(|e| format!("Download failed ({e}). Check your connection and try again."))?;
+            let mut resp =
+                fetch(&url).map_err(|e| format!("Download failed ({e}). Check your connection and try again."))?;
             if resp.status >= 400 {
                 return Err(format!("Download failed (HTTP {}). Check your connection and try again.", resp.status));
             }
@@ -356,6 +380,19 @@ fn run_onnx(m: &LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String,
     let (_, loaded) = slot.as_mut().expect("loaded above");
     let lang = language_for(m, hint);
     loaded.transcribe(&wave, lang.as_deref()).map(|t| t.trim().to_string()).map_err(SttError::Local)
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    #[test]
+    fn hugging_face_redirects_stay_on_https() {
+        assert_eq!(
+            super::redirect_target("/api/resolve-cache/models/x/y").as_deref(),
+            Some("https://huggingface.co/api/resolve-cache/models/x/y")
+        );
+        assert!(super::redirect_target("https://cdn-lfs.hf.co/x").is_some());
+        assert!(super::redirect_target("http://example.com/x").is_none());
+    }
 }
 
 #[cfg(test)]

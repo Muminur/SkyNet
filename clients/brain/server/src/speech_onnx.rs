@@ -66,6 +66,17 @@ impl Owned {
     }
 
     fn value(&self) -> Result<DynValue, String> {
+        // An empty cache (a zero dimension) cannot come from raw data: allocate it.
+        if self.shape().contains(&0) {
+            let alloc = ort::memory::Allocator::default();
+            let shape = self.shape().to_vec();
+            return Ok(match self {
+                Owned::F32(..) => Tensor::<f32>::new(&alloc, shape).map_err(err)?.into_dyn(),
+                Owned::I64(..) => Tensor::<i64>::new(&alloc, shape).map_err(err)?.into_dyn(),
+                Owned::I32(..) => Tensor::<i32>::new(&alloc, shape).map_err(err)?.into_dyn(),
+                Owned::Bool(..) => Tensor::<bool>::new(&alloc, shape).map_err(err)?.into_dyn(),
+            });
+        }
         Ok(match self {
             Owned::F32(s, d) => Tensor::from_array((s.clone(), d.clone())).map_err(err)?.into_dyn(),
             Owned::I64(s, d) => Tensor::from_array((s.clone(), d.clone())).map_err(err)?.into_dyn(),
@@ -245,28 +256,97 @@ fn last_row(o: &Owned) -> Result<Vec<f32>, String> {
 
 // ---------------------------------------------------------------- Whisper
 
+/// Run with inputs given as values (some by reference), copying out only
+/// the outputs `want` names.
+fn run_values(
+    s: &mut Session,
+    inputs: Vec<(String, ort::session::SessionInputValue<'_>)>,
+    want: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Owned)>, String> {
+    let names: Vec<String> = s.outputs.iter().map(|o| o.name.clone()).filter(|n| want(n)).collect();
+    let out = s.run(inputs).map_err(err)?;
+    names
+        .into_iter()
+        .map(|n| {
+            let v = out.get(&n).ok_or_else(|| format!("no output {n}")).and_then(Owned::copy)?;
+            Ok((n, v))
+        })
+        .collect()
+}
+
 struct WhisperDec<'a> {
     s: &'a mut Session,
-    hidden: Owned,
+    /// The encoder's output, made into a tensor once.
+    hidden: DynValue,
+    /// The tokens the cache holds.
+    fed: Vec<i64>,
+    /// The cross-attention cache (fixed once the first step made it) and
+    /// the self-attention cache (grows each step).
+    enc_past: Vec<(String, DynValue)>,
+    dec_past: Vec<(String, Owned)>,
+}
+
+impl WhisperDec<'_> {
+    fn new(s: &mut Session, hidden: Owned) -> Result<WhisperDec<'_>, String> {
+        Ok(WhisperDec { s, hidden: hidden.value()?, fed: vec![], enc_past: vec![], dec_past: vec![] })
+    }
 }
 
 impl NextToken for WhisperDec<'_> {
-    /// The merged decoder without its cache: the whole prefix each step.
+    /// The merged decoder with its key/value cache: the first call runs the
+    /// prefix without one; later calls feed only the tokens the cache lacks.
     fn next(&mut self, tokens: &[i64]) -> Result<Vec<f32>, String> {
-        let mut inputs = vec![
-            ("input_ids".to_string(), ints(self.s, "input_ids", vec![1, tokens.len() as i64], tokens.to_vec())),
-            ("encoder_hidden_states".to_string(), self.hidden.clone()),
-        ];
+        if self.fed.is_empty() || !tokens.starts_with(&self.fed) || self.fed.len() >= tokens.len() {
+            self.fed.clear();
+            self.enc_past.clear();
+            self.dec_past.clear();
+        }
+        let cached = !self.enc_past.is_empty();
+        let feed: Vec<i64> = tokens[self.fed.len()..].to_vec();
+        let ids = ints(self.s, "input_ids", vec![1, feed.len() as i64], feed).value()?;
+        let mut inputs: Vec<(String, ort::session::SessionInputValue<'_>)> =
+            vec![("input_ids".into(), ids.into()), ("encoder_hidden_states".into(), (&self.hidden).into())];
         let names: Vec<String> = self.s.inputs.iter().map(|i| i.name.clone()).collect();
         for n in names {
-            if n.starts_with("past_key_values.") {
-                inputs.push((n.clone(), zeros(self.s, &n)?));
+            if let Some(rest) = n.strip_prefix("past_key_values.") {
+                let v: ort::session::SessionInputValue<'_> = if !cached {
+                    zeros(self.s, &n)?.value()?.into()
+                } else if rest.contains(".encoder.") {
+                    let v = self.enc_past.iter().find(|(k, _)| *k == n).map(|(_, v)| v).ok_or("no encoder cache")?;
+                    v.into()
+                } else {
+                    let v = self.dec_past.iter().find(|(k, _)| *k == n).map(|(_, v)| v).ok_or("no decoder cache")?;
+                    v.value()?.into()
+                };
+                inputs.push((n, v));
             } else if n == "use_cache_branch" {
-                inputs.push((n, Owned::Bool(vec![1], vec![false])));
+                inputs.push((n, Owned::Bool(vec![1], vec![cached]).value()?.into()));
             }
         }
-        let out = run(self.s, inputs)?;
-        last_row(&out[0])
+        // The logits, the self-attention cache, and the cross-attention
+        // cache only on the first step (later steps pass it through).
+        let first = !cached;
+        let out = run_values(self.s, inputs, |n| {
+            n == "logits" || (n.starts_with("present.") && (first || !n.contains(".encoder.")))
+        })?;
+        let mut logits = None;
+        for (name, v) in out {
+            match name.strip_prefix("present.") {
+                None => logits = Some(v),
+                Some(rest) => {
+                    let key = format!("past_key_values.{rest}");
+                    if rest.contains(".encoder.") {
+                        self.enc_past.push((key, v.value()?));
+                    } else if let Some(slot) = self.dec_past.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 = v;
+                    } else {
+                        self.dec_past.push((key, v));
+                    }
+                }
+            }
+        }
+        self.fed = tokens.to_vec();
+        last_row(&logits.ok_or("no logits")?)
     }
 }
 
@@ -353,7 +433,7 @@ impl Loaded {
                 let f = speech::whisper_features(wave, *n_mels);
                 let name = input_name(encoder, 0)?;
                 let out = run(encoder, vec![(name, features_input(&f))])?;
-                let mut dec = WhisperDec { s: decoder, hidden: out.first().cloned().ok_or("no encoder output")? };
+                let mut dec = WhisperDec::new(decoder, out.first().cloned().ok_or("no encoder output")?)?;
                 let prompt = speech::whisper_prompt(tokens, &mut dec, lang)?;
                 let eot = tokens.id("<|endoftext|>")?;
                 Ok(tokens.decode(&greedy(&mut dec, &prompt, eot, WHISPER_MAX_LEN)?))
