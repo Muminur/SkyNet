@@ -7,7 +7,6 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/Muminur/SkyNet/actions/workflows/ci.yml"><img src="https://github.com/Muminur/SkyNet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
@@ -22,19 +21,9 @@ SkyNet is a voice and screen agent for macOS that works with any model: OpenAI, 
 
 ## Install
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/Muminur/SkyNet/releases).
+macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux clients are in preview and are built from source ([see below](#windows-linux)).
 
-<p>
-  <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg"><img src="https://img.shields.io/badge/Download-SkyNet%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download SkyNet for macOS (DMG)"></a>
-</p>
-
-One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
-
-```bash
-curl -fsSL https://muminur.github.io/SkyNet/install.sh | sh
-```
-
-Homebrew is not published yet. Use the one-line installer or the DMG above.
+No ready-made downloads are published yet: there is no DMG, one-line installer, MSI, AppImage or Homebrew package for SkyNet so far. Build it from source.
 
 From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
@@ -43,13 +32,6 @@ git clone https://github.com/Muminur/SkyNet && cd SkyNet
 make app                      # Python brain in .venv + SkyNet.app, one command
 open app/build/SkyNet.app
 ```
-
-**First open of the DMG.** SkyNet is not signed with an Apple Developer ID yet, so macOS blocks the first open:
-
-1. Drag SkyNet to Applications and open it once. macOS says it cannot check it.
-2. Open System Settings > Privacy & Security and click **Open Anyway** (on macOS 14 you can instead right-click the app and choose **Open**).
-
-Once is enough. The one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on SkyNet.app.
 
 The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: SkyNet plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
 
@@ -476,13 +458,14 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the SkyNet folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. SkyNet runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/Muminur/SkyNet/releases). Both still need more testing on real machines, so expect rough edges and please report what you find.
+<a id="windows-linux"></a>**Windows or Linux?** In preview. The Windows and Linux clients are Rust programs in [`clients/`](clients/README.md) that connect to the same brain as the Mac app. Build them with `make build-clients`; the Windows MSI packaging and the Linux AppImage are described in [`clients/windows/README.md`](clients/windows/README.md) and [`clients/README.md`](clients/README.md). Neither is published as a download yet, and both need more testing on real machines. A Windows client in Rust with the same features as the Mac app is in progress.
 
-<a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. `SkyNet-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). SkyNet does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
+<a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). SkyNet does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 
 ## Roadmap
 
 - Signed and notarized app downloads, so you do not need to build the app yourself.
+- A Windows client in Rust with the same features as the macOS app.
 - MCP server: more tools and remote brains.
 - More providers and decision backends.
 - Published latency benchmarks across models.
@@ -492,7 +475,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep this safe to run on people's machines.
 
 ```bash
-make test                     # Python tests, then Swift tests (CI runs the same on macOS)
+make test                     # Python tests, then Swift tests (Swift needs a Mac)
 ```
 
 ## License
