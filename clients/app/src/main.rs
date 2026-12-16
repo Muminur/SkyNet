@@ -222,6 +222,28 @@ mod app {
             shot!(settings, "settings");
             shot!(disclosure_w, "disclosure");
         }
+        // The overlay's drawings, offscreen over a neutral backdrop.
+        {
+            use skynet_client_core::draw::{Scene, parse};
+            let mut scene = Scene::default();
+            for line in [
+                "box 60 60 260 44 \"Search field\" color=orange",
+                "step 1 90 82",
+                "arrow 520 220 340 90 \"Click Search\"",
+                "circle 420 300 34 color=blue",
+                "label 470 290 \"This one\" color=blue",
+                "marker 80 200 60 0 60 0 60 0",
+                "card 80 260 \"Type the name, then press Enter.\nSkyNet waits for you.\" color=green",
+            ] {
+                let el = |_| None;
+                if let Some(Ok(l)) = parse(line, &el) {
+                    let _ = scene.apply(l, 0.0);
+                }
+            }
+            let px = skynet_windows::win::overlay::render_rgba(&scene, 3.0, 0, 0, 640, 380)?;
+            std::fs::write(dir.join("overlay-drawings.png"), skynet_app::png::encode_rgba(640, 380, &px))
+                .map_err(|e| e.to_string())?;
+        }
         let steps = Rc::new(std::cell::RefCell::new(steps.into_iter()));
         let failed: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
         let timer = slint::Timer::default();
@@ -273,7 +295,11 @@ mod app {
         let backends = win::backends(binding, t.mode == skynet_client_core::protocol::Mode::Background)?;
         let monitor = win::monitor::Monitor::start()?;
         let transport = skynet_client_core::transport::WsTransport::connect(&t.url, Duration::from_secs(5))?;
-        Ok(Parts { transport, backends, monitor: Some(Box::new(move || monitor.drain())), binding })
+        // The overlay is a nicety: without it the session runs, just without drawings.
+        let overlay = win::overlay::WinOverlay::start()
+            .ok()
+            .map(|o| Box::new(o) as Box<dyn skynet_client_core::draw::Overlay>);
+        Ok(Parts { transport, backends, monitor: Some(Box::new(move || monitor.drain())), binding, overlay })
     }
 
     fn icon() -> tray_icon::Icon {
@@ -282,6 +308,22 @@ mod app {
 
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--overlay-demo") {
+            // The live overlay for five seconds: sample drawings and the companion.
+            use skynet_client_core::draw::{Companion, Overlay, Scene, parse};
+            let mut o = skynet_windows::win::overlay::WinOverlay::start()?;
+            let mut scene = Scene::default();
+            for line in ["box 200 200 300 50 \"SkyNet overlay demo\"", "arrow 700 450 520 230", "step 1 230 225"] {
+                if let Some(Ok(l)) = parse(line, &|_| None) {
+                    let _ = scene.apply(l, 0.0);
+                }
+            }
+            o.update(&scene, 0.0, Companion::Working, None);
+            std::thread::sleep(Duration::from_millis(1500));
+            o.update(&scene, 1.5, Companion::Waiting, Some((520.0, 230.0)));
+            std::thread::sleep(Duration::from_millis(3500));
+            return Ok(());
+        }
         if let Some(i) = args.iter().position(|a| a == "--shots") {
             let dir = args.get(i + 1).cloned().unwrap_or_else(|| "shots".into());
             return shots(dir.into());
