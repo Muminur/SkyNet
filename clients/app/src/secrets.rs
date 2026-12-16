@@ -1,0 +1,169 @@
+//! Provider keys in Windows Credential Manager (generic credentials named
+//! `SkyNet/<ENV NAME>`, this user only). They leave the store only as the
+//! brain process's environment, never into files or logs.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// The keys Settings offers: (label, the brain's environment variable).
+pub const KEYS: &[(&str, &str)] = &[
+    ("OpenRouter", "OPENROUTER_API_KEY"),
+    ("OpenAI", "OPENAI_API_KEY"),
+    ("Anthropic", "ANTHROPIC_API_KEY"),
+    ("Gemini", "GEMINI_API_KEY"),
+    ("DeepSeek", "DEEPSEEK_API_KEY"),
+];
+
+pub fn target(env: &str) -> String {
+    format!("SkyNet/{env}")
+}
+
+pub trait KeyStore: Send + Sync {
+    fn get(&self, env: &str) -> Result<Option<String>, String>;
+    fn set(&self, env: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, env: &str) -> Result<(), String>;
+
+    /// Every saved key as (env name, value), for the brain's environment.
+    fn env(&self) -> Result<Vec<(String, String)>, String> {
+        let mut out = vec![];
+        for (_, env) in KEYS {
+            if let Some(v) = self.get(env)?.filter(|v| !v.is_empty()) {
+                out.push((env.to_string(), v));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A key that is only whitespace, or has a line break, is a paste mistake.
+pub fn check_key(value: &str) -> Result<String, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Err("The key is empty.".into());
+    }
+    if v.chars().any(|c| c.is_control() || c.is_whitespace()) || v.len() > 4096 {
+        return Err("That does not look like an API key (spaces or line breaks).".into());
+    }
+    Ok(v.to_string())
+}
+
+/// In memory (tests, and machines without Credential Manager).
+#[derive(Default)]
+pub struct MemoryStore(Mutex<BTreeMap<String, String>>);
+
+impl KeyStore for MemoryStore {
+    fn get(&self, env: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).get(env).cloned())
+    }
+
+    fn set(&self, env: &str, value: &str) -> Result<(), String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(env.into(), check_key(value)?);
+        Ok(())
+    }
+
+    fn delete(&self, env: &str) -> Result<(), String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(env);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use win::CredentialStore;
+
+#[cfg(windows)]
+mod win {
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
+    use windows::Win32::Security::Credentials::{
+        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+        CredWriteW,
+    };
+    use windows::core::{HSTRING, PWSTR};
+
+    use super::{KeyStore, check_key, target};
+
+    /// Windows Credential Manager, this user's vault.
+    pub struct CredentialStore;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl KeyStore for CredentialStore {
+        fn get(&self, env: &str) -> Result<Option<String>, String> {
+            let name = HSTRING::from(target(env));
+            let mut out: *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: `out` receives a block CredFree releases below.
+            match unsafe { CredReadW(&name, CRED_TYPE_GENERIC, None, &mut out) } {
+                Ok(()) => {
+                    // SAFETY: CredReadW succeeded, so `out` points at a credential.
+                    let cred = unsafe { &*out };
+                    let bytes = if cred.CredentialBlob.is_null() {
+                        vec![]
+                    } else {
+                        // SAFETY: the blob has CredentialBlobSize bytes.
+                        unsafe { std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize) }
+                            .to_vec()
+                    };
+                    // SAFETY: allocated by CredReadW.
+                    unsafe { CredFree(out as *const _) };
+                    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    Ok(Some(String::from_utf16_lossy(&units)))
+                }
+                Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(None),
+                Err(e) => Err(format!("Credential Manager could not read the key ({})", e.code())),
+            }
+        }
+
+        fn set(&self, env: &str, value: &str) -> Result<(), String> {
+            let value = check_key(value)?;
+            let mut name = wide(&target(env));
+            let mut user = wide(env);
+            let mut blob: Vec<u8> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let cred = CREDENTIALW {
+                Flags: CRED_FLAGS(0),
+                Type: CRED_TYPE_GENERIC,
+                TargetName: PWSTR(name.as_mut_ptr()),
+                Comment: PWSTR::null(),
+                LastWritten: FILETIME::default(),
+                CredentialBlobSize: blob.len() as u32,
+                CredentialBlob: blob.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                AttributeCount: 0,
+                Attributes: std::ptr::null_mut(),
+                TargetAlias: PWSTR::null(),
+                UserName: PWSTR(user.as_mut_ptr()),
+            };
+            // SAFETY: every pointer in `cred` outlives the call.
+            let r = unsafe { CredWriteW(&cred, 0) };
+            blob.iter_mut().for_each(|b| *b = 0);
+            r.map_err(|e| format!("Credential Manager could not save the key ({})", e.code()))
+        }
+
+        fn delete(&self, env: &str) -> Result<(), String> {
+            let name = HSTRING::from(target(env));
+            // SAFETY: plain call with an owned string.
+            match unsafe { CredDeleteW(&name, CRED_TYPE_GENERIC, None) } {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+                Err(e) => Err(format!("Credential Manager could not remove the key ({})", e.code())),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_reach_only_the_environment_list() {
+        let s = MemoryStore::default();
+        s.set("OPENAI_API_KEY", "  sk-test-123  ").unwrap();
+        assert!(s.set("GEMINI_API_KEY", "two words").is_err());
+        assert!(s.set("GEMINI_API_KEY", " ").is_err());
+        assert_eq!(s.env().unwrap(), vec![("OPENAI_API_KEY".to_string(), "sk-test-123".to_string())]);
+        s.delete("OPENAI_API_KEY").unwrap();
+        assert!(s.env().unwrap().is_empty());
+        assert_eq!(target("OPENAI_API_KEY"), "SkyNet/OPENAI_API_KEY");
+    }
+}

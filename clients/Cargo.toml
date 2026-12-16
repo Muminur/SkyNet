@@ -6,7 +6,7 @@
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
 [workspace]
 resolver = "3"
-members = ["protocol", "core", "windows", "linux", "brain/pycompat", "brain/gate", "brain/lines"]
+members = ["protocol", "core", "windows", "linux", "brain/pycompat", "brain/gate", "brain/lines", "app"]
 
 [workspace.package]
 version = "0.2.0"
@@ -17,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 skynet-client-core = { path = "core" }
+skynet-windows = { path = "windows" }
 skynet-protocol = { path = "protocol" }
 skynet-gate = { path = "brain/gate" }
 skynet-pycompat = { path = "brain/pycompat" }

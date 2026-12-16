@@ -1,0 +1,42 @@
+[package]
+name = "skynet-app"
+description = "SkyNet for Windows: the tray app (popover, settings, confirm pill) that runs the brain and the session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "skynet"
+path = "src/main.rs"
+
+# Workspace dependencies are pinned in clients/Cargo.toml; the new UI crates
+# below are pinned here, exactly, with their reasons (approved 2026-12-16).
+[dependencies]
+# The session, protocol, safety rules and fake backends.
+skynet-client-core.workspace = true
+# Settings and the brain's JSON.
+serde.workspace = true
+serde_json.workspace = true
+# The popover, disclosure, settings and confirm pill: declarative native UI,
+# used under its royalty-free desktop license (attribution in About). The
+# software renderer and the winit backend only: no GPU stack, builds with
+# the GNU toolchain.
+slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+
+[target.'cfg(windows)'.dependencies]
+# The real capture, accessibility, input and Esc-twice hooks.
+skynet-windows.workspace = true
+# The notification-area icon and its click events.
+tray-icon = { version = "=0.28.0", default-features = false }
+# Credential Manager, the Run key and the brain's Job Object. Same pin as the
+# Windows client (=0.62.2); only these features.
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

@@ -1,0 +1,203 @@
+//! The confirm pill (`BuddyModel` confirm on the Mac): the brain asks before
+//! sending, deleting, paying or entering credentials; the pill shows what,
+//! counts down, and answers no when time runs out. Cancel answers no, Now
+//! answers yes; hovering pauses the countdown. The session thread waits in
+//! [`Pill::ask`] while the UI shows it.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// The pill waits the shorter of the brain's countdown and Settings; a
+/// missing or nonsense value falls back to the 10 s cap (`confirmWait`).
+pub fn wait_s(requested: f64, limit: f64) -> f64 {
+    let cap = if limit.is_finite() && limit > 0.0 { limit } else { 10.0 };
+    let asked = if requested.is_finite() && requested > 0.0 { requested } else { cap };
+    asked.min(cap)
+}
+
+/// What the UI shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub id: u64,
+    pub summary: String,
+    pub total_s: f64,
+    pub remaining_s: f64,
+}
+
+#[derive(Debug)]
+struct Pending {
+    id: u64,
+    summary: String,
+    total: f64,
+    start: Instant,
+    paused: Duration,
+    hover_start: Option<Instant>,
+    answer: Option<bool>,
+}
+
+impl Pending {
+    fn remaining(&self, now: Instant) -> f64 {
+        let paused = self.paused + self.hover_start.map_or(Duration::ZERO, |h| now - h);
+        self.total - (now - self.start).saturating_sub(paused).as_secs_f64()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    pending: Option<Pending>,
+    next: u64,
+}
+
+/// Shared between the session thread (ask) and the UI (show, answer).
+#[derive(Clone, Default)]
+pub struct Pill {
+    st: Arc<(Mutex<State>, Condvar)>,
+}
+
+impl Pill {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.st.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask and wait for the answer; time running out is no. `notify` tells
+    /// the UI to show the pill.
+    pub fn ask(&self, summary: &str, total_s: f64, notify: impl Fn()) -> bool {
+        let id = {
+            let mut st = self.lock();
+            st.next += 1;
+            let id = st.next;
+            st.pending = Some(Pending {
+                id,
+                summary: summary.to_string(),
+                total: total_s.max(1.0),
+                start: Instant::now(),
+                paused: Duration::ZERO,
+                hover_start: None,
+                answer: None,
+            });
+            id
+        };
+        notify();
+        let mut st = self.lock();
+        loop {
+            let now = Instant::now();
+            let Some(p) = st.pending.as_mut().filter(|p| p.id == id) else { return false };
+            if let Some(a) = p.answer {
+                st.pending = None;
+                return a;
+            }
+            let left = p.remaining(now);
+            if left <= 0.0 {
+                st.pending = None;
+                return false; // time-out means no
+            }
+            let step = Duration::from_secs_f64(left.min(0.1));
+            st = self.st.1.wait_timeout(st, step).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// What to show now, if anything.
+    pub fn shown(&self) -> Option<Shown> {
+        let st = self.lock();
+        let p = st.pending.as_ref().filter(|p| p.answer.is_none())?;
+        Some(Shown {
+            id: p.id,
+            summary: p.summary.clone(),
+            total_s: p.total,
+            remaining_s: p.remaining(Instant::now()).max(0.0),
+        })
+    }
+
+    /// Cancel (no) or Now (yes) for the pill `id`.
+    pub fn answer(&self, id: u64, approved: bool) {
+        let mut st = self.lock();
+        if let Some(p) = st.pending.as_mut().filter(|p| p.id == id) {
+            p.answer = Some(approved);
+        }
+        drop(st);
+        self.st.1.notify_all();
+    }
+
+    /// The pointer over the pill pauses the countdown.
+    pub fn hover(&self, inside: bool) {
+        let mut st = self.lock();
+        if let Some(p) = st.pending.as_mut() {
+            let now = Instant::now();
+            match (inside, p.hover_start) {
+                (true, None) => p.hover_start = Some(now),
+                (false, Some(h)) => {
+                    p.paused += now - h;
+                    p.hover_start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A stop answers no to anything still waiting.
+    pub fn dismiss(&self) {
+        let mut st = self.lock();
+        if let Some(p) = st.pending.as_mut() {
+            p.answer = Some(false);
+        }
+        drop(st);
+        self.st.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_the_shorter_countdown() {
+        assert_eq!(wait_s(30.0, 3.0), 3.0);
+        assert_eq!(wait_s(2.0, 3.0), 2.0);
+        assert_eq!(wait_s(f64::NAN, 0.0), 10.0);
+    }
+
+    #[test]
+    fn now_cancel_and_time_out() {
+        let pill = Pill::default();
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Send the email", 5.0, || {}));
+        let shown = loop {
+            if let Some(s) = pill.shown() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(shown.summary, "Send the email");
+        pill.answer(shown.id, true);
+        assert!(asked.join().unwrap(), "Now");
+
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Pay", 5.0, || {}));
+        while pill.shown().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pill.dismiss();
+        assert!(!asked.join().unwrap(), "a stop answers no");
+
+        let t0 = Instant::now();
+        assert!(!pill.ask("Delete", 1.0, || {}), "time-out means no");
+        assert!(t0.elapsed() >= Duration::from_millis(950));
+        assert!(pill.shown().is_none());
+    }
+
+    #[test]
+    fn hovering_pauses() {
+        let pill = Pill::default();
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Pay", 1.0, || {}));
+        while pill.shown().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pill.hover(true);
+        std::thread::sleep(Duration::from_millis(1300));
+        let s = pill.shown().expect("still waiting while hovered");
+        assert!(s.remaining_s > 0.5);
+        pill.answer(s.id, false);
+        assert!(!asked.join().unwrap());
+    }
+}
