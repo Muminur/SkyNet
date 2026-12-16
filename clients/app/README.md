@@ -14,7 +14,7 @@ at login.
 | Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
-| UI | `main.rs` | Slint windows and the tray icon |
+| UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
 
 | Light | Dark |
 |---|---|
@@ -35,5 +35,6 @@ Everything that decides something is tested with fakes on any OS:
 cargo test --manifest-path clients/Cargo.toml -p skynet-app --locked
 ```
 
-Drive mode stays off until its consent flow (Phase 4). The UI has not yet
-run on a real Windows desktop.
+Drive mode stays off until its consent flow (Phase 4). First runs on a
+Windows 10 desktop: the disclosure, brain start-up, mode switch and the
+confirm pill work; the full click-through is still being checked.
