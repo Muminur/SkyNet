@@ -1,0 +1,201 @@
+//! `skynet-brain`: the SkyNet brain's session server.
+//!
+//! ```text
+//! skynet-brain [--host 127.0.0.1] [--port 8765] [--provider fake:demo] [--decider fake]
+//!              [--max-turns N] [--print-port]
+//! skynet-brain models openrouter|vercel [--refresh] [--all] [--json]
+//! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
+//! skynet-brain mcp [--http 127.0.0.1:8766]
+//! skynet-brain doctor [--ping] [--ping-spec SPEC]...
+//! skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]
+//! skynet-brain replay [RUN.jsonl | runs/]
+//! skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]
+//! skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH] [--seconds N]
+//! ```
+//!
+//! Settings come from ~/.config/skynet/config.toml, ./skynet.toml (no keys,
+//! endpoints or safety settings), SKYNET_* environment variables
+//! (SKYNET_PROVIDER, SKYNET_<VENDOR>_BASE_URL ...), then these flags;
+//! `--config PATH` replaces both files. Keys are
+//! read from the vendors' usual variables (OPENAI_API_KEY ...).
+//!
+//! `--print-port` is for tests: it prints `PORT <n>` once listening (use
+//! `--port 0` for a free port) and exits when stdin closes, like
+//! `clients/scripts/fake_brain.py`.
+
+use std::io::Read;
+use std::path::PathBuf;
+
+use skynet_brain::{Config, DEFAULT_PORT, catalog, server};
+
+const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--port 8765] [--provider vendor:model] \
+                     [--decider local|fake|structured:<provider>] [--max-turns N] [--print-port]\n       \
+                     skynet-brain models openrouter|vercel [--refresh] [--all] [--json]\n       \
+                     skynet-brain mcp [--http 127.0.0.1:8766]\n       \
+                     skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
+                     skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]\n       \
+                     skynet-brain replay [RUN.jsonl | runs/]\n       \
+                     skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]\n       \
+                     skynet-brain run --text TEXT [--provider SPEC] [--decider SPEC] [--live [--yes-live] [--private APP]] \
+                     [--client PATH] [--seconds N]";
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --config PATH: that file instead of the user and working-directory ones.
+    let config_path = args.iter().position(|a| a == "--config").map(|i| {
+        let p = args.get(i + 1).cloned().unwrap_or_else(|| fail("--config needs a path"));
+        args.drain(i..i + 2);
+        std::path::PathBuf::from(p)
+    });
+    let mut cfg = skynet_brain::config::load_config(config_path.as_deref(), None).unwrap_or_else(|e| fail(&e));
+    if args.first().map(String::as_str) == Some("speech-model") {
+        // install|status|remove [model]: short lines the app reads.
+        let action = args.get(1).cloned().unwrap_or_else(|| fail("speech-model install|status|remove [model]"));
+        let spec = args.get(2).cloned().unwrap_or_else(|| skynet_brain::local_speech::DEFAULT.to_string());
+        std::process::exit(skynet_brain::local_speech::command(&action, &spec, &mut |l| println!("{l}")));
+    }
+    if args.first().map(String::as_str) == Some("models") {
+        args.remove(0);
+        models(&cfg, &args);
+        return;
+    }
+    if let Some(cmd) = args.first().cloned()
+        && ["mcp", "doctor", "notes", "replay", "bench", "run"].contains(&cmd.as_str())
+    {
+        args.remove(0);
+        std::process::exit(command(&cmd, cfg, args));
+    }
+    let (mut host, mut port, mut print_port) = ("127.0.0.1".to_string(), DEFAULT_PORT, false);
+    let mut it = args.into_iter();
+    while let Some(flag) = it.next() {
+        let mut value = || {
+            it.next().unwrap_or_else(|| {
+                eprintln!("{flag} needs a value\n{USAGE}");
+                std::process::exit(2)
+            })
+        };
+        match flag.as_str() {
+            "--host" => host = value(),
+            "--port" => port = value().parse().unwrap_or_else(|_| fail("port must be a number")),
+            "--provider" => cfg.provider = value(),
+            "--decider" => cfg.decider = value(),
+            "--max-turns" => cfg.max_turns = value().parse().unwrap_or_else(|_| fail("max-turns must be a number")),
+            "--print-port" => print_port = true,
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return;
+            }
+            other => fail(&format!("unknown argument {other}\n{USAGE}")),
+        }
+    }
+    // Fail now on a spec no task could use (a typo, an unported vendor).
+    if let Err(e) = skynet_brain::provider::get_provider(&cfg.provider, &cfg) {
+        fail(&e);
+    }
+    if let Err(e) = skynet_brain::decider::get_decider(&cfg.decider, &cfg) {
+        fail(&e);
+    }
+    let listener = server::bind(&host, port).unwrap_or_else(|e| fail(&e));
+    let addr = listener.local_addr().unwrap_or_else(|e| fail(&e.to_string()));
+    if print_port {
+        println!("PORT {}", addr.port());
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(0);
+        });
+    } else {
+        eprintln!("skynet-brain listening on ws://{addr}/v1/session ({})", cfg.provider);
+    }
+    // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json.
+    let hub = std::sync::Arc::new(skynet_brain::session::Hub::default());
+    let _control = skynet_brain::control::start(hub.clone(), addr.port())
+        .map_err(|e| eprintln!("skynet-brain: no control channel for MCP: {e}"))
+        .ok();
+    if let Err(e) = server::serve_with(listener, cfg, hub) {
+        fail(&e);
+    }
+}
+
+/// The subcommands beside `serve`.
+fn command(cmd: &str, mut cfg: Config, args: Vec<String>) -> i32 {
+    use skynet_brain::{cli, mcp};
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    match cmd {
+        "mcp" => match value("--http") {
+            None => {
+                mcp::serve_stdio(cfg);
+                0
+            }
+            Some(addr) => {
+                let token = mcp::token_from_env().unwrap_or_else(|e| fail(&e));
+                let listener = mcp::bind_http(&addr).unwrap_or_else(|e| fail(&e));
+                eprintln!("skynet-brain mcp on http://{addr}{}", mcp::MCP_PATH);
+                mcp::serve_http(listener, cfg, token);
+                0
+            }
+        },
+        "doctor" => {
+            let specs: Vec<String> =
+                args.windows(2).filter(|w| w[0] == "--ping-spec").map(|w| w[1].clone()).collect();
+            cli::doctor(&cfg, flag("--ping") || !specs.is_empty(), &specs, &mut out)
+        }
+        "notes" => {
+            let rest: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+            cli::notes(&cfg, &rest, flag("--json"), &mut out, &mut err)
+        }
+        "replay" => {
+            let path = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "runs".into());
+            cli::replay(std::path::Path::new(&path), &mut out, &mut err)
+        }
+        "bench" => {
+            let target = args.first().filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "capture".into());
+            let n = value("--provider-n").and_then(|v| v.parse().ok()).unwrap_or(3);
+            cli::bench(&cfg, &target, value("--provider").as_deref(), n, &mut out, &mut err)
+        }
+        _ => {
+            if let Some(p) = value("--provider") {
+                cfg.provider = p;
+            }
+            if let Some(d) = value("--decider") {
+                cfg.decider = d;
+            }
+            if let Some(t) = value("--max-turns") {
+                cfg.max_turns = t.parse().unwrap_or_else(|_| fail("max-turns must be a number"));
+            }
+            let a = cli::RunArgs {
+                text: value("--text").unwrap_or_default(),
+                live: flag("--live"),
+                yes_live: flag("--yes-live"),
+                private: value("--private"),
+                client: value("--client"),
+                seconds: value("--seconds").and_then(|s| s.parse().ok()),
+            };
+            cli::run(cfg, a, &mut std::io::stdin().lock(), &mut out)
+        }
+    }
+}
+
+/// `models <vendor>`: the models that can drive the agent (images and tools).
+fn models(cfg: &Config, args: &[String]) {
+    let Some(vendor) = args.first() else { fail(USAGE) };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let cat = catalog::load(vendor, cfg, &PathBuf::from(&cfg.data_dir), has("--refresh"), catalog::now()).unwrap_or_else(|e| fail(&e));
+    let all = has("--all");
+    let shown = cat.filtered(!all, !all);
+    if has("--json") {
+        println!("{}", catalog::to_json(&cat, &shown));
+        return;
+    }
+    println!("{} models ({}, {})", cat.vendor, catalog::date(cat.fetched_at), cat.source);
+    for m in shown {
+        let tested = if m.tested { "  tested" } else { "" };
+        println!("{}:{}  {}{tested}", cat.vendor, m.id, m.name);
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(2)
+}

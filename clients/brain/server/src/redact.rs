@@ -1,0 +1,390 @@
+//! Scrub credentials from text before it is shown or logged (`redact.py`):
+//! every configured key value, proxy passwords, URL credentials and common
+//! token shapes become `[redacted]`; provider error text also loses
+//! key-like runs of no known shape. `tests/redact_parity.rs` checks these
+//! against the Python functions' outputs.
+
+use std::sync::{Mutex, OnceLock};
+
+use fancy_regex::{Captures, Regex};
+
+use crate::config::DEFAULT_KEY_ENVS;
+
+pub const MARK: &str = "[redacted]";
+const SECRET_SUFFIXES: &[&str] = &["_API_KEY", "_KEY", "_TOKEN", "_SECRET"];
+const MIN_SECRET_LEN: usize = 8;
+pub const MAX_SCAN: usize = 64 * 1024;
+const AUTH_SCHEMES: &str =
+    r"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)";
+
+fn extra_envs() -> &'static Mutex<Vec<String>> {
+    static E: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    E.get_or_init(|| Mutex::new(vec![]))
+}
+
+/// Treat env var `name` as holding a secret from now on.
+pub fn remember_env(name: &str) {
+    if !name.is_empty() {
+        extra_envs().lock().unwrap_or_else(|e| e.into_inner()).push(name.to_string());
+    }
+}
+
+/// Values of every key env var that is set, longest first.
+pub fn configured_secrets() -> Vec<String> {
+    let mut names: Vec<String> = DEFAULT_KEY_ENVS
+        .iter()
+        .flat_map(|(_, v)| v.iter().map(|s| s.to_string()))
+        .collect();
+    names.extend(extra_envs().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    names.extend(
+        std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| SECRET_SUFFIXES.iter().any(|s| k.to_ascii_uppercase().ends_with(s))),
+    );
+    let mut values: Vec<String> = names
+        .iter()
+        .filter_map(|n| std::env::var(n).ok())
+        .filter(|v| v.chars().count() >= MIN_SECRET_LEN)
+        .collect();
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Passwords in the proxies this process would use (*_PROXY variables), raw
+/// and percent-decoded.
+pub fn proxy_passwords() -> Vec<String> {
+    let mut out = vec![];
+    for (k, v) in std::env::vars() {
+        if !k.to_ascii_lowercase().ends_with("_proxy") {
+            continue;
+        }
+        let rest = v.split_once("://").map_or(v.as_str(), |(_, r)| r);
+        let netloc = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if let Some((userinfo, _)) = netloc.rsplit_once('@')
+            && let Some((_, password)) = userinfo.split_once(':')
+            && !password.is_empty()
+        {
+            out.push(password.to_string());
+            out.push(percent_decode(password));
+        }
+    }
+    out
+}
+
+fn scrub_url_credentials(token: &str) -> String {
+    let Some(start) = token.find("://") else { return token.to_string() };
+    match token.rfind('@') {
+        Some(at) if at >= start + 3 => format!("{}://{MARK}{}", &token[..start], &token[at..]),
+        _ => token.to_string(),
+    }
+}
+
+struct Patterns {
+    /// (pattern, what follows group 1 before the mark; None: replace all)
+    list: Vec<(Regex, Option<&'static str>)>,
+    token: Regex,
+    keyish: Regex,
+    support_id: Regex,
+    id_label: Regex,
+    split: Regex,
+    url: Regex,
+}
+
+fn patterns() -> &'static Patterns {
+    static P: OnceLock<Patterns> = OnceLock::new();
+    P.get_or_init(|| {
+        let re = |p: &str| Regex::new(p).expect("redact pattern compiles");
+        let s = AUTH_SCHEMES;
+        Patterns {
+            list: vec![
+                (re(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"), Some(" ")),
+                (re(&format!(r#"(?i)(authorization"?\s*[:=]\s*"?{s}\s+)[^\s"',;&}}]{{6,}}"#)), Some("")),
+                (
+                    re(&format!(
+                        r#"(?i)(authorization"?\s*[:=]\s*"?)(?!\s*(?:(?:Bearer|Basic)|{s})\b)[^\r\n"']+"#
+                    )),
+                    Some(""),
+                ),
+                (
+                    re(r#"(?i)([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)[^&\s"'<>]+"#),
+                    Some(""),
+                ),
+                (
+                    re(&format!(
+                        r#"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)(?!Bearer\b|Basic\b|{s}\b)[^\s"',;&}}]{{6,}}"#
+                    )),
+                    Some(""),
+                ),
+                (
+                    re(r#"(?i)(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#),
+                    Some(""),
+                ),
+                (re(r"\bsk-[A-Za-z0-9_\-]{8,}"), None),
+                (re(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), None),
+                (re(r"\bvck_[A-Za-z0-9_\-]{16,}"), None),
+                (re(r"\bAIza[0-9A-Za-z_\-]{30,}"), None),
+                (re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), None),
+            ],
+            token: re(r"\S+"),
+            keyish: re(r"(?<![A-Za-z0-9_\-*+/=])[A-Za-z0-9_\-*+/=]{12,}(?![A-Za-z0-9_\-*+/=])"),
+            support_id: re(r"(?i)^(?:req_|gen-)[A-Za-z0-9]"),
+            id_label: re(
+                r#"(?i)\b(?:request[\s_-]?id|cf[\s_-]?ray|trace[\s_-]?id|trace|correlation[\s_-]?id)["']?\s*(?:[:=]|is)?\s*["'`(]?\s*$"#,
+            ),
+            split: re(r"[-_*+/=]"),
+            url: re(r#"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"<>]+"#),
+        }
+    })
+}
+
+fn cut(text: &str, n: usize) -> &str {
+    match text.char_indices().nth(n) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    }
+}
+
+fn sub(re: &Regex, text: &str, f: impl Fn(&Captures<'_, str>) -> String) -> String {
+    re.replace_all(text, |c: &Captures<'_, str>| f(c)).into_owned()
+}
+
+/// `text` with configured key values, proxy passwords, `extra` values, URL
+/// credentials and token shapes scrubbed.
+pub fn redact(text: &str, extra: &[&str]) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut text = cut(text, MAX_SCAN).to_string();
+    let mut values: Vec<String> = configured_secrets();
+    values.extend(
+        proxy_passwords()
+            .into_iter()
+            .chain(extra.iter().map(|s| s.to_string()))
+            .filter(|v| v.chars().count() >= MIN_SECRET_LEN),
+    );
+    values.sort();
+    values.dedup();
+    values.sort_by_key(|v| std::cmp::Reverse(v.chars().count()));
+    for v in &values {
+        if text.contains(v.as_str()) {
+            text = text.replace(v.as_str(), MARK);
+        }
+    }
+    let p = patterns();
+    if text.contains("://") {
+        text = sub(&p.token, &text, |c| scrub_url_credentials(&c[0]));
+    }
+    for (re, keep) in &p.list {
+        text = match keep {
+            Some(sep) => sub(re, &text, |c| format!("{}{sep}{MARK}", &c[1])),
+            None => sub(re, &text, |_| MARK.to_string()),
+        };
+    }
+    text
+}
+
+fn looks_random(piece: &str) -> bool {
+    if piece.chars().count() < 16 {
+        return false;
+    }
+    let digits = piece.chars().filter(|c| c.is_ascii_digit()).count();
+    let letters = piece.chars().filter(|c| c.is_alphabetic()).count();
+    let distinct = piece.chars().collect::<std::collections::BTreeSet<_>>().len();
+    digits >= 2 && letters >= 2 && distinct >= 10
+}
+
+fn looks_base64(run: &str) -> bool {
+    let compact: String = run.chars().filter(|c| c.is_alphanumeric()).collect();
+    if compact.chars().count() < 20 || !looks_random(&compact) {
+        return false;
+    }
+    let kinds: Vec<char> = compact
+        .chars()
+        .map(|c| if c.is_ascii_digit() { 'd' } else if c.is_uppercase() { 'u' } else { 'l' })
+        .collect();
+    let switches = kinds.windows(2).filter(|w| w[0] != w[1]).count();
+    switches as f64 >= 0.3 * kinds.len() as f64
+}
+
+/// Key-like runs of no known shape, scrubbed; support ids kept.
+pub fn scrub_long_tokens(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let text = cut(text, MAX_SCAN);
+    let p = patterns();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in p.keyish.find_iter(text).flatten() {
+        let run = m.as_str();
+        let before_start = text[..m.start()]
+            .char_indices()
+            .rev()
+            .nth(39)
+            .map_or(0, |(i, _)| i);
+        let support = p.support_id.is_match(run).unwrap_or(false)
+            || p.id_label.is_match(&text[before_start..m.start()]).unwrap_or(false);
+        let scrub = !support
+            && ((run.contains("****") && run.chars().any(|c| c.is_ascii_alphanumeric()))
+                || p.split.split(run).filter_map(Result::ok).any(looks_random)
+                || (run.contains(['+', '/', '=']) && looks_base64(run)));
+        out.push_str(&text[last..m.start()]);
+        out.push_str(if scrub { MARK } else { run });
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// `redact`, then `scrub_long_tokens`: for a provider's error message.
+pub fn redact_provider_text(text: &str) -> String {
+    scrub_long_tokens(&redact(text, &[]))
+}
+
+/// The error message of a provider's error body, scrubbed and cut
+/// (`providers/_http._safe_error_text`).
+pub fn safe_error_text(body: &[u8], limit: usize) -> String {
+    use serde_json::Value;
+    let raw = String::from_utf8_lossy(body).into_owned();
+    let mut text = raw.clone();
+    if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+        let mut err = match &data {
+            Value::Object(m) => m.get("error").cloned().unwrap_or(data.clone()),
+            other => other.clone(),
+        };
+        if let Value::Array(a) = &err
+            && let Some(Value::Object(first)) = a.first()
+        {
+            err = first.get("error").cloned().unwrap_or(Value::Object(first.clone()));
+        }
+        let py_str = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            other => crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(other)),
+        };
+        if let Value::Object(e) = &err {
+            let pick = ["message", "type", "status"]
+                .iter()
+                .filter_map(|k| e.get(*k))
+                .find(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""));
+            text = pick.map(py_str).unwrap_or_else(|| py_str(&err));
+            let code = e
+                .get("code")
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                .or_else(|| e.get("status"));
+            if let Some(code) = code {
+                let c = match code {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) if n.is_i64() => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(c) = c
+                    && !text.contains(&c)
+                {
+                    text = format!("{text} ({c})");
+                }
+            }
+        } else {
+            text = py_str(&err);
+        }
+    }
+    cut(&redact_provider_text(&text), limit).to_string()
+}
+
+fn url_origin(whole: &str) -> String {
+    let host_start = whole.find("://").map_or(0, |i| i + 3);
+    let host_end = ['/', '?', '#']
+        .iter()
+        .filter_map(|c| whole[host_start..].find(*c).map(|i| i + host_start))
+        .min()
+        .unwrap_or(whole.len());
+    let mut end = whole.len();
+    if let Some(i) = whole[host_start..host_end].find(['(', ')']) {
+        end = host_start + i;
+    }
+    let mut open: Vec<usize> = vec![];
+    for (i, ch) in whole[..end].char_indices() {
+        if ch == '(' {
+            open.push(i);
+        } else if ch == ')' {
+            if open.pop().is_none() {
+                end = i;
+                break;
+            }
+        }
+    }
+    if let Some(&first) = open.first()
+        && first < end
+    {
+        end = first;
+    }
+    while end > 0 && ".,;:!?".contains(&whole[..end][end - 1..]) {
+        end -= 1;
+    }
+    let (url, tail) = whole.split_at(end);
+    let tail = if tail.contains("://") { cut_urls(tail) } else { tail.to_string() };
+    let scheme_end = url.find("://").unwrap_or(0);
+    let url = match url.rfind('@') {
+        Some(at) if at > scheme_end => format!("{}{}", &url[..scheme_end + 3], &url[at + 1..]),
+        _ => url.to_string(),
+    };
+    let hostport = url[scheme_end + 3..].split(['/', '?', '#']).next().unwrap_or_default();
+    let port_part = match hostport.rfind(']') {
+        Some(b) => hostport[b + 1..].strip_prefix(':'),
+        None => hostport.rsplit_once(':').map(|(_, p)| p),
+    };
+    match crate::config::parse_url(&url) {
+        Ok(u) if !u.host.is_empty() => {
+            let port = match port_part {
+                Some(p) if !p.is_empty() => format!(":{}", u.port),
+                _ => String::new(),
+            };
+            let query_or_path = u.path.trim_matches('/');
+            let rest = if !query_or_path.is_empty() || url.contains('#') { "/\u{2026}" } else { "" };
+            format!("{}://{}{port}{rest}{tail}", u.scheme, u.host)
+        }
+        _ => format!("[url]{tail}"),
+    }
+}
+
+fn cut_urls(text: &str) -> String {
+    patterns().url.replace_all(text, |c: &Captures<'_, str>| url_origin(&c[0])).into_owned()
+}
+
+/// One line naming what went wrong, safe to show and log (`error_text`):
+/// scrubbed, every URL cut to its scheme and host, line breaks removed.
+pub fn error_text(text: &str, limit: usize) -> String {
+    let t = cut_urls(&redact(text, &[]));
+    cut(&t.split_whitespace().collect::<Vec<_>>().join(" "), limit).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_cut_to_their_origin() {
+        assert_eq!(error_text("failed: https://api.example.com/v1/x?key=1 (retry)", 300), "failed: https://api.example.com/… (retry)");
+        assert_eq!(error_text("see http://localhost:8000.", 300), "see http://localhost:8000.");
+        assert_eq!(error_text("a\nb", 300), "a b");
+    }
+}

@@ -1,0 +1,238 @@
+//! The model adapters against a local mock server that answers the way each
+//! API does (SSE streams, error bodies), and their request bodies against
+//! what the Python adapters build (`fixtures/python.json`). No real API is
+//! called; every URL is http://127.0.0.1.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{Reply, error, serve, sse};
+use serde_json::{Value, json};
+use skynet_brain::decider::{Decider, StructuredDecider, risk, step_done, structured_payload, target};
+use skynet_brain::provider::{
+    Anthropic, ChatCompletions, Gemini, Image, Message, OpenAIResponses, Provider, Request, anthropic_payload,
+    chat_payload, default_thinking, gemini_payload, model_space, responses_inputs,
+};
+
+const JPEG: &[u8] = b"\xff\xd8fake-jpeg\xff\xd9";
+const KEY: &str = "sk-test-0123456789abcdefghij";
+
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!("fixtures/python.json")).unwrap()
+}
+
+fn image() -> Image {
+    Image {
+        jpeg: Arc::new(JPEG.to_vec()),
+        width: 1280,
+        height: 720,
+    }
+}
+
+fn request() -> Request {
+    Request {
+        messages: vec![Message::new("system", "SYS"), Message::new("user", "do it")],
+        images: vec![image()],
+        max_tokens: 600,
+        timeout: None,
+    }
+}
+
+fn run(p: &mut dyn Provider) -> Result<String, String> {
+    let mut out = String::new();
+    for piece in p.stream(&request())? {
+        out.push_str(&piece?.text);
+    }
+    Ok(out)
+}
+
+#[test]
+fn request_bodies_match_python() {
+    let f = fixtures();
+    assert_eq!(f["jpeg_b64"], json!(image().b64()));
+    for case in f["payloads"].as_array().unwrap() {
+        let messages: Vec<Message> = case["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| Message::new(m[0].as_str().unwrap(), m[1].as_str().unwrap()))
+            .collect();
+        let images: Vec<Image> = (0..case["images"].as_u64().unwrap()).map(|_| image()).collect();
+        let got = match case["adapter"].as_str().unwrap() {
+            "openai_responses" => json!({"input": responses_inputs(&messages, &images)}),
+            "openai_compatible" => chat_payload("m1", &messages, &images, 600),
+            "anthropic" => anthropic_payload("m1", &messages, &images, 600),
+            "gemini" => gemini_payload(&messages, &images, 600, default_thinking("gemini-2.5-flash").as_ref()),
+            other => panic!("{other}"),
+        };
+        assert_eq!(got, case["payload"], "{}", case["adapter"]);
+    }
+    for c in f["model_space"].as_array().unwrap() {
+        assert_eq!(model_space(c[0].as_str().unwrap()), c[1].as_str().unwrap(), "{c}");
+    }
+    for c in f["default_thinking"].as_array().unwrap() {
+        assert_eq!(default_thinking(c[0].as_str().unwrap()).unwrap_or(Value::Null), c[1], "{c}");
+    }
+}
+
+#[test]
+fn openai_responses_streams_text_and_scrubs_errors() {
+    let m = serve(vec![
+        sse(
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_text.delta", "delta": "click 1 2\n"}),
+                json!({"type": "response.output_text.delta", "delta": "done \"ok\"\n"}),
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 9, "output_tokens": 3}}}),
+            ],
+            false,
+        ),
+        error(401, &format!(r#"{{"error": {{"message": "Incorrect API key provided: {KEY}", "code": "invalid_api_key"}}}}"#)),
+        sse(&[json!({"type": "response.output_text.delta", "delta": "x"})], false),
+        sse(&[json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "boom"}}})], false),
+    ]);
+    let mut p = OpenAIResponses::new("gpt-x", Some(KEY.into()), &format!("{}/v1", m.base));
+    assert_eq!(run(&mut p).unwrap(), "click 1 2\ndone \"ok\"\n");
+    let r = m.requests.lock().unwrap()[0].clone();
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/v1/responses"));
+    assert_eq!(r.header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    let body = r.json();
+    assert_eq!((body["model"].clone(), body["stream"].clone(), body["store"].clone()), (json!("gpt-x"), json!(true), json!(false)));
+    assert_eq!(body["max_output_tokens"], 600);
+    assert_eq!(body["input"], responses_inputs(&request().messages, &request().images));
+
+    let e = run(&mut p).unwrap_err();
+    assert_eq!(e, "HTTP 401 from 127.0.0.1: Incorrect API key provided: [redacted] (invalid_api_key)");
+    assert!(!e.contains(KEY));
+    assert_eq!(run(&mut p).unwrap_err(), "Responses stream ended prematurely");
+    assert_eq!(run(&mut p).unwrap_err(), "OpenAI Responses: response.failed: boom (server_error)");
+    let mut nokey = OpenAIResponses::new("gpt-x", None, &m.base);
+    assert_eq!(run(&mut nokey).unwrap_err(), "no OpenAI API key (set OPENAI_API_KEY)");
+}
+
+#[test]
+fn chat_completions_for_ollama_openrouter_and_deepseek() {
+    let chunks = |texts: &[&str]| -> Reply {
+        let mut ev: Vec<Value> = texts
+            .iter()
+            .map(|t| json!({"choices": [{"index": 0, "delta": {"content": t}}]}))
+            .collect();
+        ev.push(json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}));
+        sse(&ev, true)
+    };
+    let m = serve(vec![
+        chunks(&["move 3 4", "\nclick 3 4\n"]),
+        chunks(&["wait 100\n"]),
+        chunks(&["done\n"]),
+        sse(&[json!({"error": {"message": "XML syntax error on line 3: unexpected EOF"}})], false),
+    ]);
+    let base = format!("{}/v1", m.base);
+    let mut ollama = ChatCompletions::new("ollama", "qwen3-vl:8b", None, &base, true, "");
+    assert_eq!(ollama.coordinate_space(), "norm1000");
+    assert_eq!(run(&mut ollama).unwrap(), "move 3 4\nclick 3 4\n");
+    let mut openrouter = ChatCompletions::new("openrouter", "google/gemini-2.5-flash", Some(KEY.into()), &base, false, "high");
+    assert_eq!(run(&mut openrouter).unwrap(), "wait 100\n");
+    let mut deepseek = ChatCompletions::new("deepseek", "deepseek-flash", Some(KEY.into()), &base, false, "");
+    assert_eq!(run(&mut deepseek).unwrap(), "done\n");
+    let e = run(&mut ollama).unwrap_err();
+    assert_eq!(e, "ollama error: XML syntax error on line 3: unexpected EOF");
+    assert!(skynet_brain::provider::unreadable_reply(&e));
+
+    let reqs = m.requests.lock().unwrap().clone();
+    assert!(reqs.iter().all(|r| r.path == "/v1/chat/completions"));
+    let (o, or, ds) = (reqs[0].json(), reqs[1].json(), reqs[2].json());
+    assert_eq!(reqs[0].header("authorization"), None);
+    assert_eq!((o["reasoning_effort"].clone(), o["think"].clone()), (json!("none"), json!(false)));
+    assert_eq!(o["messages"], chat_payload("x", &request().messages, &request().images, 600)["messages"]);
+    assert_eq!(reqs[1].header("x-title"), Some("SkyNet"));
+    assert_eq!(or["reasoning"], json!({"enabled": false}));
+    assert_eq!(or["usage"], json!({"include": true}));
+    assert!(or.get("reasoning_effort").is_none(), "OpenRouter never sends the config effort");
+    assert_eq!(ds["thinking"], json!({"type": "disabled"}));
+    let mut missing = ChatCompletions::new("openrouter", "x", None, &base, false, "");
+    assert_eq!(run(&mut missing).unwrap_err(), "no OpenRouter API key (set OPENROUTER_API_KEY)");
+}
+
+#[test]
+fn anthropic_messages_stream() {
+    let m = serve(vec![
+        sse(
+            &[
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 10}}}),
+                json!({"type": "content_block_start", "index": 0}),
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "say \"hi\"\n"}}),
+                json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{"}}),
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "done\n"}}),
+                json!({"type": "message_delta", "usage": {"output_tokens": 4}}),
+                json!({"type": "message_stop"}),
+            ],
+            false,
+        ),
+        sse(&[json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})], false),
+        sse(&[json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}})], false),
+    ]);
+    let mut p = Anthropic::new("test-model", Some(KEY.into()), &format!("{}/v1", m.base));
+    assert_eq!(run(&mut p).unwrap(), "say \"hi\"\ndone\n");
+    let r = m.requests.lock().unwrap()[0].clone();
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.header("x-api-key"), Some(KEY));
+    assert_eq!(r.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(r.json(), anthropic_payload("test-model", &request().messages, &request().images, 600));
+    assert_eq!(run(&mut p).unwrap_err(), "Anthropic error: overloaded_error");
+    assert_eq!(run(&mut p).unwrap_err(), "Anthropic stream ended before message_stop");
+}
+
+#[test]
+fn gemini_stream_and_the_thinking_retry() {
+    let m = serve(vec![
+        error(400, r#"{"error": {"code": 400, "message": "thinking level is not supported", "status": "INVALID_ARGUMENT"}}"#),
+        sse(
+            &[
+                json!({"candidates": [{"content": {"parts": [{"text": "plan", "thought": true}, {"text": "click 500 500\n"}]}}]}),
+                json!({"candidates": [{"content": {"parts": [{"text": "done\n"}]}}], "usageMetadata": {"promptTokenCount": 7}}),
+            ],
+            false,
+        ),
+        sse(&[json!({"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}})], false),
+    ]);
+    let mut p = Gemini::new("models/gemini-3.1-flash-lite", Some(KEY.into()), &format!("{}/v1beta", m.base));
+    assert_eq!(p.name(), "gemini:gemini-3.1-flash-lite");
+    assert_eq!(p.coordinate_space(), "norm1000");
+    assert_eq!(run(&mut p).unwrap(), "click 500 500\ndone\n");
+    assert_eq!(run(&mut p).unwrap_err(), "Gemini error: RESOURCE_EXHAUSTED: quota");
+    let reqs = m.requests.lock().unwrap().clone();
+    assert_eq!(reqs[0].path, "/v1beta/models/gemini-3.1-flash-lite:streamGenerateContent?alt=sse");
+    assert_eq!(reqs[0].header("x-goog-api-key"), Some(KEY));
+    assert_eq!(reqs[0].json()["generationConfig"]["thinkingConfig"], json!({"thinkingLevel": "minimal"}));
+    assert!(reqs[1].json()["generationConfig"].get("thinkingConfig").is_none(), "retried without thinking");
+    assert!(reqs[2].json()["generationConfig"].get("thinkingConfig").is_none(), "and kept it off");
+    assert_eq!(reqs[1].json()["systemInstruction"], json!({"parts": [{"text": "SYS"}]}));
+}
+
+#[test]
+fn structured_decisions_from_any_provider() {
+    let answer = |text: &str| sse(&[json!({"choices": [{"delta": {"content": text}}]})], true);
+    let m = serve(vec![
+        answer("```json\n{\"answers\": [{\"name\": \"risk\", \"type\": \"score\", \"score\": 3}, {\"name\": \"step_done\", \"type\": \"predicate\", \"probability\": 0.8}]}\n```"),
+        answer("I think it is fine."),
+        answer("{\"answers\": [{\"name\": \"risk\", \"type\": \"score\", \"score\": 9}]}"),
+    ]);
+    let p = ChatCompletions::new("ollama", "qwen3-vl:8b", None, &format!("{}/v1", m.base), true, "");
+    let mut d = StructuredDecider::new(Box::new(p));
+    assert_eq!(d.name(), "structured:ollama:qwen3-vl:8b");
+    let qs = [risk(5), step_done()];
+    let a = d.decide(&qs, "Proposed action: click 1 2", &[image()], None).unwrap();
+    assert_eq!((a[0].score, a[1].probability), (Some(3.0), Some(0.8)));
+    assert!(matches!(d.decide(&qs, "x", &[], None), Err(skynet_brain::decider::DecideError::Malformed(_))));
+    assert!(matches!(d.decide(&[risk(5)], "x", &[], None), Err(skynet_brain::decider::DecideError::Malformed(_))));
+    let r = m.requests.lock().unwrap()[0].json();
+    assert_eq!(r["messages"][0]["content"], skynet_brain::decide_text::STRUCTURED_PROMPT);
+    assert_eq!(r["max_tokens"], 800);
+    // The user message is Python's json.dumps of the same questions.
+    let qs3 = [risk(5), step_done(), target(vec!["Send".into(), "Cancel".into()])];
+    assert_eq!(
+        structured_payload(&qs3, "Proposed action: click 1 2\nTask: envoyer \u{e0} Ana"),
+        fixtures()["structured_payload"].as_str().unwrap()
+    );
+}

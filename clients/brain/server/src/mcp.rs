@@ -1,0 +1,415 @@
+//! `skynet-brain mcp [--http 127.0.0.1:8766]` (`mcp/__init__.py`): the
+//! brain's tools for MCP clients, over stdio (one JSON-RPC message per
+//! line) or Streamable HTTP on 127.0.0.1 (stateless, POST /mcp, JSON
+//! replies) behind a bearer token from SKYNET_MCP_TOKEN.
+//!
+//! Each tool is one control request to the running brain (`control.rs`);
+//! with no brain, or no app connected to it, a local session answers
+//! (dry-run, and no screen frames: this brain does not capture the screen
+//! itself).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::Config;
+use crate::session::{Hub, Session};
+
+pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const MCP_PATH: &str = "/mcp";
+const MODES: [&str; 4] = ["dry-run", "background", "drive", "guide"];
+
+/// Forwards tool calls to the brain, else to a local session.
+pub struct Bridge {
+    cfg: Config,
+    port: u16,
+    local: Mutex<Option<Arc<Session>>>,
+}
+
+impl Bridge {
+    pub fn new(cfg: Config) -> Bridge {
+        let port = std::env::var("SKYNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::DEFAULT_PORT);
+        Bridge { cfg, port, local: Mutex::new(None) }
+    }
+
+    pub fn call(&self, op: &str, args: Map<String, Value>) -> Result<Value, String> {
+        let path = crate::control::endpoint_path(self.port);
+        if let Some(Value::Object(mut r)) = crate::control::request(&path, op, &args) {
+            // An endpoint file from an older run answers "unauthorized": use the local session.
+            if r.get("error").and_then(Value::as_str) != Some("unauthorized") {
+                if let Some(e) = r.remove("error") {
+                    return Err(e.as_str().map_or_else(|| e.to_string(), str::to_string));
+                }
+                if let Some(v) = r.remove("value") {
+                    self.local.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    return Ok(v);
+                }
+            }
+        }
+        let session = {
+            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            local
+                .get_or_insert_with(|| {
+                    // Events go nowhere: there is no app to show them.
+                    let (tx, _rx) = channel();
+                    Session::new(self.cfg.clone(), Arc::new(Hub::default()), tx)
+                })
+                .clone()
+        };
+        session.call(op, &args)
+    }
+}
+
+fn mode_schema() -> Value {
+    json!({"anyOf": [{"enum": MODES, "type": "string"}, {"type": "null"}], "default": null})
+}
+
+fn schema(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required})
+}
+
+/// The tools: name, description, input schema.
+pub fn tools() -> Vec<Value> {
+    let t = |name: &str, description: &str, input: Value| json!({"name": name, "description": description, "inputSchema": input});
+    let opt_str = json!({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null});
+    vec![
+        t("skynet_observe", "Return the latest JPEG, frame sequence, mode, label and task states.", schema(json!({}), &[])),
+        t(
+            "skynet_run_task",
+            "Start a task in `mode`, or in the app's current mode (Background by default; dry-run without the app). \
+             Poll skynet_task_status with task_id. Drive needs explicit app consent.",
+            schema(
+                json!({"text": {"type": "string"}, "mode": mode_schema(), "provider": opt_str, "decider": opt_str}),
+                &["text"],
+            ),
+        ),
+        t(
+            "skynet_task_status",
+            "Look up one task by numeric ID, including notes and completion state. An ID from before the app \
+             reconnected is an unknown task, never another one.",
+            schema(json!({"id": {"type": "integer"}}), &["id"]),
+        ),
+        t("skynet_tasks", "List this session's active, queued, done and stopped tasks.", schema(json!({}), &[])),
+        t(
+            "skynet_act",
+            "Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.",
+            schema(json!({"lines": {"type": "array", "items": {"type": "string"}}}), &["lines"]),
+        ),
+        t(
+            "skynet_point",
+            "Hand one short mouse step, e.g. 'Click the \"Apply\" button', to the pointer lane (Dexter). Its clicks, \
+             moves and scrolls run through safety in the current mode. Needs SKYNET_POINTER and a client capturing \
+             one target app.",
+            schema(json!({"instruction": {"type": "string"}}), &["instruction"]),
+        ),
+        t(
+            "skynet_decide",
+            "Ask predicate, choice (options) or score (levels) questions about the screen without acting.",
+            schema(
+                json!({"questions": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "kind": {"enum": ["predicate", "choice", "score"], "type": "string"},
+                        "instructions": {"type": "string"},
+                        "options": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null},
+                        "levels": {"anyOf": [{"type": "integer", "minimum": 2, "maximum": 10}, {"type": "null"}], "default": null},
+                    },
+                    "required": ["name", "kind", "instructions"],
+                }}}),
+                &["questions"],
+            ),
+        ),
+        t("skynet_stop", "Cancel the current task and pending commands. A fresh frame is required to resume.", schema(json!({}), &[])),
+        t(
+            "skynet_set_mode",
+            "Select a supported input mode while idle. Only the app can grant drive consent.",
+            schema(json!({"mode": {"enum": MODES, "type": "string"}}), &["mode"]),
+        ),
+    ]
+}
+
+fn text(t: String) -> Value {
+    json!({"type": "text", "text": t})
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+/// A tool's value as MCP content: a dict as one JSON text (and structured
+/// content), a list as one text per item (structured under `result`).
+fn content(v: Value) -> Value {
+    match v {
+        Value::Array(items) => {
+            let parts: Vec<Value> =
+                items.iter().map(|i| text(i.as_str().map_or_else(|| pretty(i), str::to_string))).collect();
+            json!({"content": parts, "structuredContent": {"result": items}, "isError": false})
+        }
+        other => json!({"content": [text(pretty(&other))], "structuredContent": other, "isError": false}),
+    }
+}
+
+fn tool_error(msg: &str) -> Value {
+    json!({"content": [text(msg.to_string())], "isError": true})
+}
+
+/// Run one tool. Arguments are checked against the schema's required keys
+/// and types; the brain checks everything else.
+pub fn call_tool(bridge: &Bridge, name: &str, args: &Map<String, Value>) -> Value {
+    let known = tools().into_iter().find(|t| t["name"] == name);
+    let Some(tool) = known else { return tool_error(&format!("Unknown tool: {name}")) };
+    let props = tool["inputSchema"]["properties"].as_object().cloned().unwrap_or_default();
+    for k in args.keys() {
+        if !props.contains_key(k) {
+            return tool_error(&format!("Error executing tool {name}: unexpected argument {k}"));
+        }
+    }
+    for r in tool["inputSchema"]["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !args.contains_key(r) {
+            return tool_error(&format!("Error executing tool {name}: missing argument {r}"));
+        }
+    }
+    let pick = |keys: &[&str]| -> Map<String, Value> {
+        keys.iter().filter_map(|k| args.get(*k).map(|v| (k.to_string(), v.clone()))).collect()
+    };
+    let result = match name {
+        "skynet_observe" => bridge.call("observe", Map::new()).map(|mut data| {
+            let jpeg = data.as_object_mut().and_then(|m| m.remove("jpeg")).unwrap_or_default();
+            return_observe(data, jpeg)
+        }),
+        "skynet_run_task" => bridge.call("run_task", pick(&["text", "mode", "provider", "decider"])).map(content),
+        "skynet_task_status" => bridge.call("task_status", pick(&["id"])).map(content),
+        "skynet_tasks" => bridge.call("tasks", Map::new()).map(content),
+        "skynet_act" => bridge.call("act", pick(&["lines"])).map(content),
+        "skynet_point" => match args.get("instruction").and_then(Value::as_str) {
+            Some(i) => {
+                let quoted = i.replace('\\', "\\\\").replace('"', "\\\"");
+                let mut a = Map::new();
+                a.insert("lines".into(), json!([format!("point \"{quoted}\"")]));
+                bridge.call("act", a).map(content)
+            }
+            None => Err("instruction must be a string".into()),
+        },
+        "skynet_decide" => bridge.call("decide", pick(&["questions"])).map(content),
+        "skynet_stop" => bridge.call("stop", Map::new()).map(content),
+        _ => bridge.call("set_mode", pick(&["mode"])).map(content),
+    };
+    result.unwrap_or_else(|e| tool_error(&format!("Error executing tool {name}: {e}")))
+}
+
+fn return_observe(data: Value, jpeg: Value) -> Value {
+    json!({"content": [
+        text(data.to_string()),
+        {"type": "image", "data": jpeg, "mimeType": "image/jpeg"},
+    ], "isError": false})
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// One JSON-RPC message; None for a notification (no reply).
+pub fn handle(bridge: &Bridge, msg: &Value) -> Option<Value> {
+    let Some(obj) = msg.as_object() else { return Some(rpc_error(Value::Null, -32600, "Invalid Request")) };
+    let method = obj.get("method").and_then(Value::as_str);
+    let id = obj.get("id").cloned();
+    let (Some(method), Some(id)) = (method, id) else {
+        return None; // a notification, or a response to us: nothing to say
+    };
+    let params = obj.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    let result = match method {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
+            let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
+            json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": false}},
+                   "serverInfo": {"name": "skynet", "version": env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(rpc_error(id, -32602, "Invalid params: name"));
+            };
+            let args = params.get("arguments").and_then(Value::as_object).cloned().unwrap_or_default();
+            call_tool(bridge, name, &args)
+        }
+        _ => return Some(rpc_error(id, -32601, &format!("Method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// A message or a batch; None when nothing needs a reply.
+pub fn handle_text(bridge: &Bridge, body: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(body) {
+        Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+        Ok(Value::Array(batch)) => {
+            let replies: Vec<Value> = batch.iter().filter_map(|m| handle(bridge, m)).collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        Ok(msg) => handle(bridge, &msg),
+    }
+}
+
+/// stdio: one message per line in, one per line out, until stdin closes.
+pub fn serve_stdio(cfg: Config) {
+    let bridge = Bridge::new(cfg);
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle_text(&bridge, &line) {
+            let _ = writeln!(out, "{reply}");
+            let _ = out.flush();
+        }
+    }
+}
+
+/// SKYNET_MCP_TOKEN: 32+ printable ASCII characters, no spaces.
+pub fn token_from_env() -> Result<String, String> {
+    let token = std::env::var("SKYNET_MCP_TOKEN").unwrap_or_default();
+    if token.len() < 32 || !token.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("Set SKYNET_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)".into());
+    }
+    Ok(token)
+}
+
+/// `--http HOST:PORT`: only 127.0.0.1.
+pub fn bind_http(addr: &str) -> Result<TcpListener, String> {
+    let (host, port) = addr.rsplit_once(':').ok_or("--http needs 127.0.0.1:PORT")?;
+    if host != "127.0.0.1" {
+        return Err("MCP HTTP requires 127.0.0.1".into());
+    }
+    let port: u16 = port.parse().map_err(|_| "--http needs 127.0.0.1:PORT")?;
+    TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))
+}
+
+/// Streamable HTTP, stateless: each POST carries its own messages.
+pub fn serve_http(listener: TcpListener, cfg: Config, token: String) {
+    let bridge = Arc::new(Bridge::new(cfg));
+    let expected = Arc::new(format!("Bearer {token}"));
+    for stream in listener.incoming().flatten() {
+        if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            continue;
+        }
+        let (bridge, expected) = (bridge.clone(), expected.clone());
+        let _ = std::thread::Builder::new().name("skynet-mcp-http".into()).spawn(move || http_request(stream, &bridge, &expected));
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, &str)], body: &str) {
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let Ok(read) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(read);
+    let mut request_line = String::new();
+    if reader.by_ref().take(8192).read_line(&mut request_line).is_err() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let (method, target) = (parts.next().unwrap_or_default().to_string(), parts.next().unwrap_or_default().to_string());
+    let mut headers: Vec<(String, String)> = vec![];
+    let mut total = 0;
+    loop {
+        let mut h = String::new();
+        match reader.by_ref().take(8192).read_line(&mut h) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => total += n,
+        }
+        if total > 64 << 10 {
+            return respond(&mut stream, "431 Request Header Fields Too Large", &[], "");
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let values = |name: &str| headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+    let auth = values("authorization");
+    if auth.len() != 1 || !crate::control::same(auth[0].as_bytes(), expected.as_bytes()) {
+        return respond(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", "Bearer")], "");
+    }
+    let path = target.split('?').next().unwrap_or_default();
+    if path.trim_end_matches('/') != MCP_PATH {
+        return respond(&mut stream, "404 Not Found", &[], "");
+    }
+    if method != "POST" {
+        return respond(&mut stream, "405 Method Not Allowed", &[("Allow", "POST")], "");
+    }
+    let length: usize = values("content-length").first().and_then(|l| l.parse().ok()).unwrap_or(0);
+    if length > 16 << 20 {
+        return respond(&mut stream, "413 Payload Too Large", &[], "");
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    match handle_text(bridge, &String::from_utf8_lossy(&body)) {
+        Some(reply) => respond(&mut stream, "200 OK", &[("Content-Type", "application/json")], &reply.to_string()),
+        None => respond(&mut stream, "202 Accepted", &[], ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bridge() -> Bridge {
+        // A port no brain uses: every call goes to the local session.
+        Bridge { cfg: Config::default(), port: 1, local: Mutex::new(None) }
+    }
+
+    #[test]
+    fn initialize_list_and_call() {
+        let b = bridge();
+        let init = handle(&b, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}))
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["serverInfo"]["name"], "skynet");
+        assert!(handle(&b, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        let list = handle(&b, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["skynet_observe", "skynet_run_task", "skynet_task_status", "skynet_tasks", "skynet_act",
+                           "skynet_point", "skynet_decide", "skynet_stop", "skynet_set_mode"]);
+        let tasks = call_tool(&b, "skynet_tasks", &Map::new());
+        assert_eq!(tasks["structuredContent"], json!({"result": []}));
+        let stop = call_tool(&b, "skynet_stop", &Map::new());
+        assert_eq!(stop["structuredContent"], json!({"stopped": true}));
+        let bad = call_tool(&b, "skynet_set_mode", json!({"mode": "drive"}).as_object().unwrap());
+        assert_eq!(bad["isError"], true);
+        assert!(bad["content"][0]["text"].as_str().unwrap().ends_with("mode unavailable on this client"));
+        let unknown = call_tool(&b, "skynet_task_status", json!({"id": 99}).as_object().unwrap());
+        assert!(unknown["content"][0]["text"].as_str().unwrap().contains("unknown task"));
+        let missing = call_tool(&b, "skynet_act", &Map::new());
+        assert!(missing["content"][0]["text"].as_str().unwrap().contains("missing argument lines"));
+        assert_eq!(handle_text(&b, "{nope").unwrap()["error"]["code"], -32700);
+        assert_eq!(handle(&b, &json!({"jsonrpc": "2.0", "id": 3, "method": "x"})).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn http_only_on_loopback_with_a_real_token() {
+        assert!(bind_http("0.0.0.0:8766").unwrap_err().contains("127.0.0.1"));
+        assert!(bind_http("localhost:8766").is_err());
+    }
+}

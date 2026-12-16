@@ -1,0 +1,62 @@
+[package]
+name = "skynet-brain"
+description = "SkyNet brain in Rust: the loopback WebSocket session server (protocol v1) with the scripted fake planner, every line through the Rust safety gate and line grammar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "skynet-brain"
+path = "src/main.rs"
+
+[features]
+default = ["tls"]
+# HTTPS model, decider and speech calls (ureq + rustls on ring). Without it
+# only plain http:// on loopback works (local model servers, the tests).
+tls = ["dep:ureq", "dep:rustls", "dep:webpki-roots"]
+# On-device speech (Parakeet, Canary, Whisper) through ONNX Runtime. Off by
+# default: ort's prebuilt runtime links with the MSVC toolchain only.
+onnx = ["dep:ort"]
+
+# Workspace dependencies are pinned in clients/Cargo.toml; the two TLS
+# crates below are pinned here, exactly, with their reasons.
+[dependencies]
+# HTTPS calls (approved by the user 2026-12-16): a small blocking client, no
+# async runtime. No default features: its default TLS provider is aws-lc-rs,
+# which needs cmake and NASM; rustls on ring is supplied below. Root
+# certificates come from webpki-roots (Mozilla's list) via
+# rustls-webpki-roots.
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+# TLS for ureq with ring as the crypto provider: builds with the GNU
+# toolchain's C compiler, no cmake or NASM.
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+# Mozilla's root certificates, the same set ureq uses (already in Cargo.lock
+# through ureq): named directly so Live mode's wss:// sockets (rustls under
+# tungstenite) trust the same roots as the HTTPS calls.
+webpki-roots = { version = "=1.0.12", optional = true }
+# ONNX Runtime for the on-device speech models (approved by the user
+# 2026-12-16): the session API only; the features and decoders are ours.
+# Its build downloads the prebuilt runtime (download-binaries).
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"], optional = true }
+# The wire contract: client event decoding and brain envelopes.
+skynet-protocol.workspace = true
+# The safety gate's deny and key-combination rules.
+skynet-gate.workspace = true
+# The command line grammar, key names and element tables.
+skynet-lines.workspace = true
+# Python's str semantics for the instant-command grammar.
+skynet-pycompat.workspace = true
+# JSON payloads.
+serde_json.workspace = true
+# The WebSocket server handshake and frames (plain ws:// on loopback).
+tungstenite.workspace = true
+# The instant-command grammar (linear-time patterns).
+regex.workspace = true
+# The name floor's word lists, which use one look-ahead.
+fancy-regex.workspace = true
+
+[dev-dependencies]
+# The parity tests run the real Rust client (fake OS backends) against this brain.
+skynet-client-core.workspace = true
