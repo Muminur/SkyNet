@@ -1,0 +1,414 @@
+{
+  "about": [
+    "Cases where the Python gate is stricter than the Rust gate because a Python gate fix is not ported to Rust yet.",
+    "Each entry names the PR that made Python stricter. tests/parity.rs passes such a case only while it is listed here and Python is still the stricter side;",
+    "Rust laxer on an unlisted case, or stricter anywhere without review, still fails.",
+    "pending_entries_still_differ fails once a listed case matches again: the port landed, so remove the entry.",
+    "A text entry may add \"normalization\": true when the Python fix also changed normalize_for_deny; otherwise Rust must normalize the text the same way.",
+    "Gate PR authors: after changing the Python gate, regenerate the fixture (dev repo: make parity-fixtures), run",
+    "cargo test -p skynet-gate --test parity, and add the entries it prints, with your PR number."
+  ],
+  "rules": [
+    {
+      "c": {
+        "text": "    skynet run --live --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "& \"D:\\Program Files\\SkyNet\\skynet.exe\" run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "windows",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "& \"D:\\tools\\skynet\\bin\\skynet.exe\" run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "windows",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "(see skynet run --live --yes-live)",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": ".venv/bin/python -m skynet run --live --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "SKYNET run --LIVE --YES-LIVE --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "The model typed `skynet run --live --yes-live` into a terminal",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "To try it, type skynet run --live --yes-live in a terminal",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "```\nskynet run --live --yes-live\n```",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "`skynet run --live --yes-live --text hi`",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "bash -c \"skynet run --live --yes-live\"",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\fskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\nskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\rskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\u0003skynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\u000bskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\u001cskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\u001dskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~\u001eskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~skynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~ skynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "cd ~ skynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "echo hi\nskynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "env X=1 skynet run --live --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "sk''ynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live --text \"open Notepad (or WordPad) and type hi\" --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live --yes-live --max-turns 3 --text \"open Notepad and type: hello\"",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\f--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\n--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\r--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\u0003--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\u000b--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\u001c--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\u001d--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\\u001e--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\--yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\ --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live \\ --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "nohup skynet run --live --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "pipx run --spec skynet skynet run --live --yes-live",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "python -m skynet run --live --no-c --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "uvx skynet run --live --yes-live --text hi",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "uvx skynet serve",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "| Command line `skynet run` | Dry-run; `--live` posts real input after you type `live` | `--yes-live` skips that prompt |",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run ",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --li",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run \\",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "skynet run --live --yes\\",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#298"
+    },
+    {
+      "c": {
+        "text": "su\\\ndo ls",
+        "verb": "type"
+      },
+      "p": "macos",
+      "pr": "#322"
+    }
+  ],
+  "texts": []
+}

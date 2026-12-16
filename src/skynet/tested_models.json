@@ -1,0 +1,8 @@
+{
+  "about": "Models that passed the SkyNet benchmark (item 395). skynet models marks them 'tested with SkyNet'. Add an id only after it passes the benchmark.",
+  "updated": "2026-12-15",
+  "models": {
+    "openrouter": [],
+    "vercel": []
+  }
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SkyNet
+Comment=Open-source computer-use agent: full screen by default, Private mode for one app
+Exec=skynet
+Icon=skynet
+Terminal=true
+Categories=Utility;
