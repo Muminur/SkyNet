@@ -27,6 +27,18 @@ pub fn apply(key: &dyn RunKey, enabled: bool, exe: &std::path::Path) -> Result<(
     }
 }
 
+/// `skynet --remove-login-item`: what the uninstaller runs (once, before it
+/// removes the files) so Windows does not start a program that is gone.
+pub const REMOVE_FLAG: &str = "--remove-login-item";
+
+/// Remove the Run value, if there is one. Nothing else is touched.
+pub fn remove(key: &dyn RunKey) -> Result<(), String> {
+    match key.get()? {
+        Some(_) => key.delete(),
+        None => Ok(()),
+    }
+}
+
 #[cfg(windows)]
 pub use win::Registry;
 
@@ -128,6 +140,16 @@ mod tests {
         apply(&k, true, exe).unwrap();
         assert_eq!(*k.1.borrow(), 1, "already right: not written again");
         apply(&k, false, exe).unwrap();
+        assert!(k.0.borrow().is_none());
+    }
+
+    #[test]
+    fn the_uninstaller_removes_it() {
+        let k = Fake::default();
+        remove(&k).unwrap();
+        assert!(k.0.borrow().is_none(), "none there: nothing to do");
+        apply(&k, true, std::path::Path::new(r"C:\Users\u\AppData\Local\Programs\SkyNet\skynet.exe")).unwrap();
+        remove(&k).unwrap();
         assert!(k.0.borrow().is_none());
     }
 }
