@@ -1230,3 +1230,85 @@ fn private_mode_follows_the_app_or_keeps_to_the_chosen_monitor() {
     assert!(c.capture_once().unwrap());
     assert_eq!(frame_meta(&mut brain)["display"], json!(2));
 }
+
+#[test]
+fn a_message_the_client_cannot_read_does_not_end_the_session() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    // An event this client does not know, and a known one with bad data.
+    brain.say("speech.model.progress", json!({"percent": 40}));
+    assert_eq!(c.pump(T), Ok(None));
+    brain.say("error", json!({"message": "no code"}));
+    assert_eq!(c.pump(T), Ok(None));
+    brain.0.send_text("not json".into()).unwrap();
+    assert_eq!(c.pump(T), Ok(None));
+    assert_eq!(c.log.iter().filter(|l| l.starts_with("skipped: ")).count(), 3, "{:?}", c.log);
+    // The brain's own error (nothing heard) is shown, and the session goes on.
+    brain.say("error", json!({"code": "audio", "message": "No speech heard"}));
+    assert!(matches!(c.pump(T), Ok(Some(BrainEvent::Error(e))) if e.message == "No speech heard"));
+    c.send_text("open notepad").unwrap();
+    assert_eq!(brain.expect("input.text.append")["text"], "open notepad");
+}
+
+#[test]
+fn a_confirmation_carries_the_gates_reason() {
+    use std::sync::{Arc, Mutex};
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let asked: Arc<Mutex<Vec<ConfirmRequest>>> = Arc::default();
+    let a2 = asked.clone();
+    c.set_confirmer(Box::new(move |r| {
+        a2.lock().unwrap().push(r.clone());
+        true
+    }));
+    brain.say("computer.safety.finished", json!({"cmd_id": "c_1", "outcome": "allow", "reason": ""}));
+    c.pump(T).unwrap();
+    let verdict = json!({"cmd_id": "c_2", "outcome": "confirm", "reason": "sends: control+enter"});
+    brain.say("computer.safety.finished", verdict);
+    c.pump(T).unwrap();
+    let req = json!({"confirm_id": "k", "cmd_id": "c_2", "summary": "press control+enter", "countdown_s": 60});
+    brain.say("confirm.request", req);
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    // A request for a command with no verdict seen: no reason.
+    brain.say("confirm.request", json!({"confirm_id": "k2", "cmd_id": "c_9", "summary": "click 1 1", "countdown_s": 60}));
+    c.pump(T).unwrap();
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0].reason.as_deref(), Some("sends: control+enter"));
+    assert_eq!(asked[1].reason, None);
+}
+
+/// A 2x2 RGB PNG from Python's zlib (row 2 with the Up filter).
+const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR42mP4z8DA8J+BCUj8//8fAB/8Bf3VYIUKAAAAAElFTkSuQmCC";
+
+#[test]
+fn copy_puts_the_brains_picture_on_the_clipboard() {
+    let copy = |mode: Mode, image: Value| {
+        let (mut c, mut brain, _) = session(mode, mode == Mode::Background);
+        let clip = fakes::FakeClipboard::default();
+        c.set_clipboard(Box::new(clip.clone()));
+        let cmd = json!([{"cmd_id": "c1", "line": "copy 10 20 2 2", "frame_seq": 1, "image": image}]);
+        (command(&mut brain, &mut c, cmd)[0].clone(), clip)
+    };
+    let image = json!({"png": PICTURE, "width": 2, "height": 2});
+    // Background: the PNG as it came, and the same pixels as a bitmap.
+    let (r, clip) = copy(Mode::Background, image.clone());
+    assert_eq!((r["ok"].clone(), r["observed"]["via"].clone()), (json!(true), json!("clipboard")), "{r}");
+    assert_eq!(r["observed"]["copied"], "picture");
+    let pictures = clip.pictures.borrow();
+    let (png, dib) = &pictures[0];
+    assert_eq!(png[..4], [0x89, b'P', b'N', b'G']);
+    assert_eq!(dib.len(), 124 + 2 * 2 * 4);
+    assert_eq!(&dib[124..128], &[255, 0, 255, 255], "bottom row first, BGRA");
+    // Dry-run: acknowledged, the clipboard untouched.
+    let (r, clip) = copy(Mode::DryRun, image.clone());
+    assert_eq!((r["ok"].clone(), r["observed"]["via"].clone()), (json!(true), json!("dry-run")), "{r}");
+    assert!(clip.pictures.borrow().is_empty());
+    // Guide never acts; a copy without its picture fails, as does a damaged one.
+    let (r, _) = copy(Mode::Guide, image);
+    assert_eq!(r["ok"], json!(false));
+    let (r, _) = copy(Mode::Background, Value::Null);
+    assert_eq!(r["error"], json!("bad_command: copy came without a picture"));
+    let (r, clip) = copy(Mode::Background, json!({"png": "aGVsbG8="}));
+    assert!(r["error"].as_str().unwrap().starts_with("bad_command: the picture"), "{r}");
+    assert!(clip.pictures.borrow().is_empty());
+}
