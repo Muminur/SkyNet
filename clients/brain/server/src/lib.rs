@@ -21,6 +21,7 @@ pub mod catalog;
 pub mod chatgpt;
 pub mod cli;
 pub mod clock;
+pub mod codex_trust;
 pub mod config;
 pub mod control;
 #[rustfmt::skip]

@@ -178,6 +178,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
 | `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini) |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
+| `codex_trust.rs` | none (the Windows trust rule for the Codex CLI; Python trusts no Codex on Windows) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
 | `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, openai_decisions, jev, nemotron, fake) |
 | `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, fast path, ordered verdict, typed line), `decide/local.py` word lists; rules (deny, agent, keys) from `skynet-gate` |
@@ -230,6 +231,10 @@ All offline; every URL is http://127.0.0.1.
   Codex (tool calls, other tools and approvals refused, interrupts, retries,
   timeouts, the MCP proof) and against a child process (the test binary
   re-run as a Codex stand-in that checks the lockdown on the wire).
+- `tests/codex_trust.rs`: the Windows trust rule on a descriptor model
+  (user folder, Program Files, the drive root, writers anywhere on the
+  path, unreadable lists, NULL DACLs, deny, inherited and inherit-only
+  entries, npm shims); a real-machine read is `#[ignore]`d.
 - `tests/deciders.rs`: Jev (direct, with frames as assets, and through
   OpenRouter with inline images) and Nemotron (text only; bad replies fail
   closed) against a mock server; System One questions and answers against
@@ -289,11 +294,21 @@ All offline; every URL is http://127.0.0.1.
   check that an opened app is in front (`_app_check`) is ported.
 - Deciders: Rust deciders take no `state` (MCP's), so System One's
   `context` is always `{}`.
-- ChatGPT plan (`chatgpt:`): as in Python, a Codex CLI is trusted only
-  through POSIX owners and mode bits, so on Windows none is (the provider
-  and doctor say file ownership checks are unavailable; choose another
-  provider). The app-server child is not killed at exit as Python's atexit
-  does; it ends when its stdin closes with the brain.
+- ChatGPT plan (`chatgpt:`): on macOS and Linux a Codex CLI is trusted
+  through POSIX owners and mode bits, as in Python. On Windows, where
+  Python trusts none, the brain has its own rule (`codex_trust.rs`):
+  `codex.exe` and every folder up to the drive root must be owned by, and
+  writable only by, the user, SYSTEM, Administrators or TrustedInstaller
+  (any write right for Users, Authenticated Users, Everyone or anyone else
+  refuses; so do an unreadable access list, a NULL DACL and entry types the
+  check does not know; deny entries are never credited). The one exception
+  is Windows' default "Authenticated Users may create folders" on the drive
+  root itself. An npm `codex.cmd` / `codex.ps1` shim is read, never run, and
+  stands for the native `codex.exe` under its `@openai/codex` package's
+  `vendor` folder, which is what is checked and started (never through
+  `cmd.exe`). Doctor says why a Codex it found is not trusted. The
+  app-server child is not killed at exit as Python's atexit does; it ends
+  when its stdin closes with the brain.
 - The pointer lane (`point.rs`, `point "..."` and MCP's `skynet_point`):
   dexter-server protocol 106 with this brain's own msgpack codec, Lane and
   gestures as Python's, frames cropped to the server's view with the
