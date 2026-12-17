@@ -70,6 +70,8 @@ pub enum Event {
     Live { on: bool, error: Option<String> },
     /// What was heard (`user`) or said (`agent`) in Live mode.
     Transcript { role: String, text: String, last: bool },
+    /// Stop or Esc twice: whatever SkyNet is saying stops too.
+    Stopped,
 }
 
 /// What a connection needs: the transport, the OS backends, the user-input
@@ -131,14 +133,15 @@ pub fn run<T: Transport>(
                 }
             },
             Some(Cmd::Audio(pcm)) => {
-                if let Some(c) = client.as_mut()
-                    && let Err(e) = c.send_audio(&pcm)
-                {
-                    notify(Event::Error(e));
+                // A failed chunk is not reported 25 times a second: a broken
+                // connection shows up on the next pump.
+                if let Some(c) = client.as_mut() {
+                    let _ = c.send_audio(&pcm);
                 }
             }
-            Some(Cmd::AudioEnd) => {
-                if let Some(c) = client.as_mut() {
+            Some(Cmd::AudioEnd) => match client.as_mut() {
+                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                Some(c) => {
                     // The frame the brain plans on comes before the words.
                     let sent = c.capture_once().and_then(|_| c.audio_end());
                     match sent {
@@ -149,7 +152,7 @@ pub fn run<T: Transport>(
                         Err(e) => notify(Event::Error(e)),
                     }
                 }
-            }
+            },
             Some(Cmd::Live { on, speak }) => match client.as_mut() {
                 None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
                 Some(c) => {
@@ -166,6 +169,7 @@ pub fn run<T: Transport>(
             },
             Some(Cmd::Stop) => {
                 pill.dismiss();
+                notify(Event::Stopped);
                 if let Some(c) = client.as_mut()
                     && let Err(e) = c.cancel()
                 {
@@ -183,7 +187,11 @@ pub fn run<T: Transport>(
             Ok(Some(ev)) => match ev {
                 BrainEvent::Label(l) => notify(Event::Label(l.label)),
                 BrainEvent::Say(s) => notify(Event::Said(s.text)),
-                BrainEvent::Error(e) => notify(Event::Error(e.message)),
+                BrainEvent::Error(e) => {
+                    // Nothing heard, nothing to do: frames stop with the request.
+                    busy = tasks.values().any(|r| r.state == "active");
+                    notify(Event::Error(e.message))
+                }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
                         serde_json::Value::String(s) => s.clone(),
@@ -223,6 +231,7 @@ pub fn run<T: Transport>(
         }
         if c.stopped() {
             // Esc twice ends this session for good: start a fresh one.
+            notify(Event::Stopped);
             notify(Event::Label("Stopped".into()));
             client = None;
             busy = false;
@@ -356,6 +365,7 @@ mod tests {
 
         tx.send(Cmd::Stop).unwrap();
         let nack = recv(&mut brain, "computer.input.nack");
+        assert!(seen.lock().unwrap().contains(&Event::Stopped), "Stop hushes SkyNet's voice");
         assert_eq!(nack["data"]["scope"], "user-input");
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
@@ -363,6 +373,79 @@ mod tests {
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    #[test]
+    fn push_to_talk_reaches_the_brain() {
+        use skynet_client_core::media::{self, MediaKind};
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Audio(vec![1, 0, 2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        // The audio, a frame to plan on, then the end of the request.
+        let (mut audio, mut order) = (vec![], vec![]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !order.contains(&"input.audio.end".to_string()) {
+            match brain.recv(Duration::from_millis(50)) {
+                Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) => {
+                    let (kind, _, _, pcm) = media::decode(&b).unwrap();
+                    if kind == MediaKind::AudioIn {
+                        audio.extend_from_slice(pcm);
+                        order.push("audio".into());
+                    } else {
+                        order.push("frame".into());
+                    }
+                }
+                Ok(Some(skynet_client_core::transport::Incoming::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    order.push(v["type"].as_str().unwrap_or_default().to_string());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(audio, vec![1, 0, 2, 0]);
+        let at = |k: &str| order.iter().position(|o| o == k);
+        assert!(at("audio") < at("input.audio.end"), "{order:?}");
+        assert_eq!(order.last().map(String::as_str), Some("input.audio.end"), "{order:?}");
+        // The brain's voice comes back as sound to play.
+        brain.send_binary(media::encode(MediaKind::VoiceOut, 1.0, 1, &[5, 0])).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])));
+    }
+
+    #[test]
+    fn talking_without_a_brain_says_so() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one note, not one per chunk: {seen:?}");
+        assert!(matches!(&seen[0], Event::Error(m) if m.contains("not connected")));
     }
 
     #[test]
