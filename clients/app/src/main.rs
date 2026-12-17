@@ -34,7 +34,7 @@ mod app {
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
-    use skynet_app::{Settings, disclosure, drive, live, login, paths, voice};
+    use skynet_app::{Settings, disclosure, drive, live, login, paths, speech_model, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
     };
@@ -657,6 +657,86 @@ mod app {
         p.set_transcript(ModelRc::new(VecModel::from(rows)));
     }
 
+    /// Settings > Voice's line and button for the speech to text picked now.
+    fn show_speech(w: &SettingsWindow, d: &speech_model::Downloads) {
+        let stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+        w.set_stt_status(speech_model::status_text(&stt, d).unwrap_or_default().into());
+        w.set_stt_action(speech_model::button_text(&stt, d).into());
+    }
+
+    /// The download, shared with the installer's thread.
+    #[derive(Clone)]
+    struct Speech {
+        downloads: Arc<Mutex<speech_model::Downloads>>,
+        job: Arc<Mutex<Option<speech_model::Job>>>,
+        settings: slint::Weak<SettingsWindow>,
+        popover: slint::Weak<Popover>,
+    }
+
+    impl Speech {
+        /// Settings > Voice as the download stands (from any thread).
+        fn redraw(&self) {
+            let me = self.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = me.settings.upgrade() {
+                    show_speech(&w, &lock(&me.downloads));
+                }
+            });
+        }
+
+        /// Download `spec` with the brain's own installer, off the UI thread.
+        /// `tell`: the popover says when it starts and ends (after setup).
+        fn download(&self, spec: &str, tell: bool) {
+            let Some(m) = speech_model::model(spec) else { return };
+            if !lock(&self.downloads).begin(m.spec) {
+                return;
+            }
+            let (lines, end) = (self.clone(), self.clone());
+            let started = speech_model::Job::start(
+                &brain_exe(),
+                m.spec,
+                move |l| {
+                    lock(&lines.downloads).line(&l);
+                    lines.redraw();
+                },
+                move |_ok| {
+                    let ready = lock(&end.downloads).ended();
+                    drop(lock(&end.job).take());
+                    end.redraw();
+                    if tell {
+                        let note = speech_model::ended_note(m, ready.is_some(), &lock(&end.downloads));
+                        let p = end.popover.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(p) = p.upgrade() {
+                                p.set_message(note.into());
+                            }
+                        });
+                    }
+                },
+            );
+            match started {
+                Ok(job) => *lock(&self.job) = Some(job),
+                Err(e) => {
+                    let mut d = lock(&self.downloads);
+                    d.line(&format!("error {e}"));
+                    d.ended();
+                }
+            }
+            self.redraw();
+            if tell && let Some(p) = self.popover.upgrade() {
+                p.set_message(speech_model::started_note(m).into());
+            }
+        }
+
+        fn cancel(&self) {
+            if let Some(j) = lock(&self.job).take() {
+                j.cancel();
+            }
+            lock(&self.downloads).cancel();
+            self.redraw();
+        }
+    }
+
     /// The brain for the current settings and keys, then a session on it.
     fn reconnect(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings, cmds: &Sender<Cmd>) -> Result<(), String> {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
@@ -749,6 +829,13 @@ mod app {
             });
         }
 
+        // On-device speech model downloads (Settings > Voice, and after setup).
+        let speech = Speech {
+            downloads: Arc::default(),
+            job: Arc::default(),
+            settings: settings_win.as_weak(),
+            popover: popover.as_weak(),
+        };
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
         // History and Memory, kept on this PC; fed on the session's thread.
@@ -759,6 +846,7 @@ mod app {
         let weak = popover.as_weak();
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
+        let downloading = speech.downloads.clone();
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -768,6 +856,7 @@ mod app {
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
+            let downloading = downloading.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 to_try(&e);
                 let Some(p) = weak.upgrade() else { return };
@@ -788,7 +877,9 @@ mod app {
                 match e {
                     Event::Connected { .. } => {
                         p.set_status("Ready".into());
-                        p.set_message("".into());
+                        // A speech model still downloading stays said.
+                        let working = lock(&downloading).working.and_then(speech_model::model);
+                        p.set_message(working.map(speech_model::started_note).unwrap_or_default().into());
                     }
                     Event::Disconnected(m) => {
                         p.set_status("Offline".into());
@@ -1061,6 +1152,7 @@ mod app {
         let listed: Rc<std::cell::RefCell<Vec<skynet_client_core::displays::Monitor>>> = Rc::default();
         let fill_settings = {
             let (w, settings, keys) = (settings_win.as_weak(), settings.clone(), keys.clone());
+            let downloads = speech.downloads.clone();
             let (mic_rows, listed) = (mic_rows.clone(), listed.clone());
             move || {
                 let Some(w) = w.upgrade() else { return };
@@ -1076,6 +1168,12 @@ mod app {
                 w.set_confirmations(s.confirmations);
                 w.set_at_login(s.launch_at_login);
                 w.set_stt(s.stt.clone().into());
+                let (rows, i) = speech_model::stt_rows(&s.stt);
+                let rows: Vec<SharedString> = rows.into_iter().map(SharedString::from).collect();
+                w.set_stt_names(ModelRc::new(VecModel::from(rows)));
+                w.set_stt_index(i as i32);
+                lock(&downloads).refresh(&speech_model::models_root_now());
+                show_speech(&w, &lock(&downloads));
                 w.set_speak(s.speak_replies);
                 w.set_live_provider(s.live_provider.clone().into());
                 let devices: Vec<(String, String)> = skynet_windows::win::audio::microphones()
@@ -1121,6 +1219,23 @@ mod app {
             });
         }
         {
+            // Settings > Voice: the picker shows the chosen model's state; its
+            // button downloads it (the brain's installer) or cancels.
+            let sp = speech.clone();
+            settings_win.on_stt_changed(move |_| sp.redraw());
+            let (sp, sw) = (speech.clone(), settings_win.as_weak());
+            settings_win.on_stt_act(move || {
+                let Some(w) = sw.upgrade() else { return };
+                let stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+                let working = lock(&sp.downloads).working;
+                match speech_model::model(&stt) {
+                    Some(m) if working == Some(m.spec) => sp.cancel(),
+                    Some(m) => sp.download(m.spec, false),
+                    None => {}
+                }
+            });
+        }
+        {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
@@ -1150,7 +1265,8 @@ mod app {
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
                 s.confirmations = w.get_confirmations();
                 s.launch_at_login = w.get_at_login();
-                s.stt = w.get_stt().trim().to_string();
+                s.stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+                w.set_stt(s.stt.clone().into());
                 s.speak_replies = w.get_speak();
                 s.live_provider = w.get_live_provider().trim().to_string();
                 replies.set_speak(s.speak_replies);
@@ -1414,7 +1530,7 @@ mod app {
         {
             let (w, flow, settings, keys, start, path) =
                 (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone(), start.clone(), settings_path.clone());
-            let pw = popover.as_weak();
+            let (pw, sp) = (popover.as_weak(), speech.clone());
             onboard.on_next(move || {
                 let Some(w) = w.upgrade() else { return };
                 let mut f = flow.borrow_mut();
@@ -1427,10 +1543,14 @@ mod app {
                     let _ = w.hide();
                     start(s.clone());
                     if let Some(p) = pw.upgrade() {
-                        if let Err(e) = done {
-                            p.set_message(e.into());
-                        }
                         show_popover(&p, dark_now(&s));
+                    }
+                    // On this computer was picked: its model downloads now.
+                    if let Some(m) = speech_model::after_setup(&s.stt, &speech_model::models_root_now()) {
+                        sp.download(m.spec, true);
+                    }
+                    if let (Err(e), Some(p)) = (done, pw.upgrade()) {
+                        p.set_message(e.into());
                     }
                     return;
                 }
