@@ -605,8 +605,12 @@ fn open<T: Transport>(
     if let Some(o) = parts.overlay {
         c.set_overlay(o);
     }
-    let (p, n, limit) = (pill.clone(), notify.clone(), t.countdown_s);
-    c.set_confirmer(Box::new(move |r| p.ask(&r.summary, wait_s(r.countdown_s, limit), || n(Event::Confirm))));
+    let (p, n, limit, app) = (pill.clone(), notify.clone(), t.countdown_s, t.app.clone());
+    c.set_confirmer(Box::new(move |r| {
+        // Plain words for what, where and why; the line only when nothing better exists.
+        let said = crate::confirm_text::describe(&r.summary, r.reason.as_deref(), app.as_deref());
+        p.ask(&said, wait_s(r.countdown_s, limit), || n(Event::Confirm))
+    }));
     match c.start(Duration::from_secs(5)) {
         Ok(created) => {
             notify(Event::Connected { brain: created.brain });
@@ -717,6 +721,41 @@ mod tests {
         assert!(seen.contains(&Event::Confirm));
         assert!(seen.contains(&Event::Planned(vec!["click 10 20".into()])));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    #[test]
+    fn the_confirm_pill_says_what_where_and_why() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let pill = Pill::default();
+        let p2 = pill.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, Arc::new(|_| {}), p2, move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(Target { mode: Mode::Background, app: Some("Notepad".into()), ..target() })).unwrap();
+        recv(&mut brain, "session.create");
+        // The gate's verdict comes first, then the question.
+        let verdict = json!({"cmd_id": "c_7", "outcome": "confirm", "reason": "deletes: control+backspace"});
+        brain.send_text(encode(ev::SAFETY_FINISHED, Some("s_1"), 1.0, 2, &verdict)).unwrap();
+        let req = json!({"confirm_id": "k_1", "cmd_id": "c_7", "summary": "click 380 300", "countdown_s": 60.0});
+        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 3, &req)).unwrap();
+        let shown = loop {
+            if let Some(s) = pill.shown() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(shown.summary, "Click in Notepad — this deletes text");
+        pill.answer(shown.id, false);
+        assert_eq!(recv(&mut brain, "confirm.reply")["data"]["approved"], json!(false));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 
     /// A recording input backend the test thread can read (the core's

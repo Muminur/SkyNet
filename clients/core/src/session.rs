@@ -104,6 +104,9 @@ pub struct Client<T: Transport> {
     monitor: Option<UserMonitor>,
     /// Answers confirmations under `ConfirmPolicy::Ask`.
     confirmer: Option<Confirmer>,
+    /// Why the gate asks, by command (`computer.safety.finished` with
+    /// outcome "confirm"), newest last, for the confirm pill's words.
+    confirm_reasons: VecDeque<(String, String)>,
     /// Drawings and the companion (an app with an overlay sends `draw`).
     overlay: Option<Box<dyn crate::draw::Overlay>>,
     pub scene: crate::draw::Scene,
@@ -147,6 +150,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirmer: None,
+            confirm_reasons: VecDeque::new(),
             overlay: None,
             scene: crate::draw::Scene::default(),
             companion: crate::draw::Companion::Idle,
@@ -442,6 +446,15 @@ impl<T: Transport> Client<T> {
         if let BrainEvent::Other(kind) = &event
             && let Ok(v) = serde_json::from_str::<Value>(&text)
         {
+            if kind == ev::SAFETY_FINISHED
+                && v["data"]["outcome"] == "confirm"
+                && let (Some(id), Some(why)) = (v["data"]["cmd_id"].as_str(), v["data"]["reason"].as_str())
+            {
+                self.confirm_reasons.push_back((id.to_string(), why.to_string()));
+                while self.confirm_reasons.len() > 16 {
+                    self.confirm_reasons.pop_front();
+                }
+            }
             self.events.push_back((kind.clone(), v["data"].clone()));
             while self.events.len() > 256 {
                 self.events.pop_front();
@@ -473,11 +486,21 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                // The gate's reason for this command, when the brain sent it before.
+                let mut r = r.clone();
+                if r.reason.is_none() {
+                    r.reason = self
+                        .confirm_reasons
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| Some(id) == r.cmd_id.as_ref())
+                        .map(|(_, why)| why.clone());
+                }
                 let approved = !self.stopped
                     && match self.cfg.confirm {
                         ConfirmPolicy::Deny => false,
                         ConfirmPolicy::Approve => true,
-                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(r)),
+                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(&r)),
                     };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
