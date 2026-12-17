@@ -3,7 +3,8 @@
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
 switch (Dry-run, Background, Guide, Drive), task list and Stop. Settings
 holds the model, the safety checker, API keys, voice, the confirmation
-countdown, Drive mode's consent, Private mode's monitor and launch at login.
+countdown, Drive mode's consent, Private mode's monitor, launch at login
+and the theme.
 
 | Part | File | What it does |
 |---|---|---|
@@ -25,13 +26,24 @@ countdown, Drive mode's consent, Private mode's monitor and launch at login.
 | ![Popover](../../assets/windows/popover-light.png) | ![Popover, dark](../../assets/windows/popover-dark.png) |
 | ![Confirm pill](../../assets/windows/confirm-pill-light.png) | ![Confirm pill, dark](../../assets/windows/confirm-pill-dark.png) |
 | ![Settings](../../assets/windows/settings-light.png) | ![Settings, dark](../../assets/windows/settings-dark.png) |
+| ![History](../../assets/windows/history-light.png) | ![History, dark](../../assets/windows/history-dark.png) |
 | ![Disclosure](../../assets/windows/disclosure-light.png) | ![Disclosure, dark](../../assets/windows/disclosure-dark.png) |
 
 The look follows the Mac app: the orange canopy accent, rounded cards, a
-segmented mode switch, task cards with state chips and a confirm pill with a
-countdown ring. Light and dark follow Windows (Settings > Personalization >
-Colors). `skynet --shots DIR` renders every window in both themes as PNGs
-(how the pictures above were made); nothing is started or sent.
+segmented mode switch, task cards with state chips, a confirm pill with a
+countdown ring, and Settings as sections in a sidebar (General, Models,
+Voice, Safety, Privacy) that scroll above a fixed Save. **Settings >
+General > Appearance** picks System (the default: follow Windows, Settings
+> Personalization > Colors, checked every two seconds), Light or Dark; it is
+saved in settings.json (`"theme"`) and every window, title bars included,
+changes at once. Every colour is a token of `ui.rs`' `Theme`, and all text
+meets WCAG AA contrast in both themes. Each control can be reached with Tab
+(a ring shows the focus) and used with Space or Enter, arrows move segmented
+controls and pickers, Enter is a dialog's default button and Esc closes it
+(the confirm pill: Esc is Cancel, and no key ever confirms). Windows fit a
+768 px high screen at 150 %: they open no taller than the work area and
+scroll inside. `skynet --shots DIR` renders every window in both themes as
+opaque PNGs (how the pictures above were made); nothing is started or sent.
 
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
 `ui.rs` draws): Welcome; what leaves your computer (the disclosure, word
@@ -101,7 +113,10 @@ to send. The popover shows Listening while the keys are down, and a tap
 shorter than a quarter of a second sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
 held, or while Live is on; Settings > Voice picks it, and one that is
-unplugged falls back to the Windows default. Speak replies (off by
+unplugged falls back to the Windows default. With speech to text off
+(Settings > Voice empty, or None in setup) Ctrl+Space does not open the
+microphone: the popover says so and points to Settings > Voice
+(`voice::talk_blocked`). Speak replies (off by
 default) reads answers aloud with the voice Windows has (SAPI): no key,
 nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
 
@@ -184,9 +199,10 @@ runs. The MSI does not start SkyNet again: open it from the Start menu
 once the installer's progress window closes (or at the next sign-in with
 launch at login on). Older downloads are removed at the next start.
 `update.rs` decides everything (tested with a fake GitHub, offline);
-`update_win.rs` is WinHTTP, CNG SHA-256, msiexec and the card. This build
-has no Ed25519 verifier and `update_keys.json` has no key yet, so the card
-says it cannot verify updates and nothing is asked.
+`update_win.rs` is WinHTTP, CNG SHA-256, msiexec and the card. Signatures
+are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has no
+public key yet, so until one ships the card says this build cannot verify
+updates and no update is offered.
 
 ## Install
 
