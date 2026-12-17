@@ -608,6 +608,9 @@ impl<T: Transport> Client<T> {
         if self.overlay.is_some() && crate::draw::verb_of(&c.line).is_some() {
             return self.run_draw(c);
         }
+        if let Some(point) = crate::draw::parse_point(&c.line) {
+            return self.run_point(c, point.map_err(|e| format!("bad_command: {e}"))?);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if let Line::Copy { .. } = line {
             return self.copy(c);
@@ -737,6 +740,55 @@ impl<T: Transport> Client<T> {
         let now = self.now();
         self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
         self.show_overlay(None);
+        Ok(json!({ "via": "overlay" }))
+    }
+
+    /// `point X Y "label"` / `point #N "label"` (Guide's point_at and
+    /// el_point): the companion flies there, an element is outlined and the
+    /// label written under it, as on the Mac. Nothing is posted. Without an
+    /// overlay there is nothing to show.
+    fn run_point(
+        &mut self,
+        c: &WireCommand,
+        (at, label): (crate::draw::PointAt, Option<String>),
+    ) -> Result<Value, String> {
+        use crate::draw::{DEFAULT_COLOR, DrawLine, Drawing, PointAt, Shape};
+        if self.overlay.is_none() {
+            return Ok(json!({ "via": "noop" }));
+        }
+        let seq = c.frame_seq.or(c.seq);
+        let mapping = seq.and_then(|s| self.frames.iter().find(|(f, _)| *f == s).map(|(_, m)| *m));
+        let mapping = mapping.or_else(|| self.frames.back().map(|(_, m)| *m)).ok_or("no_frame_mapping")?;
+        let (point, area) = match at {
+            PointAt::Xy(x, y) => (mapping.point(x, y), None),
+            PointAt::Element(n) => {
+                let table = match &c.element {
+                    Some(r) => self.tables.iter().find(|(t, _)| *t == r.table).map(|(_, e)| e.clone()),
+                    None => self.last_table.as_ref().map(|(t, _)| t.clone()),
+                };
+                let e = table.unwrap_or_default().into_iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+                let (x0, y0) = mapping.point(e.x as f64, e.y as f64);
+                let (x1, y1) = mapping.point((e.x + e.w) as f64, (e.y + e.h) as f64);
+                (((x0 + x1) / 2.0, (y0 + y1) / 2.0), Some([x0, y0, x1 - x0, y1 - y0]))
+            }
+        };
+        let now = self.now();
+        let mark = |shape: Shape, text: Option<String>| {
+            let (color, keep, width, speed) = (DEFAULT_COLOR, false, 3.0, 600.0);
+            DrawLine::Draw(Drawing { id: None, shape, text, color, keep, width, speed })
+        };
+        // Under the companion, which lands on the point.
+        let mut below = point.1 + 34.0;
+        if let Some([x, y, w, h]) = area.filter(|r| r[2] > 2.0 && r[3] > 2.0) {
+            let outline = Shape::Box { x: x - 4.0, y: y - 4.0, w: w + 8.0, h: h + 8.0 };
+            self.scene.apply(mark(outline, None), now).map_err(|e| format!("bad_command: {e}"))?;
+            below = below.max(y + h + 8.0);
+        }
+        if let Some(text) = label.filter(|t| !t.trim().is_empty()) {
+            let at = Shape::Label { x: point.0, y: below };
+            self.scene.apply(mark(at, Some(text)), now).map_err(|e| format!("bad_command: {e}"))?;
+        }
+        self.show_overlay(Some(point));
         Ok(json!({ "via": "overlay" }))
     }
 
