@@ -152,14 +152,19 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC.
   <sub><b>Light, dark or follow Windows</b>, every window at once.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text set to parakeet v3, and Speak replies." width="100%"><br>
-  <sub><b>Voice:</b> pick the microphone, on-device speech, spoken replies.</sub>
+  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this computer (Parakeet), Parakeet v3 is on this computer, and Speak replies." width="100%"><br>
+  <sub><b>Voice:</b> pick the microphone, download on-device speech in one click, spoken replies.</sub>
 </td>
 </tr>
 </table>
 
 <p align="center">
-  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step click 380 300, in 3 s, and Cancel and Now buttons." width="576"><br>
+  <img src="assets/windows/real/guide-drawing.png" alt="Guide mode on a real PC: in Notepad, a red circle drawn around the Format menu and an arrow labelled Format menu pointing to it, on a click-through overlay." width="620"><br>
+  <sub><b>Guide draws on your screen.</b> "In Notepad, circle the Format menu and draw an arrow to it": a circle, a labelled arrow and an answer card, about 3 s, nothing clicked.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Click in Notepad, in 3 s, and Cancel and Now buttons." width="576"><br>
   <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
 </p>
 
@@ -298,12 +303,12 @@ Both connect to a brain over the same loopback protocol.
 - [x] Drive mode behind a consent dialog
 - [x] Live mode with Gemini Live and OpenAI Realtime
 - [x] MCP server and command line
+- [x] Guide drawings on a real desktop (circle, arrow, answer card)
+- [x] Speech model download from Settings > Voice, preloaded in the background
+- [x] The app reconnects to its brain by itself
 
 **Next**
 
-- [ ] Guide drawings from the Rust brain on a real desktop
-- [ ] Push to talk that reconnects by itself after the brain restarts
-- [ ] Speech model download from Settings > Voice, and loading it in the background
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
 - [ ] Code-signed MSI and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
