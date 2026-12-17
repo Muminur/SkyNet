@@ -52,16 +52,28 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Drive needs the user's consent, and only the app asks for it (its
+    // consent dialog, `skynet_app::drive`; the session then sets
+    // `ClientConfig::drive_consent` and `safety::check_mode` lets drive
+    // commands through). This headless client never asks, so it refuses.
+    //
+    // Built and tested with fakes (core tests/session_fake.rs, the app's
+    // session tests, windows keys.rs): held keys left out of the modifier
+    // guard and let go on Esc twice, takeover, a cut-short SendInput and exit
+    // (plan::Held, Input::let_go, Client's Drop); takeover firing while a
+    // batch runs (Client::poll_user before every command); drive points and
+    // keys refused outside the target in Private mode (keys::require_on_target).
+    // Still to confirm on a real Windows desktop (SKYNET_WINDOWS_E2E covers
+    // only the input backend, not the app): that the low-level hooks see the
+    // person's mouse moves and keys while SendInput runs and the arbiter's
+    // three-moves-in-250-ms takeover feels right; that a stop mid-drag puts
+    // the button down where it went down on a mixed-DPI multi-monitor
+    // desktop; and that the app's Quit lets go of a held key before exit.
+    // Known limit: inside one long typed line only a key, click or scroll
+    // stops it at once (keys::TypingWatch); pointer moves alone stop it
+    // before the next command.
     if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+        return Err("drive mode needs the consent the SkyNet app asks for; this headless client never asks".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());

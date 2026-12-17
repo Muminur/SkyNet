@@ -8,7 +8,7 @@ use skynet_client_core::fakes::{self, FakeHandles};
 use skynet_client_core::media;
 use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use skynet_client_core::protocol::*;
-use skynet_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use skynet_client_core::safety::{ConfirmPolicy, Decision, EVENT_TAG, UserEvent, UserEventKind};
 use skynet_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use skynet_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -898,6 +898,97 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+#[test]
+fn drive_without_consent_is_refused_and_posts_nothing() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = Mode::Drive;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        brain.expect("session.create")["drive_consent"],
+        json!(false),
+        "the brain hears it too"
+    );
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "click 10 10"), cmd("c2", "type \"hi\""), cmd("c3", "hold control")]),
+    );
+    for r in &r {
+        assert_eq!(r["error"], json!("bad_command: drive needs consent"), "{r}");
+    }
+    assert!(h.posted.borrow().is_empty() && h.held.borrow().is_empty());
+}
+
+#[test]
+fn the_person_moving_the_mouse_takes_over_a_drive_batch() {
+    let (mut c, mut brain, h) = drive_session();
+    let mv = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+    };
+    // One small jiggle is not a takeover; a real move is.
+    c.set_user_monitor(monitor(vec![vec![], vec![mv(1.0)], vec![mv(1.05), mv(1.1)]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "press a"), cmd("c3", "press b")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "cmd_ids": ["c3"], "released": ["shift"]})
+    );
+    let results = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert!(h.held.borrow().is_empty());
+    // The agent's own moves (tagged) never take over.
+    command(&mut brain, &mut c, json!([cmd("c4", "hold control")]));
+    let ours = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: EVENT_TAG,
+        t,
+    };
+    c.set_user_monitor(monitor(vec![vec![ours(2.0), ours(2.01), ours(2.02), ours(2.03)]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert_eq!(h.held.borrow().names(), ["control"]);
+}
+
+#[test]
+fn memory_goes_out_as_memory_set_capped_and_task_origin_is_read() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.set_memory("Stated preferences: I use Arc").unwrap();
+    assert_eq!(brain.expect("memory.set"), json!({"text": "Stated preferences: I use Arc"}));
+    c.set_memory(&"é".repeat(2500)).unwrap();
+    let sent = brain.expect("memory.set");
+    assert_eq!(sent["text"].as_str().unwrap().chars().count(), skynet_client_core::session::MEMORY_CHARS);
+    c.set_memory("").unwrap();
+    assert_eq!(brain.expect("memory.set"), json!({"text": ""}), "empty clears it");
+    let task = json!({"task_id": 1, "state": "active", "title": "hi", "notes": ["a"], "origin": "user"});
+    brain.say("task.updated", task);
+    match c.pump(T).unwrap() {
+        Some(BrainEvent::TaskUpdated(t)) => {
+            assert_eq!(t.origin.as_deref(), Some("user"));
+            assert_eq!(t.notes, Some(json!(["a"])));
+        }
+        other => panic!("{other:?}"),
+    }
+    brain.say("task.updated", json!({"task_id": 2, "state": "done", "title": "older brain"}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::TaskUpdated(t)) if t.origin.is_none()));
 }
 
 /// Three monitors (main at 0,0; one left of it, lower; one right of it,
