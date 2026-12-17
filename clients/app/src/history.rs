@@ -25,6 +25,9 @@ pub struct Step {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The command's six clocks added up (`clock.report`), in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -167,6 +170,25 @@ impl History {
             None => return false,
         }
         true
+    }
+
+    /// A command's clocks, on its step in this session's tasks (finished
+    /// ones too: the report comes after the result). False when no step has
+    /// that command id.
+    pub fn clock(&mut self, session: &str, cmd_id: &str, ms: f64) -> bool {
+        let prefix = run_key(session, "");
+        let step = self
+            .tasks
+            .iter_mut()
+            .filter(|t| t.run.starts_with(&prefix))
+            .find_map(|t| t.steps.iter_mut().find(|s| s.cmd_id == cmd_id));
+        match step {
+            Some(s) => {
+                s.ms = Some(ms);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&TaskRecord> {
@@ -349,6 +371,16 @@ pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
     )
 }
 
+/// "Copy log": one line per action, the line and its time, as the Mac copies
+/// it ("click 712 116\t0.42 s"; an action without clocks shows 0.00 s).
+pub fn log(t: &TaskRecord) -> String {
+    t.steps
+        .iter()
+        .map(|s| format!("{}\t{:.2} s", s.line, s.ms.unwrap_or(0.0) / 1000.0))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Now, in ms since 1970.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -371,7 +403,24 @@ mod tests {
     }
 
     fn step(id: &str, line: &str) -> Step {
-        Step { cmd_id: id.into(), line: line.into(), ok: true, error: None }
+        Step { cmd_id: id.into(), line: line.into(), ok: true, error: None, ms: None }
+    }
+
+    #[test]
+    fn clocks_land_on_their_step_and_the_log_reads_like_the_macs() {
+        let mut h = History::default();
+        h.update(&up("s1", "1", "active", "save it"), 0);
+        h.record("s1", step("c1", "press ctrl+s"));
+        h.record("s1", step("c2", "click 712 116"));
+        h.record("s1", step("c3", "type \"Q4\""));
+        h.update(&up("s1", "1", "done", "save it"), 9);
+        assert!(h.clock("s1", "c1", 421.5), "after the task finished too");
+        assert!(h.clock("s1", "c2", 1_234.0));
+        assert!(!h.clock("s2", "c1", 1.0), "another session's command");
+        assert!(!h.clock("s1", "c9", 1.0));
+        assert_eq!(h.tasks[0].steps[0].ms, Some(421.5));
+        assert_eq!(log(&h.tasks[0]), "press ctrl+s\t0.42 s\nclick 712 116\t1.23 s\ntype \"Q4\"\t0.00 s");
+        assert_eq!(log(&TaskRecord::default()), "", "no actions, nothing to copy");
     }
 
     #[test]
@@ -449,6 +498,7 @@ mod tests {
         let mut h = History::default();
         h.update(&up("s", "1", "active", "Typé"), 5);
         h.record("s", step("c1", "press ctrl+s"));
+        h.clock("s", "c1", 12.5);
         h.save(&path).unwrap();
         assert_eq!(History::load(&path), h);
         std::fs::write(&path, "{nope").unwrap();

@@ -47,6 +47,16 @@ seconds.
   words, the line, ok or not). Kept only on this PC in
   `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
   this session's unfinished ones, at most 300 actions each (`history.rs`).
+  *Replay in Dry-run* sends the task's request again, marked as a replay
+  (the brain starts it as a model task, so it is never remembered), in a
+  dry-run session with the same app scope: nothing is clicked or typed.
+  Once it has run (or is stopped, or Esc is pressed twice) the session goes
+  back to your own mode; asking something in the popover meanwhile goes
+  back first. Your mode setting is never changed. It waits while a task
+  runs. *Copy log* puts the task's lines on the clipboard, one per action
+  with its time as the Mac copies it (`click 712 116<TAB>0.42 s`; the time
+  is the command's clocks from `clock.report`, 0.00 s when none came)
+  (`panels.rs`, `session.rs`).
 - *Memory* (Settings switch, on by default) keeps the tasks you start and
   the preferences you state ("remember that I use Teams") in
   `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a
