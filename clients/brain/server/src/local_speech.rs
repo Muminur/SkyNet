@@ -28,7 +28,9 @@ pub const MODELS: &[LocalModel] = &[
         spec: "parakeet:v3",
         folder: "parakeet-tdt-0.6b-v3-int8",
         repo: "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        revision: "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        // The upstream history was rewritten on 2026-12-17; this commit still has
+        // exactly the files (and SHA-256s) below.
+        revision: "676e7dfc730a954fba4463b3c03611ab513fa273",
         files: &[
             ("config.json", "config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             ("vocab.txt", "vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
