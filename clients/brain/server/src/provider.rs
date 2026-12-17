@@ -5,8 +5,9 @@
 //! Ported: OpenAI Responses (`openai:`), Anthropic Messages (`anthropic:`,
 //! `claude:`), Gemini (`gemini:`, `google:`), OpenRouter, DeepSeek and
 //! OpenAI-compatible Chat Completions (`openai-compatible:`, `ollama:`,
-//! `lmstudio:`, `vllm:`), and the scripted `fake:` planner. Not yet: Vercel
-//! AI Gateway, ChatGPT/Codex, the realtime and live providers.
+//! `lmstudio:`, `vllm:`), the ChatGPT plan through the user's Codex CLI
+//! (`chatgpt:`, `codex:`, in `chatgpt.rs`) and the scripted `fake:` planner.
+//! Not yet: Vercel AI Gateway, the realtime and live providers.
 //!
 //! An adapter yields text as it arrives; the planner parses complete lines
 //! out of it while the model is still writing.
@@ -858,12 +859,12 @@ impl Gemini {
 /// Vendor aliases the Rust brain has adapters for.
 pub const VENDORS: &[&str] = &[
     "openai", "openai-responses", "anthropic", "claude", "gemini", "google", "openrouter", "deepseek",
-    "openai-compatible", "ollama", "lmstudio", "vllm", "fake",
+    "openai-compatible", "ollama", "lmstudio", "vllm", "chatgpt", "codex", "fake",
 ];
 
 /// Python vendors that are not ported yet.
 const LATER: &[&str] = &[
-    "openai-realtime", "realtime", "gemini-live", "gemini-computer-use", "vercel", "chatgpt", "codex",
+    "openai-realtime", "realtime", "gemini-live", "gemini-computer-use", "vercel",
 ];
 
 /// A planner for `spec`. SKYNET_FAKE_SCRIPT_FILE names a UTF-8 file of
@@ -878,7 +879,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
         known.sort();
         return Err(format!("unknown provider vendor {vendor:?}; known: {}", known.join(", ")));
     }
-    if model.is_empty() && vendor != "fake" {
+    // chatgpt: = Codex's default model.
+    if model.is_empty() && !["fake", "chatgpt", "codex"].contains(&vendor.as_str()) {
         return Err(format!("provider spec {spec:?} needs a model, e.g. {vendor}:<model>"));
     }
     Ok(match vendor.as_str() {
@@ -896,6 +898,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             p.unreliable_seed = std::env::var("SKYNET_FAKE_UNRELIABLE").ok().and_then(|v| v.trim().parse().ok());
             Box::new(p)
         }
+        "chatgpt" | "codex" => Box::new(crate::chatgpt::ChatGPTProvider::from_config(&model, cfg)),
         "openai" | "openai-responses" => Box::new(OpenAIResponses {
             name: format!("openai:{model}"),
             model,

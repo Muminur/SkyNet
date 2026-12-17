@@ -18,6 +18,7 @@ pub mod acting;
 pub mod app_notes;
 pub mod audio;
 pub mod catalog;
+pub mod chatgpt;
 pub mod cli;
 pub mod clock;
 pub mod config;
