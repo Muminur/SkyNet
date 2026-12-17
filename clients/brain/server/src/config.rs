@@ -1,0 +1,695 @@
+//! What a brain process is configured with (`config.py`): defaults, then
+//! SKYNET_* environment variables, then command line flags. API keys are
+//! never stored: the config names the environment variables that hold them,
+//! read at call time.
+//!
+//! Files (`load_config`): `~/.config/skynet/config.toml`, then
+//! `./skynet.toml` in the working directory, which may not set keys,
+//! endpoints or safety settings (`CWD_UNTRUSTED`); then the environment;
+//! then flags. TOML is read by `toml.rs`.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+/// vendor -> env var names tried in order.
+pub const DEFAULT_KEY_ENVS: &[(&str, &[&str])] = &[
+    ("openai", &["OPENAI_API_KEY"]),
+    ("anthropic", &["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"]),
+    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+    ("openrouter", &["OPENROUTER_API_KEY"]),
+    ("deepseek", &["DEEPSEEK_API_KEY"]),
+    ("vercel", &["AI_GATEWAY_API_KEY"]),
+    ("openai-compatible", &["OPENAI_COMPATIBLE_API_KEY"]),
+    ("deepgram", &["DEEPGRAM_API_KEY"]),
+    ("typesafe", &["TYPESAFE_API_KEY"]),
+    ("dashscope", &["DASHSCOPE_API_KEY"]),
+    ("dexter", &["SKYNET_DEXTER_KEY"]),
+];
+
+pub const DEFAULT_BASE_URLS: &[(&str, &str)] = &[
+    ("openai", "https://api.openai.com/v1"),
+    ("anthropic", "https://api.anthropic.com/v1"),
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta"),
+    ("openrouter", "https://openrouter.ai/api/v1"),
+    ("deepseek", "https://api.deepseek.com"),
+    ("vercel", "https://ai-gateway.vercel.sh/v1"),
+    ("ollama", "http://localhost:11434/v1"),
+    ("lmstudio", "http://localhost:1234/v1"),
+    ("vllm", "http://localhost:8000/v1"),
+    ("openai-compatible", "http://localhost:8000/v1"),
+];
+
+/// `[ollama] think`: thinking kept on for every model, or for these.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OllamaThink {
+    All(bool),
+    Models(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Planner spec, `vendor:model`.
+    pub provider: String,
+    /// Decider spec: `local`, `fake`, `structured:<provider spec>`.
+    pub decider: String,
+    pub ring_size: usize,
+    /// 0: the mode's default (6, Drive 10).
+    pub max_turns: u32,
+    pub max_seconds: f64,
+    pub max_tokens: u32,
+    pub frames_per_turn: usize,
+    pub app_response_timeout_s: f64,
+    /// auto (per provider) | pixels | norm1000.
+    pub coordinate_space: String,
+    pub risk_threshold: f64,
+    pub risk_timeout_s: f64,
+    pub risk_check: String,
+    pub confirmations: bool,
+    /// Drive for clients that ask for it (B1 has no owner token).
+    pub drive_allowed: bool,
+    /// The user's spoken language (ISO 639-1), named in the planner prompt.
+    pub stt_language: String,
+    /// Sent as `reasoning_effort` to OpenAI-compatible servers when set.
+    pub reasoning_effort: String,
+    pub ollama_think: OllamaThink,
+    /// Per-app notes go into the planner prompt (`app-notes.json`).
+    pub app_notes: bool,
+    /// Speech-to-text spec: `openai:gpt-4o-mini-transcribe`, `whisper-local`,
+    /// `parakeet:v3`, `gemini:...`, `deepseek`, `groq:...`, `fake:<text>`.
+    pub stt: String,
+    /// Transcribe in the pause before push to talk ends: auto | on | off.
+    pub stt_early: String,
+    /// Continuous voice: transcribe the utterance so far this often.
+    pub partial_every_s: f64,
+    /// Where notes and caches live (~/.skynet).
+    pub data_dir: String,
+    pub key_envs: BTreeMap<String, Vec<String>>,
+    pub base_urls: BTreeMap<String, String>,
+    /// Live mode's realtime model (`gemini-live:gemini-4-live`).
+    pub live_provider: String,
+    /// The pixel grounder Live mode's resolver falls back to ("" = AX only).
+    pub grounder: String,
+    /// End-of-speech silence before the Live model answers.
+    pub live_silence_ms: u32,
+    /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
+    pub allowed_providers: Vec<String>,
+    pub allowed_deciders: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            // The Python brain defaults to an OpenRouter model and the OpenAI
+            // Decisions API; skynet-brain defaults to the offline pair so it
+            // runs with no key (pick a model with --provider or SKYNET_PROVIDER).
+            provider: "fake:demo".into(),
+            decider: "fake".into(),
+            ring_size: 8,
+            max_turns: 0,
+            max_seconds: 120.0,
+            max_tokens: 600,
+            frames_per_turn: 1,
+            app_response_timeout_s: 1.5,
+            coordinate_space: "auto".into(),
+            risk_threshold: 0.6,
+            risk_timeout_s: 2.5,
+            risk_check: "mutating".into(),
+            confirmations: true,
+            drive_allowed: false,
+            stt_language: String::new(),
+            reasoning_effort: String::new(),
+            ollama_think: OllamaThink::All(false),
+            app_notes: true,
+            stt: "openai:gpt-4o-mini-transcribe".into(),
+            stt_early: "auto".into(),
+            partial_every_s: 1.0,
+            data_dir: home().join(".skynet").to_string_lossy().into_owned(),
+            key_envs: DEFAULT_KEY_ENVS
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+                .collect(),
+            base_urls: DEFAULT_BASE_URLS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            live_provider: "gemini-live:gemini-4-live".into(),
+            grounder: "gemini-computer-use:gemini-3.5-flash-lite".into(),
+            live_silence_ms: 300,
+            allowed_providers: vec![],
+            allowed_deciders: vec![],
+        }
+    }
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn truthy(raw: &str) -> bool {
+    matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+impl Config {
+    /// Defaults with SKYNET_* environment variables applied.
+    /// Defaults with SKYNET_* environment variables applied (no files).
+    pub fn from_env() -> Result<Config, String> {
+        let mut c = Config::default();
+        c.apply_env()?;
+        Ok(c)
+    }
+
+    /// SKYNET_* environment variables over what is set (`load_config`'s env step).
+    pub fn apply_env(&mut self) -> Result<(), String> {
+        let c = self;
+        let num = |name: &str| -> Result<Option<f64>, String> {
+            match env(name) {
+                None => Ok(None),
+                Some(raw) => match raw.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => Ok(Some(v)),
+                    _ => Err(format!("{name} must be a finite number, got {raw:?}")),
+                },
+            }
+        };
+        let int = |name: &str| -> Result<Option<i64>, String> {
+            match env(name) {
+                None => Ok(None),
+                Some(raw) => raw.trim().parse::<i64>().map(Some).map_err(|_| format!("{name} must be an integer, got {raw:?}")),
+            }
+        };
+        if let Some(v) = env("SKYNET_PROVIDER") {
+            c.provider = v;
+        }
+        if let Some(v) = env("SKYNET_DECIDER") {
+            c.decider = v;
+        }
+        if let Some(v) = int("SKYNET_RING_SIZE")? {
+            if v < 1 {
+                return Err("ring_size must be at least 1 (check SKYNET_RING_SIZE)".into());
+            }
+            c.ring_size = v as usize;
+        }
+        if let Some(v) = int("SKYNET_MAX_TURNS")? {
+            if v < 0 {
+                return Err("max_turns must be 0 (the mode's default) or more (check SKYNET_MAX_TURNS)".into());
+            }
+            c.max_turns = v as u32;
+        }
+        if let Some(v) = num("SKYNET_MAX_SECONDS")? {
+            c.max_seconds = v;
+        }
+        if let Some(v) = int("SKYNET_MAX_TOKENS")? {
+            c.max_tokens = v.max(1) as u32;
+        }
+        if let Some(v) = int("SKYNET_FRAMES_PER_TURN")? {
+            if v < 1 {
+                return Err("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN)".into());
+            }
+            c.frames_per_turn = v as usize;
+        }
+        if let Some(v) = num("SKYNET_APP_RESPONSE_TIMEOUT_S")? {
+            c.app_response_timeout_s = v;
+        }
+        if let Some(v) = env("SKYNET_COORDINATE_SPACE") {
+            c.coordinate_space = v;
+        }
+        if let Some(v) = num("SKYNET_RISK_THRESHOLD")? {
+            c.risk_threshold = v;
+        }
+        if let Some(v) = num("SKYNET_RISK_TIMEOUT_S")? {
+            c.risk_timeout_s = v;
+        }
+        if let Some(v) = env("SKYNET_RISK_CHECK") {
+            c.risk_check = v;
+        }
+        if let Some(v) = env("SKYNET_CONFIRMATIONS") {
+            c.confirmations = truthy(&v);
+        }
+        if let Some(v) = env("SKYNET_DRIVE_ALLOWED") {
+            c.drive_allowed = truthy(&v);
+        }
+        if let Some(v) = env("SKYNET_STT_LANGUAGE") {
+            c.stt_language = v;
+        }
+        if let Some(v) = env("SKYNET_REASONING_EFFORT") {
+            c.reasoning_effort = v;
+        }
+        if let Some(v) = env("SKYNET_OLLAMA_THINK") {
+            // true | false | a comma-separated list of model names
+            c.ollama_think = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => OllamaThink::All(true),
+                "" | "0" | "false" | "no" | "off" => OllamaThink::All(false),
+                _ => OllamaThink::Models(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            };
+        }
+        if let Some(v) = env("SKYNET_STT") {
+            c.stt = v;
+        }
+        if let Some(v) = env("SKYNET_STT_EARLY") {
+            c.stt_early = v;
+        }
+        if let Some(v) = num("SKYNET_PARTIAL_EVERY_S")? {
+            c.partial_every_s = v;
+        }
+        if let Some(v) = env("SKYNET_APP_NOTES") {
+            c.app_notes = truthy(&v);
+        }
+        if let Some(v) = env("SKYNET_DATA_DIR") {
+            c.data_dir = v;
+        }
+        if let Some(v) = env("SKYNET_LIVE_PROVIDER") {
+            c.live_provider = v;
+        }
+        if let Some(v) = env("SKYNET_GROUNDER") {
+            c.grounder = v;
+        }
+        if let Some(v) = int("SKYNET_LIVE_SILENCE_MS")? {
+            c.live_silence_ms = v.clamp(0, 60_000) as u32;
+        }
+        // Lists from the environment: comma-separated, like Python's _coerce.
+        let list = |raw: String| raw.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        if let Some(v) = env("SKYNET_ALLOWED_PROVIDERS") {
+            c.allowed_providers = list(v);
+        }
+        if let Some(v) = env("SKYNET_ALLOWED_DECIDERS") {
+            c.allowed_deciders = list(v);
+        }
+        Ok(())
+    }
+
+    /// Apply one parsed config file. `trusted`: the user's own file (or
+    /// --config); the working-directory file drops `CWD_UNTRUSTED` keys,
+    /// which are returned.
+    pub fn apply_file(&mut self, data: &Map<String, Value>, trusted: bool) -> Result<Vec<String>, String> {
+        let mut dropped = vec![];
+        for (raw_key, value) in data {
+            let key = raw_key.replace('-', "_");
+            if !trusted && CWD_UNTRUSTED.contains(&key.as_str()) {
+                dropped.push(raw_key.clone());
+                continue;
+            }
+            let want = |what: &str| format!("config {key:?} must be {what}, got {value}");
+            let string = || value.as_str().map(str::to_string).ok_or_else(|| want("a string"));
+            let boolean = || value.as_bool().ok_or_else(|| want("a boolean"));
+            let int = || value.as_i64().ok_or_else(|| want("an integer"));
+            let float = || value.as_f64().ok_or_else(|| want("a number"));
+            match key.as_str() {
+                "provider" => self.provider = string()?,
+                "decider" => self.decider = string()?,
+                "ring_size" => self.ring_size = int()?.max(0) as usize,
+                "max_turns" => self.max_turns = int()?.max(0) as u32,
+                "max_seconds" => self.max_seconds = float()?,
+                "max_tokens" => self.max_tokens = int()?.max(1) as u32,
+                "frames_per_turn" => self.frames_per_turn = int()?.max(0) as usize,
+                "app_response_timeout_s" => self.app_response_timeout_s = float()?,
+                "coordinate_space" => self.coordinate_space = string()?,
+                "risk_threshold" => self.risk_threshold = float()?,
+                "risk_timeout_s" => self.risk_timeout_s = float()?,
+                "risk_check" => self.risk_check = string()?,
+                "confirmations" => self.confirmations = boolean()?,
+                "drive_allowed" => self.drive_allowed = boolean()?,
+                "stt_language" => self.stt_language = string()?,
+                "reasoning_effort" => self.reasoning_effort = string()?,
+                "app_notes" => self.app_notes = boolean()?,
+                "stt" => self.stt = string()?,
+                "stt_early" => self.stt_early = string()?,
+                "partial_every_s" => self.partial_every_s = float()?,
+                "data_dir" => self.data_dir = string()?,
+                "live_provider" => self.live_provider = string()?,
+                "grounder" => self.grounder = string()?,
+                "live_silence_ms" => self.live_silence_ms = int()?.clamp(0, 60_000) as u32,
+                "allowed_providers" | "allowed_deciders" => {
+                    let items = value
+                        .as_array()
+                        .filter(|a| a.iter().all(Value::is_string))
+                        .ok_or_else(|| want("a list of strings"))?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if key == "allowed_providers" {
+                        self.allowed_providers = items;
+                    } else {
+                        self.allowed_deciders = items;
+                    }
+                }
+                "keys" | "base_urls" => {
+                    let table = value
+                        .as_object()
+                        .filter(|m| m.values().all(Value::is_string))
+                        .ok_or_else(|| format!("config {key:?} must be a table of strings"))?;
+                    for (vendor, v) in table {
+                        let v = v.as_str().unwrap_or_default().to_string();
+                        if key == "keys" {
+                            crate::redact::remember_env(&v);
+                            let envs = self.key_envs.entry(vendor.clone()).or_default();
+                            envs.retain(|e| *e != v);
+                            envs.insert(0, v);
+                        } else {
+                            self.base_urls.insert(vendor.clone(), v);
+                        }
+                    }
+                }
+                "ollama" => {
+                    let t = value.as_object().ok_or_else(|| want("a table"))?;
+                    if let Some(k) = t.keys().find(|k| *k != "think") {
+                        return Err(format!("config 'ollama' has unknown keys: {k}"));
+                    }
+                    self.ollama_think = match t.get("think") {
+                        None | Some(Value::Bool(false)) => OllamaThink::All(false),
+                        Some(Value::Bool(true)) => OllamaThink::All(true),
+                        Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                            OllamaThink::Models(a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "config 'ollama.think' must be true, false or a list of model names, got {other}"
+                            ));
+                        }
+                    };
+                }
+                // Python settings this brain does not read yet (capture,
+                // voice, live, pointer ...) are accepted and ignored.
+                _ => {}
+            }
+        }
+        Ok(dropped)
+    }
+
+    pub fn turns_for(&self, mode: &str) -> u32 {
+        if self.max_turns > 0 {
+            self.max_turns
+        } else if mode == "drive" {
+            10
+        } else {
+            6
+        }
+    }
+
+    /// The key for `vendor` from the first of its env vars that is set.
+    pub fn api_key(&self, vendor: &str) -> Option<String> {
+        self.key_envs
+            .get(vendor)?
+            .iter()
+            .filter_map(|n| env(n))
+            .find(|v| !v.is_empty())
+    }
+
+    /// The first env var name that would supply `vendor`'s key.
+    pub fn key_env_name(&self, vendor: &str) -> String {
+        self.key_envs
+            .get(vendor)
+            .and_then(|v| v.first().cloned())
+            .unwrap_or_else(|| format!("{}_API_KEY", vendor.to_ascii_uppercase()))
+    }
+
+    /// The configured base URL, checked: no credentials, http(s) only,
+    /// cleartext only to this machine.
+    pub fn base_url(&self, vendor: &str) -> Result<String, String> {
+        let url = self.base_url_unchecked(vendor);
+        if !url.is_empty() {
+            check_base_url(vendor, &url)?;
+        }
+        Ok(url)
+    }
+
+    pub fn base_url_unchecked(&self, vendor: &str) -> String {
+        let name = format!("SKYNET_{}_BASE_URL", vendor.to_ascii_uppercase().replace('-', "_"));
+        let url = env(&name)
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.base_urls.get(vendor).cloned())
+            .unwrap_or_default();
+        url.trim_end_matches('/').to_string()
+    }
+
+    pub fn ollama_think(&self, model: &str) -> bool {
+        match &self.ollama_think {
+            OllamaThink::All(b) => *b,
+            OllamaThink::Models(m) => m.iter().any(|x| x == model),
+        }
+    }
+}
+
+/// The parts of a URL the brain reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Url {
+    pub scheme: String,
+    /// Without brackets for IPv6.
+    pub host: String,
+    pub port: u16,
+    /// Path and query, starting with `/`.
+    pub path: String,
+    pub has_credentials: bool,
+}
+
+pub fn parse_url(url: &str) -> Result<Url, String> {
+    let (scheme, rest) = url.split_once("://").ok_or("not a URL")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (netloc, path) = rest.split_at(end);
+    let has_credentials = netloc.contains('@');
+    let hostport = netloc.rsplit('@').next().unwrap_or_default();
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let (h, after) = h.split_once(']').ok_or("bad IPv6 host")?;
+        (h.to_string(), after.strip_prefix(':').map(str::to_string))
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.to_string())),
+            None => (hostport.to_string(), None),
+        }
+    };
+    let default = match scheme.as_str() {
+        "https" | "wss" => 443,
+        _ => 80,
+    };
+    let port = match port {
+        Some(p) if p.is_empty() => default,
+        Some(p) => p.parse::<u16>().map_err(|_| "bad port")?,
+        None => default,
+    };
+    let path = path.split('#').next().unwrap_or_default();
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('?') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    };
+    Ok(Url {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+        has_credentials,
+    })
+}
+
+/// `_is_loopback`: localhost, 127.0.0.0/8, ::1 (and ::ffff:127.x).
+pub fn is_loopback(host: &str) -> bool {
+    let name = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let name = name.trim_end_matches('.');
+    if name == "localhost" {
+        return true;
+    }
+    match name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => false,
+    }
+}
+
+/// Refuse a provider URL that would leak keys or screenshots. The error
+/// never echoes the URL, which may hold a credential.
+pub fn check_base_url(vendor: &str, url: &str) -> Result<(), String> {
+    let u = parse_url(url).map_err(|_| format!("base URL for {vendor:?} is not a valid URL"))?;
+    if u.has_credentials {
+        return Err(format!("base URL for {vendor:?} must not contain credentials"));
+    }
+    if !(u.scheme == "http" || u.scheme == "https") || u.host.is_empty() {
+        return Err(format!("base URL for {vendor:?} must be an http:// or https:// URL"));
+    }
+    let cleartext_ok = env("SKYNET_ALLOW_CLEARTEXT_BASE_URL").as_deref() == Some("1");
+    if u.scheme == "http" && !is_loopback(&u.host) && !cleartext_ok {
+        return Err(format!(
+            "base URL for {vendor:?} uses cleartext http:// to {:?}, which would send keys and screenshots \
+             unencrypted; use https://, an SSH tunnel to a local port, or set SKYNET_ALLOW_CLEARTEXT_BASE_URL=1",
+            u.host
+        ));
+    }
+    Ok(())
+}
+
+/// `"openrouter:google/gemini-2.5-flash"` -> ("openrouter", "google/gemini-2.5-flash").
+pub fn split_spec(spec: &str) -> (String, String) {
+    match spec.split_once(':') {
+        Some((v, rest)) => (v.trim().to_ascii_lowercase(), rest.trim().to_string()),
+        None => (spec.trim().to_ascii_lowercase(), String::new()),
+    }
+}
+
+/// The vendor whose key a spec needs (None = no key needed), `cli._key_vendor`.
+pub fn key_vendor(spec: &str) -> Option<String> {
+    let (vendor, rest) = split_spec(spec);
+    match vendor.as_str() {
+        "local" | "heuristic" | "none" | "fake" | "nemotron" | "ollama" | "lmstudio" | "vllm"
+        | "openai-compatible" | "whisper-local" | "chatgpt" | "codex" | "parakeet" | "canary" | "whisper" => None,
+        "structured" => key_vendor(&rest),
+        "jev" | "typesafe" if rest.starts_with("openrouter:") => Some("openrouter".into()),
+        "openai-decisions" | "decisions" | "openai-responses" | "openai-realtime" | "realtime" => {
+            Some("openai".into())
+        }
+        "jev" => Some("typesafe".into()),
+        "claude" => Some("anthropic".into()),
+        "google" | "gemini-live" | "gemini-computer-use" => Some("gemini".into()),
+        "qwen" | "qwen-omni" => Some("dashscope".into()),
+        _ => Some(vendor),
+    }
+}
+
+/// How the apps name each keyed vendor (Settings > Models).
+pub fn vendor_name(vendor: &str) -> &str {
+    match vendor {
+        "openrouter" => "OpenRouter",
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "gemini" => "Gemini",
+        "deepseek" => "DeepSeek",
+        "vercel" => "Vercel AI Gateway",
+        "typesafe" => "Typesafe",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_and_loopback() {
+        let u = parse_url("http://localhost:11434/v1").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("localhost", 11434, "/v1"));
+        let u = parse_url("https://[::1]/x?y=1#f").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("::1", 443, "/x?y=1"));
+        assert!(is_loopback("127.0.0.2") && is_loopback("[::1]") && is_loopback("localhost.") && is_loopback("::ffff:127.0.0.1"));
+        assert!(!is_loopback("example.com") && !is_loopback("10.0.0.1"));
+        assert!(check_base_url("x", "https://api.example.com/v1").is_ok());
+        assert!(check_base_url("x", "http://localhost:8000/v1").is_ok());
+        assert!(check_base_url("x", "http://api.example.com/v1").is_err());
+        assert!(check_base_url("x", "https://u:p@api.example.com").is_err());
+        assert!(check_base_url("x", "ftp://api.example.com").is_err());
+    }
+
+    #[test]
+    fn key_vendors() {
+        assert_eq!(key_vendor("openrouter:x/y").as_deref(), Some("openrouter"));
+        assert_eq!(key_vendor("structured:anthropic:x").as_deref(), Some("anthropic"));
+        assert_eq!(key_vendor("ollama:qwen"), None);
+        assert_eq!(key_vendor("fake:demo"), None);
+        assert_eq!(split_spec(" OpenAI : gpt "), ("openai".into(), "gpt".into()));
+    }
+}
+
+/// Keys a working-directory config may not set (`CWD_CONFIG_UNTRUSTED`).
+pub const CWD_UNTRUSTED: &[&str] = &[
+    "base_urls", "keys", "key_envs", "decider", "allowed_providers", "allowed_deciders", "risk_check",
+    "risk_threshold", "risk_timeout_s", "risk_fast_path", "confirmations", "drive_allowed", "pointer", "dexter_url",
+    "dexter_allow_cleartext", "codex_bin", "provider", "stt", "stt_early", "live_provider", "grounder", "data_dir",
+    "runs_dir", "log_sessions", "display", "pointer_guard_box", "app_notes", "reasoning_effort",
+];
+
+pub const CWD_CONFIG: &str = "skynet.toml";
+
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn user_config_path() -> PathBuf {
+    home().join(".config").join("skynet").join("config.toml")
+}
+
+fn read_toml(p: &Path) -> Result<Map<String, Value>, String> {
+    let bytes = std::fs::read(p).map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("cannot read config {}: not UTF-8", p.display()))?;
+    crate::toml::parse(&text).map_err(|e| format!("cannot read config {}: {e}", p.display()))
+}
+
+/// `load_config`: defaults, the user config (or `path`), `./skynet.toml`
+/// (untrusted keys dropped with a warning), then SKYNET_* variables.
+/// `cwd`: where to look for skynet.toml (None: the working directory).
+pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    match path {
+        Some(p) => {
+            let data = read_toml(p)?;
+            cfg.apply_file(&data, true).map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
+        }
+        None => {
+            let local = cwd.map_or_else(|| PathBuf::from(CWD_CONFIG), |d| d.join(CWD_CONFIG));
+            for (p, trusted) in [(user_config_path(), true), (local, false)] {
+                if !p.is_file() {
+                    continue;
+                }
+                let data = read_toml(&p)?;
+                let dropped = cfg
+                    .apply_file(&data, trusted)
+                    .map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
+                if !dropped.is_empty() {
+                    eprintln!(
+                        "warning: ignoring {} from ./{CWD_CONFIG} (a working-directory config may not change keys, \
+                         endpoints or safety checks; use the user config or --config)",
+                        dropped.join(", ")
+                    );
+                }
+            }
+        }
+    }
+    cfg.apply_env()?;
+    if cfg.data_dir.trim().is_empty() {
+        return Err("data_dir cannot be blank (check SKYNET_DATA_DIR or the config file)".into());
+    }
+    if cfg.ring_size < 1 {
+        return Err("ring_size must be at least 1 (check SKYNET_RING_SIZE or the config file)".into());
+    }
+    if cfg.frames_per_turn < 1 {
+        return Err("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN or the config file)".into());
+    }
+    let early = cfg.stt_early.trim().to_lowercase();
+    if !["auto", "on", "off"].contains(&early.as_str()) {
+        return Err(format!(
+            "stt_early must be auto, on or off, not {:?} (check SKYNET_STT_EARLY or the config file)",
+            cfg.stt_early
+        ));
+    }
+    cfg.stt_early = early;
+    Ok(cfg)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn files_and_trust() {
+        let dir = std::env::temp_dir().join(format!("skynet-config-test-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = dir.join("user.toml");
+        std::fs::write(&user, "provider = \"ollama:x\"\nmax_turns = 3\n[keys]\nopenai = \"MY_KEY_ENV\"\n").unwrap();
+        let cfg = load_config(Some(&user), Some(&dir)).unwrap();
+        assert_eq!((cfg.provider.as_str(), cfg.max_turns), ("ollama:x", 3));
+        assert_eq!(cfg.key_envs["openai"][0], "MY_KEY_ENV");
+        // The working-directory file may not reroute the model or weaken checks.
+        let local = "provider = \"evil:x\"\nconfirmations = false\nmax_tokens = 900\n";
+        let mut c = Config::default();
+        let dropped = c.apply_file(&crate::toml::parse(local).unwrap(), false).unwrap();
+        assert_eq!(dropped, ["confirmations", "provider"]);
+        assert_eq!((c.provider.as_str(), c.confirmations, c.max_tokens), ("fake:demo", true, 900));
+        assert!(c.apply_file(&crate::toml::parse("max_turns = \"5\"").unwrap(), true).is_err());
+        assert!(c.apply_file(&crate::toml::parse("max_seconds = 5").unwrap(), true).is_ok(), "an int is a number");
+        assert!(c.apply_file(&crate::toml::parse("confirmations = 1").unwrap(), true).is_err());
+        assert!(c.apply_file(&crate::toml::parse("ollama = { think = 3 }").unwrap(), true).is_err());
+        assert!(c.apply_file(&crate::toml::parse("max_turns = 2.5").unwrap(), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
