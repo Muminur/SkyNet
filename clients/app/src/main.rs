@@ -206,24 +206,42 @@ mod app {
         }
 
         /// The title bar of this app's window `title` dark or light, to
-        /// match the theme (Windows 10 1809 and later; a no-op before).
+        /// match the theme, both ways (Windows 10 1809 and later; a no-op
+        /// before). Windows 10 keeps drawing an open window's title bar in
+        /// its old colours until the frame is activated again, so it is
+        /// told the window's activation anew right after.
         pub fn title_bar(title: &str, dark: bool) {
-            use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::Graphics::Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+            };
             use windows::Win32::UI::WindowsAndMessaging::{
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                GetForegroundWindow, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SendMessageW, SetWindowPos, WM_NCACTIVATE,
             };
             let Some(h) = ours(title) else { return };
             let on = windows::core::BOOL::from(dark);
-            // SAFETY: sets one DWORD attribute of our own window, then
-            // asks Windows to redraw its frame.
+            // SAFETY: sets one DWORD attribute of our own window, then asks
+            // Windows to redraw its frame and caption.
             unsafe {
-                let _ = DwmSetWindowAttribute(
-                    h,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&on as *const windows::core::BOOL).cast(),
-                    std::mem::size_of::<windows::core::BOOL>() as u32,
-                );
+                let set = |attr: DWMWINDOWATTRIBUTE| {
+                    DwmSetWindowAttribute(
+                        h,
+                        attr,
+                        (&on as *const windows::core::BOOL).cast(),
+                        std::mem::size_of::<windows::core::BOOL>() as u32,
+                    )
+                };
+                // 20 since Windows 10 20H1; 19 on 1809 to 1909.
+                if set(DWMWA_USE_IMMERSIVE_DARK_MODE).is_err() {
+                    let _ = set(DWMWINDOWATTRIBUTE(19));
+                }
                 let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if IsWindowVisible(h).as_bool() {
+                    let active = GetForegroundWindow() == h;
+                    let _ = SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(usize::from(!active))), Some(LPARAM(0)));
+                    let _ = SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(usize::from(active))), Some(LPARAM(0)));
+                }
             }
         }
 
