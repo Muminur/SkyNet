@@ -121,6 +121,28 @@ pub fn history_model(
     }
 }
 
+/// What History's "Replay in Dry-run" sends for task `id`: its request (the
+/// title, as on the Mac), refused while a task runs.
+pub fn replay_plan(h: &History, id: &str, busy: bool) -> Result<String, String> {
+    if busy {
+        return Err("SkyNet is working on a task. Wait for it or press Stop, then replay.".into());
+    }
+    let t = h.get(id).ok_or("That task is no longer in History.")?;
+    let text = t.title.trim();
+    if text.is_empty() {
+        return Err("This task has no request to replay.".into());
+    }
+    Ok(text.to_string())
+}
+
+/// What History's "Copy log" puts on the clipboard for task `id`.
+pub fn copy_plan(h: &History, id: &str) -> Result<String, String> {
+    h.get(id).map(history::log).ok_or_else(|| "That task is no longer in History.".into())
+}
+
+pub const REPLAY_SENT: &str = "Replaying in Dry-run: SkyNet shows what it would do and clicks nothing.";
+pub const LOG_COPIED: &str = "Copied the log.";
+
 /// One stored app as the Notes list shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoteRow {
@@ -163,6 +185,10 @@ pub struct Hooks {
     pub utc_offset_s: Box<dyn Fn() -> i64>,
     /// Hands `memory.set` text to the session.
     pub send_memory: Box<dyn Fn(String)>,
+    /// Hands a History replay's request to the session.
+    pub replay: Box<dyn Fn(String)>,
+    /// Puts text on the clipboard.
+    pub copy: Box<dyn Fn(&str) -> Result<(), String>>,
     /// Brings this app's window with that title to the front.
     pub to_front: Box<dyn Fn(&str)>,
     pub dark: Box<dyn Fn() -> bool>,
@@ -275,6 +301,7 @@ impl Panels {
         w.set_has_newer(model.has_newer);
         w.set_has_older(model.has_older);
         w.set_empty_text(model.empty_text.into());
+        w.set_busy(lock(&self.journal).busy);
         let d = model.detail;
         w.set_selected(d.as_ref().map(|d| d.id.clone()).unwrap_or_default().into());
         w.set_detail_title(d.as_ref().map(|d| d.title.clone()).unwrap_or_default().into());
@@ -371,6 +398,7 @@ impl Panels {
                         v.page = v.page.saturating_add_signed(d as isize);
                         v.selected = None;
                     }
+                    p.history.set_action_status("".into());
                     p.fill_history();
                 }
             });
@@ -380,8 +408,39 @@ impl Panels {
             self.history.on_select(move |id| {
                 if let Some(p) = me() {
                     p.view.borrow_mut().selected = Some(id.to_string());
+                    p.history.set_action_status("".into());
                     p.fill_history();
                 }
+            });
+        }
+        {
+            let me = me.clone();
+            self.history.on_replay(move |id| {
+                let Some(p) = me() else { return };
+                let plan = {
+                    let j = lock(&p.journal);
+                    replay_plan(&j.history, &id, j.busy)
+                };
+                let status = match plan {
+                    Ok(text) => {
+                        (p.hooks.replay)(text);
+                        REPLAY_SENT.to_string()
+                    }
+                    Err(e) => e,
+                };
+                p.history.set_action_status(status.into());
+            });
+        }
+        {
+            let me = me.clone();
+            self.history.on_copy_log(move |id| {
+                let Some(p) = me() else { return };
+                let log = copy_plan(&lock(&p.journal).history, &id);
+                let status = match log.and_then(|text| (p.hooks.copy)(&text)) {
+                    Ok(()) => LOG_COPIED.to_string(),
+                    Err(e) => format!("Could not copy the log: {e}"),
+                };
+                p.history.set_action_status(status.into());
             });
         }
         {
@@ -512,8 +571,10 @@ mod tests {
         assert_eq!(history_model(&h, "", 0, None, T, 0).empty_text, "No tasks yet");
         h.update(&TaskUpdate { notes: Some(vec!["Saved".into(), "twice".into()]), ..up("1", "done", "save it") }, T);
         h.update(&up("2", "active", "rename it"), T + 1_000);
-        h.record("s", Step { cmd_id: "c1".into(), line: "press ctrl+s".into(), ok: true, error: None });
-        h.record("s", Step { cmd_id: "c2".into(), line: "click 3 4".into(), ok: false, error: Some("gone".into()) });
+        h.record("s", Step { cmd_id: "c1".into(), line: "press ctrl+s".into(), ok: true, error: None, ms: None });
+        let failed =
+            Step { cmd_id: "c2".into(), line: "click 3 4".into(), ok: false, error: Some("gone".into()), ms: None };
+        h.record("s", failed);
         let m = history_model(&h, "", 0, None, T + 5_000, 0);
         assert_eq!(m.rows.len(), 2);
         assert_eq!(m.rows[0].title, "rename it");
@@ -549,6 +610,30 @@ mod tests {
         assert!(m.has_newer && m.has_older);
         let last = history_model(&h, "", 9, None, T, 0);
         assert_eq!((last.page, last.rows.len(), last.has_older), (2, 1, false));
+    }
+
+    #[test]
+    fn replay_sends_the_request_unless_a_task_runs() {
+        let mut h = History::default();
+        h.update(&up("1", "done", "  open the report  "), T);
+        h.update(&up("2", "stopped", "   "), T + 1);
+        let id = h.tasks[1].id.clone();
+        assert_eq!(replay_plan(&h, &id, false).as_deref(), Ok("open the report"));
+        assert!(replay_plan(&h, &id, true).unwrap_err().contains("working on a task"), "refused while a task runs");
+        assert!(replay_plan(&h, "gone", false).is_err());
+        assert!(replay_plan(&h, &h.tasks[0].id, false).is_err(), "nothing to replay");
+    }
+
+    #[test]
+    fn copy_log_is_the_tasks_lines_and_times() {
+        let mut h = History::default();
+        h.update(&up("1", "active", "save it"), T);
+        h.record("s", Step { cmd_id: "c1".into(), line: "press ctrl+s".into(), ok: true, error: None, ms: None });
+        h.clock("s", "c1", 1_500.0);
+        h.record("s", Step { cmd_id: "c2".into(), line: "wait 500".into(), ok: false, error: None, ms: None });
+        let id = h.tasks[0].id.clone();
+        assert_eq!(copy_plan(&h, &id).as_deref(), Ok("press ctrl+s\t1.50 s\nwait 500\t0.00 s"));
+        assert!(copy_plan(&h, "gone").is_err());
     }
 
     #[test]

@@ -202,6 +202,12 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// History's "Replay in Dry-run": the brain starts it as a model task
+    /// (the title may be model text), so it is never remembered.
+    pub fn send_replay(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "replay": true }))
+    }
+
     /// `memory.set`: the user's local memory as planner context for this
     /// session ("" clears it), cut to the protocol's 2000 characters.
     pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
@@ -387,7 +393,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Clock(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

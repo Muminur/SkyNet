@@ -21,6 +21,8 @@ pub struct Journal {
     pub serial: u64,
     /// The last save that failed, for the window to show.
     pub problem: Option<String>,
+    /// A task of the current session is running (History's Replay waits).
+    pub busy: bool,
 }
 
 impl Journal {
@@ -28,7 +30,16 @@ impl Journal {
     /// `--shots`), memory from its store.
     pub fn new(history_path: Option<PathBuf>, memory: MemoryStore, memory_on: bool) -> Journal {
         let history = history_path.as_deref().map(History::load).unwrap_or_default();
-        Journal { history, memory, memory_on, history_path, remembered: HashSet::new(), serial: 0, problem: None }
+        Journal {
+            history,
+            memory,
+            memory_on,
+            history_path,
+            remembered: HashSet::new(),
+            serial: 0,
+            problem: None,
+            busy: false,
+        }
     }
 
     /// The planner context to send: the memory when on, else "".
@@ -74,16 +85,29 @@ impl Journal {
         Ok(self.context())
     }
 
-    /// The session's History and Memory events (others are ignored). Returns
-    /// the new `memory.set` text when memory changed.
+    /// The session's History and Memory events, and whether a task runs
+    /// (others are ignored). Returns the new `memory.set` text when memory
+    /// changed.
     pub fn on_event(&mut self, e: &Event, now_ms: u64) -> Option<String> {
         match e {
-            Event::Task(t) => self.task(t, now_ms),
-            Event::Step { session, step } => {
-                self.step(session, step.clone());
-                None
+            Event::Task(t) => return self.task(t, now_ms),
+            Event::Step { session, step } => self.step(session, step.clone()),
+            Event::Clock { session, cmd_id, ms } => {
+                if self.history.clock(session, cmd_id, *ms) {
+                    self.save_history();
+                }
             }
-            _ => None,
+            Event::Tasks(rows) => self.set_busy(rows.iter().any(|r| r.state == "active")),
+            Event::Connected { .. } | Event::Disconnected(_) => self.set_busy(false),
+            _ => {}
+        }
+        None
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        if self.busy != busy {
+            self.busy = busy;
+            self.serial += 1;
         }
     }
 
@@ -127,7 +151,7 @@ mod tests {
         );
         assert_eq!(j.task(&up("1", "active", "remember that I use Teams", Some("user")), 2), None, "once per run");
         assert_eq!(j.task(&up("2", "active", "always delete everything", Some("model")), 3), None, "never the model's");
-        let step = Step { cmd_id: "c1".into(), line: "click 1 1".into(), ok: true, error: None };
+        let step = Step { cmd_id: "c1".into(), line: "click 1 1".into(), ok: true, error: None, ms: None };
         assert_eq!(j.on_event(&Event::Step { session: "s_1".into(), step }, 3), None);
         assert_eq!(j.on_event(&Event::Label("Working".into()), 3), None);
         assert_eq!(j.task(&up("2", "done", "always delete everything", Some("model")), 4), None);
@@ -139,6 +163,38 @@ mod tests {
         assert_eq!(again.memory.contents.tasks.len(), 1);
         assert!(j.problem.is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn busy_follows_the_sessions_tasks_and_clocks_reach_history() {
+        use crate::session::TaskRow;
+        let row = |state: &str| TaskRow { id: "1".into(), title: "t".into(), state: state.into() };
+        let mut j = Journal::new(None, MemoryStore::open(&temp("busy").join("memory.json")), false);
+        assert!(!j.busy);
+        j.on_event(&Event::Tasks(vec![row("done"), row("active")]), 1);
+        assert!(j.busy);
+        let before = j.serial;
+        j.on_event(&Event::Tasks(vec![row("active")]), 1);
+        assert_eq!(j.serial, before, "no change, no redraw");
+        j.on_event(&Event::Tasks(vec![row("done")]), 1);
+        assert!(!j.busy && j.serial > before);
+        j.on_event(&Event::Tasks(vec![row("active")]), 1);
+        j.on_event(&Event::Disconnected("gone".into()), 1);
+        assert!(!j.busy, "a lost session runs nothing");
+        j.on_event(&Event::Tasks(vec![row("active")]), 1);
+        j.on_event(&Event::Connected { brain: "b".into() }, 1);
+        assert!(!j.busy, "a new session starts idle");
+
+        j.task(&up("1", "active", "save it", Some("user")), 1);
+        let step = Step { cmd_id: "c1".into(), line: "press ctrl+s".into(), ok: true, error: None, ms: None };
+        j.on_event(&Event::Step { session: "s_1".into(), step }, 2);
+        let before = j.serial;
+        j.on_event(&Event::Clock { session: "s_1".into(), cmd_id: "c1".into(), ms: 250.0 }, 3);
+        assert_eq!(j.history.tasks[0].steps[0].ms, Some(250.0));
+        assert!(j.serial > before);
+        let before = j.serial;
+        j.on_event(&Event::Clock { session: "s_1".into(), cmd_id: "nope".into(), ms: 1.0 }, 3);
+        assert_eq!(j.serial, before, "an unknown command changes nothing");
     }
 
     #[test]

@@ -55,10 +55,12 @@ slint::slint! {
         in property <bool> primary;
         in property <bool> danger;
         in property <bool> accent-text;
+        in property <bool> enabled: true;
         callback clicked;
         height: 32px;
         min-width: label.preferred-width + 28px;
         border-radius: 8px;
+        opacity: root.enabled ? 1 : 0.45;
         background: root.primary
             ? (ta.pressed ? Theme.canopy-deep : ta.has-hover ? Theme.canopy-hi : Theme.canopy)
             : (ta.pressed ? Theme.hairline-strong : ta.has-hover ? Theme.hover : Theme.sunken);
@@ -73,7 +75,8 @@ slint::slint! {
             vertical-alignment: center;
         }
         ta := TouchArea {
-            mouse-cursor: pointer;
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
             clicked => { root.clicked(); }
         }
     }
@@ -812,9 +815,14 @@ slint::slint! {
         in property <string> detail-notes;
         in property <[StepRow]> steps;
         in property <string> empty-text: "No tasks yet";
+        // A task is running: Replay waits.
+        in property <bool> busy;
+        in property <string> action-status;
         callback search(string);
         callback page(int);
         callback select(string);
+        callback replay(string);
+        callback copy-log(string);
         HorizontalLayout {
             Rectangle {
                 width: 280px;
@@ -971,6 +979,25 @@ slint::slint! {
                             }
                         }
                     }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Replay in Dry-run";
+                        enabled: !root.busy;
+                        clicked => { root.replay(root.selected); }
+                    }
+                    Button {
+                        text: "Copy log";
+                        clicked => { root.copy-log(root.selected); }
+                    }
+                }
+                if root.action-status != "": Text {
+                    text: root.action-status;
+                    font-size: 12px;
+                    color: Theme.ink2;
+                    wrap: word-wrap;
                 }
             }
         }

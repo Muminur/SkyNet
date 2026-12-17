@@ -410,6 +410,26 @@ pub struct TaskUpdated {
     pub origin: Option<String>,
 }
 
+/// The six clocks of one command, in ms (None: not measured).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ClockReport {
+    pub cmd_id: String,
+    #[serde(default)]
+    pub obs: Option<f64>,
+    #[serde(default)]
+    pub net: Option<f64>,
+    #[serde(default)]
+    pub inf: Option<f64>,
+    #[serde(default)]
+    pub line: Option<f64>,
+    #[serde(default)]
+    pub disp: Option<f64>,
+    #[serde(default)]
+    pub app: Option<f64>,
+    #[serde(default)]
+    pub fb: Option<f64>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -421,6 +441,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    Clock(ClockReport),
     Other(String),
 }
 
@@ -449,6 +470,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::CLOCK_REPORT => BrainEvent::Clock(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -504,8 +526,12 @@ mod tests {
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
         assert_eq!(
-            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
+            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c","inf":300.5,"app":null}}"#).unwrap(),
+            BrainEvent::Clock(ClockReport { cmd_id: "c".into(), inf: Some(300.5), ..ClockReport::default() })
+        );
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"live.state","data":{"on":false}}"#).unwrap(),
+            BrainEvent::Other("live.state".into())
         );
     }
 }
