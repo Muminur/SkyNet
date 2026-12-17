@@ -67,6 +67,8 @@ pub struct Config {
     pub risk_threshold: f64,
     pub risk_timeout_s: f64,
     pub risk_check: String,
+    /// The gate's fast path for plain text fields (`risk_fast_path`).
+    pub risk_fast_path: bool,
     pub confirmations: bool,
     /// Drive for clients that ask for it (B1 has no owner token).
     pub drive_allowed: bool,
@@ -86,6 +88,10 @@ pub struct Config {
     pub partial_every_s: f64,
     /// Where notes and caches live (~/.skynet).
     pub data_dir: String,
+    /// Run logs (`log_sessions`): one JSONL file per session here.
+    pub runs_dir: String,
+    /// Write one JSONL timing log per app session to runs_dir.
+    pub log_sessions: bool,
     pub key_envs: BTreeMap<String, Vec<String>>,
     pub base_urls: BTreeMap<String, String>,
     /// Live mode's realtime model (`gemini-live:gemini-4-live`).
@@ -97,6 +103,23 @@ pub struct Config {
     /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
     pub allowed_providers: Vec<String>,
     pub allowed_deciders: Vec<String>,
+    /// The pointer lane: "" (off), "dexter" or "dexter:ws://host:port/ws".
+    pub pointer: String,
+    /// The dexter-server for `pointer = "dexter"` (SKYNET_DEXTER_URL).
+    pub dexter_url: String,
+    pub pointer_max_seconds: f64,
+    /// When the screen does not show the effect, Dexter presses again: cap it.
+    pub pointer_max_presses: u32,
+    /// "x0,y0,x1,y1" in frame pixels: refuse any frame lit outside it.
+    pub pointer_guard_box: String,
+    /// ws:// to a host that is not this computer is refused unless set.
+    pub dexter_allow_cleartext: bool,
+    /// ChatGPT plan (`chatgpt:`): "" = find a trusted `codex` in the usual
+    /// install folders, then absolute PATH folders; else an absolute path.
+    /// Never set by ./skynet.toml.
+    pub codex_bin: String,
+    /// Reasoning effort per planner turn; "" = the model's default.
+    pub codex_effort: String,
 }
 
 impl Default for Config {
@@ -117,6 +140,7 @@ impl Default for Config {
             risk_threshold: 0.6,
             risk_timeout_s: 2.5,
             risk_check: "mutating".into(),
+            risk_fast_path: true,
             confirmations: true,
             drive_allowed: false,
             stt_language: String::new(),
@@ -127,6 +151,8 @@ impl Default for Config {
             stt_early: "auto".into(),
             partial_every_s: 1.0,
             data_dir: home().join(".skynet").to_string_lossy().into_owned(),
+            runs_dir: "runs".into(),
+            log_sessions: false,
             key_envs: DEFAULT_KEY_ENVS
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -137,6 +163,14 @@ impl Default for Config {
             live_silence_ms: 300,
             allowed_providers: vec![],
             allowed_deciders: vec![],
+            pointer: String::new(),
+            dexter_url: String::new(),
+            pointer_max_seconds: 20.0,
+            pointer_max_presses: 2,
+            pointer_guard_box: String::new(),
+            dexter_allow_cleartext: false,
+            codex_bin: String::new(),
+            codex_effort: "low".into(),
         }
     }
 }
@@ -221,6 +255,9 @@ impl Config {
         if let Some(v) = env("SKYNET_RISK_CHECK") {
             c.risk_check = v;
         }
+        if let Some(v) = env("SKYNET_RISK_FAST_PATH") {
+            c.risk_fast_path = truthy(&v);
+        }
         if let Some(v) = env("SKYNET_CONFIRMATIONS") {
             c.confirmations = truthy(&v);
         }
@@ -256,11 +293,41 @@ impl Config {
         if let Some(v) = env("SKYNET_DATA_DIR") {
             c.data_dir = v;
         }
+        if let Some(v) = env("SKYNET_RUNS_DIR") {
+            c.runs_dir = v;
+        }
+        if let Some(v) = env("SKYNET_LOG_SESSIONS") {
+            c.log_sessions = truthy(&v);
+        }
         if let Some(v) = env("SKYNET_LIVE_PROVIDER") {
             c.live_provider = v;
         }
         if let Some(v) = env("SKYNET_GROUNDER") {
             c.grounder = v;
+        }
+        if let Some(v) = env("SKYNET_POINTER") {
+            c.pointer = v;
+        }
+        if let Some(v) = env("SKYNET_DEXTER_URL") {
+            c.dexter_url = v;
+        }
+        if let Some(v) = num("SKYNET_POINTER_MAX_SECONDS")? {
+            c.pointer_max_seconds = v;
+        }
+        if let Some(v) = int("SKYNET_POINTER_MAX_PRESSES")? {
+            c.pointer_max_presses = v.max(0) as u32;
+        }
+        if let Some(v) = env("SKYNET_POINTER_GUARD_BOX") {
+            c.pointer_guard_box = v;
+        }
+        if let Some(v) = env("SKYNET_DEXTER_ALLOW_CLEARTEXT") {
+            c.dexter_allow_cleartext = truthy(&v);
+        }
+        if let Some(v) = env("SKYNET_CODEX_BIN") {
+            c.codex_bin = v;
+        }
+        if let Some(v) = env("SKYNET_CODEX_EFFORT") {
+            c.codex_effort = v;
         }
         if let Some(v) = int("SKYNET_LIVE_SILENCE_MS")? {
             c.live_silence_ms = v.clamp(0, 60_000) as u32;
@@ -306,6 +373,7 @@ impl Config {
                 "risk_timeout_s" => self.risk_timeout_s = float()?,
                 "risk_check" => self.risk_check = string()?,
                 "confirmations" => self.confirmations = boolean()?,
+                "risk_fast_path" => self.risk_fast_path = boolean()?,
                 "drive_allowed" => self.drive_allowed = boolean()?,
                 "stt_language" => self.stt_language = string()?,
                 "reasoning_effort" => self.reasoning_effort = string()?,
@@ -314,8 +382,18 @@ impl Config {
                 "stt_early" => self.stt_early = string()?,
                 "partial_every_s" => self.partial_every_s = float()?,
                 "data_dir" => self.data_dir = string()?,
+                "runs_dir" => self.runs_dir = string()?,
+                "log_sessions" => self.log_sessions = boolean()?,
                 "live_provider" => self.live_provider = string()?,
                 "grounder" => self.grounder = string()?,
+                "pointer" => self.pointer = string()?,
+                "dexter_url" => self.dexter_url = string()?,
+                "pointer_max_seconds" => self.pointer_max_seconds = float()?,
+                "pointer_max_presses" => self.pointer_max_presses = int()?.max(0) as u32,
+                "pointer_guard_box" => self.pointer_guard_box = string()?,
+                "dexter_allow_cleartext" => self.dexter_allow_cleartext = boolean()?,
+                "codex_bin" => self.codex_bin = string()?,
+                "codex_effort" => self.codex_effort = string()?,
                 "live_silence_ms" => self.live_silence_ms = int()?.clamp(0, 60_000) as u32,
                 "allowed_providers" | "allowed_deciders" => {
                     let items = value
@@ -648,6 +726,9 @@ pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, St
     cfg.apply_env()?;
     if cfg.data_dir.trim().is_empty() {
         return Err("data_dir cannot be blank (check SKYNET_DATA_DIR or the config file)".into());
+    }
+    if cfg.runs_dir.trim().is_empty() {
+        return Err("runs_dir cannot be blank (check --runs-dir, SKYNET_RUNS_DIR or the config file)".into());
     }
     if cfg.ring_size < 1 {
         return Err("ring_size must be at least 1 (check SKYNET_RING_SIZE or the config file)".into());

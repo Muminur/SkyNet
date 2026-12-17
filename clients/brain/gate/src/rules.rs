@@ -320,14 +320,33 @@ impl Rules {
         None
     }
 
+    /// `text_rules`: the deny and agent rules for typed text, on one `type`
+    /// line or on the whole line typed before a Return.
+    pub fn text_rules(&self, text: &str) -> Option<Verdict> {
+        // The Windows check reads the raw text: normalize_for_deny drops
+        // backslashes, which are path separators on Windows. The text is
+        // also read joined the shell's way at a backslash before a line
+        // break ("su\" Return "do ls" is sudo).
+        let joined = crate::agent::join_continuations(text);
+        if deny_text(&normalize_for_deny(text))
+            || (joined != text && deny_text(&normalize_for_deny(&joined)))
+            || (self.platform == Platform::Windows && windows_deny_text(text))
+        {
+            return Some(Verdict::new(Action::Deny, "dangerous shell text"));
+        }
+        match crate::agent::starts_skynet_agent(text) {
+            Some("deny") => Some(Verdict::new(Action::Deny, "starts another SkyNet agent with its checks off")),
+            Some(_) => Some(Verdict::new(Action::Confirm, "starts another SkyNet agent")),
+            None => None,
+        }
+    }
+
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
             let text = cmd.text.as_deref().unwrap_or("");
-            // The Windows check reads the raw text: normalize_for_deny drops
-            // backslashes, which are path separators on Windows.
-            if deny_text(&normalize_for_deny(text)) || (self.platform == Platform::Windows && windows_deny_text(text)) {
-                return Some(Verdict::new(Action::Deny, "dangerous shell text"));
+            if let Some(v) = self.text_rules(text) {
+                return Some(v);
             }
             if has_line_break(text) {
                 // Typing this presses Return mid-text in whatever app has focus.

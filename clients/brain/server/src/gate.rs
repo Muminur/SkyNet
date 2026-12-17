@@ -4,16 +4,16 @@
 //! module adds the risk score from the decider, the name floor, the order
 //! of verdicts and the line typed since the last Return.
 //!
-//! Not ported yet: the fast path (`press #N` / `type #N` on a plain field
-//! without a decider call), the "starts another agent" rule and backslash
-//! line continuations in the typed line.
+//! The fast path (`press #N` / `type #N` on an ordinary named text field,
+//! without a decider call) is here; the deny and "starts another agent"
+//! rules on typed text are `skynet_gate::Rules::text_rules`.
 
 use std::collections::BTreeSet;
 
 use skynet_gate::rules::{
     CHORD_MODIFIERS, LINE_BREAKS, Rules, TEXT_VERBS, has_line_break, is_focus_key, reported_held, typed_key,
 };
-use skynet_gate::{Action, Platform, deny_text, normalize_for_deny, windows_deny_text};
+use skynet_gate::{Action, Platform};
 use skynet_lines::Command;
 use skynet_lines::commands::{NAME_KEYS, element_name, quote};
 use skynet_lines::elements::element_role;
@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::decider::{DecideError, Decider, LocalDecider, normalized_score, risk};
 use crate::provider::Image;
 use std::time::Duration;
-use crate::risky::{backs_out, risky};
+use crate::risky::{backs_out, readings, risky};
 
 pub const TYPED_LINE_CAP: usize = 4000;
 pub const TYPED_LINE_NOTE: &str = " (the whole typed line)";
@@ -40,6 +40,8 @@ pub struct Verdict {
     pub reason: String,
     pub risk: Option<f64>,
     pub backend: String,
+    /// Allowed by the fast path, without a decider call.
+    pub fast: bool,
 }
 
 impl Verdict {
@@ -49,6 +51,7 @@ impl Verdict {
             reason: reason.into(),
             risk: None,
             backend: String::new(),
+            fast: false,
         }
     }
 
@@ -58,6 +61,7 @@ impl Verdict {
             reason: reason.into(),
             risk: self.risk,
             backend: self.backend.clone(),
+            fast: false,
         }
     }
 }
@@ -179,6 +183,138 @@ fn unside(k: &str) -> String {
     }
 }
 
+// ------------------------------------------------------------------ fast path
+
+/// The roles the fast path may act on: ordinary text and search fields
+/// (`FAST_INPUT_ROLES`). Text areas (documents, terminals, editors) and
+/// combo boxes are left out.
+pub const FAST_INPUT_ROLES: &[&str] = &["AXTextField", "AXSearchField"];
+pub const FAST_VERBS: &[&str] = &["el_press", "el_type"];
+/// A fast line goes to the client with `ax_only`: if the field refuses AX
+/// focus, the client refuses the line with this error instead of clicking
+/// or typing at the element's centre, and the brain checks it the normal way.
+pub const AX_FOCUS_FAILED: &str = "ax_focus_failed";
+
+// Names of fields that take credentials, payment, identity or recovery
+// details (`SENSITIVE_FIELD`), copied from src/skynet/safety/gate.py.
+const SENSITIVE_LATIN: &str = concat!(
+    "pass|pwd|kennw|wachtw|hasł|hasl|contrase|senha|mot de passe|mdp|parola|",
+    "user|benutzer|utilisateur|usuari|utilizador|utente|gebruiker|użytkown|uzytkown|nutzer|",
+    "login|log in|logon|sign in|signin|anmeld|einlogg|identifiant|connexion|inloggen|accedi|",
+    "mail|courriel|correo|account|konto|compte|cuenta|conta|conto|rekening|",
+    "card|karte|karten|carte|tarjeta|cartão|cartao|carta|kaart|karta|karty|",
+    "cvv|cvc|csc|cvn|cid|cryptogramme|prüfziffer|pruefziffer|iban|swift|routing|sort code|bank|",
+    "code|codice|código|codigo|kod|otp|one-time|one time|einmal|",
+    "verif|bestätig|bestatig|vérif|weryfik|controll|",
+    "secur|sécur|segur|sicher|sicur|beveilig|bezpiecz|",
+    "token|secret|geheim|segredo|secreto|private|privat|privé|privad|",
+    "seed|recover|recuper|récupér|wiederherst|herstel|odzysk|ripristin|phrase|mnemonic|wallet|",
+    "expir|ablauf|gültig|gultig|verval|vencim|caducid|validade|scadenz|ważno|wazno|",
+    "valid thru|valid until|mm/yy|mm / yy|mm/aa|mm/jj|",
+    "holder|inhaber|titulaire|titular|titolare|kaarthouder|posiadacz|",
+    "digit|ziffer|chiffre|dígito|digito|cifra|cijfer|cyfr|",
+    "phone|telefon|téléphone|teléfono|telefone|telefoon|mobil|handy|cell|",
+    "address|adress|adresse|direcci|endereç|endereco|indirizz|adres|",
+    "birth|geburt|naissance|nacimiento|nascimento|urodz|",
+    "passport|passeport|pasaporte|reisepass|paszport|",
+    "social security|ssn|steuer|fiscal|tax|nif|cpf|dni|pesel|",
+    "number|nummer|numéro|número|numero|numer|",
+    "credit|crédit|crédito|kredit|debit|débit|billing|payment|zahlung|paiement|pago|pagamento|pagament|płatn|platn|",
+    "auth|2fa|mfa|two-factor|two factor|",
+    "clave|sifre|şifre|sandi|losenord|lösenord|salasana|heslo|jelsz|mat khau|mật khẩu|",
+    "kart|kartu|thẻ|blz|maiden|answer|respuesta|antwort|reponse|réponse",
+);
+const SENSITIVE_OTHER: &str = concat!(
+    "карт|код|пароль|парол|пин|пошт|пользоват|логин|учетн|учётн|почт|счет|счёт|банк|телефон|адрес|номер|",
+    "подтвержд|провер|безопасн|срок|действ|держател|владел|восстанов|фраз|секрет|ключ|оплат|платеж|платёж|",
+    "بطاق|رمز|كود|كلمة المرور|كلمة السر|مستخدم|حساب|بريد|هاتف|جوال|عنوان|رقم|تحقق|أمان|امان|انتهاء|",
+    "صلاحية|حامل|سري|استرداد|استعادة|عبارة|مفتاح|دفع|",
+    "कार्ड|कोड|पासवर्ड|उपयोगकर्ता|यूज़र|यूजर|पिन|खाता|ईमेल|फ़ोन|फोन|मोबाइल|पता|नंबर|संख्या|सत्यापन|",
+    "सुरक्षा|समाप्ति|धारक|ओटीपी|पुनर्प्राप्ति|वाक्यांश|",
+    "卡|码|碼|密|用户|用戶|帐|账|帳|户|戶|邮|郵|电话|電話|手机|手機|地址|号|號|验证|驗證|安全|",
+    "有效期|持卡|助记|助記|恢复|恢復|私钥|私鑰|支付|",
+    "カード|コード|パスワード|ユーザ|暗証|口座|メール|携帯|住所|番号|認証|確認|セキュリティ|有効期限|",
+    "名義|秘密|復元|リカバリ|シード|フレーズ|",
+    "카드|코드|비밀번호|암호|사용자|아이디|계좌|이메일|메일|전화|휴대|주소|번호|인증|확인|보안|유효|만료|",
+    "소유자|명의|복구|시드|문구|비밀",
+);
+
+fn sensitive_field() -> &'static skynet_pycompat::re::PyRe {
+    static RE: std::sync::OnceLock<skynet_pycompat::re::PyRe> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        skynet_pycompat::re::PyRe::plain(&format!(
+            r"{SENSITIVE_LATIN}|{SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b"
+        ))
+    })
+}
+
+/// The script of a letter, as the start of its Unicode name reads it
+/// (`_KNOWN_SCRIPTS`), by code point range; None for any other script.
+fn letter_script(c: char) -> Option<&'static str> {
+    Some(match c as u32 {
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x24F | 0x250..=0x2AF | 0x1D00..=0x1D2B
+        | 0x1D62..=0x1D65 | 0x1D6B..=0x1D77 | 0x1D79..=0x1D9A | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F
+        | 0xA722..=0xA76F | 0xA771..=0xA787 | 0xA78B..=0xA7FF | 0xAB30..=0xAB5A | 0xAB60..=0xAB68 => "LATIN",
+        0x400..=0x52F | 0x1C80..=0x1C8F | 0xA640..=0xA69F => "CYRILLIC",
+        0x600..=0x6FF | 0x750..=0x77F | 0x870..=0x89F | 0x8A0..=0x8FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => "ARABIC",
+        0x900..=0x97F | 0xA8E0..=0xA8FF => "DEVANAGARI",
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F => "CJK",
+        0x3041..=0x309F => "HIRAGANA",
+        0x30A0..=0x30FF | 0x31F0..=0x31FF => "KATAKANA",
+        0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF => "HANGUL",
+        _ => return None,
+    })
+}
+
+/// `fast_name_ok`: true only for a field name the fast path understands and
+/// that names nothing sensitive. Fails closed: digits (OTP boxes such as
+/// "Digit 1"), fewer than two letters, letters from a script the lists do
+/// not cover, Latin mixed with Cyrillic, a risk word or a sensitive stem in
+/// any reading.
+pub fn fast_name_ok(text: &str) -> bool {
+    let n = crate::risky::normalize(text);
+    let letters: Vec<char> = n.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() < 2 || n.chars().any(|c| skynet_pycompat::text::digit_value(c).is_some()) {
+        return false;
+    }
+    let mut scripts = BTreeSet::new();
+    for c in letters {
+        match letter_script(c) {
+            Some(s) => {
+                scripts.insert(s);
+            }
+            None => return false,
+        }
+    }
+    if scripts.contains("LATIN") && scripts.contains("CYRILLIC") {
+        return false;
+    }
+    if risky(text) {
+        return false;
+    }
+    !readings(text).iter().any(|r| sensitive_field().is_search(r))
+}
+
+/// `plain_line`: one line of plain text: no line break, no control
+/// character (Tab, Escape ...) and no format character (zero-width, bidi).
+pub fn plain_line(text: &str) -> bool {
+    !has_line_break(text) && !text.chars().any(|c| is_cc(c) || skynet_pycompat::text::is_format_char(c))
+}
+
+/// `fast_field`: an ordinary named text field the fast path may act on.
+pub fn fast_field(el: &Map<String, Value>) -> bool {
+    let role = el.get("role").and_then(Value::as_str).unwrap_or_default();
+    let subrole = el.get("subrole").and_then(Value::as_str).unwrap_or_default();
+    if !FAST_INPUT_ROLES.contains(&role) || format!("{role} {subrole}").to_lowercase().contains("secure") {
+        return false;
+    }
+    if element_name(&Value::Object(el.clone())).is_empty() || !element_dialog(el).is_empty() {
+        return false; // unnamed, or in a dialog: the screen decides
+    }
+    let names = element_names(el);
+    !names.is_empty() && names.iter().all(|n| fast_name_ok(n))
+}
+
 /// Text typed since the last Return, for the whole session.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TypedLine {
@@ -206,6 +342,11 @@ pub struct Gate<'a> {
     /// How long the decider may take before the offline check answers.
     pub timeout: Duration,
     pub decider: &'a mut dyn Decider,
+    /// `risk_fast_path`: the first tier for plain text fields.
+    pub fast_path: bool,
+    /// False: skip the fast path (a fast line whose AX focus failed is
+    /// checked again the normal way).
+    pub allow_fast: bool,
 }
 
 impl<'a> Gate<'a> {
@@ -233,6 +374,8 @@ impl<'a> Gate<'a> {
             threshold,
             timeout: Duration::from_secs_f64(2.5),
             decider,
+            fast_path: true,
+            allow_fast: true,
         }
     }
 
@@ -242,6 +385,28 @@ impl<'a> Gate<'a> {
 
     fn held_keys(&self) -> BTreeSet<String> {
         self.rules.held_keys(&self.held_with(&[]))
+    }
+
+    /// `fast_allow`: why this command needs no decider call, or None. Only
+    /// `press #N` on, and `type #N` into, an ordinary named text field, with
+    /// no key or mouse button held.
+    pub fn fast_allow(&self, cmd: &Command, planned: &[String]) -> Option<String> {
+        if !self.fast_path || self.rules.mode == "off" || !FAST_VERBS.contains(&cmd.verb.as_str()) {
+            return None;
+        }
+        let held = self.held_with(planned);
+        if !self.rules.held_keys(&held).is_empty() || self.rules.mouse_held(&held) {
+            return None; // a held key turns typing and presses into chords
+        }
+        if cmd.verb == "el_type" && !plain_line(cmd.args.get("text").and_then(Value::as_str).unwrap_or_default()) {
+            return None;
+        }
+        let el = command_element(cmd)?;
+        if !fast_field(el) || !floor(cmd, "", std::slice::from_ref(el)).is_empty() {
+            return None;
+        }
+        let what = element_describe(el);
+        Some(if cmd.verb == "el_press" { format!("focuses {what}") } else { format!("one line into {what}") })
     }
 
     /// Rules plus risk score, no user interaction. `planned`: keys earlier
@@ -264,6 +429,15 @@ impl<'a> Gate<'a> {
             return v.clone();
         }
         if v.is_none() && self.rules.needs_risk_check(&rc, &held) {
+            if let Some(why) = self.fast_allow(cmd, planned).filter(|_| self.allow_fast) {
+                return Verdict {
+                    action: Action::Allow,
+                    reason: format!("fast path: {why}"),
+                    risk: None,
+                    backend: "fast path".into(),
+                    fast: true,
+                };
+            }
             // `_describe`: the target with its dialog, for the risk question.
             let what = match command_element(cmd).or(targets.first()) {
                 Some(el) => {
@@ -299,6 +473,7 @@ impl<'a> Gate<'a> {
                 reason,
                 risk: score,
                 backend,
+                fast: false,
             };
         }
         v.unwrap_or_else(|| Verdict::new(Action::Allow, ""))
@@ -398,12 +573,11 @@ impl<'a> Gate<'a> {
     }
 
     fn text_rules(&self, text: &str) -> Option<Verdict> {
-        let windows = self.rules.platform == Platform::Windows;
-        (deny_text(&normalize_for_deny(text)) || (windows && windows_deny_text(text)))
-            .then(|| Verdict::new(Action::Deny, "dangerous shell text"))
+        self.rules.text_rules(text).map(|v| Verdict::new(v.action, v.reason))
     }
 
-    /// On a Return: the deny rules on the whole line typed since the last one.
+    /// On a Return: the deny and agent rules on the whole line typed since
+    /// the last one.
     pub fn line_check(&self, cmd: &skynet_gate::Command, line: &TypedLine) -> Option<Verdict> {
         if !self.enters_line(cmd) || (line.text.is_empty() && !line.overflow) {
             return None;
@@ -468,6 +642,17 @@ impl<'a> Gate<'a> {
             && (l.action == Action::Deny || v.action == Action::Allow)
         {
             v = v.keeping(l.action, l.reason);
+        }
+        if v.action == Action::Allow && v.fast && (!self.held_keys().is_empty() || self.rules.mouse_held(&held)) {
+            // The fast path was granted with nothing held. A key or button
+            // held now turns the line into a chord the decider never saw.
+            v = Verdict {
+                action: Action::Confirm,
+                reason: "a key or mouse button is held (fast path withdrawn)".into(),
+                risk: None,
+                backend: v.backend,
+                fast: false,
+            };
         }
         if v.action == Action::Confirm && !self.confirmations {
             let r = self.rules.without_confirmations(&rc, skynet_gate::Verdict { action: v.action, reason: v.reason.clone() }, &held);
