@@ -30,8 +30,8 @@ mod app {
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
-    use skynet_app::{Settings, disclosure, login, mode_of, paths};
-    use skynet_app::ui::{ConfirmPill, Disclosure, Popover, Row, SettingsWindow, Theme};
+    use skynet_app::{Settings, disclosure, live, login, mode_of, paths, voice};
+    use skynet_app::ui::{ConfirmPill, Disclosure, LiveTurn, Popover, Row, SettingsWindow, Theme};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
     /// What Windows reports about the screen and the theme.
@@ -289,6 +289,69 @@ mod app {
 
     const MODES: [&str; 3] = ["dry-run", "background", "guide"];
 
+    /// The real microphone as a source of chunks for `voice::Listening`.
+    struct MicChunks(skynet_windows::win::audio::Mic);
+
+    impl voice::Chunks for MicChunks {
+        fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
+            self.0.chunks.recv_timeout(wait)
+        }
+    }
+
+    /// Listen on the microphone chosen in Settings (an unplugged one: the
+    /// default). `talk`: a push to talk; otherwise Live.
+    fn listen(cmds: &Sender<Cmd>, mic: &str, talk: bool) -> Result<voice::Listening, String> {
+        let m = skynet_windows::win::audio::Mic::start_on(mic).map_err(|e| format!("Microphone unavailable: {e}"))?;
+        voice::Listening::start(MicChunks(m), cmds.clone(), talk)
+    }
+
+    /// The speaker and the voice Windows has; either may be missing (no
+    /// sound device): SkyNet still works, silently.
+    struct Out {
+        speaker: Option<skynet_windows::win::audio::Speaker>,
+        voice: Option<skynet_windows::win::audio::Voice>,
+    }
+
+    impl voice::Sound for Out {
+        fn play(&self, pcm: Vec<u8>) {
+            if let Some(s) = &self.speaker {
+                s.play(pcm);
+            }
+        }
+        fn say(&self, text: &str) {
+            if let Some(v) = &self.voice {
+                v.say(text);
+            }
+        }
+        fn hush(&self) {
+            if let Some(s) = &self.speaker {
+                s.flush();
+            }
+            if let Some(v) = &self.voice {
+                v.hush();
+            }
+        }
+    }
+
+    /// A lock that outlives a panic elsewhere.
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Live transcript in the popover.
+    fn show_transcript(p: &Popover, t: &live::Transcript) {
+        let rows: Vec<LiveTurn> = t
+            .turns()
+            .into_iter()
+            .map(|t| LiveTurn {
+                who: if t.user { "You" } else { "SkyNet" }.into(),
+                text: if t.cut { format!("{} —", t.text) } else { t.text }.into(),
+                done: t.done,
+            })
+            .collect();
+        p.set_transcript(ModelRc::new(VecModel::from(rows)));
+    }
+
     /// The brain for the current settings and keys, then a session on it.
     fn reconnect(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings, cmds: &Sender<Cmd>) -> Result<(), String> {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
@@ -358,9 +421,23 @@ mod app {
         popover.set_tasks(ModelRc::from(tasks_model.clone()));
         popover.set_mode_index(MODES.iter().position(|m| *m == settings.borrow().mode).unwrap_or(0) as i32);
         popover.set_app_name(settings.borrow().app.clone().into());
+
+        // Sound out: the agent's voice and spoken replies.
+        let out = Out {
+            speaker: skynet_windows::win::audio::Speaker::start().ok(),
+            voice: skynet_windows::win::audio::Voice::start().ok(),
+        };
+        let replies = Arc::new(voice::Replies::new(Box::new(out), settings.borrow().speak_replies));
+        // Live: the switch, its microphone stream and the transcript, shared
+        // with the session's events.
+        let live_switch: Arc<Mutex<live::Switch>> = Arc::default();
+        let streaming: Arc<Mutex<Option<voice::Listening>>> = Arc::default();
+        let transcript: Arc<Mutex<live::Transcript>> = Arc::default();
         {
-            let pw = popover.as_weak();
+            // Esc closes the popover and stops SkyNet speaking.
+            let (pw, replies) = (popover.as_weak(), replies.clone());
             popover.on_hide_me(move || {
+                replies.hush();
                 if let Some(p) = pw.upgrade() {
                     let _ = p.hide();
                 }
@@ -370,10 +447,30 @@ mod app {
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
         let weak = popover.as_weak();
+        let rp = replies.clone();
+        let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let notify: session::Notify = Arc::new(move |e: Event| {
+            if rp.on_event(&e) {
+                return; // sound only
+            }
             let weak = weak.clone();
+            let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(p) = weak.upgrade() else { return };
+                // Live ended (refused, closed, Stop, Esc twice, the brain
+                // gone): the microphone closes and the switch shows it.
+                if lock(&ls).on_event(&e) {
+                    if let Some(l) = lock(&st).take() {
+                        l.cancel();
+                    }
+                    p.set_live(false);
+                }
+                // New settings restarted the brain while Live was on: on again.
+                let resume = lock(&ls).resumes(&e);
+                if resume {
+                    p.set_live(true);
+                    p.invoke_live_toggled(true);
+                }
                 match e {
                     Event::Connected { .. } => {
                         p.set_status("Ready".into());
@@ -390,7 +487,23 @@ mod app {
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
                         p.set_tasks(ModelRc::new(VecModel::from(rows)));
                     }
-                    Event::Confirm => {}
+                    Event::Confirm | Event::Voice(_) | Event::Stopped => {}
+                    Event::Live { on, error } => {
+                        p.set_live_detail(if on { "Listening and watching" } else { "" }.into());
+                        if let Some(e) = error {
+                            p.set_message(format!("Live mode: {e}").into());
+                        }
+                    }
+                    Event::Transcript { role, text, last } => {
+                        let mut t = lock(&tr);
+                        t.heard(role == "user", &text, last);
+                        show_transcript(&p, &t);
+                    }
+                    Event::Activity { who, active, interrupted } => {
+                        let mut t = lock(&tr);
+                        t.activity(who == "user", active, interrupted);
+                        show_transcript(&p, &t);
+                    }
                 }
             });
         });
@@ -404,7 +517,9 @@ mod app {
         // Start (or restart) the brain off the UI thread: it can take seconds.
         let start = {
             let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), popover.as_weak());
+            let live_switch = live_switch.clone();
             Rc::new(move |s: Settings| {
+                lock(&live_switch).restarting();
                 let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), weak.clone());
                 if let Some(problem) = s.mode_problem()
                     && let Some(p) = weak.upgrade()
@@ -433,9 +548,25 @@ mod app {
                 }
             });
         }
+        // Push to talk while Ctrl+Space is held (None: not talking).
+        let talking: Rc<std::cell::RefCell<Option<voice::Listening>>> = Rc::default();
         {
-            let (cmds, pill) = (cmds.clone(), pill.clone());
+            let (cmds, pill, replies, talking, pw) = (cmds.clone(), pill.clone(), replies.clone(), talking.clone(), popover.as_weak());
+            let (live_switch, streaming) = (live_switch.clone(), streaming.clone());
             popover.on_stop(move || {
+                replies.hush();
+                if let Some(l) = talking.borrow_mut().take() {
+                    l.cancel(); // what was being said is not a request
+                }
+                // Stop ends Live: the microphone closes now (the session tells the brain).
+                lock(&live_switch).flip(false);
+                if let Some(l) = lock(&streaming).take() {
+                    l.cancel();
+                }
+                if let Some(p) = pw.upgrade() {
+                    p.set_talking(false);
+                    p.set_live(false);
+                }
                 pill.dismiss(); // a waiting confirmation is a no
                 let _ = cmds.send(Cmd::Stop);
             });
@@ -459,11 +590,56 @@ mod app {
             });
         }
 
+        // Live: the microphone streams while it is on.
+        {
+            let (cmds, live_switch, streaming, settings, pw) =
+                (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
+            let (talking, transcript) = (talking.clone(), transcript.clone());
+            popover.on_live_toggled(move |on| {
+                if !lock(&live_switch).flip(on) {
+                    return;
+                }
+                if let Some(l) = lock(&streaming).take() {
+                    l.cancel();
+                }
+                let Some(p) = pw.upgrade() else { return };
+                if on {
+                    if let Some(l) = talking.borrow_mut().take() {
+                        l.cancel(); // one microphone stream at a time
+                        p.set_talking(false);
+                    }
+                    match listen(&cmds, &settings.borrow().mic_device, false) {
+                        Ok(l) => *lock(&streaming) = Some(l),
+                        Err(e) => {
+                            lock(&live_switch).flip(false);
+                            p.set_live(false);
+                            p.set_message(e.into());
+                            return;
+                        }
+                    }
+                    let mut t = lock(&transcript);
+                    t.clear();
+                    show_transcript(&p, &t);
+                    p.set_message("".into());
+                    p.set_live_detail("Starting".into());
+                }
+                let _ = cmds.send(Cmd::Live { on, speak: settings.borrow().speak_replies });
+            });
+        }
+
+        // Push to talk: hold Ctrl+Space.
+        let (talk_tx, talk_rx) = channel();
+        if let Err(e) = skynet_app::hotkey::start(talk_tx) {
+            popover.set_message(format!("The talk shortcut is unavailable: {e}").into());
+        }
+
         // Settings.
         let key_names: Vec<SharedString> = KEYS.iter().map(|(label, _)| (*label).into()).collect();
         settings_win.set_key_names(ModelRc::new(VecModel::from(key_names)));
+        // The microphone picker's rows, `(id, label)`, as last shown.
+        let mic_rows: Rc<std::cell::RefCell<Vec<(String, String)>>> = Rc::default();
         let fill_settings = {
-            let (w, settings, keys) = (settings_win.as_weak(), settings.clone(), keys.clone());
+            let (w, settings, keys, mic_rows) = (settings_win.as_weak(), settings.clone(), keys.clone(), mic_rows.clone());
             move || {
                 let Some(w) = w.upgrade() else { return };
                 let s = settings.borrow();
@@ -472,6 +648,19 @@ mod app {
                 w.set_countdown(s.countdown_s as i32);
                 w.set_confirmations(s.confirmations);
                 w.set_at_login(s.launch_at_login);
+                w.set_stt(s.stt.clone().into());
+                w.set_speak(s.speak_replies);
+                w.set_live_provider(s.live_provider.clone().into());
+                let devices: Vec<(String, String)> = skynet_windows::win::audio::microphones()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.id, d.name))
+                    .collect();
+                let (rows, i) = voice::mic_rows(&s.mic_device, &devices);
+                let names: Vec<SharedString> = rows.iter().map(|(_, l)| l.as_str().into()).collect();
+                w.set_mic_names(ModelRc::new(VecModel::from(names)));
+                w.set_mic_index(i as i32);
+                *mic_rows.borrow_mut() = rows;
                 let saved: Vec<&str> =
                     KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
                 w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
@@ -490,6 +679,7 @@ mod app {
         }
         {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
+            let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
@@ -498,6 +688,13 @@ mod app {
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
                 s.confirmations = w.get_confirmations();
                 s.launch_at_login = w.get_at_login();
+                s.stt = w.get_stt().trim().to_string();
+                s.speak_replies = w.get_speak();
+                s.live_provider = w.get_live_provider().trim().to_string();
+                replies.set_speak(s.speak_replies);
+                if let Some((id, _)) = mic_rows.borrow().get(w.get_mic_index().max(0) as usize) {
+                    s.mic_device = id.clone();
+                }
                 *s = s.clone().clamped();
                 let exe = std::env::current_exe().unwrap_or_default();
                 let note = match (s.save(&path), login::apply(&login::Registry, s.launch_at_login, &exe)) {
@@ -607,7 +804,50 @@ mod app {
         let timer = slint::Timer::default();
         {
             let (pw, pillw, pill) = (popover.as_weak(), pill_win.as_weak(), pill.clone());
+            let (cmds, talking, live_switch, replies, settings) =
+                (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                while let Ok(t) = talk_rx.try_recv() {
+                    match t {
+                        skynet_app::hotkey::Talk::Down => {
+                            // Talking over SkyNet: it stops speaking, Live or not.
+                            replies.hush();
+                            if !lock(&live_switch).allows_talk() || talking.borrow().is_some() {
+                                continue; // Live already listens
+                            }
+                            match listen(&cmds, &settings.borrow().mic_device, true) {
+                                Ok(l) => {
+                                    *talking.borrow_mut() = Some(l);
+                                    if let Some(p) = pw.upgrade() {
+                                        p.set_talking(true);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(p) = pw.upgrade() {
+                                        p.set_message(e.into());
+                                    }
+                                }
+                            }
+                        }
+                        skynet_app::hotkey::Talk::Up => {
+                            if let Some(p) = pw.upgrade() {
+                                p.set_talking(false);
+                            }
+                            let Some(l) = talking.borrow_mut().take() else { continue };
+                            // Off the UI thread: the microphone takes a moment to close.
+                            let pw = pw.clone();
+                            std::thread::spawn(move || {
+                                if !l.finish() {
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(p) = pw.upgrade() {
+                                            p.set_message("Hold Ctrl+Space while you talk, then let go.".into());
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
                     match id.as_str() {
@@ -682,6 +922,9 @@ mod app {
             }
         }
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+        if let Some(l) = lock(&streaming).take() {
+            l.cancel(); // the microphone closes; Quit ends Live at the brain
+        }
         let _ = cmds.send(Cmd::Quit);
         sup.lock().unwrap_or_else(|e| e.into_inner()).stop();
         Ok(())

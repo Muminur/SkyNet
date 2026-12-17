@@ -1,6 +1,6 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
-//! mode, the Private-mode app, confirmations, the disclosure the user
-//! accepted and launch at login. Keys never live here (`secrets.rs`).
+//! mode, the Private-mode app, confirmations, voice, the disclosure the
+//! user accepted and launch at login. Keys never live here (`secrets.rs`).
 
 use std::path::Path;
 
@@ -30,6 +30,12 @@ pub struct Settings {
     /// The disclosure version the user accepted (0: not yet).
     pub disclosure: u32,
     pub launch_at_login: bool,
+    /// Say replies with the voice Windows has.
+    pub speak_replies: bool,
+    /// The microphone's endpoint id (empty: the Windows default).
+    pub mic_device: String,
+    /// Live mode's model, `vendor:model` (`live::provider`).
+    pub live_provider: String,
 }
 
 impl Default for Settings {
@@ -44,6 +50,9 @@ impl Default for Settings {
             countdown_s: 3,
             disclosure: 0,
             launch_at_login: false,
+            speak_replies: false,
+            mic_device: String::new(),
+            live_provider: crate::live::DEFAULT_PROVIDER.into(),
         }
     }
 }
@@ -79,6 +88,7 @@ impl Settings {
         if self.decider.trim().is_empty() {
             self.decider = Settings::default().decider;
         }
+        self.live_provider = crate::live::provider(&self.live_provider);
         self
     }
 
@@ -89,6 +99,7 @@ impl Settings {
             ("SKYNET_DECIDER".into(), self.decider.clone()),
             ("SKYNET_STT".into(), self.stt.clone()),
             ("SKYNET_CONFIRMATIONS".into(), if self.confirmations { "1" } else { "0" }.into()),
+            ("SKYNET_LIVE_PROVIDER".into(), crate::live::provider(&self.live_provider)),
         ]
     }
 
@@ -124,11 +135,37 @@ mod tests {
     }
 
     #[test]
+    fn voice_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-voice-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = Settings {
+            mic_device: "{0.0.1.00000000}.{6f1a2b3c-0000-4000-8000-000000000001}".into(),
+            speak_replies: true,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+        std::fs::write(&path, "{\"speak_replies\": true}").unwrap();
+        let older = Settings::load(&path).unwrap();
+        assert_eq!((older.mic_device.as_str(), older.speak_replies), ("", true), "a file from before keeps the default microphone");
+        assert_eq!(older.live_provider, crate::live::DEFAULT_PROVIDER);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn background_needs_an_app() {
         let mut s = Settings { mode: "background".into(), ..Settings::default() };
         assert!(s.mode_problem().is_some());
         s.app = "Notepad".into();
         assert!(s.mode_problem().is_none());
         assert!(s.brain_env().contains(&("SKYNET_PROVIDER".into(), "fake:demo".into())));
+    }
+
+    #[test]
+    fn the_live_model_reaches_the_brain() {
+        let s = Settings { live_provider: "openai-realtime:gpt-realtime-2.1".into(), ..Settings::default() };
+        assert!(s.brain_env().contains(&("SKYNET_LIVE_PROVIDER".into(), "openai-realtime:gpt-realtime-2.1".into())));
+        let odd = Settings { live_provider: "qwen-omni:x".into(), ..Settings::default() }.clamped();
+        assert_eq!(odd.live_provider, crate::live::DEFAULT_PROVIDER, "one the app does not start: the default");
     }
 }

@@ -28,6 +28,9 @@ slint::slint! {
 
     export struct Row { title: string, state: string }
 
+    // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
+    export struct LiveTurn { who: string, text: string, done: bool }
+
     // The SkyNet drop: a tip at the top left, a round body at the bottom right.
     component Logo inherits Rectangle {
         width: 22px;
@@ -163,9 +166,85 @@ slint::slint! {
         }
     }
 
+    // A drop-down list: the chosen item; a click opens the others.
+    component Picker inherits Rectangle {
+        in property <[string]> items;
+        in-out property <int> current;
+        height: 38px;
+        border-radius: 8px;
+        background: open.has-hover ? Theme.hover : Theme.sunken;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        Text {
+            x: 12px;
+            width: parent.width - 44px;
+            height: parent.height;
+            text: root.items[root.current];
+            font-family: Theme.font;
+            font-size: 13px;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width - 28px;
+            width: 16px;
+            height: parent.height;
+            text: "▾";
+            font-size: 12px;
+            color: Theme.ink2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        open := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { list.show(); }
+        }
+        list := PopupWindow {
+            x: 0;
+            y: root.height + 4px;
+            width: root.width;
+            Rectangle {
+                border-radius: 8px;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.hairline-strong;
+                drop-shadow-blur: 12px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: Theme.dark ? rgba(0,0,0,0.500) : rgba(21,23,28,0.161);
+                VerticalLayout {
+                    padding: 4px;
+                    for item[i] in root.items: Rectangle {
+                        height: 32px;
+                        border-radius: 6px;
+                        background: row.has-hover ? Theme.hover : transparent;
+                        row := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.current = i; }
+                        }
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: item;
+                            font-family: Theme.font;
+                            font-size: 13px;
+                            font-weight: i == root.current ? 650 : 500;
+                            color: i == root.current ? Theme.canopy : Theme.ink;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     component Toggle inherits Rectangle {
         in property <string> text;
         in-out property <bool> on;
+        // Only a click: setting `on` from code is not a flip.
+        callback toggled(bool);
         min-height: 30px;
         HorizontalLayout {
             spacing: 12px;
@@ -200,7 +279,10 @@ slint::slint! {
                     }
                     TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.on = !root.on; }
+                        clicked => {
+                            root.on = !root.on;
+                            root.toggled(root.on);
+                        }
                     }
                 }
             }
@@ -299,6 +381,13 @@ slint::slint! {
         in property <[Row]> tasks;
         in-out property <int> mode-index: 0;
         in-out property <string> app-name;
+        in-out property <bool> live;
+        in property <bool> talking;
+        // Live: Starting, Listening and watching, or empty.
+        in property <string> live-detail;
+        // The last few turns of the Live conversation.
+        in property <[LiveTurn]> transcript;
+        callback live-toggled(bool);
         callback ask(string);
         callback stop();
         callback mode-changed(int);
@@ -345,12 +434,12 @@ slint::slint! {
                                 width: 8px;
                                 height: 8px;
                                 border-radius: 4px;
-                                background: root.status-tint;
+                                background: root.talking ? Theme.canopy : root.status-tint;
                                 animate background { duration: 200ms; }
                             }
                         }
                         Text {
-                            text: root.status;
+                            text: root.talking ? "Listening" : root.status;
                             font-size: 12px;
                             font-weight: 600;
                             color: Theme.ink2;
@@ -377,16 +466,87 @@ slint::slint! {
                 ask-field := Field {
                     height: 46px;
                     font-size: 14px;
-                    placeholder: "Ask SkyNet to do something";
+                    placeholder: root.talking ? "Listening… let go of Ctrl+Space to send"
+                        : root.live ? "Live: just talk, SkyNet listens"
+                        : "Ask SkyNet, or hold Ctrl+Space to talk";
                     accepted(text) => {
                         root.ask(text);
                         self.text = "";
+                    }
+                }
+                if root.talking: Rectangle {
+                    height: 40px;
+                    border-radius: 8px;
+                    background: Theme.canopy-soft;
+                    border-width: 1px;
+                    border-color: Theme.canopy;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: Theme.canopy;
+                            }
+                        }
+                        Text {
+                            text: "Listening… let go of Ctrl+Space to send";
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
                     }
                 }
                 Segmented {
                     items: ["Dry-run", "Background", "Guide"];
                     current <=> root.mode-index;
                     changed(i) => { root.mode-changed(i); }
+                }
+                Toggle {
+                    text: "Live: talk and SkyNet acts while you speak";
+                    on <=> root.live;
+                    toggled(v) => { root.live-toggled(v); }
+                }
+                if root.live && root.live-detail != "": Text {
+                    text: root.live-detail;
+                    font-size: 12px;
+                    color: Theme.ink2;
+                }
+                if root.transcript.length > 0: Card {
+                    height: lines.height;
+                    lines := Flickable {
+                        height: min(turns.preferred-height, 150px);
+                        viewport-height: turns.preferred-height;
+                        // The newest turn in view.
+                        viewport-y: min(0px, self.height - turns.preferred-height);
+                        turns := VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            for t in root.transcript: HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: t.who;
+                                    width: 44px;
+                                    font-size: 12px;
+                                    font-weight: 650;
+                                    color: t.who == "You" ? Theme.ink2 : Theme.canopy;
+                                }
+                                Text {
+                                    text: t.text;
+                                    font-size: 12px;
+                                    color: t.done ? Theme.ink : Theme.ink2;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
                 }
                 Text {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
@@ -437,13 +597,39 @@ slint::slint! {
                     }
                 }
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 6px;
                     Text {
-                        text: "Esc twice stops everything";
+                        text: "Hold";
+                        font-size: 11px;
+                        color: Theme.ink3;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 18px;
+                            width: keys.preferred-width + 10px;
+                            border-radius: 4px;
+                            background: Theme.sunken;
+                            border-width: 1px;
+                            border-color: Theme.hairline-strong;
+                            keys := Text {
+                                text: "Ctrl+Space";
+                                font-family: "Cascadia Mono";
+                                font-size: 10px;
+                                color: Theme.ink2;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "to talk · Esc twice stops everything";
                         font-size: 11px;
                         color: Theme.ink3;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
+                        overflow: elide;
                     }
                     Button {
                         text: "Stop";
@@ -654,6 +840,11 @@ slint::slint! {
         in property <string> key-status;
         in-out property <int> key-index: 0;
         in-out property <string> key-value;
+        in-out property <string> stt;
+        in-out property <bool> speak;
+        in property <[string]> mic-names: ["System default"];
+        in-out property <int> mic-index: 0;
+        in-out property <string> live-provider;
         callback save();
         callback save-key(int, string);
         callback delete-key(int);
@@ -705,6 +896,38 @@ slint::slint! {
                         Button { text: "Remove"; height: 38px; clicked => { root.delete-key(root.key-index); } }
                     }
                     Text { text: root.key-status; font-size: 12px; color: Theme.ink2; wrap: word-wrap; }
+                }
+            }
+            SectionTitle { text: "VOICE · HOLD CTRL+SPACE TO TALK"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Microphone"; font-size: 12px; color: Theme.ink2; }
+                    Picker { items: root.mic-names; current <=> root.mic-index; }
+                    Text {
+                        text: "The microphone opens while you hold Ctrl+Space, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                    }
+                    Text { text: "Speech to text"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.stt; placeholder: "parakeet:v3 (on this PC) or openai:gpt-4o-mini-transcribe"; }
+                    Toggle { text: "Speak replies"; on <=> root.speak; }
+                    Text {
+                        text: "Off by default. Answers are always written on screen; this reads them out loud too, with the voice Windows has: no key, nothing leaves your computer. Ctrl+Space, Stop or Esc stop it at once.";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                    }
+                    Text { text: "Live model"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
+                    Text {
+                        text: "Live streams your voice and the screen to this model (its key above) and answers in its own voice when Speak replies is on. Gemini Live, OpenAI Realtime, or fake:fixture to try it offline.";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                    }
                 }
             }
             SectionTitle { text: "SAFETY"; }
