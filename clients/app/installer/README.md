@@ -77,7 +77,9 @@ files in use may wait for a restart).
 
 Uninstalling removes the program folder, the shortcut and the launch at
 login value (the MSI runs `skynet.exe --remove-login-item` before the files
-go; a failure there never blocks the uninstall). It does **not** remove the
+go; a failure there never blocks the uninstall). Only a value that starts
+the installed `skynet.exe` is removed: one that starts another copy, such as
+a development build, stays. It does **not** remove the
 user's data, so a reinstall picks up where it left off:
 
 | Kept | Where | To remove it by hand |
