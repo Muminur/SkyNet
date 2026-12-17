@@ -70,8 +70,9 @@ points to Settings > Voice (`voice::talk_blocked`, tested).
 
 ## Features on a real PC
 
-Checked on the installed MSI (`SkyNet-0.2.0-x64.msi`, built from `main` at
-1165c93 with `build-msi.ps1 -Speech`, 21.4 MB) on Windows 10 Home 19045,
+Checked on the installed MSI (`SkyNet-0.2.0-x64.msi`, built with
+`build-msi.ps1 -Speech`: first from `main` at 1165c93, 21.4 MB, then re-checked
+with every fix from this branch, 21.5 MB) on Windows 10 Home 19045,
 one 1366 × 768 screen at 125 %, model `anthropic:claude-haiku-5-5`. The app
 was driven like a person would: clicks and keys sent only while a SkyNet
 window (or, for Esc and Ctrl+Space, Notepad) was in front, and read back from
