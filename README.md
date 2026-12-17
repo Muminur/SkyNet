@@ -279,11 +279,11 @@ Both connect to a brain over the same loopback protocol.
 |---|---|---|
 | Open source | **Yes, MIT** | No |
 | Models | **Any**: Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, local | OpenAI only |
-| Windows | **Yes**, native Rust app, per-user MSI | Not yet |
-| Cost | **Free**; you pay only your own model usage | Paid ChatGPT plan |
-| MCP server for other agents | **Yes** | No |
+| Windows | **Yes**, native Rust app, per-user MSI | No, Mac only (macOS 26+) |
+| Cost | **Free**; you pay only your own model usage | ChatGPT Pro or Business Premium; extra use billed in credits |
+| MCP server for other agents | **Yes** | Not documented |
 
-<sub>OpenAI Skydive details as of December 2026. SkyNet is an independent project and is not affiliated with OpenAI.</sub>
+<sub>OpenAI Skydive details as of December 2026, from OpenAI's help page [Using Skydive](https://help.openai.com/en/articles/20001745-using-skydive). SkyNet is an independent project and is not affiliated with OpenAI.</sub>
 
 ## 🗺️ Roadmap
 
