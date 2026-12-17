@@ -87,6 +87,12 @@ pub struct Client<T: Transport> {
     overlay: Option<Box<dyn crate::draw::Overlay>>,
     pub scene: crate::draw::Scene,
     companion: crate::draw::Companion,
+    audio_seq: u32,
+    /// The agent's voice (PCM16 24 kHz mono), oldest first, for the app to play.
+    pub voice: VecDeque<Vec<u8>>,
+    /// Events this client does not act on itself (live.state,
+    /// live.transcript, live.activity ...), with their data, for the app.
+    pub events: VecDeque<(String, Value)>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -120,6 +126,9 @@ impl<T: Transport> Client<T> {
             overlay: None,
             scene: crate::draw::Scene::default(),
             companion: crate::draw::Companion::Idle,
+            audio_seq: 0,
+            voice: VecDeque::new(),
+            events: VecDeque::new(),
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -308,11 +317,28 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(b)) => {
+                // The agent's voice; anything else is ignored.
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&b) {
+                    self.voice.push_back(pcm.to_vec());
+                    while self.voice.len() > 512 {
+                        self.voice.pop_front();
+                    }
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        if let BrainEvent::Other(kind) = &event
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+        {
+            self.events.push_back((kind.clone(), v["data"].clone()));
+            while self.events.len() > 256 {
+                self.events.pop_front();
+            }
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -571,6 +597,36 @@ impl<T: Transport> Client<T> {
         self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
         self.show_overlay(None);
         Ok(json!({ "via": "overlay" }))
+    }
+
+    /// One chunk of microphone audio: PCM16 mono at 24 kHz (push to talk,
+    /// or Live mode's stream).
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        self.audio_seq += 1;
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, &pcm[..pcm.len() / 2 * 2]);
+        self.t.send_binary(frame)
+    }
+
+    /// The push to talk ended: the brain transcribes what it got.
+    pub fn audio_end(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Live mode on (`provider` None: the brain's own choice). `speak`: the
+    /// model's voice comes back as kind-3 media.
+    pub fn live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let mut data = json!({ "speak": speak });
+        if let Some(p) = provider {
+            data["provider"] = json!(p);
+        }
+        self.send(ev::LIVE_START, &data)
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
     }
 
     /// Who answers confirmations under `ConfirmPolicy::Ask`.

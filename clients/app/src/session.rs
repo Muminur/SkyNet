@@ -38,6 +38,12 @@ pub enum Cmd {
     Connect(Target),
     Ask(String),
     Stop,
+    /// Microphone audio, PCM16 24 kHz mono (push to talk or Live).
+    Audio(Vec<u8>),
+    /// The push to talk ended.
+    AudioEnd,
+    /// Live mode on or off; `speak`: the model answers aloud.
+    Live { on: bool, speak: bool },
     Quit,
 }
 
@@ -58,6 +64,17 @@ pub enum Event {
     Error(String),
     /// The confirm pill has something to show (read it from the `Pill`).
     Confirm,
+    /// The agent's voice, PCM16 24 kHz mono, to play.
+    Voice(Vec<u8>),
+    /// Live mode turned on or off (with why, when it failed).
+    Live { on: bool, error: Option<String> },
+    /// What was heard (`user`) or said (`agent`) in Live mode.
+    Transcript { role: String, text: String, last: bool },
+    /// Live mode: the person (`user`) or SkyNet (`agent`) started or stopped
+    /// speaking; `interrupted`: SkyNet was talked over (its voice stops).
+    Activity { who: String, active: bool, interrupted: bool },
+    /// Stop or Esc twice: whatever SkyNet is saying stops too.
+    Stopped,
 }
 
 /// What a connection needs: the transport, the OS backends, the user-input
@@ -85,6 +102,7 @@ pub fn run<T: Transport>(
     let mut target: Option<Target> = None;
     let mut tasks: BTreeMap<String, TaskRow> = BTreeMap::new();
     let mut busy = false;
+    let mut live = crate::live::Link::default();
     let mut last_frame = Instant::now();
     loop {
         // The UI's requests first; wait a little when there is no session.
@@ -94,9 +112,21 @@ pub fn run<T: Transport>(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // More microphone audio is probably queued: take it before waiting.
+        let audio = matches!(cmd, Some(Cmd::Audio(_)));
         match cmd {
-            Some(Cmd::Quit) => return,
+            Some(Cmd::Quit) => {
+                if live.end()
+                    && let Some(c) = client.as_mut()
+                {
+                    let _ = c.live_stop();
+                }
+                return;
+            }
             Some(Cmd::Connect(t)) => {
+                if live.end() {
+                    notify(Event::Live { on: false, error: None }); // a new session starts without it
+                }
                 drop(client.take()); // the old session ends first
                 busy = false;
                 tasks.clear();
@@ -117,26 +147,75 @@ pub fn run<T: Transport>(
                     }
                 }
             },
+            Some(Cmd::Audio(pcm)) => {
+                // A failed chunk is not reported 25 times a second: a broken
+                // connection shows up on the next pump.
+                if let Some(c) = client.as_mut()
+                    && !live.drops_audio()
+                {
+                    let _ = c.send_audio(&pcm);
+                }
+            }
+            Some(Cmd::AudioEnd) => match client.as_mut() {
+                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                Some(c) => {
+                    // The frame the brain plans on comes before the words.
+                    let sent = c.capture_once().and_then(|_| c.audio_end());
+                    match sent {
+                        Ok(()) => {
+                            busy = true;
+                            last_frame = Instant::now();
+                        }
+                        Err(e) => notify(Event::Error(e)),
+                    }
+                }
+            },
+            Some(Cmd::Live { on, speak }) => match client.as_mut() {
+                None if on => {
+                    let why = "SkyNet is not connected to its brain yet.".to_string();
+                    notify(Event::Live { on: false, error: Some(why) });
+                }
+                None => {}
+                Some(c) if live.ask(on) => {
+                    // The brain's own Live model (Settings > Live model).
+                    let r = if on { c.capture_once().and_then(|_| c.live_start(None, speak)) } else { c.live_stop() };
+                    last_frame = Instant::now();
+                    if let Err(e) = r {
+                        live.end();
+                        notify(Event::Live { on: false, error: Some(e) });
+                    }
+                }
+                Some(_) => {}
+            },
             Some(Cmd::Stop) => {
                 pill.dismiss();
-                if let Some(c) = client.as_mut()
-                    && let Err(e) = c.cancel()
-                {
-                    notify(Event::Error(e));
+                notify(Event::Stopped);
+                if let Some(c) = client.as_mut() {
+                    // Stop ends Live too; the brain's answer is then an echo.
+                    let stopped = if live.end() { c.live_stop() } else { Ok(()) };
+                    if let Err(e) = stopped.and_then(|_| c.cancel()) {
+                        notify(Event::Error(e));
+                    }
                 }
             }
             None => {}
         }
         let Some(c) = client.as_mut() else { continue };
+        // Live streams the microphone: never sit on its chunks for long.
+        let wait = if audio { Duration::ZERO } else if live.on() { Duration::from_millis(20) } else { Duration::from_millis(100) };
         let step = (|| -> Result<Option<BrainEvent>, String> {
             c.poll_user()?;
-            c.pump(Duration::from_millis(100))
+            c.pump(wait)
         })();
         match step {
             Ok(Some(ev)) => match ev {
                 BrainEvent::Label(l) => notify(Event::Label(l.label)),
                 BrainEvent::Say(s) => notify(Event::Said(s.text)),
-                BrainEvent::Error(e) => notify(Event::Error(e.message)),
+                BrainEvent::Error(e) => {
+                    // Nothing heard, nothing to do: frames stop with the request.
+                    busy = tasks.values().any(|r| r.state == "active");
+                    notify(Event::Error(e.message))
+                }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
                         serde_json::Value::String(s) => s.clone(),
@@ -152,12 +231,44 @@ pub fn run<T: Transport>(
             Err(e) => {
                 client = None;
                 busy = false;
+                if live.end() {
+                    notify(Event::Live { on: false, error: None });
+                }
                 notify(Event::Disconnected(e));
                 continue;
             }
         }
+        while let Some(pcm) = c.voice.pop_front() {
+            notify(Event::Voice(pcm));
+        }
+        while let Some((kind, data)) = c.events.pop_front() {
+            match kind.as_str() {
+                "live.state" => {
+                    let error = data["error"].as_str().map(str::to_string);
+                    if let Some((on, error)) = live.state(data["on"].as_bool().unwrap_or(false), error) {
+                        notify(Event::Live { on, error });
+                    }
+                }
+                "live.transcript" => notify(Event::Transcript {
+                    role: data["role"].as_str().unwrap_or_default().to_string(),
+                    text: data["text"].as_str().unwrap_or_default().to_string(),
+                    last: data["final"].as_bool().unwrap_or(false),
+                }),
+                "live.activity" => notify(Event::Activity {
+                    who: data["who"].as_str().unwrap_or_default().to_string(),
+                    active: data["active"].as_bool().unwrap_or(false),
+                    interrupted: data["interrupted"].as_bool().unwrap_or(false),
+                }),
+                _ => {}
+            }
+        }
         if c.stopped() {
-            // Esc twice ends this session for good: start a fresh one.
+            // Esc twice ends this session for good (and Live with it, at the
+            // brain too): start a fresh one.
+            if live.end() {
+                notify(Event::Live { on: false, error: None });
+            }
+            notify(Event::Stopped);
             notify(Event::Label("Stopped".into()));
             client = None;
             busy = false;
@@ -166,7 +277,7 @@ pub fn run<T: Transport>(
             }
             continue;
         }
-        if busy && last_frame.elapsed() >= Duration::from_secs(1) {
+        if (busy || live.on()) && last_frame.elapsed() >= Duration::from_secs(1) {
             if let Err(e) = c.capture_once() {
                 notify(Event::Error(e));
             }
@@ -291,6 +402,7 @@ mod tests {
 
         tx.send(Cmd::Stop).unwrap();
         let nack = recv(&mut brain, "computer.input.nack");
+        assert!(seen.lock().unwrap().contains(&Event::Stopped), "Stop hushes SkyNet's voice");
         assert_eq!(nack["data"]["scope"], "user-input");
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
@@ -298,6 +410,302 @@ mod tests {
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    #[test]
+    fn push_to_talk_reaches_the_brain() {
+        use skynet_client_core::media::{self, MediaKind};
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Audio(vec![1, 0, 2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        // The audio, a frame to plan on, then the end of the request.
+        let (mut audio, mut order) = (vec![], vec![]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !order.contains(&"input.audio.end".to_string()) {
+            match brain.recv(Duration::from_millis(50)) {
+                Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) => {
+                    let (kind, _, _, pcm) = media::decode(&b).unwrap();
+                    if kind == MediaKind::AudioIn {
+                        audio.extend_from_slice(pcm);
+                        order.push("audio".into());
+                    } else {
+                        order.push("frame".into());
+                    }
+                }
+                Ok(Some(skynet_client_core::transport::Incoming::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    order.push(v["type"].as_str().unwrap_or_default().to_string());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(audio, vec![1, 0, 2, 0]);
+        let at = |k: &str| order.iter().position(|o| o == k);
+        assert!(at("audio") < at("input.audio.end"), "{order:?}");
+        assert_eq!(order.last().map(String::as_str), Some("input.audio.end"), "{order:?}");
+        // The brain's voice comes back as sound to play.
+        brain.send_binary(media::encode(MediaKind::VoiceOut, 1.0, 1, &[5, 0])).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])));
+    }
+
+    /// A session against a scripted brain, connected: its commands, what it
+    /// told the app, the brain's side and the thread.
+    fn connected() -> (std::sync::mpsc::Sender<Cmd>, Arc<Mutex<Vec<Event>>>, MemTransport, std::thread::JoinHandle<()>) {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        (tx, seen, brain, session)
+    }
+
+    fn live_state(brain: &mut MemTransport, data: Value) {
+        brain.send_text(encode("live.state", Some("s_1"), 1.0, 9, &data)).unwrap();
+    }
+
+    /// Wait until the app was told `e`.
+    fn told(seen: &Arc<Mutex<Vec<Event>>>, e: &Event) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if seen.lock().unwrap().contains(e) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn lives(seen: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
+        seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Live { .. })).cloned().collect()
+    }
+
+    #[test]
+    fn live_starts_talks_and_stops() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: true }).unwrap();
+        let start = recv(&mut brain, "live.start");
+        assert_eq!(start["data"], json!({"speak": true}), "the brain's own Live model (Settings)");
+        live_state(&mut brain, json!({"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}));
+        assert!(told(&seen, &Event::Live { on: true, error: None }));
+        // Audio flows while Live is on, chunk after chunk without a wait.
+        for i in 0..20u8 {
+            tx.send(Cmd::Audio(vec![i, 0])).unwrap();
+        }
+        let t0 = Instant::now();
+        let mut chunks = 0;
+        while chunks < 20 && t0.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) = brain.recv(Duration::from_millis(50))
+                && skynet_client_core::media::decode(&b).is_ok_and(|(k, ..)| k == skynet_client_core::media::MediaKind::AudioIn)
+            {
+                chunks += 1;
+            }
+        }
+        assert_eq!(chunks, 20);
+        assert!(t0.elapsed() < Duration::from_millis(1500), "no backlog: {:?}", t0.elapsed());
+        // What was said, and SkyNet talked over.
+        let heard = json!({"role": "user", "text": "open notepad", "final": true});
+        brain.send_text(encode("live.transcript", Some("s_1"), 1.0, 10, &heard)).unwrap();
+        let cut = json!({"who": "agent", "active": false, "interrupted": true});
+        brain.send_text(encode("live.activity", Some("s_1"), 1.0, 11, &cut)).unwrap();
+        assert!(told(&seen, &Event::Transcript { role: "user".into(), text: "open notepad".into(), last: true }));
+        assert!(told(&seen, &Event::Activity { who: "agent".into(), active: false, interrupted: true }));
+        // Off: the brain's echo shows nothing more.
+        tx.send(Cmd::Live { on: false, speak: true }).unwrap();
+        recv(&mut brain, "live.stop");
+        live_state(&mut brain, json!({"on": false, "provider": "fake-live"}));
+        tx.send(Cmd::Live { on: false, speak: true }).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(lives(&seen), [Event::Live { on: true, error: None }]);
+    }
+
+    #[test]
+    fn live_audio_after_a_refusal_is_dropped() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        live_state(&mut brain, json!({"on": false, "error": "live session closed"}));
+        assert!(told(&seen, &Event::Live { on: false, error: Some("live session closed".into()) }));
+        tx.send(Cmd::Audio(vec![9, 0])).unwrap(); // still on its way from the microphone
+        tx.send(Cmd::Ask("hi".into())).unwrap();
+        let mut got = vec![];
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !got.contains(&"input.text.append".to_string()) {
+            match brain.recv(Duration::from_millis(50)) {
+                Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) => {
+                    if let Ok((k, ..)) = skynet_client_core::media::decode(&b) {
+                        got.push(format!("{k:?}"));
+                    }
+                }
+                Ok(Some(skynet_client_core::transport::Incoming::Text(t))) => {
+                    got.push(serde_json::from_str::<Value>(&t).unwrap()["type"].as_str().unwrap_or_default().to_string());
+                }
+                _ => {}
+            }
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(got.contains(&"input.text.append".to_string()), "{got:?}");
+        assert!(!got.iter().any(|k| k == "AudioIn"), "it never becomes a push to talk: {got:?}");
+    }
+
+    #[test]
+    fn a_refused_live_says_why_and_turns_off() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        assert_eq!(recv(&mut brain, "live.start")["data"], json!({"speak": false}));
+        let why = "ProviderError: missing GEMINI_API_KEY";
+        live_state(&mut brain, json!({"on": false, "provider": "gemini-live:gemini-4-live", "error": why}));
+        assert!(told(&seen, &Event::Live { on: false, error: Some(why.into()) }));
+        // It may be tried again.
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        tx.send(Cmd::Quit).unwrap();
+        recv(&mut brain, "live.stop"); // quitting ends Live at the brain too
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn stop_ends_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        live_state(&mut brain, json!({"on": true}));
+        assert!(told(&seen, &Event::Live { on: true, error: None }));
+        tx.send(Cmd::Stop).unwrap();
+        recv(&mut brain, "live.stop");
+        recv(&mut brain, "computer.input.nack");
+        live_state(&mut brain, json!({"on": false}));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(seen.lock().unwrap().contains(&Event::Stopped), "the popover turns Live off");
+        assert_eq!(lives(&seen).len(), 1, "the brain's echo of the stop shows nothing");
+    }
+
+    #[test]
+    fn a_lost_brain_ends_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        drop(brain);
+        assert!(told(&seen, &Event::Live { on: false, error: None }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let at = |f: &dyn Fn(&Event) -> bool| seen.iter().position(f);
+        assert!(at(&|e| matches!(e, Event::Live { on: false, .. })) < at(&|e| matches!(e, Event::Disconnected(_))));
+    }
+
+    #[test]
+    fn esc_twice_ends_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use skynet_client_core::safety::{UserEvent, UserEventKind};
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let esc = Arc::new(AtomicBool::new(false));
+        let e2 = esc.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let e3 = e2.clone();
+                let monitor: UserMonitor = Box::new(move || {
+                    let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+                    if e3.swap(false, Ordering::SeqCst) { vec![key(10.0), key(10.3)] } else { vec![] }
+                });
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        esc.store(true, Ordering::SeqCst);
+        assert_eq!(recv(&mut brain, "computer.input.nack")["data"]["scope"], "escape", "the brain ends Live too");
+        assert!(told(&seen, &Event::Stopped));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(lives(&seen), [Event::Live { on: false, error: None }]);
+    }
+
+    #[test]
+    fn a_new_session_starts_without_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        tx.send(Cmd::Connect(target())).unwrap(); // new settings: a new brain
+        assert!(told(&seen, &Event::Live { on: false, error: None }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn live_without_a_brain_turns_back_off() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        tx.send(Cmd::Live { on: false, speak: false }).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(&seen[0], Event::Live { on: false, error: Some(m) } if m.contains("not connected")));
+    }
+
+    #[test]
+    fn talking_without_a_brain_says_so() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one note, not one per chunk: {seen:?}");
+        assert!(matches!(&seen[0], Event::Error(m) if m.contains("not connected")));
     }
 
     #[test]
