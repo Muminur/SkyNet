@@ -39,7 +39,7 @@
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of SkyNet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- Apps & features: the drop, a link, no Modify (there is nothing to choose). -->
+    <!-- Apps & features: the SkyNet mark, a link, no Modify (there is nothing to choose). -->
     <Icon Id="skynet.ico" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="skynet.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Muminur/SkyNet" />

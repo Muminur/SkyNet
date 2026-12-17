@@ -23,9 +23,11 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of SkyNet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- Apps and features: links. No Modify button (there is one feature):
+    <!-- Apps and features: the SkyNet icon, links. No Modify button (there is one feature):
          WixUI_Minimal below sets ARPNOMODIFY itself, and setting it here too
          fails the build (WIX0091, duplicate property). -->
+    <Icon Id="skynet.ico" SourceFile="$(sys.SOURCEFILEDIR)..\..\..\assets\brand\skynet.ico" />
+    <Property Id="ARPPRODUCTICON" Value="skynet.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Muminur/SkyNet" />
     <Property Id="ARPHELPLINK" Value="https://github.com/Muminur/SkyNet/issues" />
 
@@ -67,6 +69,9 @@
          set at run time so [INSTALLFOLDER] is the real one. -->
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <!-- The SkyNet mark on the dialogs (assets/brand, from build-brand.ps1). -->
+    <WixVariable Id="WixUIBannerBmp" Value="$(sys.SOURCEFILEDIR)..\..\..\assets\brand\wix-banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(sys.SOURCEFILEDIR)..\..\..\assets\brand\wix-dialog.bmp" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
                  Value="SkyNet is installed in [INSTALLFOLDER]. Start it from the Start menu: SkyNet."
                  After="CostFinalize"

@@ -142,8 +142,11 @@ powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Brain <s
 ```
 
 The script builds `skynet.exe` and the brain in release with `--locked`,
-writes `skynet.ico` (`cargo run -p skynet-app --example icon -- OUT.ico`),
-stages the files in `<target>\msi\stage` and writes
+writes `skynet.ico` (`cargo run -p skynet-app --example icon -- OUT.ico`,
+a copy of `assets\brand\skynet.ico`, which `packaging\brand\build-brand.ps1`
+renders from the mark's SVG; both programs also carry it as their icon
+resource, from their `build.rs`, and `SKYNET_REQUIRE_ICON` makes a missing
+resource compiler an error), stages the files in `<target>\msi\stage` and writes
 `<target>\msi\SkyNet-<version>-x64.msi` with its SHA-256. `-NoMsi` stops
 after staging (no WiX needed); `-Jobs N` limits cargo's parallel jobs.
 

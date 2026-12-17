@@ -62,7 +62,8 @@ mkdir -p "$APPDIR/usr/bin"
 install -m 0755 "$CARGO_TARGET_DIR/release/skynet-linux" "$APPDIR/usr/bin/skynet-linux"
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
 install -m 0644 "$ROOT/clients/linux/packaging/skynet.desktop" "$APPDIR/skynet.desktop"
-install -m 0644 "$ROOT/clients/linux/packaging/skynet.svg" "$APPDIR/skynet.svg"
+# The SkyNet mark (assets/brand), as the icon the .desktop file names.
+install -m 0644 "$ROOT/assets/brand/skynet-mark.svg" "$APPDIR/skynet.svg"
 
 echo "3/6 standalone CPython"
 tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
