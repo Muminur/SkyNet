@@ -299,6 +299,10 @@ slint::slint! {
         in property <[Row]> tasks;
         in-out property <int> mode-index: 0;
         in-out property <string> app-name;
+        in-out property <bool> live;
+        in property <bool> talking;
+        callback live-toggled(bool);
+        changed live => { root.live-toggled(root.live); }
         callback ask(string);
         callback stop();
         callback mode-changed(int);
@@ -377,7 +381,9 @@ slint::slint! {
                 ask-field := Field {
                     height: 46px;
                     font-size: 14px;
-                    placeholder: "Ask SkyNet to do something";
+                    placeholder: root.talking ? "Listening… release Ctrl+Space to send"
+                        : root.live ? "Live: just talk, SkyNet listens"
+                        : "Ask SkyNet, or hold Ctrl+Space to talk";
                     accepted(text) => {
                         root.ask(text);
                         self.text = "";
@@ -387,6 +393,10 @@ slint::slint! {
                     items: ["Dry-run", "Background", "Guide"];
                     current <=> root.mode-index;
                     changed(i) => { root.mode-changed(i); }
+                }
+                Toggle {
+                    text: "Live: talk and SkyNet acts while you speak";
+                    on <=> root.live;
                 }
                 Text {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
@@ -654,6 +664,8 @@ slint::slint! {
         in property <string> key-status;
         in-out property <int> key-index: 0;
         in-out property <string> key-value;
+        in-out property <string> stt;
+        in-out property <bool> speak;
         callback save();
         callback save-key(int, string);
         callback delete-key(int);
@@ -705,6 +717,16 @@ slint::slint! {
                         Button { text: "Remove"; height: 38px; clicked => { root.delete-key(root.key-index); } }
                     }
                     Text { text: root.key-status; font-size: 12px; color: Theme.ink2; wrap: word-wrap; }
+                }
+            }
+            SectionTitle { text: "VOICE · HOLD CTRL+SPACE TO TALK"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Speech to text"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.stt; placeholder: "parakeet:v3 (on this PC) or openai:gpt-4o-mini-transcribe"; }
+                    Toggle { text: "Speak replies aloud"; on <=> root.speak; }
                 }
             }
             SectionTitle { text: "SAFETY"; }

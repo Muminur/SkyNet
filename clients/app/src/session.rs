@@ -38,6 +38,12 @@ pub enum Cmd {
     Connect(Target),
     Ask(String),
     Stop,
+    /// Microphone audio, PCM16 24 kHz mono (push to talk or Live).
+    Audio(Vec<u8>),
+    /// The push to talk ended.
+    AudioEnd,
+    /// Live mode on or off; `speak`: the model answers aloud.
+    Live { on: bool, speak: bool },
     Quit,
 }
 
@@ -58,6 +64,12 @@ pub enum Event {
     Error(String),
     /// The confirm pill has something to show (read it from the `Pill`).
     Confirm,
+    /// The agent's voice, PCM16 24 kHz mono, to play.
+    Voice(Vec<u8>),
+    /// Live mode turned on or off (with why, when it failed).
+    Live { on: bool, error: Option<String> },
+    /// What was heard (`user`) or said (`agent`) in Live mode.
+    Transcript { role: String, text: String, last: bool },
 }
 
 /// What a connection needs: the transport, the OS backends, the user-input
@@ -85,6 +97,7 @@ pub fn run<T: Transport>(
     let mut target: Option<Target> = None;
     let mut tasks: BTreeMap<String, TaskRow> = BTreeMap::new();
     let mut busy = false;
+    let mut live_on = false;
     let mut last_frame = Instant::now();
     loop {
         // The UI's requests first; wait a little when there is no session.
@@ -114,6 +127,40 @@ pub fn run<T: Transport>(
                             last_frame = Instant::now();
                         }
                         Err(e) => notify(Event::Error(e)),
+                    }
+                }
+            },
+            Some(Cmd::Audio(pcm)) => {
+                if let Some(c) = client.as_mut()
+                    && let Err(e) = c.send_audio(&pcm)
+                {
+                    notify(Event::Error(e));
+                }
+            }
+            Some(Cmd::AudioEnd) => {
+                if let Some(c) = client.as_mut() {
+                    // The frame the brain plans on comes before the words.
+                    let sent = c.capture_once().and_then(|_| c.audio_end());
+                    match sent {
+                        Ok(()) => {
+                            busy = true;
+                            last_frame = Instant::now();
+                        }
+                        Err(e) => notify(Event::Error(e)),
+                    }
+                }
+            }
+            Some(Cmd::Live { on, speak }) => match client.as_mut() {
+                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                Some(c) => {
+                    let r = if on {
+                        busy = true; // frames flow while Live is on
+                        c.capture_once().and_then(|_| c.live_start(None, speak))
+                    } else {
+                        c.live_stop()
+                    };
+                    if let Err(e) = r {
+                        notify(Event::Error(e));
                     }
                 }
             },
@@ -156,6 +203,24 @@ pub fn run<T: Transport>(
                 continue;
             }
         }
+        while let Some(pcm) = c.voice.pop_front() {
+            notify(Event::Voice(pcm));
+        }
+        while let Some((kind, data)) = c.events.pop_front() {
+            match kind.as_str() {
+                "live.state" => {
+                    let on = data["on"].as_bool().unwrap_or(false);
+                    live_on = on;
+                    notify(Event::Live { on, error: data["error"].as_str().map(str::to_string) });
+                }
+                "live.transcript" => notify(Event::Transcript {
+                    role: data["role"].as_str().unwrap_or_default().to_string(),
+                    text: data["text"].as_str().unwrap_or_default().to_string(),
+                    last: data["final"].as_bool().unwrap_or(false),
+                }),
+                _ => {}
+            }
+        }
         if c.stopped() {
             // Esc twice ends this session for good: start a fresh one.
             notify(Event::Label("Stopped".into()));
@@ -166,7 +231,7 @@ pub fn run<T: Transport>(
             }
             continue;
         }
-        if busy && last_frame.elapsed() >= Duration::from_secs(1) {
+        if (busy || live_on) && last_frame.elapsed() >= Duration::from_secs(1) {
             if let Err(e) = c.capture_once() {
                 notify(Event::Error(e));
             }
