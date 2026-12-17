@@ -434,7 +434,14 @@ static LOADED: ModelSlot<crate::speech_onnx::Loaded> = ModelSlot::new();
 pub fn preload(spec: &str) -> Option<std::thread::JoinHandle<()>> {
     #[cfg(feature = "onnx")]
     {
-        preload_with(&LOADED, spec, |m| crate::speech_onnx::load(m, &model_dir(m)))
+        preload_with(&LOADED, spec, |m| {
+            let mut loaded = crate::speech_onnx::load(m, &model_dir(m))?;
+            // One second of silence through the model: ONNX Runtime prepares
+            // its graphs on the first run, which would otherwise land on the
+            // first push to talk (8.5 s against 0.9 s once warm on a laptop).
+            let _ = loaded.transcribe(&vec![0.0; crate::speech::RATE as usize], None);
+            Ok(loaded)
+        })
     }
     #[cfg(not(feature = "onnx"))]
     {
