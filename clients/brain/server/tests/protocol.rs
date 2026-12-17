@@ -1,0 +1,292 @@
+//! skynet-brain on the wire: the handshake rules, error events, the confirm
+//! flow and Guide mode, with every brain frame checked against the protocol
+//! types (`skynet-protocol`). Scripted replies come from
+//! SKYNET_FAKE_SCRIPT_FILE; nothing leaves 127.0.0.1.
+
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use skynet_client_core::fakes;
+use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
+use skynet_client_core::protocol::{BRAIN_TO_CLIENT, BrainEvent, Mode, brain};
+use skynet_client_core::safety::ConfirmPolicy;
+use skynet_client_core::transport::WsTransport;
+use skynet_client_core::{Client, ClientConfig};
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+
+const APP: TargetBinding = TargetBinding {
+    pid: 4242,
+    start_time: 1,
+};
+
+struct Brain {
+    child: Child,
+    port: String,
+    _dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for Brain {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(d) = &self._dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+fn start(script: Option<&str>) -> Brain {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
+    cmd.args(["--port", "0", "--print-port"]);
+    cmd.env("USERPROFILE", test_home()).env("HOME", test_home());
+    let mut dir = None;
+    match script {
+        Some(s) => {
+            let d = std::env::temp_dir().join(format!("skynet-brain-test-{}-{}", std::process::id(), rand_tag()));
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("script.txt");
+            std::fs::write(&f, s).unwrap();
+            cmd.args(["--provider", "fake:scripted"]).env("SKYNET_FAKE_SCRIPT_FILE", &f);
+            dir = Some(d);
+        }
+        None => {
+            cmd.env_remove("SKYNET_FAKE_SCRIPT_FILE");
+        }
+    }
+    let mut child = cmd
+        .env_remove("SKYNET_FAKE_ANSWERS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
+    Brain { child, port, _dir: dir }
+}
+
+fn rand_tag() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("{t}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+impl Brain {
+    fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1/session", self.port)
+    }
+
+    fn raw(&self, path: &str) -> WebSocket<TcpStream> {
+        let stream = TcpStream::connect(format!("127.0.0.1:{}", self.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let url = format!("ws://127.0.0.1:{}{path}", self.port);
+        tungstenite::client::client(url, stream).unwrap().0
+    }
+}
+
+/// Every text frame the brain sends parses as a brain event, and the
+/// payloads the clients do not decode match the brain-side protocol types.
+fn check_frame(text: &str) -> Value {
+    let v: Value = serde_json::from_str(text).unwrap();
+    let kind = v["type"].as_str().unwrap();
+    assert!(BRAIN_TO_CLIENT.contains(&kind), "{kind}");
+    assert!(v["id"].as_str().unwrap().starts_with("evt_") && v["session"].is_string() && v["ts"].is_number());
+    BrainEvent::parse(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let data = v["data"].clone();
+    let ok = match kind {
+        "computer.safety.started" | "computer.safety.finished" => {
+            serde_json::from_value::<brain::SafetyEvent>(data).map(|_| ()).map_err(|e| e.to_string())
+        }
+        "clock.report" => serde_json::from_value::<brain::ClockReport>(data).map(|_| ()).map_err(|e| e.to_string()),
+        "ink.draw" => serde_json::from_value::<brain::InkDraw>(data).map(|_| ()).map_err(|e| e.to_string()),
+        "live.state" => serde_json::from_value::<brain::LiveState>(data).map(|_| ()).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    };
+    ok.unwrap_or_else(|e| panic!("{kind}: {e}: {text}"));
+    v
+}
+
+fn send(ws: &mut WebSocket<TcpStream>, kind: &str, data: Value) {
+    let env = json!({"type": kind, "id": "evt_1", "session": null, "ts": 0.0, "data": data});
+    ws.send(Message::text(env.to_string())).unwrap();
+}
+
+/// Frames until one of `kind` (or the socket closes: None).
+fn until(ws: &mut WebSocket<TcpStream>, kind: &str) -> Option<Value> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        match ws.read() {
+            Ok(Message::Text(t)) => {
+                let v = check_frame(t.as_str());
+                if v["type"] == kind {
+                    return Some(v);
+                }
+            }
+            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    panic!("no {kind}");
+}
+
+fn create(mode: &str, extra: Value) -> Value {
+    let mut d = json!({"client": "test/0.1", "modes": ["dry-run", mode], "mode": mode,
+                       "displays": [{"id": 1, "width_pt": 1280.0, "height_pt": 720.0, "scale": 1.0, "origin": [0.0, 0.0]}]});
+    for (k, v) in extra.as_object().unwrap() {
+        d[k] = v.clone();
+    }
+    d
+}
+
+#[test]
+fn only_session_create_on_the_session_path_opens_a_session() {
+    let b = start(None);
+    let mut ws = b.raw("/other");
+    assert!(until(&mut ws, "session.created").is_none(), "wrong path is closed");
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "input.text.append", json!({"text": "hi"}));
+    assert!(until(&mut ws, "session.created").is_none(), "first event must be session.create");
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "session.create", create("dry-run", json!({"bogus": 1})));
+    assert!(until(&mut ws, "session.created").is_none(), "unknown fields are refused");
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "session.create", create("drive", json!({"drive_consent": true})));
+    assert!(until(&mut ws, "session.created").is_none(), "drive without the brain's consent");
+}
+
+#[test]
+fn bad_events_get_an_error_and_the_session_stays_open() {
+    let b = start(None);
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "session.create", create("dry-run", json!({})));
+    let c = until(&mut ws, "session.created").unwrap();
+    assert_eq!(c["data"]["brain"], "skynet/0.2");
+    assert_eq!(c["data"]["provider"], "fake:demo");
+    send(&mut ws, "task.finish", json!({"task_id": 99}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event");
+    send(&mut ws, "say", json!({"text": "x"}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event");
+    send(&mut ws, "ax.elements", json!({"table": "t1", "frame_seq": 1, "frame": [10, 10], "elements": []}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event", "tables need a target app");
+    send(&mut ws, "live.start", json!({}));
+    assert_eq!(until(&mut ws, "live.state").unwrap()["data"]["on"], false);
+    send(&mut ws, "input.audio.end", json!({}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "audio_empty", "nothing was recorded");
+    ws.send(Message::binary(vec![9u8; 20])).unwrap();
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event", "unknown media kind");
+}
+
+#[test]
+fn the_scripted_planner_never_acts_outside_dry_run_without_a_target_app() {
+    let b = start(None);
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "session.create", create("background", json!({})));
+    until(&mut ws, "session.created").unwrap();
+    send(&mut ws, "input.text.append", json!({"text": "show me a dry run"}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "dry_run_only");
+}
+
+fn transcript(script: &str, mode: Mode, confirm: ConfirmPolicy, request: &str) -> (Client<WsTransport>, String) {
+    let b = start(Some(script));
+    let (backends, h) = fakes::backends(Some(APP));
+    h.tree.borrow_mut().push(AxNode {
+        role: "button".into(),
+        title: Some("Send".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [600, 300, 80, 30],
+        ..Default::default()
+    });
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = mode;
+    cfg.confirm = confirm;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let t = WsTransport::connect(&b.url(), Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, backends);
+    c.start(Duration::from_secs(5)).unwrap();
+    c.capture_once().unwrap();
+    c.send_text(request).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut state = String::new();
+    while Instant::now() < end && state.is_empty() {
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+            && (t.state == "done" || t.state == "stopped")
+        {
+            state = t.state;
+        }
+    }
+    drop(b);
+    (c, state)
+}
+
+#[test]
+fn a_click_on_send_asks_and_runs_once_approved() {
+    // A last line that is a click on a screen that never changes is not done
+    // (public #624), so the script ends with typing.
+    let script = "click 640 315\ntype \"ok\"\ndone \"sent\"\n";
+    let (c, state) = transcript(script, Mode::Background, ConfirmPolicy::Approve, "send it");
+    assert_eq!(state, "done", "{:?}", c.log);
+    assert!(c.log.iter().any(|l| l.starts_with("confirm true: click 640 315 (button \"Send\")")), "{:?}", c.log);
+    assert_eq!(c.results.len(), 3, "{:?}", c.results);
+    assert_eq!(c.results[0].observed.as_ref().unwrap()["via"], "pid-events");
+}
+
+#[test]
+fn a_denied_confirmation_stops_the_task_before_the_click() {
+    let script = "click 640 315\ndone \"sent\"\n";
+    let (c, state) = transcript(script, Mode::Background, ConfirmPolicy::Deny, "send it");
+    assert_eq!(state, "stopped");
+    assert!(c.results.is_empty(), "nothing ran: {:?}", c.results);
+    assert!(c.log.iter().any(|l| l.contains("brain error stopped")), "{:?}", c.log);
+}
+
+#[test]
+fn dry_run_never_asks_and_shell_text_is_denied() {
+    let (c, state) = transcript("click 640 315\ndone \"sent\"\n", Mode::DryRun, ConfirmPolicy::Deny, "send it");
+    assert_eq!(state, "done");
+    assert!(!c.log.iter().any(|l| l.starts_with("confirm")), "{:?}", c.log);
+    let (c, state) = transcript("type \"sudo rm -rf /\"\ndone\n", Mode::DryRun, ConfirmPolicy::Deny, "clean up");
+    assert_eq!(state, "stopped");
+    assert!(c.results.is_empty(), "the denied line never reached the client: {:?}", c.results);
+}
+
+#[test]
+fn guide_mode_explains_and_never_acts() {
+    let script = "click 640 315\nsay \"The Send button is at the top right.\"\ndone \"explained\"\n";
+    let (c, state) = transcript(script, Mode::Guide, ConfirmPolicy::Deny, "where is send?");
+    assert_eq!(state, "done", "{:?}", c.log);
+    assert!(c.said.iter().any(|s| s.contains("Send button")));
+    assert!(
+        c.results.iter().all(|r| r.observed.as_ref().is_some_and(|o| o["via"] == "noop")),
+        "only say and done reached the client: {:?}",
+        c.results
+    );
+}
+
+#[test]
+fn instant_commands_run_without_the_model() {
+    let (c, state) = transcript("done \"unused\"\n", Mode::DryRun, ConfirmPolicy::Deny, "scroll down");
+    assert_eq!(state, "done", "{:?}", c.log);
+    assert_eq!(c.results.len(), 1);
+    assert!(c.results[0].observed.as_ref().unwrap()["planned"].to_string().contains("scroll"));
+}
+
+/// A fresh, empty home folder for one test brain.
+fn test_home() -> std::path::PathBuf {
+    // A counter, not the clock: parallel tests can read the same instant.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let d = std::env::temp_dir().join(format!("skynet-test-home-{}-{t}-{n}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}

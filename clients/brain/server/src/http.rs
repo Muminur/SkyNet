@@ -1,0 +1,515 @@
+//! A small blocking HTTP/1.1 client for the model adapters: POST a body,
+//! then read the reply as it streams (Server-Sent Events) or whole.
+//! `http://` (local model servers, the offline mock servers of the tests)
+//! runs on std alone; `https://` goes through ureq with rustls on ring (the
+//! `tls` feature, on by default). Redirects are never followed and status
+//! codes come back as they are, for both.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use crate::config::parse_url;
+
+pub const USER_AGENT: &str = "skynet/0.2";
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+pub const NO_TLS: &str = "https:// needs TLS, which this skynet-brain build does not have yet; use a local \
+                          http:// model server, or a build with TLS";
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub host: String,
+    body: Box<dyn BufRead + Send>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The whole body (bounded).
+    pub fn bytes(mut self, max: usize) -> Result<Vec<u8>, String> {
+        let mut out = vec![];
+        (&mut self.body).take(max as u64 + 1).read_to_end(&mut out).map_err(io_err)?;
+        if out.len() > max {
+            return Err(format!("reply from {} is larger than {max} bytes", self.host));
+        }
+        Ok(out)
+    }
+
+    /// Up to `max` bytes of the body; empty at the end.
+    pub fn read_chunk(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; max];
+        let n = self.body.read(&mut buf).map_err(io_err)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// The next line of the body without its line ending; None at the end.
+    pub fn next_line(&mut self) -> Result<Option<String>, String> {
+        let mut buf = vec![];
+        let n = self.body.read_until(b'\n', &mut buf).map_err(io_err)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+}
+
+fn io_err(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out".into(),
+        _ => format!("network error ({})", e.kind()),
+    }
+}
+
+/// Reads a `Transfer-Encoding: chunked` body.
+struct Chunked<R> {
+    inner: R,
+    left: usize,
+    done: bool,
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut line = String::new();
+            self.inner.read_line(&mut line)?;
+            let size = line.trim().split(';').next().unwrap_or_default();
+            let size = usize::from_str_radix(size, 16)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.left = size;
+        }
+        let n = self.inner.by_ref().take(self.left.min(buf.len()) as u64).read(buf)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated chunk"));
+        }
+        self.left -= n;
+        if self.left == 0 {
+            let mut crlf = String::new();
+            self.inner.read_line(&mut crlf)?;
+        }
+        Ok(n)
+    }
+}
+
+/// POST `body` (JSON text) to `url` with `headers`. `timeout`: the most a
+/// read may wait (the whole call for a decider), default 60 s.
+pub fn post_json(url: &str, headers: &[(&str, String)], body: &str, timeout: Option<Duration>) -> Result<Response, String> {
+    request("POST", url, headers, Some(body.as_bytes()), timeout)
+}
+
+/// POST raw bytes (a multipart form) with the caller's content type header.
+pub fn post_bytes(url: &str, headers: &[(&str, String)], body: &[u8], timeout: Option<Duration>) -> Result<Response, String> {
+    request("POST", url, headers, Some(body), timeout)
+}
+
+/// A multipart/form-data body: text fields, then one file. Returns (content
+/// type header value, body).
+pub fn multipart(fields: &[(&str, &str)], file: (&str, &str, &str, &[u8])) -> (String, Vec<u8>) {
+    let boundary = format!("skynet-{}", crate::ids::hex128());
+    let mut out = Vec::new();
+    for (k, v) in fields {
+        out.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").into_bytes());
+    }
+    let (name, filename, ctype, data) = file;
+    out.extend(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n"
+        )
+        .into_bytes(),
+    );
+    out.extend_from_slice(data);
+    out.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), out)
+}
+
+pub fn get(url: &str, headers: &[(&str, String)], timeout: Option<Duration>) -> Result<Response, String> {
+    request("GET", url, headers, None, timeout)
+}
+
+fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+) -> Result<Response, String> {
+    let u = parse_url(url).map_err(|_| "not a valid URL".to_string())?;
+    match u.scheme.as_str() {
+        "http" => {}
+        "https" => return tls_request(method, url, headers, body, timeout, &u.host),
+        _ => return Err("only http:// and https:// URLs".into()),
+    }
+    let addrs: Vec<_> = (u.host.as_str(), u.port)
+        .to_socket_addrs()
+        .map_err(|_| format!("cannot resolve {}", u.host))?
+        .collect();
+    let mut stream = None;
+    for a in &addrs {
+        if let Ok(s) = TcpStream::connect_timeout(a, CONNECT_TIMEOUT) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream.ok_or_else(|| format!("no server answered at {}:{}", u.host, u.port))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(timeout.unwrap_or(READ_TIMEOUT))).map_err(io_err)?;
+    stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(io_err)?;
+    let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
+    let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}:{}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n", u.path, u.port);
+    for (k, v) in headers {
+        if v.contains(['\r', '\n']) {
+            return Err(format!("header {k} holds a line break"));
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).map_err(io_err)?;
+    if let Some(b) = body {
+        stream.write_all(b).map_err(io_err)?;
+    }
+    stream.flush().map_err(io_err)?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).map_err(io_err)?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("{} did not answer with HTTP", u.host))?;
+    let mut headers = vec![];
+    let mut total = 0;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(io_err)?;
+        total += n;
+        if n == 0 || total > MAX_HEADER_BYTES {
+            return Err(format!("bad reply headers from {}", u.host));
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let find = |n: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+    let body: Box<dyn BufRead + Send> = if find("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        Box::new(BufReader::new(Chunked {
+            inner: reader,
+            left: 0,
+            done: false,
+        }))
+    } else if let Some(len) = find("content-length").and_then(|v| v.parse::<u64>().ok()) {
+        Box::new(BufReader::new(reader.take(len)))
+    } else {
+        Box::new(reader)
+    };
+    Ok(Response {
+        status,
+        headers,
+        host: u.host,
+        body,
+    })
+}
+
+#[cfg(not(feature = "tls"))]
+fn tls_request(
+    _method: &str,
+    _url: &str,
+    _headers: &[(&str, String)],
+    _body: Option<&[u8]>,
+    _timeout: Option<Duration>,
+    _host: &str,
+) -> Result<Response, String> {
+    Err(NO_TLS.into())
+}
+
+/// One HTTPS request through ureq (rustls on ring, Mozilla's roots).
+#[cfg(feature = "tls")]
+fn tls_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    host: &str,
+) -> Result<Response, String> {
+    use std::sync::{Arc, OnceLock};
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    // ring has no post-quantum key exchange (rustls marks it deprecated for
+    // that); the provider that has it, aws-lc-rs, needs cmake and NASM.
+    #[allow(deprecated)]
+    let provider = PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())).clone();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .user_agent(USER_AGENT)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
+        .build()
+        .into();
+    let map = |e: ureq::Error| match e {
+        ureq::Error::Timeout(_) => "timed out".to_string(),
+        ureq::Error::Io(e) => io_err(e),
+        ureq::Error::HostNotFound => format!("cannot resolve {host}"),
+        ureq::Error::ConnectionFailed => format!("no server answered at {host}"),
+        other => format!("network error ({})", crate::redact::redact(&other.to_string(), &[])),
+    };
+    let resp = match method {
+        "GET" => {
+            let mut r = agent.get(url);
+            for (k, v) in headers {
+                r = r.header(*k, v.as_str());
+            }
+            r.call().map_err(map)?
+        }
+        _ => {
+            let mut r = agent.post(url);
+            for (k, v) in headers {
+                r = r.header(*k, v.as_str());
+            }
+            r.send(body.unwrap_or_default()).map_err(map)?
+        }
+    };
+    let status = resp.status().as_u16();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+        .collect();
+    let reader = resp.into_body().into_reader();
+    Ok(Response {
+        status,
+        headers,
+        host: host.to_string(),
+        body: Box::new(BufReader::new(reader)),
+    })
+}
+
+/// Server-Sent Events: each `data:` JSON object as it arrives
+/// (`providers/_http.sse_json`). Multi-line data joins until it parses; some
+/// compatible servers omit the blank line between complete objects.
+pub struct Sse {
+    resp: Response,
+    pending: Vec<String>,
+    ended: bool,
+}
+
+impl Sse {
+    pub fn new(resp: Response) -> Sse {
+        Sse {
+            resp,
+            pending: vec![],
+            ended: false,
+        }
+    }
+
+    /// The next `data:` payload, or None at an event boundary (an empty
+    /// line, and once more at the end), mirroring `_sse_data`.
+    fn data(&mut self) -> Result<Option<Option<String>>, String> {
+        loop {
+            if self.ended {
+                return Ok(None);
+            }
+            match self.resp.next_line()? {
+                None => {
+                    self.ended = true;
+                    return Ok(Some(None));
+                }
+                Some(line) if line.is_empty() => return Ok(Some(None)),
+                Some(line) => {
+                    if let Some(d) = line.strip_prefix("data:") {
+                        let d = d.trim();
+                        if d == "[DONE]" {
+                            self.ended = true;
+                            return Ok(Some(None));
+                        }
+                        if !d.is_empty() {
+                            return Ok(Some(Some(d.to_string())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for Sse {
+    type Item = Result<serde_json::Value, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let data = match self.data() {
+                Err(e) => return Some(Err(e)),
+                Ok(None) => return None,
+                Ok(Some(d)) => d,
+            };
+            let raw = match &data {
+                None => {
+                    if self.pending.is_empty() {
+                        continue;
+                    }
+                    let r = self.pending.join("\n");
+                    self.pending.clear();
+                    r
+                }
+                Some(d) if !self.pending.is_empty() => {
+                    self.pending.push(d.clone());
+                    continue;
+                }
+                Some(d) => d.clone(),
+            };
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(v @ serde_json::Value::Object(_)) => return Some(Ok(v)),
+                Ok(_) => continue,
+                Err(e) => {
+                    // Only an incomplete first line can continue after a newline.
+                    if data.is_some() && e.is_eof() {
+                        self.pending.push(raw);
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+/// POST and stream the reply as SSE JSON events; an HTTP error becomes
+/// `HTTP <status> from <host>: <scrubbed reason>`.
+pub fn sse_json(url: &str, headers: &[(&str, String)], payload: &serde_json::Value, timeout: Option<Duration>) -> Result<Sse, String> {
+    let resp = post_json(url, headers, &payload.to_string(), timeout)?;
+    if resp.status >= 400 {
+        let (status, host) = (resp.status, resp.host.clone());
+        let body = resp.bytes(1 << 20).unwrap_or_default();
+        return Err(format!("HTTP {status} from {host}: {}", crate::redact::safe_error_text(&body, 400)));
+    }
+    Ok(Sse::new(resp))
+}
+
+/// Standard base64 (for image parts).
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    fn serve_once(reply: &'static str) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // Read the whole request first: replying early races the client's body write.
+            let mut got = vec![];
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            s.write_all(reply.as_bytes()).unwrap();
+        });
+        format!("http://127.0.0.1:{port}/v1/x")
+    }
+
+    #[test]
+    fn chunked_sse_with_split_objects() {
+        let body = "data: {\"a\":\ndata: 1}\n\ndata: {\"b\":2}\ndata: {\"c\":3}\n\ndata: [DONE]\n\n";
+        let chunks: String = body
+            .as_bytes()
+            .chunks(10)
+            .map(|c| format!("{:x}\r\n{}\r\n", c.len(), String::from_utf8_lossy(c)))
+            .collect();
+        let reply = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n").into_boxed_str(),
+        );
+        let url = serve_once(reply);
+        let events: Vec<_> = sse_json(&url, &[], &serde_json::json!({}), None).unwrap().map(Result::unwrap).collect();
+        assert_eq!(events, vec![serde_json::json!({"a":1}), serde_json::json!({"b":2}), serde_json::json!({"c":3})]);
+    }
+
+    #[test]
+    fn errors_are_scrubbed_and_https_is_refused() {
+        let url = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 66\r\n\r\n{\"error\":{\"message\":\"bad key sk-abcdefghijklmnop\",\"code\":\"x\"}}    ",
+        );
+        let Err(e) = sse_json(&url, &[], &serde_json::json!({}), None) else { panic!() };
+        assert!(e.starts_with("HTTP 401 from 127.0.0.1: bad key [redacted] (x)"), "{e}");
+        #[cfg(not(feature = "tls"))]
+        assert_eq!(post_json("https://example.com/x", &[], "{}", None).err().as_deref(), Some(NO_TLS));
+        // With TLS, https goes through ureq: a closed loopback port, no real host.
+        #[cfg(feature = "tls")]
+        {
+            let e = post_json("https://127.0.0.1:9/x", &[], "{}", Some(Duration::from_secs(2))).err().unwrap();
+            assert!(e.starts_with("no server answered") || e.starts_with("network error"), "{e}");
+        }
+    }
+}
