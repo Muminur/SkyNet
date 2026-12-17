@@ -1,7 +1,7 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
 //! mode, the Private-mode app and its monitor, confirmations, voice, the
 //! disclosure, the Drive consent and the onboarding the user accepted or
-//! finished, launch at login and Memory. Keys never live here
+//! finished, launch at login, Memory and the theme. Keys never live here
 //! (`secrets.rs`).
 
 use std::path::Path;
@@ -13,6 +13,9 @@ use crate::paths::write_atomic;
 /// The modes the popover offers, in its order. Drive needs consent first
 /// (`drive.rs`).
 pub const MODES: [&str; 4] = ["dry-run", "background", "guide", "drive"];
+
+/// Settings > Appearance, in its order: follow Windows, or always light or dark.
+pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +60,8 @@ pub struct Settings {
     pub update_prereleases: bool,
     /// When updates were last checked, Unix seconds (0: never).
     pub update_last_check: u64,
+    /// The look of every window: "system" (follow Windows), "light" or "dark".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -82,6 +87,7 @@ impl Default for Settings {
             update_auto_check: false,
             update_prereleases: false,
             update_last_check: 0,
+            theme: "system".into(),
         }
     }
 }
@@ -119,7 +125,24 @@ impl Settings {
             self.decider = Settings::default().decider;
         }
         self.live_provider = crate::live::provider(&self.live_provider);
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = "system".into();
+        }
         self
+    }
+
+    /// Where the theme sits in Settings > Appearance.
+    pub fn theme_index(&self) -> usize {
+        THEMES.iter().position(|t| *t == self.theme).unwrap_or(0)
+    }
+
+    /// Dark or light windows, given whether Windows' apps are dark now.
+    pub fn dark(&self, windows_dark: bool) -> bool {
+        match self.theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => windows_dark,
+        }
     }
 
     /// The brain's settings as its environment (SKYNET_*). Keys come separately.
@@ -213,6 +236,31 @@ mod tests {
         std::fs::write(&path, "{\"app\": \"Notepad\"}").unwrap();
         let old = Settings::load(&path).unwrap();
         assert_eq!((old.app.as_str(), old.private_monitor.as_str()), ("Notepad", ""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_theme_round_trips_and_follows_windows() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-theme-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert_eq!(Settings::default().theme, "system", "System by default");
+        for (i, t) in THEMES.iter().enumerate() {
+            let s = Settings { theme: (*t).into(), ..Settings::default() };
+            s.save(&path).unwrap();
+            let back = Settings::load(&path).unwrap();
+            assert_eq!(back, s);
+            assert_eq!(back.theme_index(), i);
+        }
+        std::fs::write(&path, "{\"memory\": false}").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().theme, "system", "a file from before follows Windows");
+        std::fs::write(&path, "{\"theme\": \"purple\"}").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().theme, "system", "an unknown theme follows Windows");
+        let system = Settings::default();
+        assert!(system.dark(true) && !system.dark(false), "System follows Windows");
+        let light = Settings { theme: "light".into(), ..Settings::default() };
+        assert!(!light.dark(true) && !light.dark(false));
+        let dark = Settings { theme: "dark".into(), ..Settings::default() };
+        assert!(dark.dark(true) && dark.dark(false));
         let _ = std::fs::remove_dir_all(dir);
     }
 
