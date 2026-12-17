@@ -211,6 +211,15 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     }
     let (voice_line, voice_fix) = voice_check(cfg);
     p(format!("Voice (speech-to-text): {voice_line}"));
+    let (point_line, point_fix) = crate::point::pointer_check(cfg);
+    p(format!("Pointer lane: {point_line}"));
+    if let Some(f) = point_fix {
+        fixes.push(f);
+    }
+    let (plan_line, plan_fix) = crate::chatgpt::plan_check_why(cfg, crate::chatgpt::locate_for(cfg), &crate::chatgpt::run);
+    p(format!("ChatGPT plan: {plan_line}"));
+    // The user's ChatGPT plan is a usable model with no key.
+    let plan_up = plan_line.contains("signed in with ChatGPT");
     let live_key = has_key(cfg, &cfg.live_provider);
     p(format!(
         "Live mode: {}{}",
@@ -224,7 +233,7 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
         .map(|(v, _)| *v)
         .collect();
     let (vendor, _) = split_spec(&cfg.provider);
-    if keys.is_empty() && local_up.is_empty() && vendor != "fake" {
+    if keys.is_empty() && local_up.is_empty() && !plan_up && vendor != "fake" {
         fixes.push(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. For an offline demo \
              run skynet-brain run --provider fake:demo --text hi"
@@ -250,6 +259,9 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
         ));
     }
     if let Some(f) = voice_fix {
+        fixes.push(f);
+    }
+    if let Some(f) = plan_fix {
         fixes.push(f);
     }
     if !has_key(cfg, &cfg.decider) {

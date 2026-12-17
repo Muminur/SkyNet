@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! skynet-brain [--host 127.0.0.1] [--port 8765] [--provider fake:demo] [--decider fake]
-//!              [--max-turns N] [--print-port]
+//!              [--max-turns N] [--runs-dir DIR] [--print-port]
 //! skynet-brain models openrouter|vercel [--refresh] [--all] [--json]
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use skynet_brain::{Config, DEFAULT_PORT, catalog, server};
 
 const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--port 8765] [--provider vendor:model] \
-                     [--decider local|fake|structured:<provider>] [--max-turns N] [--print-port]\n       \
+                     [--decider local|fake|structured:<provider>] [--max-turns N] [--runs-dir DIR] [--print-port]\n       \
                      skynet-brain models openrouter|vercel [--refresh] [--all] [--json]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
@@ -40,6 +40,8 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      [--client PATH] [--seconds N]";
 
 fn main() {
+    // First, before any thread starts: read and drop SKYNET_OWNER_TOKEN.
+    let owner_token = skynet_brain::session::take_owner_token();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --config PATH: that file instead of the user and working-directory ones.
     let config_path = args.iter().position(|a| a == "--config").map(|i| {
@@ -80,6 +82,11 @@ fn main() {
             "--provider" => cfg.provider = value(),
             "--decider" => cfg.decider = value(),
             "--max-turns" => cfg.max_turns = value().parse().unwrap_or_else(|_| fail("max-turns must be a number")),
+            // A run log per app session in DIR (`skynet-brain replay DIR`).
+            "--runs-dir" => {
+                cfg.runs_dir = value();
+                cfg.log_sessions = true;
+            }
             "--print-port" => print_port = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -107,7 +114,10 @@ fn main() {
         eprintln!("skynet-brain listening on ws://{addr}/v1/session ({})", cfg.provider);
     }
     // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json.
-    let hub = std::sync::Arc::new(skynet_brain::session::Hub::default());
+    let hub = std::sync::Arc::new(skynet_brain::session::Hub {
+        owner_token,
+        ..Default::default()
+    });
     let _control = skynet_brain::control::start(hub.clone(), addr.port())
         .map_err(|e| eprintln!("skynet-brain: no control channel for MCP: {e}"))
         .ok();

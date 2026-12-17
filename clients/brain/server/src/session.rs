@@ -95,6 +95,11 @@ pub struct State {
     pub mode: String,
     pub modes: BTreeSet<String>,
     pub consent: bool,
+    /// The frame guard tripped and this session was stopped for it.
+    pub guard_stopped: bool,
+    /// This session presented the owner token of the app that started the
+    /// brain (`Hub::is_owner`).
+    pub owner: bool,
     published: HashMap<i64, (String, bool, bool)>,
     last_note_id: u64,
     /// Command ids sent so far (`c_000000000012`).
@@ -166,6 +171,8 @@ impl State {
             mode: "dry-run".into(),
             modes: ["dry-run".to_string()].into(),
             consent: false,
+            guard_stopped: false,
+            owner: false,
             published: HashMap::new(),
             last_note_id: 0,
             serial: 0,
@@ -267,6 +274,51 @@ pub struct Hub {
     pub next_task: AtomicI64,
     /// The connected app sessions, for the control channel (MCP).
     pub sessions: Mutex<Vec<std::sync::Weak<Session>>>,
+    /// The token of the app that started the brain (public #958): a session
+    /// that presents it in session.create may set the user's settings
+    /// (Drive, confirmations, the Live provider). Every other session can
+    /// only make them stricter than the brain's own config.
+    pub owner_token: Option<OwnerToken>,
+}
+
+/// The app that starts this brain puts a fresh random token in this
+/// variable (public #958). Read once and removed from the environment, so
+/// programs the brain starts never inherit it; never logged, never written.
+pub const OWNER_TOKEN_ENV: &str = "SKYNET_OWNER_TOKEN";
+
+/// The owner token; its Debug never shows it.
+#[derive(Clone, PartialEq)]
+pub struct OwnerToken(String);
+
+impl std::fmt::Debug for OwnerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerToken(..)")
+    }
+}
+
+impl OwnerToken {
+    /// A token of at least 32 characters, else None (`take_owner_token`).
+    pub fn new(token: &str) -> Option<OwnerToken> {
+        (token.chars().count() >= 32).then(|| OwnerToken(token.to_string()))
+    }
+}
+
+/// `take_owner_token`: SKYNET_OWNER_TOKEN, removed from this process's
+/// environment. Call it at start-up, before any thread starts.
+pub fn take_owner_token() -> Option<OwnerToken> {
+    let token = std::env::var(OWNER_TOKEN_ENV).ok();
+    // SAFETY: called from main before any other thread exists, so nothing
+    // reads the environment concurrently.
+    unsafe { std::env::remove_var(OWNER_TOKEN_ENV) };
+    OwnerToken::new(&token?)
+}
+
+/// Equal in time independent of where the bytes differ.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl std::fmt::Debug for Session {
@@ -286,6 +338,15 @@ impl Hub {
     pub fn task_id(&self) -> i64 {
         self.next_task.fetch_add(1, Ordering::Relaxed) + 1
     }
+
+    /// `is_owner`: whether session.create's `owner_token` is this brain's
+    /// owner token (no token configured: nobody is).
+    pub fn is_owner(&self, presented: Option<&Value>) -> bool {
+        match (&self.owner_token, presented) {
+            (Some(OwnerToken(t)), Some(Value::String(p))) => same_secret(p.as_bytes(), t.as_bytes()),
+            _ => false,
+        }
+    }
 }
 
 pub struct Session {
@@ -297,6 +358,11 @@ pub struct Session {
     cv: Condvar,
     out: Mutex<Sender<Out>>,
     media_seq: std::sync::atomic::AtomicU32,
+    /// The session's run log (`log_sessions`), or None.
+    pub telemetry: Option<crate::telemetry::Telemetry>,
+    /// Optional per-frame privacy check (`privacy::FrameGuard`), for benches
+    /// against one fixture app; None for the app's sessions.
+    pub frame_guard: Mutex<Option<crate::privacy::FrameGuard>>,
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -317,8 +383,19 @@ impl Drop for LiveTurn<'_> {
 impl Session {
     pub fn new(cfg: Config, hub: Arc<Hub>, out: Sender<Out>) -> Arc<Session> {
         let st = State::new(&cfg);
+        let id = format!("s_{}", ids::hex128());
+        // `log_sessions`: one JSONL run log per session in runs_dir.
+        let telemetry = if cfg.log_sessions {
+            crate::telemetry::Telemetry::open(std::path::Path::new(&cfg.runs_dir), &id)
+                .map_err(|e| eprintln!("skynet-brain: no run log in {}: {e}", cfg.runs_dir))
+                .ok()
+        } else {
+            None
+        };
         Arc::new(Session {
-            id: format!("s_{}", ids::hex128()),
+            id,
+            telemetry,
+            frame_guard: Mutex::new(None),
             cfg,
             clock: SessionClock::new(),
             hub,
@@ -335,6 +412,13 @@ impl Session {
 
     pub fn now(&self) -> f64 {
         self.clock.now()
+    }
+
+    /// One run-log record (`Telemetry.event`), when the session has a log.
+    pub fn log(&self, kind: &str, fields: Value) {
+        if let Some(t) = &self.telemetry {
+            t.event(self.now(), kind, fields);
+        }
     }
 
     /// Wake every waiter (a frame, a reply, a stop).
@@ -494,22 +578,26 @@ impl Session {
     /// The first event. `data` is session.create's payload.
     pub fn create(&self, data: Value) -> Result<(), String> {
         let mut data = data;
-        if let Some(m) = data.as_object_mut() {
-            m.remove("owner_token"); // no owner token in B1: such a client is like any other
-        }
+        // Popped before anything else sees the data.
+        let presented = data.as_object_mut().and_then(|m| m.remove("owner_token"));
+        let owner = self.hub.is_owner(presented.as_ref());
         let ClientEvent::SessionCreate(c) =
             ClientEvent::decode(ev::SESSION_CREATE, data.clone()).map_err(|e| e.to_string())?
         else {
             return Err("not session.create".into());
         };
         let mut st = self.lock();
+        st.owner = owner;
         st.modes = c
             .modes
             .iter()
             .map(|m| m.as_str().to_string())
             .chain(["dry-run".to_string()])
             .collect();
-        st.consent = c.drive_consent == Some(true) && self.cfg.drive_allowed;
+        // A client's drive_consent is a request (public #958): the app that
+        // started the brain sets it, any other client gets Drive only when
+        // the brain's own config allows it, and every client can withhold it.
+        st.consent = c.drive_consent == Some(true) && (owner || self.cfg.drive_allowed);
         st.mode = c.mode.as_str().into();
         st.validate_mode(&st.mode.clone()).map_err(|e| format!("{e:?}"))?;
         let displays = c.displays.clone().unwrap_or_default();
@@ -536,7 +624,9 @@ impl Session {
             None => "screen".into(),
         };
         if c.confirmations == Some(true) {
-            st.confirmations = true; // anyone may ask for confirmations; only an owner turns them off
+            st.confirmations = true; // anyone may ask for confirmations
+        } else if c.confirmations == Some(false) && owner {
+            st.confirmations = false; // only the app that started the brain turns them off
         }
         st.platform = c.platform.map(|p| match p {
             skynet_protocol::brain::Platform::Macos => "macos".to_string(),
@@ -600,6 +690,23 @@ impl Session {
             }
         };
         st.last_jpeg = Some((jpeg.clone(), w, h));
+        let refused = {
+            let mut g = self.frame_guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_mut().map(|g| (!g.check(&jpeg), g.tripped.clone()))
+        };
+        if let Some((true, tripped)) = refused {
+            // Dropped before the ring, so no model ever sees it. A tripped
+            // guard ends Live and any task at once; a frame of a new size
+            // waits for window rects (`guard_learn`).
+            if tripped.is_some() && !st.guard_stopped {
+                st.guard_stopped = true;
+                drop(st);
+                eprintln!("skynet-brain: frame guard tripped: {}", tripped.unwrap_or_default());
+                self.live_stop(true, false);
+                self.stop(false);
+            }
+            return Ok(());
+        }
         let changed = st.ring.newest().is_none_or(|p| *p.jpeg != *jpeg);
         let display = st.display;
         let t = self.now();
@@ -678,7 +785,8 @@ impl Session {
                     }
                 }
                 st.state_t = self.now();
-                let consent = data.get("drive_consent").map(|v| v == &Value::Bool(true) && self.cfg.drive_allowed);
+                let consent =
+                    data.get("drive_consent").map(|v| v == &Value::Bool(true) && (st.owner || self.cfg.drive_allowed));
                 let stop = if let Some(c) = consent {
                     st.consent = c;
                     !c && st.mode == "drive"
@@ -786,7 +894,27 @@ impl Session {
         if st.turn_busy() {
             return Err("busy, stop the active task first".into());
         }
+        if self.guard_tripped() {
+            return Err("the frame guard tripped: this session runs no more tasks".into());
+        }
         Ok(())
+    }
+
+    /// Install a frame guard (benches against one fixture app).
+    pub fn set_frame_guard(&self, guard: Option<crate::privacy::FrameGuard>) {
+        *self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()) = guard;
+    }
+
+    /// The frame guard tripped: no frame reaches a model any more.
+    pub fn guard_tripped(&self) -> bool {
+        self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.tripped.is_some())
+    }
+
+    /// Window rects for one frame size (from an ax.query answer).
+    pub fn guard_learn(&self, size: (u32, u32), rects: &[[i64; 4]]) {
+        if let Some(g) = self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            g.learn(size, rects);
+        }
     }
 
     /// A request the user typed (`user`) or a History replay.
@@ -1009,6 +1137,7 @@ impl Session {
         }
         st.stopped.remove(&t.id);
         st.current = Some(t.id);
+        self.log("task_start", serde_json::json!({"task_id": t.id, "mode": mode}));
         let cancel = Arc::new(AtomicBool::new(false));
         let me = self.clone();
         let c = cancel.clone();
@@ -1408,15 +1537,18 @@ impl Session {
     /// the client in a live.state) says why it did not start.
     pub fn live_start(self: &Arc<Self>, provider: Option<String>, speak: bool) -> Result<(), String> {
         use crate::redact::redact;
-        if self.lock().live.is_some() {
+        if self.lock().live.is_some() || self.guard_tripped() {
             return Ok(());
         }
         let cfg = &self.cfg;
         let mut spec = cfg.live_provider.clone();
+        let owner = self.lock().owner;
         if let Some(p) = provider.filter(|p| !p.is_empty()) {
-            // Without an owner token every client is checked: it picks only
-            // what the brain's config allows (or a local backend).
-            match crate::egress::check(crate::egress::Kind::LiveProvider, &p, cfg) {
+            // The app that started the brain sends the user's Live choice;
+            // any other client picks only what the brain's config allows (or
+            // a local backend).
+            let checked = if owner { Ok(p.clone()) } else { crate::egress::check(crate::egress::Kind::LiveProvider, &p, cfg) };
+            match checked {
                 Ok(s) => spec = s,
                 Err(e) => {
                     eprintln!("skynet-brain: refused live.start: {e}");
@@ -1567,6 +1699,24 @@ impl Session {
     pub fn ax_query(&self, cancel: Option<&AtomicBool>) -> Option<Vec<Map<String, Value>>> {
         let key = format!("ax_{}", ids::hex128());
         let reply = self.request(&key, ev::AX_QUERY, json!({"query_id": key}), Duration::from_secs(2), cancel).ok()??;
+        // The target's window rects, in the pixels of one frame size.
+        let windows: Vec<[i64; 4]> = reply
+            .get("windows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let r = r.as_array().filter(|r| r.len() == 4)?;
+                let v: Vec<i64> = r.iter().filter_map(Value::as_f64).map(|x| x as i64).collect();
+                (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+            })
+            .collect();
+        let size = reply.get("frame").and_then(Value::as_array).filter(|f| f.len() == 2).and_then(|f| {
+            Some((f[0].as_u64()? as u32, f[1].as_u64()? as u32))
+        });
+        if let Some(size) = size {
+            self.guard_learn(size, &windows);
+        }
         Some(reply.get("elements")?.as_array()?.iter().filter_map(|e| e.as_object().cloned()).collect())
     }
 

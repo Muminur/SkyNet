@@ -133,6 +133,10 @@ impl WsClient {
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
     }
 
+    pub fn send_binary(&mut self, data: Vec<u8>) -> Result<(), String> {
+        self.ws.send(Message::binary(data)).map_err(|e| e.to_string())
+    }
+
     pub fn recv(&mut self) -> Recv {
         loop {
             return match self.ws.read() {

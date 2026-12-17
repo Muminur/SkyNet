@@ -670,5 +670,183 @@ try:
 except Exception as exc:  # websockets missing: skip the module's own import
     out["gemini_live"] = {"skipped": repr(exc)}
 
+# ChatGPT plan (providers/chatgpt.py): tool lines, turn input, the tool, and
+# the locked-down command line for a scripted `codex` (codex_stub.py's answers).
+from types import SimpleNamespace as _NS  # noqa: E402
+from skynet.providers import chatgpt as CG  # noqa: E402
+
+
+def _codex_run(features, servers):
+    def run(argv):
+        args = argv[1:]
+        disabled = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--disable"]
+        if args[-2:] == ["features", "list"]:
+            return _NS(returncode=0, stdout="".join(f"{f:<40} stable             true\n" for f in features), stderr="")
+        if args[-3:] == ["mcp", "list", "--json"]:
+            if servers is None:
+                return _NS(returncode=1, stdout="", stderr="config error")
+            names = [s for s in servers if not (s == "plugin-server" and "plugins" in disabled)]
+            return _NS(returncode=0, stdout=json.dumps([{"name": n, "enabled": True} for n in names]), stderr="")
+        return None
+    return run
+
+
+def _launch(features, servers):
+    try:
+        return {"argv": CG.launch_argv("/x/codex", _codex_run(features, servers))}
+    except Exception as exc:  # ProviderError
+        return {"error": str(exc)}
+
+
+_stub_features = ["shell_tool", "unified_exec", "apps", "plugins", "web_search_request", "view_image", "multi_agent",
+                  "image_generation", "fast_mode"]
+_split = [{"lines": ["press cmd+t", " ", 3, "a\nb", "  wait 10  "]}, {"lines": 'done "x"'}, {"nope": 1}, None,
+          ["click 1 2", "\r\npress tab\r"], "type \"x\"", {"lines": ["wait 1"] * 30}, {"lines": ["x" * 2100]},
+          {"lines": ["\u00a0say \"hi\"\u3000", "\x1cdone"]}, {"lines": [None, True, ["nested"]]}]
+out["chatgpt"] = {
+    "tool_spec": CG.TOOL_SPEC,
+    "tool_preamble": CG.TOOL_PREAMBLE,
+    "sign_in_hint": CG.SIGN_IN_HINT,
+    "install_hint": CG.INSTALL_HINT,
+    "split_lines": [[raw, CG.split_lines(raw)] for raw in _split],
+    "build_input": [
+        {"messages": [[x.role, x.content] for x in m], "images": len(images),
+         "out": list(CG.build_input(m, images))}
+        for m in (msgs, [Message("system", "SYS")], [Message("system", "A"), Message("system", ""),
+                  Message("system", "B"), Message("user", "u1"), Message("assistant", "a1"), Message("user", "")])
+        for images in ([], [img])
+    ],
+    "launch": [
+        {"features": f, "servers": sv, **_launch(f, sv)}
+        for f, sv in [
+            (_stub_features, ["demo-server", "already-off", "plugin-server"]),
+            (_stub_features[1:], ["demo-server"]),
+            (["shell_tool"], ["my.server"]),
+            (["shell_tool", "plugins"], None),
+            (["shell_tool"] + list(CG.DISABLE_FEATURES), []),
+        ]
+    ],
+    "login_status": [[rc, text, CG.login_status("/x/codex", lambda argv, rc=rc, text=text: _NS(
+        returncode=rc, stdout=text, stderr=""))] for rc, text in [
+        (0, "Logged in using ChatGPT"), (0, "Logged in using an API key - sk-proj-***ABCDE"), (1, "Not logged in"),
+        (0, "something new"), (0, "Not logged in"), (1, "Logged in using ChatGPT")]],
+    "mcp_names": [[stdout, rc, CG.mcp_server_names("/x/codex", lambda argv, so=stdout, rc=rc: _NS(
+        returncode=rc, stdout=so, stderr=""))] for stdout, rc in [
+        ("", 0), ("{}", 0), ('{"name": "x"}', 0), ('[{"enabled": true}]', 0), ('[{"name": 3}]', 0), ('["x"]', 0),
+        ("[]", 2), ("[]", 0), ('[{"name": "a"}, {"name": "b-c_1"}]', 0), ('[{"name": ""}]', 0)]],
+}
+
+# Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
+# the request body (Chat Completions, no extras).
+from skynet.providers import vercel as VC  # noqa: E402
+from skynet.providers.base import ToolSpec as _TS  # noqa: E402
+
+_click = _TS("click", "Click at a point", {"type": "object", "properties": {"x": {"type": "integer"},
+                                                                          "y": {"type": "integer"}}})
+_calls = [
+    ("click", '{"y": 2, "x": 1}', True), ("click", '{"y": 2, "x": 1}', False), ("type", '{"text": "hi \\"you\\""}', False),
+    ("scroll", '{"x": 1.0, "y": 2, "dx": 0, "dy": -3}', False), ("act", '{"line": "press cmd+t"}', False),
+    ("act", '{"command": "  wait 5 "}', False), ("act", '{"line": "x", "other": 1}', False), ("done", "not json", False),
+    ("done", "", False), ("done", "[1, 2]", False), (" say ", '{"text": "a\\nb\\tc", "loud": true, "n": null}', False),
+    ("move", '{"x": 1.5, "y": 1e20, "z": -0.0}', False), ("note", '{"items": ["a", 1, true, null], "d": {"k": "v"}}', False),
+    ("click", '{"x": 10, "y": 20, "x": 30}', True), ("big", '{"n": 123456789012345678901234567890}', False),
+]
+out["vercel"] = {
+    "tool_call_line": [[n, a, t, VC.tool_call_line(n, a, [_click] if t else [])] for n, a, t in _calls],
+    "payload": [VC.VercelProvider("google/gemini-3.1-flash-lite", "k", VC.BASE_URL).request(m, images, [], 600)
+                for m in (msgs, [Message("system", "SYS")]) for images in ([], [img])],
+}
+
+# Jev and Nemotron (decide/jev.py): the System One questions and answers.
+from skynet.decide import base as DB  # noqa: E402
+from skynet.decide import jev as JV  # noqa: E402
+
+_qs = [DB.risk(5), DB.step_done(), DB.target(["Send", "Cancel"]), DB.risk(3)]
+_qs[3].name = "risk3"
+_so_replies = [
+    {"answers": {"risk": {"type": "score", "score": 2}, "step_done": {"type": "noul", "noul": 0.75},
+                 "target": {"type": "choice", "choice": "Send", "probabilities": {"Send": 0.9, "Cancel": 0.1}},
+                 "risk3": {"type": "score", "score": 1.5}}},
+    {"answers": {"risk": {"type": "score", "score": 2}, "step_done": {"type": "noul"},
+                 "target": {"type": "choice", "choice": "Send"}, "risk3": {"type": "score", "score": 1}}},
+    {"answers": []},
+    {},
+    [],
+    {"answers": {"risk": 3, "step_done": {"type": "noul", "noul": 0.1}, "target": {"type": "choice", "choice": "Send"},
+                 "risk3": {"type": "score", "score": 1}}},
+    {"answers": {"risk": {"type": "score", "score": 9}, "step_done": {"type": "noul", "noul": 0.1},
+                 "target": {"type": "choice", "choice": "Send"}, "risk3": {"type": "score", "score": 1}}},
+    {"answers": {"step_done": {"type": "noul", "noul": 0.1}}},
+    {"answers": {"risk": {"type": "score", "score": 0}, "step_done": {"type": "predicate", "probability": 1},
+                 "target": {"choice": "Cancel", "confidence": 0.5}, "risk3": {"type": "score", "score": 2}}},
+]
+
+
+def _so(reply):
+    try:
+        return {"answers": [{k: v for k, v in a.__dict__.items() if k != "latency_ms"}
+                            for a in JV.systemone_answers(_qs, reply, "b", 0)]}
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+out["systemone"] = {
+    "questions": [[q.name, q.kind, q.instructions, q.options, q.levels] for q in _qs],
+    "systemone_questions": JV.systemone_questions(_qs),
+    "answers": [[r, _so(r)] for r in _so_replies],
+}
+
+# The gate's fast path (safety/gate.py): field names and plain lines, from
+# every string in the Python fast-path tests plus a few more.
+import ast as _ast  # noqa: E402
+
+try:
+    from skynet.safety import gate as GT  # noqa: E402
+
+    _src = (ROOT / "tests" / "test_gate_fast_path.py").read_text(encoding="utf-8")
+    _names = sorted({n.value for n in _ast.walk(_ast.parse(_src)) if isinstance(n, _ast.Constant)
+                     and isinstance(n.value, str) and 0 < len(n.value) < 80})
+    _names += ["Search", "To", "Subject", "Name", "Ünterschrift", "Поиск", "Search поиск", "検索", "검색", "बोली",
+               "Αναζήτηση", "ค้นหา", "x", "E-mail", "Your message", "Ｓｅａｒｃｈ", "Note title", "Pin note"]
+    out["fast_path"] = {
+        "fast_name_ok": [[n, GT.fast_name_ok(n)] for n in _names],
+        "plain_line": [[t, GT.plain_line(t)] for t in ["hi", "a\tb", "a\nb", "a​b", "x\x1b", "é ok", "a b"]],
+    }
+except Exception as exc:  # noqa: BLE001
+    out["fast_path"] = {"skipped": repr(exc)}
+
+# The pointer lane's gestures (point/gestures.py): rows to gestures, gestures
+# to lines. msgpack is not needed for these (stubbed when missing).
+sys.modules.setdefault("msgpack", types.ModuleType("msgpack"))
+stub_package("skynet.point", SRC / "skynet" / "point")
+from skynet.point import gestures as GS  # noqa: E402
+from skynet.point.wire import Rect as _Rect  # noqa: E402
+
+
+def _rows(x, y, left=(0, 0, 0, 0), right=(0, 0, 0, 0), scroll=(0, 0, 0, 0)):
+    return [[x, y, float(left[i]), float(right[i]), float(scroll[i])] for i in range(4)]
+
+
+_cases = [
+    (_rows(0.2, 0.3), False), (_rows(0.2, 0.3, (1, 0, 0, 0)), False), (_rows(0.2, 0.3, (1, 0, 1, 0)), False),
+    (_rows(0.2, 0.3, right=(0, 0.7, 0, 0)), False), (_rows(0.2, 0.3, scroll=(0.6, 0.6, 0.2, 0)), False),
+    (_rows(0.2, 0.3, scroll=(-2.5, 0, 0, 0)), False), (_rows(0.2, 0.3, scroll=(0.5, -0.5, 0, 0)), False),
+    (_rows(0.2, 0.3, (1, 1, 1, 1)), False), (_rows(0.2, 0.3, (1, 1, 1, 1)), True), (_rows(0.2, 0.3, (1, 0, 0, 0)), True),
+    (_rows(0.9, 0.1, (0, 1, 1, 0)), False), (_rows(0.9, 0.1, (0, 0, 0, 1)), True), (_rows(0.5, 0.5, (0, 1, 0, 1)), True),
+]
+_cap = _Rect(50, 40, 301, 199)
+_lane = GS.Lane(_cap)
+_gs = [GS.Gesture(k, x, y, t) for k, x, y, t in [
+    ("move", 0.5, 0.5, 0), ("move", 0.501, 0.5, 0), ("click", 0.0, 0.0, 0), ("double", 1.0, 1.0, 0),
+    ("right", 0.25, 0.75, 0), ("scroll", 0.5, 0.5, 2), ("scroll", 0.5, 0.5, -1), ("hold", 0.1, 0.1, 0),
+    ("hold", 0.5, 0.1, 0), ("release", 0.9, 0.1, 0), ("hold", 0.1, 0.1, 0), ("click", 0.3, 0.3, 0),
+    ("hold", 0.1, 0.1, 0), ("release", 0.1, 0.1, 0), ("move", -0.2, 1.3, 0), ("move", 0.5, 0.5, 0)]]
+out["gestures"] = {
+    "classify": [[r, h, (lambda g: [g.kind, g.x, g.y, g.ticks])(GS.classify(r, h))] for r, h in _cases],
+    "presses_twice": [[r, GS.presses_twice(r)] for r, _ in _cases],
+    "to_px": [[x, y, list(GS.to_px(x, y, _Rect(0, 0, 3, 5)))] for x, y in [(0.5, 0.5), (0.5, 0.3), (1 / 6, 0.9), (2.5 / 3, 0.1)]],
+    "lane": {"capture": [50, 40, 301, 199], "steps": [[[g.kind, g.x, g.y, g.ticks], _lane.lines(g)] for g in _gs]},
+}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")
