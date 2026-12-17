@@ -196,6 +196,17 @@ fn the_scripted_planner_never_acts_outside_dry_run_without_a_target_app() {
 }
 
 fn transcript(script: &str, mode: Mode, confirm: ConfirmPolicy, request: &str) -> (Client<WsTransport>, String) {
+    transcript_with(script, mode, confirm, request, false)
+}
+
+/// `overlay`: the client draws (an overlay set, so it offers `draw`).
+fn transcript_with(
+    script: &str,
+    mode: Mode,
+    confirm: ConfirmPolicy,
+    request: &str,
+    overlay: bool,
+) -> (Client<WsTransport>, String) {
     let b = start(Some(script));
     let (backends, h) = fakes::backends(Some(APP));
     h.tree.borrow_mut().push(AxNode {
@@ -216,6 +227,9 @@ fn transcript(script: &str, mode: Mode, confirm: ConfirmPolicy, request: &str) -
     };
     let t = WsTransport::connect(&b.url(), Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
+    if overlay {
+        c.set_overlay(Box::new(NoOverlay));
+    }
     c.start(Duration::from_secs(5)).unwrap();
     c.capture_once().unwrap();
     c.send_text(request).unwrap();
@@ -274,6 +288,62 @@ fn guide_mode_explains_and_never_acts() {
         "only say and done reached the client: {:?}",
         c.results
     );
+}
+
+/// An overlay that draws nothing: the client then offers `draw`, as the app's does.
+struct NoOverlay;
+
+impl skynet_client_core::draw::Overlay for NoOverlay {
+    fn update(&mut self, _: &skynet_client_core::draw::Scene, _: f64, _: skynet_client_core::draw::Companion, _: Option<(f64, f64)>) {}
+}
+
+#[test]
+fn guide_mode_points_and_draws() {
+    let b = start(Some("circle 640 315 24 \"Send\"\ndone \"shown\"\n"));
+    let (backends, _h) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = Mode::Guide;
+    let t = WsTransport::connect(&b.url(), Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, backends);
+    c.set_overlay(Box::new(NoOverlay));
+    c.start(Duration::from_secs(5)).unwrap();
+    c.capture_once().unwrap();
+    c.send_text("where is send?").unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut state = String::new();
+    while Instant::now() < end && state.is_empty() {
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+            && (t.state == "done" || t.state == "stopped")
+        {
+            state = t.state;
+        }
+    }
+    assert_eq!(state, "done", "{:?}", c.log);
+    assert!(
+        c.results.iter().any(|r| r.observed.as_ref().is_some_and(|o| o["via"] == "overlay")),
+        "the drawing reached the overlay in Guide: {:?}",
+        c.results
+    );
+}
+
+#[test]
+fn drawings_reach_the_overlay_and_never_ask() {
+    // An element drawing, an alias (`rect` is box), the answer card, clear.
+    let script = "box #1 \"Send\"\nrect 600 300 80 30\nanswer \"Send is at the top right.\"\nclear\ndone \"shown\"\n";
+    for mode in [Mode::DryRun, Mode::Background] {
+        let (c, state) = transcript_with(script, mode, ConfirmPolicy::Deny, "where is send?", true);
+        assert_eq!(state, "done", "{mode:?}: {:?}", c.log);
+        assert!(!c.log.iter().any(|l| l.starts_with("confirm")), "{:?}", c.log);
+        let via: Vec<String> =
+            c.results.iter().map(|r| r.observed.as_ref().map_or("error".into(), |o| o["via"].to_string())).collect();
+        assert_eq!(via[..4], ["\"overlay\""; 4], "{mode:?}: {:?}", c.results);
+        assert!(c.scene.items.is_empty(), "clear took the drawings down");
+    }
+    // Without an overlay the client offers no `draw`: only plain ink goes out.
+    let script = "box #1 \"Send\"\nsay \"Top right.\"\ndone \"shown\"\n";
+    let (c, state) = transcript(script, Mode::DryRun, ConfirmPolicy::Deny, "where?");
+    assert_eq!(state, "done", "{:?}", c.log);
+    assert_eq!(c.results.len(), 2, "say and done only: {:?}", c.results);
 }
 
 #[test]
