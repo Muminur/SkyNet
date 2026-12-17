@@ -83,6 +83,10 @@ pub struct Client<T: Transport> {
     monitor: Option<UserMonitor>,
     /// Answers confirmations under `ConfirmPolicy::Ask`.
     confirmer: Option<Confirmer>,
+    /// Drawings and the companion (an app with an overlay sends `draw`).
+    overlay: Option<Box<dyn crate::draw::Overlay>>,
+    pub scene: crate::draw::Scene,
+    companion: crate::draw::Companion,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -113,6 +117,9 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirmer: None,
+            overlay: None,
+            scene: crate::draw::Scene::default(),
+            companion: crate::draw::Companion::Idle,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -149,6 +156,9 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.overlay.is_some() {
+            capabilities.push("draw".into());
+        }
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
@@ -319,6 +329,8 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.companion = crate::draw::Companion::from_label(&l.label);
+                self.show_overlay(None);
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
@@ -429,6 +441,9 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if self.overlay.is_some() && crate::draw::verb_of(&c.line).is_some() {
+            return self.run_draw(c);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -456,6 +471,12 @@ impl<T: Transport> Client<T> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
+        // The companion flies to where the line acts.
+        if let Some((px, py)) = line.point()
+            && let Ok(g) = mapping.to_global(px, py)
+        {
+            self.show_overlay(Some(g));
+        }
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
@@ -504,6 +525,52 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Where drawings and the companion go. With one, the session offers
+    /// the `draw` capability and runs drawing lines on it (never as input).
+    pub fn set_overlay(&mut self, overlay: Box<dyn crate::draw::Overlay>) {
+        self.overlay = Some(overlay);
+    }
+
+    fn show_overlay(&mut self, target: Option<(f64, f64)>) {
+        let now = self.now();
+        if let Some(o) = self.overlay.as_mut() {
+            o.update(&self.scene, now, self.companion, target);
+        }
+    }
+
+    /// One drawing line onto the scene, in screen points.
+    fn run_draw(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let seq = c.frame_seq.or(c.seq);
+        let mapping = seq.and_then(|s| self.frames.iter().find(|(f, _)| *f == s).map(|(_, m)| *m));
+        let mapping = mapping.or_else(|| self.frames.back().map(|(_, m)| *m)).ok_or("no_frame_mapping")?;
+        let table: Vec<AxElement> = self.last_table.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+        let element = |n: u32| {
+            table.iter().find(|e| e.n == Some(n)).map(|e| [e.x as f64, e.y as f64, e.w as f64, e.h as f64])
+        };
+        let line = crate::draw::parse(&c.line, &element)
+            .ok_or("bad_command: not a drawing")?
+            .map_err(|e| format!("bad_command: {e}"))?;
+        let [rx, ry, rw, rh] = mapping.region;
+        let [fw, fh] = mapping.frame;
+        let (sx, sy) = (rw / fw.max(1) as f64, rh / fh.max(1) as f64);
+        let point = |x: f64, y: f64| (rx + x * sx, ry + y * sy);
+        let line = match line {
+            crate::draw::DrawLine::Draw(mut d) => {
+                d.shape = crate::draw::map_shape(&d.shape, point, (sx + sy) / 2.0);
+                crate::draw::DrawLine::Draw(d)
+            }
+            crate::draw::DrawLine::EraseRect { x, y, w, h } => {
+                let (x, y) = point(x, y);
+                crate::draw::DrawLine::EraseRect { x, y, w: w * sx, h: h * sy }
+            }
+            other => other,
+        };
+        let now = self.now();
+        self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
+        self.show_overlay(None);
+        Ok(json!({ "via": "overlay" }))
     }
 
     /// Who answers confirmations under `ConfirmPolicy::Ask`.
@@ -651,6 +718,14 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
+        // One Esc clears the drawings (Esc twice still stops everything).
+        if d != Decision::KillAll
+            && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+            && self.scene.clear()
+        {
+            self.show_overlay(None);
+            self.send(ev::DRAW_EVENT, &json!({"kind": "cleared", "by": "user"}))?;
+        }
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,

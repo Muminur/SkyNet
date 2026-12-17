@@ -67,6 +67,8 @@ pub struct Parts<T: Transport> {
     pub backends: Backends,
     pub monitor: Option<UserMonitor>,
     pub binding: Option<TargetBinding>,
+    /// Drawings and the companion; with one, the session offers `draw`.
+    pub overlay: Option<Box<dyn skynet_client_core::draw::Overlay>>,
 }
 
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
@@ -197,6 +199,9 @@ fn open<T: Transport>(
     if let Some(m) = parts.monitor {
         c.set_user_monitor(m);
     }
+    if let Some(o) = parts.overlay {
+        c.set_overlay(o);
+    }
     let (p, n, limit) = (pill.clone(), notify.clone(), t.countdown_s);
     c.set_confirmer(Box::new(move |r| p.ask(&r.summary, wait_s(r.countdown_s, limit), || n(Event::Confirm))));
     match c.start(Duration::from_secs(5)) {
@@ -254,7 +259,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, p2, move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});

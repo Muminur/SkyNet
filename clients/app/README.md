@@ -29,6 +29,16 @@ countdown ring. Light and dark follow Windows (Settings > Personalization >
 Colors). `skynet --shots DIR` renders every window in both themes as PNGs
 (how the pictures above were made); nothing is started or sent.
 
+**Drawings and the companion.** The session offers the `draw` capability:
+the model's boxes, circles, arrows, step badges, labels, cards, pen and
+highlighter ink and answer cards are drawn on a click-through layer over
+every monitor (Direct2D), never as input; one Esc clears them (`draw.event`).
+The companion (the SkyNet drop with its state) rides beside the pointer and
+flies to where a command acts. `skynet --overlay-demo` shows it for five
+seconds.
+
+![Drawings on the overlay](../../assets/windows/overlay-drawings.png)
+
 Everything that decides something is tested with fakes on any OS:
 
 ```
