@@ -88,6 +88,10 @@ pub struct Config {
     pub partial_every_s: f64,
     /// Where notes and caches live (~/.skynet).
     pub data_dir: String,
+    /// Run logs (`log_sessions`): one JSONL file per session here.
+    pub runs_dir: String,
+    /// Write one JSONL timing log per app session to runs_dir.
+    pub log_sessions: bool,
     pub key_envs: BTreeMap<String, Vec<String>>,
     pub base_urls: BTreeMap<String, String>,
     /// Live mode's realtime model (`gemini-live:gemini-4-live`).
@@ -136,6 +140,8 @@ impl Default for Config {
             stt_early: "auto".into(),
             partial_every_s: 1.0,
             data_dir: home().join(".skynet").to_string_lossy().into_owned(),
+            runs_dir: "runs".into(),
+            log_sessions: false,
             key_envs: DEFAULT_KEY_ENVS
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -270,6 +276,12 @@ impl Config {
         if let Some(v) = env("SKYNET_DATA_DIR") {
             c.data_dir = v;
         }
+        if let Some(v) = env("SKYNET_RUNS_DIR") {
+            c.runs_dir = v;
+        }
+        if let Some(v) = env("SKYNET_LOG_SESSIONS") {
+            c.log_sessions = truthy(&v);
+        }
         if let Some(v) = env("SKYNET_LIVE_PROVIDER") {
             c.live_provider = v;
         }
@@ -335,6 +347,8 @@ impl Config {
                 "stt_early" => self.stt_early = string()?,
                 "partial_every_s" => self.partial_every_s = float()?,
                 "data_dir" => self.data_dir = string()?,
+                "runs_dir" => self.runs_dir = string()?,
+                "log_sessions" => self.log_sessions = boolean()?,
                 "live_provider" => self.live_provider = string()?,
                 "grounder" => self.grounder = string()?,
                 "codex_bin" => self.codex_bin = string()?,
@@ -671,6 +685,9 @@ pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, St
     cfg.apply_env()?;
     if cfg.data_dir.trim().is_empty() {
         return Err("data_dir cannot be blank (check SKYNET_DATA_DIR or the config file)".into());
+    }
+    if cfg.runs_dir.trim().is_empty() {
+        return Err("runs_dir cannot be blank (check --runs-dir, SKYNET_RUNS_DIR or the config file)".into());
     }
     if cfg.ring_size < 1 {
         return Err("ring_size must be at least 1 (check SKYNET_RING_SIZE or the config file)".into());

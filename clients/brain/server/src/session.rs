@@ -297,6 +297,8 @@ pub struct Session {
     cv: Condvar,
     out: Mutex<Sender<Out>>,
     media_seq: std::sync::atomic::AtomicU32,
+    /// The session's run log (`log_sessions`), or None.
+    pub telemetry: Option<crate::telemetry::Telemetry>,
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -317,8 +319,18 @@ impl Drop for LiveTurn<'_> {
 impl Session {
     pub fn new(cfg: Config, hub: Arc<Hub>, out: Sender<Out>) -> Arc<Session> {
         let st = State::new(&cfg);
+        let id = format!("s_{}", ids::hex128());
+        // `log_sessions`: one JSONL run log per session in runs_dir.
+        let telemetry = if cfg.log_sessions {
+            crate::telemetry::Telemetry::open(std::path::Path::new(&cfg.runs_dir), &id)
+                .map_err(|e| eprintln!("skynet-brain: no run log in {}: {e}", cfg.runs_dir))
+                .ok()
+        } else {
+            None
+        };
         Arc::new(Session {
-            id: format!("s_{}", ids::hex128()),
+            id,
+            telemetry,
             cfg,
             clock: SessionClock::new(),
             hub,
@@ -335,6 +347,13 @@ impl Session {
 
     pub fn now(&self) -> f64 {
         self.clock.now()
+    }
+
+    /// One run-log record (`Telemetry.event`), when the session has a log.
+    pub fn log(&self, kind: &str, fields: Value) {
+        if let Some(t) = &self.telemetry {
+            t.event(self.now(), kind, fields);
+        }
     }
 
     /// Wake every waiter (a frame, a reply, a stop).
@@ -1009,6 +1028,7 @@ impl Session {
         }
         st.stopped.remove(&t.id);
         st.current = Some(t.id);
+        self.log("task_start", serde_json::json!({"task_id": t.id, "mode": mode}));
         let cancel = Arc::new(AtomicBool::new(false));
         let me = self.clone();
         let c = cancel.clone();

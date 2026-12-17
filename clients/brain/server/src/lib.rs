@@ -58,6 +58,7 @@ pub mod session;
 pub mod stream_guard;
 pub mod stt;
 pub mod tasks;
+pub mod telemetry;
 pub mod voice;
 pub mod wsclient;
 pub mod toml;
