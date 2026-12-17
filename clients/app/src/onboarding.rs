@@ -491,7 +491,8 @@ impl Flow {
         match p.env {
             None => p.hint.to_string(),
             Some(_) if self.key_saved(keys) => {
-                format!("A {} key is already saved. Paste a new one to replace it, or continue.", p.label)
+                let a = if article(p.label) == "an" { "An" } else { "A" };
+                format!("{a} {} key is already saved. Paste a new one to replace it, or continue.", p.label)
             }
             Some(env) => format!("{}. Kept as SkyNet/{env} in Windows Credential Manager.", p.hint),
         }
@@ -585,6 +586,27 @@ impl Flow {
         self.key.clear();
         if disclosure::needed(s.disclosure) { Leave::Quit } else { Leave::Close }
     }
+}
+
+/// "a" or "an" before `word`, by its sound: "an Anthropic key", "an
+/// OpenAI key", "a Gemini key", "a European", "an MCP server", "a USB key".
+pub fn article(word: &str) -> &'static str {
+    let w = word.trim();
+    let lower = w.to_lowercase();
+    let first = lower.chars().next().unwrap_or('x');
+    // An initialism is read letter by letter: "an MCP", "an SDK", "a USB".
+    let letters = w.chars().take(2).filter(|c| c.is_ascii_uppercase()).count() == 2 || w.chars().count() == 1;
+    if letters && w.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return if "aefhilmnorsx".contains(first) { "an" } else { "a" };
+    }
+    // Vowels that sound like "you" or "w", and a silent h.
+    if ["uni", "use", "usu", "uti", "ura", "eu", "one", "once"].iter().any(|p| lower.starts_with(p)) {
+        return "a";
+    }
+    if ["hour", "honest", "honor", "honour", "heir"].iter().any(|p| lower.starts_with(p)) {
+        return "an";
+    }
+    if "aeiou".contains(first) { "an" } else { "a" }
 }
 
 #[cfg(test)]
@@ -749,7 +771,34 @@ mod tests {
         let f = Flow::new(&s);
         assert_eq!((f.step, f.chosen().label, f.voice, f.at_login), (Step::Welcome, "Anthropic", 1, true));
         assert_eq!(f.planner(&s, &keys), "anthropic:claude-sonnet-5-5", "the bigger model stays");
-        assert!(f.key_note(&keys).contains("already saved"));
+        assert!(f.key_note(&keys).starts_with("An Anthropic key is already saved."), "{}", f.key_note(&keys));
+    }
+
+    #[test]
+    fn a_or_an_by_the_sound() {
+        for (word, a) in [
+            ("Anthropic", "an"),
+            ("OpenAI", "an"),
+            ("OpenRouter", "an"),
+            ("Gemini", "a"),
+            ("DeepSeek", "a"),
+            ("ChatGPT plan", "a"),
+            ("Demo", "a"),
+            ("European", "a"),
+            ("Unicode", "a"),
+            ("umbrella", "an"),
+            ("hour", "an"),
+            ("MCP", "an"),
+            ("USB", "a"),
+            ("SDK", "an"),
+            ("Groq", "a"),
+        ] {
+            assert_eq!(article(word), a, "{word}");
+        }
+        for p in PROVIDERS {
+            let a = article(p.label);
+            assert_eq!(a == "an", "AEIOU".contains(&p.label[..1]), "{}", p.label);
+        }
     }
 
     #[test]
