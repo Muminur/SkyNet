@@ -1,6 +1,6 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
-//! mode, the Private-mode app, confirmations, the disclosure the user
-//! accepted and launch at login. Keys never live here (`secrets.rs`).
+//! mode, the Private-mode app, confirmations, voice, the disclosure the
+//! user accepted and launch at login. Keys never live here (`secrets.rs`).
 
 use std::path::Path;
 
@@ -32,6 +32,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// Say replies with the voice Windows has.
     pub speak_replies: bool,
+    /// The microphone's endpoint id (empty: the Windows default).
+    pub mic_device: String,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             disclosure: 0,
             launch_at_login: false,
             speak_replies: false,
+            mic_device: String::new(),
         }
     }
 }
@@ -123,6 +126,23 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap().countdown_s, 1, "older and newer files still load");
         std::fs::write(&path, "{nope").unwrap();
         assert!(Settings::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn voice_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-voice-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = Settings {
+            mic_device: "{0.0.1.00000000}.{6f1a2b3c-0000-4000-8000-000000000001}".into(),
+            speak_replies: true,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+        std::fs::write(&path, "{\"speak_replies\": true}").unwrap();
+        let older = Settings::load(&path).unwrap();
+        assert_eq!((older.mic_device.as_str(), older.speak_replies), ("", true), "a file from before keeps the default microphone");
         let _ = std::fs::remove_dir_all(dir);
     }
 

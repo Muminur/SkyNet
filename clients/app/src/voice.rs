@@ -1,0 +1,348 @@
+//! Voice, OS-neutral and tested with fakes: push to talk (hold Ctrl+Space;
+//! a tap is not a request), the microphone stream into the session, the
+//! microphone picker's rows, and what talks back (the agent's voice and
+//! spoken replies), hushed by Stop, Esc and a new push to talk. `main.rs`
+//! plugs in the real microphone, speaker and voice.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::session::{Cmd, Event};
+
+/// Shorter than this, Ctrl+Space was a tap: nothing is sent.
+pub const MIN_HOLD: Duration = Duration::from_millis(250);
+
+/// Push to talk's first chunks wait here until the hold is long enough to
+/// be meant; after that they pass straight through.
+#[derive(Debug, Default)]
+pub struct Gate {
+    held: Vec<Vec<u8>>,
+    open: bool,
+}
+
+impl Gate {
+    /// A chunk heard `held_for` after the keys went down: what to send now.
+    pub fn chunk(&mut self, held_for: Duration, pcm: Vec<u8>) -> Vec<Vec<u8>> {
+        self.held.push(pcm);
+        if held_for >= MIN_HOLD {
+            self.open = true;
+        }
+        if self.open { std::mem::take(&mut self.held) } else { vec![] }
+    }
+
+    /// The keys came up after `held_for`: the rest to send before the end,
+    /// or None for a tap (nothing was sent, nothing is).
+    pub fn end(self, held_for: Duration) -> Option<Vec<Vec<u8>>> {
+        (self.open || held_for >= MIN_HOLD).then_some(self.held)
+    }
+}
+
+/// Where microphone chunks come from: the real microphone, or a fake.
+pub trait Chunks: Send + 'static {
+    fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError>;
+}
+
+impl Chunks for Receiver<Vec<u8>> {
+    fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+        self.recv_timeout(wait)
+    }
+}
+
+/// The microphone streaming into the session (`Cmd::Audio`) on a thread of
+/// its own, until `finish` or `cancel`. The source is dropped (the
+/// microphone closed) when the thread ends.
+pub struct Listening {
+    end: Sender<bool>,
+    thread: Option<JoinHandle<bool>>,
+}
+
+impl Listening {
+    /// `talk`: a push to talk (gated, ended with `Cmd::AudioEnd`); otherwise
+    /// Live's open stream.
+    pub fn start(mut source: impl Chunks, out: Sender<Cmd>, talk: bool) -> Result<Listening, String> {
+        let (end, ended) = channel::<bool>();
+        let thread = std::thread::Builder::new()
+            .name("skynet-listen".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let mut gate = Gate::default();
+                let send = |chunks: Vec<Vec<u8>>| chunks.into_iter().all(|c| out.send(Cmd::Audio(c)).is_ok());
+                let pass = |gate: &mut Gate, pcm: Vec<u8>| {
+                    if talk { send(gate.chunk(start.elapsed(), pcm)) } else { send(vec![pcm]) }
+                };
+                let keep = loop {
+                    match ended.try_recv() {
+                        Ok(keep) => break keep,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                    match source.recv(Duration::from_millis(20)) {
+                        Ok(pcm) => {
+                            if !pass(&mut gate, pcm) {
+                                return false; // the session is gone
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        // The microphone went away mid-sentence: what was said still counts.
+                        Err(RecvTimeoutError::Disconnected) => break ended.recv().unwrap_or(false),
+                    }
+                };
+                if !keep {
+                    return false;
+                }
+                // What the microphone already heard, then the end.
+                while let Ok(pcm) = source.recv(Duration::ZERO) {
+                    if !pass(&mut gate, pcm) {
+                        return false;
+                    }
+                }
+                drop(source);
+                if !talk {
+                    return true;
+                }
+                match gate.end(start.elapsed()) {
+                    Some(rest) => send(rest) && out.send(Cmd::AudioEnd).is_ok(),
+                    None => false,
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Listening { end, thread: Some(thread) })
+    }
+
+    /// The keys came up (or Live went off): what was heard goes out, then
+    /// the end. False when nothing went to the brain (a tap, no session).
+    pub fn finish(mut self) -> bool {
+        let _ = self.end.send(true);
+        self.thread.take().is_some_and(|t| t.join().unwrap_or(false))
+    }
+
+    /// Stop: the microphone closes and nothing more is sent.
+    pub fn cancel(self) {
+        let _ = self.end.send(false);
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.end.send(false);
+    }
+}
+
+/// The microphone picker: "System default" first, then each microphone
+/// plugged in (`(id, name)`), and a saved one that is not plugged in kept
+/// as "Not connected (system default)" so the choice is not lost. Returns
+/// the rows as `(id, label)` and the row of `saved`.
+pub fn mic_rows(saved: &str, devices: &[(String, String)]) -> (Vec<(String, String)>, usize) {
+    let mut rows = vec![(String::new(), "System default".to_string())];
+    rows.extend(devices.iter().cloned());
+    if saved.is_empty() {
+        return (rows, 0);
+    }
+    match rows.iter().position(|(id, _)| id == saved) {
+        Some(i) => (rows, i),
+        None => {
+            rows.push((saved.to_string(), "Not connected (system default)".to_string()));
+            let i = rows.len() - 1;
+            (rows, i)
+        }
+    }
+}
+
+/// What talks back: the agent's voice (PCM16 24 kHz) and spoken replies.
+pub trait Sound: Send + Sync {
+    fn play(&self, pcm: Vec<u8>);
+    fn say(&self, text: &str);
+    /// Silence both at once.
+    fn hush(&self);
+}
+
+/// Routes the session's events to the sound: the agent's voice always
+/// plays; replies are spoken only with Speak replies on and Live off (Live
+/// answers in its own voice); Stop and Esc twice hush it.
+pub struct Replies {
+    sound: Box<dyn Sound>,
+    speak: AtomicBool,
+    live: AtomicBool,
+}
+
+impl Replies {
+    pub fn new(sound: Box<dyn Sound>, speak: bool) -> Replies {
+        Replies { sound, speak: AtomicBool::new(speak), live: AtomicBool::new(false) }
+    }
+
+    /// Settings > Speak replies changed. Off also stops a reply mid-way.
+    pub fn set_speak(&self, on: bool) {
+        if self.speak.swap(on, Ordering::SeqCst) && !on {
+            self.sound.hush();
+        }
+    }
+
+    /// Stop, Esc or a new push to talk: quiet now.
+    pub fn hush(&self) {
+        self.sound.hush();
+    }
+
+    /// One event from the session. True when it was only sound (nothing to
+    /// draw).
+    pub fn on_event(&self, e: &Event) -> bool {
+        match e {
+            Event::Voice(pcm) => {
+                self.sound.play(pcm.clone());
+                return true;
+            }
+            Event::Said(text) if self.speak.load(Ordering::SeqCst) && !self.live.load(Ordering::SeqCst) => {
+                self.sound.say(text)
+            }
+            Event::Live { on, .. } => self.live.store(*on, Ordering::SeqCst),
+            Event::Stopped => self.sound.hush(),
+            _ => {}
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_tap_sends_nothing() {
+        let mut g = Gate::default();
+        assert!(g.chunk(40 * MS, vec![1, 0]).is_empty());
+        assert!(g.chunk(80 * MS, vec![2, 0]).is_empty());
+        assert_eq!(g.end(120 * MS), None);
+    }
+
+    #[test]
+    fn a_hold_sends_everything_in_order() {
+        let mut g = Gate::default();
+        assert!(g.chunk(100 * MS, vec![1, 0]).is_empty());
+        assert_eq!(g.chunk(260 * MS, vec![2, 0]), vec![vec![1, 0], vec![2, 0]], "held chunks first");
+        assert_eq!(g.chunk(300 * MS, vec![3, 0]), vec![vec![3, 0]]);
+        assert_eq!(g.end(310 * MS), Some(vec![]));
+        let mut g = Gate::default();
+        assert!(g.chunk(200 * MS, vec![1, 0]).is_empty());
+        assert_eq!(g.end(MIN_HOLD), Some(vec![vec![1, 0]]), "long enough, no chunk since: the rest goes out");
+    }
+
+    fn drain(rx: &Receiver<Cmd>) -> Vec<String> {
+        let mut seen = vec![];
+        while let Ok(c) = rx.recv_timeout(Duration::from_millis(500)) {
+            seen.push(match c {
+                Cmd::Audio(pcm) => format!("audio {}", pcm[0]),
+                Cmd::AudioEnd => "end".into(),
+                _ => "other".into(),
+            });
+        }
+        seen
+    }
+
+    #[test]
+    fn push_to_talk_streams_then_ends() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::sleep(MIN_HOLD + 50 * MS);
+        mic.send(vec![2, 0]).unwrap();
+        std::thread::sleep(50 * MS);
+        mic.send(vec![3, 0]).unwrap();
+        assert!(l.finish(), "a hold reaches the brain");
+        assert_eq!(drain(&cmds), ["audio 1", "audio 2", "audio 3", "end"]);
+    }
+
+    #[test]
+    fn a_tap_never_reaches_the_brain() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        assert!(!l.finish());
+        assert!(drain(&cmds).is_empty(), "no audio, no end");
+    }
+
+    #[test]
+    fn cancel_sends_nothing_more() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        std::thread::sleep(MIN_HOLD + 50 * MS);
+        l.cancel();
+        let _ = mic.send(vec![1, 0]);
+        assert!(!drain(&cmds).contains(&"end".to_string()), "Stop is not a request");
+    }
+
+    #[test]
+    fn an_unplugged_microphone_still_ends_the_request() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::sleep(MIN_HOLD + 50 * MS);
+        drop(mic);
+        std::thread::sleep(50 * MS);
+        assert!(l.finish());
+        assert_eq!(drain(&cmds), ["audio 1", "end"]);
+    }
+
+    #[test]
+    fn live_streams_without_an_end() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, false).unwrap();
+        mic.send(vec![7, 0]).unwrap();
+        assert!(l.finish());
+        assert_eq!(drain(&cmds), ["audio 7"], "even a short one; Live has no end of request");
+    }
+
+    #[test]
+    fn the_microphone_picker() {
+        let devices = vec![("{a}".to_string(), "Microphone (USB)".to_string()), ("{b}".into(), "Headset".into())];
+        let (rows, i) = mic_rows("", &devices);
+        assert_eq!((rows.len(), i, rows[0].1.as_str()), (3, 0, "System default"));
+        let (rows, i) = mic_rows("{b}", &devices);
+        assert_eq!((rows[i].0.as_str(), rows[i].1.as_str()), ("{b}", "Headset"));
+        let (rows, i) = mic_rows("{gone}", &devices);
+        assert_eq!((rows.len(), i), (4, 3));
+        assert_eq!(rows[3], ("{gone}".to_string(), "Not connected (system default)".to_string()), "kept, not lost");
+        assert_eq!(mic_rows("", &[]).0.len(), 1, "no microphone: the default only");
+    }
+
+    #[derive(Default)]
+    struct FakeSound(Arc<Mutex<Vec<String>>>);
+
+    impl Sound for FakeSound {
+        fn play(&self, pcm: Vec<u8>) {
+            self.0.lock().unwrap().push(format!("play {}", pcm.len()));
+        }
+        fn say(&self, text: &str) {
+            self.0.lock().unwrap().push(format!("say {text}"));
+        }
+        fn hush(&self) {
+            self.0.lock().unwrap().push("hush".into());
+        }
+    }
+
+    #[test]
+    fn replies_are_spoken_only_when_asked() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let r = Replies::new(Box::new(FakeSound(log.clone())), false);
+        assert!(!r.on_event(&Event::Said("Done.".into())));
+        r.set_speak(true);
+        r.on_event(&Event::Said("Opened Notepad.".into()));
+        assert!(r.on_event(&Event::Voice(vec![0; 4])), "voice is sound only");
+        r.on_event(&Event::Live { on: true, error: None });
+        r.on_event(&Event::Said("Live answers in its own voice.".into()));
+        r.on_event(&Event::Live { on: false, error: None });
+        r.on_event(&Event::Stopped);
+        r.hush();
+        r.set_speak(false);
+        assert_eq!(*log.lock().unwrap(), ["say Opened Notepad.", "play 4", "hush", "hush", "hush"]);
+    }
+}
