@@ -1,0 +1,577 @@
+//! The History and Memory windows, wired to the journal and to the brain's
+//! notes command. What they show is decided by the pure `history_model` and
+//! `notes_model` below (tested on any OS); the rest only fills the Slint
+//! windows and runs notes commands off the UI thread. The outside world
+//! (the brain, the running apps, the time zone, the session) comes in as
+//! `Hooks`, so `main.rs` stays a few lines.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+use crate::history::{self, History};
+use crate::journal::Journal;
+use crate::notes::{self, Answer, Choice, Runner, RunningApp};
+use crate::ui::{HistoryRow, HistoryWindow, MemoryWindow, NoteApp, StepRow, Theme};
+
+pub const HISTORY_TITLE: &str = "SkyNet History";
+pub const MEMORY_TITLE: &str = "SkyNet Memory and Notes";
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ------------------------------------------------------------ the models
+
+/// One History list row, as text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub id: String,
+    pub title: String,
+    pub when: String,
+    pub state: String,
+    pub took: String,
+}
+
+/// The task the right side shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detail {
+    pub id: String,
+    pub title: String,
+    pub meta: String,
+    pub notes: String,
+    /// (number, plain words, the line, ok)
+    pub steps: Vec<(String, String, String, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryModel {
+    pub rows: Vec<Row>,
+    pub page: usize,
+    pub page_label: String,
+    pub has_newer: bool,
+    pub has_older: bool,
+    pub detail: Option<Detail>,
+    pub empty_text: String,
+}
+
+/// What the History window shows for `query`, `page` and the selected task:
+/// that task when it is on the page, else the newest finished one there,
+/// else the newest (as on the Mac).
+pub fn history_model(
+    h: &History,
+    query: &str,
+    page: usize,
+    selected: Option<&str>,
+    now_ms: u64,
+    offset_s: i64,
+) -> HistoryModel {
+    let p = h.page(query, page);
+    let rows = p
+        .tasks
+        .iter()
+        .map(|t| Row {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            when: history::when(t.started_ms, now_ms, offset_s),
+            state: t.state.clone(),
+            took: history::duration(t.duration_ms(now_ms)),
+        })
+        .collect();
+    let shown = p
+        .tasks
+        .iter()
+        .find(|t| Some(t.id.as_str()) == selected)
+        .or_else(|| p.tasks.iter().find(|t| t.finished()))
+        .or_else(|| p.tasks.first());
+    let detail = shown.map(|t| Detail {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        meta: history::meta(t, now_ms, offset_s),
+        notes: t.notes.join(" "),
+        steps: t
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let words = if s.line.trim().is_empty() { "Action".to_string() } else { history::words(&s.line) };
+                let line = match &s.error {
+                    Some(e) if !s.ok => format!("{} · {e}", s.line),
+                    _ => s.line.clone(),
+                };
+                ((i + 1).to_string(), words, line, s.ok)
+            })
+            .collect(),
+    });
+    let count = |n: usize| if n == 1 { "1 task".to_string() } else { format!("{n} tasks") };
+    let page_label =
+        if p.pages > 1 { format!("Page {} of {} · {}", p.page + 1, p.pages, count(p.total)) } else { count(p.total) };
+    let empty_text = if !query.trim().is_empty() { "No tasks match your search" } else { "No tasks yet" };
+    HistoryModel {
+        rows,
+        page: p.page,
+        page_label,
+        has_newer: p.page > 0,
+        has_older: p.page + 1 < p.pages,
+        detail,
+        empty_text: empty_text.into(),
+    }
+}
+
+/// One stored app as the Notes list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteRow {
+    /// The name the notes are stored under (what commands use).
+    pub app: String,
+    pub label: String,
+    pub lines: Vec<String>,
+}
+
+/// The stored apps in the order the window lists them (the indexes its
+/// buttons send back).
+pub fn notes_model(answer: &Answer, choices: &[Choice]) -> Vec<NoteRow> {
+    answer
+        .app_names()
+        .into_iter()
+        .map(|app| NoteRow { label: notes::display_name(&app, choices), lines: answer.lines(&app).to_vec(), app })
+        .collect()
+}
+
+/// The commands for "Add note" with choice `choice` and `text`, checked first.
+pub fn add_plan(answer: &Answer, choices: &[Choice], choice: i32, text: &str) -> Result<Vec<Vec<String>>, String> {
+    let c = usize::try_from(choice).ok().and_then(|i| choices.get(i)).ok_or("Pick an app first.")?;
+    notes::check_app(&c.key)?;
+    let stored = answer.app_names().into_iter().find(|a| notes::app_key(a) == notes::app_key(&c.key));
+    let existing = stored.as_deref().map(|a| answer.lines(a)).unwrap_or(&[]);
+    notes::check_note(text, existing, answer.apps.len(), stored.is_none())?;
+    // An app already stored keeps the name it was first stored under.
+    Ok(vec![notes::add_args(stored.as_deref().unwrap_or(&c.key), text)])
+}
+
+// ------------------------------------------------------------ the windows
+
+/// What the windows need from outside.
+pub struct Hooks {
+    /// The brain for one notes command (the settings' environment, no keys).
+    pub runner: Box<dyn Fn() -> Box<dyn Runner>>,
+    /// The running apps; called on a worker thread.
+    pub apps: Arc<dyn Fn() -> Vec<RunningApp> + Send + Sync>,
+    /// Local time minus UTC, in seconds.
+    pub utc_offset_s: Box<dyn Fn() -> i64>,
+    /// Hands `memory.set` text to the session.
+    pub send_memory: Box<dyn Fn(String)>,
+    /// Brings this app's window with that title to the front.
+    pub to_front: Box<dyn Fn(&str)>,
+    pub dark: Box<dyn Fn() -> bool>,
+    /// SkyNet's own executables, never offered for notes.
+    pub own: Vec<String>,
+}
+
+#[derive(Default)]
+struct View {
+    query: String,
+    page: usize,
+    selected: Option<String>,
+    /// The journal serial last drawn (History, Memory).
+    drawn: (u64, u64),
+}
+
+#[derive(Default)]
+struct NotesState {
+    answer: Answer,
+    choices: Vec<Choice>,
+}
+
+pub struct Panels {
+    journal: Arc<Mutex<Journal>>,
+    history: HistoryWindow,
+    memory: MemoryWindow,
+    view: Rc<RefCell<View>>,
+    notes: Arc<Mutex<NotesState>>,
+    hooks: Rc<Hooks>,
+    _timer: slint::Timer,
+}
+
+impl Panels {
+    /// Both windows, hidden, wired; and the session gets the memory now.
+    pub fn new(journal: Arc<Mutex<Journal>>, hooks: Hooks) -> Result<Rc<Panels>, String> {
+        let history = HistoryWindow::new().map_err(|e| e.to_string())?;
+        let memory = MemoryWindow::new().map_err(|e| e.to_string())?;
+        let hooks = Rc::new(hooks);
+        (hooks.send_memory)(lock(&journal).context());
+        let panels = Rc::new(Panels {
+            journal,
+            history,
+            memory,
+            view: Rc::default(),
+            notes: Arc::default(),
+            hooks,
+            _timer: slint::Timer::default(),
+        });
+        panels.wire();
+        Ok(panels)
+    }
+
+    pub fn journal(&self) -> Arc<Mutex<Journal>> {
+        self.journal.clone()
+    }
+
+    /// Settings saved: Memory on or off (the session hears of a change).
+    pub fn memory_setting(&self, on: bool) {
+        let changed = lock(&self.journal).set_memory_on(on);
+        if let Some(text) = changed {
+            (self.hooks.send_memory)(text);
+        }
+        self.fill_memory();
+    }
+
+    pub fn show_history(&self) {
+        self.view.borrow_mut().drawn.0 = u64::MAX;
+        self.fill_history();
+        self.history.global::<Theme>().set_dark((self.hooks.dark)());
+        let _ = self.history.show();
+        (self.hooks.to_front)(HISTORY_TITLE);
+    }
+
+    pub fn show_memory(&self) {
+        self.fill_memory();
+        fill_notes(&self.memory, &lock(&self.notes));
+        self.memory.global::<Theme>().set_dark((self.hooks.dark)());
+        let _ = self.memory.show();
+        (self.hooks.to_front)(MEMORY_TITLE);
+        self.run_notes(vec![], true);
+    }
+
+    fn fill_history(&self) {
+        let serial = lock(&self.journal).serial;
+        let model = {
+            let j = lock(&self.journal);
+            let v = self.view.borrow();
+            let (now, offset) = (history::now_ms(), (self.hooks.utc_offset_s)());
+            history_model(&j.history, &v.query, v.page, v.selected.as_deref(), now, offset)
+        };
+        {
+            let mut v = self.view.borrow_mut();
+            v.page = model.page;
+            v.drawn.0 = serial;
+        }
+        let w = &self.history;
+        let rows: Vec<HistoryRow> = model
+            .rows
+            .into_iter()
+            .map(|r| HistoryRow {
+                id: r.id.into(),
+                title: r.title.into(),
+                when: r.when.into(),
+                state: r.state.into(),
+                took: r.took.into(),
+            })
+            .collect();
+        w.set_rows(ModelRc::new(VecModel::from(rows)));
+        w.set_page_label(model.page_label.into());
+        w.set_has_newer(model.has_newer);
+        w.set_has_older(model.has_older);
+        w.set_empty_text(model.empty_text.into());
+        let d = model.detail;
+        w.set_selected(d.as_ref().map(|d| d.id.clone()).unwrap_or_default().into());
+        w.set_detail_title(d.as_ref().map(|d| d.title.clone()).unwrap_or_default().into());
+        w.set_detail_meta(d.as_ref().map(|d| d.meta.clone()).unwrap_or_default().into());
+        w.set_detail_notes(d.as_ref().map(|d| d.notes.clone()).unwrap_or_default().into());
+        let steps: Vec<StepRow> = d
+            .map(|d| d.steps)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, words, line, ok)| StepRow { n: n.into(), words: words.into(), line: line.into(), ok })
+            .collect();
+        w.set_steps(ModelRc::new(VecModel::from(steps)));
+    }
+
+    fn fill_memory(&self) {
+        let j = lock(&self.journal);
+        self.view.borrow_mut().drawn.1 = j.serial;
+        let w = &self.memory;
+        let texts = |l: &[crate::memory::Entry]| -> ModelRc<SharedString> {
+            ModelRc::new(VecModel::from(l.iter().map(|e| SharedString::from(e.text.as_str())).collect::<Vec<_>>()))
+        };
+        w.set_memory_on(j.memory_on);
+        w.set_preferences(texts(&j.memory.contents.preferences));
+        w.set_remembered(texts(&j.memory.contents.tasks));
+        w.set_memory_status(j.problem.clone().unwrap_or_default().into());
+    }
+
+    /// Runs `plan` (then lists) off the UI thread; with `apps`, also reads
+    /// the running apps. The window updates when the brain answers.
+    fn run_notes(&self, plan: Vec<Vec<String>>, apps: bool) {
+        if self.memory.get_working() {
+            return;
+        }
+        self.memory.set_working(true);
+        self.memory.set_notes_status("".into());
+        let runner = (self.hooks.runner)();
+        let read_apps = apps.then(|| self.hooks.apps.clone());
+        let own = self.hooks.own.clone();
+        let (weak, state) = (self.memory.as_weak(), self.notes.clone());
+        let changes = !plan.is_empty();
+        std::thread::spawn(move || {
+            let answer = notes::run_all(runner.as_ref(), &plan);
+            let choices = read_apps.map(|f| {
+                let own: Vec<&str> = own.iter().map(String::as_str).collect();
+                notes::choices(&f(), &own)
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                let mut st = lock(&state);
+                if let Some(c) = choices {
+                    // Keep the picked app picked when the list changes.
+                    let picked =
+                        usize::try_from(w.get_choice()).ok().and_then(|i| st.choices.get(i)).map(|c| c.key.clone());
+                    w.set_choice(picked.and_then(|k| c.iter().position(|x| x.key == k)).map_or(-1, |i| i as i32));
+                    st.choices = c;
+                }
+                if answer.ok {
+                    st.answer = answer.clone();
+                    if changes {
+                        w.set_note_text("".into());
+                        w.set_edit_app(-1);
+                        w.set_edit_line(-1);
+                    }
+                }
+                w.set_notes_status(answer.error.clone().unwrap_or_default().into());
+                fill_notes(&w, &st);
+                w.set_working(false);
+            });
+        });
+    }
+
+    fn wire(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let me = move || weak.upgrade();
+        {
+            let me = me.clone();
+            self.history.on_search(move |q| {
+                if let Some(p) = me() {
+                    {
+                        let mut v = p.view.borrow_mut();
+                        v.query = q.to_string();
+                        v.page = 0;
+                    }
+                    p.fill_history();
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.history.on_page(move |d| {
+                if let Some(p) = me() {
+                    {
+                        let mut v = p.view.borrow_mut();
+                        v.page = v.page.saturating_add_signed(d as isize);
+                        v.selected = None;
+                    }
+                    p.fill_history();
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.history.on_select(move |id| {
+                if let Some(p) = me() {
+                    p.view.borrow_mut().selected = Some(id.to_string());
+                    p.fill_history();
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_clear_memory(move || {
+                let Some(p) = me() else { return };
+                let cleared = lock(&p.journal).clear_memory();
+                match cleared {
+                    Ok(text) => (p.hooks.send_memory)(text),
+                    Err(e) => lock(&p.journal).problem = Some(e),
+                }
+                p.fill_memory();
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_add_note(move |choice, text| {
+                let Some(p) = me() else { return };
+                let plan = {
+                    let st = lock(&p.notes);
+                    add_plan(&st.answer, &st.choices, choice, &text)
+                };
+                match plan {
+                    Ok(plan) => p.run_notes(plan, false),
+                    Err(e) => p.memory.set_notes_status(e.into()),
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_save_edit(move |app, line, text| {
+                let Some(p) = me() else { return };
+                let plan = {
+                    let st = lock(&p.notes);
+                    let rows = notes_model(&st.answer, &st.choices);
+                    match usize::try_from(app).ok().and_then(|i| rows.get(i)) {
+                        Some(r) => {
+                            let line = usize::try_from(line).unwrap_or(usize::MAX);
+                            notes::edit_plan(&r.app, &r.lines, line, &text)
+                        }
+                        None => Err("That app's notes are gone; refresh and try again.".into()),
+                    }
+                };
+                match plan {
+                    Ok(plan) if plan.is_empty() => {
+                        p.memory.set_edit_app(-1);
+                        p.memory.set_edit_line(-1);
+                        p.memory.set_note_text("".into());
+                    }
+                    Ok(plan) => p.run_notes(plan, false),
+                    Err(e) => p.memory.set_notes_status(e.into()),
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_remove_app(move |app| {
+                let Some(p) = me() else { return };
+                let target = {
+                    let st = lock(&p.notes);
+                    usize::try_from(app).ok().and_then(|i| notes_model(&st.answer, &st.choices).into_iter().nth(i))
+                };
+                if let Some(r) = target {
+                    p.run_notes(vec![notes::remove_args(&r.app)], false);
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_refresh(move || {
+                if let Some(p) = me() {
+                    p.run_notes(vec![], true);
+                }
+            });
+        }
+        // Open windows follow the journal (new tasks, steps, memory).
+        self._timer.start(slint::TimerMode::Repeated, Duration::from_millis(700), move || {
+            let Some(p) = me() else { return };
+            let serial = lock(&p.journal).serial;
+            let drawn = p.view.borrow().drawn;
+            if p.history.window().is_visible() && drawn.0 != serial {
+                p.fill_history();
+            }
+            if p.memory.window().is_visible() && drawn.1 != serial {
+                p.fill_memory();
+            }
+        });
+    }
+}
+
+fn fill_notes(w: &MemoryWindow, st: &NotesState) {
+    let rows: Vec<NoteApp> = notes_model(&st.answer, &st.choices)
+        .into_iter()
+        .map(|r| NoteApp {
+            label: r.label.into(),
+            lines: ModelRc::new(VecModel::from(r.lines.into_iter().map(SharedString::from).collect::<Vec<_>>())),
+        })
+        .collect();
+    w.set_note_apps(ModelRc::new(VecModel::from(rows)));
+    let labels: Vec<SharedString> = st.choices.iter().map(|c| c.label.as_str().into()).collect();
+    w.set_choices(ModelRc::new(VecModel::from(labels)));
+    w.set_notes_enabled(st.answer.enabled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Step, TaskUpdate};
+
+    fn up(id: &str, state: &str, title: &str) -> TaskUpdate {
+        TaskUpdate {
+            session: "s".into(),
+            task_id: id.into(),
+            title: title.into(),
+            state: state.into(),
+            origin: Some("user".into()),
+            notes: None,
+            mode: "background".into(),
+        }
+    }
+
+    const T: u64 = 1_797_516_300_000; // 2026-12-17 14:05 UTC
+
+    #[test]
+    fn history_shows_the_selected_or_the_newest_finished_task() {
+        let mut h = History::default();
+        assert_eq!(history_model(&h, "", 0, None, T, 0).detail, None);
+        assert_eq!(history_model(&h, "", 0, None, T, 0).empty_text, "No tasks yet");
+        h.update(&TaskUpdate { notes: Some(vec!["Saved".into(), "twice".into()]), ..up("1", "done", "save it") }, T);
+        h.update(&up("2", "active", "rename it"), T + 1_000);
+        h.record("s", Step { cmd_id: "c1".into(), line: "press ctrl+s".into(), ok: true, error: None });
+        h.record("s", Step { cmd_id: "c2".into(), line: "click 3 4".into(), ok: false, error: Some("gone".into()) });
+        let m = history_model(&h, "", 0, None, T + 5_000, 0);
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.rows[0].title, "rename it");
+        assert_eq!((m.rows[0].when.as_str(), m.rows[0].took.as_str()), ("Today 14:05", "4.0 s"));
+        let d = m.detail.unwrap();
+        assert_eq!(d.title, "save it", "the newest finished task first");
+        assert_eq!(d.notes, "Saved twice");
+        assert_eq!(m.page_label, "2 tasks");
+        assert!(!m.has_newer && !m.has_older);
+        let running = h.tasks[0].id.clone();
+        let d = history_model(&h, "", 0, Some(&running), T + 5_000, 0).detail.unwrap();
+        assert_eq!(d.meta, "Today 14:05 · Background · 2 actions · 4.0 s · Working");
+        assert_eq!(
+            d.steps,
+            vec![
+                ("1".into(), "Pressed ctrl+s".into(), "press ctrl+s".into(), true),
+                ("2".into(), "Clicked".into(), "click 3 4 · gone".into(), false),
+            ]
+        );
+        let none = history_model(&h, "zzz", 0, Some(&running), T, 0);
+        assert_eq!((none.rows.len(), none.detail, none.empty_text.as_str()), (0, None, "No tasks match your search"));
+        assert_eq!(none.page_label, "0 tasks");
+    }
+
+    #[test]
+    fn history_pages() {
+        let mut h = History::default();
+        for i in 0..(history::PAGE * 2 + 1) {
+            h.update(&up(&i.to_string(), "done", &format!("t{i}")), T + i as u64);
+        }
+        let m = history_model(&h, "", 1, None, T, 0);
+        assert_eq!(m.page_label, format!("Page 2 of 3 · {} tasks", history::PAGE * 2 + 1));
+        assert!(m.has_newer && m.has_older);
+        let last = history_model(&h, "", 9, None, T, 0);
+        assert_eq!((last.page, last.rows.len(), last.has_older), (2, 1, false));
+    }
+
+    #[test]
+    fn notes_rows_and_adding() {
+        let mut a = Answer::default();
+        a.apps.insert("olk".into(), vec!["Sign as Sam".into()]);
+        a.apps.insert("Code".into(), vec!["Use tabs".into()]);
+        let choices = vec![
+            Choice { key: "notepad".into(), label: "Notepad".into() },
+            Choice { key: "OLK".into(), label: "Microsoft Outlook (OLK)".into() },
+        ];
+        let rows = notes_model(&a, &choices);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Code", "Microsoft Outlook (OLK)"]);
+        assert_eq!(rows[1].app, "olk");
+        assert_eq!(add_plan(&a, &choices, 0, " Use spaces ").unwrap(), vec![notes::add_args("notepad", "Use spaces")]);
+        assert_eq!(
+            add_plan(&a, &choices, 1, "Be brief").unwrap(),
+            vec![notes::add_args("olk", "Be brief")],
+            "an app keeps the name it was stored under"
+        );
+        assert!(add_plan(&a, &choices, -1, "x").is_err(), "nothing picked");
+        assert!(add_plan(&a, &choices, 5, "x").is_err());
+        assert!(add_plan(&a, &choices, 1, "Sign as Sam").is_err(), "already there");
+        assert!(add_plan(&a, &choices, 0, "").is_err());
+    }
+}

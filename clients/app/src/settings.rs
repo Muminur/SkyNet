@@ -1,6 +1,6 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
 //! mode, the Private-mode app, confirmations, the disclosure the user
-//! accepted and launch at login. Keys never live here (`secrets.rs`).
+//! accepted, launch at login and Memory. Keys never live here (`secrets.rs`).
 
 use std::path::Path;
 
@@ -30,6 +30,8 @@ pub struct Settings {
     /// The disclosure version the user accepted (0: not yet).
     pub disclosure: u32,
     pub launch_at_login: bool,
+    /// Memory: remember recent tasks and stated preferences for the planner.
+    pub memory: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             countdown_s: 3,
             disclosure: 0,
             launch_at_login: false,
+            memory: true,
         }
     }
 }
@@ -118,6 +121,7 @@ mod tests {
         assert_eq!(back.provider, "openrouter:google/gemini-3.1-flash-lite");
         std::fs::write(&path, "{\"countdown_s\": 0, \"unknown\": 1}").unwrap();
         assert_eq!(Settings::load(&path).unwrap().countdown_s, 1, "older and newer files still load");
+        assert!(Settings::load(&path).unwrap().memory, "Memory is on unless turned off, as on the Mac");
         std::fs::write(&path, "{nope").unwrap();
         assert!(Settings::load(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);

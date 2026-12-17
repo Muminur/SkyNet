@@ -10,6 +10,7 @@ at login.
 | Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
 | Keys | `secrets.rs` | Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
+| History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs |
 | Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
@@ -38,6 +39,29 @@ flies to where a command acts. `skynet --overlay-demo` shows it for five
 seconds.
 
 ![Drawings on the overlay](../../assets/windows/overlay-drawings.png)
+
+**History, Memory and per-app notes.** As on the Mac:
+
+- *History* (popover's History button, tray menu, Settings) lists past tasks
+  newest first, 25 to a page with search, and one task's actions (plain
+  words, the line, ok or not). Kept only on this PC in
+  `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
+  this session's unfinished ones, at most 300 actions each (`history.rs`).
+- *Memory* (Settings switch, on by default) keeps the tasks you start and
+  the preferences you state ("remember that I use Teams") in
+  `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a
+  password is dropped. Each session gets a short summary with `memory.set`;
+  turning Memory off or clearing it (Settings > Memory and app notes, asks
+  first) sends an empty one. Tasks the model added are never remembered
+  (`memory.rs`, `journal.rs`).
+- *Notes for one app*: pick a running app (named as Windows shows it, with
+  its executable when that differs), then add, edit or remove its notes.
+  The brain stores them (`app-notes.json`) and sends them only while
+  SkyNet works in that app; the app runs `skynet-brain notes --json` for
+  every change and never edits the file itself. Notes are keyed by the
+  executable (`notepad`, `olk`), the name the client reports for its target
+  (`notes.rs`; the app list is `skynet-windows`' `apps.rs` and
+  `win/desktop.rs`).
 
 Everything that decides something is tested with fakes on any OS:
 

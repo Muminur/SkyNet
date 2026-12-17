@@ -19,6 +19,7 @@ use skynet_client_core::session::UserMonitor;
 use skynet_client_core::transport::Transport;
 use skynet_client_core::{Client, ClientConfig};
 
+use crate::history::{Step, TaskUpdate};
 use crate::pill::{Pill, wait_s};
 
 pub const CLIENT_NAME: &str = "skynet-app/0.2";
@@ -38,6 +39,9 @@ pub enum Cmd {
     Connect(Target),
     Ask(String),
     Stop,
+    /// The planner context for `memory.set` ("" clears it): sent now when
+    /// connected, and again at the start of every later session.
+    Memory(String),
     Quit,
 }
 
@@ -58,6 +62,10 @@ pub enum Event {
     Error(String),
     /// The confirm pill has something to show (read it from the `Pill`).
     Confirm,
+    /// Every `task.updated`, in full, for History and Memory.
+    Task(TaskUpdate),
+    /// A command finished (for History).
+    Step { session: String, step: Step },
 }
 
 /// What a connection needs: the transport, the OS backends, the user-input
@@ -86,6 +94,10 @@ pub fn run<T: Transport>(
     let mut tasks: BTreeMap<String, TaskRow> = BTreeMap::new();
     let mut busy = false;
     let mut last_frame = Instant::now();
+    let mut memory = String::new();
+    // Command lines by id, and how many of the client's results were reported.
+    let mut lines: BTreeMap<String, String> = BTreeMap::new();
+    let mut reported = 0usize;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -102,6 +114,8 @@ pub fn run<T: Transport>(
                 tasks.clear();
                 notify(Event::Tasks(vec![]));
                 client = open(&t, &notify, &pill, &mut connect);
+                send_memory(&mut client, &memory, &notify);
+                (lines, reported) = (BTreeMap::new(), 0);
                 target = Some(t);
             }
             Some(Cmd::Ask(text)) => match client.as_mut() {
@@ -117,6 +131,14 @@ pub fn run<T: Transport>(
                     }
                 }
             },
+            Some(Cmd::Memory(text)) => {
+                memory = text;
+                if let Some(c) = client.as_mut()
+                    && let Err(e) = c.set_memory(&memory)
+                {
+                    notify(Event::Error(e));
+                }
+            }
             Some(Cmd::Stop) => {
                 pill.dismiss();
                 if let Some(c) = client.as_mut()
@@ -137,11 +159,23 @@ pub fn run<T: Transport>(
                 BrainEvent::Label(l) => notify(Event::Label(l.label)),
                 BrainEvent::Say(s) => notify(Event::Said(s.text)),
                 BrainEvent::Error(e) => notify(Event::Error(e.message)),
+                BrainEvent::Commands(batch) => {
+                    lines.extend(batch.cmds.into_iter().map(|w| (w.cmd_id, w.line)));
+                }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
+                    notify(Event::Task(TaskUpdate {
+                        session: c.session.clone().unwrap_or_default(),
+                        task_id: id.clone(),
+                        title: t.title.clone(),
+                        state: t.state.clone(),
+                        origin: t.origin.clone(),
+                        notes: task_notes(t.notes.as_ref()),
+                        mode: target.as_ref().map(|t| t.mode.as_str().to_string()).unwrap_or_default(),
+                    }));
                     tasks.insert(id.clone(), TaskRow { id, title: t.title, state: t.state });
                     busy = tasks.values().any(|r| r.state == "active");
                     notify(Event::Tasks(tasks.values().rev().take(20).cloned().collect()));
@@ -150,12 +184,14 @@ pub fn run<T: Transport>(
             },
             Ok(None) => {}
             Err(e) => {
+                report_steps(c, &mut lines, &mut reported, &notify);
                 client = None;
                 busy = false;
                 notify(Event::Disconnected(e));
                 continue;
             }
         }
+        report_steps(c, &mut lines, &mut reported, &notify);
         if c.stopped() {
             // Esc twice ends this session for good: start a fresh one.
             notify(Event::Label("Stopped".into()));
@@ -163,6 +199,8 @@ pub fn run<T: Transport>(
             busy = false;
             if let Some(t) = &target {
                 client = open(t, &notify, &pill, &mut connect);
+                send_memory(&mut client, &memory, &notify);
+                (lines, reported) = (BTreeMap::new(), 0);
             }
             continue;
         }
@@ -172,6 +210,42 @@ pub fn run<T: Transport>(
             }
             last_frame = Instant::now();
         }
+    }
+}
+
+/// A new session gets the memory first, before any request.
+fn send_memory<T: Transport>(client: &mut Option<Client<T>>, memory: &str, notify: &Notify) {
+    if let Some(c) = client.as_mut()
+        && !memory.is_empty()
+        && let Err(e) = c.set_memory(memory)
+    {
+        notify(Event::Error(e));
+    }
+}
+
+/// The client's results not reported yet, as History steps.
+fn report_steps<T: Transport>(
+    c: &Client<T>,
+    lines: &mut BTreeMap<String, String>,
+    reported: &mut usize,
+    notify: &Notify,
+) {
+    let session = c.session.clone().unwrap_or_default();
+    for r in c.results.iter().skip(*reported) {
+        let line = lines.remove(&r.cmd_id).unwrap_or_default();
+        let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error: r.error.clone() };
+        notify(Event::Step { session: session.clone(), step });
+    }
+    *reported = c.results.len();
+}
+
+/// A task's notes: a list, or one string from older brains.
+fn task_notes(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match v? {
+        serde_json::Value::Array(a) => Some(a.iter().filter_map(|n| n.as_str().map(String::from)).collect()),
+        serde_json::Value::String(s) if s.trim().is_empty() => Some(vec![]),
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        _ => None,
     }
 }
 
@@ -298,6 +372,67 @@ mod tests {
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    #[test]
+    fn memory_tasks_and_steps_for_history() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        // Memory set before the session starts goes out right after session.create.
+        tx.send(Cmd::Memory("Recent tasks (newest first): open notepad".into())).unwrap();
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        assert_eq!(recv(&mut brain, "memory.set")["data"]["text"], "Recent tasks (newest first): open notepad");
+        tx.send(Cmd::Memory(String::new())).unwrap();
+        assert_eq!(recv(&mut brain, "memory.set")["data"], json!({"text": ""}), "cleared at once");
+
+        let task = json!({"task_id": 1, "state": "active", "title": "save it", "origin": "user", "notes": "one note"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let cmds = json!({"cmds": [{"cmd_id": "c_1", "line": "press ctrl+s"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &cmds)).unwrap();
+        let results = recv(&mut brain, "computer.command.results");
+        let sent_ok = results["data"]["results"][0]["ok"].as_bool().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !seen.lock().unwrap().iter().any(|e| matches!(e, Event::Step { .. })) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let t = seen.iter().find_map(|e| if let Event::Task(t) = e { Some(t.clone()) } else { None }).unwrap();
+        assert_eq!(
+            t,
+            TaskUpdate {
+                session: "s_1".into(),
+                task_id: "1".into(),
+                title: "save it".into(),
+                state: "active".into(),
+                origin: Some("user".into()),
+                notes: Some(vec!["one note".into()]),
+                mode: "dry-run".into(),
+            }
+        );
+        let (s, step) = seen
+            .iter()
+            .find_map(|e| match e {
+                Event::Step { session, step } => Some((session.clone(), step.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s, "s_1");
+        assert_eq!((step.cmd_id.as_str(), step.line.as_str(), step.ok), ("c_1", "press ctrl+s", sent_ok));
     }
 
     #[test]
