@@ -226,6 +226,8 @@ pub struct Brain {
     headers_t: Option<f64>,
     line_marks: (Option<f64>, Option<f64>),
     timings: Vec<crate::telemetry::ActionTiming>,
+    /// `inspect` zooms for the next turn: the crop and its label.
+    extra_images: Vec<(Image, String)>,
 }
 
 enum TurnError {
@@ -314,6 +316,7 @@ impl Brain {
             headers_t: None,
             line_marks: (None, None),
             timings: vec![],
+            extra_images: vec![],
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
@@ -681,6 +684,7 @@ impl Brain {
         }
         let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         match cmd.verb.as_str() {
+            "inspect" => self.inspect(cmd, frame),
             "say" => self.said.push(text.clone()),
             "done" => self.done_summary = Some(if text.is_empty() { "done".into() } else { text.clone() }),
             _ => {}
@@ -881,6 +885,25 @@ impl Brain {
             error,
             skipped: false,
         })
+    }
+
+    /// `_inspect`: crop the region from the frame the line was planned on,
+    /// enlarged, for the next turn.
+    fn inspect(&mut self, cmd: &Command, frame: &Frame) {
+        let (x, y, w, h) = (cmd.int("x"), cmd.int("y"), cmd.int("w"), cmd.int("h"));
+        let (left, top) = (x.max(0), y.max(0));
+        let (right, bottom) = ((frame.width as i64).min(x + w), (frame.height as i64).min(y + h));
+        if right <= left || bottom <= top {
+            self.feedback.push("inspect failed: region outside the screenshot".into());
+            return;
+        }
+        match crate::image::zoom(&frame.jpeg, left as u32, top as u32, right as u32, bottom as u32) {
+            Ok((jpeg, width, height)) => self.extra_images.push((
+                Image { jpeg: Arc::new(jpeg), width, height },
+                format!("inspect ({left}, {top}, {right}, {bottom})"),
+            )),
+            Err(e) => self.feedback.push(format!("inspect failed: {e}")),
+        }
     }
 
     /// Ask the user (`WireGate.ask`).
@@ -1117,7 +1140,23 @@ impl Brain {
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
         self.planned_held = self.s.lock().gate_held.clone();
-        let req = self.prompt(&frames, turn);
+        if !self.extra_images.is_empty() {
+            // The number of full screenshots is only known on this turn.
+            let zooms: Vec<String> = self
+                .extra_images
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| format!("Image {} shows {label}", i + frames.len() + 1))
+                .collect();
+            self.feedback.push(format!(
+                "Use image {} for screen coordinates. Zooms from the previous turn use pixel bounds (left, top, \
+                 right, bottom). {}.",
+                frames.len(),
+                zooms.join(". ")
+            ));
+        }
+        let mut req = self.prompt(&frames, turn);
+        req.images.extend(std::mem::take(&mut self.extra_images).into_iter().map(|(img, _)| img));
         self.feedback.clear();
         (self.turn_no, self.turn_index, self.turn_frame_t, self.request_t) = (turn, 0, frame.t, self.s.now());
         (self.headers_t, self.line_marks) = (None, (None, None));

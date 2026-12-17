@@ -188,6 +188,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `routines.rs` | `tasks/routines.py`, `server/routines.py` |
 | `toml.rs` | the TOML subset the config files use |
 | `telemetry.rs` | `telemetry.py`, `clock.ActionTiming` (run logs) |
+| `image.rs`, `privacy.rs` | `brain/loop.py` `_inspect` (Pillow crop, resize, JPEG), `privacy.py` (frame guard) |
 | `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
 | `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
 | `local_speech.rs`, `sha256.rs` | `audio/local_speech.py` (catalog, install, checks) |
@@ -258,13 +259,16 @@ All offline; every URL is http://127.0.0.1.
   tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
 - `tests/owner_token.rs`: only the owner token turns confirmations off
   and grants Drive; it never shows in debug output.
+- `image.rs` and `privacy.rs` unit tests: the encoder round trip through
+  the decoder, zoom sizes as Pillow computes them, lit-outside shares and
+  the frame guard's hold, pass and trip.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
 ## What differs from the Python brain
 
 - Not here: the pointer lane, drawings and `point` (refused with feedback), `copy`,
-  zoom crops for `inspect`, the frame guard, background global-shortcut
+  background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
   live`, `update`, and doctor's macOS permission, pointer and agent-CLI
@@ -280,11 +284,20 @@ All offline; every URL is http://127.0.0.1.
   and doctor say file ownership checks are unavailable; choose another
   provider). The app-server child is not killed at exit as Python's atexit
   does; it ends when its stdin closes with the brain.
-- Live: no JPEG decoder, so frames go whole (no changed-region crops for
-  OpenAI Realtime) and the change gate compares bytes; no frame guard
-  (Python's bench-only check for light outside the target's windows; the
-  client's own window mask is what keeps Private mode private); no
-  WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
+- `inspect` zooms (`image.rs`): the region is cut from the frame the line
+  was planned on, enlarged up to 4x (longest side 640 px, bicubic as
+  Pillow's resize) and sent with the next turn as JPEG at quality 80, from
+  this brain's own small baseline encoder (4:4:4; Pillow uses 4:2:0), so
+  the bytes differ from Python's; the AX chain under the region's centre is
+  not added. Frames decode with zune-jpeg 0.5.17 (pure Rust, approved by
+  the owner 2026-12-17).
+- The frame guard (`privacy.rs`, `Session::set_frame_guard`) is ported:
+  lit pixels outside the target's window rects (learned from `ax.query`
+  answers per frame size) drop the frame and, once tripped, stop Live and
+  the task. Like Python, only a bench installs one; the client's own window
+  mask is what keeps Private mode private.
+- Live: frames go whole (no changed-region crops for OpenAI Realtime) and
+  the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check but do not transcribe yet (no ONNX runtime).
 - Config: no HTTP proxy support; TOML dates and arrays of tables are
   refused; Python-only settings (capture, pointer) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
@@ -305,5 +318,6 @@ All offline; every URL is http://127.0.0.1.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
   turn) are as in Python.
-- Frames: the JPEG header is read, not decoded. A pixel line planned on an
+- Frames: the JPEG header is read, not decoded (except for `inspect` and
+  the frame guard). A pixel line planned on an
   older frame counts as stale whenever the newer picture differs.

@@ -30,6 +30,7 @@ pub mod egress;
 pub mod frames;
 pub mod gate;
 pub mod http;
+pub mod image;
 pub mod ids;
 pub mod instant;
 pub mod jpeg;
@@ -41,6 +42,7 @@ pub mod live_text;
 pub mod mcp;
 pub mod local_speech;
 pub mod planner;
+pub mod privacy;
 pub mod prompt;
 #[rustfmt::skip]
 pub mod prompt_text;
