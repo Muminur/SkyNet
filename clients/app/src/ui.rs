@@ -1,5 +1,5 @@
 //! The app's windows, in Slint: the popover, the confirm pill, the
-//! disclosure and Settings. One look across them (`Theme`), taken from the
+//! disclosure, Drive mode's consent and Settings. One look across them (`Theme`), taken from the
 //! Mac app: the orange canopy accent, ink greys, rounded cards, a segmented
 //! mode switch and a countdown ring. Light and dark follow Windows.
 
@@ -504,7 +504,7 @@ slint::slint! {
                     }
                 }
                 Segmented {
-                    items: ["Dry-run", "Background", "Guide"];
+                    items: ["Dry-run", "Background", "Guide", "Drive"];
                     current <=> root.mode-index;
                     changed(i) => { root.mode-changed(i); }
                 }
@@ -551,7 +551,8 @@ slint::slint! {
                 Text {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
                         : root.mode-index == 1 ? "Works inside the app you pick. Your pointer stays put."
-                        : "Points and explains. You do the clicking.";
+                        : root.mode-index == 2 ? "Points and explains. You do the clicking."
+                        : "Uses your real mouse and keyboard. Move the mouse to take over.";
                     font-size: 12px;
                     color: Theme.ink2;
                     wrap: word-wrap;
@@ -836,6 +837,7 @@ slint::slint! {
         in-out property <int> countdown: 3;
         in-out property <bool> confirmations: true;
         in-out property <bool> at-login;
+        in-out property <bool> drive-allowed;
         in property <[string]> key-names;
         in property <string> key-status;
         in-out property <int> key-index: 0;
@@ -936,6 +938,10 @@ slint::slint! {
                     padding: 12px;
                     spacing: 10px;
                     Toggle { text: "Ask before sending, deleting, paying or entering credentials"; on <=> root.confirmations; }
+                    Toggle {
+                        text: "Allow Drive mode: SkyNet uses your real mouse and keyboard. Move the mouse to take over, Esc twice stops.";
+                        on <=> root.drive-allowed;
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
@@ -975,6 +981,67 @@ slint::slint! {
                     vertical-alignment: center;
                 }
                 Button { text: "Save settings"; primary: true; clicked => { root.save(); } }
+            }
+        }
+    }
+
+    // Drive mode's consent: what it does, how to stop it. Allow stores it.
+    export component DriveConsent inherits Window {
+        title: "SkyNet Drive mode";
+        width: 480px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        always-on-top: true;
+        in property <string> heading;
+        in property <[string]> points;
+        callback allow();
+        callback cancel();
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 10px;
+                Logo { }
+                Text {
+                    text: root.heading;
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    for p in root.points: HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 6px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.canopy;
+                            }
+                        }
+                        Text {
+                            text: p;
+                            font-size: 13px;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                padding-top: 4px;
+                Button { text: "Not now"; clicked => { root.cancel(); } }
+                Button { text: "Allow Drive"; primary: true; clicked => { root.allow(); } }
             }
         }
     }

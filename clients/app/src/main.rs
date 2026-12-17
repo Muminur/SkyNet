@@ -1,6 +1,6 @@
 //! `skynet.exe`: the tray app. Draws what `skynet_app` decides: the tray
 //! icon, the popover (ask field, mode switch, task list, Stop), Settings,
-//! the one-time disclosure and the confirm pill; starts the brain and the
+//! the one-time disclosure, Drive's consent and the confirm pill; starts the brain and the
 //! session. `--tray` (launch at login) starts with the popover hidden.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -30,8 +30,9 @@ mod app {
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
-    use skynet_app::{Settings, disclosure, live, login, mode_of, paths, voice};
-    use skynet_app::ui::{ConfirmPill, Disclosure, LiveTurn, Popover, Row, SettingsWindow, Theme};
+    use skynet_app::settings::MODES;
+    use skynet_app::{Settings, disclosure, drive, live, login, paths, voice};
+    use skynet_app::ui::{ConfirmPill, Disclosure, DriveConsent, LiveTurn, Popover, Row, SettingsWindow, Theme};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
     /// What Windows reports about the screen and the theme.
@@ -200,6 +201,8 @@ mod app {
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
         disclosure_w.set_points(ModelRc::new(VecModel::from(points)));
+        let consent_w = DriveConsent::new().map_err(|e| e.to_string())?;
+        fill_consent(&consent_w);
 
         type Step = Box<dyn Fn() -> Result<(), String>>;
         let mut steps: Vec<Step> = vec![];
@@ -238,6 +241,7 @@ mod app {
             }
             shot!(settings, "settings");
             shot!(disclosure_w, "disclosure");
+            shot!(consent_w, "drive-consent");
         }
         // The overlay's drawings, offscreen over a neutral backdrop.
         {
@@ -287,7 +291,18 @@ mod app {
         }
     }
 
-    const MODES: [&str; 3] = ["dry-run", "background", "guide"];
+    /// Drive's consent dialog: its words, then on screen.
+    fn fill_consent(w: &DriveConsent) {
+        w.set_heading(drive::TITLE.into());
+        let points: Vec<SharedString> = drive::POINTS.iter().map(|p| (*p).into()).collect();
+        w.set_points(ModelRc::new(VecModel::from(points)));
+    }
+
+    fn show_consent(w: &DriveConsent) {
+        w.global::<Theme>().set_dark(system::dark());
+        let _ = w.show();
+        system::to_front("SkyNet Drive mode");
+    }
 
     /// The real microphone as a source of chunks for `voice::Listening`.
     struct MicChunks(skynet_windows::win::audio::Mic);
@@ -357,12 +372,7 @@ mod app {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
         let cfg = BrainConfig { exe: brain_exe(), env, log: paths::logs_dir().join("brain.log") };
         let port = sup.lock().unwrap_or_else(|e| e.into_inner()).ensure(&cfg)?;
-        let target = Target {
-            url: format!("ws://127.0.0.1:{port}/v1/session"),
-            mode: mode_of(&s.mode),
-            app: (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string()),
-            countdown_s: s.countdown_s as f64,
-        };
+        let target = Target::for_settings(s, format!("ws://127.0.0.1:{port}/v1/session"));
         cmds.send(Cmd::Connect(target)).map_err(|_| "the session has ended".to_string())
     }
 
@@ -419,7 +429,7 @@ mod app {
         let settings_win = SettingsWindow::new().map_err(|e| e.to_string())?;
         let tasks_model = Rc::new(VecModel::<Row>::default());
         popover.set_tasks(ModelRc::from(tasks_model.clone()));
-        popover.set_mode_index(MODES.iter().position(|m| *m == settings.borrow().mode).unwrap_or(0) as i32);
+        popover.set_mode_index(settings.borrow().mode_index() as i32);
         popover.set_app_name(settings.borrow().app.clone().into());
 
         // Sound out: the agent's voice and spoken replies.
@@ -508,7 +518,7 @@ mod app {
             });
         });
         let session_pill = pill.clone();
-        std::thread::Builder::new()
+        let session_thread = std::thread::Builder::new()
             .name("skynet-session".into())
             .spawn(move || session::run(rx, notify, session_pill, connect))
             .map_err(|e| e.to_string())?;
@@ -571,13 +581,64 @@ mod app {
                 let _ = cmds.send(Cmd::Stop);
             });
         }
+        // Drive asks first (`drive.rs`): from the mode switch, Allow also
+        // turns it on; from Settings it only allows it.
+        let consent_win = DriveConsent::new().map_err(|e| e.to_string())?;
+        fill_consent(&consent_win);
+        let switch_after = Rc::new(std::cell::Cell::new(false));
+        {
+            let (cw, pw, sw) = (consent_win.as_weak(), popover.as_weak(), settings_win.as_weak());
+            let (store, start, path, switch) = (settings.clone(), start.clone(), settings_path.clone(), switch_after.clone());
+            consent_win.on_allow(move || {
+                let mut s = store.borrow_mut();
+                s.allow_drive(switch.get());
+                let _ = s.save(&path);
+                if let Some(w) = sw.upgrade() {
+                    w.set_drive_allowed(true);
+                }
+                if switch.get() {
+                    if let Some(p) = pw.upgrade() {
+                        p.set_mode_index(s.mode_index() as i32);
+                    }
+                    start(s.clone());
+                }
+                if let Some(c) = cw.upgrade() {
+                    let _ = c.hide();
+                }
+            });
+            let (cw, sw, settings) = (consent_win.as_weak(), settings_win.as_weak(), settings.clone());
+            consent_win.on_cancel(move || {
+                if let Some(w) = sw.upgrade() {
+                    w.set_drive_allowed(settings.borrow().drive_allowed());
+                }
+                if let Some(c) = cw.upgrade() {
+                    let _ = c.hide();
+                }
+            });
+        }
         {
             let (settings, start, path) = (settings.clone(), start.clone(), settings_path.clone());
+            let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
             popover.on_mode_changed(move |i| {
                 let mut s = settings.borrow_mut();
-                s.mode = MODES.get(i as usize).copied().unwrap_or("dry-run").to_string();
-                let _ = s.save(&path);
-                start(s.clone());
+                let name = MODES.get(i as usize).copied().unwrap_or("dry-run");
+                match drive::choose(&s, name) {
+                    drive::Choice::Switch => {
+                        s.mode = name.to_string();
+                        let _ = s.save(&path);
+                        start(s.clone());
+                    }
+                    drive::Choice::AskConsent => {
+                        // The switch stays where it was until Drive is allowed.
+                        if let Some(p) = pw.upgrade() {
+                            p.set_mode_index(s.mode_index() as i32);
+                        }
+                        switch.set(true);
+                        if let Some(c) = cw.upgrade() {
+                            show_consent(&c);
+                        }
+                    }
+                }
             });
         }
         {
@@ -661,6 +722,7 @@ mod app {
                 w.set_mic_names(ModelRc::new(VecModel::from(names)));
                 w.set_mic_index(i as i32);
                 *mic_rows.borrow_mut() = rows;
+                w.set_drive_allowed(s.drive_allowed());
                 let saved: Vec<&str> =
                     KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
                 w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
@@ -680,9 +742,26 @@ mod app {
         {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
+            let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
+                match drive::toggled(&s, w.get_drive_allowed()) {
+                    drive::Toggle::Unchanged => {}
+                    drive::Toggle::Revoke => {
+                        s.revoke_drive();
+                        if let Some(p) = pw.upgrade() {
+                            p.set_mode_index(s.mode_index() as i32);
+                        }
+                    }
+                    drive::Toggle::AskConsent => {
+                        w.set_drive_allowed(false); // on only once allowed
+                        switch.set(false);
+                        if let Some(c) = cw.upgrade() {
+                            show_consent(&c);
+                        }
+                    }
+                }
                 s.provider = w.get_provider().trim().to_string();
                 s.decider = w.get_decider().trim().to_string();
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
@@ -757,14 +836,15 @@ mod app {
         // click opens the menu. Both arrive on the tray's own window; the
         // handlers pass them to the UI thread, which wakes for them.
         use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-        const MODE_LABELS: [&str; 3] = ["Dry-run", "Background", "Guide"];
+        const MODE_LABELS: [&str; 4] = ["Dry-run", "Background", "Guide", "Drive"];
         let mode_items: Vec<CheckMenuItem> = MODE_LABELS
             .iter()
             .enumerate()
             .map(|(i, l)| CheckMenuItem::with_id(format!("mode:{i}"), l, true, popover.get_mode_index() == i as i32, None))
             .collect();
-        let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &[&mode_items[0], &mode_items[1], &mode_items[2]])
-            .map_err(|e| e.to_string())?;
+        let mode_refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+            mode_items.iter().map(|m| m as &dyn tray_icon::menu::IsMenuItem).collect();
+        let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &mode_refs).map_err(|e| e.to_string())?;
         let menu = Menu::with_items(&[
             &MenuItem::with_id("open", "Open SkyNet", true, None),
             &MenuItem::with_id("settings", "Settings…", true, None),
@@ -925,7 +1005,14 @@ mod app {
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
+        // Let the session end before the process does: dropping its client
+        // lets go of any key or button Drive still holds.
+        pill.dismiss();
         let _ = cmds.send(Cmd::Quit);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !session_thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         sup.lock().unwrap_or_else(|e| e.into_inner()).stop();
         Ok(())
     }

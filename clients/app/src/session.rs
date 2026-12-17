@@ -32,6 +32,28 @@ pub struct Target {
     pub app: Option<String>,
     /// Settings' countdown for the confirm pill.
     pub countdown_s: f64,
+    /// The user accepted Drive's consent. Without it the core refuses every
+    /// drive command (`safety::check_mode`) and the brain is told so.
+    pub drive_consent: bool,
+}
+
+impl Target {
+    /// The session the settings ask for, on the brain at `url`. Drive
+    /// without consent is dry-run (`Settings::clamped` does the same).
+    pub fn for_settings(s: &crate::Settings, url: String) -> Target {
+        let drive_consent = s.drive_allowed();
+        let mode = match crate::mode_of(&s.mode) {
+            Mode::Drive if !drive_consent => Mode::DryRun,
+            m => m,
+        };
+        Target {
+            url,
+            mode,
+            app: (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string()),
+            countdown_s: s.countdown_s as f64,
+            drive_consent,
+        }
+    }
 }
 
 pub enum Cmd {
@@ -302,6 +324,7 @@ fn open<T: Transport>(
     let mut cfg = ClientConfig::new(CLIENT_NAME);
     cfg.platform = Some(if cfg!(windows) { "windows" } else { "linux" }.into());
     cfg.mode = t.mode;
+    cfg.drive_consent = t.mode == Mode::Drive && t.drive_consent;
     cfg.confirm = ConfirmPolicy::Ask;
     if let (Some(name), Some(binding)) = (&t.app, parts.binding) {
         cfg.scope = CaptureScope::Private { display: 1, binding, name: name.clone() };
@@ -332,15 +355,18 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::channel;
 
+    use skynet_client_core::backend::Input;
     use skynet_client_core::fakes;
+    use skynet_client_core::plan::{Held, PlannedEvent};
     use skynet_client_core::protocol::{encode, ev};
+    use skynet_client_core::safety::{UserEvent, UserEventKind};
     use skynet_client_core::transport::{MemTransport, mem_pair};
     use serde_json::{Value, json};
 
     use super::*;
 
     fn target() -> Target {
-        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0 }
+        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0, drive_consent: false }
     }
 
     /// The scripted brain's side: read what the client sent, by type.
@@ -410,6 +436,132 @@ mod tests {
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    /// A recording input backend the test thread can read (the core's
+    /// fakes are single-threaded). Posts nothing anywhere.
+    #[derive(Clone, Default)]
+    struct SharedInput {
+        posted: Arc<Mutex<Vec<String>>>,
+        held: Arc<Mutex<Held>>,
+    }
+
+    impl Input for SharedInput {
+        fn name(&self) -> &'static str {
+            "shared-fake"
+        }
+        fn post(&mut self, events: &[PlannedEvent], mode: Mode, _t: Option<TargetBinding>) -> Result<&'static str, String> {
+            assert_eq!(mode, Mode::Drive, "only drive reaches the input backend in these tests");
+            for e in events {
+                self.posted.lock().unwrap().push(e.to_string());
+                self.held.lock().unwrap().apply(e);
+            }
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            self.held.lock().unwrap().names()
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            let mut held = self.held.lock().unwrap();
+            let names = held.names();
+            self.posted.lock().unwrap().extend(held.let_go_events().iter().map(ToString::to_string));
+            held.clear();
+            Ok(names)
+        }
+    }
+
+    /// A session thread on one in-memory connection with `input` and a
+    /// user-input monitor fed from `user`.
+    fn drive_run(
+        target: Target,
+        input: SharedInput,
+        user: Arc<Mutex<Vec<UserEvent>>>,
+    ) -> (std::sync::mpsc::Sender<Cmd>, MemTransport, std::thread::JoinHandle<()>) {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let notify: Notify = Arc::new(|_| {});
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let (mut backends, _) = fakes::backends(None);
+                backends.input = Box::new(input.clone());
+                let user = user.clone();
+                let monitor: UserMonitor = Box::new(move || std::mem::take(&mut *user.lock().unwrap()));
+                Ok(Parts { transport: t, backends, monitor: Some(monitor), binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target)).unwrap();
+        (tx, brain, session)
+    }
+
+    fn drive_cmd(brain: &mut MemTransport, n: u64, id: &str, line: &str) -> Value {
+        let cmds = json!({"cmds": [{"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, n, &cmds)).unwrap();
+        recv(brain, "computer.command.results")["data"]["results"][0].clone()
+    }
+
+    fn drive_target(consent: bool) -> Target {
+        Target { mode: Mode::Drive, drive_consent: consent, ..target() }
+    }
+
+    #[test]
+    fn the_session_follows_the_settings_and_drive_needs_consent() {
+        let mut s = crate::Settings { mode: "drive".into(), ..crate::Settings::default() };
+        let t = Target::for_settings(&s, "ws://x".into());
+        assert_eq!((t.mode, t.drive_consent), (Mode::DryRun, false), "no consent: dry-run");
+        s.allow_drive(true);
+        let t = Target::for_settings(&s, "ws://x".into());
+        assert_eq!((t.mode, t.drive_consent, t.app), (Mode::Drive, true, None));
+        s.app = " Notepad ".into();
+        assert_eq!(Target::for_settings(&s, "u".into()).app, None, "drive shares the full screen");
+        s.mode = "background".into();
+        let t = Target::for_settings(&s, "u".into());
+        assert_eq!((t.mode, t.app.as_deref()), (Mode::Background, Some("Notepad")));
+    }
+
+    #[test]
+    fn drive_with_consent_acts_and_the_user_takes_over() {
+        let input = SharedInput::default();
+        let user: Arc<Mutex<Vec<UserEvent>>> = Arc::default();
+        let (tx, mut brain, session) = drive_run(drive_target(true), input.clone(), user.clone());
+        let create = recv(&mut brain, "session.create");
+        assert_eq!((create["data"]["mode"].clone(), create["data"]["drive_consent"].clone()), (json!("drive"), json!(true)));
+        tx.send(Cmd::Ask("type in the editor".into())).unwrap();
+        recv(&mut brain, "input.text.append"); // a frame went out first
+        let r = drive_cmd(&mut brain, 2, "c1", "hold control");
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(input.held.lock().unwrap().names(), ["control"]);
+
+        // The person moves the mouse: the agent stops and lets go.
+        let mv = |t| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t };
+        user.lock().unwrap().extend([mv(5.0), mv(5.05), mv(5.1)]);
+        let nack = recv(&mut brain, "computer.input.nack");
+        assert_eq!((nack["data"]["scope"].clone(), nack["data"]["released"].clone()), (json!("user-input"), json!(["control"])));
+        assert!(input.held.lock().unwrap().is_empty());
+
+        // Quitting with a key down lets go of it too.
+        assert_eq!(drive_cmd(&mut brain, 3, "c2", "hold shift")["ok"], json!(true));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(input.held.lock().unwrap().is_empty());
+        assert_eq!(input.posted.lock().unwrap().last().map(String::as_str), Some("key_up shift"));
+    }
+
+    #[test]
+    fn drive_without_consent_posts_nothing() {
+        let input = SharedInput::default();
+        let (tx, mut brain, session) = drive_run(drive_target(false), input.clone(), Arc::default());
+        assert_eq!(recv(&mut brain, "session.create")["data"]["drive_consent"], json!(false));
+        tx.send(Cmd::Ask("click OK".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let r = drive_cmd(&mut brain, 2, "c1", "click 10 10");
+        assert_eq!(r["error"], json!("bad_command: drive needs consent"));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(input.posted.lock().unwrap().is_empty());
     }
 
     #[test]
