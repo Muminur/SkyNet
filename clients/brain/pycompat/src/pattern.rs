@@ -101,7 +101,9 @@ pub fn translate(src: &str, flags: Flags) -> String {
                     'd' => out.push_str(&digit()),
                     'A' => out.push_str("\\A"),
                     'Z' => out.push_str("\\z"),
-                    'D' | 'W' | 'S' | 'B' | 'g' | 'N' => {
+                    // Python's \S: anything but Python whitespace.
+                    'S' => out.push_str(&format!("(?-i:[^{SPACE}])")),
+                    'D' | 'W' | 'B' | 'g' | 'N' => {
                         panic!("pattern.rs does not translate \\{n} yet")
                     }
                     d if d.is_ascii_digit() => panic!("backreference \\{d}: rewrite it without one"),

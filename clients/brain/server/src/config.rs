@@ -67,6 +67,8 @@ pub struct Config {
     pub risk_threshold: f64,
     pub risk_timeout_s: f64,
     pub risk_check: String,
+    /// The gate's fast path for plain text fields (`risk_fast_path`).
+    pub risk_fast_path: bool,
     pub confirmations: bool,
     /// Drive for clients that ask for it (B1 has no owner token).
     pub drive_allowed: bool,
@@ -123,6 +125,7 @@ impl Default for Config {
             risk_threshold: 0.6,
             risk_timeout_s: 2.5,
             risk_check: "mutating".into(),
+            risk_fast_path: true,
             confirmations: true,
             drive_allowed: false,
             stt_language: String::new(),
@@ -229,6 +232,9 @@ impl Config {
         if let Some(v) = env("SKYNET_RISK_CHECK") {
             c.risk_check = v;
         }
+        if let Some(v) = env("SKYNET_RISK_FAST_PATH") {
+            c.risk_fast_path = truthy(&v);
+        }
         if let Some(v) = env("SKYNET_CONFIRMATIONS") {
             c.confirmations = truthy(&v);
         }
@@ -320,6 +326,7 @@ impl Config {
                 "risk_timeout_s" => self.risk_timeout_s = float()?,
                 "risk_check" => self.risk_check = string()?,
                 "confirmations" => self.confirmations = boolean()?,
+                "risk_fast_path" => self.risk_fast_path = boolean()?,
                 "drive_allowed" => self.drive_allowed = boolean()?,
                 "stt_language" => self.stt_language = string()?,
                 "reasoning_effort" => self.reasoning_effort = string()?,

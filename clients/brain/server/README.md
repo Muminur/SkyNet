@@ -166,7 +166,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
 | `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, openai_decisions, jev, nemotron, fake) |
-| `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, ordered verdict, typed line), `decide/local.py` word lists; rules from `skynet-gate` |
+| `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, fast path, ordered verdict, typed line), `decide/local.py` word lists; rules (deny, agent, keys) from `skynet-gate` |
 | `config.rs` | `config.py` (keys, base URLs, checks), `cli._key_vendor` |
 | `redact.rs` | `redact.py` |
 | `catalog.rs` | `catalog.py` |
@@ -217,6 +217,10 @@ All offline; every URL is http://127.0.0.1.
   OpenRouter with inline images) and Nemotron (text only; bad replies fail
   closed) against a mock server; System One questions and answers against
   Python's `decide/jev.py`.
+- `tests/gate_fast_path.rs`: the fast path (`test_gate_fast_path.py`):
+  which lines skip the decider, a held key withdrawing it, field names
+  against Python's `fast_name_ok` on every string of its tests; the
+  "starts another agent" rule on one line and on the typed line.
 - `tests/planner_e2e.rs`: the Rust client, this brain and `ollama:` against
   a mock model server, end to end.
 - B3 parity (`fixtures/python.json` again): `instant_parity.rs` (every
@@ -272,9 +276,14 @@ All offline; every URL is http://127.0.0.1.
   models install and check but do not transcribe yet (no ONNX runtime).
 - Config: no HTTP proxy support; TOML dates and arrays of tables are
   refused; Python-only settings (capture, pointer) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
-- Gate: no fast path (every element line asks the decider), no "starts
-  another agent" rule, no backslash continuation in the typed line. The
-  decider timeout is the HTTP read timeout. Name checks fold the forms that
+- Gate: the fast path (`press #N` / `type #N` of one plain line on an
+  ordinary named text field, no decider call; `risk_fast_path`,
+  `SKYNET_RISK_FAST_PATH`) takes Python's roles, AXTextField and
+  AXSearchField, so a client that names roles otherwise (the Windows
+  client's `field`) always takes the normal path. A fast line goes out with
+  `ax_only`; a client answer `ax_focus_failed` re-checks it the normal way.
+  The "starts another agent" rule and backslash continuations are in
+  `skynet-gate` (`agent.rs`). The decider timeout is the HTTP read timeout. Name checks fold the forms that
   matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
   scripts by code point range, without full NFKC or name tables.
 - The model stream is read on the task thread and lines are gated as they
