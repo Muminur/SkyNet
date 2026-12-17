@@ -14,6 +14,16 @@ use crate::session::{Cmd, Event};
 /// Shorter than this, Ctrl+Space was a tap: nothing is sent.
 pub const MIN_HOLD: Duration = Duration::from_millis(250);
 
+/// Shown instead of listening when speech to text is off.
+pub const VOICE_OFF: &str =
+    "Voice is off, so SkyNet is not listening. Turn on speech to text in Settings > Voice, then hold Ctrl+Space to talk.";
+
+/// Push to talk with speech to text set to `stt`: None to listen, or why
+/// not (the microphone stays closed: nothing could turn it into words).
+pub fn talk_blocked(stt: &str) -> Option<&'static str> {
+    stt.trim().is_empty().then_some(VOICE_OFF)
+}
+
 /// Push to talk's first chunks wait here until the hold is long enough to
 /// be meant; after that they pass straight through.
 #[derive(Debug, Default)]
@@ -217,6 +227,15 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn push_to_talk_needs_speech_to_text() {
+        assert_eq!(talk_blocked(""), Some(VOICE_OFF), "voice off: the microphone stays closed");
+        assert_eq!(talk_blocked("  "), Some(VOICE_OFF));
+        assert!(VOICE_OFF.contains("Settings > Voice"), "it says where to turn voice on");
+        assert_eq!(talk_blocked("parakeet:v3"), None);
+        assert_eq!(talk_blocked("openai:gpt-4o-mini-transcribe"), None);
+    }
 
     #[test]
     fn a_tap_sends_nothing() {

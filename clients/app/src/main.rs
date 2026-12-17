@@ -33,7 +33,7 @@ mod app {
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
-    use skynet_app::settings::MODES;
+    use skynet_app::settings::{MODES, THEMES};
     use skynet_app::{Settings, disclosure, drive, live, login, paths, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
@@ -117,15 +117,11 @@ mod app {
         /// Bring this app's window titled `title` to the front. Windows
         /// allows it right after a click on our tray icon.
         pub fn to_front(title: &str) {
-            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SetForegroundWindow};
-            // SAFETY: looks a window up by title and activates it if it is ours.
-            unsafe {
-                if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), &HSTRING::from(title)) {
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(h, Some(&mut pid));
-                    if pid == std::process::id() {
-                        let _ = SetForegroundWindow(h);
-                    }
+            use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            if let Some(h) = ours(title) {
+                // SAFETY: activates our own window.
+                unsafe {
+                    let _ = SetForegroundWindow(h);
                 }
             }
         }
@@ -163,6 +159,40 @@ mod app {
             }
         }
 
+        /// This app's window titled `title`, if there is one.
+        fn ours(title: &str) -> Option<windows::Win32::Foundation::HWND> {
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+            // SAFETY: looks a window up by title and reads its process id.
+            unsafe {
+                let h = FindWindowW(windows::core::PCWSTR::null(), &HSTRING::from(title)).ok()?;
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                (pid == std::process::id()).then_some(h)
+            }
+        }
+
+        /// The title bar of this app's window `title` dark or light, to
+        /// match the theme (Windows 10 1809 and later; a no-op before).
+        pub fn title_bar(title: &str, dark: bool) {
+            use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            };
+            let Some(h) = ours(title) else { return };
+            let on = windows::core::BOOL::from(dark);
+            // SAFETY: sets one DWORD attribute of our own window, then
+            // asks Windows to redraw its frame.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&on as *const windows::core::BOOL).cast(),
+                    std::mem::size_of::<windows::core::BOOL>() as u32,
+                );
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+
         /// The primary screen without the taskbar, in physical pixels.
         pub fn work_area() -> (i32, i32, i32, i32) {
             let mut r = RECT::default();
@@ -174,10 +204,44 @@ mod app {
         }
     }
 
+    /// Dark windows now: Settings > Appearance, or Windows' own with System.
+    fn dark_now(s: &Settings) -> bool {
+        s.dark(system::dark())
+    }
+
+    /// The titled windows, for their title bars.
+    const TITLES: [&str; 5] = ["SkyNet Settings", "Set up SkyNet", "SkyNet Drive mode", panels::HISTORY_TITLE, panels::MEMORY_TITLE];
+
+    /// The space a window may take on the primary screen, in logical pixels:
+    /// the work area less a margin and a title bar.
+    fn room(w: &slint::Window, framed: bool) -> (f32, f32) {
+        let sf = w.scale_factor();
+        let (left, top, right, bottom) = system::work_area();
+        let title = if framed { 32.0 } else { 0.0 };
+        ((right - left) as f32 / sf - 24.0, (bottom - top) as f32 / sf - 24.0 - title)
+    }
+
+    /// Size a shown window to `width` x `height` (logical) or as much of the
+    /// screen as there is, then centre it in the work area: a 768 px high
+    /// screen at 150 % still shows every window whole (they scroll inside).
+    fn fit(w: &slint::Window, width: f32, height: f32) {
+        let (rw, rh) = room(w, true);
+        w.set_size(slint::LogicalSize::new(width.min(rw), height.min(rh)));
+        let size = w.size();
+        let (left, top, right, bottom) = system::work_area();
+        let caption = (32.0 * w.scale_factor()) as i32;
+        w.set_position(slint::PhysicalPosition::new(
+            left + (right - left - size.width as i32) / 2,
+            (top + (bottom - top - size.height as i32 - caption) / 2).max(top),
+        ));
+    }
+
     /// The popover above the tray, at the bottom right of the work area.
-    fn show_popover(p: &Popover) {
-        p.global::<Theme>().set_dark(system::dark());
+    fn show_popover(p: &Popover, dark: bool) {
+        p.global::<Theme>().set_dark(dark);
         let _ = p.show();
+        let (_, rh) = room(p.window(), false);
+        p.window().set_size(slint::LogicalSize::new(400.0, 560.0f32.min(rh).max(420.0)));
         let size = p.window().size();
         let margin = (12.0 * p.window().scale_factor()) as i32;
         let (_, _, right, bottom) = system::work_area();
@@ -189,8 +253,8 @@ mod app {
     }
 
     /// The confirm pill at the bottom centre, above the taskbar.
-    fn show_pill(w: &ConfirmPill) {
-        w.global::<Theme>().set_dark(system::dark());
+    fn show_pill(w: &ConfirmPill, dark: bool) {
+        w.global::<Theme>().set_dark(dark);
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
         let _ = w.show();
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
@@ -285,17 +349,21 @@ mod app {
         });
     }
 
-    /// Save a window as a PNG (`--shots`).
+    /// Save a window as a PNG (`--shots`). The software renderer leaves
+    /// alpha at 0; the window itself is opaque, so the PNG is too.
     fn snapshot(w: &slint::Window, path: &std::path::Path) -> Result<(), String> {
         let buf = w.take_snapshot().map_err(|e| e.to_string())?;
-        let png = skynet_app::png::encode_rgba(buf.width(), buf.height(), buf.as_bytes());
+        let png = skynet_app::png::encode_rgba(buf.width(), buf.height(), &skynet_app::png::opaque(buf.as_bytes()));
         std::fs::write(path, png).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// `--shots DIR`: every window with sample content, light then dark,
-    /// saved as PNGs; then quit. Nothing is started or sent.
+    /// saved as PNGs; then quit. Nothing is started or sent: no brain, no
+    /// session, no network, and settings.json is neither read nor written.
     fn shots(dir: std::path::PathBuf) -> Result<(), String> {
+        use skynet_app::ui::{HistoryRow, HistoryWindow, MemoryWindow, NoteApp, StepRow};
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let model = |v: &[&str]| ModelRc::new(VecModel::from(v.iter().map(|t| SharedString::from(*t)).collect::<Vec<_>>()));
         let popover = Popover::new().map_err(|e| e.to_string())?;
         popover.set_status("Waiting for you".into());
         popover.set_mode_index(1);
@@ -318,14 +386,18 @@ mod app {
         settings.set_decider("local".into());
         settings.set_key_status("Saved: Anthropic".into());
         settings.set_key_index(2);
+        settings.set_stt("parakeet:v3".into());
+        settings.set_live_provider(live::DEFAULT_PROVIDER.into());
+        settings.set_mic_names(model(&["System default", "Microphone (Realtek High Definition Audio)", "Headset (Jabra Evolve2 65)"]));
         settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
         settings.set_update_checked("2 hours ago".into());
         settings.set_update_status("SkyNet is up to date.".into());
-        let monitors: Vec<SharedString> = [skynet_app::monitors::FOLLOW, "Display 1 · 2560 × 1440 · 125 % · main", "DELL P2419H · 1920 × 1080 · 100 %"]
-            .iter()
-            .map(|m| (*m).into())
-            .collect();
-        settings.set_monitor_names(ModelRc::new(VecModel::from(monitors)));
+        settings.set_save_status("Saved. The brain restarts with the new settings.".into());
+        settings.set_monitor_names(model(&[
+            skynet_app::monitors::FOLLOW,
+            "Display 1 · 2560 × 1440 · 125 % · main",
+            "DELL P2419H · 1920 × 1080 · 100 %",
+        ]));
         let disclosure_w = Disclosure::new().map_err(|e| e.to_string())?;
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
@@ -333,18 +405,68 @@ mod app {
         let consent_w = DriveConsent::new().map_err(|e| e.to_string())?;
         fill_consent(&consent_w);
         let onboard = Onboarding::new().map_err(|e| e.to_string())?;
+        let history_w = HistoryWindow::new().map_err(|e| e.to_string())?;
+        {
+            let row = |id: &str, title: &str, when: &str, state: &str, took: &str| HistoryRow {
+                id: id.into(),
+                title: title.into(),
+                when: when.into(),
+                state: state.into(),
+                took: took.into(),
+            };
+            history_w.set_rows(ModelRc::new(VecModel::from(vec![
+                row("t3", "Rename the report to Q4 final", "Today 14:02", "stopped", "12 s"),
+                row("t2", "Open the Downloads folder", "Today 13:47", "done", "4 s"),
+                row("t1", "Search for Jev in the directory", "Yesterday 17:20", "done", "31 s"),
+            ])));
+            history_w.set_page_label("1–3 of 3".into());
+            history_w.set_selected("t2".into());
+            history_w.set_detail_title("Open the Downloads folder".into());
+            history_w.set_detail_meta("Done · Today 13:47 · 4 s · Background in File Explorer".into());
+            history_w.set_detail_notes("Opened Downloads from the navigation pane.".into());
+            let step = |n: &str, words: &str, line: &str, ok: bool| StepRow { n: n.into(), words: words.into(), line: line.into(), ok };
+            history_w.set_steps(ModelRc::new(VecModel::from(vec![
+                step("1", "Click Downloads in the navigation pane", "click_element 14", true),
+                step("2", "Wait for the folder to open", "wait 0.5", true),
+                step("3", "Say what was done", "say \"Downloads is open.\"", true),
+            ])));
+        }
+        let memory_w = MemoryWindow::new().map_err(|e| e.to_string())?;
+        memory_w.set_preferences(model(&["Sign emails with “Best, Jev”"]));
+        memory_w.set_remembered(model(&["Opened the Downloads folder", "Renamed the report to Q4 final"]));
+        memory_w.set_note_apps(ModelRc::new(VecModel::from(vec![NoteApp {
+            label: "Outlook (olk)".into(),
+            lines: model(&["Sign emails with Best, Jev", "Never send before 8:00"]),
+        }])));
+        memory_w.set_choices(model(&["Notepad (notepad)", "Outlook (olk)", "Microsoft Edge (msedge)"]));
+        memory_w.set_choice(1);
 
         type Step = Box<dyn Fn() -> Result<(), String>>;
         let mut steps: Vec<Step> = vec![];
         for (dark, theme) in [(false, "light"), (true, "dark")] {
+            // Show `$w` after `$setup`, then save it as `$name-<theme>.png`.
             macro_rules! shot {
-                ($w:expr, $name:expr) => {{
+                ($w:expr, $name:expr, $size:expr) => {
+                    shot!($w, $name, $size, |_: &_| {})
+                };
+                ($w:expr, $name:expr, $size:expr, $setup:expr) => {{
                     let (w, path) = ($w.as_weak(), dir.join(format!("{}-{theme}.png", $name)));
                     let w2 = w.clone();
+                    let setup = $setup;
+                    let size: Option<(f32, f32)> = $size;
                     steps.push(Box::new(move || {
                         let w = w2.upgrade().ok_or("gone")?;
+                        setup(&w);
                         w.global::<Theme>().set_dark(dark);
-                        w.show().map_err(|e| e.to_string())
+                        w.show().map_err(|e| e.to_string())?;
+                        // The size each window opens at in the app (`fit`), in
+                        // physical pixels: SLINT_SCALE_FACTOR may differ from
+                        // the monitor's, and Slint's is the one it draws at.
+                        if let Some((width, height)) = size {
+                            let sf = w.window().scale_factor();
+                            w.window().set_size(slint::PhysicalSize::new((width * sf) as u32, (height * sf) as u32));
+                        }
+                        Ok(())
                     }));
                     steps.push(Box::new(move || {
                         let w = w.upgrade().ok_or("gone")?;
@@ -353,14 +475,13 @@ mod app {
                     }));
                 }};
             }
-            shot!(popover, "popover");
+            shot!(popover, "popover", Some((400.0, 560.0)));
             {
                 let (w, path) = (pill.as_weak(), dir.join(format!("confirm-pill-{theme}.png")));
                 let w2 = w.clone();
                 steps.push(Box::new(move || {
                     let w = w2.upgrade().ok_or("gone")?;
-                    show_pill(&w);
-                    w.global::<Theme>().set_dark(dark);
+                    show_pill(&w, dark);
                     Ok(())
                 }));
                 steps.push(Box::new(move || {
@@ -369,14 +490,19 @@ mod app {
                     w.upgrade().ok_or("gone")?.hide().map_err(|e| e.to_string())
                 }));
             }
-            shot!(settings, "settings");
-            shot!(disclosure_w, "disclosure");
-            shot!(consent_w, "drive-consent");
+            // Settings, section by section ("settings" is General, as before).
+            for (pane, name) in ["settings", "settings-models", "settings-voice", "settings-safety", "settings-privacy"].into_iter().enumerate() {
+                shot!(settings, name, Some((760.0, 560.0)), move |w: &SettingsWindow| {
+                    w.set_pane(pane as i32);
+                    w.set_theme_index(if dark { 2 } else { 1 });
+                });
+            }
+            shot!(disclosure_w, "disclosure", None);
+            shot!(consent_w, "drive-consent", None);
+            shot!(history_w, "history", Some((780.0, 520.0)));
+            shot!(memory_w, "memory", Some((560.0, 640.0)));
             for step in onboarding::Step::ALL {
-                let (w, path) = (onboard.as_weak(), dir.join(format!("onboarding-{}-{theme}.png", step.index() + 1)));
-                let w2 = w.clone();
-                steps.push(Box::new(move || {
-                    let w = w2.upgrade().ok_or("gone")?;
+                shot!(onboard, format!("onboarding-{}", step.index() + 1), Some((600.0, 660.0)), move |w: &Onboarding| {
                     let s = Settings::default();
                     let mut f = Flow { step, ..Flow::new(&s) };
                     {
@@ -385,15 +511,8 @@ mod app {
                         f.trial.state = onboarding::TrialState::Done;
                         f.trial.planned = vec!["move 960 1050".into(), "click 960 1050".into()];
                     }
-                    sync_onboarding(&w, &f, &skynet_app::secrets::MemoryStore::default(), &s);
-                    w.global::<Theme>().set_dark(dark);
-                    w.show().map_err(|e| e.to_string())
-                }));
-                steps.push(Box::new(move || {
-                    let w = w.upgrade().ok_or("gone")?;
-                    snapshot(w.window(), &path)?;
-                    w.hide().map_err(|e| e.to_string())
-                }));
+                    sync_onboarding(w, &f, &skynet_app::secrets::MemoryStore::default(), &s);
+                });
             }
         }
         // The overlay's drawings, offscreen over a neutral backdrop.
@@ -451,9 +570,10 @@ mod app {
         w.set_points(ModelRc::new(VecModel::from(points)));
     }
 
-    fn show_consent(w: &DriveConsent) {
-        w.global::<Theme>().set_dark(system::dark());
+    fn show_consent(w: &DriveConsent, dark: bool) {
+        w.global::<Theme>().set_dark(dark);
         let _ = w.show();
+        system::title_bar("SkyNet Drive mode", dark);
         system::to_front("SkyNet Drive mode");
     }
 
@@ -726,7 +846,14 @@ mod app {
             },
             copy: Box::new(system::copy),
             to_front: Box::new(system::to_front),
-            dark: Box::new(system::dark),
+            dark: {
+                let s = settings.clone();
+                Box::new(move || dark_now(&s.borrow()))
+            },
+            place: Box::new(|w: &slint::Window, title: &str, width: f32, height: f32, dark: bool| {
+                fit(w, width, height);
+                system::title_bar(title, dark);
+            }),
             own: vec!["skynet".into(), "skynet-brain".into()],
         })?;
         {
@@ -849,7 +976,7 @@ mod app {
                         }
                         switch.set(true);
                         if let Some(c) = cw.upgrade() {
-                            show_consent(&c);
+                            show_consent(&c, dark_now(&s));
                         }
                     }
                 }
@@ -946,19 +1073,33 @@ mod app {
                 *mic_rows.borrow_mut() = rows;
                 w.set_drive_allowed(s.drive_allowed());
                 w.set_memory(s.memory);
+                w.set_theme_index(s.theme_index() as i32);
+                w.set_save_status("".into());
                 let saved: Vec<&str> =
                     KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
                 w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
             }
         };
         {
-            let (sw, fill) = (settings_win.as_weak(), fill_settings.clone());
+            let (sw, fill, settings) = (settings_win.as_weak(), fill_settings.clone(), settings.clone());
             popover.on_open_settings(move || {
                 fill();
                 if let Some(w) = sw.upgrade() {
-                    w.global::<Theme>().set_dark(system::dark());
+                    let dark = dark_now(&settings.borrow());
+                    w.global::<Theme>().set_dark(dark);
+                    let shown = w.window().is_visible();
                     let _ = w.show();
+                    if !shown {
+                        fit(w.window(), 760.0, 560.0);
+                    }
+                    system::title_bar("SkyNet Settings", dark);
                     system::to_front("SkyNet Settings");
+                }
+            });
+            let sw = settings_win.as_weak();
+            settings_win.on_close(move || {
+                if let Some(w) = sw.upgrade() {
+                    let _ = w.hide();
                 }
             });
         }
@@ -983,7 +1124,7 @@ mod app {
                         w.set_drive_allowed(false); // on only once allowed
                         switch.set(false);
                         if let Some(c) = cw.upgrade() {
-                            show_consent(&c);
+                            show_consent(&c, dark_now(&s));
                         }
                     }
                 }
@@ -1007,7 +1148,7 @@ mod app {
                     (Err(e), _) | (_, Err(e)) => e,
                     _ => "Saved. The brain restarts with the new settings.".into(),
                 };
-                w.set_key_status(note.into());
+                w.set_save_status(note.into());
                 start(s.clone());
             });
         }
@@ -1133,6 +1274,16 @@ mod app {
                             if !lock(&live_switch).allows_talk() || talking.borrow().is_some() {
                                 continue; // Live already listens
                             }
+                            // Voice off: nothing could turn the words into a request.
+                            if let Some(why) = voice::talk_blocked(&settings.borrow().stt) {
+                                if let Some(p) = pw.upgrade() {
+                                    p.set_message(why.into());
+                                    if !p.window().is_visible() {
+                                        show_popover(&p, dark_now(&settings.borrow()));
+                                    }
+                                }
+                                continue;
+                            }
                             match listen(&cmds, &settings.borrow().mic_device, true) {
                                 Ok(l) => {
                                     *talking.borrow_mut() = Some(l);
@@ -1172,7 +1323,7 @@ mod app {
                         "toggle" if p.window().is_visible() => {
                             let _ = p.hide();
                         }
-                        "toggle" | "open" => show_popover(&p),
+                        "toggle" | "open" => show_popover(&p, dark_now(&settings.borrow())),
                         "settings" => p.invoke_open_settings(),
                         "history" => panels.show_history(),
                         "quit" => {
@@ -1198,7 +1349,7 @@ mod app {
                             w.set_seconds(s.remaining_s.ceil() as i32);
                             w.set_fraction((s.remaining_s / s.total_s.max(0.001)) as f32);
                             if !w.window().is_visible() {
-                                show_pill(&w);
+                                show_pill(&w, dark_now(&settings.borrow()));
                             }
                         }
                         None if w.window().is_visible() => {
@@ -1227,8 +1378,14 @@ mod app {
                 w.set_confirm_leave(false);
                 detect_agents(&w, &found);
                 sync_onboarding(&w, &flow.borrow(), keys.as_ref(), &s);
-                w.global::<Theme>().set_dark(system::dark());
+                let dark = dark_now(&s);
+                w.global::<Theme>().set_dark(dark);
+                let shown = w.window().is_visible();
                 let _ = w.show();
+                if !shown {
+                    fit(w.window(), 600.0, 660.0);
+                }
+                system::title_bar("Set up SkyNet", dark);
                 system::to_front("Set up SkyNet");
             })
         };
@@ -1256,7 +1413,7 @@ mod app {
                         if let Err(e) = done {
                             p.set_message(e.into());
                         }
-                        show_popover(&p);
+                        show_popover(&p, dark_now(&s));
                     }
                     return;
                 }
@@ -1322,9 +1479,10 @@ mod app {
                     }
                     Leave::Close => {
                         let _ = w.hide();
+                        let dark = dark_now(&s);
                         start(s); // a no-op when the brain already runs these settings
                         if let Some(p) = pw.upgrade() {
-                            show_popover(&p);
+                            show_popover(&p, dark);
                         }
                     }
                 }
@@ -1446,12 +1604,69 @@ mod app {
                 open();
             });
         }
+        // Settings > Appearance, live: every window takes the new look at
+        // once. With System, a change in Windows shows within two seconds
+        // (and each window checks again when it is shown).
+        let apply_theme = {
+            let (pw, pillw, sw, ow, cw) =
+                (popover.as_weak(), pill_win.as_weak(), settings_win.as_weak(), onboard.as_weak(), consent_win.as_weak());
+            let panels = panels.clone();
+            Rc::new(move |dark: bool| {
+                if let Some(w) = pw.upgrade() {
+                    w.global::<Theme>().set_dark(dark);
+                }
+                if let Some(w) = pillw.upgrade() {
+                    w.global::<Theme>().set_dark(dark);
+                }
+                if let Some(w) = sw.upgrade() {
+                    w.global::<Theme>().set_dark(dark);
+                }
+                if let Some(w) = ow.upgrade() {
+                    w.global::<Theme>().set_dark(dark);
+                }
+                if let Some(w) = cw.upgrade() {
+                    w.global::<Theme>().set_dark(dark);
+                }
+                panels.set_dark(dark);
+                for title in TITLES {
+                    system::title_bar(title, dark);
+                }
+            })
+        };
+        {
+            let (settings, path, apply, sw) = (settings.clone(), settings_path.clone(), apply_theme.clone(), settings_win.as_weak());
+            settings_win.on_theme_changed(move |i| {
+                let (saved, dark) = {
+                    let mut s = settings.borrow_mut();
+                    s.theme = THEMES.get(i.max(0) as usize).copied().unwrap_or("system").to_string();
+                    (s.save(&path), dark_now(&s))
+                };
+                apply(dark);
+                if let (Err(e), Some(w)) = (saved, sw.upgrade()) {
+                    w.set_save_status(e.into());
+                }
+            });
+        }
+        let theme_timer = slint::Timer::default();
+        {
+            let (settings, apply) = (settings.clone(), apply_theme.clone());
+            let last = std::cell::Cell::new(dark_now(&settings.borrow()));
+            theme_timer.start(slint::TimerMode::Repeated, Duration::from_secs(2), move || {
+                let Ok(s) = settings.try_borrow() else { return };
+                let dark = dark_now(&s);
+                drop(s);
+                if dark != last.replace(dark) {
+                    apply(dark);
+                }
+            });
+        }
+        apply_theme(dark_now(&settings.borrow()));
         if onboarding::needed(&settings.borrow()) {
             open_onboarding();
         } else {
             start(settings.borrow().clone());
             if !tray_only {
-                show_popover(&popover);
+                show_popover(&popover, dark_now(&settings.borrow()));
             }
         }
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;

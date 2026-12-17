@@ -191,7 +191,11 @@ pub struct Hooks {
     pub copy: Box<dyn Fn(&str) -> Result<(), String>>,
     /// Brings this app's window with that title to the front.
     pub to_front: Box<dyn Fn(&str)>,
+    /// Dark windows now (Settings > Appearance, or Windows with System).
     pub dark: Box<dyn Fn() -> bool>,
+    /// Sizes a window just shown to the screen (logical width and height
+    /// wanted) and gives its title bar the theme.
+    pub place: Box<dyn Fn(&slint::Window, &str, f32, f32, bool)>,
     /// SkyNet's own executables, never offered for notes.
     pub own: Vec<String>,
 }
@@ -257,18 +261,34 @@ impl Panels {
     pub fn show_history(&self) {
         self.view.borrow_mut().drawn.0 = u64::MAX;
         self.fill_history();
-        self.history.global::<Theme>().set_dark((self.hooks.dark)());
+        let dark = (self.hooks.dark)();
+        self.history.global::<Theme>().set_dark(dark);
+        let shown = self.history.window().is_visible();
         let _ = self.history.show();
+        if !shown {
+            (self.hooks.place)(self.history.window(), HISTORY_TITLE, 780.0, 520.0, dark);
+        }
         (self.hooks.to_front)(HISTORY_TITLE);
     }
 
     pub fn show_memory(&self) {
         self.fill_memory();
         fill_notes(&self.memory, &lock(&self.notes));
-        self.memory.global::<Theme>().set_dark((self.hooks.dark)());
+        let dark = (self.hooks.dark)();
+        self.memory.global::<Theme>().set_dark(dark);
+        let shown = self.memory.window().is_visible();
         let _ = self.memory.show();
+        if !shown {
+            (self.hooks.place)(self.memory.window(), MEMORY_TITLE, 560.0, 640.0, dark);
+        }
         (self.hooks.to_front)(MEMORY_TITLE);
         self.run_notes(vec![], true);
+    }
+
+    /// Settings > Appearance changed (or Windows did, with System).
+    pub fn set_dark(&self, dark: bool) {
+        self.history.global::<Theme>().set_dark(dark);
+        self.memory.global::<Theme>().set_dark(dark);
     }
 
     fn fill_history(&self) {
@@ -505,6 +525,23 @@ impl Panels {
                 };
                 if let Some(r) = target {
                     p.run_notes(vec![notes::remove_args(&r.app)], false);
+                }
+            });
+        }
+        // Esc closes either window.
+        {
+            let me = me.clone();
+            self.history.on_close(move || {
+                if let Some(p) = me() {
+                    let _ = p.history.hide();
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_close(move || {
+                if let Some(p) = me() {
+                    let _ = p.memory.hide();
                 }
             });
         }
