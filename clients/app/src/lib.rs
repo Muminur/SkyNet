@@ -12,6 +12,7 @@ pub mod accounts;
 pub mod confirm_text;
 pub mod disclosure;
 pub mod drive;
+pub mod forget;
 pub mod history;
 pub mod hotkey;
 pub mod icon;

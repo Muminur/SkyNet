@@ -871,6 +871,21 @@ mod app {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             return login::remove(&login::Registry, &exe);
         }
+        if args.iter().any(|a| a == skynet_app::forget::FLAG) {
+            // The uninstaller, "Remove my data" ticked: no window, no brain.
+            use skynet_app::paths;
+            // Only with the real folders known (paths' fallbacks point into ~\.skynet).
+            let known = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
+            let (Some(home), Some(_), Some(_)) = (known("USERPROFILE"), known("APPDATA"), known("LOCALAPPDATA")) else {
+                return Err("USERPROFILE, APPDATA or LOCALAPPDATA is not set: nothing removed".into());
+            };
+            let brain_home = std::path::PathBuf::from(home).join(".skynet");
+            let mut failed = skynet_app::forget::remove_files(&paths::data_dir(), &paths::local_dir(), &brain_home);
+            if let Err(e) = skynet_app::secrets::CredentialStore.delete_all() {
+                failed.push(e);
+            }
+            return if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) };
+        }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
             use skynet_client_core::draw::{Companion, Overlay, Scene, parse};

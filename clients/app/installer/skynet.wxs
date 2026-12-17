@@ -145,8 +145,23 @@
         Execute="deferred"
         Impersonate="yes"
         Return="ignore" />
+    <!--
+      "Remove my data" (SkyNet-Setup.exe's uninstall page passes
+      REMOVEUSERDATA=1; so can msiexec /x ... REMOVEUSERDATA=1): on a real
+      uninstall only, skynet.exe removes this user's SkyNet settings,
+      history, logs and saved keys (forget.rs). Never by default, never on
+      an upgrade; a failure never blocks the uninstall.
+    -->
+    <CustomAction
+        Id="RemoveUserData"
+        FileRef="SkyNetExe"
+        ExeCommand="--remove-user-data"
+        Execute="deferred"
+        Impersonate="yes"
+        Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="RemoveLoginItem" Before="RemoveFiles" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="RemoveUserData" After="RemoveLoginItem" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEUSERDATA="1"' />
     </InstallExecuteSequence>
   </Package>
 </Wix>
