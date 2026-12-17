@@ -328,7 +328,8 @@ mod app {
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == login::REMOVE_FLAG) {
             // The uninstaller: no window, no brain, no settings read.
-            return login::remove(&login::Registry);
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            return login::remove(&login::Registry, &exe);
         }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
