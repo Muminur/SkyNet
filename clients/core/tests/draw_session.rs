@@ -110,3 +110,33 @@ fn without_an_overlay_nothing_changes() {
     let create = next_text(&mut brain, "session.create");
     assert!(!create["capabilities"].as_array().unwrap().contains(&json!("draw")));
 }
+
+#[test]
+fn voice_in_and_out() {
+    use skynet_client_core::media::{self, MediaKind};
+    let (client_end, mut brain) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), client_end, backends);
+    say(&mut brain, "session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    c.start(Duration::from_secs(1)).unwrap();
+    next_text(&mut brain, "session.create");
+    c.send_audio(&[1, 0, 2, 0, 3]).unwrap();
+    match brain.recv(T).unwrap().unwrap() {
+        Incoming::Binary(b) => {
+            let (kind, _, seq, pcm) = media::decode(&b).unwrap();
+            assert_eq!((kind, seq, pcm), (MediaKind::AudioIn, 1, &[1u8, 0, 2, 0][..]), "whole samples only");
+        }
+        other => panic!("{other:?}"),
+    }
+    c.audio_end().unwrap();
+    next_text(&mut brain, "input.audio.end");
+    c.live_start(None, true).unwrap();
+    assert_eq!(next_text(&mut brain, "live.start"), json!({"speak": true}));
+    // The brain's voice and its live events reach the app.
+    brain.send_binary(media::encode(MediaKind::VoiceOut, 1.0, 1, &[9, 9])).unwrap();
+    c.pump(T).unwrap();
+    assert_eq!(c.voice.pop_front().unwrap(), vec![9, 9]);
+    say(&mut brain, "live.transcript", json!({"role": "user", "text": "hi", "final": true}));
+    c.pump(T).unwrap();
+    assert_eq!(c.events.pop_front().unwrap(), ("live.transcript".into(), json!({"role": "user", "text": "hi", "final": true})));
+}

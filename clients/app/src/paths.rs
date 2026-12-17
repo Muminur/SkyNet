@@ -1,5 +1,6 @@
 //! Where the app keeps its files: settings in `%APPDATA%\SkyNet`, logs in
-//! `%LOCALAPPDATA%\SkyNet\Logs` (the home folder's `.skynet` off Windows).
+//! `%LOCALAPPDATA%\SkyNet\Logs`, History, Memory and update downloads in
+//! `%LOCALAPPDATA%\SkyNet` (the home folder's `.skynet` off Windows).
 
 use std::path::PathBuf;
 
@@ -23,8 +24,32 @@ pub fn logs_dir() -> PathBuf {
     }
 }
 
+/// `%LOCALAPPDATA%\SkyNet\Updates`: a downloaded, verified MSI.
+pub fn updates_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("SkyNet").join("Updates"),
+        _ => home().join(".skynet").join("updates"),
+    }
+}
+
 pub fn settings_file() -> PathBuf {
     data_dir().join("settings.json")
+}
+
+/// `%LOCALAPPDATA%\SkyNet`: what stays on this PC (History, Memory).
+pub fn local_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("SkyNet"),
+        _ => home().join(".skynet"),
+    }
+}
+
+pub fn history_file() -> PathBuf {
+    local_dir().join("history.json")
+}
+
+pub fn memory_file() -> PathBuf {
+    local_dir().join("memory.json")
 }
 
 /// Write `text` through a temporary file in the same folder, so a crash
