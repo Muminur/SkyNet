@@ -223,11 +223,22 @@ impl Launch for Spawn {
     }
 }
 
-/// What this build trusts: the shipped keys. It has no Ed25519 verifier
-/// yet (none in the locked dependencies, and CNG has no EdDSA), so it
-/// verifies nothing and asks nothing.
+/// Ed25519 by ed25519-dalek (strict verification, as the Mac's CryptoKit
+/// and Python's cryptography do).
+struct Dalek;
+
+impl update::Ed25519 for Dalek {
+    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else { return false };
+        key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(signature)).is_ok()
+    }
+}
+
+/// What this build trusts: the shipped keys, checked with Ed25519. With no
+/// key shipped yet (`update_keys.json` is empty) it still verifies nothing
+/// and offers nothing.
 pub fn shipped_trust() -> Trust {
-    Trust { keys: update::parse_keys(update::KEYS_JSON).unwrap_or_default(), ed25519: None }
+    Trust { keys: update::parse_keys(update::KEYS_JSON).unwrap_or_default(), ed25519: Some(Box::new(Dalek)) }
 }
 
 fn now() -> u64 {
@@ -402,7 +413,32 @@ mod tests {
     }
 
     #[test]
-    fn this_build_verifies_nothing_so_asks_nothing() {
-        assert!(shipped_trust().unverifiable().is_some());
+    fn with_no_key_shipped_this_build_asks_nothing() {
+        let t = shipped_trust();
+        assert!(t.ed25519.is_some());
+        assert_eq!(t.unverifiable(), Some(update::NO_KEY), "update_keys.json has no key yet");
+    }
+
+    fn bytes<const N: usize>(hex: &str) -> [u8; N] {
+        let mut b = [0u8; N];
+        for (i, out) in b.iter_mut().enumerate() {
+            *out = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        b
+    }
+
+    #[test]
+    fn ed25519_against_rfc_8032() {
+        // RFC 8032, 7.1, TEST 1 (the empty message).
+        let key = bytes::<32>("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let sig = bytes::<64>(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        );
+        assert!(update::Ed25519::verify(&Dalek, &key, b"", &sig));
+        assert!(!update::Ed25519::verify(&Dalek, &key, b"x", &sig), "another message");
+        let mut bad = sig;
+        bad[0] ^= 1;
+        assert!(!update::Ed25519::verify(&Dalek, &key, b"", &bad), "a changed signature");
+        assert!(!update::Ed25519::verify(&Dalek, &[0xff; 32], b"", &sig), "not a key");
     }
 }
