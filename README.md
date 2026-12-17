@@ -106,7 +106,7 @@ SkyNet is moving to **one native Rust codebase** on Windows: no Python runtime t
 | Windows client: Windows.Graphics.Capture, UI Automation, background messages, `SendInput`, low-level hooks | ✅ In the repo, preview ([`clients/windows`](clients/windows/README.md)) |
 | Linux client: X11 and Wayland | ✅ In the repo, preview ([`clients/linux`](clients/README.md)) |
 | Safety gate and command-line parser in Rust, checked case by case against the reference rules | ✅ In the repo ([`clients/brain`](clients/brain)) |
-| Full brain in Rust: models, memory, speech, Live mode, MCP | 🚧 In progress |
+| Full brain in Rust (`skynet-brain`): planner and providers, memory and routines, speech to text, Live mode, MCP server and CLI, checked against the Python brain | ✅ In the repo ([`clients/brain/server`](clients/brain/server/README.md)) |
 | Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 Built and unit-tested ([`clients/app`](clients/app/README.md)); first runs on a real desktop next |
 | Companion overlay and drawing, voice and Live in the app, Drive mode with consent | 🗓️ Planned |
 | Signed installer | 🗓️ Planned |
@@ -622,7 +622,8 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 - [x] Rename to SkyNet, with a clean MIT codebase
 - [x] Windows and Linux clients in Rust (preview)
 - [x] Safety gate and command parser in Rust
-- [ ] Full brain in Rust: one native binary, no Python on Windows
+- [x] Full brain in Rust (`skynet-brain`), checked against the Python brain
+- [ ] One native binary on Windows: the installer ships the Rust brain, no Python
 - [ ] Native Windows tray app: popover, onboarding, settings, confirm prompt
 - [ ] Companion overlay, drawing, voice and Live mode in the Windows app
 - [ ] Drive mode on Windows with a consent flow
