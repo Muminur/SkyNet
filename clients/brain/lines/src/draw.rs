@@ -1,7 +1,7 @@
 //! Draw lines: shapes, ink and the answer card on the client's overlay.
-//! Port of the parser half of `skynet/draw.py` (parse, format_line,
-//! to_frame, asks_for_secret, strip_links); the draw budget comes with the
-//! session (phase 6).
+//! Port of `skynet/draw.py`: the parser (parse, format_line, to_frame,
+//! asks_for_secret, strip_links), the draw budget, `is_legacy` and the
+//! `draw.event` feedback lines. The planner sends the lines (`planner.rs`).
 
 use std::sync::OnceLock;
 
@@ -694,6 +694,57 @@ pub fn to_frame(cmd: Command, width: i64, height: i64) -> Parsed {
     out.source = Some(cmd.source.clone().unwrap_or_else(|| cmd.raw.clone()));
     out.raw = format_line(&out);
     Parsed::Command(out)
+}
+
+/// `is_legacy`: the four v1 ink lines with nothing new on them
+/// (`LEGACY_KEYS`). Every client draws these, `draw` capability or not.
+pub fn is_legacy(verb: &str, args: &Map<String, Value>) -> bool {
+    let keys: &[&str] = match verb {
+        "circle" => &["x", "y", "r"],
+        "arrow" => &["x1", "y1", "x2", "y2"],
+        "highlight" => &["x", "y", "w", "h"],
+        "clear" => &[],
+        _ => return false,
+    };
+    args.keys().all(|k| keys.contains(&k.as_str()))
+}
+
+/// `text_of`: the words a draw line shows (labels, cards, answers), for
+/// history and logs.
+pub fn text_of(args: &Map<String, Value>) -> String {
+    ["text", "label"]
+        .iter()
+        .filter_map(|k| args.get(*k).and_then(Value::as_str))
+        .find(|t| !t.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// What the client reports back (`draw.event`).
+pub const EVENT_KINDS: &[&str] = &["cleared", "dismissed", "moved", "paused", "resumed"];
+
+/// A drawing's name (`@id`): 1-24 letters, digits, - or _.
+pub fn valid_id(name: &str) -> bool {
+    res().id.is_full(name)
+}
+
+/// `feedback_line`: one planner feedback line for a `draw.event` from the
+/// client.
+pub fn feedback_line(kind: &str, ids: &[String], by: &str) -> String {
+    let names = ids.iter().map(|i| format!("@{i}")).collect::<Vec<_>>().join(", ");
+    let names = if names.is_empty() { "a drawing".to_string() } else { names };
+    match kind {
+        "cleared" if by == "user" => "The user cleared your drawings. Do not draw them again unless asked.".into(),
+        "cleared" => "Your drawings were cleared.".into(),
+        "dismissed" if by == "client" => format!("The client removed {names}."),
+        "dismissed" => format!("The user dismissed {names}. Do not draw it again unless asked."),
+        "moved" => format!("{names} moved with its window or element: the screen changed, look again before clicking."),
+        "paused" => {
+            "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.".into()
+        }
+        "resumed" => "Drawing is back on.".into(),
+        other => format!("drawing event {other}"),
+    }
 }
 
 /// `DrawBudget`: what the brain lets a model draw before any line reaches
