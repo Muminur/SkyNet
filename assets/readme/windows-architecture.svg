@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" role="img" aria-labelledby="t d">
+  <title id="t">SkyNet on Windows: the architecture</title>
+  <desc id="d">skynet.exe is the tray app: popover, settings, first-run setup, history, memory and app notes, the confirm pill, the drawing overlay, the Ctrl+Space hotkey, microphone and speaker, screen capture, and UI Automation or SendInput to act. It talks to skynet-brain.exe over a loopback WebSocket. The brain holds the planner and model providers, the decision model, the safety gate, memory and app notes, on-device speech, Live mode, the MCP server and the command line. Only the brain talks to the model provider you pick, over HTTPS. API keys live in Windows Credential Manager and are handed only to the brain. Both programs come in one per-user MSI with no admin rights and no Python.</desc>
+  <style>
+    text { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif; }
+    .h { font-size: 18px; font-weight: 700; }
+    .sub { font-size: 12.5px; }
+    .c { font-size: 13px; }
+    .wire { fill: none; stroke: #8b949e; stroke-width: 2.2; }
+    .dash { fill: none; stroke: #8b949e; stroke-width: 2; stroke-dasharray: 6 5; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8b949e"/>
+    </marker>
+  </defs>
+
+  <!-- skynet.exe -->
+  <rect x="20" y="20" width="350" height="420" rx="18" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+  <text x="195" y="52" text-anchor="middle" class="h" fill="#7c2d12">skynet.exe · the tray app</text>
+  <text x="195" y="72" text-anchor="middle" class="sub" fill="#9a3412">Rust + Slint · 6.6 MB</text>
+  <g class="c">
+    <rect x="38" y="88" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="114" y="111" text-anchor="middle" fill="#1f2937">Popover and tasks</text>
+    <rect x="200" y="88" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="276" y="111" text-anchor="middle" fill="#1f2937">Settings</text>
+    <rect x="38" y="132" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="114" y="155" text-anchor="middle" fill="#1f2937">First-run setup</text>
+    <rect x="200" y="132" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="276" y="155" text-anchor="middle" fill="#1f2937">History and replay</text>
+    <rect x="38" y="176" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="114" y="199" text-anchor="middle" fill="#1f2937">Memory, app notes</text>
+    <rect x="200" y="176" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="276" y="199" text-anchor="middle" fill="#1f2937">Confirm pill</text>
+    <rect x="38" y="220" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="114" y="243" text-anchor="middle" fill="#1f2937">Drawing overlay</text>
+    <rect x="200" y="220" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="276" y="243" text-anchor="middle" fill="#1f2937">Ctrl+Space hotkey</text>
+    <rect x="38" y="264" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="114" y="287" text-anchor="middle" fill="#1f2937">Microphone, speaker</text>
+    <rect x="200" y="264" width="152" height="36" rx="8" fill="#ffffff" stroke="#fed7aa"/><text x="276" y="287" text-anchor="middle" fill="#1f2937">Esc-twice watch</text>
+  </g>
+  <rect x="38" y="316" width="314" height="108" rx="10" fill="#ffedd5"/>
+  <text x="195" y="338" text-anchor="middle" class="c" font-weight="700" fill="#7c2d12">Sees and acts through Windows itself</text>
+  <text x="195" y="360" text-anchor="middle" class="c" fill="#7c2d12">Windows.Graphics.Capture for frames</text>
+  <text x="195" y="380" text-anchor="middle" class="c" fill="#7c2d12">UI Automation and posted messages</text>
+  <text x="195" y="400" text-anchor="middle" class="c" fill="#7c2d12">SendInput (Drive) · Direct2D overlay</text>
+
+  <!-- WebSocket -->
+  <path class="wire" d="M374 200 L466 200" marker-start="url(#a)" marker-end="url(#a)"/>
+  <rect x="380" y="150" width="80" height="40" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="420" y="166" text-anchor="middle" class="sub" font-weight="700" fill="#374151">WebSocket</text>
+  <text x="420" y="182" text-anchor="middle" class="sub" fill="#374151">127.0.0.1</text>
+  <text x="420" y="226" text-anchor="middle" class="sub" fill="#8b949e">frames, voice</text>
+  <text x="420" y="242" text-anchor="middle" class="sub" fill="#8b949e">commands</text>
+
+  <!-- skynet-brain.exe -->
+  <rect x="470" y="20" width="310" height="420" rx="18" fill="#1e293b" stroke="#475569" stroke-width="1.5"/>
+  <text x="625" y="52" text-anchor="middle" class="h" fill="#ffffff">skynet-brain.exe</text>
+  <text x="625" y="72" text-anchor="middle" class="sub" fill="#cbd5e1">Rust · 6.5 MB · started by the app</text>
+  <g class="c">
+    <rect x="488" y="88" width="274" height="36" rx="8" fill="#334155"/><text x="625" y="111" text-anchor="middle" fill="#ffffff">Planner and model providers</text>
+    <rect x="488" y="132" width="274" height="36" rx="8" fill="#c2410c"/><text x="625" y="155" text-anchor="middle" font-weight="700" fill="#ffffff">Safety gate and decision model</text>
+    <rect x="488" y="176" width="133" height="36" rx="8" fill="#334155"/><text x="554" y="199" text-anchor="middle" fill="#ffffff">Memory, notes</text>
+    <rect x="629" y="176" width="133" height="36" rx="8" fill="#334155"/><text x="695" y="199" text-anchor="middle" fill="#ffffff">Instant commands</text>
+    <rect x="488" y="220" width="274" height="36" rx="8" fill="#334155"/><text x="625" y="243" text-anchor="middle" fill="#ffffff">On-device speech (Parakeet, Whisper)</text>
+    <rect x="488" y="264" width="274" height="36" rx="8" fill="#334155"/><text x="625" y="287" text-anchor="middle" fill="#ffffff">Live: Gemini Live, OpenAI Realtime</text>
+    <rect x="488" y="308" width="133" height="36" rx="8" fill="#334155"/><text x="554" y="331" text-anchor="middle" fill="#ffffff">MCP server</text>
+    <rect x="629" y="308" width="133" height="36" rx="8" fill="#334155"/><text x="695" y="331" text-anchor="middle" fill="#ffffff">CLI, run logs</text>
+  </g>
+  <text x="625" y="374" text-anchor="middle" class="sub" fill="#cbd5e1">The only part that talks to a model.</text>
+  <text x="625" y="394" text-anchor="middle" class="sub" fill="#cbd5e1">Listens on loopback only.</text>
+  <text x="625" y="414" text-anchor="middle" class="sub" fill="#cbd5e1">Dies with the app (Job Object).</text>
+
+  <!-- Providers -->
+  <rect x="830" y="20" width="150" height="250" rx="16" fill="#f3e8ff" stroke="#d8b4fe" stroke-width="1.5"/>
+  <text x="905" y="50" text-anchor="middle" class="h" fill="#581c87">Your model</text>
+  <g class="c" fill="#581c87" text-anchor="middle">
+    <text x="905" y="78">Anthropic (Claude)</text>
+    <text x="905" y="100">OpenAI</text>
+    <text x="905" y="122">Google Gemini</text>
+    <text x="905" y="144">OpenRouter</text>
+    <text x="905" y="166">DeepSeek</text>
+    <text x="905" y="188">Ollama, LM Studio,</text>
+    <text x="905" y="206">vLLM (local)</text>
+    <text x="905" y="228">ChatGPT plan</text>
+    <text x="905" y="246">via Codex CLI</text>
+  </g>
+  <path class="wire" d="M784 110 L826 110" marker-end="url(#a)"/>
+  <text x="805" y="96" text-anchor="middle" class="sub" fill="#8b949e">HTTPS</text>
+
+  <!-- Other agents -->
+  <rect x="830" y="300" width="150" height="140" rx="16" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1.5"/>
+  <text x="905" y="330" text-anchor="middle" class="h" fill="#075985">Other agents</text>
+  <g class="c" fill="#075985" text-anchor="middle">
+    <text x="905" y="358">Claude Code</text>
+    <text x="905" y="380">Codex</text>
+    <text x="905" y="402">Cursor</text>
+    <text x="905" y="424">stdio or HTTP</text>
+  </g>
+  <path class="wire" d="M826 326 L766 326" marker-end="url(#a)"/>
+
+  <!-- Credential Manager -->
+  <rect x="20" y="470" width="350" height="56" rx="14" fill="#dcfce7" stroke="#86efac" stroke-width="1.5"/>
+  <text x="195" y="494" text-anchor="middle" class="c" font-weight="700" fill="#14532d">Windows Credential Manager</text>
+  <text x="195" y="513" text-anchor="middle" class="sub" fill="#166534">API keys live here, never in a file</text>
+  <path class="dash" d="M370 498 L625 498 L625 444" marker-end="url(#a)"/>
+  <rect x="420" y="484" width="160" height="26" rx="13" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="500" y="502" text-anchor="middle" class="sub" fill="#374151">only to the brain, at start</text>
+
+  <!-- MSI -->
+  <rect x="20" y="546" width="960" height="44" rx="22" fill="#0f172a" stroke="#475569"/>
+  <text x="500" y="573" text-anchor="middle" class="c" fill="#ffffff"><tspan font-weight="700">One per-user MSI</tspan> · both programs side by side · no admin rights · no Python · Windows 10 and 11, x64</text>
+</svg>
