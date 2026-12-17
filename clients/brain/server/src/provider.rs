@@ -5,8 +5,10 @@
 //! Ported: OpenAI Responses (`openai:`), Anthropic Messages (`anthropic:`,
 //! `claude:`), Gemini (`gemini:`, `google:`), OpenRouter, DeepSeek and
 //! OpenAI-compatible Chat Completions (`openai-compatible:`, `ollama:`,
-//! `lmstudio:`, `vllm:`), and the scripted `fake:` planner. Not yet: Vercel
-//! AI Gateway, ChatGPT/Codex, the realtime and live providers.
+//! `lmstudio:`, `vllm:`), Vercel AI Gateway (`vercel:`), the ChatGPT plan
+//! through the user's Codex CLI (`chatgpt:`, `codex:`, in `chatgpt.rs`) and
+//! the scripted `fake:` planner. The realtime and live providers are in
+//! `live_backends.rs`.
 //!
 //! An adapter yields text as it arrives; the planner parses complete lines
 //! out of it while the model is still writing.
@@ -20,6 +22,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, is_loopback, parse_url, split_spec};
 use crate::http::{self, Sse, base64};
 use crate::prompt::{NORM1000, PIXELS};
+use crate::pyjson::{PyValue, float_repr, loads};
 use crate::redact::{redact, redact_provider_text, safe_error_text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +334,7 @@ impl Provider for OpenAIResponses {
 // ------------------------------------------------------------------ OpenAI-compatible
 
 pub const OLLAMA_PORT: u16 = 11434;
+pub const VERCEL_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
 
 /// `build_payload` of the Chat Completions adapters.
 pub fn chat_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32) -> Value {
@@ -377,6 +381,9 @@ pub enum Flavor {
     Compatible,
     OpenRouter,
     DeepSeek,
+    /// Vercel AI Gateway (`providers/vercel.py`): one key, many labs' models;
+    /// a streamed tool call comes back as one command line.
+    Vercel,
 }
 
 pub struct ChatCompletions {
@@ -396,6 +403,7 @@ impl ChatCompletions {
         let missing = match self.flavor {
             Flavor::OpenRouter => Some("no OpenRouter API key (set OPENROUTER_API_KEY)"),
             Flavor::DeepSeek => Some("no DeepSeek API key (set DEEPSEEK_API_KEY)"),
+            Flavor::Vercel => Some("no Vercel AI Gateway key (set AI_GATEWAY_API_KEY)"),
             Flavor::Compatible => None,
         };
         if let Some(m) = missing
@@ -429,7 +437,7 @@ impl ChatCompletions {
                 p["usage"] = json!({"include": true});
             }
             Flavor::DeepSeek => p["thinking"] = json!({"type": "disabled"}),
-            Flavor::Compatible => {}
+            Flavor::Compatible | Flavor::Vercel => {}
         }
         p
     }
@@ -440,6 +448,8 @@ struct ChatStream {
     vendor: String,
     queue: std::collections::VecDeque<String>,
     done: bool,
+    /// Vercel: streamed tool calls by index, (name, arguments).
+    calls: Option<std::collections::BTreeMap<i64, (String, String)>>,
 }
 
 impl Iterator for ChatStream {
@@ -456,6 +466,12 @@ impl Iterator for ChatStream {
             let ev = match self.sse.next() {
                 None => {
                     self.done = true;
+                    // Each tool call, once complete, as one command line.
+                    for (_, (name, args)) in self.calls.take().unwrap_or_default() {
+                        if !name.is_empty() {
+                            self.queue.push_back(format!("\n{}\n", tool_call_line(&name, &args, &[])));
+                        }
+                    }
                     continue;
                 }
                 Some(Err(e)) => {
@@ -480,9 +496,106 @@ impl Iterator for ChatStream {
                 {
                     self.queue.push_back(t.to_string());
                 }
+                let Some(calls) = self.calls.as_mut() else { continue };
+                let deltas = choice.get("delta").and_then(|d| d.get("tool_calls")).and_then(Value::as_array);
+                for tc in deltas.into_iter().flatten() {
+                    let n = calls.len() as i64;
+                    let index = match tc.get("index") {
+                        Some(Value::Number(i)) => i.as_i64().or_else(|| i.as_f64().map(|f| f as i64)).unwrap_or(n),
+                        Some(Value::String(i)) => i.trim().parse().unwrap_or(n),
+                        _ => n,
+                    };
+                    let slot = calls.entry(index).or_default();
+                    let f = tc.get("function");
+                    slot.0.push_str(f.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or_default());
+                    slot.1.push_str(f.and_then(|f| f.get("arguments")).and_then(Value::as_str).unwrap_or_default());
+                }
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ Vercel tool calls
+
+/// Tool arguments that already hold a whole command line.
+const LINE_ARGS: &[&str] = &["line", "command"];
+
+/// Python's `str()` of a value `json.loads` read.
+fn py_str(v: &PyValue) -> String {
+    match v {
+        PyValue::Str(s) => s.clone(),
+        other => py_repr(other),
+    }
+}
+
+fn py_repr(v: &PyValue) -> String {
+    match v {
+        PyValue::Null => "None".into(),
+        PyValue::Bool(b) => (if *b { "True" } else { "False" }).into(),
+        PyValue::Int(i) => i.clone(),
+        PyValue::Float(f) if f.is_nan() => "nan".into(),
+        PyValue::Float(f) if f.is_infinite() => (if *f > 0.0 { "inf" } else { "-inf" }).into(),
+        PyValue::Float(f) => float_repr(*f),
+        PyValue::Str(s) => skynet_pycompat::text::repr(s),
+        PyValue::List(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        PyValue::Dict(d) => format!(
+            "{{{}}}",
+            d.iter()
+                .map(|(k, v)| format!("{}: {}", skynet_pycompat::text::repr(k), py_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// `_arg`: numbers bare, booleans as true/false, anything else quoted.
+fn tool_arg(v: &PyValue) -> String {
+    match v {
+        PyValue::Bool(b) => (if *b { "true" } else { "false" }).into(),
+        PyValue::Float(f) if *f == 0.0 => "0".into(),
+        PyValue::Float(f) if f.is_finite() && f.fract() == 0.0 => format!("{f:.0}"),
+        PyValue::Int(_) | PyValue::Float(_) => py_str(v),
+        other => skynet_lines::commands::quote(&py_str(other)),
+    }
+}
+
+/// `tool_call_line`: one command line for a function call: the verb, then
+/// its arguments in the order the tool declares them (`tools`: each tool's
+/// name and parameter names), then in the order they came (numbers bare,
+/// text quoted). The planner sends no tools, so a model's own call keeps
+/// its argument order.
+pub fn tool_call_line(name: &str, arguments: &str, tools: &[(&str, &[&str])]) -> String {
+    let name = skynet_pycompat::text::strip(name);
+    let args = if skynet_pycompat::text::strip(arguments).is_empty() {
+        vec![]
+    } else {
+        match loads(arguments) {
+            Ok(PyValue::Dict(d)) => d,
+            _ => vec![],
+        }
+    };
+    for key in LINE_ARGS {
+        if args.len() == 1
+            && let Some((_, PyValue::Str(line))) = args.iter().find(|(k, _)| k == key)
+        {
+            return skynet_pycompat::text::strip(line).to_string();
+        }
+    }
+    let mut order: Vec<&str> = tools.iter().find(|(n, _)| *n == name).map(|(_, p)| p.to_vec()).unwrap_or_default();
+    for (k, _) in &args {
+        if !order.contains(&k.as_str()) {
+            order.push(k);
+        }
+    }
+    let mut parts = vec![name.to_string()];
+    for k in order {
+        if let Some((_, v)) = args.iter().find(|(kk, _)| kk == k)
+            && *v != PyValue::Null
+        {
+            parts.push(tool_arg(v));
+        }
+    }
+    parts.join(" ")
 }
 
 impl Provider for ChatCompletions {
@@ -507,6 +620,7 @@ impl Provider for ChatCompletions {
             vendor: self.vendor.clone(),
             queue: Default::default(),
             done: false,
+            calls: (self.flavor == Flavor::Vercel).then(Default::default),
         }))
     }
 }
@@ -813,6 +927,7 @@ impl ChatCompletions {
         let flavor = match vendor {
             "openrouter" => Flavor::OpenRouter,
             "deepseek" => Flavor::DeepSeek,
+            "vercel" => Flavor::Vercel,
             _ => Flavor::Compatible,
         };
         ChatCompletions {
@@ -858,12 +973,12 @@ impl Gemini {
 /// Vendor aliases the Rust brain has adapters for.
 pub const VENDORS: &[&str] = &[
     "openai", "openai-responses", "anthropic", "claude", "gemini", "google", "openrouter", "deepseek",
-    "openai-compatible", "ollama", "lmstudio", "vllm", "fake",
+    "openai-compatible", "ollama", "lmstudio", "vllm", "vercel", "chatgpt", "codex", "fake",
 ];
 
 /// Python vendors that are not ported yet.
 const LATER: &[&str] = &[
-    "openai-realtime", "realtime", "gemini-live", "gemini-computer-use", "vercel", "chatgpt", "codex",
+    "openai-realtime", "realtime", "gemini-live", "gemini-computer-use",
 ];
 
 /// A planner for `spec`. SKYNET_FAKE_SCRIPT_FILE names a UTF-8 file of
@@ -878,7 +993,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
         known.sort();
         return Err(format!("unknown provider vendor {vendor:?}; known: {}", known.join(", ")));
     }
-    if model.is_empty() && vendor != "fake" {
+    // chatgpt: = Codex's default model.
+    if model.is_empty() && !["fake", "chatgpt", "codex"].contains(&vendor.as_str()) {
         return Err(format!("provider spec {spec:?} needs a model, e.g. {vendor}:<model>"));
     }
     Ok(match vendor.as_str() {
@@ -896,6 +1012,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             p.unreliable_seed = std::env::var("SKYNET_FAKE_UNRELIABLE").ok().and_then(|v| v.trim().parse().ok());
             Box::new(p)
         }
+        "chatgpt" | "codex" => Box::new(crate::chatgpt::ChatGPTProvider::from_config(&model, cfg)),
         "openai" | "openai-responses" => Box::new(OpenAIResponses {
             name: format!("openai:{model}"),
             model,
@@ -935,6 +1052,20 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 reasoning_effort: String::new(),
             })
         }
+        "vercel" => Box::new(ChatCompletions {
+            flavor: Flavor::Vercel,
+            name: format!("vercel:{model}"),
+            space: model_space(&model),
+            key: cfg.api_key("vercel"),
+            base_url: {
+                let u = cfg.base_url("vercel")?;
+                if u.is_empty() { VERCEL_BASE_URL.into() } else { u }
+            },
+            vendor,
+            model,
+            think_off: false,
+            reasoning_effort: String::new(),
+        }),
         _ => {
             // openai-compatible, ollama, lmstudio, vllm
             let key_vendor = if cfg.key_envs.contains_key(&vendor) { vendor.clone() } else { "openai-compatible".into() };
@@ -1006,7 +1137,10 @@ mod tests {
         let cfg = Config::default();
         assert!(get_provider("nope:x", &cfg).is_err());
         assert!(get_provider("openai", &cfg).err().unwrap().contains("needs a model"));
-        assert!(get_provider("vercel:x", &cfg).err().unwrap().contains("not in the SkyNet Rust brain yet"));
+        assert!(get_provider("gemini-live:x", &cfg).err().unwrap().contains("not in the SkyNet Rust brain yet"));
+        assert!(get_provider("vercel:", &cfg).err().unwrap().contains("needs a model"));
+        let v = get_provider("vercel:google/gemini-3.1-flash-lite", &cfg).unwrap();
+        assert_eq!((v.name(), v.coordinate_space()), ("vercel:google/gemini-3.1-flash-lite", NORM1000));
         assert_eq!(get_provider("gemini:models/gemini-2.5-flash", &cfg).unwrap().name(), "gemini:gemini-2.5-flash");
         assert_eq!(get_provider("ollama:qwen3-vl:8b", &cfg).unwrap().coordinate_space(), NORM1000);
         assert_eq!(get_provider("deepseek:deepseek-flash", &cfg).unwrap().coordinate_space(), NORM1000);

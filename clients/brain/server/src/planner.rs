@@ -4,10 +4,9 @@
 //! through the safety gate, send it to the client and wait for the
 //! acknowledgement, until `done`, a stop, or the turn or time limit.
 //!
-//! Not ported yet (later phases): the pointer lane, zoom crops for
-//! `inspect`, `copy`, drawings, the planner prompt itself (`prompt.py`,
-//! with B2's real models), the acting lock, refocusing the target in Drive,
-//! letting go of a held mouse button where it went down, and the run log.
+//! The pointer lane (`point.rs`), `inspect` zooms and the run log are
+//! here. Not ported: `copy`, drawings, letting go of a held mouse button
+//! where it went down (see the README).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -24,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::decider::Decider;
 use crate::frames::Frame;
-use crate::gate::{Gate, Verdict, command_element, element_describe};
+use crate::gate::{AX_FOCUS_FAILED, Gate, Verdict, command_element, element_describe};
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, system_prompt};
@@ -217,6 +216,20 @@ pub struct Brain {
     refused_turn: bool,
     showed: bool,
     inspected: bool,
+    /// Run-log clocks of this turn (`ActionTiming`): the turn, the request
+    /// and first-reply times, and the current line's start and end.
+    turn_no: u32,
+    turn_index: u32,
+    turn_frame_t: f64,
+    request_t: f64,
+    headers_t: Option<f64>,
+    line_marks: (Option<f64>, Option<f64>),
+    timings: Vec<crate::telemetry::ActionTiming>,
+    /// `inspect` zooms for the next turn: the crop and its label.
+    extra_images: Vec<(Image, String)>,
+    /// The pointer lane (`point "..."`): a Private-mode client and a
+    /// configured pointer only.
+    pointer: Option<crate::point::DexterPointer>,
 }
 
 enum TurnError {
@@ -237,7 +250,7 @@ impl Brain {
         decider: Box<dyn Decider>,
         cancel: Arc<AtomicBool>,
     ) -> Brain {
-        let (mode, elements_on, platform, draw, draw_visible) = {
+        let (mode, elements_on, platform, draw, draw_visible, private) = {
             let st = s.lock();
             (
                 st.mode.clone(),
@@ -245,7 +258,17 @@ impl Brain {
                 st.resolved_platform(),
                 st.capabilities.contains("draw"),
                 st.capabilities.contains("draw.visible"),
+                st.private_capture(),
             )
+        };
+        // Frames reach the pointer only from a client bound to its target app.
+        let pointer = if private && mode != "guide" {
+            crate::point::get_pointer(&s.cfg.pointer, &s.cfg)
+                .map_err(|e| eprintln!("skynet-brain: no pointer lane: {e}"))
+                .ok()
+                .flatten()
+        } else {
+            None
         };
         let scripted = provider.as_ref().is_some_and(|p| crate::provider::scripted(p.name()));
         let max_turns = s.cfg.turns_for(&mode);
@@ -255,7 +278,7 @@ impl Brain {
         };
         let prompt = PromptOptions {
             space: space.clone(),
-            pointer: false,
+            pointer: pointer.is_some(),
             elements: false,
             guide: mode == "guide",
             platform,
@@ -298,6 +321,15 @@ impl Brain {
             last_dispatch_t: None,
             last_dispatch_client_t: None,
             changes_at_mutation: 0,
+            turn_no: 0,
+            turn_index: 0,
+            turn_frame_t: 0.0,
+            request_t: 0.0,
+            headers_t: None,
+            line_marks: (None, None),
+            timings: vec![],
+            extra_images: vec![],
+            pointer,
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
@@ -487,8 +519,8 @@ impl Brain {
         if self.guide && !is(v, GUIDE_VERBS) {
             return Some("guide_mode: Guide never acts".into());
         }
-        if v == "point" || skynet_lines::draw::is_any_draw_verb(v) {
-            return Some("drawing and pointing are not in the SkyNet Rust brain yet".into());
+        if skynet_lines::draw::is_any_draw_verb(v) {
+            return Some("drawing is not in the SkyNet Rust brain yet".into());
         }
         if v == "copy" {
             return Some("copy is not in the SkyNet Rust brain yet".into());
@@ -536,6 +568,9 @@ impl Brain {
             });
             return Ok(());
         }
+        if cmd.verb == "point" {
+            return self.point(&cmd, frame);
+        }
         let s = self.s.clone();
         let cmd_id = self.next_cmd_id();
         let mode = s.lock().mode.clone();
@@ -546,7 +581,37 @@ impl Brain {
             None => s.emit(ev::SAFETY_STARTED, json!({"cmd_id": cmd_id})),
         }
         let started = s.now();
+        self.turn_index += 1;
+        let (line_start_t, line_done_t) = std::mem::take(&mut self.line_marks);
+        let mut timing = crate::telemetry::ActionTiming {
+            turn: self.turn_no,
+            index: self.turn_index,
+            command: cmd.raw.clone(),
+            frame_t: Some(if self.turn_no > 0 { self.turn_frame_t } else { frame.t }),
+            request_t: (self.turn_no > 0).then_some(self.request_t),
+            headers_t: self.headers_t,
+            line_start_t: line_start_t.or(Some(started)),
+            line_done_t: line_done_t.or(Some(started)),
+            ..Default::default()
+        };
         let out = self.gate_and_run(&cmd, &cmd_id, frame, plan);
+        timing.dispatched_t = Some(s.now());
+        if let Ok(o) = &out {
+            let verdict = match o.verdict {
+                Some(Action::Deny) => "deny",
+                Some(Action::Confirm) => "confirm",
+                Some(Action::Allow) => "allow",
+                None => "none",
+            };
+            timing.extra.insert("verdict".into(), json!(verdict));
+            if o.skipped {
+                timing.extra.insert("skipped".into(), json!(true));
+            }
+            if let Some(e) = &o.error {
+                timing.extra.insert("error".into(), json!(e));
+            }
+        }
+        self.timings.push(timing);
         if preview.is_some() && s.lock().sent_cmd_id.as_deref() != Some(cmd_id.as_str()) {
             // It showed where it would act but never went out: take the overlay back.
             s.emit(ev::SAFETY_FINISHED, json!({"cmd_id": cmd_id, "withdrawn": true}));
@@ -635,6 +700,7 @@ impl Brain {
         }
         let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         match cmd.verb.as_str() {
+            "inspect" => self.inspect(cmd, frame),
             "say" => self.said.push(text.clone()),
             "done" => self.done_summary = Some(if text.is_empty() { "done".into() } else { text.clone() }),
             _ => {}
@@ -674,6 +740,7 @@ impl Brain {
                 self.decider.as_mut(),
             );
             gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
+            gate.fast_path = s.cfg.risk_fast_path;
             let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
             gate.ordered_verdict(cmd, assessed, &line)
         };
@@ -728,7 +795,68 @@ impl Brain {
             });
         }
         let changes0 = s.lock().ring.changes;
-        let (error, client_t) = self.execute(cmd, cmd_id, frame)?;
+        let (mut error, mut client_t) = self.execute(cmd, cmd_id, frame, verdict.fast)?;
+        if verdict.fast && error.as_deref().is_some_and(|e| e.starts_with(AX_FOCUS_FAILED)) {
+            // The fast path assumed AX focus. The field refused it, and the
+            // client did not fall back to a click or keys at the element's
+            // centre (`ax_only`). Check the line the normal way (the decider,
+            // and the user if it asks), then send it without the flag.
+            let (platform, live, confirmations, held, reported, line) = {
+                let st = s.lock();
+                let reported: Option<Vec<String>> = match st.client_state.get("held") {
+                    None => Some(vec![]),
+                    Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                        Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    }
+                    Some(_) => None,
+                };
+                (
+                    st.resolved_platform(),
+                    st.mode != "dry-run",
+                    st.confirmations,
+                    st.gate_held.clone(),
+                    reported,
+                    st.typed_line.clone(),
+                )
+            };
+            let again = {
+                let mut gate = Gate::new(
+                    &platform,
+                    live,
+                    &s.cfg.risk_check,
+                    confirmations,
+                    s.cfg.risk_threshold,
+                    &held,
+                    reported.as_deref(),
+                    self.decider.as_mut(),
+                );
+                gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
+                gate.allow_fast = false;
+                let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
+                gate.ordered_verdict(cmd, assessed, &line)
+            };
+            verdict = again;
+            if verdict.action == Action::Confirm && live {
+                let ok = self.ask(cmd, cmd_id, &verdict)?;
+                verdict = if ok {
+                    Verdict { action: Action::Allow, reason: format!("{} (confirmed by user)", verdict.reason), ..verdict }
+                } else {
+                    Verdict { action: Action::Deny, reason: format!("{} (not confirmed)", verdict.reason), ..verdict }
+                };
+            }
+            if verdict.action == Action::Deny {
+                (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
+            } else if self.stopping() {
+                self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+                return Ok(Outcome {
+                    verdict: Some(verdict.action),
+                    error: None,
+                    skipped: true,
+                });
+            } else {
+                (error, client_t) = self.execute(cmd, cmd_id, frame, false)?;
+            }
+        }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
             self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
             return Ok(Outcome {
@@ -775,6 +903,91 @@ impl Brain {
         })
     }
 
+    /// `_point`: hand one instruction to the pointer lane; gate and run each
+    /// line it returns. The point line itself is never sent.
+    fn point(&mut self, cmd: &Command, frame: &Frame) -> Result<(), Cancelled> {
+        self.turn_verbs.insert(cmd.verb.clone());
+        let Some(pointer) = self.pointer.take() else {
+            self.confirmed.push(format!("{} (error: no pointer lane)", cmd.raw));
+            self.feedback.push(
+                "point is unavailable here: it needs SKYNET_POINTER and a client with a target app. Use \
+                 click/move/scroll lines instead."
+                    .into(),
+            );
+            self.outcomes.push(Outcome { verdict: Some(Action::Allow), error: Some("no_pointer".into()), skipped: false });
+            return Ok(());
+        };
+        let instruction = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        let s = self.s.clone();
+        let base = frame.clone();
+        let newest = move || s.lock().ring.newest().cloned();
+        let cancel = self.cancel.clone();
+        let session = self.s.clone();
+        let should_stop = move || cancel.load(Ordering::SeqCst) || session.lock().stopping;
+        let mut cancelled = false;
+        let dry_run = self.dry_run;
+        let result = {
+            let mut dispatch = |line: &str| -> bool {
+                if cancelled || self.stopping() {
+                    return false;
+                }
+                let f = self.s.lock().ring.newest().cloned().unwrap_or_else(|| base.clone());
+                let parsed = skynet_lines::parse_line(line, Some(f.width as i64), Some(f.height as i64), 0, None, cfg!(windows));
+                let Some(Parsed::Command(sub)) = parsed else { return false };
+                if sub.verb == "point" {
+                    return false; // pointer lines never nest a point
+                }
+                let plan = self.plan(&sub);
+                if self.dispatch(sub, &f, plan).is_err() {
+                    cancelled = true;
+                    return false;
+                }
+                self.outcomes
+                    .last()
+                    .is_some_and(|o| o.verdict != Some(Action::Deny) && o.error.is_none() && !o.skipped)
+            };
+            let mut io = crate::point::Io { newest: &newest, dispatch: &mut dispatch, should_stop: &should_stop };
+            pointer.point(&instruction, &mut io, dry_run)
+        };
+        self.pointer = Some(pointer);
+        if cancelled {
+            return Err(Cancelled);
+        }
+        let summary = result.summary();
+        self.confirmed.push(format!("{} ({summary})", cmd.raw));
+        if result.status != "done" && result.status != "pressed" {
+            self.feedback.push(format!("{} ended: {} {}", cmd.raw, result.status, result.detail).trim().to_string());
+        }
+        self.s.log(
+            "point",
+            json!({"instruction": instruction, "status": result.status, "detail": result.detail, "steps": result.steps,
+                   "step_ms": result.step_ms.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                   "inference_ms": result.inference_ms.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                   "setup_ms": (result.setup_ms * 10.0).round() / 10.0, "first_press_ms": result.first_press_ms,
+                   "lines": result.lines}),
+        );
+        Ok(())
+    }
+
+    /// `_inspect`: crop the region from the frame the line was planned on,
+    /// enlarged, for the next turn.
+    fn inspect(&mut self, cmd: &Command, frame: &Frame) {
+        let (x, y, w, h) = (cmd.int("x"), cmd.int("y"), cmd.int("w"), cmd.int("h"));
+        let (left, top) = (x.max(0), y.max(0));
+        let (right, bottom) = ((frame.width as i64).min(x + w), (frame.height as i64).min(y + h));
+        if right <= left || bottom <= top {
+            self.feedback.push("inspect failed: region outside the screenshot".into());
+            return;
+        }
+        match crate::image::zoom(&frame.jpeg, left as u32, top as u32, right as u32, bottom as u32) {
+            Ok((jpeg, width, height)) => self.extra_images.push((
+                Image { jpeg: Arc::new(jpeg), width, height },
+                format!("inspect ({left}, {top}, {right}, {bottom})"),
+            )),
+            Err(e) => self.feedback.push(format!("inspect failed: {e}")),
+        }
+    }
+
     /// Ask the user (`WireGate.ask`).
     fn ask(&self, cmd: &Command, cmd_id: &str, v: &Verdict) -> Result<bool, Cancelled> {
         let s = &self.s;
@@ -813,7 +1026,9 @@ impl Brain {
 
     /// Send one line to the client and wait for its acknowledgement
     /// (`WireSink.execute`). (error, the client's post time).
-    fn execute(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame) -> Result<(Option<String>, Option<f64>), Cancelled> {
+    /// `ax_only`: the line took the gate's fast path; the client acts on the
+    /// element by accessibility only (no click or keys at its centre).
+    fn execute(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame, ax_only: bool) -> Result<(Option<String>, Option<f64>), Cancelled> {
         let s = self.s.clone();
         let mode = s.lock().mode.clone();
         if self.scripted && !s.lock().scripted_ok(&mode) {
@@ -849,6 +1064,9 @@ impl Brain {
                 return Ok((Some("no element table".into()), None));
             };
             item["element"] = json!({"table": table, "n": cmd.args.get("el").cloned().unwrap_or(Value::Null)});
+            if ax_only {
+                item["ax_only"] = json!(true);
+            }
         }
         s.label("Working");
         if self.stopping() || self.cancel.load(Ordering::SeqCst) {
@@ -1004,8 +1222,31 @@ impl Brain {
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
         self.planned_held = self.s.lock().gate_held.clone();
-        let req = self.prompt(&frames, turn);
+        if !self.extra_images.is_empty() {
+            // The number of full screenshots is only known on this turn.
+            let zooms: Vec<String> = self
+                .extra_images
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| format!("Image {} shows {label}", i + frames.len() + 1))
+                .collect();
+            self.feedback.push(format!(
+                "Use image {} for screen coordinates. Zooms from the previous turn use pixel bounds (left, top, \
+                 right, bottom). {}.",
+                frames.len(),
+                zooms.join(". ")
+            ));
+        }
+        let mut req = self.prompt(&frames, turn);
+        req.images.extend(std::mem::take(&mut self.extra_images).into_iter().map(|(img, _)| img));
         self.feedback.clear();
+        (self.turn_no, self.turn_index, self.turn_frame_t, self.request_t) = (turn, 0, frame.t, self.s.now());
+        (self.headers_t, self.line_marks) = (None, (None, None));
+        self.s.log(
+            "turn",
+            json!({"turn": turn, "frame_seq": frame.seq, "frame_t": frame.t, "request_t": self.request_t,
+                   "elements": self.table.as_ref().map_or(0, |t| t.elements.len())}),
+        );
         let elements = self.table.as_ref().map(|t| Elements {
             table: Value::String(t.table.clone()),
             items: t.elements.iter().map(|(n, el)| (*n, Value::Object(el.clone()))).collect(),
@@ -1018,10 +1259,19 @@ impl Brain {
         let mut n = 0;
         let mut stopped = false;
         let mut done_queued = false;
+        let mut text_parts = String::new();
+        let mut first_chunk_t: Option<f64> = None;
+        let mut guard_counts = (0, 0, 0);
+        let mut prose: Vec<String> = vec![];
         let result = (|| -> Result<(), TurnError> {
-            let stream = provider.stream(&req).map_err(TurnError::Model)?;
+            let stream = provider.stream(&req).map_err(|e| {
+                self.s.log("provider_error", json!({"error": crate::redact::error_text(&e, 500)}));
+                TurnError::Model(e)
+            })?;
+            self.headers_t = Some(self.s.now());
             // Each part of the reply once, in order (`stream_guard.py`).
             let mut guard = crate::stream_guard::StreamGuard::new();
+            let mut line_start: Option<f64> = None;
             for chunk in stream {
                 self.check()?;
                 if self.stopping() {
@@ -1037,12 +1287,20 @@ impl Brain {
                     stopped = true;
                     break;
                 }
+                guard_counts = (guard.repeats, guard.reordered, guard.restarts);
                 if chunk.is_empty() {
                     continue;
                 }
+                let now = self.s.now();
+                first_chunk_t.get_or_insert(now);
+                text_parts.push_str(&chunk);
+                let start = *line_start.get_or_insert(now);
                 for p in parser.feed(&chunk) {
+                    self.line_marks = (Some(start), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
+                // What follows the last line break started with this chunk.
+                line_start = if chunk.ends_with('\n') { None } else { Some(now) };
             }
             if !stopped && guard.missing() > 0 {
                 // A gap that was never filled: the lines after it never run.
@@ -1050,12 +1308,22 @@ impl Brain {
                 stopped = true;
             }
             if !stopped {
+                let now = self.s.now();
                 for p in parser.flush() {
+                    self.line_marks = (line_start.or(Some(now)), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
             }
             Ok(())
         })();
+        prose.extend(parser.prose.iter().rev().take(5).rev().cloned());
+        let ttft = first_chunk_t.map(|t| (t - self.request_t) * 1000.0);
+        self.s.log(
+            "turn_done",
+            json!({"turn": turn, "commands": n, "text": text_parts, "prose": prose, "ttft_ms": ttft,
+                   "input_tokens": null, "output_tokens": null, "repeated_chunks": guard_counts.0,
+                   "reordered_chunks": guard_counts.1, "restarts": guard_counts.2}),
+        );
         self.provider = Some(provider);
         if let Some(r) = &self.replan {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
@@ -1386,7 +1654,20 @@ impl Brain {
             }
         }
         result.turns = turn;
+        self.log_run_done(&result);
         Ok(result)
+    }
+
+    /// The run log's last records (`timing` per command, then `run_done`).
+    pub fn log_run_done(&mut self, result: &RunResult) {
+        for t in std::mem::take(&mut self.timings) {
+            self.s.log("timing", t.to_json());
+        }
+        self.s.log(
+            "run_done",
+            json!({"status": result.status, "summary": result.summary, "turns": result.turns,
+                   "commands": result.commands, "error": if result.error.is_empty() { Value::Null } else { json!(result.error) }}),
+        );
     }
 
     /// Direct lines (instant commands, Insert): each through the gate and the

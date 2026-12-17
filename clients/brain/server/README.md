@@ -16,6 +16,13 @@ cargo run --manifest-path clients/Cargo.toml -p skynet-windows -- --fake --text 
 cargo test --manifest-path clients/Cargo.toml -p skynet-brain --locked
 ```
 
+The app that starts the brain may put a fresh random token (32+
+characters) in `SKYNET_OWNER_TOKEN`: it is read once and removed from the
+environment, and a session that presents it as `owner_token` in
+session.create may turn confirmations off, grant Drive and pick any Live
+provider; every other client can only make settings stricter than the
+config (`drive_allowed`, `allowed_providers`).
+
 `--host` must be loopback (127.0.0.1, ::1 or localhost); anything else is
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
 closes (tests).
@@ -42,18 +49,28 @@ catalog cache, default `~/.skynet`), `SKYNET_APP_NOTES`, `SKYNET_FAKE_UNRELIABLE
 `gemini-live:gemini-4-live`), `SKYNET_GROUNDER` (Live's pixel grounder,
 default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
-`SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick).
+`SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
+`SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
+`SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
+`SKYNET_DEXTER_KEY`, `SKYNET_DEXTER_ALLOW_CLEARTEXT`,
+`SKYNET_POINTER_MAX_SECONDS`, `SKYNET_POINTER_MAX_PRESSES`,
+`SKYNET_POINTER_GUARD_BOX` (the pointer lane).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`,
-`DASHSCOPE_API_KEY` (Qwen Live).
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
+`OPENAI_COMPATIBLE_API_KEY`,
+`DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev).
 `SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
 a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
-`vllm:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
-`openai` (the Decisions API), `fake`.
+`vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
+line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
+`openai` (the Decisions API), `jev[:<model>]` and `jev:openrouter:<model>`
+(TypeSafe System One), `nemotron[:<model>]` (Nemotron Decision on your own
+server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
+text only, no key), `fake`.
 
 ### HTTPS
 
@@ -113,7 +130,10 @@ only; every request needs exactly `Authorization: Bearer <token>`, and
 
 `doctor` checks keys (names only), local model servers, the brain's port,
 voice and Live; `--ping` sends a tiny request per keyed vendor. `replay`
-reads the Python brain's JSONL run logs (this brain writes none yet).
+reads a JSONL run log: this brain writes one per app session with
+`--runs-dir DIR` (or `log_sessions = true` and `runs_dir`, also
+`SKYNET_LOG_SESSIONS`, `SKYNET_RUNS_DIR`): task_start, turn, turn_done,
+timing (each command's clocks) and run_done records, as Python's.
 `bench` times providers (capture is the client's). `run` starts this brain
 in-process and the Windows client (`--client`, `SKYNET_CLIENT`, or next to
 this program) against it: dry-run by default; `--live` refuses scripted
@@ -156,10 +176,12 @@ computer (`stt = whisper-local` or an on-device model).
 | `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
-| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, anthropic, gemini) |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini) |
+| `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
+| `codex_trust.rs` | none (the Windows trust rule for the Codex CLI; Python trusts no Codex on Windows) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
-| `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, fake) |
-| `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, ordered verdict, typed line), `decide/local.py` word lists; rules from `skynet-gate` |
+| `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, openai_decisions, jev, nemotron, fake) |
+| `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, fast path, ordered verdict, typed line), `decide/local.py` word lists; rules (deny, agent, keys) from `skynet-gate` |
 | `config.rs` | `config.py` (keys, base URLs, checks), `cli._key_vendor` |
 | `redact.rs` | `redact.py` |
 | `catalog.rs` | `catalog.py` |
@@ -170,6 +192,9 @@ computer (`stt = whisper-local` or an on-device model).
 | `app_notes.rs` | `app_notes.py` (`<data dir>/app-notes.json`, same format) |
 | `routines.rs` | `tasks/routines.py`, `server/routines.py` |
 | `toml.rs` | the TOML subset the config files use |
+| `telemetry.rs` | `telemetry.py`, `clock.ActionTiming` (run logs) |
+| `point.rs` | `point/` (dexter-server wire, gestures, DexterPointer), `cli.pointer_check` |
+| `image.rs`, `privacy.rs` | `brain/loop.py` `_inspect` (Pillow crop, resize, JPEG), `privacy.py` (frame guard) |
 | `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
 | `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
 | `local_speech.rs`, `sha256.rs` | `audio/local_speech.py` (catalog, install, checks) |
@@ -198,7 +223,26 @@ All offline; every URL is http://127.0.0.1.
   imports the pure Python modules from `src/` with the system Python and
   installs nothing: `python -I clients/brain/server/tests/fixtures/gen_fixtures.py`.
 - `tests/providers.rs`: each adapter against a mock server replaying the
-  API's stream and error shapes.
+  API's stream and error shapes (Vercel's tool calls as command lines
+  against Python's `tool_call_line`).
+- `tests/chatgpt.rs`: the `chatgpt:` provider (`test_chatgpt_provider.py`):
+  tool lines, turn input, the locked-down command line, sign-in categories
+  and MCP lists against Python; the JSON-RPC client against an in-memory
+  Codex (tool calls, other tools and approvals refused, interrupts, retries,
+  timeouts, the MCP proof) and against a child process (the test binary
+  re-run as a Codex stand-in that checks the lockdown on the wire).
+- `tests/codex_trust.rs`: the Windows trust rule on a descriptor model
+  (user folder, Program Files, the drive root, writers anywhere on the
+  path, unreadable lists, NULL DACLs, deny, inherited and inherit-only
+  entries, npm shims); a real-machine read is `#[ignore]`d.
+- `tests/deciders.rs`: Jev (direct, with frames as assets, and through
+  OpenRouter with inline images) and Nemotron (text only; bad replies fail
+  closed) against a mock server; System One questions and answers against
+  Python's `decide/jev.py`.
+- `tests/gate_fast_path.rs`: the fast path (`test_gate_fast_path.py`):
+  which lines skip the decider, a held key withdrawing it, field names
+  against Python's `fast_name_ok` on every string of its tests; the
+  "starts another agent" rule on one line and on the typed line.
 - `tests/planner_e2e.rs`: the Rust client, this brain and `ollama:` against
   a mock model server, end to end.
 - B3 parity (`fixtures/python.json` again): `instant_parity.rs` (every
@@ -222,40 +266,91 @@ All offline; every URL is http://127.0.0.1.
 - B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
   scripted app: observe, act, run_task, task_status, decide, set_mode,
   stop, an egress refusal; HTTP auth; doctor; run's refusals) and unit
-  tests for the JSON-RPC handling, replay, notes and the timing table.
+  tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
+- `tests/owner_token.rs`: only the owner token turns confirmations off
+  and grants Drive; it never shows in debug output.
+- `tests/pointer.rs` (`test_pointer.py`): a fake dexter-server on ws://:
+  the masked capture and view, steps to lines, dry-run stopping after the
+  first press, a denied line, the press limit, the guard box, an
+  unreachable server; gestures and lines against Python; and a `point` line
+  from the planner through the gate and the client end to end.
+- `image.rs` and `privacy.rs` unit tests: the encoder round trip through
+  the decoder, zoom sizes as Pillow computes them, lit-outside shares and
+  the frame guard's hold, pass and trip.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
 ## What differs from the Python brain
 
-- Not here: the owner token (Drive only with `drive_allowed`), telemetry and run logs,
-  the pointer lane, drawings and `point` (refused with feedback), `copy`,
-  zoom crops for `inspect`, the frame guard, background global-shortcut
+- Not here: drawings (refused with feedback), `copy`,
+  background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
-  live`, `update`, and doctor's macOS permission, pointer, ChatGPT-plan
-  and agent-CLI checks.
+  live`, `update`, and doctor's macOS permission and agent-CLI
+  checks.
 - Refocusing (#236) is not ported: it belongs to the local terminal run
   (terminal confirmations, the OS front app); a session server has no
   terminal, and Python's server sessions do not refocus either. The Drive
   check that an opened app is in front (`_app_check`) is ported.
-- Providers not ported: Vercel AI Gateway, ChatGPT/Codex. Deciders not
-  ported: Jev, Nemotron.
-- Live: no JPEG decoder, so frames go whole (no changed-region crops for
-  OpenAI Realtime) and the change gate compares bytes; no frame guard
-  (Python's bench-only check for light outside the target's windows; the
-  client's own window mask is what keeps Private mode private); no
-  WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
+- Deciders: Rust deciders take no `state` (MCP's), so System One's
+  `context` is always `{}`.
+- ChatGPT plan (`chatgpt:`): on macOS and Linux a Codex CLI is trusted
+  through POSIX owners and mode bits, as in Python. On Windows, where
+  Python trusts none, the brain has its own rule (`codex_trust.rs`):
+  `codex.exe` and every folder up to the drive root must be owned by, and
+  writable only by, the user, SYSTEM, Administrators or TrustedInstaller
+  (any write right for Users, Authenticated Users, Everyone or anyone else
+  refuses; so do an unreadable access list, a NULL DACL and entry types the
+  check does not know; deny entries are never credited). The one exception
+  is Windows' default "Authenticated Users may create folders" on the drive
+  root itself. An npm `codex.cmd` / `codex.ps1` shim is read, never run, and
+  stands for the native `codex.exe` under its `@openai/codex` package's
+  `vendor` folder, which is what is checked and started (never through
+  `cmd.exe`). Doctor says why a Codex it found is not trusted. The
+  app-server child is not killed at exit as Python's atexit does; it ends
+  when its stdin closes with the brain.
+- The pointer lane (`point.rs`, `point "..."` and MCP's `skynet_point`):
+  dexter-server protocol 106 with this brain's own msgpack codec, Lane and
+  gestures as Python's, frames cropped to the server's view with the
+  cursor drawn and sent as JPEG at quality 50. As in Python, only a client
+  bound to its target app (Private mode) gets a pointer. Python runs the
+  pointer's lines on their own task while frames keep streaming; here a
+  line runs between two frames (the stream pauses while the gate and the
+  client handle it), and no acknowledgement timeout applies.
+- `inspect` zooms (`image.rs`): the region is cut from the frame the line
+  was planned on, enlarged up to 4x (longest side 640 px, bicubic as
+  Pillow's resize) and sent with the next turn as JPEG at quality 80, from
+  this brain's own small baseline encoder (4:4:4; Pillow uses 4:2:0), so
+  the bytes differ from Python's; the AX chain under the region's centre is
+  not added. Frames decode with zune-jpeg 0.5.17 (pure Rust, approved by
+  the owner 2026-12-17).
+- The frame guard (`privacy.rs`, `Session::set_frame_guard`) is ported:
+  lit pixels outside the target's window rects (learned from `ax.query`
+  answers per frame size) drop the frame and, once tripped, stop Live and
+  the task. Like Python, only a bench installs one; the client's own window
+  mask is what keeps Private mode private.
+- Live: frames go whole (no changed-region crops for OpenAI Realtime) and
+  the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check but do not transcribe yet (no ONNX runtime).
 - Config: no HTTP proxy support; TOML dates and arrays of tables are
-  refused; Python-only settings (capture, pointer) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
-- Gate: no fast path (every element line asks the decider), no "starts
-  another agent" rule, no backslash continuation in the typed line. The
-  decider timeout is the HTTP read timeout. Name checks fold the forms that
+  refused; Python-only settings (capture) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
+- Gate: the fast path (`press #N` / `type #N` of one plain line on an
+  ordinary named text field, no decider call; `risk_fast_path`,
+  `SKYNET_RISK_FAST_PATH`) takes Python's roles, AXTextField and
+  AXSearchField, so a client that names roles otherwise (the Windows
+  client's `field`) always takes the normal path. A fast line goes out with
+  `ax_only`; a client answer `ax_focus_failed` re-checks it the normal way.
+  The "starts another agent" rule and backslash continuations are in
+  `skynet-gate` (`agent.rs`). The decider timeout is the HTTP read timeout. Name checks fold the forms that
   matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
   scripts by code point range, without full NFKC or name tables.
+- Run logs: the `turn` record has no `context` (Python's leaves out
+  private hints; this brain logs none), and timings have no app-response
+  or feedback clocks (no screen-change watchers yet), so replay shows `-`
+  there. Token counts are null.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
   turn) are as in Python.
-- Frames: the JPEG header is read, not decoded. A pixel line planned on an
+- Frames: the JPEG header is read, not decoded (except for `inspect` and
+  the frame guard). A pixel line planned on an
   older frame counts as stale whenever the newer picture differs.
