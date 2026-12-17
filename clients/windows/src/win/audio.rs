@@ -6,17 +6,22 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SpVoice};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+};
 use windows::core::HSTRING;
+
+use crate::playout;
 
 pub const RATE: u32 = 24_000;
 
@@ -32,13 +37,69 @@ fn format() -> WAVEFORMATEX {
     }
 }
 
-/// A shared-mode client on the default device, converting to `format()`.
-unsafe fn client(capture: bool) -> windows::core::Result<IAudioClient> {
+/// A microphone Windows has: its endpoint id (what settings keep) and the
+/// name people see ("Microphone (USB Audio)").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+/// The microphones plugged in and enabled now, on a thread of its own (the
+/// caller's COM apartment, if any, is left alone).
+pub fn microphones() -> Result<Vec<Device>, String> {
+    std::thread::spawn(|| {
+        // SAFETY: COM for this short thread; every string is freed.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let r = (|| -> windows::core::Result<Vec<Device>> {
+                let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let all = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+                let mut out = vec![];
+                for i in 0..all.GetCount()? {
+                    let d = all.Item(i)?;
+                    let raw = d.GetId()?;
+                    let id = raw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(raw.0 as *const _));
+                    let name = d
+                        .OpenPropertyStore(STGM_READ)
+                        .and_then(|p| p.GetValue(&PKEY_Device_FriendlyName))
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let name = if name.trim().is_empty() { "Microphone".to_string() } else { name };
+                    out.push(Device { id, name });
+                }
+                Ok(out)
+            })();
+            CoUninitialize();
+            r.map_err(|e| format!("microphones: {e}"))
+        }
+    })
+    .join()
+    .map_err(|_| "the microphone list failed".to_string())?
+}
+
+/// The endpoint `id` when it is there and enabled; otherwise (or with no
+/// id) the default one. An unplugged microphone falls back to the default.
+unsafe fn device(devices: &IMMDeviceEnumerator, capture: bool, id: Option<&str>) -> windows::core::Result<IMMDevice> {
+    // SAFETY: plain COM calls on this thread's apartment.
+    unsafe {
+        if let Some(id) = id.filter(|i| !i.is_empty())
+            && let Ok(d) = devices.GetDevice(&HSTRING::from(id))
+            && d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+        {
+            return Ok(d);
+        }
+        devices.GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, eConsole)
+    }
+}
+
+/// A shared-mode client converting to `format()`, on `id` or the default.
+unsafe fn client(capture: bool, id: Option<&str>) -> windows::core::Result<IAudioClient> {
     // SAFETY: plain COM calls on this thread's apartment.
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let client: IAudioClient = device(&devices, capture, id)?.Activate(CLSCTX_ALL, None)?;
         let fmt = format();
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -52,7 +113,8 @@ unsafe fn client(capture: bool) -> windows::core::Result<IAudioClient> {
     }
 }
 
-/// The microphone while it lives: PCM16 24 kHz chunks of about 40 ms.
+/// The microphone while it lives: PCM16 24 kHz chunks of about 40 ms. The
+/// channel closes when the device goes away (unplugged, disabled).
 pub struct Mic {
     stop: Arc<AtomicBool>,
     pub chunks: Receiver<Vec<u8>>,
@@ -60,7 +122,15 @@ pub struct Mic {
 }
 
 impl Mic {
+    /// The default microphone.
     pub fn start() -> Result<Mic, String> {
+        Mic::start_on("")
+    }
+
+    /// The microphone with endpoint `id` (empty: the default; one that is
+    /// not there: the default too).
+    pub fn start_on(id: &str) -> Result<Mic, String> {
+        let id = id.to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let (ready_tx, ready_rx) = channel();
@@ -72,12 +142,12 @@ impl Mic {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let r = (|| -> windows::core::Result<()> {
-                        let c = client(true)?;
+                        let c = client(true, Some(&id))?;
                         let cap: IAudioCaptureClient = c.GetService()?;
                         c.Start()?;
                         let _ = ready_tx.send(Ok(()));
                         while !s.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(20));
+                            std::thread::sleep(Duration::from_millis(40));
                             let mut chunk = vec![];
                             while cap.GetNextPacketSize()? > 0 {
                                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
@@ -117,7 +187,8 @@ impl Drop for Mic {
     }
 }
 
-/// Plays PCM16 24 kHz chunks as they come (the agent's voice).
+/// Plays PCM16 24 kHz chunks as they come (the agent's voice), with a
+/// small cushion so a voice that arrives in bursts does not stutter.
 pub struct Speaker {
     tx: Option<Sender<Option<Vec<u8>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -133,25 +204,44 @@ impl Speaker {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let _ = (|| -> windows::core::Result<()> {
-                        let c = client(false)?;
+                        let c = client(false, None)?;
                         let out: IAudioRenderClient = c.GetService()?;
                         let size = c.GetBufferSize()?;
                         c.Start()?;
                         let mut pending: std::collections::VecDeque<u8> = Default::default();
-                        loop {
-                            match rx.recv_timeout(Duration::from_millis(10)) {
-                                Ok(Some(pcm)) => pending.extend(pcm),
-                                Ok(None) => pending.clear(), // flush: barge-in or a stop
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                                Err(_) => {}
+                        let mut last_in = Instant::now();
+                        'run: loop {
+                            // Everything that came in, not one chunk per turn.
+                            let mut next = rx.recv_timeout(Duration::from_millis(10));
+                            loop {
+                                match next {
+                                    Ok(Some(pcm)) => {
+                                        pending.extend(pcm);
+                                        last_in = Instant::now();
+                                    }
+                                    Ok(None) => {
+                                        // Hush: what waits here and what the device holds.
+                                        pending.clear();
+                                        c.Stop()?;
+                                        c.Reset()?;
+                                        c.Start()?;
+                                    }
+                                    Err(RecvTimeoutError::Disconnected) => break 'run,
+                                    Err(RecvTimeoutError::Timeout) => break,
+                                }
+                                next = rx.try_recv().map_err(|e| match e {
+                                    std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+                                    std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                                });
                             }
-                            let free = size - c.GetCurrentPadding()?;
-                            let frames = free.min((pending.len() / 2) as u32);
+                            let queued = c.GetCurrentPadding()?;
+                            let frames =
+                                playout::frames_to_write(size - queued, (pending.len() / 2) as u32, queued, last_in.elapsed());
                             if frames > 0 {
                                 let buf = out.GetBuffer(frames)?;
                                 let dst = std::slice::from_raw_parts_mut(buf, frames as usize * 2);
-                                for b in dst.iter_mut() {
-                                    *b = pending.pop_front().unwrap_or(0);
+                                for (d, s) in dst.iter_mut().zip(pending.drain(..frames as usize * 2)) {
+                                    *d = s;
                                 }
                                 out.ReleaseBuffer(frames, 0)?;
                             }
@@ -171,7 +261,7 @@ impl Speaker {
         }
     }
 
-    /// Drop whatever has not played yet.
+    /// Stop the voice now: drop whatever has not played yet.
     pub fn flush(&self) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(None);
