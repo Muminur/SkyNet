@@ -1,6 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use crate::displays::Monitor;
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -14,6 +15,10 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// The luma sample grid of the pixels sent (`FrameGate::grid`), for
+    /// the session's change gate. None: the backend cannot tell, and every
+    /// frame is sent.
+    pub grid: Option<Vec<u8>>,
 }
 
 pub trait Capture {
@@ -25,6 +30,20 @@ pub trait Capture {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
+    /// The monitors with their stable keys, names and DPI (the session's
+    /// display rule and Settings' picker). Default: the displays, the
+    /// first one primary.
+    fn monitors(&self) -> Vec<Monitor> {
+        self.displays()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Monitor::from_display(d, i == 0))
+            .collect()
+    }
+    /// The pointer in global points, when the backend can read it.
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
