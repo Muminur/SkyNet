@@ -657,6 +657,16 @@ slint::slint! {
         callback save();
         callback save-key(int, string);
         callback delete-key(int);
+        // Settings > Updates (update_win.rs fills these).
+        in property <string> update-version;
+        in property <string> update-checked: "Never";
+        in property <string> update-status;
+        in property <bool> update-can-check: true;
+        in property <bool> update-can-install;
+        in-out property <bool> update-auto;
+        callback check-updates();
+        callback install-update();
+        callback update-auto-changed(bool);
         VerticalLayout {
             padding: 20px;
             spacing: 14px;
@@ -741,6 +751,47 @@ slint::slint! {
                 VerticalLayout {
                     padding: 12px;
                     Toggle { text: "Start SkyNet when I sign in to Windows"; on <=> root.at-login; }
+                }
+            }
+            SectionTitle { text: "UPDATES"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: root.update-version; font-size: 13px; font-weight: 650; color: Theme.ink; }
+                            Text { text: "Last checked: " + root.update-checked; font-size: 12px; color: Theme.ink2; }
+                        }
+                        if root.update-can-check: VerticalLayout {
+                            alignment: center;
+                            Button { text: "Check now"; clicked => { root.check-updates(); } }
+                        }
+                        if root.update-can-install: VerticalLayout {
+                            alignment: center;
+                            Button { text: "Install and restart"; primary: true; clicked => { root.install-update(); } }
+                        }
+                    }
+                    if root.update-status != "": Text {
+                        text: root.update-status;
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                    }
+                    Toggle {
+                        text: "Check for updates once a day";
+                        on <=> root.update-auto;
+                        changed on => { root.update-auto-changed(self.on); }
+                    }
+                    Text {
+                        text: "Asks GitHub for a newer signed release and only tells you; nothing installs without your click.";
+                        font-size: 11px;
+                        color: Theme.ink3;
+                        wrap: word-wrap;
+                    }
                 }
             }
             HorizontalLayout {
