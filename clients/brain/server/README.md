@@ -46,14 +46,16 @@ default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`,
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
+`OPENAI_COMPATIBLE_API_KEY`,
 `DASHSCOPE_API_KEY` (Qwen Live).
 `SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
 a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
-`vllm:`, `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
+`vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
+line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
 `openai` (the Decisions API), `fake`.
 
 ### HTTPS
@@ -157,7 +159,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
-| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, anthropic, gemini) |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini) |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
 | `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, fake) |
@@ -200,7 +202,8 @@ All offline; every URL is http://127.0.0.1.
   imports the pure Python modules from `src/` with the system Python and
   installs nothing: `python -I clients/brain/server/tests/fixtures/gen_fixtures.py`.
 - `tests/providers.rs`: each adapter against a mock server replaying the
-  API's stream and error shapes.
+  API's stream and error shapes (Vercel's tool calls as command lines
+  against Python's `tool_call_line`).
 - `tests/chatgpt.rs`: the `chatgpt:` provider (`test_chatgpt_provider.py`):
   tool lines, turn input, the locked-down command line, sign-in categories
   and MCP lists against Python; the JSON-RPC client against an in-memory
@@ -247,8 +250,7 @@ All offline; every URL is http://127.0.0.1.
   (terminal confirmations, the OS front app); a session server has no
   terminal, and Python's server sessions do not refocus either. The Drive
   check that an opened app is in front (`_app_check`) is ported.
-- Providers not ported: Vercel AI Gateway. Deciders not ported: Jev,
-  Nemotron.
+- Deciders not ported: Jev, Nemotron.
 - ChatGPT plan (`chatgpt:`): as in Python, a Codex CLI is trusted only
   through POSIX owners and mode bits, so on Windows none is (the provider
   and doctor say file ownership checks are unavailable; choose another

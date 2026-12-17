@@ -236,3 +236,71 @@ fn structured_decisions_from_any_provider() {
         fixtures()["structured_payload"].as_str().unwrap()
     );
 }
+
+#[test]
+fn vercel_gateway_tool_calls_and_payloads_match_python() {
+    let f = fixtures();
+    let click: &[&str] = &["x", "y"];
+    for c in f["vercel"]["tool_call_line"].as_array().unwrap() {
+        let tools: &[(&str, &[&str])] = if c[2] == true { &[("click", click)] } else { &[] };
+        let got = skynet_brain::provider::tool_call_line(c[0].as_str().unwrap(), c[1].as_str().unwrap(), tools);
+        assert_eq!(got, c[3].as_str().unwrap(), "{c}");
+    }
+    let base = format!("{}/v1", "http://127.0.0.1:9");
+    let p = ChatCompletions::new("vercel", "google/gemini-3.1-flash-lite", Some(KEY.into()), &base, true, "high");
+    let mut i = 0;
+    for m in [request().messages, vec![Message::new("system", "SYS")]] {
+        for images in [vec![], vec![image()]] {
+            let req = Request { messages: m.clone(), images, max_tokens: 600, timeout: None };
+            assert_eq!(p.payload(&req), f["vercel"]["payload"][i], "{i}");
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn vercel_gateway_streams_text_then_tool_call_lines() {
+    let args = r#"{"x": 120, "y": 340}"#;
+    let (a, b) = args.split_at(args.len() / 2);
+    let call = |part: Value| json!({"choices": [{"delta": {"tool_calls": [part]}}]});
+    let m = serve(vec![
+        sse(
+            &[
+                json!({"choices": [{"delta": {"role": "assistant", "content": "Clicking Apply."}}]}),
+                call(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": a}})),
+                call(json!({"index": 0, "function": {"arguments": b}})),
+                json!({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 12}}),
+            ],
+            true,
+        ),
+        error(401, &format!(r#"{{"error": {{"message": "invalid key {KEY} (Authorization: Bearer {KEY})", "type": "auth"}}}}"#)),
+        sse(&[json!({"error": {"message": format!("invalid key {KEY}"), "type": "auth"}})], false),
+    ]);
+    let cfg = skynet_brain::Config {
+        base_urls: [("vercel".to_string(), format!("{}/v1", m.base))].into_iter().collect(),
+        key_envs: [("vercel".to_string(), vec!["SKYNET_TEST_VERCEL_KEY_UNSET".to_string()])].into_iter().collect(),
+        ..Default::default()
+    };
+    let mut p = ChatCompletions::new("vercel", "google/gemini-3.1-flash-lite", Some(KEY.into()), &format!("{}/v1", m.base), false, "");
+    let out = run(&mut p).unwrap();
+    assert!(out.starts_with("Clicking Apply."), "{out}");
+    assert_eq!(out.lines().last(), Some("click 120 340"));
+    let r = m.requests.lock().unwrap()[0].clone();
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert_eq!(r.header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    let body = r.json();
+    assert_eq!((body["model"].clone(), body["stream"].clone()), (json!("google/gemini-3.1-flash-lite"), json!(true)));
+    let parts = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+    assert!(parts[0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    assert_eq!(parts[1], json!({"type": "text", "text": "do it"}));
+    // Errors never carry the key, in the HTTP status or in the stream.
+    let e = run(&mut p).unwrap_err();
+    assert!(e.contains("401") && !e.contains(KEY), "{e}");
+    let e = run(&mut p).unwrap_err();
+    assert!(e.starts_with("vercel error: ") && !e.contains(KEY), "{e}");
+    // A named model and a key are needed; the gateway's URL is the default.
+    assert!(skynet_brain::provider::get_provider("vercel:", &cfg).err().unwrap().contains("needs a model"));
+    let mut nokey = skynet_brain::provider::get_provider("vercel:openai/gpt-6-luna", &cfg).unwrap();
+    assert_eq!(run(&mut *nokey).unwrap_err(), "no Vercel AI Gateway key (set AI_GATEWAY_API_KEY)");
+    assert_eq!(skynet_brain::Config::default().base_url("vercel").unwrap(), "https://ai-gateway.vercel.sh/v1");
+}
