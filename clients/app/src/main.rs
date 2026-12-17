@@ -210,6 +210,25 @@ mod app {
         /// before). Windows 10 keeps drawing an open window's title bar in
         /// its old colours until the frame is activated again, so it is
         /// told the window's activation anew right after.
+        /// The large icon (Alt+Tab, the taskbar at large sizes) from the
+        /// program's own icon resource: the toolkit sets only the small one.
+        fn big_icon(h: windows::Win32::Foundation::HWND) {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, ICON_BIG, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SendMessageW, WM_SETICON,
+            };
+            // SAFETY: loads icon resource 1 of this exe (None = this module)
+            // and hands it to our own window; shared icons are never freed.
+            unsafe {
+                let size = GetSystemMetrics(SM_CXICON);
+                let id = windows::core::PCWSTR(skynet_app::icon::RESOURCE_ID as usize as *const u16);
+                let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+                if let Ok(icon) = LoadImageW(module.map(Into::into), id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                    let _ = SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+                }
+            }
+        }
+
         pub fn title_bar(title: &str, dark: bool) {
             use windows::Win32::Foundation::{LPARAM, WPARAM};
             use windows::Win32::Graphics::Dwm::{
@@ -220,6 +239,7 @@ mod app {
                 SWP_NOZORDER, SendMessageW, SetWindowPos, WM_NCACTIVATE,
             };
             let Some(h) = ours(title) else { return };
+            big_icon(h);
             let on = windows::core::BOOL::from(dark);
             // SAFETY: sets one DWORD attribute of our own window, then asks
             // Windows to redraw its frame and caption.

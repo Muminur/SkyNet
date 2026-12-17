@@ -159,3 +159,25 @@ which never sees a user's own variables, so the setting was dropped (the
 setup always uses `%USERPROFILE%\.skynet\models`); a bundle whose model
 files lie next to it uses those instead of downloading, so only the
 `.exe` is copied to `dist`.
+
+## The new SkyNet logo, installed
+
+After the rebrand (every logo rendered from `assets/brand/skynet-mark.svg`),
+the setup was rebuilt (`SkyNet-Setup.exe` 21.6 MB, SHA-256 621e233e…;
+offline 469 MB, d47f16bc…), installed over the previous one with `/quiet`
+(22 s, one Apps & features entry) and checked where Windows shows the icon:
+
+| Where | How it was checked | Result | Evidence |
+|---|---|---|---|
+| Tray | Screen capture of the notification area; the icon was in the visible tray, not the ^ overflow | New mark | `icon-tray.png` |
+| Taskbar | Settings open: screen capture of the taskbar | New mark | `icon-taskbar.png` |
+| Alt+Tab | The window's big icon (WM_GETICON ICON_BIG): it was missing, so Alt+Tab fell back to a generic one. Fixed: the app now sets the big icon from its own icon resource; re-read after the fix | New mark (after fix) | — |
+| Window title bars | Every SkyNet window's caption | New mark | `settings-dark.png`, `history.png`, `memory-notes-dark.png` |
+| In-app logo | Popover header, setup header and banner, Settings sidebar | New mark | `popover-tasks.png`, `setup-welcome.png` |
+| Start menu | The shortcut's icon through the shell (ExtractAssociatedIcon on SkyNet.lnk and ExtractIconEx on the installed skynet.ico) | New mark, small variant at 16–24 px | — |
+| skynet.exe / skynet-brain.exe | The exe icon resources (8 sizes) | New mark | — |
+| Apps & features | The bundle's DisplayIcon (the setup exe's icon) | New mark | — |
+| Installer UI | SkyNet-Setup.exe's own page (the maintenance page, with Repair, Uninstall and "Remove my data too") | New mark and "You talk. It clicks." | `setup-exe-uninstall.png` |
+
+Every real screenshot in `assets/windows/real` that showed a SkyNet window
+was retaken from this build, in light and dark.
