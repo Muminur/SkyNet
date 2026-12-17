@@ -425,6 +425,8 @@ mod tests {
         answers: BTreeMap<&'static str, Option<(i32, &'static str)>>,
         delay: BTreeMap<&'static str, Duration>,
         ran: Mutex<Vec<String>>,
+        /// When each probe started and ended (parallel or in turn).
+        spans: Mutex<Vec<(Instant, Instant)>>,
     }
 
     impl Fake {
@@ -441,16 +443,19 @@ mod tests {
         fn run(&self, exe: &Path, args: &[&str], timeout: Duration) -> Option<(i32, String)> {
             let bin = exe.file_stem()?.to_str()?.to_string();
             self.ran.lock().unwrap().push(format!("{bin} {}", args.join(" ")));
+            let began = Instant::now();
             if let Some(d) = self.delay.get(bin.as_str()) {
                 std::thread::sleep(*d);
             }
-            match self.answers.get(bin.as_str())? {
+            let answer = match self.answers.get(bin.as_str())? {
                 Some((c, t)) => Some((*c, t.to_string())),
                 None => {
                     std::thread::sleep(timeout);
                     None
                 }
-            }
+            };
+            self.spans.lock().unwrap().push((began, Instant::now()));
+            answer
         }
     }
 
@@ -492,15 +497,20 @@ mod tests {
     #[test]
     fn a_hanging_cli_times_out_without_holding_up_the_others() {
         let mut f = Fake::default().with("codex", None).with("claude", None).with("agy", Some((0, "")));
-        f.delay.insert("agy", Duration::from_millis(50));
-        let start = Instant::now();
-        let (found, _) = run(f);
-        let took = start.elapsed();
+        f.delay.insert("agy", Duration::from_millis(150));
+        let f = Arc::new(f);
+        let found = detect(f.clone(), Duration::from_millis(200), Duration::from_millis(500));
         assert_eq!(
             found,
             [(Cli::Codex, Account::TimedOut), (Cli::Claude, Account::TimedOut), (Cli::Antigravity, Account::SignedIn)]
         );
-        assert!(took < Duration::from_millis(390), "probes ran in turn: {took:?}");
+        // In parallel, not in turn: all three had started before any ended
+        // (by overlap, not wall time, so a busy machine cannot fail it).
+        let spans = f.spans.lock().unwrap().clone();
+        assert_eq!(spans.len(), 3);
+        let last_start = spans.iter().map(|s| s.0).max().unwrap();
+        let first_end = spans.iter().map(|s| s.1).min().unwrap();
+        assert!(last_start < first_end, "probes ran in turn: {spans:?}");
     }
 
     #[test]
