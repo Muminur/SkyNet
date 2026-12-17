@@ -27,6 +27,20 @@ pub fn apply(key: &dyn RunKey, enabled: bool, exe: &std::path::Path) -> Result<(
     }
 }
 
+/// `skynet --remove-login-item`: what the uninstaller runs (once, before it
+/// removes the files) so Windows does not start a program that is gone.
+pub const REMOVE_FLAG: &str = "--remove-login-item";
+
+/// Remove the Run value if it starts this program (`exe`, the installed
+/// one). A value that starts another copy, such as a build run from
+/// elsewhere, stays: uninstalling this one must not turn that off.
+pub fn remove(key: &dyn RunKey, exe: &std::path::Path) -> Result<(), String> {
+    match key.get()? {
+        Some(have) if have.eq_ignore_ascii_case(&command(exe)) => key.delete(),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(windows)]
 pub use win::Registry;
 
@@ -129,5 +143,24 @@ mod tests {
         assert_eq!(*k.1.borrow(), 1, "already right: not written again");
         apply(&k, false, exe).unwrap();
         assert!(k.0.borrow().is_none());
+    }
+
+    #[test]
+    fn the_uninstaller_removes_it() {
+        let installed = std::path::Path::new(r"C:\Users\u\AppData\Local\Programs\SkyNet\skynet.exe");
+        let k = Fake::default();
+        remove(&k, installed).unwrap();
+        assert!(k.0.borrow().is_none(), "none there: nothing to do");
+        apply(&k, true, installed).unwrap();
+        remove(&k, installed).unwrap();
+        assert!(k.0.borrow().is_none());
+    }
+
+    #[test]
+    fn the_uninstaller_leaves_another_copy() {
+        let k = Fake::default();
+        apply(&k, true, std::path::Path::new(r"D:\builds\debug\skynet.exe")).unwrap();
+        remove(&k, std::path::Path::new(r"C:\Users\u\AppData\Local\Programs\SkyNet\skynet.exe")).unwrap();
+        assert!(k.0.borrow().is_some(), "another copy's login item stays");
     }
 }
