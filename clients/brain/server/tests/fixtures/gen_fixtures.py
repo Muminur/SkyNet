@@ -815,5 +815,38 @@ try:
 except Exception as exc:  # noqa: BLE001
     out["fast_path"] = {"skipped": repr(exc)}
 
+# The pointer lane's gestures (point/gestures.py): rows to gestures, gestures
+# to lines. msgpack is not needed for these (stubbed when missing).
+sys.modules.setdefault("msgpack", types.ModuleType("msgpack"))
+stub_package("skynet.point", SRC / "skynet" / "point")
+from skynet.point import gestures as GS  # noqa: E402
+from skynet.point.wire import Rect as _Rect  # noqa: E402
+
+
+def _rows(x, y, left=(0, 0, 0, 0), right=(0, 0, 0, 0), scroll=(0, 0, 0, 0)):
+    return [[x, y, float(left[i]), float(right[i]), float(scroll[i])] for i in range(4)]
+
+
+_cases = [
+    (_rows(0.2, 0.3), False), (_rows(0.2, 0.3, (1, 0, 0, 0)), False), (_rows(0.2, 0.3, (1, 0, 1, 0)), False),
+    (_rows(0.2, 0.3, right=(0, 0.7, 0, 0)), False), (_rows(0.2, 0.3, scroll=(0.6, 0.6, 0.2, 0)), False),
+    (_rows(0.2, 0.3, scroll=(-2.5, 0, 0, 0)), False), (_rows(0.2, 0.3, scroll=(0.5, -0.5, 0, 0)), False),
+    (_rows(0.2, 0.3, (1, 1, 1, 1)), False), (_rows(0.2, 0.3, (1, 1, 1, 1)), True), (_rows(0.2, 0.3, (1, 0, 0, 0)), True),
+    (_rows(0.9, 0.1, (0, 1, 1, 0)), False), (_rows(0.9, 0.1, (0, 0, 0, 1)), True), (_rows(0.5, 0.5, (0, 1, 0, 1)), True),
+]
+_cap = _Rect(50, 40, 301, 199)
+_lane = GS.Lane(_cap)
+_gs = [GS.Gesture(k, x, y, t) for k, x, y, t in [
+    ("move", 0.5, 0.5, 0), ("move", 0.501, 0.5, 0), ("click", 0.0, 0.0, 0), ("double", 1.0, 1.0, 0),
+    ("right", 0.25, 0.75, 0), ("scroll", 0.5, 0.5, 2), ("scroll", 0.5, 0.5, -1), ("hold", 0.1, 0.1, 0),
+    ("hold", 0.5, 0.1, 0), ("release", 0.9, 0.1, 0), ("hold", 0.1, 0.1, 0), ("click", 0.3, 0.3, 0),
+    ("hold", 0.1, 0.1, 0), ("release", 0.1, 0.1, 0), ("move", -0.2, 1.3, 0), ("move", 0.5, 0.5, 0)]]
+out["gestures"] = {
+    "classify": [[r, h, (lambda g: [g.kind, g.x, g.y, g.ticks])(GS.classify(r, h))] for r, h in _cases],
+    "presses_twice": [[r, GS.presses_twice(r)] for r, _ in _cases],
+    "to_px": [[x, y, list(GS.to_px(x, y, _Rect(0, 0, 3, 5)))] for x, y in [(0.5, 0.5), (0.5, 0.3), (1 / 6, 0.9), (2.5 / 3, 0.1)]],
+    "lane": {"capture": [50, 40, 301, 199], "steps": [[[g.kind, g.x, g.y, g.ticks], _lane.lines(g)] for g in _gs]},
+}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")

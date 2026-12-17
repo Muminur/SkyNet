@@ -50,7 +50,11 @@ catalog cache, default `~/.skynet`), `SKYNET_APP_NOTES`, `SKYNET_FAKE_UNRELIABLE
 default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
-`SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan).
+`SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
+`SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
+`SKYNET_DEXTER_KEY`, `SKYNET_DEXTER_ALLOW_CLEARTEXT`,
+`SKYNET_POINTER_MAX_SECONDS`, `SKYNET_POINTER_MAX_PRESSES`,
+`SKYNET_POINTER_GUARD_BOX` (the pointer lane).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
 `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
@@ -188,6 +192,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `routines.rs` | `tasks/routines.py`, `server/routines.py` |
 | `toml.rs` | the TOML subset the config files use |
 | `telemetry.rs` | `telemetry.py`, `clock.ActionTiming` (run logs) |
+| `point.rs` | `point/` (dexter-server wire, gestures, DexterPointer), `cli.pointer_check` |
 | `image.rs`, `privacy.rs` | `brain/loop.py` `_inspect` (Pillow crop, resize, JPEG), `privacy.py` (frame guard) |
 | `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
 | `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
@@ -259,6 +264,11 @@ All offline; every URL is http://127.0.0.1.
   tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
 - `tests/owner_token.rs`: only the owner token turns confirmations off
   and grants Drive; it never shows in debug output.
+- `tests/pointer.rs` (`test_pointer.py`): a fake dexter-server on ws://:
+  the masked capture and view, steps to lines, dry-run stopping after the
+  first press, a denied line, the press limit, the guard box, an
+  unreachable server; gestures and lines against Python; and a `point` line
+  from the planner through the gate and the client end to end.
 - `image.rs` and `privacy.rs` unit tests: the encoder round trip through
   the decoder, zoom sizes as Pillow computes them, lit-outside shares and
   the frame guard's hold, pass and trip.
@@ -267,11 +277,11 @@ All offline; every URL is http://127.0.0.1.
 
 ## What differs from the Python brain
 
-- Not here: the pointer lane, drawings and `point` (refused with feedback), `copy`,
+- Not here: drawings (refused with feedback), `copy`,
   background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
-  live`, `update`, and doctor's macOS permission, pointer and agent-CLI
+  live`, `update`, and doctor's macOS permission and agent-CLI
   checks.
 - Refocusing (#236) is not ported: it belongs to the local terminal run
   (terminal confirmations, the OS front app); a session server has no
@@ -284,6 +294,14 @@ All offline; every URL is http://127.0.0.1.
   and doctor say file ownership checks are unavailable; choose another
   provider). The app-server child is not killed at exit as Python's atexit
   does; it ends when its stdin closes with the brain.
+- The pointer lane (`point.rs`, `point "..."` and MCP's `skynet_point`):
+  dexter-server protocol 106 with this brain's own msgpack codec, Lane and
+  gestures as Python's, frames cropped to the server's view with the
+  cursor drawn and sent as JPEG at quality 50. As in Python, only a client
+  bound to its target app (Private mode) gets a pointer. Python runs the
+  pointer's lines on their own task while frames keep streaming; here a
+  line runs between two frames (the stream pauses while the gate and the
+  client handle it), and no acknowledgement timeout applies.
 - `inspect` zooms (`image.rs`): the region is cut from the frame the line
   was planned on, enlarged up to 4x (longest side 640 px, bicubic as
   Pillow's resize) and sent with the next turn as JPEG at quality 80, from
@@ -300,7 +318,7 @@ All offline; every URL is http://127.0.0.1.
   the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check but do not transcribe yet (no ONNX runtime).
 - Config: no HTTP proxy support; TOML dates and arrays of tables are
-  refused; Python-only settings (capture, pointer) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
+  refused; Python-only settings (capture) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
 - Gate: the fast path (`press #N` / `type #N` of one plain line on an
   ordinary named text field, no decider call; `risk_fast_path`,
   `SKYNET_RISK_FAST_PATH`) takes Python's roles, AXTextField and

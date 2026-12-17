@@ -42,6 +42,7 @@ pub mod live_text;
 pub mod mcp;
 pub mod local_speech;
 pub mod planner;
+pub mod point;
 pub mod privacy;
 pub mod prompt;
 #[rustfmt::skip]

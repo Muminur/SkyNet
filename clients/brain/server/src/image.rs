@@ -235,8 +235,10 @@ fn category(v: i32) -> (u8, u16) {
 fn fdct(block: &mut [f64; 64]) {
     let mut tmp = [0.0f64; 64];
     let c = |u: usize| if u == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
-    let cos: Vec<f64> =
-        (0..64).map(|i| (((2 * (i / 8) + 1) * (i % 8)) as f64 * std::f64::consts::PI / 16.0).cos()).collect();
+    static COS: std::sync::OnceLock<[f64; 64]> = std::sync::OnceLock::new();
+    let cos = COS.get_or_init(|| {
+        std::array::from_fn(|i| (((2 * (i / 8) + 1) * (i % 8)) as f64 * std::f64::consts::PI / 16.0).cos())
+    });
     for y in 0..8 {
         for u in 0..8 {
             let s: f64 = (0..8).map(|x| block[y * 8 + x] * cos[x * 8 + u]).sum();

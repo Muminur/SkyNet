@@ -103,6 +103,17 @@ pub struct Config {
     /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
     pub allowed_providers: Vec<String>,
     pub allowed_deciders: Vec<String>,
+    /// The pointer lane: "" (off), "dexter" or "dexter:ws://host:port/ws".
+    pub pointer: String,
+    /// The dexter-server for `pointer = "dexter"` (SKYNET_DEXTER_URL).
+    pub dexter_url: String,
+    pub pointer_max_seconds: f64,
+    /// When the screen does not show the effect, Dexter presses again: cap it.
+    pub pointer_max_presses: u32,
+    /// "x0,y0,x1,y1" in frame pixels: refuse any frame lit outside it.
+    pub pointer_guard_box: String,
+    /// ws:// to a host that is not this computer is refused unless set.
+    pub dexter_allow_cleartext: bool,
     /// ChatGPT plan (`chatgpt:`): "" = find a trusted `codex` in the usual
     /// install folders, then absolute PATH folders; else an absolute path.
     /// Never set by ./skynet.toml.
@@ -152,6 +163,12 @@ impl Default for Config {
             live_silence_ms: 300,
             allowed_providers: vec![],
             allowed_deciders: vec![],
+            pointer: String::new(),
+            dexter_url: String::new(),
+            pointer_max_seconds: 20.0,
+            pointer_max_presses: 2,
+            pointer_guard_box: String::new(),
+            dexter_allow_cleartext: false,
             codex_bin: String::new(),
             codex_effort: "low".into(),
         }
@@ -288,6 +305,24 @@ impl Config {
         if let Some(v) = env("SKYNET_GROUNDER") {
             c.grounder = v;
         }
+        if let Some(v) = env("SKYNET_POINTER") {
+            c.pointer = v;
+        }
+        if let Some(v) = env("SKYNET_DEXTER_URL") {
+            c.dexter_url = v;
+        }
+        if let Some(v) = num("SKYNET_POINTER_MAX_SECONDS")? {
+            c.pointer_max_seconds = v;
+        }
+        if let Some(v) = int("SKYNET_POINTER_MAX_PRESSES")? {
+            c.pointer_max_presses = v.max(0) as u32;
+        }
+        if let Some(v) = env("SKYNET_POINTER_GUARD_BOX") {
+            c.pointer_guard_box = v;
+        }
+        if let Some(v) = env("SKYNET_DEXTER_ALLOW_CLEARTEXT") {
+            c.dexter_allow_cleartext = truthy(&v);
+        }
         if let Some(v) = env("SKYNET_CODEX_BIN") {
             c.codex_bin = v;
         }
@@ -351,6 +386,12 @@ impl Config {
                 "log_sessions" => self.log_sessions = boolean()?,
                 "live_provider" => self.live_provider = string()?,
                 "grounder" => self.grounder = string()?,
+                "pointer" => self.pointer = string()?,
+                "dexter_url" => self.dexter_url = string()?,
+                "pointer_max_seconds" => self.pointer_max_seconds = float()?,
+                "pointer_max_presses" => self.pointer_max_presses = int()?.max(0) as u32,
+                "pointer_guard_box" => self.pointer_guard_box = string()?,
+                "dexter_allow_cleartext" => self.dexter_allow_cleartext = boolean()?,
                 "codex_bin" => self.codex_bin = string()?,
                 "codex_effort" => self.codex_effort = string()?,
                 "live_silence_ms" => self.live_silence_ms = int()?.clamp(0, 60_000) as u32,
