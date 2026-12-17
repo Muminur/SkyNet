@@ -28,6 +28,7 @@ pub mod png;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod speech_model;
 pub mod supervisor;
 pub mod ui;
 pub mod update;
