@@ -1,6 +1,6 @@
 //! `skynet.exe`: the tray app. Draws what `skynet_app` decides: the tray
 //! icon, the popover (ask field, mode switch, task list, Stop), Settings,
-//! the one-time disclosure and the confirm pill; starts the brain and the
+//! first-run onboarding and the confirm pill; starts the brain and the
 //! session. `--tray` (launch at login) starts with the popover hidden.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -30,8 +30,9 @@ mod app {
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
+    use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::{Settings, disclosure, login, mode_of, paths};
-    use skynet_app::ui::{ConfirmPill, Disclosure, Popover, Row, SettingsWindow, Theme};
+    use skynet_app::ui::{ConfirmPill, Disclosure, Onboarding, Popover, Row, SettingsWindow, Theme};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
     /// What Windows reports about the screen and the theme.
@@ -163,6 +164,37 @@ mod app {
         ));
     }
 
+    /// Onboarding as `f` stands.
+    fn sync_onboarding(w: &Onboarding, f: &Flow, keys: &dyn KeyStore, s: &Settings) {
+        let model = |v: Vec<SharedString>| ModelRc::new(VecModel::from(v));
+        w.set_points(model(disclosure::POINTS.iter().map(|p| (*p).into()).collect()));
+        w.set_providers(model(onboarding::PROVIDERS.iter().map(|p| p.label.into()).collect()));
+        w.set_voices(model(onboarding::VOICES.iter().map(|v| (*v).into()).collect()));
+        w.set_talk_keys(model(onboarding::TALK_KEYS.iter().map(|k| (*k).into()).collect()));
+        w.set_steps(Step::ALL.len() as i32);
+        w.set_step(f.step.index() as i32);
+        w.set_heading(f.step.title().into());
+        w.set_subtitle(f.step.subtitle().into());
+        w.set_primary_text(f.step.primary().into());
+        w.set_can_back(f.can_go_back());
+        w.set_provider_index(f.provider as i32);
+        w.set_needs_key(f.chosen().env.is_some());
+        w.set_can_skip(f.can_skip_key());
+        w.set_key_note(f.key_note(keys).into());
+        w.set_voice_index(f.voice as i32);
+        w.set_at_login(f.at_login);
+        w.set_leave_note(
+            if disclosure::needed(s.disclosure) {
+                "Nothing has been shared. SkyNet quits, and setup comes back next time."
+            } else if s.onboarding < onboarding::VERSION {
+                "SkyNet starts with what you chose so far. Setup comes back next time."
+            } else {
+                "Your settings stay as they were."
+            }
+            .into(),
+        );
+    }
+
     /// Save a window as a PNG (`--shots`).
     fn snapshot(w: &slint::Window, path: &std::path::Path) -> Result<(), String> {
         let buf = w.take_snapshot().map_err(|e| e.to_string())?;
@@ -200,6 +232,7 @@ mod app {
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
         disclosure_w.set_points(ModelRc::new(VecModel::from(points)));
+        let onboard = Onboarding::new().map_err(|e| e.to_string())?;
 
         type Step = Box<dyn Fn() -> Result<(), String>>;
         let mut steps: Vec<Step> = vec![];
@@ -238,6 +271,23 @@ mod app {
             }
             shot!(settings, "settings");
             shot!(disclosure_w, "disclosure");
+            for step in onboarding::Step::ALL {
+                let (w, path) = (onboard.as_weak(), dir.join(format!("onboarding-{}-{theme}.png", step.index() + 1)));
+                let w2 = w.clone();
+                steps.push(Box::new(move || {
+                    let w = w2.upgrade().ok_or("gone")?;
+                    let s = Settings::default();
+                    let f = Flow { step, ..Flow::new(&s) };
+                    sync_onboarding(&w, &f, &skynet_app::secrets::MemoryStore::default(), &s);
+                    w.global::<Theme>().set_dark(dark);
+                    w.show().map_err(|e| e.to_string())
+                }));
+                steps.push(Box::new(move || {
+                    let w = w.upgrade().ok_or("gone")?;
+                    snapshot(w.window(), &path)?;
+                    w.hide().map_err(|e| e.to_string())
+                }));
+            }
         }
         // The overlay's drawings, offscreen over a neutral backdrop.
         {
@@ -651,30 +701,143 @@ mod app {
             });
         }
 
-        // The disclosure once, then the brain.
-        if disclosure::needed(settings.borrow().disclosure) {
-            let d = Disclosure::new().map_err(|e| e.to_string())?;
-            d.global::<Theme>().set_dark(system::dark());
-            d.set_heading(disclosure::TITLE.into());
-            let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
-            d.set_points(ModelRc::new(VecModel::from(points)));
-            let (dw, pw, settings, start, path) = (d.as_weak(), popover.as_weak(), settings.clone(), start.clone(), settings_path.clone());
-            d.on_accept(move || {
+        // Onboarding (with the disclosure) on a first run or a newer
+        // version, and from Settings > Run setup again; then the brain.
+        let onboard = Onboarding::new().map_err(|e| e.to_string())?;
+        let flow = Rc::new(std::cell::RefCell::new(Flow::new(&settings.borrow())));
+        let open_onboarding = {
+            let (w, flow, settings, keys) = (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone());
+            Rc::new(move || {
+                let Some(w) = w.upgrade() else { return };
+                let s = settings.borrow();
+                *flow.borrow_mut() = Flow::new(&s);
+                w.set_key_value("".into());
+                w.set_error("".into());
+                w.set_confirm_leave(false);
+                sync_onboarding(&w, &flow.borrow(), keys.as_ref(), &s);
+                w.global::<Theme>().set_dark(system::dark());
+                let _ = w.show();
+                system::to_front("Set up SkyNet");
+            })
+        };
+        // The UI's choices into the flow, before any move.
+        fn read_back(w: &Onboarding, f: &mut Flow) {
+            f.voice = w.get_voice_index().clamp(0, 1) as usize;
+            f.at_login = w.get_at_login();
+        }
+        {
+            let (w, flow, settings, keys, start, path) =
+                (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone(), start.clone(), settings_path.clone());
+            let pw = popover.as_weak();
+            onboard.on_next(move || {
+                let Some(w) = w.upgrade() else { return };
+                let mut f = flow.borrow_mut();
                 let mut s = settings.borrow_mut();
-                s.disclosure = disclosure::VERSION;
-                let _ = s.save(&path);
-                start(s.clone());
-                if let Some(d) = dw.upgrade() {
-                    let _ = d.hide();
+                read_back(&w, &mut f);
+                w.set_error("".into());
+                if f.step == Step::Finish {
+                    let exe = std::env::current_exe().unwrap_or_default();
+                    let done = f.finish(&mut s, &path, keys.as_ref(), &login::Registry, &exe);
+                    let _ = w.hide();
+                    start(s.clone());
+                    if let Some(p) = pw.upgrade() {
+                        if let Err(e) = done {
+                            p.set_message(e.into());
+                        }
+                        show_popover(&p);
+                    }
+                    return;
                 }
-                if let Some(p) = pw.upgrade() {
-                    show_popover(&p);
+                f.key = w.get_key_value().to_string();
+                match f.next(&mut s, keys.as_ref()) {
+                    Ok(()) => {
+                        w.set_key_value("".into());
+                        if let Err(e) = s.save(&path) {
+                            w.set_error(e.into());
+                        }
+                    }
+                    Err(e) => {
+                        f.key.clear();
+                        w.set_error(e.into());
+                    }
+                }
+                sync_onboarding(&w, &f, keys.as_ref(), &s);
+            });
+        }
+        {
+            let (w, flow, settings, keys) = (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone());
+            onboard.on_back(move || {
+                let Some(w) = w.upgrade() else { return };
+                let mut f = flow.borrow_mut();
+                read_back(&w, &mut f);
+                f.back();
+                w.set_error("".into());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+            });
+        }
+        {
+            let (w, flow, settings, keys) = (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone());
+            onboard.on_skip_key(move || {
+                let Some(w) = w.upgrade() else { return };
+                let mut f = flow.borrow_mut();
+                f.skip_key();
+                w.set_key_value("".into());
+                w.set_error("".into());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+            });
+        }
+        {
+            let (w, flow, settings, keys) = (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone());
+            onboard.on_provider_picked(move |i| {
+                let Some(w) = w.upgrade() else { return };
+                let mut f = flow.borrow_mut();
+                f.pick_provider(i.max(0) as usize);
+                w.set_key_value("".into());
+                w.set_error("".into());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+            });
+        }
+        {
+            let (w, flow, settings, start) = (onboard.as_weak(), flow.clone(), settings.clone(), start.clone());
+            let pw = popover.as_weak();
+            onboard.on_leave(move || {
+                let Some(w) = w.upgrade() else { return };
+                w.set_key_value("".into());
+                let s = settings.borrow().clone();
+                match flow.borrow_mut().leave(&s) {
+                    Leave::Quit => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Leave::Close => {
+                        let _ = w.hide();
+                        start(s); // a no-op when the brain already runs these settings
+                        if let Some(p) = pw.upgrade() {
+                            show_popover(&p);
+                        }
+                    }
                 }
             });
-            d.on_quit(|| {
-                let _ = slint::quit_event_loop();
+        }
+        {
+            let w = onboard.as_weak();
+            onboard.window().on_close_requested(move || {
+                if let Some(w) = w.upgrade() {
+                    w.set_confirm_leave(true);
+                }
+                slint::CloseRequestResponse::KeepWindowShown
             });
-            d.show().map_err(|e| e.to_string())?;
+        }
+        {
+            let (sw, open) = (settings_win.as_weak(), open_onboarding.clone());
+            settings_win.on_run_setup(move || {
+                if let Some(w) = sw.upgrade() {
+                    let _ = w.hide();
+                }
+                open();
+            });
+        }
+        if onboarding::needed(&settings.borrow()) {
+            open_onboarding();
         } else {
             start(settings.borrow().clone());
             if !tray_only {

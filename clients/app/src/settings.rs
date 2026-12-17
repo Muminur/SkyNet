@@ -1,6 +1,6 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
-//! mode, the Private-mode app, confirmations, the disclosure the user
-//! accepted and launch at login. Keys never live here (`secrets.rs`).
+//! mode, the Private-mode app, confirmations, the disclosure and the
+//! onboarding the user finished, and launch at login. Keys never live here (`secrets.rs`).
 
 use std::path::Path;
 
@@ -18,7 +18,7 @@ pub struct Settings {
     pub provider: String,
     /// The safety checker (`local` needs no key).
     pub decider: String,
-    /// Speech to text, for the brain's voice paths.
+    /// Speech to text, for the brain's voice paths (empty: no voice).
     pub stt: String,
     pub mode: String,
     /// Private mode: share and act on this app only (Background needs one).
@@ -29,6 +29,8 @@ pub struct Settings {
     pub countdown_s: u32,
     /// The disclosure version the user accepted (0: not yet).
     pub disclosure: u32,
+    /// The onboarding version the user finished (0: not yet).
+    pub onboarding: u32,
     pub launch_at_login: bool,
 }
 
@@ -43,6 +45,7 @@ impl Default for Settings {
             confirmations: true,
             countdown_s: 3,
             disclosure: 0,
+            onboarding: 0,
             launch_at_login: false,
         }
     }
@@ -84,12 +87,15 @@ impl Settings {
 
     /// The brain's settings as its environment (SKYNET_*). Keys come separately.
     pub fn brain_env(&self) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             ("SKYNET_PROVIDER".into(), self.provider.clone()),
             ("SKYNET_DECIDER".into(), self.decider.clone()),
-            ("SKYNET_STT".into(), self.stt.clone()),
-            ("SKYNET_CONFIRMATIONS".into(), if self.confirmations { "1" } else { "0" }.into()),
-        ]
+        ];
+        if !self.stt.trim().is_empty() {
+            env.push(("SKYNET_STT".into(), self.stt.trim().to_string()));
+        }
+        env.push(("SKYNET_CONFIRMATIONS".into(), if self.confirmations { "1" } else { "0" }.into()));
+        env
     }
 
     /// Why the current mode cannot start, if it cannot.
@@ -130,5 +136,24 @@ mod tests {
         s.app = "Notepad".into();
         assert!(s.mode_problem().is_none());
         assert!(s.brain_env().contains(&("SKYNET_PROVIDER".into(), "fake:demo".into())));
+    }
+
+    #[test]
+    fn speech_and_onboarding_round_trip() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-settings-stt-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = Settings { stt: "parakeet:v3".into(), onboarding: 1, ..Settings::default() };
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!((back.stt.as_str(), back.onboarding), ("parakeet:v3", 1));
+        assert!(back.brain_env().contains(&("SKYNET_STT".into(), "parakeet:v3".into())));
+        let off = Settings { stt: String::new(), ..back };
+        off.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.stt, "", "no voice stays no voice");
+        assert!(!back.brain_env().iter().any(|(k, _)| k == "SKYNET_STT"), "no voice: the brain keeps its own default");
+        std::fs::write(&path, "{\"disclosure\": 1}").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().onboarding, 0, "a file from before onboarding runs it");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
