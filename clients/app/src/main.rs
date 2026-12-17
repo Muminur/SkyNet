@@ -38,6 +38,7 @@ mod app {
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
     };
+    use skynet_app::tray::Toggle;
     use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -159,15 +160,48 @@ mod app {
             }
         }
 
-        /// This app's window titled `title`, if there is one.
+        /// This app's window titled `title`, if there is one. FindWindowW
+        /// alone gives the first window of any program with that title (an
+        /// Explorer window on a folder named SkyNet would hide the popover),
+        /// so every window with the title is looked at until one is ours.
         fn ours(title: &str) -> Option<windows::Win32::Foundation::HWND> {
-            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-            // SAFETY: looks a window up by title and reads its process id.
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+            let name = HSTRING::from(title);
+            let mut after = None;
+            // SAFETY: looks top-level windows up by title and reads their process ids.
             unsafe {
-                let h = FindWindowW(windows::core::PCWSTR::null(), &HSTRING::from(title)).ok()?;
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                (pid == std::process::id()).then_some(h)
+                for _ in 0..64 {
+                    let h = FindWindowExW(None, after, windows::core::PCWSTR::null(), &name).ok()?;
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid == std::process::id() {
+                        return Some(h);
+                    }
+                    after = Some(h);
+                }
+            }
+            None
+        }
+
+        /// Whether Windows shows this app's window `title` (None: not found).
+        pub fn on_screen(title: &str) -> Option<bool> {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+            // SAFETY: reads a flag of our own window.
+            ours(title).map(|h| unsafe { IsWindowVisible(h).as_bool() })
+        }
+
+        /// Show (and bring forward) or hide this app's window `title` with
+        /// Windows itself, when the toolkit's own call did not.
+        pub fn set_shown(title: &str, shown: bool) {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow};
+            if let Some(h) = ours(title) {
+                // SAFETY: shows or hides our own window.
+                unsafe {
+                    let _ = ShowWindow(h, if shown { SW_SHOW } else { SW_HIDE });
+                    if shown {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
             }
         }
 
@@ -253,9 +287,48 @@ mod app {
         ));
     }
 
+    /// A line in `%LOCALAPPDATA%\SkyNet\Logs\app.log` about the popover's
+    /// window: what was done, and what the toolkit and Windows say about it
+    /// (when the two disagree, the tray could not show it).
+    fn trace(what: &str, p: &Popover) {
+        use std::io::Write;
+        let line = format!(
+            "{} popover {what}: toolkit {}, windows {:?}\n",
+            history::now_ms(),
+            p.window().is_visible(),
+            system::on_screen(POPOVER_TITLE)
+        );
+        let dir = paths::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("app.log");
+        let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+        let file = std::fs::OpenOptions::new().create(true).append(!full).write(true).truncate(full).open(&path);
+        if let Ok(mut f) = file {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// The popover's title (ui.rs): how Windows finds its window.
+    const POPOVER_TITLE: &str = "SkyNet";
+
+    /// Hide the popover, in the toolkit and, if it stays on screen, in Windows.
+    fn hide_popover(p: &Popover, why: &str) {
+        let _ = p.hide();
+        if system::on_screen(POPOVER_TITLE) == Some(true) {
+            system::set_shown(POPOVER_TITLE, false);
+        }
+        trace(&format!("hidden ({why})"), p);
+    }
+
     /// The popover above the tray, at the bottom right of the work area.
     fn show_popover(p: &Popover, dark: bool) {
         p.global::<Theme>().set_dark(dark);
+        // The toolkit thinks it is shown while Windows has it hidden: a show
+        // would do nothing, so it is hidden in the toolkit first.
+        if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE)) == Toggle::Reshow {
+            trace("out of step, shown again", p);
+            let _ = p.hide();
+        }
         let _ = p.show();
         let (_, rh) = room(p.window(), false);
         let (w, h) = (400.0f32, 560.0f32.min(rh).max(420.0));
@@ -268,7 +341,12 @@ mod app {
             right - (w * sf) as i32 - margin,
             (bottom - (h * sf) as i32 - margin).max(top),
         ));
-        system::to_front("SkyNet");
+        system::to_front(POPOVER_TITLE);
+        if skynet_app::tray::needs_force(system::on_screen(POPOVER_TITLE)) {
+            trace("still hidden after show, shown by Windows", p);
+            system::set_shown(POPOVER_TITLE, true);
+        }
+        trace("shown", p);
     }
 
     /// The confirm pill at the bottom centre, above the taskbar.
@@ -824,7 +902,7 @@ mod app {
             popover.on_hide_me(move || {
                 replies.hush();
                 if let Some(p) = pw.upgrade() {
-                    let _ = p.hide();
+                    hide_popover(&p, "Esc");
                 }
             });
         }
@@ -1411,7 +1489,7 @@ mod app {
                             if let Some(why) = voice::talk_blocked(&settings.borrow().stt) {
                                 if let Some(p) = pw.upgrade() {
                                     p.set_message(why.into());
-                                    if !p.window().is_visible() {
+                                    if system::on_screen(POPOVER_TITLE) != Some(true) {
                                         show_popover(&p, dark_now(&settings.borrow()));
                                     }
                                 }
@@ -1453,8 +1531,12 @@ mod app {
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
                     match id.as_str() {
-                        "toggle" if p.window().is_visible() => {
-                            let _ = p.hide();
+                        // By what Windows shows, not only what the toolkit believes.
+                        "toggle"
+                            if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE))
+                                == Toggle::Hide =>
+                        {
+                            hide_popover(&p, "tray");
                         }
                         "toggle" | "open" => show_popover(&p, dark_now(&settings.borrow())),
                         "settings" => p.invoke_open_settings(),
