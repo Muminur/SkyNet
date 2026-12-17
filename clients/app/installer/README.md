@@ -3,6 +3,114 @@
 `skynet.wxs` is a per-user MSI for Windows 10 and 11 (x64). It needs no
 admin rights and installs nothing besides SkyNet: no Python, no runtime.
 
+Most people get it inside **`SkyNet-Setup.exe`**, the single-file setup
+(next section). The MSI on its own still works the same way.
+
+## The single-file setup (SkyNet-Setup.exe)
+
+[`packaging/windows`](../../../packaging/windows) builds two WiX 5 Burn
+bundles from one source (`bundle.wxs`), per user like the MSI (no admin
+prompt, no UAC):
+
+| File | Size | What it does |
+|---|---|---|
+| `SkyNet-Setup.exe` | 21.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 650 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup-Offline.exe` | 470 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
+
+What a setup installs:
+
+1. **SkyNet**: the MSI above, built with on-device speech (`build-msi.ps1
+   -Speech`: the brain with ONNX Runtime linked in, `DirectML.dll` and the
+   Visual C++ runtime DLLs app-local, so no Visual C++ redistributable
+   package is needed).
+2. **The speech model** (`speech-model.wxs`, a second per-user MSI): the
+   four Parakeet v3 files in
+   `%USERPROFILE%\.skynet\models\parakeet-tdt-0.6b-v3-int8`, where the
+   app and the brain look for them, with the names, sizes and SHA-256s of
+   `parakeet:v3` in `clients/brain/server/src/local_speech.rs`. It is
+   optional: **Options > On-device speech (about 650 MB)**, ticked by
+   default (`InstallSpeechModel=0` on the command line leaves it out). It is
+   not vital: if the download fails, SkyNet is still installed and
+   **Settings > Voice > Download** gets the model later.
+
+<p>
+  <img src="../../../assets/windows/real/setup-exe-welcome.png" alt="SkyNet Setup: Install SkyNet for you, with on-device speech, the MIT license link, Options, Install and Cancel." width="49%">
+  <img src="../../../assets/windows/real/setup-exe-options.png" alt="SkyNet Setup Options: the On-device speech (about 650 MB) checkbox, ticked." width="49%">
+</p>
+
+Apps & features shows one entry, **SkyNet** (the bundle); both MSIs are
+hidden. The setup's last page has **Launch SkyNet**, which starts
+`skynet.exe` and its first-run setup.
+
+```
+SkyNet-Setup.exe                       the window: Install, Options, Launch SkyNet
+SkyNet-Setup.exe /quiet                no window, everything by default
+SkyNet-Setup.exe /quiet InstallSpeechModel=0   without the speech model
+SkyNet-Setup.exe /uninstall /quiet     remove it (or Settings > Apps > SkyNet > Uninstall)
+SkyNet-Setup.exe /log setup.log        a log where you want it (default: %TEMP%\SkyNet_*.log)
+```
+
+A newer `SkyNet-Setup.exe` replaces the installed one (the bundle's
+UpgradeCode, and the MSI's `MajorUpgrade`), so there is still one entry.
+The model MSI keeps its ProductCode while the model's files stay the same,
+so an upgrade does not download the model again.
+
+**Uninstall** (Settings > Apps > SkyNet > Uninstall, or `/uninstall`)
+removes SkyNet, the shortcut, the launch-at-login value and the speech
+model the setup installed. From Apps & features the setup window opens on
+its uninstall page, with **Remove my data too** (off by default): ticked,
+`skynet.exe --remove-user-data` also removes `%APPDATA%\SkyNet`,
+`%LOCALAPPDATA%\SkyNet` (history, memory, logs), every `SkyNet/...` key in
+Credential Manager and the brain's own files in `%USERPROFILE%\.skynet`
+(not `models`). Without a window: `/uninstall /quiet RemoveUserData=1`.
+It never runs on an upgrade. Otherwise your data stays, so a reinstall
+picks up where you left off (the table under "Install, uninstall" below
+says how to remove it by hand). If you had downloaded the model in
+Settings before installing with speech, the setup takes it over and
+removes it on uninstall too.
+
+The download goes through `%LOCALAPPDATA%\Package Cache` (Burn's cache)
+and is deleted there once the model is installed: about 1.3 GB on the
+system drive while it installs, 650 MB after. Burn keeps only the setup's
+engine (about 1.4 MB, also for the offline setup) and the SkyNet MSI
+(about 21 MB) in that cache, for the uninstall.
+
+The setup's icon and the 64 px logo on its pages come from
+`assets/brand/skynet.ico` and `assets/brand/setup-logo-64.png`
+(`build-setup.ps1 -IconIco ... -LogoPng ...` to use others); without them
+the script uses the app's own `skynet.ico` and says so.
+
+### Build the setup
+
+Needs what the MSI needs (Rust with the GNU and MSVC toolchains, WiX 5)
+plus WiX's bootstrapper extension:
+
+```
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.Bal.wixext/5.0.2
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Jobs 3
+```
+
+`build-setup.ps1` runs `build-msi.ps1 -Speech`, checks with `dumpbin
+/dependents` (when Visual Studio's C++ tools are there) that every DLL the
+programs import comes with Windows or ships beside them, checks the four
+model files in your models folder (or `-ModelDir`) against
+`local_speech.rs`, downloading and checking any that are missing, builds
+`SkyNet-SpeechModel.msi`, then both bundles, and writes
+`<target>\dist\SkyNet-Setup.exe`, `SkyNet-Setup-Offline.exe` and
+`SHA256SUMS.txt`, printing sizes and SHA-256s. `-NoAppBuild` reuses the
+last MSI.
+
+To sign the setups, sign the programs and the MSIs first (see "Code
+signing"), then each bundle's engine and the bundle:
+
+```
+wix burn detach SkyNet-Setup.exe -engine engine.exe
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a engine.exe
+wix burn reattach SkyNet-Setup.exe -engine engine.exe -o SkyNet-Setup.exe
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a /d SkyNet SkyNet-Setup.exe
+```
+
 | What | Where |
 |---|---|
 | `skynet.exe` (the tray app) | `%LOCALAPPDATA%\Programs\SkyNet` |
@@ -80,12 +188,15 @@ login value (the MSI runs `skynet.exe --remove-login-item` before the files
 go; a failure there never blocks the uninstall). Only a value that starts
 the installed `skynet.exe` is removed: one that starts another copy, such as
 a development build, stays. It does **not** remove the
-user's data, so a reinstall picks up where it left off:
+user's data, so a reinstall picks up where it left off, unless asked to
+(the setup's **Remove my data too**, or `msiexec /x ... REMOVEUSERDATA=1`:
+`skynet.exe --remove-user-data` before the files go). By hand:
 
 | Kept | Where | To remove it by hand |
 |---|---|---|
 | Settings and one-time choices | `%APPDATA%\SkyNet` | delete the folder |
-| The brain's log | `%LOCALAPPDATA%\SkyNet\Logs` | delete the folder |
+| The brain's log, history and memory | `%LOCALAPPDATA%\SkyNet` (`Logs`, `history.json`, `memory.json`) | delete the folder |
+| A speech model downloaded in Settings (not by the setup) | `%USERPROFILE%\.skynet\models` | delete the folder |
 | API keys | Windows Credential Manager, `SkyNet/<ENV NAME>` | Control Panel > Credential Manager > Windows Credentials, remove each `SkyNet/...` entry |
 
 ## Code signing

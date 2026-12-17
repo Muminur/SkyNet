@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SkyNet-Setup.exe: one file that installs SkyNet for the current user (no
+  admin rights) with what it needs to work properly:
+
+    1. SkyNet (the per-user MSI from clients/scripts/build-msi.ps1 -Speech:
+       skynet.exe, skynet-brain.exe with on-device speech, DirectML.dll and
+       the Visual C++ runtime DLLs, app-local).
+    2. The on-device speech model, Parakeet v3 (speech-model.wxs), when the
+       "On-device speech" option is ticked (the default). Not vital: if it
+       cannot be downloaded, SkyNet is still installed and Settings > Voice >
+       Download gets the model later.
+
+  A WiX 5 Burn bundle with the standard bootstrapper application (theme.xml,
+  theme.wxl). Built by packaging/windows/build-setup.ps1, which passes:
+
+    Version     the workspace version from Cargo (the MSI's version too)
+    AppMsi      SkyNet-<version>-x64.msi
+    ModelMsi    SkyNet-SpeechModel.msi (its four files sit beside it)
+    ModelDir    the folder with the four model files (checked by SHA-256)
+    IconFile    skynet.ico; LogoFile the 64 px PNG from it
+    LicenseFile the repository's LICENSE
+    Offline     (defined: SkyNet-Setup-Offline.exe) the model files are
+                embedded; otherwise they are downloaded from the pinned
+                Hugging Face revision and Burn checks each one's size and
+                hash (computed by WiX from the checked files) before the
+                model MSI may use it.
+
+  Apps & features shows one entry, this bundle: both MSIs are hidden
+  (Visible="no", the default for chained MSIs). Uninstalling it removes
+  SkyNet and the model; user data stays (clients/app/installer/README.md).
+
+  Keep the UpgradeCode: a newer SkyNet-Setup.exe replaces the older bundle
+  through it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle
+      Name="SkyNet"
+      Manufacturer="SkyNet contributors"
+      Version="$(var.Version)"
+      UpgradeCode="09EAF144-3765-43EE-80A1-104BAC49C802"
+      IconSourceFile="$(var.IconFile)"
+      AboutUrl="https://github.com/Muminur/SkyNet"
+      HelpUrl="https://github.com/Muminur/SkyNet/blob/main/clients/app/installer/README.md"
+      UpdateUrl="https://github.com/Muminur/SkyNet/releases/latest"
+      DisableModify="yes"
+      Compressed="yes">
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+          Theme="hyperlinkLicense"
+          ThemeFile="$(sys.SOURCEFILEDIR)theme.xml"
+          LocalizationFile="$(sys.SOURCEFILEDIR)theme.wxl"
+          LogoFile="$(var.LogoFile)"
+          LicenseUrl="LICENSE.txt"
+          ShowVersion="yes" />
+      <!-- The license link opens this copy: it works offline too. -->
+      <Payload Name="LICENSE.txt" SourceFile="$(var.LicenseFile)" />
+    </BootstrapperApplication>
+
+    <!-- The Options page checkbox; InstallSpeechModel=0 on the command line too. -->
+    <Variable Name="InstallSpeechModel" Type="numeric" Value="1" bal:Overridable="yes" />
+    <!-- The uninstall page's "Remove my data" checkbox (off; /uninstall /quiet RemoveUserData=1 too). -->
+    <Variable Name="RemoveUserData" Type="numeric" Value="0" bal:Overridable="yes" />
+    <!-- "Launch SkyNet" on the last page: the installed app (skynet.wxs). -->
+    <Variable Name="LaunchTarget" Value="[LocalAppDataFolder]Programs\SkyNet\skynet.exe" />
+    <Variable Name="LaunchWorkingFolder" Value="[LocalAppDataFolder]Programs\SkyNet" />
+    <?ifdef Offline?>
+    <Variable Name="SpeechOptionOn" Value="With on-device speech: the Parakeet v3 model (about 650 MB, included in this setup), so your voice never leaves your PC. Options to change." />
+    <Variable Name="SpeechOptionText" Value="The Parakeet v3 speech model is included in this setup: nothing is downloaded. It turns your voice into text on this PC, with no account and no network. Untick it to skip it; Settings &gt; Voice can download it later." />
+    <Variable Name="SpeechProgressText" Value="Copying the speech model (about 650 MB)." />
+    <?else?>
+    <Variable Name="SpeechOptionOn" Value="With on-device speech: setup downloads the Parakeet v3 model (about 650 MB), so your voice never leaves your PC. Options to change." />
+    <Variable Name="SpeechOptionText" Value="Setup downloads the Parakeet v3 speech model (about 650 MB) from Hugging Face and checks every file. It turns your voice into text on this PC, with no account and no network. If the download fails, SkyNet is still installed; Settings &gt; Voice &gt; Download gets the model later." />
+    <Variable Name="SpeechProgressText" Value="Downloading the speech model (about 650 MB). This can take a few minutes; SkyNet works without it if the download fails." />
+    <?endif?>
+
+    <Chain>
+      <MsiPackage
+          Id="SkyNet"
+          SourceFile="$(var.AppMsi)"
+          Vital="yes">
+        <!-- "Remove my data" on the uninstall page (skynet.wxs, RemoveUserData). -->
+        <MsiProperty Name="REMOVEUSERDATA" Value="[RemoveUserData]" />
+      </MsiPackage>
+
+      <MsiPackage
+          Id="SpeechModel"
+          SourceFile="$(var.ModelMsi)"
+          Vital="no"
+          Cache="remove"
+          InstallCondition="InstallSpeechModel = 1">
+        <?ifndef Offline?>
+        <!--
+          The online setup: the model MSI is embedded, its files are not.
+          Burn downloads each from the pinned revision, checks its size and
+          hash and only then hands it to the MSI. The names are the MSI's
+          source layout (speech-model.wxs: the files' folders beside it).
+          Repository and revision: parakeet:v3 in local_speech.rs.
+          -d ModelUrl=... replaces it (a test of a failing download).
+        -->
+        <?ifndef ModelUrl?>
+        <?define ModelUrl = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273" ?>
+        <?endif?>
+        <?define ModelLayout = ".skynet\models\parakeet-tdt-0.6b-v3-int8" ?>
+        <?foreach ModelFile in config.json;vocab.txt;decoder_joint-model.int8.onnx;encoder-model.int8.onnx?>
+        <Payload Name="$(var.ModelLayout)\$(var.ModelFile)" SourceFile="$(var.ModelDir)\$(var.ModelFile)"
+                 Compressed="no" DownloadUrl="$(var.ModelUrl)/$(var.ModelFile)" />
+        <?endforeach?>
+        <?endif?>
+      </MsiPackage>
+    </Chain>
+  </Bundle>
+</Wix>
