@@ -53,6 +53,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// returns their answer; it may block until they answer or time runs out.
 pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 
+/// `memory.set` text, at most (the protocol's maxLength).
+pub const MEMORY_CHARS: usize = 2000;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -206,6 +209,19 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// History's "Replay in Dry-run": the brain starts it as a model task
+    /// (the title may be model text), so it is never remembered.
+    pub fn send_replay(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "replay": true }))
+    }
+
+    /// `memory.set`: the user's local memory as planner context for this
+    /// session ("" clears it), cut to the protocol's 2000 characters.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        let text: String = text.chars().take(MEMORY_CHARS).collect();
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -403,7 +419,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Clock(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

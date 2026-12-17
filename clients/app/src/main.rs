@@ -37,6 +37,7 @@ mod app {
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
     };
+    use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
     /// What Windows reports about the screen and the theme.
@@ -125,6 +126,39 @@ mod app {
                         let _ = SetForegroundWindow(h);
                     }
                 }
+            }
+        }
+
+        /// Put `text` on the clipboard as Unicode text.
+        pub fn copy(text: &str) -> Result<(), String> {
+            use windows::Win32::Foundation::{GlobalFree, HANDLE};
+            use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+            use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+            const CF_UNICODETEXT: u32 = 13;
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: the buffer is sized for `wide` and written while locked;
+            // once SetClipboardData succeeds the clipboard owns it, otherwise
+            // it is freed here. The clipboard is always closed again.
+            unsafe {
+                OpenClipboard(None).map_err(|e| e.to_string())?;
+                let put = (|| -> Result<(), String> {
+                    EmptyClipboard().map_err(|e| e.to_string())?;
+                    let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).map_err(|e| e.to_string())?;
+                    let dst = GlobalLock(mem) as *mut u16;
+                    if dst.is_null() {
+                        let _ = GlobalFree(Some(mem));
+                        return Err("the clipboard memory could not be locked".into());
+                    }
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))) {
+                        let _ = GlobalFree(Some(mem));
+                        return Err(e.to_string());
+                    }
+                    Ok(())
+                })();
+                let _ = CloseClipboard();
+                put
             }
         }
 
@@ -566,10 +600,18 @@ mod app {
 
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
+        // History and Memory, kept on this PC; fed on the session's thread.
+        let memory_on = settings.borrow().memory;
+        let memory = MemoryStore::open(&paths::memory_file());
+        let journal = Arc::new(Mutex::new(Journal::new(Some(paths::history_file()), memory, memory_on)));
+        let (journal_feed, memory_cmds) = (journal.clone(), cmds.clone());
         let weak = popover.as_weak();
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let notify: session::Notify = Arc::new(move |e: Event| {
+            if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
+                let _ = memory_cmds.send(Cmd::Memory(text));
+            }
             if rp.on_event(&e) {
                 return; // sound only
             }
@@ -608,7 +650,13 @@ mod app {
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
                         p.set_tasks(ModelRc::new(VecModel::from(rows)));
                     }
-                    Event::Confirm | Event::Voice(_) | Event::Stopped | Event::Planned(_) => {}
+                    Event::Confirm
+                    | Event::Voice(_)
+                    | Event::Stopped
+                    | Event::Planned(_)
+                    | Event::Task(_)
+                    | Event::Step { .. }
+                    | Event::Clock { .. } => {}
                     Event::Live { on, error } => {
                         p.set_live_detail(if on { "Listening and watching" } else { "" }.into());
                         if let Some(e) = error {
@@ -634,6 +682,47 @@ mod app {
             .spawn(move || session::run(rx, notify, session_pill, connect))
             .map_err(|e| e.to_string())?;
         let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
+
+        // History, Memory and per-app notes (the notes through the brain's own command).
+        let panels = panels::Panels::new(journal, panels::Hooks {
+            runner: {
+                let s = settings.clone();
+                Box::new(move || {
+                    Box::new(notes::BrainRunner { exe: brain_exe(), env: s.borrow().brain_env(), timeout: Duration::from_secs(30) })
+                })
+            },
+            apps: Arc::new(|| {
+                skynet_windows::win::desktop::running_apps()
+                    .into_iter()
+                    .map(|a| notes::RunningApp { exe: a.exe, description: a.description })
+                    .collect()
+            }),
+            utc_offset_s: Box::new(skynet_windows::win::desktop::utc_offset_s),
+            send_memory: {
+                let cmds = cmds.clone();
+                Box::new(move |text| {
+                    let _ = cmds.send(Cmd::Memory(text));
+                })
+            },
+            replay: {
+                let cmds = cmds.clone();
+                Box::new(move |text| {
+                    let _ = cmds.send(Cmd::Replay(text));
+                })
+            },
+            copy: Box::new(system::copy),
+            to_front: Box::new(system::to_front),
+            dark: Box::new(system::dark),
+            own: vec!["skynet".into(), "skynet-brain".into()],
+        })?;
+        {
+            let p = panels.clone();
+            popover.on_open_history(move || p.show_history());
+            let p = panels.clone();
+            settings_win.on_open_history(move || p.show_history());
+            let p = panels.clone();
+            settings_win.on_open_memory(move || p.show_memory());
+        }
 
         // Start (or restart) the brain off the UI thread: it can take seconds.
         let start = {
@@ -834,6 +923,7 @@ mod app {
                 w.set_mic_index(i as i32);
                 *mic_rows.borrow_mut() = rows;
                 w.set_drive_allowed(s.drive_allowed());
+                w.set_memory(s.memory);
                 let saved: Vec<&str> =
                     KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
                 w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
@@ -854,6 +944,7 @@ mod app {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
+            let panels = panels.clone();
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
@@ -885,6 +976,8 @@ mod app {
                 if let Some((id, _)) = mic_rows.borrow().get(w.get_mic_index().max(0) as usize) {
                     s.mic_device = id.clone();
                 }
+                s.memory = w.get_memory();
+                panels.memory_setting(s.memory);
                 *s = s.clone().clamped();
                 let exe = std::env::current_exe().unwrap_or_default();
                 let note = match (s.save(&path), login::apply(&login::Registry, s.launch_at_login, &exe)) {
@@ -959,6 +1052,7 @@ mod app {
         let menu = Menu::with_items(&[
             &MenuItem::with_id("open", "Open SkyNet", true, None),
             &MenuItem::with_id("settings", "Settings…", true, None),
+            &MenuItem::with_id("history", "History…", true, None),
             &PredefinedMenuItem::separator(),
             &mode_menu,
             &PredefinedMenuItem::separator(),
@@ -994,7 +1088,7 @@ mod app {
             .map_err(|e| e.to_string())?;
         let timer = slint::Timer::default();
         {
-            let (pw, pillw, pill) = (popover.as_weak(), pill_win.as_weak(), pill.clone());
+            let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
             let (cmds, talking, live_switch, replies, settings) =
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
@@ -1047,6 +1141,7 @@ mod app {
                         }
                         "toggle" | "open" => show_popover(&p),
                         "settings" => p.invoke_open_settings(),
+                        "history" => panels.show_history(),
                         "quit" => {
                             let _ = slint::quit_event_loop();
                         }

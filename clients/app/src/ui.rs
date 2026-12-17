@@ -58,10 +58,12 @@ slint::slint! {
         in property <bool> primary;
         in property <bool> danger;
         in property <bool> accent-text;
+        in property <bool> enabled: true;
         callback clicked;
         height: 32px;
         min-width: label.preferred-width + 28px;
         border-radius: 8px;
+        opacity: root.enabled ? 1 : 0.45;
         background: root.primary
             ? (ta.pressed ? Theme.canopy-deep : ta.has-hover ? Theme.canopy-hi : Theme.canopy)
             : (ta.pressed ? Theme.hairline-strong : ta.has-hover ? Theme.hover : Theme.sunken);
@@ -76,7 +78,8 @@ slint::slint! {
             vertical-alignment: center;
         }
         ta := TouchArea {
-            mouse-cursor: pointer;
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
             clicked => { root.clicked(); }
         }
     }
@@ -394,6 +397,7 @@ slint::slint! {
         callback mode-changed(int);
         callback app-changed(string);
         callback open-settings();
+        callback open-history();
         callback hide-me();
         property <color> status-tint: root.status == "Offline" ? Theme.cutaway
             : root.status == "Waiting for you" ? Theme.hold
@@ -633,6 +637,7 @@ slint::slint! {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
+                    Button { text: "History"; clicked => { root.open-history(); } }
                     Button {
                         text: "Stop";
                         danger: true;
@@ -852,6 +857,9 @@ slint::slint! {
         callback save-key(int, string);
         callback delete-key(int);
         callback run-setup();
+        in-out property <bool> memory: true;
+        callback open-memory();
+        callback open-history();
         VerticalLayout {
             padding: 20px;
             spacing: 14px;
@@ -964,6 +972,20 @@ slint::slint! {
                             vertical-alignment: center;
                         }
                         Button { text: "+"; width: 32px; clicked => { root.countdown = min(10, root.countdown + 1); } }
+                    }
+                }
+            }
+            SectionTitle { text: "MEMORY, NOTES AND HISTORY"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Toggle { text: "Memory: remember my recent tasks and stated preferences, on this PC only"; on <=> root.memory; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: "Memory and app notes…"; clicked => { root.open-memory(); } }
+                        Button { text: "History…"; clicked => { root.open-history(); } }
                     }
                 }
             }
@@ -1439,6 +1461,506 @@ slint::slint! {
                 padding-top: 4px;
                 Button { text: "Not now"; clicked => { root.cancel(); } }
                 Button { text: "Allow Drive"; primary: true; clicked => { root.allow(); } }
+            }
+        }
+    }
+
+    // ---- History, Memory and per-app notes (windows-history) ----
+
+    export struct HistoryRow { id: string, title: string, when: string, state: string, took: string }
+    export struct StepRow { n: string, words: string, line: string, ok: bool }
+    export struct NoteApp { label: string, lines: [string] }
+
+    component StateDot inherits Rectangle {
+        in property <string> state;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.state == "active" ? Theme.canopy
+            : root.state == "done" ? Theme.landed
+            : root.state == "stopped" ? Theme.ink3
+            : Theme.sky;
+    }
+
+    // History: past tasks newest first, a page at a time, and one task's actions.
+    export component HistoryWindow inherits Window {
+        title: "SkyNet History";
+        preferred-width: 780px;
+        preferred-height: 520px;
+        min-width: 640px;
+        min-height: 400px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in property <[HistoryRow]> rows;
+        in property <string> page-label;
+        in property <bool> has-newer;
+        in property <bool> has-older;
+        in-out property <string> query;
+        in property <string> selected;
+        in property <string> detail-title;
+        in property <string> detail-meta;
+        in property <string> detail-notes;
+        in property <[StepRow]> steps;
+        in property <string> empty-text: "No tasks yet";
+        // A task is running: Replay waits.
+        in property <bool> busy;
+        in property <string> action-status;
+        callback search(string);
+        callback page(int);
+        callback select(string);
+        callback replay(string);
+        callback copy-log(string);
+        HorizontalLayout {
+            Rectangle {
+                width: 280px;
+                background: Theme.sunken;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Field {
+                        text <=> root.query;
+                        placeholder: "Search tasks";
+                        changed text => { root.search(self.text); }
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 2px;
+                            for r in root.rows: Rectangle {
+                                height: 48px;
+                                border-radius: 8px;
+                                background: r.id == root.selected ? Theme.canopy-soft : row-ta.has-hover ? Theme.hover : transparent;
+                                row-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select(r.id); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        StateDot { state: r.state; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: r.title;
+                                            font-size: 13px;
+                                            color: Theme.ink;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: r.when;
+                                            font-size: 11px;
+                                            color: Theme.ink3;
+                                        }
+                                    }
+                                    Text {
+                                        text: r.took;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 11px;
+                                        color: Theme.ink3;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.has-newer: Button { text: "Newer"; height: 28px; clicked => { root.page(-1); } }
+                        Text {
+                            text: root.page-label;
+                            font-size: 11px;
+                            color: Theme.ink3;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.has-older: Button { text: "Older"; height: 28px; clicked => { root.page(1); } }
+                    }
+                }
+            }
+            Rectangle { width: 1px; background: Theme.hairline; }
+            if root.detail-title == "": VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text {
+                    text: root.empty-text;
+                    font-size: 13px;
+                    color: Theme.ink2;
+                    horizontal-alignment: center;
+                }
+            }
+            if root.detail-title != "": VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: root.detail-title;
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.detail-meta;
+                    font-size: 12px;
+                    color: Theme.ink2;
+                    wrap: word-wrap;
+                }
+                if root.detail-notes != "": Card {
+                    min-height: notes-text.preferred-height + 20px;
+                    notes-text := Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text: root.detail-notes;
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+                SectionTitle { text: root.steps.length == 0 ? "NO ACTIONS" : "ACTIONS"; }
+                Flickable {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        for s in root.steps: HorizontalLayout {
+                            spacing: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Text {
+                                text: s.n;
+                                width: 24px;
+                                font-family: "Cascadia Mono";
+                                font-size: 11px;
+                                color: Theme.ink3;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: s.words;
+                                    font-size: 13px;
+                                    color: Theme.ink;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: s.line;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11px;
+                                    color: Theme.ink3;
+                                    overflow: elide;
+                                }
+                            }
+                            Text {
+                                text: s.ok ? "✓" : "✕";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: s.ok ? Theme.landed : Theme.cutaway;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Replay in Dry-run";
+                        enabled: !root.busy;
+                        clicked => { root.replay(root.selected); }
+                    }
+                    Button {
+                        text: "Copy log";
+                        clicked => { root.copy-log(root.selected); }
+                    }
+                }
+                if root.action-status != "": Text {
+                    text: root.action-status;
+                    font-size: 12px;
+                    color: Theme.ink2;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // Memory (what is remembered, Clear) and the notes for one app.
+    export component MemoryWindow inherits Window {
+        title: "SkyNet Memory and Notes";
+        preferred-width: 560px;
+        preferred-height: 640px;
+        min-width: 480px;
+        min-height: 420px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in property <bool> memory-on: true;
+        in property <[string]> preferences;
+        in property <[string]> remembered;
+        in property <string> memory-status;
+        in-out property <bool> confirm-clear;
+        callback clear-memory();
+        in property <[NoteApp]> note-apps;
+        in property <[string]> choices;
+        in-out property <int> choice: -1;
+        in-out property <string> note-text;
+        in property <string> notes-status;
+        in property <bool> notes-enabled: true;
+        in property <bool> working;
+        in-out property <int> edit-app: -1;
+        in-out property <int> edit-line: -1;
+        in-out property <int> confirm-remove: -1;
+        callback add-note(int, string);
+        callback save-edit(int, int, string);
+        callback remove-app(int);
+        callback refresh();
+        Flickable {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Logo { }
+                    Text { text: "Memory and notes"; font-size: 18px; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
+                }
+                SectionTitle { text: "MEMORY"; }
+                Card {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: root.memory-on
+                                ? "Kept only on this PC, in your local app data. A short summary of your recent tasks and stated preferences goes to the model you picked with each request, so it plans with your context. Turn Memory off in Settings."
+                                : "Memory is off (Settings): nothing new is remembered and nothing is sent.";
+                            font-size: 12px;
+                            color: Theme.ink2;
+                            wrap: word-wrap;
+                        }
+                        if root.preferences.length == 0 && root.remembered.length == 0: Text {
+                            text: "Nothing remembered yet.";
+                            font-size: 13px;
+                            color: Theme.ink3;
+                        }
+                        for p in root.preferences: Text {
+                            text: "Preference · " + p;
+                            font-size: 13px;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                        }
+                        for t in root.remembered: Text {
+                            text: "Task · " + t;
+                            font-size: 13px;
+                            color: Theme.ink;
+                            overflow: elide;
+                        }
+                        if root.memory-status != "": Text {
+                            text: root.memory-status;
+                            font-size: 12px;
+                            color: Theme.cutaway;
+                            wrap: word-wrap;
+                        }
+                        if !root.confirm-clear: HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: "Clear memory";
+                                danger: true;
+                                clicked => { root.confirm-clear = true; }
+                            }
+                        }
+                        if root.confirm-clear: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Forget everything SkyNet remembers? This cannot be undone.";
+                                font-size: 12px;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button { text: "Cancel"; clicked => { root.confirm-clear = false; } }
+                            Button {
+                                text: "Clear";
+                                danger: true;
+                                clicked => {
+                                    root.confirm-clear = false;
+                                    root.clear-memory();
+                                }
+                            }
+                        }
+                    }
+                }
+                SectionTitle { text: "NOTES FOR ONE APP"; }
+                Card {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: "Instructions the model follows in one app only, such as how to sign emails in Outlook. An app's notes are sent only while SkyNet works in that app (Background), never for other apps. They never turn confirmations off.";
+                            font-size: 12px;
+                            color: Theme.ink2;
+                            wrap: word-wrap;
+                        }
+                        if !root.notes-enabled: Text {
+                            text: "Notes are off in the brain's config (app_notes = false), so none are sent.";
+                            font-size: 12px;
+                            color: Theme.hold;
+                            wrap: word-wrap;
+                        }
+                        for app[i] in root.note-apps: VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: app.label;
+                                    font-size: 13px;
+                                    font-weight: 650;
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                if root.confirm-remove != i: Button {
+                                    text: "Remove";
+                                    danger: true;
+                                    height: 28px;
+                                    clicked => { root.confirm-remove = i; }
+                                }
+                            }
+                            if root.confirm-remove == i: HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Remove all notes for " + app.label + "?";
+                                    font-size: 12px;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Button { text: "Cancel"; height: 28px; clicked => { root.confirm-remove = -1; } }
+                                Button {
+                                    text: "Remove all notes";
+                                    danger: true;
+                                    height: 28px;
+                                    clicked => {
+                                        root.confirm-remove = -1;
+                                        root.remove-app(i);
+                                    }
+                                }
+                            }
+                            for line[j] in app.lines: HorizontalLayout {
+                                spacing: 8px;
+                                padding-left: 10px;
+                                Text {
+                                    text: "• " + line;
+                                    font-size: 12px;
+                                    color: root.edit-app == i && root.edit-line == j ? Theme.canopy : Theme.ink2;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Button {
+                                    text: "Edit";
+                                    height: 26px;
+                                    clicked => {
+                                        root.edit-app = i;
+                                        root.edit-line = j;
+                                        root.note-text = line;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.hairline; }
+                        if root.edit-app < 0: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Running apps";
+                                font-size: 12px;
+                                color: Theme.ink2;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button { text: "Refresh"; height: 26px; clicked => { root.refresh(); } }
+                        }
+                        if root.edit-app < 0: Rectangle {
+                            height: 120px;
+                            border-radius: 8px;
+                            background: Theme.sunken;
+                            Flickable {
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding: 4px;
+                                    if root.choices.length == 0: Text {
+                                        text: "No apps with a window found. Open the app, then Refresh.";
+                                        font-size: 12px;
+                                        color: Theme.ink3;
+                                        wrap: word-wrap;
+                                    }
+                                    for c[k] in root.choices: Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: k == root.choice ? Theme.canopy-soft : pick-ta.has-hover ? Theme.hover : transparent;
+                                        pick-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.choice = k; }
+                                        }
+                                        Text {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            text: c;
+                                            font-size: 13px;
+                                            font-weight: k == root.choice ? 650 : 400;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                horizontal-stretch: 1;
+                                text <=> root.note-text;
+                                placeholder: root.edit-app >= 0 ? "Change the note" : "A note for the app you picked";
+                            }
+                            if root.edit-app >= 0: Button {
+                                text: "Cancel";
+                                height: 38px;
+                                clicked => {
+                                    root.edit-app = -1;
+                                    root.edit-line = -1;
+                                    root.note-text = "";
+                                }
+                            }
+                            Button {
+                                text: root.working ? "Working…" : root.edit-app >= 0 ? "Save change" : "Add note";
+                                primary: true;
+                                height: 38px;
+                                clicked => {
+                                    if (root.working) {
+                                    } else if (root.edit-app >= 0) {
+                                        root.save-edit(root.edit-app, root.edit-line, root.note-text);
+                                    } else {
+                                        root.add-note(root.choice, root.note-text);
+                                    }
+                                }
+                            }
+                        }
+                        if root.notes-status != "": Text {
+                            text: root.notes-status;
+                            font-size: 12px;
+                            color: Theme.cutaway;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
     }
