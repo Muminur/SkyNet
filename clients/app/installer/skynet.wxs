@@ -9,6 +9,8 @@
     BrainExe     skynet-brain.exe, release build
     IconFile     skynet.ico (written by the app crate's icon example)
     LicenseFile  the repository's LICENSE
+    SpeechDir    (with -Speech) the folder with DirectML.dll and the
+                 Visual C++ runtime DLLs for the speech brain
 
   Installs to %LOCALAPPDATA%\Programs\SkyNet: skynet.exe and
   skynet-brain.exe side by side (the app finds the brain next to itself,
@@ -76,6 +78,22 @@
       </Component>
     </ComponentGroup>
 
+    <!--
+      On-device speech (build-msi.ps1 -Speech passes SpeechDir): the brain
+      is built with ONNX Runtime linked in and needs DirectML.dll and the
+      Visual C++ runtime beside it (app-local; the list matches $CrtDlls).
+    -->
+    <?ifdef SpeechDir?>
+    <ComponentGroup Id="SpeechFiles" Directory="INSTALLFOLDER">
+      <?foreach Dll in DirectML.dll;msvcp140.dll;msvcp140_1.dll;vcruntime140.dll;vcruntime140_1.dll?>
+      <Component>
+        <File Name="$(Dll)" Source="$(var.SpeechDir)\$(Dll)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="$(Dll)" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <?endforeach?>
+    </ComponentGroup>
+    <?endif?>
+
     <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
       <Shortcut
           Id="SkyNetShortcut"
@@ -90,6 +108,9 @@
     <Feature Id="Main" Title="SkyNet" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="StartMenuShortcut" />
+      <?ifdef SpeechDir?>
+      <ComponentGroupRef Id="SpeechFiles" />
+      <?endif?>
     </Feature>
 
     <!--
