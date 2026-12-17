@@ -860,8 +860,14 @@ mod app {
         Ok(Parts { transport, backends, monitor, binding, overlay, clipboard })
     }
 
+    /// The tray icon: the exe's icon resource at the size Windows draws tray
+    /// icons at (16 to 24 px get the small mark's own pixels), or the
+    /// built-in 32 px tile when the exe was built without the resource.
     fn icon() -> tray_icon::Icon {
-        tray_icon::Icon::from_rgba(skynet_app::icon::drop_rgba(32), 32, 32).expect("a valid icon")
+        use skynet_app::icon;
+        tray_icon::Icon::from_resource(icon::RESOURCE_ID, None)
+            .or_else(|_| tray_icon::Icon::from_rgba(icon::tray_rgba().to_vec(), icon::TRAY_SIDE, icon::TRAY_SIDE))
+            .expect("a valid icon")
     }
 
     pub fn run() -> Result<(), String> {

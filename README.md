@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/skynet-banner.svg" alt="SkyNet: Talk. It clicks. An open-source desktop agent for Windows, built in Rust." width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/skynet-banner-dark.png">
+    <img src="assets/brand/skynet-banner-light.png" alt="SkyNet: Talk. It clicks. An open-source desktop agent for Windows, built in Rust." width="100%">
+  </picture>
 </p>
 
 <h3 align="center">You talk. It clicks.<br>An open-source desktop agent for Windows, in 100% Rust.</h3>
