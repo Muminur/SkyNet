@@ -161,6 +161,12 @@ pub struct State {
     pub live: Option<Arc<crate::live::LiveAgent>>,
     /// The thread of the Live batch that holds the acting turn.
     pub live_turn: Option<std::thread::ThreadId>,
+    /// The drawing lane of the brain planning the running task, for
+    /// `draw.event` feedback (`Session.planning`).
+    pub planning: Option<Arc<Mutex<crate::planner::DrawLane>>>,
+    /// `draw.event` feedback that arrived between tasks: the next task's
+    /// hints (at most 4).
+    pub draw_notes: Vec<String>,
 }
 
 impl State {
@@ -216,6 +222,8 @@ impl State {
             last_jpeg: None,
             live: None,
             live_turn: None,
+            planning: None,
+            draw_notes: vec![],
         }
     }
 
@@ -837,7 +845,7 @@ impl Session {
                 }
             }
             ClientEvent::AnswerInsert(a) => self.insert_answer(&a.text)?,
-            ClientEvent::DrawEvent(_) => {} // this brain sends no drawings yet
+            ClientEvent::DrawEvent(d) => self.draw_event(&d)?,
             ClientEvent::LiveStart(l) => {
                 // The client already has a live.state with the reason; the
                 // session stays open so it can retry.
@@ -1014,11 +1022,12 @@ impl Session {
     /// The planner's hints for a task (`Session.brain`): the mode, the
     /// client's state and the user's memory.
     pub fn planner_hints(&self) -> Vec<String> {
-        let st = self.lock();
+        let mut st = self.lock();
         let mut hints = vec![];
         if st.mode == "background" && st.resolved_platform() == "macos" {
             hints.push(crate::prompt::BACKGROUND_HINT.to_string());
         }
+        hints.append(&mut st.draw_notes);
         let mut state = st.client_state_py.clone();
         state.remove("ax_focus");
         state.remove("drive_consent");
@@ -1040,6 +1049,21 @@ impl Session {
             hints.push(crate::prompt::guide_history_hint(&gh));
         }
         hints
+    }
+
+    /// `draw.event` from the client: the user cleared or dismissed drawings,
+    /// one moved with its window, or drawing was paused. Becomes one
+    /// feedback line for the running task's planner (or the next task's).
+    pub fn draw_event(&self, d: &skynet_protocol::brain::DrawEvent) -> Result<(), EventError> {
+        let (kind, ids, by) = draw_event_parts(d)?;
+        let mut st = self.lock();
+        if let Some(lane) = st.planning.clone() {
+            drop(st);
+            lane.lock().unwrap_or_else(|e| e.into_inner()).event(kind, &ids, by);
+        } else {
+            add_draw_note(&mut st.draw_notes, skynet_lines::draw::feedback_line(kind, &ids, by));
+        }
+        Ok(())
     }
 
     /// (request, result, from the user) of earlier tasks that still count:
@@ -1733,6 +1757,39 @@ fn drop_audio(st: &mut State) {
     st.audio.clear();
     if let Some(mut e) = st.early.take() {
         e.cancel();
+    }
+}
+
+/// A `draw.event`'s kind, ids and reporter, checked: at most 32 ids, each a
+/// drawing name (`Session.draw_event`).
+pub fn draw_event_parts(
+    d: &skynet_protocol::brain::DrawEvent,
+) -> Result<(&'static str, Vec<String>, &'static str), EventError> {
+    use skynet_protocol::brain::{DrawBy, DrawKind};
+    let kind = match d.kind {
+        DrawKind::Cleared => "cleared",
+        DrawKind::Dismissed => "dismissed",
+        DrawKind::Moved => "moved",
+        DrawKind::Paused => "paused",
+        DrawKind::Resumed => "resumed",
+    };
+    let by = match d.by {
+        Some(DrawBy::Client) => "client",
+        Some(DrawBy::User) | None => "user",
+    };
+    let ids = d.ids.clone().unwrap_or_default();
+    if ids.len() > 32 || !ids.iter().all(|i| skynet_lines::draw::valid_id(i)) {
+        return Err("invalid draw ids".into());
+    }
+    Ok((kind, ids, by))
+}
+
+/// A `draw.event` line between tasks: kept once, the last four.
+pub fn add_draw_note(notes: &mut Vec<String>, line: String) {
+    if !notes.contains(&line) {
+        notes.push(line);
+        let extra = notes.len().saturating_sub(4);
+        notes.drain(..extra);
     }
 }
 

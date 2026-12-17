@@ -26532,5 +26532,1248 @@
     ]
    ]
   }
+ },
+ "draw": {
+  "guide_verbs": [
+   "answer",
+   "arrow",
+   "box",
+   "card",
+   "circle",
+   "clear",
+   "done",
+   "el_answer",
+   "el_arrow",
+   "el_box",
+   "el_card",
+   "el_circle",
+   "el_ellipse",
+   "el_highlight",
+   "el_label",
+   "el_point",
+   "el_step",
+   "ellipse",
+   "erase",
+   "highlight",
+   "inspect",
+   "label",
+   "line",
+   "marker",
+   "note",
+   "pen",
+   "point_at",
+   "say",
+   "step",
+   "stroke",
+   "task",
+   "text",
+   "wait"
+  ],
+  "show_verbs": [
+   "answer",
+   "arrow",
+   "box",
+   "card",
+   "circle",
+   "clear",
+   "el_answer",
+   "el_arrow",
+   "el_box",
+   "el_card",
+   "el_circle",
+   "el_ellipse",
+   "el_highlight",
+   "el_label",
+   "el_point",
+   "el_step",
+   "ellipse",
+   "erase",
+   "highlight",
+   "label",
+   "line",
+   "marker",
+   "pen",
+   "point_at",
+   "step",
+   "stroke",
+   "text"
+  ],
+  "refusals": [
+   [
+    true,
+    "circle 640 315 24 \"Send\"",
+    0.0,
+    "circle 640 315 24 \"Send\"",
+    "circle",
+    false,
+    "Send",
+    null
+   ],
+   [
+    true,
+    "circle 640 315 24",
+    0.375,
+    "circle 640 315 24",
+    "circle",
+    true,
+    "",
+    null
+   ],
+   [
+    true,
+    "arrow 10 20 300 200",
+    0.75,
+    "arrow 10 20 300 200",
+    "arrow",
+    true,
+    "",
+    null
+   ],
+   [
+    true,
+    "arrow 10 20 300 200 straight",
+    1.125,
+    "arrow 10 20 300 200 straight",
+    "arrow",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "highlight 100 100 200 50",
+    1.5,
+    "highlight 100 100 200 50",
+    "highlight",
+    true,
+    "",
+    null
+   ],
+   [
+    true,
+    "highlight 100 100 200 50 keep",
+    1.875,
+    "highlight 100 100 200 50 keep",
+    "highlight",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "clear",
+    2.25,
+    "clear",
+    "clear",
+    true,
+    "",
+    null
+   ],
+   [
+    true,
+    "box 100 100 200 50",
+    2.625,
+    "box 100 100 200 50",
+    "box",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "rect 100 100 200 50",
+    3.0,
+    "box 100 100 200 50",
+    "box",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "oval 10 10 50 40",
+    3.375,
+    "ellipse 10 10 50 40",
+    "ellipse",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "badge 1 640 315",
+    3.75,
+    "step 1 640 315",
+    "step",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "callout 640 315 \"Click here\"",
+    4.125,
+    "card 640 315 \"Click here\"",
+    "card",
+    false,
+    "Click here",
+    null
+   ],
+   [
+    true,
+    "polyline 10 10 50 50 90 10",
+    4.5,
+    "stroke 10 10 50 50 90 10",
+    "stroke",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "highlighter 100 100 40 0",
+    4.875,
+    "marker 100 100 40 0",
+    "marker",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "eraser @a",
+    5.25,
+    "erase @a",
+    "erase",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "erase 0 0 100 100",
+    5.625,
+    "erase 0 0 100 100",
+    "erase",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "answer \"The **Start** button is at the bottom left.\"",
+    6.0,
+    "answer \"The **Start** button is at the bottom left.\"",
+    "answer",
+    false,
+    "The **Start** button is at the bottom left.",
+    null
+   ],
+   [
+    true,
+    "answer The menu is at the top",
+    6.375,
+    "answer \"The menu is at the top\"",
+    "answer",
+    false,
+    "The menu is at the top",
+    null
+   ],
+   [
+    true,
+    "box #3 \"Send\"",
+    6.75,
+    "box #3 \"Send\"",
+    "el_box",
+    false,
+    "Send",
+    null
+   ],
+   [
+    true,
+    "circle #3",
+    7.125,
+    "circle #3",
+    "el_circle",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "arrow #3 \"here\"",
+    7.5,
+    "arrow #3 \"here\"",
+    "el_arrow",
+    false,
+    "here",
+    null
+   ],
+   [
+    true,
+    "step 2 #3",
+    7.875,
+    "step 2 #3",
+    "el_step",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "label #3 \"Send\"",
+    8.25,
+    "label #3 \"Send\"",
+    "el_label",
+    false,
+    "Send",
+    null
+   ],
+   [
+    true,
+    "card #3 \"Click it\"",
+    8.625,
+    "card #3 \"Click it\"",
+    "el_card",
+    false,
+    "Click it",
+    null
+   ],
+   [
+    true,
+    "answer #3 \"Click Send\"",
+    9.0,
+    "answer #3 \"Click Send\"",
+    "el_answer",
+    false,
+    "Click Send",
+    null
+   ],
+   [
+    true,
+    "highlight #3",
+    9.375,
+    "highlight #3",
+    "el_highlight",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "ellipse #3",
+    9.75,
+    "ellipse #3",
+    "el_ellipse",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "line 0 0 100 100",
+    10.125,
+    "line 0 0 100 100",
+    "line",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "text 50 50 \"hi\"",
+    10.5,
+    "text 50 50 \"hi\"",
+    "text",
+    false,
+    "hi",
+    null
+   ],
+   [
+    true,
+    "pen 100 100 10 0 0 10",
+    10.875,
+    "pen 100 100 10 0 0 10",
+    "pen",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "marker 100 100 40 0",
+    11.25,
+    "marker 100 100 40 0",
+    "marker",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "label 10 10 \"x\" @n1 color=red keep",
+    11.625,
+    "label 10 10 \"x\" @n1 color=red keep",
+    "label",
+    false,
+    "x",
+    null
+   ],
+   [
+    true,
+    "circle 640 315 24 @c keep",
+    12.0,
+    "circle 640 315 24 @c keep",
+    "circle",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "circle 640 315 24 @c keep",
+    12.375,
+    "circle 640 315 24 @c keep",
+    "circle",
+    false,
+    "",
+    "drawing too fast (at most 24 in 10 s)"
+   ],
+   [
+    true,
+    "erase @c",
+    12.75,
+    "erase @c",
+    "erase",
+    false,
+    "",
+    null
+   ],
+   [
+    true,
+    "answer \"one\"",
+    13.125,
+    "answer \"one\"",
+    "answer",
+    false,
+    "one",
+    null
+   ],
+   [
+    true,
+    "answer \"two\"",
+    13.5,
+    "answer \"two\"",
+    "answer",
+    false,
+    "two",
+    null
+   ],
+   [
+    true,
+    "answer \"three\"",
+    13.875,
+    "answer \"three\"",
+    "answer",
+    false,
+    "three",
+    "at most 2 answer cards per turn"
+   ],
+   [
+    false,
+    "circle 640 315 24 \"Send\"",
+    0.0,
+    "circle 640 315 24 \"Send\"",
+    "circle",
+    false,
+    "Send",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "circle 640 315 24",
+    0.375,
+    "circle 640 315 24",
+    "circle",
+    true,
+    "",
+    null
+   ],
+   [
+    false,
+    "arrow 10 20 300 200",
+    0.75,
+    "arrow 10 20 300 200",
+    "arrow",
+    true,
+    "",
+    null
+   ],
+   [
+    false,
+    "arrow 10 20 300 200 straight",
+    1.125,
+    "arrow 10 20 300 200 straight",
+    "arrow",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "highlight 100 100 200 50",
+    1.5,
+    "highlight 100 100 200 50",
+    "highlight",
+    true,
+    "",
+    null
+   ],
+   [
+    false,
+    "highlight 100 100 200 50 keep",
+    1.875,
+    "highlight 100 100 200 50 keep",
+    "highlight",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "clear",
+    2.25,
+    "clear",
+    "clear",
+    true,
+    "",
+    null
+   ],
+   [
+    false,
+    "box 100 100 200 50",
+    2.625,
+    "box 100 100 200 50",
+    "box",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "rect 100 100 200 50",
+    3.0,
+    "box 100 100 200 50",
+    "box",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "oval 10 10 50 40",
+    3.375,
+    "ellipse 10 10 50 40",
+    "ellipse",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "badge 1 640 315",
+    3.75,
+    "step 1 640 315",
+    "step",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "callout 640 315 \"Click here\"",
+    4.125,
+    "card 640 315 \"Click here\"",
+    "card",
+    false,
+    "Click here",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "polyline 10 10 50 50 90 10",
+    4.5,
+    "stroke 10 10 50 50 90 10",
+    "stroke",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "highlighter 100 100 40 0",
+    4.875,
+    "marker 100 100 40 0",
+    "marker",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "eraser @a",
+    5.25,
+    "erase @a",
+    "erase",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "erase 0 0 100 100",
+    5.625,
+    "erase 0 0 100 100",
+    "erase",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer \"The **Start** button is at the bottom left.\"",
+    6.0,
+    "answer \"The **Start** button is at the bottom left.\"",
+    "answer",
+    false,
+    "The **Start** button is at the bottom left.",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer The menu is at the top",
+    6.375,
+    "answer \"The menu is at the top\"",
+    "answer",
+    false,
+    "The menu is at the top",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "box #3 \"Send\"",
+    6.75,
+    "box #3 \"Send\"",
+    "el_box",
+    false,
+    "Send",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "circle #3",
+    7.125,
+    "circle #3",
+    "el_circle",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "arrow #3 \"here\"",
+    7.5,
+    "arrow #3 \"here\"",
+    "el_arrow",
+    false,
+    "here",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "step 2 #3",
+    7.875,
+    "step 2 #3",
+    "el_step",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "label #3 \"Send\"",
+    8.25,
+    "label #3 \"Send\"",
+    "el_label",
+    false,
+    "Send",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "card #3 \"Click it\"",
+    8.625,
+    "card #3 \"Click it\"",
+    "el_card",
+    false,
+    "Click it",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer #3 \"Click Send\"",
+    9.0,
+    "answer #3 \"Click Send\"",
+    "el_answer",
+    false,
+    "Click Send",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "highlight #3",
+    9.375,
+    "highlight #3",
+    "el_highlight",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "ellipse #3",
+    9.75,
+    "ellipse #3",
+    "el_ellipse",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "line 0 0 100 100",
+    10.125,
+    "line 0 0 100 100",
+    "line",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "text 50 50 \"hi\"",
+    10.5,
+    "text 50 50 \"hi\"",
+    "text",
+    false,
+    "hi",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "pen 100 100 10 0 0 10",
+    10.875,
+    "pen 100 100 10 0 0 10",
+    "pen",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "marker 100 100 40 0",
+    11.25,
+    "marker 100 100 40 0",
+    "marker",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "label 10 10 \"x\" @n1 color=red keep",
+    11.625,
+    "label 10 10 \"x\" @n1 color=red keep",
+    "label",
+    false,
+    "x",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "circle 640 315 24 @c keep",
+    12.0,
+    "circle 640 315 24 @c keep",
+    "circle",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "circle 640 315 24 @c keep",
+    12.375,
+    "circle 640 315 24 @c keep",
+    "circle",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "erase @c",
+    12.75,
+    "erase @c",
+    "erase",
+    false,
+    "",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer \"one\"",
+    13.125,
+    "answer \"one\"",
+    "answer",
+    false,
+    "one",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer \"two\"",
+    13.5,
+    "answer \"two\"",
+    "answer",
+    false,
+    "two",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ],
+   [
+    false,
+    "answer \"three\"",
+    13.875,
+    "answer \"three\"",
+    "answer",
+    false,
+    "three",
+    "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without labels, ids or options"
+   ]
+  ],
+  "events": [
+   {
+    "in": {
+     "kind": "cleared"
+    },
+    "error": null,
+    "notes": [
+     "The user cleared your drawings. Do not draw them again unless asked."
+    ]
+   },
+   {
+    "in": {
+     "kind": "cleared",
+     "by": "client"
+    },
+    "error": null,
+    "notes": [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "Your drawings were cleared."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "ids": [
+      "a",
+      "b-2"
+     ]
+    },
+    "error": null,
+    "notes": [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "Your drawings were cleared.",
+     "The user dismissed @a, @b-2. Do not draw it again unless asked."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "by": "client"
+    },
+    "error": null,
+    "notes": [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "Your drawings were cleared.",
+     "The user dismissed @a, @b-2. Do not draw it again unless asked.",
+     "The client removed a drawing."
+    ]
+   },
+   {
+    "in": {
+     "kind": "moved",
+     "ids": [
+      "x"
+     ]
+    },
+    "error": null,
+    "notes": [
+     "Your drawings were cleared.",
+     "The user dismissed @a, @b-2. Do not draw it again unless asked.",
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking."
+    ]
+   },
+   {
+    "in": {
+     "kind": "paused"
+    },
+    "error": null,
+    "notes": [
+     "The user dismissed @a, @b-2. Do not draw it again unless asked.",
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say."
+    ]
+   },
+   {
+    "in": {
+     "kind": "resumed"
+    },
+    "error": null,
+    "notes": [
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on."
+    ]
+   },
+   {
+    "in": {
+     "kind": "paused"
+    },
+    "error": null,
+    "notes": [
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "ids": [
+      "bad id"
+     ]
+    },
+    "error": "invalid draw ids",
+    "notes": [
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "ids": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaa"
+     ]
+    },
+    "error": "invalid draw ids",
+    "notes": [
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "ids": [
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a"
+     ]
+    },
+    "error": "invalid draw ids",
+    "notes": [
+     "The client removed a drawing.",
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on."
+    ]
+   },
+   {
+    "in": {
+     "kind": "dismissed",
+     "ids": [
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a"
+     ]
+    },
+    "error": null,
+    "notes": [
+     "@x moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on.",
+     "The user dismissed @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a. Do not draw it again unless asked."
+    ]
+   },
+   {
+    "in": {
+     "kind": "moved"
+    },
+    "error": null,
+    "notes": [
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say.",
+     "Drawing is back on.",
+     "The user dismissed @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a, @a. Do not draw it again unless asked.",
+     "a drawing moved with its window or element: the screen changed, look again before clicking."
+    ]
+   }
+  ],
+  "brain_events": [
+   [
+    "cleared",
+    [],
+    "user",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked."
+    ],
+    [],
+    0
+   ],
+   [
+    "cleared",
+    [],
+    "user",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked."
+    ],
+    [],
+    0
+   ],
+   [
+    "dismissed",
+    [
+     "k1"
+    ],
+    "user",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "The user dismissed @k1. Do not draw it again unless asked."
+    ],
+    [],
+    0
+   ],
+   [
+    "dismissed",
+    [],
+    "client",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "The user dismissed @k1. Do not draw it again unless asked.",
+     "The client removed a drawing."
+    ],
+    [
+     "k1"
+    ],
+    0
+   ],
+   [
+    "moved",
+    [
+     "k1",
+     "k2"
+    ],
+    "user",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "The user dismissed @k1. Do not draw it again unless asked.",
+     "The client removed a drawing.",
+     "@k1, @k2 moved with its window or element: the screen changed, look again before clicking."
+    ],
+    [
+     "k1"
+    ],
+    0
+   ],
+   [
+    "paused",
+    [],
+    "user",
+    [
+     "The user cleared your drawings. Do not draw them again unless asked.",
+     "The user dismissed @k1. Do not draw it again unless asked.",
+     "The client removed a drawing.",
+     "@k1, @k2 moved with its window or element: the screen changed, look again before clicking.",
+     "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say."
+    ],
+    [
+     "k1"
+    ],
+    0
+   ]
+  ],
+  "copy": {
+   "jpeg": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD897TROny1tWmidPlrpbTRP9mtm00Tp8tfvlbH+Z4OW5ntqc1aaJ0+Wtm00Tp8tdNaaJ0+Wtm00Tp8teFWx/mfq2W5ntqc1aaJ0+Wtq00Tp8tdLaaJ0+Wtm00T/Zrwq2P8z9Vy3M9tTmrTRP8AZratNE6fLXS2midPlrZtNE/2a8Otj/M/VctzPbU8LtNE6fLW1aaJ/s10tpon+zW1aaJ0+Wu+tj/M/wApstzPbU5m00Tp8tbVponT5a6W00Tp8tbVponT5a8Ktj/M/VctzPbU5m00Tp8tbVponT5a6W00Tp8tbVponT5a8Otj/M/VstzPbU5q00T/AGa2bTROny10tponT5a2rTRP9mvCrY/zP1XLcz21PC7TROny1s2mif7NdLaaJ/s1tWmidPlr0K2P8z/KbLcz21OatNE6fLWzaaJ0+WultNE6fLW1aaJ0+WvCrY/zP1XLcz21OatNE6fLWzaaJ0+WultNE6fLW1aaJ0+WvCrY/wAz9Vy3M9tTmrTROny1s2midPlrpbTROny1tWmif7NeFWx/mfq2W5ntqf/Z",
+   "crops": [
+    [
+     [
+      0,
+      0,
+      64,
+      48
+     ],
+     [
+      64,
+      48
+     ]
+    ],
+    [
+     [
+      10,
+      10,
+      20,
+      8
+     ],
+     [
+      20,
+      8
+     ]
+    ],
+    [
+     [
+      60,
+      40,
+      20,
+      20
+     ],
+     [
+      4,
+      8
+     ]
+    ],
+    [
+     [
+      63,
+      47,
+      8,
+      8
+     ],
+     null
+    ],
+    [
+     [
+      62,
+      10,
+      8,
+      8
+     ],
+     [
+      2,
+      8
+     ]
+    ],
+    [
+     [
+      -5,
+      -5,
+      20,
+      20
+     ],
+     [
+      15,
+      15
+     ]
+    ],
+    [
+     [
+      0,
+      0,
+      8,
+      8
+     ],
+     [
+      8,
+      8
+     ]
+    ],
+    [
+     [
+      64,
+      0,
+      8,
+      8
+     ],
+     null
+    ]
+   ],
+   "notice": "I copied a picture to your clipboard. It replaced what you had copied before."
+  }
  }
 }
