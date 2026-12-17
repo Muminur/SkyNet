@@ -2,8 +2,8 @@
 
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
 switch (Dry-run, Background, Guide), task list and Stop. Settings holds the
-model, the safety checker, API keys, the confirmation countdown and launch
-at login.
+model, the safety checker, API keys, voice, the confirmation countdown and
+launch at login.
 
 | Part | File | What it does |
 |---|---|---|
@@ -38,6 +38,24 @@ flies to where a command acts. `skynet --overlay-demo` shows it for five
 seconds.
 
 ![Drawings on the overlay](../../assets/windows/overlay-drawings.png)
+
+**Voice.** Hold Ctrl+Space anywhere to talk (the Mac's ⌃Space); let go
+to send. The popover shows Listening while the keys are down, and a tap
+shorter than a quarter of a second sends nothing. The microphone (WASAPI,
+converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
+held, or while Live is on; Settings > Voice picks it, and one that is
+unplugged falls back to the Windows default. Speak replies (off by
+default) reads answers aloud with the voice Windows has (SAPI): no key,
+nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
+
+| Part | File | What it does |
+|---|---|---|
+| Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass |
+| Voice | `voice.rs` | The tap gate, the microphone stream into the session, the microphone picker, what is spoken and when it stops |
+| Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter) and SAPI |
+
+The real microphone is checked by an ignored test:
+`cargo test -p skynet-windows --test audio_check -- --ignored --nocapture`.
 
 Everything that decides something is tested with fakes on any OS:
 
