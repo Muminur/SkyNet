@@ -12,10 +12,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::displays::{self, DisplayRule, Moment};
+use crate::frame_gate::FrameGate;
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -31,6 +33,11 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// How the captured monitor is picked (`displays::choose`). Fixed: the
+    /// scope's display, as set.
+    pub display_rule: DisplayRule,
+    /// An unchanged screen is sent again this often (s).
+    pub heartbeat_s: f64,
 }
 
 impl ClientConfig {
@@ -42,6 +49,8 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            display_rule: DisplayRule::Fixed,
+            heartbeat_s: HEARTBEAT_S,
         }
     }
 }
@@ -57,6 +66,9 @@ pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 pub const MEMORY_CHARS: usize = 2000;
 
 const KEEP_FRAMES: usize = 16;
+/// An unchanged screen is sent again this often (s), as on macOS: an empty
+/// `changed_rect` says it is the same picture.
+pub const HEARTBEAT_S: f64 = 1.0;
 const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
@@ -69,6 +81,12 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
+    /// Unchanged frames are not sent again (`FrameGate`), except as a
+    /// heartbeat. The gate starts over when the region or size changes.
+    gate: FrameGate,
+    gate_view: Option<([f64; 4], [u32; 2])>,
+    /// When the last frame sent was captured (session clock).
+    last_sent: Option<f64>,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
@@ -116,6 +134,9 @@ impl<T: Transport> Client<T> {
             seq: 0,
             frames: VecDeque::new(),
             guard,
+            gate: FrameGate::default(),
+            gate_view: None,
+            last_sent: None,
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
@@ -174,6 +195,9 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.display_rule != DisplayRule::Fixed {
+            self.choose_display();
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -224,8 +248,39 @@ impl<T: Transport> Client<T> {
         self.send(ev::MEMORY_SET, &json!({ "text": text }))
     }
 
-    /// Capture and send one frame if the scope allows it, then the target's
-    /// element table (Private mode). Returns whether a frame was sent.
+    /// Pick the monitor to capture by the display rule, as a request
+    /// starts (the app calls it before each request). Returns its id.
+    pub fn choose_display(&mut self) -> u32 {
+        self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        self.pick_display(&windows)
+    }
+
+    fn pick_display(&mut self, windows: &[WindowInfo]) -> u32 {
+        let current = self.cfg.scope.display();
+        if self.cfg.display_rule == DisplayRule::Fixed {
+            return current;
+        }
+        let binding = self.binding();
+        let app = binding.and_then(|b| privacy::private_display(b, &self.b.capture.displays(), windows));
+        let now = Moment {
+            pointer: self.b.capture.pointer(),
+            app,
+            private: binding.is_some(),
+        };
+        let next = displays::choose(&self.cfg.display_rule, current, &self.b.capture.monitors(), now);
+        if next != current {
+            match &mut self.cfg.scope {
+                CaptureScope::FullScreen { display } | CaptureScope::Private { display, .. } => *display = next,
+            }
+            self.log.push(format!("display {current} -> {next}"));
+        }
+        next
+    }
+
+    /// Capture and send one frame if the scope allows it and something
+    /// changed since the last frame sent (or the heartbeat is due), then the
+    /// target's element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
@@ -233,9 +288,21 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        // A chosen monitor (it may come and go) and Private mode following
+        // the app are checked every frame; the pointer only per request.
+        // So is a monitor that went away under any rule but Fixed.
+        let every_frame = match self.cfg.display_rule {
+            DisplayRule::Monitor(_) => true,
+            DisplayRule::FollowApp => self.binding().is_some(),
+            DisplayRule::Pointer => self.b.capture.display_bounds(self.cfg.scope.display()).is_none(),
+            DisplayRule::Fixed => false,
+        };
+        if every_frame {
+            self.pick_display(&windows);
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let windows = self.b.capture.windows();
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -252,9 +319,26 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let size = [frame.width, frame.height];
+        let changed_rect = match frame.grid.as_deref().filter(|g| !g.is_empty()) {
+            None => None,
+            Some(grid) => {
+                let view = (plan.region, size);
+                if self.gate_view != Some(view) {
+                    self.gate.reset();
+                    self.gate_view = Some(view);
+                }
+                match self.gate.feed(grid, frame.width, frame.height) {
+                    Some(rect) => Some(rect.to_vec()),
+                    // A heartbeat: the same picture, nothing to check again.
+                    None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
+                    None => return Ok(false),
+                }
+            }
+        };
+        self.last_sent = Some(captured);
         self.seq += 1;
         let seq = self.seq;
-        let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
@@ -264,7 +348,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect,
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -594,10 +678,10 @@ impl<T: Transport> Client<T> {
         let line = crate::draw::parse(&c.line, &element)
             .ok_or("bad_command: not a drawing")?
             .map_err(|e| format!("bad_command: {e}"))?;
-        let [rx, ry, rw, rh] = mapping.region;
-        let [fw, fh] = mapping.frame;
-        let (sx, sy) = (rw / fw.max(1) as f64, rh / fh.max(1) as f64);
-        let point = |x: f64, y: f64| (rx + x * sx, ry + y * sy);
+        // The same map as input's (`Mapping::point`): drawings land where a
+        // click at the same frame pixel would.
+        let (sx, sy) = mapping.scale();
+        let point = |x: f64, y: f64| mapping.point(x, y);
         let line = match line {
             crate::draw::DrawLine::Draw(mut d) => {
                 d.shape = crate::draw::map_shape(&d.shape, point, (sx + sy) / 2.0);

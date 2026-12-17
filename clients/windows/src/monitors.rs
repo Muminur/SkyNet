@@ -1,0 +1,187 @@
+//! The monitors as Windows reports them, OS-neutral and tested anywhere:
+//! EnumDisplayMonitors with GetMonitorInfoW (rect, primary flag, GDI device
+//! name) and GetDpiForMonitor (effective DPI), joined with QueryDisplayConfig
+//! (the monitor's own name and device path) into `displays::Monitor`s with
+//! ids that stay with each monitor (`displays::MonitorIds`).
+//!
+//! The process is per-monitor DPI aware (v2), so every rect is in physical
+//! pixels of one virtual desktop: monitors left of or above the primary have
+//! negative origins, and monitors at 100 % and 150 % share one coordinate
+//! space. Frames, input and the overlay all use these coordinates.
+
+use skynet_client_core::displays::{Monitor, MonitorIds};
+
+/// One monitor from EnumDisplayMonitors + GetMonitorInfoW + GetDpiForMonitor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawMonitor {
+    /// HMONITOR as an integer.
+    pub handle: isize,
+    /// GDI device name, `\\.\DISPLAY1`.
+    pub device: String,
+    /// `rcMonitor`: `[left, top, right, bottom]`.
+    pub rect: [i32; 4],
+    pub primary: bool,
+    /// Effective DPI; 0 when GetDpiForMonitor failed.
+    pub dpi: u32,
+}
+
+/// One active display path from QueryDisplayConfig: its source's GDI
+/// device name and its target monitor's friendly name and device path.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PathName {
+    pub device: String,
+    pub friendly: String,
+    pub path: String,
+}
+
+/// "Display 2" for `\\.\DISPLAY2`.
+fn generic_name(device: &str) -> String {
+    match device.trim_start_matches(r"\\.\").strip_prefix("DISPLAY") {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("Display {n}"),
+        _ => "Display".to_string(),
+    }
+}
+
+/// The monitors, with names, keys and ids (`ids` remembers them across
+/// calls), the primary first, each with its handle.
+pub fn describe(raw: &[RawMonitor], names: &[PathName], ids: &mut MonitorIds) -> Vec<(isize, Monitor)> {
+    let found: Vec<Monitor> = raw
+        .iter()
+        .map(|r| {
+            let named = names.iter().find(|n| n.device.eq_ignore_ascii_case(&r.device));
+            let friendly = named.map(|n| n.friendly.trim()).filter(|f| !f.is_empty());
+            let path = named.map(|n| n.path.trim()).filter(|p| !p.is_empty());
+            Monitor {
+                id: 0,
+                // The device path names the monitor and its port, and does
+                // not change when another monitor is plugged in; the GDI
+                // name is the fallback.
+                key: path.unwrap_or(&r.device).to_string(),
+                name: friendly.map(str::to_string).unwrap_or_else(|| generic_name(&r.device)),
+                rect: r.rect,
+                dpi: if r.dpi == 0 { 96 } else { r.dpi },
+                primary: r.primary,
+            }
+        })
+        .collect();
+    let monitors = ids.assign(found);
+    // The handle of each, matched back by rect and device (keys may have
+    // been made unique, rects of mirrored monitors are equal).
+    let mut left: Vec<&RawMonitor> = raw.iter().collect();
+    monitors
+        .into_iter()
+        .map(|m| {
+            let i = left.iter().position(|r| r.rect == m.rect && r.primary == m.primary).unwrap_or(0);
+            let handle = if left.is_empty() { 0 } else { left.remove(i).handle };
+            (handle, m)
+        })
+        .collect()
+}
+
+/// Which open monitor streams a re-enumerated layout invalidates (#748):
+/// a stream (keyed by the monitor's id) survives only while the monitor
+/// with that id still exists with the same handle and rect.
+pub fn stale_ids(old: &[(isize, Monitor)], new: &[(isize, Monitor)]) -> Vec<u32> {
+    old.iter()
+        .filter(|(h, m)| !new.iter().any(|(nh, n)| n.id == m.id && nh == h && n.rect == m.rect))
+        .map(|(_, m)| m.id)
+        .collect()
+}
+
+/// The virtual desktop: `[x, y, width, height]` around every monitor.
+pub fn virtual_desktop(monitors: &[Monitor]) -> Option<[i32; 4]> {
+    let x1 = monitors.iter().map(|m| m.rect[0]).min()?;
+    let y1 = monitors.iter().map(|m| m.rect[1]).min()?;
+    let x2 = monitors.iter().map(|m| m.rect[2]).max()?;
+    let y2 = monitors.iter().map(|m| m.rect[3]).max()?;
+    Some([x1, y1, x2 - x1, y2 - y1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(handle: isize, n: u32, rect: [i32; 4], primary: bool, dpi: u32) -> RawMonitor {
+        RawMonitor {
+            handle,
+            device: format!(r"\\.\DISPLAY{n}"),
+            rect,
+            primary,
+            dpi,
+        }
+    }
+
+    /// A 150 % 4K primary, a 100 % 1080p monitor to its left and lower.
+    fn desk() -> Vec<RawMonitor> {
+        vec![
+            raw(20, 2, [-1920, 300, 0, 1380], false, 96),
+            raw(10, 1, [0, 0, 3840, 2160], true, 144),
+        ]
+    }
+
+    fn names() -> Vec<PathName> {
+        vec![
+            PathName {
+                device: r"\\.\DISPLAY2".into(),
+                friendly: "DELL P2419H".into(),
+                path: r"\\?\DISPLAY#DELA0F4#5&1&UID4353".into(),
+            },
+            PathName {
+                // A laptop panel often has no friendly name.
+                device: r"\\.\display1".into(),
+                friendly: String::new(),
+                path: r"\\?\DISPLAY#SHP14D0#4&2&UID8388688".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn monitors_get_names_keys_dpi_and_stable_ids() {
+        let mut ids = MonitorIds::default();
+        let l = describe(&desk(), &names(), &mut ids);
+        assert_eq!(l.len(), 2);
+        let (h, main) = &l[0];
+        assert_eq!((*h, main.id, main.primary), (10, 1, true), "display 1 is the primary");
+        assert_eq!(main.name, "Display 1", "no friendly name: the generic one");
+        assert_eq!(main.key, r"\\?\DISPLAY#SHP14D0#4&2&UID8388688");
+        assert_eq!(main.label(), "Display 1 · 3840 × 2160 · 150 % · main");
+        let (h, side) = &l[1];
+        assert_eq!((*h, side.id), (20, 2));
+        assert_eq!(side.label(), "DELL P2419H · 1920 × 1080 · 100 %");
+        assert_eq!(side.info().origin, [-1920.0, 300.0], "a negative origin, in physical pixels");
+        // Without QueryDisplayConfig: GDI names as keys; a failed DPI read is 100 %.
+        let mut ids = MonitorIds::default();
+        let mut bare = desk();
+        bare[0].dpi = 0;
+        let l = describe(&bare, &[], &mut ids);
+        assert_eq!((l[1].1.key.as_str(), l[1].1.name.as_str(), l[1].1.dpi), (r"\\.\DISPLAY2", "Display 2", 96));
+    }
+
+    #[test]
+    fn a_replugged_monitor_keeps_its_id_and_only_moved_streams_close() {
+        let mut ids = MonitorIds::default();
+        let before = describe(&desk(), &names(), &mut ids);
+        // The side monitor is unplugged: its stream closes, the primary's stays.
+        let only_main = describe(&desk()[1..], &names(), &mut ids);
+        assert_eq!(stale_ids(&before, &only_main), vec![2]);
+        assert_eq!(only_main[0].1.id, 1);
+        // Plugged back in on another port number and handle, moved above: same monitor, same id.
+        let mut again = desk();
+        again[0] = raw(30, 3, [0, -1080, 1920, 0], false, 96);
+        let mut n = names();
+        n[0].device = r"\\.\DISPLAY3".into();
+        let after = describe(&again, &n, &mut ids);
+        let side = after.iter().find(|(_, m)| !m.primary).unwrap();
+        assert_eq!((side.0, side.1.id), (30, 2));
+        assert_eq!(stale_ids(&before, &after), vec![2], "its old stream does not survive the move");
+        assert!(stale_ids(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn the_virtual_desktop_spans_every_monitor() {
+        let mut ids = MonitorIds::default();
+        let l: Vec<Monitor> = describe(&desk(), &names(), &mut ids).into_iter().map(|(_, m)| m).collect();
+        assert_eq!(virtual_desktop(&l), Some([-1920, 0, 5760, 2160]));
+        assert_eq!(virtual_desktop(&[]), None);
+    }
+}

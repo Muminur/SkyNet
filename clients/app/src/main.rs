@@ -320,6 +320,11 @@ mod app {
         settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
         settings.set_update_checked("2 hours ago".into());
         settings.set_update_status("SkyNet is up to date.".into());
+        let monitors: Vec<SharedString> = [skynet_app::monitors::FOLLOW, "Display 1 · 2560 × 1440 · 125 % · main", "DELL P2419H · 1920 × 1080 · 100 %"]
+            .iter()
+            .map(|m| (*m).into())
+            .collect();
+        settings.set_monitor_names(ModelRc::new(VecModel::from(monitors)));
         let disclosure_w = Disclosure::new().map_err(|e| e.to_string())?;
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
@@ -902,11 +907,19 @@ mod app {
         settings_win.set_key_names(ModelRc::new(VecModel::from(key_names)));
         // The microphone picker's rows, `(id, label)`, as last shown.
         let mic_rows: Rc<std::cell::RefCell<Vec<(String, String)>>> = Rc::default();
+        // The monitors the picker listed, so Save reads the same rows.
+        let listed: Rc<std::cell::RefCell<Vec<skynet_client_core::displays::Monitor>>> = Rc::default();
         let fill_settings = {
-            let (w, settings, keys, mic_rows) = (settings_win.as_weak(), settings.clone(), keys.clone(), mic_rows.clone());
+            let (w, settings, keys) = (settings_win.as_weak(), settings.clone(), keys.clone());
+            let (mic_rows, listed) = (mic_rows.clone(), listed.clone());
             move || {
                 let Some(w) = w.upgrade() else { return };
                 let s = settings.borrow();
+                *listed.borrow_mut() = skynet_windows::win::capture::monitors();
+                let picker = skynet_app::monitors::picker(&s, &listed.borrow());
+                let rows: Vec<SharedString> = picker.rows.into_iter().map(SharedString::from).collect();
+                w.set_monitor_names(ModelRc::new(VecModel::from(rows)));
+                w.set_monitor_index(picker.index as i32);
                 w.set_provider(s.provider.clone().into());
                 w.set_decider(s.decider.clone().into());
                 w.set_countdown(s.countdown_s as i32);
@@ -947,10 +960,11 @@ mod app {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
-            let panels = panels.clone();
+            let (panels, listed) = (panels.clone(), listed.clone());
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
+                *s = skynet_app::monitors::pick(s.clone(), &listed.borrow(), w.get_monitor_index().max(0) as usize);
                 match drive::toggled(&s, w.get_drive_allowed()) {
                     drive::Toggle::Unchanged => {}
                     drive::Toggle::Revoke => {

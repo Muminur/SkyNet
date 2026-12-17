@@ -990,3 +990,243 @@ fn memory_goes_out_as_memory_set_capped_and_task_origin_is_read() {
     brain.say("task.updated", json!({"task_id": 2, "state": "done", "title": "older brain"}));
     assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::TaskUpdated(t)) if t.origin.is_none()));
 }
+
+/// Three monitors (main at 0,0; one left of it, lower; one right of it,
+/// higher), a pointer, the app's window and the grid of the next frame, all
+/// shared with the test.
+mod desk {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use skynet_client_core::backend::{Capture, Frame};
+    use skynet_client_core::displays::Monitor;
+    use skynet_client_core::fakes;
+    use skynet_client_core::privacy::{CapturePlan, WindowInfo};
+    use skynet_client_core::protocol::DisplayInfo;
+
+    use super::APP;
+
+    #[derive(Default)]
+    pub struct State {
+        pub pointer: Option<(f64, f64)>,
+        pub window: Option<[f64; 4]>,
+        pub grid: Option<Vec<u8>>,
+        pub grabbed: Vec<u32>,
+    }
+
+    pub struct Desk {
+        pub inner: fakes::FakeCapture,
+        pub state: Rc<RefCell<State>>,
+    }
+
+    pub fn monitors() -> Vec<Monitor> {
+        let m = |id, key: &str, rect, primary| Monitor {
+            id,
+            key: key.into(),
+            name: key.into(),
+            rect,
+            dpi: 96,
+            primary,
+        };
+        vec![
+            m(1, "main", [0, 0, 1280, 800], true),
+            m(2, "left", [-1920, 300, 0, 1380], false),
+            m(5, "right", [1280, -400, 2560, 400], false),
+        ]
+    }
+
+    impl Capture for Desk {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            monitors().iter().map(Monitor::info).collect()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            monitors().into_iter().find(|m| m.id == display).map(|m| m.bounds())
+        }
+        fn monitors(&self) -> Vec<Monitor> {
+            monitors()
+        }
+        fn pointer(&self) -> Option<(f64, f64)> {
+            self.state.borrow().pointer
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            let s = self.state.borrow();
+            s.window
+                .map(|rect| WindowInfo { owner: APP, rect, on_screen: true })
+                .into_iter()
+                .collect()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.state.borrow_mut().grabbed.push(display);
+            let mut f = self.inner.grab(display, plan)?;
+            f.grid = self.state.borrow().grid.clone();
+            Ok(f)
+        }
+    }
+}
+
+fn desk_session(
+    rule: skynet_client_core::displays::DisplayRule,
+    private: bool,
+    state: desk::State,
+) -> (Client<MemTransport>, Brain, std::rc::Rc<std::cell::RefCell<desk::State>>) {
+    let state = std::rc::Rc::new(std::cell::RefCell::new(state));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(private.then_some(APP));
+    backends.capture = Box::new(desk::Desk {
+        inner: fakes::FakeCapture {
+            owner: private.then_some(APP),
+            ..Default::default()
+        },
+        state: state.clone(),
+    });
+    let mut cfg = ClientConfig::new("skynet-windows/0.1");
+    cfg.display_rule = rule;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    (c, brain, state)
+}
+
+fn frame_meta(brain: &mut Brain) -> Value {
+    brain.expect("media");
+    brain.expect("media.frame.meta")
+}
+
+#[test]
+fn unchanged_frames_are_not_sent_again_until_the_heartbeat() {
+    use skynet_client_core::displays::DisplayRule;
+    use skynet_client_core::frame_gate::{COLS, ROWS};
+
+    let grid = vec![80u8; COLS * ROWS];
+    let state = desk::State {
+        grid: Some(grid.clone()),
+        ..Default::default()
+    };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Fixed, false, state);
+    c.cfg.heartbeat_s = 0.2;
+    assert!(c.capture_once().unwrap());
+    let meta = frame_meta(&mut brain);
+    assert_eq!(
+        (meta["seq"].clone(), meta["changed_rect"].clone()),
+        (json!(1), json!([0, 0, 1280, 800]))
+    );
+    assert!(!c.capture_once().unwrap(), "the same picture is not sent again");
+    assert!(brain.idle());
+    // A few typed characters: sent, with where they changed.
+    let mut typed = grid.clone();
+    typed[10 * COLS + 9] = 120;
+    state.borrow_mut().grid = Some(typed);
+    assert!(c.capture_once().unwrap());
+    let meta = frame_meta(&mut brain);
+    assert_eq!(
+        (meta["seq"].clone(), meta["changed_rect"].clone()),
+        (json!(2), json!([45, 50, 5, 5]))
+    );
+    assert!(!c.capture_once().unwrap());
+    // Nothing changes for a while: a heartbeat says so.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(c.capture_once().unwrap());
+    assert_eq!(frame_meta(&mut brain)["changed_rect"], json!([]));
+    assert_eq!(state.borrow().grabbed.len(), 5, "every cycle still looks");
+}
+
+#[test]
+fn frames_without_a_grid_are_always_sent() {
+    use skynet_client_core::displays::DisplayRule;
+
+    let (mut c, mut brain, _) = desk_session(DisplayRule::Fixed, false, desk::State::default());
+    for seq in 1..=3 {
+        assert!(c.capture_once().unwrap());
+        let meta = frame_meta(&mut brain);
+        assert_eq!(meta["seq"], json!(seq));
+        assert!(meta.get("changed_rect").is_none(), "unknown, not unchanged");
+    }
+}
+
+#[test]
+fn the_whole_screen_is_the_monitor_under_the_pointer_when_a_request_starts() {
+    use skynet_client_core::displays::DisplayRule;
+    use skynet_client_core::frame_gate::{COLS, ROWS};
+
+    let state = desk::State {
+        pointer: Some((-5.0, 900.0)),
+        grid: Some(vec![9u8; COLS * ROWS]),
+        ..Default::default()
+    };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Pointer, false, state);
+    assert_eq!(c.cfg.scope.display(), 2, "picked at the start");
+    assert!(c.capture_once().unwrap());
+    assert_eq!(frame_meta(&mut brain)["display"], json!(2));
+    // The pointer moves to the right monitor mid-request: capture stays.
+    state.borrow_mut().pointer = Some((2000.0, -100.0));
+    assert!(!c.capture_once().unwrap(), "unchanged, same monitor");
+    assert_eq!(state.borrow().grabbed, vec![2, 2]);
+    // The next request starts there; the gate starts over on the new monitor.
+    assert_eq!(c.choose_display(), 5);
+    assert!(c.capture_once().unwrap());
+    let meta = frame_meta(&mut brain);
+    assert_eq!(
+        (meta["display"].clone(), meta["changed_rect"].clone()),
+        (json!(5), json!([0, 0, 1280, 800]))
+    );
+    // A command on that frame lands on that monitor.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 0 0", "frame_seq": 2, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"]["planned"][0], json!("mouse_move 1280.5 -399.5"), "{r:?}");
+}
+
+#[test]
+fn private_mode_follows_the_app_or_keeps_to_the_chosen_monitor() {
+    use skynet_client_core::displays::DisplayRule;
+
+    // The app's window is mostly on the left monitor; the pointer is on the main one.
+    let state = desk::State {
+        pointer: Some((10.0, 10.0)),
+        window: Some([-900.0, 400.0, 1000.0, 500.0]),
+        ..Default::default()
+    };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::FollowApp, true, state);
+    assert!(c.capture_once().unwrap());
+    let meta = frame_meta(&mut brain);
+    assert_eq!(meta["display"], json!(2), "the app's monitor, not the pointer's");
+    assert_eq!(meta["region"], json!([-908.0, 392.0, 908.0, 516.0]), "cut at the monitor's edge");
+    brain.expect("ax.elements");
+    // The user drags the app to the right monitor: the next frame follows.
+    state.borrow_mut().window = Some([1300.0, -300.0, 600.0, 400.0]);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(frame_meta(&mut brain)["display"], json!(5));
+    brain.expect("ax.elements");
+
+    // Chosen in Settings: the main monitor only. The app is on the right one: no frame.
+    let state = desk::State {
+        window: Some([1300.0, -300.0, 600.0, 400.0]),
+        ..Default::default()
+    };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Monitor("main".into()), true, state);
+    assert!(!c.capture_once().unwrap(), "nothing of another monitor");
+    assert!(state.borrow().grabbed.is_empty());
+    assert!(brain.idle());
+    state.borrow_mut().window = Some([100.0, 100.0, 400.0, 300.0]);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(frame_meta(&mut brain)["display"], json!(1));
+    // A chosen monitor that is not connected: follow the app.
+    let state = desk::State {
+        window: Some([-900.0, 400.0, 1000.0, 500.0]),
+        ..Default::default()
+    };
+    let (mut c, mut brain, _) = desk_session(DisplayRule::Monitor("unplugged".into()), true, state);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(frame_meta(&mut brain)["display"], json!(2));
+}
