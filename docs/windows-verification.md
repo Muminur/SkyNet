@@ -107,3 +107,55 @@ Screenshots are in [`assets/windows/real`](../assets/windows/real).
 | Updates | Check now: "This build has no update key, so it cannot verify updates" (no public key shipped yet) | Pass (as designed) | `settings-updates.png` |
 | Tray after some actions | Looked dead after several restarts. Cause: the test killed SkyNet repeatedly, leaving ghost icons in the ^ overflow (8 of them), and Windows had moved the live icon into the overflow, where the test's simulated clicks are ignored. A real click on the live icon always toggles the popover; every show and hide is now logged in `%LOCALAPPDATA%\SkyNet\Logs\app.log` | Pass | app.log |
 | Multi-monitor | One monitor on this PC | Not testable here | — |
+
+## Single-file installer
+
+`SkyNet-Setup.exe` and `SkyNet-Setup-Offline.exe` (WiX 5.0.2 Burn bundles,
+`packaging/windows`), built by `packaging\windows\build-setup.ps1 -Jobs 3`
+from this branch with `--locked` builds, on the same PC (Windows 10 Home
+19045, 1366 × 768 at 125 %, a 4-core laptop, about 9 MB/s to Hugging Face)
+and tested like a new user: SkyNet (the per-user MSI) uninstalled first,
+`%USERPROFILE%\.skynet\models` moved aside so the download really happened,
+user data (`%APPDATA%\SkyNet`, `%LOCALAPPDATA%\SkyNet`, the saved Anthropic
+key) left in place. Setup windows were captured with PrintWindow and driven
+only through their own buttons (BM_CLICK).
+
+| Build output | Size | SHA-256 (last build) |
+|---|---|---|
+| `SkyNet-Setup.exe` | 22,522,165 bytes (21.5 MB) | `6f0c3488c3febcfa5dc7ac3e12e5bec5125b3d2d9c01a97c23da26ea1b319d22` |
+| `SkyNet-Setup-Offline.exe` | 492,850,775 bytes (470.0 MB) | `36189fa2d25602820cd63bae38e3521df0cf3eb560c0db974ee39c6354e154d6` |
+| `SkyNet-0.2.0-x64.msi` (inside both) | 21.5 MB | — |
+
+Unsigned: SmartScreen shows "Windows protected your PC" until a code
+signing certificate exists (More info, then Run anyway). Build time: the
+online bundle 7 to 30 s, the offline one 3.5 to 7 min (compressing the
+model); the app build itself as before.
+
+| Check | How | Result |
+|---|---|---|
+| Imports | `dumpbin /dependents` on every shipped exe and DLL (in `build-setup.ps1`): Windows DLLs, `api-ms-win-*`, or shipped beside them (DirectML.dll, the four VC++ runtime DLLs) | Pass: no VC++ redistributable package needed |
+| Model pins | `build-setup.ps1` reads names, sizes and SHA-256 of `parakeet:v3` from `local_speech.rs`; the four files checked before WiX sees them | Pass |
+| Setup window | Welcome, Options (On-device speech, ticked), progress, last page with Launch SkyNet; the MIT license is a link, nothing to accept | Pass | 
+| Online install with the window | Install clicked: SkyNet's MSI, then the model downloaded from the pinned revision (encoder 652 MB in 71 s) and checked by Burn (size and hash), the model MSI installed; **96 s** from Install to the last page. No admin prompt | Pass |
+| Model | The four files in `%USERPROFILE%\.skynet\models\parakeet-tdt-0.6b-v3-int8`, each SHA-256 equal to `local_speech.rs`; the download is removed from Burn's package cache afterwards | Pass |
+| Apps & features | One entry, **SkyNet 0.2.0** (the bundle); the two MSIs registered with `SystemComponent=1` (hidden) | Pass |
+| Launch SkyNet | Clicked on the last page: `skynet.exe` started from `%LOCALAPPDATA%\Programs\SkyNet` and started its brain | Pass |
+| Speech | The installed brain, sent `open-notepad.wav` over its WebSocket: "Open the start menu and search for notepad." **2.04 s** the first time after setup's Launch, 0.78 s the next | Pass |
+| Upgrade | A rebuilt `SkyNet-Setup.exe` (same version, new MSI product code) run `/quiet` over it, twice: the new MSI replaced the old one, the old bundle removed itself, the model not downloaded again (its package unchanged). **One** entry remains; 29 s and 151 s | Pass |
+| Uninstall page | From Apps & features: Uninstall, Repair, Cancel and **Remove my data too** (off) | Pass (`setup-exe-uninstall.png`) |
+| Uninstall | `/uninstall /quiet` (24 s): `%LOCALAPPDATA%\Programs\SkyNet`, the model folder (and the empty `models`), the shortcut, `HKCU\Software\SkyNet\Installer` and `\SpeechModel` gone; no SkyNet entry. Settings, history, memory, logs and the saved key still there | Pass. Burn left empty folders in `%LOCALAPPDATA%\Package Cache` (removing the folder failed with a sharing violation on this PC, the files were gone) |
+| Remove my data | `skynet.exe --remove-user-data` (MSI property `REMOVEUSERDATA=1`, the uninstall page's checkbox): unit-tested on folders (`forget.rs`), conditions checked (`tests/installer.rs`: never on an upgrade, off by default) | Not run on this PC: it would delete the owner's settings and Anthropic key |
+| Download fails | A test bundle with an unreachable model URL, `/quiet`: Burn retried, then "Cached non-vital package ... Continuing", SkyNet installed, exit 0 | Pass |
+| Offline install | `SkyNet-Setup-Offline.exe /quiet`: no download in its log (no URL at all), model files with the right SHA-256, one entry; **316 s** (unpacking 470 MB). Burn keeps only its 1.4 MB engine in the package cache, not the 470 MB file | Pass |
+| Online install, no window | `SkyNet-Setup.exe /quiet` after the offline one was uninstalled: 4 downloads, **131 s**, model checked; `skynet.exe --tray` started, the brain transcribed the WAV in 2.2 s | Pass; left installed and running |
+
+Evidence: `assets/windows/real/setup-exe-welcome.png`, `setup-exe-options.png`,
+`setup-exe-progress.png`, `setup-exe-done.png`, `setup-exe-uninstall.png`;
+Burn logs (`/log`) on the test PC.
+
+Found and fixed while testing: the model MSI honoured
+`SKYNET_MODELS_DIR`, but Windows Installer resolves it in its service,
+which never sees a user's own variables, so the setting was dropped (the
+setup always uses `%USERPROFILE%\.skynet\models`); a bundle whose model
+files lie next to it uses those instead of downloading, so only the
+`.exe` is copied to `dist`.

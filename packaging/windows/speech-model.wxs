@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The SkyNet speech model: a per-user MSI with the four files of Parakeet
+  TDT 0.6B v3 (int8 ONNX, parakeet:v3 in clients/brain/server/src/
+  local_speech.rs), installed where the brain and the app look for it by
+  default: %USERPROFILE%\.skynet\models\parakeet-tdt-0.6b-v3-int8.
+  SKYNET_MODELS_DIR is not followed: Windows Installer resolves folders in
+  its service, which does not see a user's own environment variables (a
+  user who sets it can copy the folder there, or download in Settings).
+
+  It is only ever installed by the SkyNet bundle (bundle.wxs), hidden from
+  Apps & features; uninstalling SkyNet removes it. The files are not
+  inside the MSI (Compressed="no"): they sit beside it, in
+  .skynet\models\parakeet-tdt-0.6b-v3-int8 (the MSI's source layout), so
+  the bundle can either embed them (the offline setup) or download them
+  from Hugging Face and check each one (the online setup). Built by packaging/windows/build-setup.ps1, which passes:
+
+    ModelDir   a folder with the four files, each checked against the
+               SHA-256 in local_speech.rs before WiX sees it
+
+  Keep the UpgradeCode and the ProductCode. The ProductCode stays fixed
+  while the files do, so a new SkyNet bundle finds the model already
+  installed and does not download it again. When the model changes (new
+  files or revision), give it a new ProductCode and raise Version.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="SkyNet speech model (Parakeet v3)"
+      Manufacturer="SkyNet contributors"
+      Version="3.0.1"
+      UpgradeCode="A95023ED-F313-4F82-8C73-0C9139F446CC"
+      ProductCode="64B2CF00-73F6-4728-80B8-DA6151A8A525"
+      Scope="perUser"
+      Language="1033"
+      InstallerVersion="500"
+      Compressed="no">
+
+    <SummaryInformation Description="On-device speech model for SkyNet" />
+    <MajorUpgrade DowngradeErrorMessage="A newer SkyNet speech model is already installed." />
+
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx" />
+
+    <!-- %USERPROFILE%\.skynet\models (local_speech::models_root). -->
+    <SetDirectory Id="SKYNETHOME" Value="[%USERPROFILE]\.skynet" Sequence="both" />
+
+    <StandardDirectory Id="TARGETDIR">
+      <Directory Id="SKYNETHOME" Name=".skynet">
+        <Directory Id="MODELSROOT" Name="models">
+          <Directory Id="MODELDIR" Name="parakeet-tdt-0.6b-v3-int8" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Files in a user profile: an HKCU key path each (ICE38), fixed GUIDs. -->
+    <ComponentGroup Id="ModelFiles" Directory="MODELDIR">
+      <Component Id="ModelFolders" Guid="EF1DCFC7-59A1-4307-85ED-C01782A9CF72">
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\SpeechModel" Name="parakeet:v3" Type="string" Value="[MODELDIR]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveModelDir" On="uninstall" />
+        <RemoveFolder Id="RemoveModelsRoot" Directory="MODELSROOT" On="uninstall" />
+        <RemoveFolder Id="RemoveSkyNetHome" Directory="SKYNETHOME" On="uninstall" />
+        <RemoveRegistryKey Root="HKCU" Key="Software\SkyNet\SpeechModel" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="ModelConfig" Guid="DCF7ED68-A6CA-4C18-9CC8-9956FBC99ACA">
+        <File Id="ModelConfig" Name="config.json" Source="$(var.ModelDir)\config.json" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\SpeechModel" Name="config.json" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ModelVocab" Guid="A80FEF9A-7C10-49BE-AAF7-B3B54FC9C1E8">
+        <File Id="ModelVocab" Name="vocab.txt" Source="$(var.ModelDir)\vocab.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\SpeechModel" Name="vocab.txt" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ModelDecoder" Guid="228D67A5-93D5-48E6-B22D-648FF42DA15B">
+        <File Id="ModelDecoder" Name="decoder_joint-model.int8.onnx" Source="$(var.ModelDir)\decoder_joint-model.int8.onnx" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\SpeechModel" Name="decoder_joint-model.int8.onnx" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ModelEncoder" Guid="D1866D22-61AA-43F3-9DF8-2141AC1F4117">
+        <File Id="ModelEncoder" Name="encoder-model.int8.onnx" Source="$(var.ModelDir)\encoder-model.int8.onnx" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\SpeechModel" Name="encoder-model.int8.onnx" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Model" Title="Parakeet v3" Level="1">
+      <ComponentGroupRef Id="ModelFiles" />
+    </Feature>
+  </Package>
+</Wix>

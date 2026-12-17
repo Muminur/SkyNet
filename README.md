@@ -52,7 +52,7 @@
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (11.3 MB) and `skynet-brain.exe` (27.9 MB with on-device speech). One 21.5 MB per-user MSI, **no admin rights, no Python**, nothing else to install.
+- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (11.3 MB) and `skynet-brain.exe` (27.9 MB with on-device speech). One 21.5 MB setup (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in **1.2 s** the first time after start and **0.9 s** after that, on a 4-core laptop.
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task in about **0.6 s**.
@@ -62,9 +62,10 @@
 
 ### Install (Windows 10 or 11, x64)
 
-1. Download **`SkyNet-<version>-x64.msi`** from [**Releases**](https://github.com/Muminur/SkyNet/releases/latest) and double-click it. It installs for your user only: no admin prompt, no Python. The MSI with on-device speech is about 21.5 MB.
-2. The MSI is not code-signed yet, so SmartScreen may say *"Windows protected your PC"*. Click **More info**, then **Run anyway**.
-3. Open **SkyNet** from the Start menu. It lives in the tray, by the clock.
+1. Download **`SkyNet-Setup.exe`** from [**Releases**](https://github.com/Muminur/SkyNet/releases/latest) and double-click it. One file with everything SkyNet needs: the app, the brain, on-device speech and its runtime. It installs for your user only: no admin prompt, no Python, no Visual C++ package. During setup it downloads the on-device speech model (Parakeet v3, about 650 MB, every file checked); untick it under **Options** if you don't want it.
+2. No internet on that PC? Take **`SkyNet-Setup-Offline.exe`** instead: the same setup with the speech model inside (470 MB), nothing downloaded.
+3. The setup is not code-signed yet, so SmartScreen may say *"Windows protected your PC"*. Click **More info**, then **Run anyway**.
+4. Click **Launch SkyNet** on the last page, or open **SkyNet** from the Start menu. It lives in the tray, by the clock. To remove it: Settings > Apps > **SkyNet** > Uninstall (your settings and keys stay unless you tick **Remove my data too**).
 
 ### First run: five short steps
 
@@ -80,12 +81,13 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
 
 ### Build from source
 
-Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later.
+Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 and `wix extension add -g WixToolset.Bal.wixext/5.0.2`).
 
 ```powershell
 git clone https://github.com/Muminur/SkyNet; cd SkyNet
 cargo build --release --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain   # then run clients\target\release\skynet.exe
 powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Speech                      # optional: the MSI with on-device speech
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe and SkyNet-Setup-Offline.exe
 ```
 
 `skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
