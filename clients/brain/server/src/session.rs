@@ -95,6 +95,9 @@ pub struct State {
     pub mode: String,
     pub modes: BTreeSet<String>,
     pub consent: bool,
+    /// This session presented the owner token of the app that started the
+    /// brain (`Hub::is_owner`).
+    pub owner: bool,
     published: HashMap<i64, (String, bool, bool)>,
     last_note_id: u64,
     /// Command ids sent so far (`c_000000000012`).
@@ -166,6 +169,7 @@ impl State {
             mode: "dry-run".into(),
             modes: ["dry-run".to_string()].into(),
             consent: false,
+            owner: false,
             published: HashMap::new(),
             last_note_id: 0,
             serial: 0,
@@ -267,6 +271,51 @@ pub struct Hub {
     pub next_task: AtomicI64,
     /// The connected app sessions, for the control channel (MCP).
     pub sessions: Mutex<Vec<std::sync::Weak<Session>>>,
+    /// The token of the app that started the brain (public #958): a session
+    /// that presents it in session.create may set the user's settings
+    /// (Drive, confirmations, the Live provider). Every other session can
+    /// only make them stricter than the brain's own config.
+    pub owner_token: Option<OwnerToken>,
+}
+
+/// The app that starts this brain puts a fresh random token in this
+/// variable (public #958). Read once and removed from the environment, so
+/// programs the brain starts never inherit it; never logged, never written.
+pub const OWNER_TOKEN_ENV: &str = "SKYNET_OWNER_TOKEN";
+
+/// The owner token; its Debug never shows it.
+#[derive(Clone, PartialEq)]
+pub struct OwnerToken(String);
+
+impl std::fmt::Debug for OwnerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerToken(..)")
+    }
+}
+
+impl OwnerToken {
+    /// A token of at least 32 characters, else None (`take_owner_token`).
+    pub fn new(token: &str) -> Option<OwnerToken> {
+        (token.chars().count() >= 32).then(|| OwnerToken(token.to_string()))
+    }
+}
+
+/// `take_owner_token`: SKYNET_OWNER_TOKEN, removed from this process's
+/// environment. Call it at start-up, before any thread starts.
+pub fn take_owner_token() -> Option<OwnerToken> {
+    let token = std::env::var(OWNER_TOKEN_ENV).ok();
+    // SAFETY: called from main before any other thread exists, so nothing
+    // reads the environment concurrently.
+    unsafe { std::env::remove_var(OWNER_TOKEN_ENV) };
+    OwnerToken::new(&token?)
+}
+
+/// Equal in time independent of where the bytes differ.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl std::fmt::Debug for Session {
@@ -285,6 +334,15 @@ impl Hub {
 
     pub fn task_id(&self) -> i64 {
         self.next_task.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// `is_owner`: whether session.create's `owner_token` is this brain's
+    /// owner token (no token configured: nobody is).
+    pub fn is_owner(&self, presented: Option<&Value>) -> bool {
+        match (&self.owner_token, presented) {
+            (Some(OwnerToken(t)), Some(Value::String(p))) => same_secret(p.as_bytes(), t.as_bytes()),
+            _ => false,
+        }
     }
 }
 
@@ -513,22 +571,26 @@ impl Session {
     /// The first event. `data` is session.create's payload.
     pub fn create(&self, data: Value) -> Result<(), String> {
         let mut data = data;
-        if let Some(m) = data.as_object_mut() {
-            m.remove("owner_token"); // no owner token in B1: such a client is like any other
-        }
+        // Popped before anything else sees the data.
+        let presented = data.as_object_mut().and_then(|m| m.remove("owner_token"));
+        let owner = self.hub.is_owner(presented.as_ref());
         let ClientEvent::SessionCreate(c) =
             ClientEvent::decode(ev::SESSION_CREATE, data.clone()).map_err(|e| e.to_string())?
         else {
             return Err("not session.create".into());
         };
         let mut st = self.lock();
+        st.owner = owner;
         st.modes = c
             .modes
             .iter()
             .map(|m| m.as_str().to_string())
             .chain(["dry-run".to_string()])
             .collect();
-        st.consent = c.drive_consent == Some(true) && self.cfg.drive_allowed;
+        // A client's drive_consent is a request (public #958): the app that
+        // started the brain sets it, any other client gets Drive only when
+        // the brain's own config allows it, and every client can withhold it.
+        st.consent = c.drive_consent == Some(true) && (owner || self.cfg.drive_allowed);
         st.mode = c.mode.as_str().into();
         st.validate_mode(&st.mode.clone()).map_err(|e| format!("{e:?}"))?;
         let displays = c.displays.clone().unwrap_or_default();
@@ -555,7 +617,9 @@ impl Session {
             None => "screen".into(),
         };
         if c.confirmations == Some(true) {
-            st.confirmations = true; // anyone may ask for confirmations; only an owner turns them off
+            st.confirmations = true; // anyone may ask for confirmations
+        } else if c.confirmations == Some(false) && owner {
+            st.confirmations = false; // only the app that started the brain turns them off
         }
         st.platform = c.platform.map(|p| match p {
             skynet_protocol::brain::Platform::Macos => "macos".to_string(),
@@ -697,7 +761,8 @@ impl Session {
                     }
                 }
                 st.state_t = self.now();
-                let consent = data.get("drive_consent").map(|v| v == &Value::Bool(true) && self.cfg.drive_allowed);
+                let consent =
+                    data.get("drive_consent").map(|v| v == &Value::Bool(true) && (st.owner || self.cfg.drive_allowed));
                 let stop = if let Some(c) = consent {
                     st.consent = c;
                     !c && st.mode == "drive"
@@ -1433,10 +1498,13 @@ impl Session {
         }
         let cfg = &self.cfg;
         let mut spec = cfg.live_provider.clone();
+        let owner = self.lock().owner;
         if let Some(p) = provider.filter(|p| !p.is_empty()) {
-            // Without an owner token every client is checked: it picks only
-            // what the brain's config allows (or a local backend).
-            match crate::egress::check(crate::egress::Kind::LiveProvider, &p, cfg) {
+            // The app that started the brain sends the user's Live choice;
+            // any other client picks only what the brain's config allows (or
+            // a local backend).
+            let checked = if owner { Ok(p.clone()) } else { crate::egress::check(crate::egress::Kind::LiveProvider, &p, cfg) };
+            match checked {
                 Ok(s) => spec = s,
                 Err(e) => {
                     eprintln!("skynet-brain: refused live.start: {e}");
