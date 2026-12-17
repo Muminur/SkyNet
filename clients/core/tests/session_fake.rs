@@ -1248,3 +1248,31 @@ fn a_message_the_client_cannot_read_does_not_end_the_session() {
     c.send_text("open notepad").unwrap();
     assert_eq!(brain.expect("input.text.append")["text"], "open notepad");
 }
+
+#[test]
+fn a_confirmation_carries_the_gates_reason() {
+    use std::sync::{Arc, Mutex};
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let asked: Arc<Mutex<Vec<ConfirmRequest>>> = Arc::default();
+    let a2 = asked.clone();
+    c.set_confirmer(Box::new(move |r| {
+        a2.lock().unwrap().push(r.clone());
+        true
+    }));
+    brain.say("computer.safety.finished", json!({"cmd_id": "c_1", "outcome": "allow", "reason": ""}));
+    c.pump(T).unwrap();
+    let verdict = json!({"cmd_id": "c_2", "outcome": "confirm", "reason": "sends: control+enter"});
+    brain.say("computer.safety.finished", verdict);
+    c.pump(T).unwrap();
+    let req = json!({"confirm_id": "k", "cmd_id": "c_2", "summary": "press control+enter", "countdown_s": 60});
+    brain.say("confirm.request", req);
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    // A request for a command with no verdict seen: no reason.
+    brain.say("confirm.request", json!({"confirm_id": "k2", "cmd_id": "c_9", "summary": "click 1 1", "countdown_s": 60}));
+    c.pump(T).unwrap();
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0].reason.as_deref(), Some("sends: control+enter"));
+    assert_eq!(asked[1].reason, None);
+}
