@@ -211,6 +211,11 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     }
     let (voice_line, voice_fix) = voice_check(cfg);
     p(format!("Voice (speech-to-text): {voice_line}"));
+    let (point_line, point_fix) = crate::point::pointer_check(cfg);
+    p(format!("Pointer lane: {point_line}"));
+    if let Some(f) = point_fix {
+        fixes.push(f);
+    }
     let (plan_line, plan_fix) = crate::chatgpt::plan_check(cfg, crate::chatgpt::find_codex_for(cfg), &crate::chatgpt::run);
     p(format!("ChatGPT plan: {plan_line}"));
     // The user's ChatGPT plan is a usable model with no key.

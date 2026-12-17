@@ -4,10 +4,9 @@
 //! through the safety gate, send it to the client and wait for the
 //! acknowledgement, until `done`, a stop, or the turn or time limit.
 //!
-//! Not ported yet (later phases): the pointer lane, zoom crops for
-//! `inspect`, `copy`, drawings, the planner prompt itself (`prompt.py`,
-//! with B2's real models), the acting lock, refocusing the target in Drive,
-//! letting go of a held mouse button where it went down, and the run log.
+//! The pointer lane (`point.rs`), `inspect` zooms and the run log are
+//! here. Not ported: `copy`, drawings, letting go of a held mouse button
+//! where it went down (see the README).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -228,6 +227,9 @@ pub struct Brain {
     timings: Vec<crate::telemetry::ActionTiming>,
     /// `inspect` zooms for the next turn: the crop and its label.
     extra_images: Vec<(Image, String)>,
+    /// The pointer lane (`point "..."`): a Private-mode client and a
+    /// configured pointer only.
+    pointer: Option<crate::point::DexterPointer>,
 }
 
 enum TurnError {
@@ -248,7 +250,7 @@ impl Brain {
         decider: Box<dyn Decider>,
         cancel: Arc<AtomicBool>,
     ) -> Brain {
-        let (mode, elements_on, platform, draw, draw_visible) = {
+        let (mode, elements_on, platform, draw, draw_visible, private) = {
             let st = s.lock();
             (
                 st.mode.clone(),
@@ -256,7 +258,17 @@ impl Brain {
                 st.resolved_platform(),
                 st.capabilities.contains("draw"),
                 st.capabilities.contains("draw.visible"),
+                st.private_capture(),
             )
+        };
+        // Frames reach the pointer only from a client bound to its target app.
+        let pointer = if private && mode != "guide" {
+            crate::point::get_pointer(&s.cfg.pointer, &s.cfg)
+                .map_err(|e| eprintln!("skynet-brain: no pointer lane: {e}"))
+                .ok()
+                .flatten()
+        } else {
+            None
         };
         let scripted = provider.as_ref().is_some_and(|p| crate::provider::scripted(p.name()));
         let max_turns = s.cfg.turns_for(&mode);
@@ -266,7 +278,7 @@ impl Brain {
         };
         let prompt = PromptOptions {
             space: space.clone(),
-            pointer: false,
+            pointer: pointer.is_some(),
             elements: false,
             guide: mode == "guide",
             platform,
@@ -317,6 +329,7 @@ impl Brain {
             line_marks: (None, None),
             timings: vec![],
             extra_images: vec![],
+            pointer,
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
@@ -506,8 +519,8 @@ impl Brain {
         if self.guide && !is(v, GUIDE_VERBS) {
             return Some("guide_mode: Guide never acts".into());
         }
-        if v == "point" || skynet_lines::draw::is_any_draw_verb(v) {
-            return Some("drawing and pointing are not in the SkyNet Rust brain yet".into());
+        if skynet_lines::draw::is_any_draw_verb(v) {
+            return Some("drawing is not in the SkyNet Rust brain yet".into());
         }
         if v == "copy" {
             return Some("copy is not in the SkyNet Rust brain yet".into());
@@ -554,6 +567,9 @@ impl Brain {
                 skipped: false,
             });
             return Ok(());
+        }
+        if cmd.verb == "point" {
+            return self.point(&cmd, frame);
         }
         let s = self.s.clone();
         let cmd_id = self.next_cmd_id();
@@ -885,6 +901,72 @@ impl Brain {
             error,
             skipped: false,
         })
+    }
+
+    /// `_point`: hand one instruction to the pointer lane; gate and run each
+    /// line it returns. The point line itself is never sent.
+    fn point(&mut self, cmd: &Command, frame: &Frame) -> Result<(), Cancelled> {
+        self.turn_verbs.insert(cmd.verb.clone());
+        let Some(pointer) = self.pointer.take() else {
+            self.confirmed.push(format!("{} (error: no pointer lane)", cmd.raw));
+            self.feedback.push(
+                "point is unavailable here: it needs SKYNET_POINTER and a client with a target app. Use \
+                 click/move/scroll lines instead."
+                    .into(),
+            );
+            self.outcomes.push(Outcome { verdict: Some(Action::Allow), error: Some("no_pointer".into()), skipped: false });
+            return Ok(());
+        };
+        let instruction = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        let s = self.s.clone();
+        let base = frame.clone();
+        let newest = move || s.lock().ring.newest().cloned();
+        let cancel = self.cancel.clone();
+        let session = self.s.clone();
+        let should_stop = move || cancel.load(Ordering::SeqCst) || session.lock().stopping;
+        let mut cancelled = false;
+        let dry_run = self.dry_run;
+        let result = {
+            let mut dispatch = |line: &str| -> bool {
+                if cancelled || self.stopping() {
+                    return false;
+                }
+                let f = self.s.lock().ring.newest().cloned().unwrap_or_else(|| base.clone());
+                let parsed = skynet_lines::parse_line(line, Some(f.width as i64), Some(f.height as i64), 0, None, cfg!(windows));
+                let Some(Parsed::Command(sub)) = parsed else { return false };
+                if sub.verb == "point" {
+                    return false; // pointer lines never nest a point
+                }
+                let plan = self.plan(&sub);
+                if self.dispatch(sub, &f, plan).is_err() {
+                    cancelled = true;
+                    return false;
+                }
+                self.outcomes
+                    .last()
+                    .is_some_and(|o| o.verdict != Some(Action::Deny) && o.error.is_none() && !o.skipped)
+            };
+            let mut io = crate::point::Io { newest: &newest, dispatch: &mut dispatch, should_stop: &should_stop };
+            pointer.point(&instruction, &mut io, dry_run)
+        };
+        self.pointer = Some(pointer);
+        if cancelled {
+            return Err(Cancelled);
+        }
+        let summary = result.summary();
+        self.confirmed.push(format!("{} ({summary})", cmd.raw));
+        if result.status != "done" && result.status != "pressed" {
+            self.feedback.push(format!("{} ended: {} {}", cmd.raw, result.status, result.detail).trim().to_string());
+        }
+        self.s.log(
+            "point",
+            json!({"instruction": instruction, "status": result.status, "detail": result.detail, "steps": result.steps,
+                   "step_ms": result.step_ms.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                   "inference_ms": result.inference_ms.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                   "setup_ms": (result.setup_ms * 10.0).round() / 10.0, "first_press_ms": result.first_press_ms,
+                   "lines": result.lines}),
+        );
+        Ok(())
     }
 
     /// `_inspect`: crop the region from the frame the line was planned on,
