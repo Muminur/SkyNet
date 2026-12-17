@@ -34,7 +34,9 @@
 
     <SummaryInformation Description="SkyNet for Windows" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of SkyNet is already installed." />
+    <!-- Same-version builds replace each other too, so a rebuilt MSI never
+         installs a second SkyNet beside the first. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of SkyNet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Apps & features: the drop, a link, no Modify (there is nothing to choose). -->

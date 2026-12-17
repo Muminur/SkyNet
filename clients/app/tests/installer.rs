@@ -42,6 +42,7 @@ fn upgrades_keep_one_upgrade_code() {
     // Changing it would install a second SkyNet beside the old one.
     assert!(WXS.contains(r#"UpgradeCode="3EF93517-76D8-4326-BBBD-C50B3404B64B""#));
     assert!(WXS.contains("<MajorUpgrade "));
+    assert!(WXS.contains(r#"AllowSameVersionUpgrades="yes""#), "a rebuilt MSI replaces, never sits beside");
     assert!(WXS.contains(r#"Version="$(var.Version)""#));
 }
 
