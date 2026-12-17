@@ -109,6 +109,8 @@ pub struct Client<T: Transport> {
     confirm_reasons: VecDeque<(String, String)>,
     /// Drawings and the companion (an app with an overlay sends `draw`).
     overlay: Option<Box<dyn crate::draw::Overlay>>,
+    /// Where `copy` puts its picture.
+    clipboard: Option<Box<dyn crate::clip::Clipboard>>,
     pub scene: crate::draw::Scene,
     companion: crate::draw::Companion,
     audio_seq: u32,
@@ -152,6 +154,7 @@ impl<T: Transport> Client<T> {
             confirmer: None,
             confirm_reasons: VecDeque::new(),
             overlay: None,
+            clipboard: None,
             scene: crate::draw::Scene::default(),
             companion: crate::draw::Companion::Idle,
             audio_seq: 0,
@@ -606,6 +609,9 @@ impl<T: Transport> Client<T> {
             return self.run_draw(c);
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Copy { .. } = line {
+            return self.copy(c);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -732,6 +738,31 @@ impl<T: Transport> Client<T> {
         self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
         self.show_overlay(None);
         Ok(json!({ "via": "overlay" }))
+    }
+
+    /// Where `copy` puts its picture (the OS clipboard). Without one, `copy`
+    /// outside Dry-run fails and says so.
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn crate::clip::Clipboard>) {
+        self.clipboard = Some(clipboard);
+    }
+
+    /// `copy X Y W H`: the picture the brain sent with the line goes to the
+    /// clipboard (PNG and bitmap). No input events. Dry-run reads the
+    /// picture and reports only; Guide refuses, as for any acting line.
+    fn copy(&mut self, c: &WireCommand) -> Result<Value, String> {
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, true)?;
+        let missing = || "bad_command: copy came without a picture".to_string();
+        let image = c.image.as_ref().ok_or_else(missing)?;
+        let png = crate::clip::base64_decode(&image.png).map_err(|_| missing())?;
+        let (w, h, rgba) = crate::clip::png_rgba(&png).map_err(|e| format!("bad_command: the picture: {e}"))?;
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["copy picture"], "copied": "picture" }));
+        }
+        let clipboard = self.clipboard.as_mut().ok_or("copy_failed: this client has no clipboard")?;
+        clipboard
+            .put_picture(&png, &crate::clip::dibv5(w, h, &rgba))
+            .map_err(|e| format!("copy_failed: {e}"))?;
+        Ok(json!({ "via": "clipboard", "copied": "picture", "width": w, "height": h }))
     }
 
     /// One chunk of microphone audio: PCM16 mono at 24 kHz (push to talk,
