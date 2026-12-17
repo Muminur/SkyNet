@@ -24,6 +24,11 @@ skynet-client-core.workspace = true
 # holds every transitive crate with its checksum). Only the features used.
 # Checked: 0.62.2, published 2025-10-06 by Microsoft (microsoft/windows-rs),
 # MIT OR Apache-2.0, no build script in `windows` itself.
+# Direct2D's point type for the overlay; already in Cargo.lock as a
+# dependency of `windows` (same version), named here to use it.
+[target.'cfg(windows)'.dependencies.windows-numerics]
+version = "=0.3.1"
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.62.2"
 features = [
@@ -32,9 +37,13 @@ features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_Display",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

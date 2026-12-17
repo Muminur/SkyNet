@@ -12,10 +12,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::displays::{self, DisplayRule, Moment};
+use crate::frame_gate::FrameGate;
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -31,6 +33,11 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// How the captured monitor is picked (`displays::choose`). Fixed: the
+    /// scope's display, as set.
+    pub display_rule: DisplayRule,
+    /// An unchanged screen is sent again this often (s).
+    pub heartbeat_s: f64,
 }
 
 impl ClientConfig {
@@ -42,6 +49,8 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            display_rule: DisplayRule::Fixed,
+            heartbeat_s: HEARTBEAT_S,
         }
     }
 }
@@ -49,7 +58,14 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user about one `confirm.request` (the app's confirm pill) and
+/// returns their answer; it may block until they answer or time runs out.
+pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
 const KEEP_FRAMES: usize = 16;
+/// An unchanged screen is sent again this often (s), as on macOS: an empty
+/// `changed_rect` says it is the same picture.
+pub const HEARTBEAT_S: f64 = 1.0;
 const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
@@ -62,6 +78,12 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
+    /// Unchanged frames are not sent again (`FrameGate`), except as a
+    /// heartbeat. The gate starts over when the region or size changes.
+    gate: FrameGate,
+    gate_view: Option<([f64; 4], [u32; 2])>,
+    /// When the last frame sent was captured (session clock).
+    last_sent: Option<f64>,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
@@ -77,6 +99,12 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Answers confirmations under `ConfirmPolicy::Ask`.
+    confirmer: Option<Confirmer>,
+    /// Drawings and the companion (an app with an overlay sends `draw`).
+    overlay: Option<Box<dyn crate::draw::Overlay>>,
+    pub scene: crate::draw::Scene,
+    companion: crate::draw::Companion,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -97,6 +125,9 @@ impl<T: Transport> Client<T> {
             seq: 0,
             frames: VecDeque::new(),
             guard,
+            gate: FrameGate::default(),
+            gate_view: None,
+            last_sent: None,
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
@@ -106,6 +137,10 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
+            overlay: None,
+            scene: crate::draw::Scene::default(),
+            companion: crate::draw::Companion::Idle,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -142,8 +177,14 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.overlay.is_some() {
+            capabilities.push("draw".into());
+        }
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.display_rule != DisplayRule::Fixed {
+            self.choose_display();
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -182,8 +223,39 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
-    /// Capture and send one frame if the scope allows it, then the target's
-    /// element table (Private mode). Returns whether a frame was sent.
+    /// Pick the monitor to capture by the display rule, as a request
+    /// starts (the app calls it before each request). Returns its id.
+    pub fn choose_display(&mut self) -> u32 {
+        self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        self.pick_display(&windows)
+    }
+
+    fn pick_display(&mut self, windows: &[WindowInfo]) -> u32 {
+        let current = self.cfg.scope.display();
+        if self.cfg.display_rule == DisplayRule::Fixed {
+            return current;
+        }
+        let binding = self.binding();
+        let app = binding.and_then(|b| privacy::private_display(b, &self.b.capture.displays(), windows));
+        let now = Moment {
+            pointer: self.b.capture.pointer(),
+            app,
+            private: binding.is_some(),
+        };
+        let next = displays::choose(&self.cfg.display_rule, current, &self.b.capture.monitors(), now);
+        if next != current {
+            match &mut self.cfg.scope {
+                CaptureScope::FullScreen { display } | CaptureScope::Private { display, .. } => *display = next,
+            }
+            self.log.push(format!("display {current} -> {next}"));
+        }
+        next
+    }
+
+    /// Capture and send one frame if the scope allows it and something
+    /// changed since the last frame sent (or the heartbeat is due), then the
+    /// target's element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
@@ -191,9 +263,21 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        // A chosen monitor (it may come and go) and Private mode following
+        // the app are checked every frame; the pointer only per request.
+        // So is a monitor that went away under any rule but Fixed.
+        let every_frame = match self.cfg.display_rule {
+            DisplayRule::Monitor(_) => true,
+            DisplayRule::FollowApp => self.binding().is_some(),
+            DisplayRule::Pointer => self.b.capture.display_bounds(self.cfg.scope.display()).is_none(),
+            DisplayRule::Fixed => false,
+        };
+        if every_frame {
+            self.pick_display(&windows);
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let windows = self.b.capture.windows();
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -210,9 +294,26 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let size = [frame.width, frame.height];
+        let changed_rect = match frame.grid.as_deref().filter(|g| !g.is_empty()) {
+            None => None,
+            Some(grid) => {
+                let view = (plan.region, size);
+                if self.gate_view != Some(view) {
+                    self.gate.reset();
+                    self.gate_view = Some(view);
+                }
+                match self.gate.feed(grid, frame.width, frame.height) {
+                    Some(rect) => Some(rect.to_vec()),
+                    // A heartbeat: the same picture, nothing to check again.
+                    None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
+                    None => return Ok(false),
+                }
+            }
+        };
+        self.last_sent = Some(captured);
         self.seq += 1;
         let seq = self.seq;
-        let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
@@ -222,7 +323,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect,
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -312,6 +413,8 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.companion = crate::draw::Companion::from_label(&l.label);
+                self.show_overlay(None);
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
@@ -320,7 +423,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && match self.cfg.confirm {
+                        ConfirmPolicy::Deny => false,
+                        ConfirmPolicy::Approve => true,
+                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(r)),
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -417,6 +525,9 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if self.overlay.is_some() && crate::draw::verb_of(&c.line).is_some() {
+            return self.run_draw(c);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -444,6 +555,12 @@ impl<T: Transport> Client<T> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
+        // The companion flies to where the line acts.
+        if let Some((px, py)) = line.point()
+            && let Ok(g) = mapping.to_global(px, py)
+        {
+            self.show_overlay(Some(g));
+        }
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
@@ -492,6 +609,81 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Where drawings and the companion go. With one, the session offers
+    /// the `draw` capability and runs drawing lines on it (never as input).
+    pub fn set_overlay(&mut self, overlay: Box<dyn crate::draw::Overlay>) {
+        self.overlay = Some(overlay);
+    }
+
+    fn show_overlay(&mut self, target: Option<(f64, f64)>) {
+        let now = self.now();
+        if let Some(o) = self.overlay.as_mut() {
+            o.update(&self.scene, now, self.companion, target);
+        }
+    }
+
+    /// One drawing line onto the scene, in screen points.
+    fn run_draw(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let seq = c.frame_seq.or(c.seq);
+        let mapping = seq.and_then(|s| self.frames.iter().find(|(f, _)| *f == s).map(|(_, m)| *m));
+        let mapping = mapping.or_else(|| self.frames.back().map(|(_, m)| *m)).ok_or("no_frame_mapping")?;
+        let table: Vec<AxElement> = self.last_table.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+        let element = |n: u32| {
+            table.iter().find(|e| e.n == Some(n)).map(|e| [e.x as f64, e.y as f64, e.w as f64, e.h as f64])
+        };
+        let line = crate::draw::parse(&c.line, &element)
+            .ok_or("bad_command: not a drawing")?
+            .map_err(|e| format!("bad_command: {e}"))?;
+        // The same map as input's (`Mapping::point`): drawings land where a
+        // click at the same frame pixel would.
+        let (sx, sy) = mapping.scale();
+        let point = |x: f64, y: f64| mapping.point(x, y);
+        let line = match line {
+            crate::draw::DrawLine::Draw(mut d) => {
+                d.shape = crate::draw::map_shape(&d.shape, point, (sx + sy) / 2.0);
+                crate::draw::DrawLine::Draw(d)
+            }
+            crate::draw::DrawLine::EraseRect { x, y, w, h } => {
+                let (x, y) = point(x, y);
+                crate::draw::DrawLine::EraseRect { x, y, w: w * sx, h: h * sy }
+            }
+            other => other,
+        };
+        let now = self.now();
+        self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
+        self.show_overlay(None);
+        Ok(json!({ "via": "overlay" }))
+    }
+
+    /// Who answers confirmations under `ConfirmPolicy::Ask`.
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// The app's Stop button: what is in flight is dropped and the brain
+    /// stops the task, like user input taking over, but the session stays
+    /// usable for the next request (Esc twice ends it for good).
+    pub fn cancel(&mut self) -> Result<(), String> {
+        let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: stopped by the user".into()),
+            observed: None,
+        }));
+        let nack = InputNack {
+            scope: NackScope::UserInput,
+            cmd_ids,
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()
     }
 
     /// Feed everything the user did since the last poll to the session.
@@ -610,6 +802,14 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
+        // One Esc clears the drawings (Esc twice still stops everything).
+        if d != Decision::KillAll
+            && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+            && self.scene.clear()
+        {
+            self.show_overlay(None);
+            self.send(ev::DRAW_EVENT, &json!({"kind": "cleared", "by": "user"}))?;
+        }
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,
