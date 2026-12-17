@@ -1,0 +1,505 @@
+//! History: the tasks SkyNet ran, newest first, each with the lines it
+//! executed, kept on this PC only (`%LOCALAPPDATA%\SkyNet\history.json`),
+//! as the Mac keeps `history.json`. The newest 200 finished tasks stay,
+//! plus this session's unfinished ones; the window shows them a page at a
+//! time. Everything here is plain data and text, tested on any OS.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::write_atomic;
+
+/// Finished tasks kept (as on the Mac).
+pub const KEEP: usize = 200;
+/// Steps kept per task: a runaway task never grows the file without end.
+pub const MAX_STEPS: usize = 300;
+/// Tasks per page in the History window.
+pub const PAGE: usize = 25;
+
+/// One executed line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub cmd_id: String,
+    pub line: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskRecord {
+    /// Unique across sessions (the brain numbers tasks from 1 in each).
+    pub id: String,
+    /// "<brain session>/<task id>": where this session's updates land.
+    pub run: String,
+    pub title: String,
+    /// active | queued | done | stopped
+    pub state: String,
+    /// Milliseconds since 1970 (UTC).
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub mode: String,
+    pub notes: Vec<String>,
+    pub steps: Vec<Step>,
+}
+
+impl TaskRecord {
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "stopped")
+    }
+
+    /// Seconds it ran (until `now_ms` while unfinished).
+    pub fn duration_ms(&self, now_ms: u64) -> u64 {
+        self.ended_ms.unwrap_or(now_ms).saturating_sub(self.started_ms)
+    }
+}
+
+/// One `task.updated`, as the session reports it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TaskUpdate {
+    pub session: String,
+    pub task_id: String,
+    pub title: String,
+    pub state: String,
+    /// "user" or "model"; None from older brains.
+    pub origin: Option<String>,
+    /// Some when the update carries the task's notes.
+    pub notes: Option<Vec<String>>,
+    /// The session's mode ("dry-run", "background", "guide").
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct File {
+    version: u32,
+    tasks: Vec<TaskRecord>,
+}
+
+/// A page of the (filtered) history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<'a> {
+    pub tasks: Vec<&'a TaskRecord>,
+    /// Zero-based, clamped to the pages there are.
+    pub page: usize,
+    /// At least 1.
+    pub pages: usize,
+    /// Matching tasks on all pages.
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct History {
+    /// Newest first.
+    pub tasks: Vec<TaskRecord>,
+}
+
+pub fn run_key(session: &str, task: &str) -> String {
+    format!("{session}/{task}")
+}
+
+impl History {
+    /// Applies a task update. A task first seen gets a new record (its own
+    /// id, start time and mode) even when an older session used the same id.
+    pub fn update(&mut self, t: &TaskUpdate, now_ms: u64) {
+        let key = run_key(&t.session, &t.task_id);
+        let done = matches!(t.state.as_str(), "done" | "stopped");
+        if let Some(r) = self.tasks.iter_mut().find(|r| r.run == key) {
+            r.state = t.state.clone();
+            r.title = t.title.clone();
+            if let Some(n) = &t.notes {
+                r.notes = n.clone();
+            }
+            if done {
+                r.ended_ms = r.ended_ms.or(Some(now_ms));
+            } else {
+                r.ended_ms = None; // re-activated
+            }
+        } else {
+            self.tasks.insert(
+                0,
+                TaskRecord {
+                    id: format!("{now_ms}-{key}"),
+                    run: key,
+                    title: t.title.clone(),
+                    state: t.state.clone(),
+                    started_ms: now_ms,
+                    ended_ms: done.then_some(now_ms),
+                    mode: t.mode.clone(),
+                    notes: t.notes.clone().unwrap_or_default(),
+                    steps: vec![],
+                },
+            );
+        }
+        self.retain(&t.session);
+    }
+
+    /// Keep this session's unfinished tasks and the newest `KEEP` others. An
+    /// unfinished task of an earlier session (the app or the brain quit
+    /// mid-task) never finishes, so it counts like a finished one.
+    pub fn retain(&mut self, session: &str) {
+        let prefix = run_key(session, "");
+        let mut kept = 0;
+        self.tasks.retain(|t| {
+            if !t.finished() && t.run.starts_with(&prefix) {
+                return true;
+            }
+            kept += 1;
+            kept <= KEEP
+        });
+    }
+
+    /// The active task of this session (never a stale one from history).
+    fn active(&mut self, session: &str) -> Option<&mut TaskRecord> {
+        let prefix = run_key(session, "");
+        self.tasks.iter_mut().find(|t| t.state == "active" && t.run.starts_with(&prefix))
+    }
+
+    /// A finished command, as a step of this session's active task; the same
+    /// command id again replaces its step. False when no task is active.
+    pub fn record(&mut self, session: &str, step: Step) -> bool {
+        let Some(t) = self.active(session) else { return false };
+        match t.steps.iter().position(|s| s.cmd_id == step.cmd_id) {
+            Some(i) => t.steps[i] = step,
+            None if t.steps.len() < MAX_STEPS => t.steps.push(step),
+            None => return false,
+        }
+        true
+    }
+
+    pub fn get(&self, id: &str) -> Option<&TaskRecord> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// Tasks whose title contains `query` (any case); all for a blank query.
+    pub fn filter(&self, query: &str) -> Vec<&TaskRecord> {
+        let q = query.trim().to_lowercase();
+        self.tasks.iter().filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q)).collect()
+    }
+
+    /// Page `page` (zero-based, clamped) of the matching tasks.
+    pub fn page(&self, query: &str, page: usize) -> Page<'_> {
+        let all = self.filter(query);
+        let total = all.len();
+        let pages = total.div_ceil(PAGE).max(1);
+        let page = page.min(pages - 1);
+        let tasks = all.into_iter().skip(page * PAGE).take(PAGE).collect();
+        Page { tasks, page, pages, total }
+    }
+
+    pub fn clear(&mut self) {
+        self.tasks.clear();
+    }
+
+    /// The file's tasks; nothing for a missing or unreadable file (a broken
+    /// file is replaced on the next save, as on the Mac).
+    pub fn load(path: &Path) -> History {
+        let Ok(text) = std::fs::read_to_string(path) else { return History::default() };
+        match serde_json::from_str::<File>(text.trim_start_matches('\u{feff}')) {
+            Ok(f) => History { tasks: f.tasks },
+            Err(_) => History::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let f = File { version: 1, tasks: self.tasks.clone() };
+        let text = serde_json::to_string(&f).map_err(|e| e.to_string())?;
+        write_atomic(path, &text)
+    }
+}
+
+// ------------------------------------------------------------------ words
+
+/// Plain words for a command line ("click 712 116" -> "Clicked"), as the Mac
+/// History shows them. Lines it cannot read stay as they are.
+pub fn words(line: &str) -> String {
+    use skynet_client_core::lines::{Line, parse};
+    let verb = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let quoted = || {
+        let rest = line.trim().split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
+        rest.trim_start_matches(':').trim().trim_matches('"').to_string()
+    };
+    match parse(line) {
+        Ok(Line::Type { text }) | Ok(Line::TypeElement { text, .. }) => format!("Typed \"{text}\""),
+        Ok(Line::Click { button, count, .. }) => match (button, count) {
+            (skynet_client_core::lines::Button::Right, _) => "Right-clicked".into(),
+            (_, 2) => "Double-clicked".into(),
+            _ => "Clicked".into(),
+        },
+        Ok(Line::Double { .. }) => "Double-clicked".into(),
+        Ok(Line::Press { keys }) => format!("Pressed {}", keys.join("+")),
+        Ok(Line::PressElement { .. }) => "Pressed".into(),
+        Ok(Line::FocusElement { .. }) => "Focused".into(),
+        Ok(Line::Scroll { .. }) => "Scrolled".into(),
+        Ok(Line::Drag { .. }) => "Dragged".into(),
+        Ok(Line::Move { .. }) => "Moved".into(),
+        Ok(Line::Hold { key }) => format!("Held {key}"),
+        Ok(Line::Release { key }) => format!("Released {key}"),
+        Ok(Line::Wait { ms }) => format!("Waited {ms} ms"),
+        Ok(Line::Open { target }) => format!("Opened {target}"),
+        _ => match verb.as_str() {
+            "say" => format!("Said \"{}\"", quoted()),
+            "done" if quoted().is_empty() => "Done".into(),
+            "done" => quoted(),
+            "inspect" => "Looked closer".into(),
+            "note" => format!("Noted \"{}\"", quoted()),
+            "point" => "Pointed".into(),
+            "clear_ink" | "clear" => "Cleared the drawings".into(),
+            _ => line.trim().to_string(),
+        },
+    }
+}
+
+/// The state as the window says it.
+pub fn state_word(state: &str) -> &str {
+    match state {
+        "active" => "Working",
+        "done" => "Done",
+        "stopped" => "Stopped",
+        "queued" => "Queued",
+        other => other,
+    }
+}
+
+/// "dry-run" -> "Dry-run".
+pub fn mode_word(mode: &str) -> String {
+    let mut c = mode.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+// ------------------------------------------------------------------- time
+
+/// (year, month 1-12, day, hour, minute) of a UTC time in ms, shifted by
+/// `offset_s` (local time = UTC + offset).
+pub fn civil(ms: u64, offset_s: i64) -> (i64, u32, u32, u32, u32) {
+    let secs = (ms / 1000) as i64 + offset_s;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, (rem / 3600) as u32, (rem % 3600 / 60) as u32)
+}
+
+fn local_day(ms: u64, offset_s: i64) -> i64 {
+    ((ms / 1000) as i64 + offset_s).div_euclid(86_400)
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// "Today", "Yesterday", "12 Dec", or "12 Dec 2025" in another year.
+pub fn day_label(ms: u64, now_ms: u64, offset_s: i64) -> String {
+    let (day, today) = (local_day(ms, offset_s), local_day(now_ms, offset_s));
+    if day == today {
+        return "Today".into();
+    }
+    if day == today - 1 {
+        return "Yesterday".into();
+    }
+    let (y, m, d, _, _) = civil(ms, offset_s);
+    let (ny, ..) = civil(now_ms, offset_s);
+    let month = MONTHS[(m as usize).saturating_sub(1).min(11)];
+    if y == ny { format!("{d} {month}") } else { format!("{d} {month} {y}") }
+}
+
+/// "14:05", local.
+pub fn clock(ms: u64, offset_s: i64) -> String {
+    let (_, _, _, h, m) = civil(ms, offset_s);
+    format!("{h:02}:{m:02}")
+}
+
+/// "Today 14:05".
+pub fn when(ms: u64, now_ms: u64, offset_s: i64) -> String {
+    format!("{} {}", day_label(ms, now_ms, offset_s), clock(ms, offset_s))
+}
+
+/// "0.4 s", "12.0 s", "2 min 5 s", "1 h 3 min".
+pub fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else if s < 3600 {
+        format!("{} min {} s", s / 60, s % 60)
+    } else {
+        format!("{} h {} min", s / 3600, s % 3600 / 60)
+    }
+}
+
+/// The detail's summary line: "Today 14:05 · Dry-run · 3 actions · 12.0 s".
+pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
+    let n = t.steps.len();
+    format!(
+        "{} · {} · {n} action{} · {}{}",
+        when(t.started_ms, now_ms, offset_s),
+        mode_word(&t.mode),
+        if n == 1 { "" } else { "s" },
+        duration(t.duration_ms(now_ms)),
+        if t.finished() { String::new() } else { format!(" · {}", state_word(&t.state)) },
+    )
+}
+
+/// Now, in ms since 1970.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up(session: &str, id: &str, state: &str, title: &str) -> TaskUpdate {
+        TaskUpdate {
+            session: session.into(),
+            task_id: id.into(),
+            title: title.into(),
+            state: state.into(),
+            origin: Some("user".into()),
+            notes: None,
+            mode: "dry-run".into(),
+        }
+    }
+
+    fn step(id: &str, line: &str) -> Step {
+        Step { cmd_id: id.into(), line: line.into(), ok: true, error: None }
+    }
+
+    #[test]
+    fn updates_land_on_their_own_run_newest_first() {
+        let mut h = History::default();
+        h.update(&up("s1", "1", "active", "open notepad"), 1_000);
+        assert!(h.record("s1", step("c1", "click 10 20")));
+        assert!(h.record("s1", step("c2", "type \"hi\"")));
+        assert!(h.record("s1", Step { ok: false, ..step("c2", "type \"hi\"") }), "same id replaces");
+        h.update(&TaskUpdate { notes: Some(vec!["saw it".into()]), ..up("s1", "1", "done", "open notepad") }, 4_000);
+        // A new brain session numbers its tasks from 1 again: a new record.
+        h.update(&up("s2", "1", "active", "rename the file"), 9_000);
+        assert_eq!(h.tasks.len(), 2);
+        assert_eq!(h.tasks[0].title, "rename the file", "newest first");
+        let old = &h.tasks[1];
+        assert_eq!((old.state.as_str(), old.ended_ms, old.steps.len()), ("done", Some(4_000), 2));
+        assert!(!old.steps[1].ok);
+        assert_eq!(old.notes, vec!["saw it"]);
+        assert_eq!(old.duration_ms(99_999), 3_000);
+        assert_ne!(h.tasks[0].id, old.id);
+        // Steps go only to this session's active task.
+        assert!(!h.record("s1", step("c3", "click 1 1")), "s1 has no active task");
+        assert!(h.record("s2", step("c1", "click 1 1")));
+        assert_eq!(h.tasks[1].steps.len(), 2);
+    }
+
+    #[test]
+    fn keeps_two_hundred_and_this_sessions_unfinished_tasks() {
+        let mut h = History::default();
+        h.update(&up("old", "1", "active", "quit mid-task"), 0);
+        for i in 0..KEEP + 30 {
+            h.update(&up("s", &i.to_string(), "done", &format!("t{i}")), i as u64 + 1);
+        }
+        h.update(&up("s", "live", "active", "running"), 10_000);
+        assert_eq!(h.tasks.len(), KEEP + 1);
+        assert_eq!(h.tasks[0].title, "running");
+        assert!(h.tasks.iter().all(|t| t.title != "quit mid-task"), "an earlier session's unfinished task ages out");
+        assert_eq!(h.tasks.last().unwrap().title, format!("t{}", 30));
+    }
+
+    #[test]
+    fn steps_are_capped() {
+        let mut h = History::default();
+        h.update(&up("s", "1", "active", "loop"), 0);
+        for i in 0..MAX_STEPS + 5 {
+            h.record("s", step(&format!("c{i}"), "wait 10"));
+        }
+        assert_eq!(h.tasks[0].steps.len(), MAX_STEPS);
+    }
+
+    #[test]
+    fn pages_and_search() {
+        let mut h = History::default();
+        for i in 0..60 {
+            let title = if i % 2 == 0 { format!("Open report {i}") } else { format!("rename {i}") };
+            h.update(&up("s", &i.to_string(), "done", &title), i);
+        }
+        let p = h.page("", 0);
+        assert_eq!((p.page, p.pages, p.total, p.tasks.len()), (0, 3, 60, PAGE));
+        assert_eq!(p.tasks[0].title, "rename 59", "newest first");
+        let last = h.page("", 99);
+        assert_eq!((last.page, last.tasks.len()), (2, 10), "clamped to the last page");
+        let found = h.page("  REPORT ", 0);
+        assert_eq!((found.total, found.pages), (30, 2));
+        let none = h.page("nothing like this", 0);
+        assert_eq!((none.total, none.pages, none.page, none.tasks.len()), (0, 1, 0, 0));
+        assert!(h.get(&p.tasks[0].id).is_some());
+    }
+
+    #[test]
+    fn file_round_trip_and_broken_files() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-history-{}", std::process::id()));
+        let path = dir.join("history.json");
+        assert_eq!(History::load(&path), History::default(), "missing: empty");
+        let mut h = History::default();
+        h.update(&up("s", "1", "active", "Typé"), 5);
+        h.record("s", step("c1", "press ctrl+s"));
+        h.save(&path).unwrap();
+        assert_eq!(History::load(&path), h);
+        std::fs::write(&path, "{nope").unwrap();
+        assert_eq!(History::load(&path), History::default(), "broken: empty");
+        std::fs::write(&path, "{\"version\": 1, \"tasks\": [{\"title\": \"older\", \"future\": 1}]}").unwrap();
+        assert_eq!(History::load(&path).tasks[0].title, "older", "older and newer files still load");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_words_for_lines() {
+        assert_eq!(words("click 712 116"), "Clicked");
+        assert_eq!(words("type \"Jev\""), "Typed \"Jev\"");
+        assert_eq!(words("press ctrl+s"), "Pressed ctrl+s");
+        assert_eq!(words("wait 500"), "Waited 500 ms");
+        assert_eq!(words("say \"Found it\""), "Said \"Found it\"");
+        assert_eq!(words("done \"Saved the file\""), "Saved the file");
+        assert_eq!(words("done"), "Done");
+        assert_eq!(words("frobnicate 1 2"), "frobnicate 1 2");
+    }
+
+    #[test]
+    fn dates_and_durations() {
+        // 2026-12-17 14:05:00 UTC.
+        let t = 1_797_516_300_000;
+        assert_eq!(civil(t, 0), (2026, 12, 17, 14, 5));
+        assert_eq!(civil(t, 3600 * 6), (2026, 12, 17, 20, 5));
+        assert_eq!(civil(t, -15 * 3600), (2026, 12, 16, 23, 5));
+        assert_eq!(civil(0, 0), (1970, 1, 1, 0, 0));
+        assert_eq!(civil(951_782_400_000, 0), (2000, 2, 29, 0, 0), "leap day");
+        assert_eq!(day_label(t, t + 60_000, 0), "Today");
+        assert_eq!(day_label(t, t + 86_400_000, 0), "Yesterday");
+        assert_eq!(day_label(t, t + 3 * 86_400_000, 0), "17 Dec");
+        assert_eq!(day_label(t, t + 30 * 86_400_000, 0), "17 Dec 2026");
+        // Late evening UTC is already tomorrow east of it.
+        assert_eq!(day_label(t, t + 9 * 3_600_000, 0), "Today");
+        assert_eq!(day_label(t, t + 9 * 3_600_000, 3 * 3600), "Yesterday");
+        assert_eq!(clock(t, 5 * 3600 + 1800), "19:35");
+        assert_eq!(duration(400), "0.4 s");
+        assert_eq!(duration(125_000), "2 min 5 s");
+        assert_eq!(duration(3_780_000), "1 h 3 min");
+        let r = TaskRecord {
+            started_ms: t,
+            ended_ms: Some(t + 12_000),
+            mode: "dry-run".into(),
+            state: "done".into(),
+            steps: vec![step("c", "click 1 1")],
+            ..TaskRecord::default()
+        };
+        assert_eq!(meta(&r, t + 60_000, 0), "Today 14:05 · Dry-run · 1 action · 12.0 s");
+        let running = TaskRecord { ended_ms: None, state: "active".into(), ..r };
+        assert_eq!(meta(&running, t + 2_000, 0), "Today 14:05 · Dry-run · 1 action · 2.0 s · Working");
+    }
+}

@@ -1,0 +1,162 @@
+//! What the app keeps from a session: History (every task and the lines it
+//! ran) and Memory (the user's own tasks, when Memory is on). The session's
+//! events come in; the `memory.set` text to send goes out whenever memory
+//! changes. Plain data, shared between the session thread and the windows.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::history::{History, Step, TaskUpdate};
+use crate::memory::{self, MemoryStore};
+use crate::session::Event;
+
+pub struct Journal {
+    pub history: History,
+    pub memory: MemoryStore,
+    pub memory_on: bool,
+    history_path: Option<PathBuf>,
+    /// Runs already remembered ("<session>/<task>"; ids restart per session).
+    remembered: HashSet<String>,
+    /// Bumped on every change, so an open window knows to redraw.
+    pub serial: u64,
+    /// The last save that failed, for the window to show.
+    pub problem: Option<String>,
+}
+
+impl Journal {
+    /// History from `history_path` (None: kept in memory only, for tests and
+    /// `--shots`), memory from its store.
+    pub fn new(history_path: Option<PathBuf>, memory: MemoryStore, memory_on: bool) -> Journal {
+        let history = history_path.as_deref().map(History::load).unwrap_or_default();
+        Journal { history, memory, memory_on, history_path, remembered: HashSet::new(), serial: 0, problem: None }
+    }
+
+    /// The planner context to send: the memory when on, else "".
+    pub fn context(&self) -> String {
+        if self.memory_on { self.memory.context() } else { String::new() }
+    }
+
+    /// A task update. Returns the new `memory.set` text when memory changed.
+    pub fn task(&mut self, t: &TaskUpdate, now_ms: u64) -> Option<String> {
+        self.history.update(t, now_ms);
+        self.save_history();
+        let run = crate::history::run_key(&t.session, &t.task_id);
+        if memory::remembers(t.origin.as_deref(), &t.state, self.memory_on) && self.remembered.insert(run) {
+            match self.memory.record(&t.title, now_ms) {
+                Ok(true) => return Some(self.context()),
+                Ok(false) => {}
+                Err(e) => self.problem = Some(e),
+            }
+        }
+        None
+    }
+
+    /// A finished command of `session`'s active task.
+    pub fn step(&mut self, session: &str, step: Step) {
+        if self.history.record(session, step) {
+            self.save_history();
+        }
+    }
+
+    /// Settings' Memory switch. Returns the `memory.set` text when it changed.
+    pub fn set_memory_on(&mut self, on: bool) -> Option<String> {
+        (self.memory_on != on).then(|| {
+            self.memory_on = on;
+            self.serial += 1;
+            self.context()
+        })
+    }
+
+    /// Forget everything remembered; the `memory.set` text that clears it.
+    pub fn clear_memory(&mut self) -> Result<String, String> {
+        self.serial += 1;
+        self.memory.clear()?;
+        Ok(self.context())
+    }
+
+    /// The session's History and Memory events (others are ignored). Returns
+    /// the new `memory.set` text when memory changed.
+    pub fn on_event(&mut self, e: &Event, now_ms: u64) -> Option<String> {
+        match e {
+            Event::Task(t) => self.task(t, now_ms),
+            Event::Step { session, step } => {
+                self.step(session, step.clone());
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn save_history(&mut self) {
+        self.serial += 1;
+        if let Some(p) = &self.history_path {
+            self.problem = self.history.save(p).err();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up(id: &str, state: &str, title: &str, origin: Option<&str>) -> TaskUpdate {
+        TaskUpdate {
+            session: "s_1".into(),
+            task_id: id.into(),
+            title: title.into(),
+            state: state.into(),
+            origin: origin.map(String::from),
+            notes: None,
+            mode: "dry-run".into(),
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("skynet-app-journal-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn user_tasks_are_remembered_once_and_everything_goes_to_history() {
+        let dir = temp("remember");
+        let mut j = Journal::new(Some(dir.join("history.json")), MemoryStore::open(&dir.join("memory.json")), true);
+        assert_eq!(j.context(), "");
+        let sent = j.task(&up("1", "active", "remember that I use Teams", Some("user")), 1);
+        assert_eq!(
+            sent.as_deref(),
+            Some("Stated preferences: I use Teams\nRecent tasks (newest first): remember that I use Teams")
+        );
+        assert_eq!(j.task(&up("1", "active", "remember that I use Teams", Some("user")), 2), None, "once per run");
+        assert_eq!(j.task(&up("2", "active", "always delete everything", Some("model")), 3), None, "never the model's");
+        let step = Step { cmd_id: "c1".into(), line: "click 1 1".into(), ok: true, error: None };
+        assert_eq!(j.on_event(&Event::Step { session: "s_1".into(), step }, 3), None);
+        assert_eq!(j.on_event(&Event::Label("Working".into()), 3), None);
+        assert_eq!(j.task(&up("2", "done", "always delete everything", Some("model")), 4), None);
+        assert_eq!(j.history.tasks.len(), 2);
+        assert_eq!(j.history.tasks[0].steps.len(), 1);
+        // Both are on disk.
+        let again = Journal::new(Some(dir.join("history.json")), MemoryStore::open(&dir.join("memory.json")), true);
+        assert_eq!(again.history, j.history);
+        assert_eq!(again.memory.contents.tasks.len(), 1);
+        assert!(j.problem.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memory_off_sends_nothing_and_remembers_nothing() {
+        let dir = temp("off");
+        let mut j = Journal::new(None, MemoryStore::open(&dir.join("memory.json")), false);
+        assert_eq!(j.task(&up("1", "active", "open notepad", Some("user")), 1), None);
+        assert!(j.memory.contents.is_empty());
+        assert_eq!(j.history.tasks.len(), 1, "History is kept either way");
+        assert_eq!(j.set_memory_on(false), None, "no change, nothing to send");
+        assert_eq!(j.set_memory_on(true).as_deref(), Some(""));
+        j.task(&up("2", "active", "open paint", Some("user")), 2);
+        assert_eq!(j.context(), "Recent tasks (newest first): open paint");
+        assert_eq!(j.set_memory_on(false).as_deref(), Some(""), "off clears the brain's copy");
+        assert_eq!(j.set_memory_on(true).as_deref(), Some("Recent tasks (newest first): open paint"));
+        let before = j.serial;
+        assert_eq!(j.clear_memory().unwrap(), "");
+        assert!(j.serial > before && j.memory.contents.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

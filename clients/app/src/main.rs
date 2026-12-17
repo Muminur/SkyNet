@@ -32,6 +32,7 @@ mod app {
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::{Settings, disclosure, login, mode_of, paths};
     use skynet_app::ui::{ConfirmPill, Disclosure, Popover, Row, SettingsWindow, Theme};
+    use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
     /// What Windows reports about the screen and the theme.
@@ -369,8 +370,16 @@ mod app {
 
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
+        // History and Memory, kept on this PC; fed on the session's thread.
+        let memory_on = settings.borrow().memory;
+        let memory = MemoryStore::open(&paths::memory_file());
+        let journal = Arc::new(Mutex::new(Journal::new(Some(paths::history_file()), memory, memory_on)));
+        let (journal_feed, memory_cmds) = (journal.clone(), cmds.clone());
         let weak = popover.as_weak();
         let notify: session::Notify = Arc::new(move |e: Event| {
+            if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
+                let _ = memory_cmds.send(Cmd::Memory(text));
+            }
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(p) = weak.upgrade() else { return };
@@ -390,7 +399,7 @@ mod app {
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
                         p.set_tasks(ModelRc::new(VecModel::from(rows)));
                     }
-                    Event::Confirm => {}
+                    Event::Confirm | Event::Task(_) | Event::Step { .. } => {}
                 }
             });
         });
@@ -400,6 +409,40 @@ mod app {
             .spawn(move || session::run(rx, notify, session_pill, connect))
             .map_err(|e| e.to_string())?;
         let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
+
+        // History, Memory and per-app notes (the notes through the brain's own command).
+        let panels = panels::Panels::new(journal, panels::Hooks {
+            runner: {
+                let s = settings.clone();
+                Box::new(move || {
+                    Box::new(notes::BrainRunner { exe: brain_exe(), env: s.borrow().brain_env(), timeout: Duration::from_secs(30) })
+                })
+            },
+            apps: Arc::new(|| {
+                skynet_windows::win::desktop::running_apps()
+                    .into_iter()
+                    .map(|a| notes::RunningApp { exe: a.exe, description: a.description })
+                    .collect()
+            }),
+            utc_offset_s: Box::new(skynet_windows::win::desktop::utc_offset_s),
+            send_memory: {
+                let cmds = cmds.clone();
+                Box::new(move |text| {
+                    let _ = cmds.send(Cmd::Memory(text));
+                })
+            },
+            to_front: Box::new(system::to_front),
+            dark: Box::new(system::dark),
+            own: vec!["skynet".into(), "skynet-brain".into()],
+        })?;
+        {
+            let p = panels.clone();
+            popover.on_open_history(move || p.show_history());
+            let p = panels.clone();
+            settings_win.on_open_history(move || p.show_history());
+            let p = panels.clone();
+            settings_win.on_open_memory(move || p.show_memory());
+        }
 
         // Start (or restart) the brain off the UI thread: it can take seconds.
         let start = {
@@ -472,6 +515,7 @@ mod app {
                 w.set_countdown(s.countdown_s as i32);
                 w.set_confirmations(s.confirmations);
                 w.set_at_login(s.launch_at_login);
+                w.set_memory(s.memory);
                 let saved: Vec<&str> =
                     KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
                 w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
@@ -490,6 +534,7 @@ mod app {
         }
         {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
+            let panels = panels.clone();
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
@@ -498,6 +543,8 @@ mod app {
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
                 s.confirmations = w.get_confirmations();
                 s.launch_at_login = w.get_at_login();
+                s.memory = w.get_memory();
+                panels.memory_setting(s.memory);
                 *s = s.clone().clamped();
                 let exe = std::env::current_exe().unwrap_or_default();
                 let note = match (s.save(&path), login::apply(&login::Registry, s.launch_at_login, &exe)) {
@@ -571,6 +618,7 @@ mod app {
         let menu = Menu::with_items(&[
             &MenuItem::with_id("open", "Open SkyNet", true, None),
             &MenuItem::with_id("settings", "Settings…", true, None),
+            &MenuItem::with_id("history", "History…", true, None),
             &PredefinedMenuItem::separator(),
             &mode_menu,
             &PredefinedMenuItem::separator(),
@@ -606,7 +654,7 @@ mod app {
             .map_err(|e| e.to_string())?;
         let timer = slint::Timer::default();
         {
-            let (pw, pillw, pill) = (popover.as_weak(), pill_win.as_weak(), pill.clone());
+            let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
@@ -616,6 +664,7 @@ mod app {
                         }
                         "toggle" | "open" => show_popover(&p),
                         "settings" => p.invoke_open_settings(),
+                        "history" => panels.show_history(),
                         "quit" => {
                             let _ = slint::quit_event_loop();
                         }
