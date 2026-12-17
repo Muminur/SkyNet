@@ -430,7 +430,15 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        // One message this client cannot read is skipped, not the end of the
+        // session: only the socket itself failing ends it.
+        let event = match BrainEvent::parse(&text) {
+            Ok(e) => e,
+            Err(why) => {
+                self.log.push(format!("skipped: {why}"));
+                return Ok(None);
+            }
+        };
         if let BrainEvent::Other(kind) = &event
             && let Ok(v) = serde_json::from_str::<Value>(&text)
         {
@@ -483,10 +491,14 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
+                    (Some(target), Some(m)) => match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
+                        // The app's tree could not be read: no elements, the session goes on.
+                        Err(why) => {
+                            self.log.push(format!("ax.query: {why}"));
+                            (Vec::new(), Some(m.frame))
+                        }
+                    },
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {
