@@ -796,5 +796,24 @@ out["systemone"] = {
     "answers": [[r, _so(r)] for r in _so_replies],
 }
 
+# The gate's fast path (safety/gate.py): field names and plain lines, from
+# every string in the Python fast-path tests plus a few more.
+import ast as _ast  # noqa: E402
+
+try:
+    from skynet.safety import gate as GT  # noqa: E402
+
+    _src = (ROOT / "tests" / "test_gate_fast_path.py").read_text(encoding="utf-8")
+    _names = sorted({n.value for n in _ast.walk(_ast.parse(_src)) if isinstance(n, _ast.Constant)
+                     and isinstance(n.value, str) and 0 < len(n.value) < 80})
+    _names += ["Search", "To", "Subject", "Name", "Ünterschrift", "Поиск", "Search поиск", "検索", "검색", "बोली",
+               "Αναζήτηση", "ค้นหา", "x", "E-mail", "Your message", "Ｓｅａｒｃｈ", "Note title", "Pin note"]
+    out["fast_path"] = {
+        "fast_name_ok": [[n, GT.fast_name_ok(n)] for n in _names],
+        "plain_line": [[t, GT.plain_line(t)] for t in ["hi", "a\tb", "a\nb", "a​b", "x\x1b", "é ok", "a b"]],
+    }
+except Exception as exc:  # noqa: BLE001
+    out["fast_path"] = {"skipped": repr(exc)}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")

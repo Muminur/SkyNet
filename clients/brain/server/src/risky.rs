@@ -106,6 +106,14 @@ fn matches(t: &str) -> bool {
     [&r.risky, &r.i18n, &r.plain].iter().any(|re| re.is_match(t).unwrap_or(true)) // a pattern that gives up asks
 }
 
+/// `readings`: the text the four ways `risky` reads it: normalized, without
+/// combining marks, and both with Cyrillic and Greek lookalikes as Latin.
+pub fn readings(text: &str) -> Vec<String> {
+    let n = normalize(text);
+    let s = strip_marks(&n);
+    vec![lookalikes(&n), lookalikes(&s), n, s]
+}
+
 /// A risk word in `text`, read four ways as in Python: as is, without
 /// combining marks, and both with Cyrillic and Greek lookalikes as Latin.
 pub fn risky(text: &str) -> bool {

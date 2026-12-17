@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::decider::Decider;
 use crate::frames::Frame;
-use crate::gate::{Gate, Verdict, command_element, element_describe};
+use crate::gate::{AX_FOCUS_FAILED, Gate, Verdict, command_element, element_describe};
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, system_prompt};
@@ -674,6 +674,7 @@ impl Brain {
                 self.decider.as_mut(),
             );
             gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
+            gate.fast_path = s.cfg.risk_fast_path;
             let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
             gate.ordered_verdict(cmd, assessed, &line)
         };
@@ -728,7 +729,68 @@ impl Brain {
             });
         }
         let changes0 = s.lock().ring.changes;
-        let (error, client_t) = self.execute(cmd, cmd_id, frame)?;
+        let (mut error, mut client_t) = self.execute(cmd, cmd_id, frame, verdict.fast)?;
+        if verdict.fast && error.as_deref().is_some_and(|e| e.starts_with(AX_FOCUS_FAILED)) {
+            // The fast path assumed AX focus. The field refused it, and the
+            // client did not fall back to a click or keys at the element's
+            // centre (`ax_only`). Check the line the normal way (the decider,
+            // and the user if it asks), then send it without the flag.
+            let (platform, live, confirmations, held, reported, line) = {
+                let st = s.lock();
+                let reported: Option<Vec<String>> = match st.client_state.get("held") {
+                    None => Some(vec![]),
+                    Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                        Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    }
+                    Some(_) => None,
+                };
+                (
+                    st.resolved_platform(),
+                    st.mode != "dry-run",
+                    st.confirmations,
+                    st.gate_held.clone(),
+                    reported,
+                    st.typed_line.clone(),
+                )
+            };
+            let again = {
+                let mut gate = Gate::new(
+                    &platform,
+                    live,
+                    &s.cfg.risk_check,
+                    confirmations,
+                    s.cfg.risk_threshold,
+                    &held,
+                    reported.as_deref(),
+                    self.decider.as_mut(),
+                );
+                gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
+                gate.allow_fast = false;
+                let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
+                gate.ordered_verdict(cmd, assessed, &line)
+            };
+            verdict = again;
+            if verdict.action == Action::Confirm && live {
+                let ok = self.ask(cmd, cmd_id, &verdict)?;
+                verdict = if ok {
+                    Verdict { action: Action::Allow, reason: format!("{} (confirmed by user)", verdict.reason), ..verdict }
+                } else {
+                    Verdict { action: Action::Deny, reason: format!("{} (not confirmed)", verdict.reason), ..verdict }
+                };
+            }
+            if verdict.action == Action::Deny {
+                (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
+            } else if self.stopping() {
+                self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+                return Ok(Outcome {
+                    verdict: Some(verdict.action),
+                    error: None,
+                    skipped: true,
+                });
+            } else {
+                (error, client_t) = self.execute(cmd, cmd_id, frame, false)?;
+            }
+        }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
             self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
             return Ok(Outcome {
@@ -813,7 +875,9 @@ impl Brain {
 
     /// Send one line to the client and wait for its acknowledgement
     /// (`WireSink.execute`). (error, the client's post time).
-    fn execute(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame) -> Result<(Option<String>, Option<f64>), Cancelled> {
+    /// `ax_only`: the line took the gate's fast path; the client acts on the
+    /// element by accessibility only (no click or keys at its centre).
+    fn execute(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame, ax_only: bool) -> Result<(Option<String>, Option<f64>), Cancelled> {
         let s = self.s.clone();
         let mode = s.lock().mode.clone();
         if self.scripted && !s.lock().scripted_ok(&mode) {
@@ -849,6 +913,9 @@ impl Brain {
                 return Ok((Some("no element table".into()), None));
             };
             item["element"] = json!({"table": table, "n": cmd.args.get("el").cloned().unwrap_or(Value::Null)});
+            if ax_only {
+                item["ax_only"] = json!(true);
+            }
         }
         s.label("Working");
         if self.stopping() || self.cancel.load(Ordering::SeqCst) {
