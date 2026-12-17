@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use skynet_client_core::backend::Backends;
 use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
-use skynet_client_core::protocol::{BrainEvent, Mode};
+use skynet_client_core::protocol::{BrainEvent, ClockReport, Mode};
 use skynet_client_core::safety::ConfirmPolicy;
 use skynet_client_core::session::UserMonitor;
 use skynet_client_core::transport::Transport;
 use skynet_client_core::{Client, ClientConfig};
 
+use crate::history::{Step, TaskUpdate};
 use crate::pill::{Pill, wait_s};
 
 pub const CLIENT_NAME: &str = "skynet-app/0.2";
@@ -33,8 +34,32 @@ pub struct Target {
     pub app: Option<String>,
     /// Settings' countdown for the confirm pill.
     pub countdown_s: f64,
+    /// The user accepted Drive's consent. Without it the core refuses every
+    /// drive command (`safety::check_mode`) and the brain is told so.
+    pub drive_consent: bool,
     /// Which monitor is shared (`monitors::rule`).
     pub display: DisplayRule,
+}
+
+impl Target {
+    /// The session the settings ask for, on the brain at `url`. Drive
+    /// without consent is dry-run (`Settings::clamped` does the same).
+    pub fn for_settings(s: &crate::Settings, url: String) -> Target {
+        let drive_consent = s.drive_allowed();
+        let mode = match crate::mode_of(&s.mode) {
+            Mode::Drive if !drive_consent => Mode::DryRun,
+            m => m,
+        };
+        let app = (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string());
+        Target {
+            url,
+            mode,
+            countdown_s: s.countdown_s as f64,
+            drive_consent,
+            display: crate::monitors::rule(s, app.is_some()),
+            app,
+        }
+    }
 }
 
 /// How often a running request looks at the screen (as on macOS, at most
@@ -44,7 +69,19 @@ const FRAME_EVERY: Duration = Duration::from_millis(250);
 pub enum Cmd {
     Connect(Target),
     Ask(String),
+    /// History's "Replay in Dry-run": this request again in a dry-run
+    /// session (nothing is clicked), then back to the user's own mode.
+    Replay(String),
     Stop,
+    /// Microphone audio, PCM16 24 kHz mono (push to talk or Live).
+    Audio(Vec<u8>),
+    /// The push to talk ended.
+    AudioEnd,
+    /// Live mode on or off; `speak`: the model answers aloud.
+    Live { on: bool, speak: bool },
+    /// The planner context for `memory.set` ("" clears it): sent now when
+    /// connected, and again at the start of every later session.
+    Memory(String),
     Quit,
 }
 
@@ -63,8 +100,58 @@ pub enum Event {
     Tasks(Vec<TaskRow>),
     Said(String),
     Error(String),
+    /// The command lines of a batch the brain sent (in dry-run: what it
+    /// would do; nothing was clicked).
+    Planned(Vec<String>),
     /// The confirm pill has something to show (read it from the `Pill`).
     Confirm,
+    /// The agent's voice, PCM16 24 kHz mono, to play.
+    Voice(Vec<u8>),
+    /// Live mode turned on or off (with why, when it failed).
+    Live { on: bool, error: Option<String> },
+    /// What was heard (`user`) or said (`agent`) in Live mode.
+    Transcript { role: String, text: String, last: bool },
+    /// Live mode: the person (`user`) or SkyNet (`agent`) started or stopped
+    /// speaking; `interrupted`: SkyNet was talked over (its voice stops).
+    Activity { who: String, active: bool, interrupted: bool },
+    /// Stop or Esc twice: whatever SkyNet is saying stops too.
+    Stopped,
+    /// Every `task.updated`, in full, for History and Memory.
+    Task(TaskUpdate),
+    /// A command finished (for History).
+    Step { session: String, step: Step },
+    /// A command's clocks added up, in ms (for History's log).
+    Clock { session: String, cmd_id: String, ms: f64 },
+}
+
+/// How long a finished replay's dry-run session stays, for the last clock
+/// reports, before the user's own mode comes back.
+pub const REPLAY_SETTLE: Duration = Duration::from_secs(1);
+
+/// What "Replay in Dry-run" does with the session: refused while a task
+/// runs; sent on this session when it already is a connected dry run; else
+/// the dry-run session to open first (the same app scope, so a Private-mode
+/// user shares no more than before).
+pub fn replay_start(busy: bool, target: Option<&Target>, connected: bool) -> Result<Option<Target>, String> {
+    if busy {
+        return Err("SkyNet is working on a task. Wait for it or press Stop, then replay.".into());
+    }
+    let t = target.ok_or("SkyNet is not connected to its brain yet.")?;
+    if connected && t.mode == Mode::DryRun {
+        return Ok(None);
+    }
+    Ok(Some(Target { mode: Mode::DryRun, ..t.clone() }))
+}
+
+/// The replayed request has run: it was seen, and nothing is active or queued.
+pub fn replay_over(tasks: &BTreeMap<String, TaskRow>) -> bool {
+    !tasks.is_empty() && tasks.values().all(|r| matches!(r.state.as_str(), "done" | "stopped"))
+}
+
+/// A command's time as the Mac adds it up: see, send, think, act, app and
+/// check (not the line clock, as on the Mac).
+pub fn clock_ms(c: &ClockReport) -> f64 {
+    [c.obs, c.net, c.inf, c.disp, c.app, c.fb].into_iter().flatten().sum()
 }
 
 /// What a connection needs: the transport, the OS backends, the user-input
@@ -92,7 +179,15 @@ pub fn run<T: Transport>(
     let mut target: Option<Target> = None;
     let mut tasks: BTreeMap<String, TaskRow> = BTreeMap::new();
     let mut busy = false;
+    let mut live = crate::live::Link::default();
     let mut last_frame = Instant::now();
+    let mut memory = String::new();
+    // Command lines by id, and how many of the client's results were reported.
+    let mut lines: BTreeMap<String, String> = BTreeMap::new();
+    let mut reported = 0usize;
+    // During a History replay: the user's own target, and when to go back.
+    let mut restore: Option<Target> = None;
+    let mut restore_at: Option<Instant> = None;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -101,16 +196,69 @@ pub fn run<T: Transport>(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // More microphone audio is probably queued: take it before waiting.
+        let audio = matches!(cmd, Some(Cmd::Audio(_)));
+        // Asked, talked or Live during a replay: that is for the user's own
+        // mode, which comes back first.
+        if matches!(cmd, Some(Cmd::Ask(_) | Cmd::Audio(_) | Cmd::Live { on: true, .. }))
+            && let Some(user) = restore.take()
+        {
+            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+            (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
+            tasks.clear();
+            target = Some(user);
+        }
         match cmd {
-            Some(Cmd::Quit) => return,
-            Some(Cmd::Connect(t)) => {
-                drop(client.take()); // the old session ends first
-                busy = false;
-                tasks.clear();
-                notify(Event::Tasks(vec![]));
-                client = open(&t, &notify, &pill, &mut connect);
-                target = Some(t);
+            Some(Cmd::Quit) => {
+                if live.end()
+                    && let Some(c) = client.as_mut()
+                {
+                    let _ = c.live_stop();
+                }
+                return;
             }
+            Some(Cmd::Connect(t)) => {
+                reopen(&t, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+                (busy, lines, reported) = (false, BTreeMap::new(), 0);
+                tasks.clear();
+                target = Some(t);
+                (restore, restore_at) = (None, None); // the user's choice wins over a replay
+            }
+            Some(Cmd::Replay(text)) => match replay_start(busy, target.as_ref(), client.is_some()) {
+                Err(e) => notify(Event::Error(e)),
+                Ok(dry) => {
+                    if let Some(dry) = dry {
+                        reopen(&dry, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+                        (lines, reported) = (BTreeMap::new(), 0);
+                        tasks.clear();
+                        if let Some(user) = target.replace(dry).filter(|u| u.mode != Mode::DryRun) {
+                            restore = Some(user);
+                        }
+                    }
+                    let sent = match client.as_mut() {
+                        None => Err(None), // `open` said why
+                        Some(c) => {
+                            c.choose_display();
+                            c.capture_once().and_then(|_| c.send_replay(&text)).map_err(Some)
+                        }
+                    };
+                    match sent {
+                        Ok(()) => {
+                            busy = true;
+                            last_frame = Instant::now();
+                            restore_at = None; // back once this one has run
+                        }
+                        Err(e) => {
+                            if let Some(e) = e {
+                                notify(Event::Error(e));
+                            }
+                            if restore.is_some() {
+                                restore_at = Some(Instant::now()); // nothing runs: back now
+                            }
+                        }
+                    }
+                }
+            },
             Some(Cmd::Ask(text)) => match client.as_mut() {
                 None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
                 Some(c) => {
@@ -126,61 +274,255 @@ pub fn run<T: Transport>(
                     }
                 }
             },
-            Some(Cmd::Stop) => {
-                pill.dismiss();
+            Some(Cmd::Audio(pcm)) => {
+                // A failed chunk is not reported 25 times a second: a broken
+                // connection shows up on the next pump.
                 if let Some(c) = client.as_mut()
-                    && let Err(e) = c.cancel()
+                    && !live.drops_audio()
+                {
+                    let _ = c.send_audio(&pcm);
+                }
+            }
+            Some(Cmd::AudioEnd) => match client.as_mut() {
+                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                Some(c) => {
+                    // The monitor the user works on now (or the app's), then
+                    // the frame the brain plans on, before the words.
+                    c.choose_display();
+                    let sent = c.capture_once().and_then(|_| c.audio_end());
+                    match sent {
+                        Ok(()) => {
+                            busy = true;
+                            last_frame = Instant::now();
+                        }
+                        Err(e) => notify(Event::Error(e)),
+                    }
+                }
+            },
+            Some(Cmd::Live { on, speak }) => match client.as_mut() {
+                None if on => {
+                    let why = "SkyNet is not connected to its brain yet.".to_string();
+                    notify(Event::Live { on: false, error: Some(why) });
+                }
+                None => {}
+                Some(c) if live.ask(on) => {
+                    // The brain's own Live model (Settings > Live model).
+                    let r = if on {
+                        c.choose_display();
+                        c.capture_once().and_then(|_| c.live_start(None, speak))
+                    } else {
+                        c.live_stop()
+                    };
+                    last_frame = Instant::now();
+                    if let Err(e) = r {
+                        live.end();
+                        notify(Event::Live { on: false, error: Some(e) });
+                    }
+                }
+                Some(_) => {}
+            },
+            Some(Cmd::Memory(text)) => {
+                memory = text;
+                if let Some(c) = client.as_mut()
+                    && let Err(e) = c.set_memory(&memory)
                 {
                     notify(Event::Error(e));
                 }
             }
+            Some(Cmd::Stop) => {
+                pill.dismiss();
+                notify(Event::Stopped);
+                if let Some(c) = client.as_mut() {
+                    // Stop ends Live too; the brain's answer is then an echo.
+                    let stopped = if live.end() { c.live_stop() } else { Ok(()) };
+                    if let Err(e) = stopped.and_then(|_| c.cancel()) {
+                        notify(Event::Error(e));
+                    }
+                }
+            }
             None => {}
         }
+        // A replay has run: the user's own mode again.
+        if restore_at.is_some_and(|at| Instant::now() >= at)
+            && let Some(user) = restore.take()
+        {
+            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+            (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
+            tasks.clear();
+            target = Some(user);
+        }
         let Some(c) = client.as_mut() else { continue };
+        // Live streams the microphone: never sit on its chunks for long.
+        let wait = if audio { Duration::ZERO } else if live.on() { Duration::from_millis(20) } else { Duration::from_millis(100) };
         let step = (|| -> Result<Option<BrainEvent>, String> {
             c.poll_user()?;
-            c.pump(Duration::from_millis(100))
+            c.pump(wait)
         })();
         match step {
             Ok(Some(ev)) => match ev {
                 BrainEvent::Label(l) => notify(Event::Label(l.label)),
                 BrainEvent::Say(s) => notify(Event::Said(s.text)),
-                BrainEvent::Error(e) => notify(Event::Error(e.message)),
+                BrainEvent::Error(e) => {
+                    // Nothing heard, nothing to do: frames stop with the request.
+                    busy = tasks.values().any(|r| r.state == "active");
+                    notify(Event::Error(e.message))
+                }
+                BrainEvent::Commands(batch) => {
+                    notify(Event::Planned(batch.cmds.iter().map(|c| c.line.clone()).collect()));
+                    lines.extend(batch.cmds.into_iter().map(|w| (w.cmd_id, w.line)));
+                }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
+                    notify(Event::Task(TaskUpdate {
+                        session: c.session.clone().unwrap_or_default(),
+                        task_id: id.clone(),
+                        title: t.title.clone(),
+                        state: t.state.clone(),
+                        origin: t.origin.clone(),
+                        notes: task_notes(t.notes.as_ref()),
+                        mode: target.as_ref().map(|t| t.mode.as_str().to_string()).unwrap_or_default(),
+                    }));
                     tasks.insert(id.clone(), TaskRow { id, title: t.title, state: t.state });
                     busy = tasks.values().any(|r| r.state == "active");
                     notify(Event::Tasks(tasks.values().rev().take(20).cloned().collect()));
+                    if restore.is_some() {
+                        restore_at = replay_over(&tasks).then(|| restore_at.unwrap_or(Instant::now() + REPLAY_SETTLE));
+                    }
                 }
+                BrainEvent::Clock(k) => notify(Event::Clock {
+                    session: c.session.clone().unwrap_or_default(),
+                    cmd_id: k.cmd_id.clone(),
+                    ms: clock_ms(&k),
+                }),
                 _ => {}
             },
             Ok(None) => {}
             Err(e) => {
+                report_steps(c, &mut lines, &mut reported, &notify);
                 client = None;
                 busy = false;
+                if live.end() {
+                    notify(Event::Live { on: false, error: None });
+                }
                 notify(Event::Disconnected(e));
+                if restore.is_some() {
+                    restore_at = Some(Instant::now()); // a lost replay: the user's mode again
+                }
                 continue;
             }
         }
+        report_steps(c, &mut lines, &mut reported, &notify);
+        while let Some(pcm) = c.voice.pop_front() {
+            notify(Event::Voice(pcm));
+        }
+        while let Some((kind, data)) = c.events.pop_front() {
+            match kind.as_str() {
+                "live.state" => {
+                    let error = data["error"].as_str().map(str::to_string);
+                    if let Some((on, error)) = live.state(data["on"].as_bool().unwrap_or(false), error) {
+                        notify(Event::Live { on, error });
+                    }
+                }
+                "live.transcript" => notify(Event::Transcript {
+                    role: data["role"].as_str().unwrap_or_default().to_string(),
+                    text: data["text"].as_str().unwrap_or_default().to_string(),
+                    last: data["final"].as_bool().unwrap_or(false),
+                }),
+                "live.activity" => notify(Event::Activity {
+                    who: data["who"].as_str().unwrap_or_default().to_string(),
+                    active: data["active"].as_bool().unwrap_or(false),
+                    interrupted: data["interrupted"].as_bool().unwrap_or(false),
+                }),
+                _ => {}
+            }
+        }
         if c.stopped() {
-            // Esc twice ends this session for good: start a fresh one.
+            // Esc twice ends this session for good (and Live with it, at the
+            // brain too): start a fresh one.
+            if live.end() {
+                notify(Event::Live { on: false, error: None });
+            }
+            notify(Event::Stopped);
             notify(Event::Label("Stopped".into()));
             client = None;
             busy = false;
+            if let Some(user) = restore.take() {
+                // Stopped during a replay: the fresh session is the user's own.
+                (target, restore_at) = (Some(user), None);
+            }
             if let Some(t) = &target {
                 client = open(t, &notify, &pill, &mut connect);
+                send_memory(&mut client, &memory, &notify);
+                (lines, reported) = (BTreeMap::new(), 0);
             }
             continue;
         }
-        if busy && last_frame.elapsed() >= FRAME_EVERY {
+        if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
             if let Err(e) = c.capture_once() {
                 notify(Event::Error(e));
             }
             last_frame = Instant::now();
         }
+    }
+}
+
+/// A new session gets the memory first, before any request.
+fn send_memory<T: Transport>(client: &mut Option<Client<T>>, memory: &str, notify: &Notify) {
+    if let Some(c) = client.as_mut()
+        && !memory.is_empty()
+        && let Err(e) = c.set_memory(memory)
+    {
+        notify(Event::Error(e));
+    }
+}
+
+/// A new session on `t` in place of the old one, which ends first (and
+/// Live with it); the popover's tasks clear and the memory goes out before
+/// any request.
+fn reopen<T: Transport>(
+    t: &Target,
+    client: &mut Option<Client<T>>,
+    memory: &str,
+    notify: &Notify,
+    pill: &Pill,
+    connect: &mut impl FnMut(&Target) -> Result<Parts<T>, String>,
+    live: &mut crate::live::Link,
+) {
+    if live.end() {
+        notify(Event::Live { on: false, error: None }); // a new session starts without it
+    }
+    drop(client.take());
+    notify(Event::Tasks(vec![]));
+    *client = open(t, notify, pill, connect);
+    send_memory(client, memory, notify);
+}
+
+/// The client's results not reported yet, as History steps.
+fn report_steps<T: Transport>(
+    c: &Client<T>,
+    lines: &mut BTreeMap<String, String>,
+    reported: &mut usize,
+    notify: &Notify,
+) {
+    let session = c.session.clone().unwrap_or_default();
+    for r in c.results.iter().skip(*reported) {
+        let line = lines.remove(&r.cmd_id).unwrap_or_default();
+        let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error: r.error.clone(), ms: None };
+        notify(Event::Step { session: session.clone(), step });
+    }
+    *reported = c.results.len();
+}
+
+/// A task's notes: a list, or one string from older brains.
+fn task_notes(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match v? {
+        serde_json::Value::Array(a) => Some(a.iter().filter_map(|n| n.as_str().map(String::from)).collect()),
+        serde_json::Value::String(s) if s.trim().is_empty() => Some(vec![]),
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        _ => None,
     }
 }
 
@@ -200,6 +542,7 @@ fn open<T: Transport>(
     let mut cfg = ClientConfig::new(CLIENT_NAME);
     cfg.platform = Some(if cfg!(windows) { "windows" } else { "linux" }.into());
     cfg.mode = t.mode;
+    cfg.drive_consent = t.mode == Mode::Drive && t.drive_consent;
     cfg.confirm = ConfirmPolicy::Ask;
     // Display 1 (the primary) until `start` applies the rule.
     cfg.display_rule = t.display.clone();
@@ -232,15 +575,25 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::channel;
 
+    use skynet_client_core::backend::Input;
     use skynet_client_core::fakes;
+    use skynet_client_core::plan::{Held, PlannedEvent};
     use skynet_client_core::protocol::{encode, ev};
+    use skynet_client_core::safety::{UserEvent, UserEventKind};
     use skynet_client_core::transport::{MemTransport, mem_pair};
     use serde_json::{Value, json};
 
     use super::*;
 
     fn target() -> Target {
-        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0, display: DisplayRule::Fixed }
+        Target {
+            url: "mem".into(),
+            mode: Mode::DryRun,
+            app: None,
+            countdown_s: 3.0,
+            drive_consent: false,
+            display: DisplayRule::Fixed,
+        }
     }
 
     /// The scripted brain's side: read what the client sent, by type.
@@ -286,9 +639,13 @@ mod tests {
 
         let task = json!({"task_id": 1, "state": "active", "title": "open the settings"});
         brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        // A batch: its lines are shown as planned (dry-run clicks nothing).
+        let batch = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 20"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &batch)).unwrap();
+        recv(&mut brain, ev::COMMAND_RESULTS);
         // A confirmation: the pill shows it; Now answers yes.
         let req = json!({"confirm_id": "k_1", "summary": "Send the email", "countdown_s": 30.0});
-        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 3, &req)).unwrap();
+        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 4, &req)).unwrap();
         let shown = loop {
             if let Some(s) = pill.shown() {
                 break s;
@@ -302,13 +659,627 @@ mod tests {
 
         tx.send(Cmd::Stop).unwrap();
         let nack = recv(&mut brain, "computer.input.nack");
+        assert!(seen.lock().unwrap().contains(&Event::Stopped), "Stop hushes SkyNet's voice");
         assert_eq!(nack["data"]["scope"], "user-input");
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
+        assert!(seen.contains(&Event::Planned(vec!["click 10 20".into()])));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
+    }
+
+    /// A recording input backend the test thread can read (the core's
+    /// fakes are single-threaded). Posts nothing anywhere.
+    #[derive(Clone, Default)]
+    struct SharedInput {
+        posted: Arc<Mutex<Vec<String>>>,
+        held: Arc<Mutex<Held>>,
+    }
+
+    impl Input for SharedInput {
+        fn name(&self) -> &'static str {
+            "shared-fake"
+        }
+        fn post(&mut self, events: &[PlannedEvent], mode: Mode, _t: Option<TargetBinding>) -> Result<&'static str, String> {
+            assert_eq!(mode, Mode::Drive, "only drive reaches the input backend in these tests");
+            for e in events {
+                self.posted.lock().unwrap().push(e.to_string());
+                self.held.lock().unwrap().apply(e);
+            }
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            self.held.lock().unwrap().names()
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            let mut held = self.held.lock().unwrap();
+            let names = held.names();
+            self.posted.lock().unwrap().extend(held.let_go_events().iter().map(ToString::to_string));
+            held.clear();
+            Ok(names)
+        }
+    }
+
+    /// A session thread on one in-memory connection with `input` and a
+    /// user-input monitor fed from `user`.
+    fn drive_run(
+        target: Target,
+        input: SharedInput,
+        user: Arc<Mutex<Vec<UserEvent>>>,
+    ) -> (std::sync::mpsc::Sender<Cmd>, MemTransport, std::thread::JoinHandle<()>) {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let notify: Notify = Arc::new(|_| {});
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let (mut backends, _) = fakes::backends(None);
+                backends.input = Box::new(input.clone());
+                let user = user.clone();
+                let monitor: UserMonitor = Box::new(move || std::mem::take(&mut *user.lock().unwrap()));
+                Ok(Parts { transport: t, backends, monitor: Some(monitor), binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target)).unwrap();
+        (tx, brain, session)
+    }
+
+    fn drive_cmd(brain: &mut MemTransport, n: u64, id: &str, line: &str) -> Value {
+        let cmds = json!({"cmds": [{"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, n, &cmds)).unwrap();
+        recv(brain, "computer.command.results")["data"]["results"][0].clone()
+    }
+
+    fn drive_target(consent: bool) -> Target {
+        Target { mode: Mode::Drive, drive_consent: consent, ..target() }
+    }
+
+    #[test]
+    fn the_session_follows_the_settings_and_drive_needs_consent() {
+        let mut s = crate::Settings { mode: "drive".into(), ..crate::Settings::default() };
+        let t = Target::for_settings(&s, "ws://x".into());
+        assert_eq!((t.mode, t.drive_consent), (Mode::DryRun, false), "no consent: dry-run");
+        s.allow_drive(true);
+        let t = Target::for_settings(&s, "ws://x".into());
+        assert_eq!((t.mode, t.drive_consent, t.app), (Mode::Drive, true, None));
+        s.app = " Notepad ".into();
+        assert_eq!(Target::for_settings(&s, "u".into()).app, None, "drive shares the full screen");
+        s.mode = "background".into();
+        let t = Target::for_settings(&s, "u".into());
+        assert_eq!((t.mode, t.app.as_deref()), (Mode::Background, Some("Notepad")));
+    }
+
+    #[test]
+    fn drive_with_consent_acts_and_the_user_takes_over() {
+        let input = SharedInput::default();
+        let user: Arc<Mutex<Vec<UserEvent>>> = Arc::default();
+        let (tx, mut brain, session) = drive_run(drive_target(true), input.clone(), user.clone());
+        let create = recv(&mut brain, "session.create");
+        assert_eq!((create["data"]["mode"].clone(), create["data"]["drive_consent"].clone()), (json!("drive"), json!(true)));
+        tx.send(Cmd::Ask("type in the editor".into())).unwrap();
+        recv(&mut brain, "input.text.append"); // a frame went out first
+        let r = drive_cmd(&mut brain, 2, "c1", "hold control");
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(input.held.lock().unwrap().names(), ["control"]);
+
+        // The person moves the mouse: the agent stops and lets go.
+        let mv = |t| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t };
+        user.lock().unwrap().extend([mv(5.0), mv(5.05), mv(5.1)]);
+        let nack = recv(&mut brain, "computer.input.nack");
+        assert_eq!((nack["data"]["scope"].clone(), nack["data"]["released"].clone()), (json!("user-input"), json!(["control"])));
+        assert!(input.held.lock().unwrap().is_empty());
+
+        // Quitting with a key down lets go of it too.
+        assert_eq!(drive_cmd(&mut brain, 3, "c2", "hold shift")["ok"], json!(true));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(input.held.lock().unwrap().is_empty());
+        assert_eq!(input.posted.lock().unwrap().last().map(String::as_str), Some("key_up shift"));
+    }
+
+    #[test]
+    fn drive_without_consent_posts_nothing() {
+        let input = SharedInput::default();
+        let (tx, mut brain, session) = drive_run(drive_target(false), input.clone(), Arc::default());
+        assert_eq!(recv(&mut brain, "session.create")["data"]["drive_consent"], json!(false));
+        tx.send(Cmd::Ask("click OK".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let r = drive_cmd(&mut brain, 2, "c1", "click 10 10");
+        assert_eq!(r["error"], json!("bad_command: drive needs consent"));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(input.posted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn push_to_talk_reaches_the_brain() {
+        use skynet_client_core::media::{self, MediaKind};
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Audio(vec![1, 0, 2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        // The audio, a frame to plan on, then the end of the request.
+        let (mut audio, mut order) = (vec![], vec![]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !order.contains(&"input.audio.end".to_string()) {
+            match brain.recv(Duration::from_millis(50)) {
+                Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) => {
+                    let (kind, _, _, pcm) = media::decode(&b).unwrap();
+                    if kind == MediaKind::AudioIn {
+                        audio.extend_from_slice(pcm);
+                        order.push("audio".into());
+                    } else {
+                        order.push("frame".into());
+                    }
+                }
+                Ok(Some(skynet_client_core::transport::Incoming::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    order.push(v["type"].as_str().unwrap_or_default().to_string());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(audio, vec![1, 0, 2, 0]);
+        let at = |k: &str| order.iter().position(|o| o == k);
+        assert!(at("audio") < at("input.audio.end"), "{order:?}");
+        assert_eq!(order.last().map(String::as_str), Some("input.audio.end"), "{order:?}");
+        // The brain's voice comes back as sound to play.
+        brain.send_binary(media::encode(MediaKind::VoiceOut, 1.0, 1, &[5, 0])).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(seen.lock().unwrap().contains(&Event::Voice(vec![5, 0])));
+    }
+
+    /// A session against a scripted brain, connected: its commands, what it
+    /// told the app, the brain's side and the thread.
+    fn connected() -> (std::sync::mpsc::Sender<Cmd>, Arc<Mutex<Vec<Event>>>, MemTransport, std::thread::JoinHandle<()>) {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        (tx, seen, brain, session)
+    }
+
+    fn live_state(brain: &mut MemTransport, data: Value) {
+        brain.send_text(encode("live.state", Some("s_1"), 1.0, 9, &data)).unwrap();
+    }
+
+    /// Wait until the app was told `e`.
+    fn told(seen: &Arc<Mutex<Vec<Event>>>, e: &Event) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if seen.lock().unwrap().contains(e) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn lives(seen: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
+        seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Live { .. })).cloned().collect()
+    }
+
+    #[test]
+    fn live_starts_talks_and_stops() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: true }).unwrap();
+        let start = recv(&mut brain, "live.start");
+        assert_eq!(start["data"], json!({"speak": true}), "the brain's own Live model (Settings)");
+        live_state(&mut brain, json!({"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}));
+        assert!(told(&seen, &Event::Live { on: true, error: None }));
+        // Audio flows while Live is on, chunk after chunk without a wait.
+        for i in 0..20u8 {
+            tx.send(Cmd::Audio(vec![i, 0])).unwrap();
+        }
+        let t0 = Instant::now();
+        let mut chunks = 0;
+        while chunks < 20 && t0.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) = brain.recv(Duration::from_millis(50))
+                && skynet_client_core::media::decode(&b).is_ok_and(|(k, ..)| k == skynet_client_core::media::MediaKind::AudioIn)
+            {
+                chunks += 1;
+            }
+        }
+        assert_eq!(chunks, 20);
+        assert!(t0.elapsed() < Duration::from_millis(1500), "no backlog: {:?}", t0.elapsed());
+        // What was said, and SkyNet talked over.
+        let heard = json!({"role": "user", "text": "open notepad", "final": true});
+        brain.send_text(encode("live.transcript", Some("s_1"), 1.0, 10, &heard)).unwrap();
+        let cut = json!({"who": "agent", "active": false, "interrupted": true});
+        brain.send_text(encode("live.activity", Some("s_1"), 1.0, 11, &cut)).unwrap();
+        assert!(told(&seen, &Event::Transcript { role: "user".into(), text: "open notepad".into(), last: true }));
+        assert!(told(&seen, &Event::Activity { who: "agent".into(), active: false, interrupted: true }));
+        // Off: the brain's echo shows nothing more.
+        tx.send(Cmd::Live { on: false, speak: true }).unwrap();
+        recv(&mut brain, "live.stop");
+        live_state(&mut brain, json!({"on": false, "provider": "fake-live"}));
+        tx.send(Cmd::Live { on: false, speak: true }).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(lives(&seen), [Event::Live { on: true, error: None }]);
+    }
+
+    #[test]
+    fn live_audio_after_a_refusal_is_dropped() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        live_state(&mut brain, json!({"on": false, "error": "live session closed"}));
+        assert!(told(&seen, &Event::Live { on: false, error: Some("live session closed".into()) }));
+        tx.send(Cmd::Audio(vec![9, 0])).unwrap(); // still on its way from the microphone
+        tx.send(Cmd::Ask("hi".into())).unwrap();
+        let mut got = vec![];
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && !got.contains(&"input.text.append".to_string()) {
+            match brain.recv(Duration::from_millis(50)) {
+                Ok(Some(skynet_client_core::transport::Incoming::Binary(b))) => {
+                    if let Ok((k, ..)) = skynet_client_core::media::decode(&b) {
+                        got.push(format!("{k:?}"));
+                    }
+                }
+                Ok(Some(skynet_client_core::transport::Incoming::Text(t))) => {
+                    got.push(serde_json::from_str::<Value>(&t).unwrap()["type"].as_str().unwrap_or_default().to_string());
+                }
+                _ => {}
+            }
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(got.contains(&"input.text.append".to_string()), "{got:?}");
+        assert!(!got.iter().any(|k| k == "AudioIn"), "it never becomes a push to talk: {got:?}");
+    }
+
+    #[test]
+    fn a_refused_live_says_why_and_turns_off() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        assert_eq!(recv(&mut brain, "live.start")["data"], json!({"speak": false}));
+        let why = "ProviderError: missing GEMINI_API_KEY";
+        live_state(&mut brain, json!({"on": false, "provider": "gemini-live:gemini-4-live", "error": why}));
+        assert!(told(&seen, &Event::Live { on: false, error: Some(why.into()) }));
+        // It may be tried again.
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        tx.send(Cmd::Quit).unwrap();
+        recv(&mut brain, "live.stop"); // quitting ends Live at the brain too
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn stop_ends_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        live_state(&mut brain, json!({"on": true}));
+        assert!(told(&seen, &Event::Live { on: true, error: None }));
+        tx.send(Cmd::Stop).unwrap();
+        recv(&mut brain, "live.stop");
+        recv(&mut brain, "computer.input.nack");
+        live_state(&mut brain, json!({"on": false}));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(seen.lock().unwrap().contains(&Event::Stopped), "the popover turns Live off");
+        assert_eq!(lives(&seen).len(), 1, "the brain's echo of the stop shows nothing");
+    }
+
+    #[test]
+    fn a_lost_brain_ends_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        drop(brain);
+        assert!(told(&seen, &Event::Live { on: false, error: None }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let at = |f: &dyn Fn(&Event) -> bool| seen.iter().position(f);
+        assert!(at(&|e| matches!(e, Event::Live { on: false, .. })) < at(&|e| matches!(e, Event::Disconnected(_))));
+    }
+
+    #[test]
+    fn esc_twice_ends_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use skynet_client_core::safety::{UserEvent, UserEventKind};
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let esc = Arc::new(AtomicBool::new(false));
+        let e2 = esc.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let e3 = e2.clone();
+                let monitor: UserMonitor = Box::new(move || {
+                    let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+                    if e3.swap(false, Ordering::SeqCst) { vec![key(10.0), key(10.3)] } else { vec![] }
+                });
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        esc.store(true, Ordering::SeqCst);
+        assert_eq!(recv(&mut brain, "computer.input.nack")["data"]["scope"], "escape", "the brain ends Live too");
+        assert!(told(&seen, &Event::Stopped));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(lives(&seen), [Event::Live { on: false, error: None }]);
+    }
+
+    #[test]
+    fn a_new_session_starts_without_live() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        tx.send(Cmd::Connect(target())).unwrap(); // new settings: a new brain
+        assert!(told(&seen, &Event::Live { on: false, error: None }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn live_without_a_brain_turns_back_off() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        tx.send(Cmd::Live { on: false, speak: false }).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(&seen[0], Event::Live { on: false, error: Some(m) } if m.contains("not connected")));
+    }
+
+    #[test]
+    fn talking_without_a_brain_says_so() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one note, not one per chunk: {seen:?}");
+        assert!(matches!(&seen[0], Event::Error(m) if m.contains("not connected")));
+    }
+
+    #[test]
+    fn memory_tasks_and_steps_for_history() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        // Memory set before the session starts goes out right after session.create.
+        tx.send(Cmd::Memory("Recent tasks (newest first): open notepad".into())).unwrap();
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        assert_eq!(recv(&mut brain, "memory.set")["data"]["text"], "Recent tasks (newest first): open notepad");
+        tx.send(Cmd::Memory(String::new())).unwrap();
+        assert_eq!(recv(&mut brain, "memory.set")["data"], json!({"text": ""}), "cleared at once");
+
+        let task = json!({"task_id": 1, "state": "active", "title": "save it", "origin": "user", "notes": "one note"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let cmds = json!({"cmds": [{"cmd_id": "c_1", "line": "press ctrl+s"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &cmds)).unwrap();
+        let results = recv(&mut brain, "computer.command.results");
+        let sent_ok = results["data"]["results"][0]["ok"].as_bool().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !seen.lock().unwrap().iter().any(|e| matches!(e, Event::Step { .. })) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let t = seen.iter().find_map(|e| if let Event::Task(t) = e { Some(t.clone()) } else { None }).unwrap();
+        assert_eq!(
+            t,
+            TaskUpdate {
+                session: "s_1".into(),
+                task_id: "1".into(),
+                title: "save it".into(),
+                state: "active".into(),
+                origin: Some("user".into()),
+                notes: Some(vec!["one note".into()]),
+                mode: "dry-run".into(),
+            }
+        );
+        let (s, step) = seen
+            .iter()
+            .find_map(|e| match e {
+                Event::Step { session, step } => Some((session.clone(), step.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(s, "s_1");
+        assert_eq!((step.cmd_id.as_str(), step.line.as_str(), step.ok), ("c_1", "press ctrl+s", sent_ok));
+    }
+
+    #[test]
+    fn replay_decisions() {
+        let user = Target { mode: Mode::Background, app: Some("notepad".into()), ..target() };
+        assert!(replay_start(true, Some(&user), true).unwrap_err().contains("working on a task"));
+        assert!(replay_start(false, None, false).unwrap_err().contains("not connected"));
+        let dry = replay_start(false, Some(&user), true).unwrap().unwrap();
+        assert_eq!(dry, Target { mode: Mode::DryRun, ..user.clone() }, "the same app scope, in dry-run");
+        assert_eq!(replay_start(false, Some(&target()), true), Ok(None), "already a dry run: this session");
+        assert_eq!(replay_start(false, Some(&target()), false), Ok(Some(target())), "a dry run to reopen");
+
+        let row =
+            |id: &str, state: &str| (id.to_string(), TaskRow { id: id.into(), title: "t".into(), state: state.into() });
+        assert!(!replay_over(&BTreeMap::new()), "not started yet");
+        assert!(!replay_over(&BTreeMap::from([row("1", "active")])));
+        assert!(!replay_over(&BTreeMap::from([row("1", "done"), row("2", "queued")])));
+        assert!(replay_over(&BTreeMap::from([row("1", "done"), row("2", "stopped")])));
+
+        let k = ClockReport {
+            cmd_id: "c".into(),
+            obs: Some(10.0),
+            inf: Some(300.0),
+            line: Some(20.0),
+            fb: Some(5.5),
+            ..Default::default()
+        };
+        assert_eq!(clock_ms(&k), 315.5, "the line clock is not added, as on the Mac");
+    }
+
+    #[test]
+    fn replay_runs_in_dry_run_then_the_users_mode_comes_back() {
+        // Three connections: the user's, the replay's dry run, the user's again.
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..3).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for (i, b) in brains.iter_mut().enumerate() {
+            let created = json!({"session": format!("s_{}", i + 1), "brain": "skynet/0.2"});
+            b.send_text(encode(ev::SESSION_CREATED, Some(&format!("s_{}", i + 1)), 0.0, 1, &created)).unwrap();
+        }
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let opened: Arc<Mutex<Vec<Target>>> = Arc::default();
+        let o2 = opened.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |t| {
+                o2.lock().unwrap().push(t.clone());
+                let t = transports.pop().ok_or("no more connections in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        let user = Target { mode: Mode::Background, ..target() };
+        tx.send(Cmd::Connect(user.clone())).unwrap();
+        assert_eq!(recv(&mut brains[0], "session.create")["data"]["mode"], "background");
+
+        // Refused while the user's own task runs.
+        let task = json!({"task_id": 1, "state": "active", "title": "rename it", "origin": "user"});
+        brains[0].send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let wait_for = |what: &dyn Fn(&Event) -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !seen.lock().unwrap().iter().any(what) {
+                assert!(Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&|e| matches!(e, Event::Tasks(t) if t.iter().any(|r| r.state == "active")));
+        tx.send(Cmd::Replay("open the report".into())).unwrap();
+        wait_for(&|e| matches!(e, Event::Error(m) if m.contains("working on a task")));
+        assert_eq!(opened.lock().unwrap().len(), 1, "no new session");
+
+        let task = json!({"task_id": 1, "state": "done", "title": "rename it", "origin": "user"});
+        brains[0].send_text(encode(ev::TASK_UPDATED, Some("s_1"), 2.0, 3, &task)).unwrap();
+        wait_for(&|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "done"));
+
+        // The replay: a dry-run session, the request marked as a replay.
+        tx.send(Cmd::Replay("open the report".into())).unwrap();
+        assert_eq!(recv(&mut brains[1], "session.create")["data"]["mode"], "dry-run");
+        let ask = recv(&mut brains[1], "input.text.append");
+        assert_eq!(ask["data"], json!({"text": "open the report", "replay": true}));
+        let task = json!({"task_id": 1, "state": "active", "title": "open the report", "origin": "model"});
+        brains[1].send_text(encode(ev::TASK_UPDATED, Some("s_2"), 1.0, 2, &task)).unwrap();
+        let clock = json!({"cmd_id": "c_1", "obs": 10.0, "inf": 200.0, "disp": 2.5});
+        brains[1].send_text(encode(ev::CLOCK_REPORT, Some("s_2"), 1.0, 3, &clock)).unwrap();
+        let task = json!({"task_id": 1, "state": "done", "title": "open the report", "origin": "model"});
+        brains[1].send_text(encode(ev::TASK_UPDATED, Some("s_2"), 2.0, 4, &task)).unwrap();
+
+        // Then the user's own mode again.
+        assert_eq!(recv(&mut brains[2], "session.create")["data"]["mode"], "background");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let modes: Vec<Mode> = opened.lock().unwrap().iter().map(|t| t.mode).collect();
+        assert_eq!(modes, [Mode::Background, Mode::DryRun, Mode::Background]);
+        let seen = seen.lock().unwrap();
+        let replayed = seen
+            .iter()
+            .find_map(|e| match e {
+                Event::Task(t) if t.title == "open the report" => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((replayed.mode.as_str(), replayed.origin.as_deref()), ("dry-run", Some("model")));
+        assert!(seen.contains(&Event::Clock { session: "s_2".into(), cmd_id: "c_1".into(), ms: 212.5 }));
+    }
+
+    #[test]
+    fn asking_during_a_replay_goes_back_to_the_users_mode_first() {
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..3).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for (i, b) in brains.iter_mut().enumerate() {
+            let created = json!({"session": format!("s_{}", i + 1), "brain": "skynet/0.2"});
+            b.send_text(encode(ev::SESSION_CREATED, Some(&format!("s_{}", i + 1)), 0.0, 1, &created)).unwrap();
+        }
+        let (tx, rx) = channel();
+        let session = std::thread::spawn(move || {
+            run(rx, Arc::new(|_| {}), Pill::default(), move |_t| {
+                let t = transports.pop().ok_or("no more connections in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        tx.send(Cmd::Connect(Target { mode: Mode::Guide, ..target() })).unwrap();
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Replay("open the report".into())).unwrap();
+        recv(&mut brains[1], "input.text.append");
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert_eq!(recv(&mut brains[2], "session.create")["data"]["mode"], "guide");
+        assert_eq!(recv(&mut brains[2], "input.text.append")["data"], json!({"text": "save it"}));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 
     #[test]
