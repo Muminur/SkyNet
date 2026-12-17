@@ -67,3 +67,41 @@ points to Settings > Voice (`voice::talk_blocked`, tested).
   view in Settings at 150 % on a 768 px screen.
 - `Segoe UI Variable Text` is not on Windows 10; there the text falls back
   to the default UI font (metrics checked only at this machine's fonts).
+
+## Features on a real PC
+
+Checked on the installed MSI (`SkyNet-0.2.0-x64.msi`, built from `main` at
+1165c93 with `build-msi.ps1 -Speech`, 21.4 MB) on Windows 10 Home 19045,
+one 1366 × 768 screen at 125 %, model `anthropic:claude-haiku-5-5`. The app
+was driven like a person would: clicks and keys sent only while a SkyNet
+window (or, for Esc and Ctrl+Space, Notepad) was in front, and read back from
+the screen, `history.json`, `settings.json` and the brain's answers.
+Screenshots are in [`assets/windows/real`](../assets/windows/real).
+
+| Feature | How it was tested | Result | Evidence |
+|---|---|---|---|
+| Install, per user | `msiexec /i … /qn`: 9 files in `%LOCALAPPDATA%\Programs\SkyNet`, Start menu shortcut, HKCU keys; the installed brain starts with its speech DLLs | Pass | install log; file list |
+| Uninstall | `msiexec /x`: folder, shortcut and keys gone, settings kept; another copy's launch-at-login value left alone (fixed during this check) | Pass | 9641a0a |
+| Tray icon | Left click shows and hides the popover; right click opens Open, Settings, Mode, History, Quit | Pass | — |
+| First-run setup | All five steps by keyboard: welcome, what is sent, model (found the saved Anthropic key), voice (Parakeet), launch at login; Done opens the popover; the Run value points at the installed exe | Pass | `setup-welcome.png`, `setup-model.png` |
+| Setup's Try it | A real dry run with Claude on this screen: planned `say` + `done` in about 2 s, nothing clicked | Pass | `setup-try-it.png` |
+| Window sizes at 125 % | Setup opened 872 px tall on a 768 px screen (Next hidden) and the popover reached under the taskbar | Fixed (33b619b), re-checked | `setup-welcome.png` |
+| Popover task, Dry-run | "Open the Start menu and find Notepad": `press win`, `type "notepad"`, `wait 800`, `done` in 2.2 s, nothing typed | Pass | `popover-tasks.png` |
+| Background in one app | Notepad picked; "type Hello from SkyNet": `click`, `type`, `done` in 3.5 s; the text landed in Notepad, the pointer did not move, Windows' yellow capture border only around Notepad | Pass | `background-notepad.png` |
+| Background guard | With Notepad mostly off screen and under the popover, the click was refused (`off_target_window`) and the task stopped | Pass | history |
+| Confirm pill | "Delete all the text … and save …": the pill asked before the first action, counted down 3 s; waiting it out meant no, the task stopped, no file written | Pass | `confirm-pill.png` |
+| Stop | Stop in the popover during a 20-step task: stopped in 0.6 s | Pass | history |
+| Esc twice | Esc, Esc (Notepad in front) during a 20-step task: stopped in 0.65 s; the next request ran normally | Pass | history |
+| Guide | "Show me where the Start button is": 6 turns, nothing drawn, stopped. The Rust brain refused every drawing and even `point_at` in Guide | Fail → fixing (brain-drawings) | brain log |
+| Drive | The consent dialog opens from the mode switch; Not now keeps Dry-run. Allowing Drive is the owner's own decision, so Drive itself was not run here | Consent: pass. Drive: owner to try | `drive-consent.png` |
+| Push to talk (Ctrl+Space) | Held over Notepad: the hook swallowed the Space (Notepad unchanged), audio reached the brain. Afterwards the app went Offline and did not reconnect | Fail → fixing (windows-verify-fixes) | — |
+| On-device speech (Parakeet) | The installed brain transcribed a spoken WAV ("Open the start menu and search for notepad.") correctly with the onnx build and its DLLs; 27.7 s on first use (model loading) | Pass; preload being added | brain answer |
+| Speech model download | Setup picks Parakeet but nothing downloads it; Settings > Voice had no download control | Fail → fixing | `settings-voice.png` |
+| Spoken replies | Turned on, "say: SkyNet is ready" ran with SAPI voices present (David, Zira); sound not observable remotely | Pass (no error) | history |
+| Live | With the offline `fake:fixture` model: Live on shows "Listening and watching", off again cleanly. No Gemini or OpenAI key on this PC, so real Live was not run | Pass (fake) | `live-on.png` |
+| History | List, search ("count"), detail with plain-words steps, Copy log (Mac format, tab and seconds), Replay in Dry-run (a new dry-run task) | Pass | `history.png`, `history-detail.png` |
+| Memory and app notes | Remembered tasks listed; running apps listed (Claude, FxSound, Notepad); a note added for Notepad and removed again, checked with `skynet-brain notes --json list` | Pass | `memory-notes-dark.png` |
+| Theme | Dark applied at once to every open window, title bars included; back to System turned content light, but one title bar stayed dark | Pass, title bar fixing | `settings-dark.png` |
+| Updates | Check now: "This build has no update key, so it cannot verify updates" (no public key shipped yet) | Pass (as designed) | `settings-updates.png` |
+| Tray after some actions | After first-run Done, and after a settings save with windows closed by Esc, tray clicks stopped showing the popover until a restart | Fail → fixing | — |
+| Multi-monitor | One monitor on this PC | Not testable here | — |
