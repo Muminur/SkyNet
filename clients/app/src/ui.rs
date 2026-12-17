@@ -965,7 +965,12 @@ slint::slint! {
                 Rectangle { height: 1px; background: Theme.hairline; }
                 SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
                 if root.tasks.length == 0: Text {
-                    text: "Type a request above and press Enter. Dry-run is on, so nothing is clicked.";
+                    // The second sentence follows the mode.
+                    text: "Type a request above and press Enter. " + (
+                        root.mode-index == 0 ? "Dry-run is on, so nothing is clicked."
+                        : root.mode-index == 1 ? "Background is on: SkyNet works only in the app you picked."
+                        : root.mode-index == 2 ? "Guide is on: SkyNet points, and you do the clicking."
+                        : "Drive is on: SkyNet uses your mouse and keyboard. Move the mouse to take over.");
                     font-size: 12px;
                     color: Theme.ink3;
                     wrap: word-wrap;
