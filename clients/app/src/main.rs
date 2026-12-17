@@ -465,6 +465,12 @@ mod app {
                     }
                     p.set_live(false);
                 }
+                // New settings restarted the brain while Live was on: on again.
+                let resume = lock(&ls).resumes(&e);
+                if resume {
+                    p.set_live(true);
+                    p.invoke_live_toggled(true);
+                }
                 match e {
                     Event::Connected { .. } => {
                         p.set_status("Ready".into());
@@ -511,7 +517,9 @@ mod app {
         // Start (or restart) the brain off the UI thread: it can take seconds.
         let start = {
             let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), popover.as_weak());
+            let live_switch = live_switch.clone();
             Rc::new(move |s: Settings| {
+                lock(&live_switch).restarting();
                 let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), weak.clone());
                 if let Some(problem) = s.mode_problem()
                     && let Some(p) = weak.upgrade()
