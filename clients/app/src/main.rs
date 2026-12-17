@@ -107,6 +107,22 @@ mod app {
             }
         }
 
+        /// Bring this app's window titled `title` to the front. Windows
+        /// allows it right after a click on our tray icon.
+        pub fn to_front(title: &str) {
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SetForegroundWindow};
+            // SAFETY: looks a window up by title and activates it if it is ours.
+            unsafe {
+                if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), &HSTRING::from(title)) {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid == std::process::id() {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+            }
+        }
+
         /// The primary screen without the taskbar, in physical pixels.
         pub fn work_area() -> (i32, i32, i32, i32) {
             let mut r = RECT::default();
@@ -129,6 +145,7 @@ mod app {
             right - size.width as i32 - margin,
             bottom - size.height as i32 - margin,
         ));
+        system::to_front("SkyNet");
     }
 
     /// The confirm pill at the bottom centre, above the taskbar.
@@ -425,6 +442,7 @@ mod app {
                 if let Some(w) = sw.upgrade() {
                     w.global::<Theme>().set_dark(system::dark());
                     let _ = w.show();
+                    system::to_front("SkyNet Settings");
                 }
             });
         }
@@ -496,27 +514,80 @@ mod app {
             pill_win.on_hover(move |inside| p.hover(inside));
         }
 
-        // The tray icon: a click shows or hides the popover.
+        // The tray icon: a left click shows or hides the popover, a right
+        // click opens the menu. Both arrive on the tray's own window; the
+        // handlers pass them to the UI thread, which wakes for them.
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+        const MODE_LABELS: [&str; 3] = ["Dry-run", "Background", "Guide"];
+        let mode_items: Vec<CheckMenuItem> = MODE_LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, l)| CheckMenuItem::with_id(format!("mode:{i}"), l, true, popover.get_mode_index() == i as i32, None))
+            .collect();
+        let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &[&mode_items[0], &mode_items[1], &mode_items[2]])
+            .map_err(|e| e.to_string())?;
+        let menu = Menu::with_items(&[
+            &MenuItem::with_id("open", "Open SkyNet", true, None),
+            &MenuItem::with_id("settings", "Settings…", true, None),
+            &PredefinedMenuItem::separator(),
+            &mode_menu,
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id("quit", "Quit SkyNet", true, None),
+        ])
+        .map_err(|e| e.to_string())?;
+        let (tray_tx, tray_rx) = channel::<String>();
+        {
+            let tx = Mutex::new(tray_tx.clone());
+            tray_icon::TrayIconEvent::set_event_handler(Some(move |ev: tray_icon::TrayIconEvent| {
+                if let tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send("toggle".into());
+                    let _ = slint::invoke_from_event_loop(|| {});
+                }
+            }));
+            let tx = Mutex::new(tray_tx);
+            MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
+                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(ev.id.0);
+                let _ = slint::invoke_from_event_loop(|| {});
+            })));
+        }
         let _tray = tray_icon::TrayIconBuilder::new()
             .with_icon(icon())
             .with_tooltip("SkyNet")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;
         let timer = slint::Timer::default();
         {
             let (pw, pillw, pill) = (popover.as_weak(), pill_win.as_weak(), pill.clone());
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
-                while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                    if let tray_icon::TrayIconEvent::Click {
-                        button_state: tray_icon::MouseButtonState::Up, ..
-                    } = ev
-                        && let Some(p) = pw.upgrade()
-                    {
-                        if p.window().is_visible() {
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                while let Ok(id) = tray_rx.try_recv() {
+                    let Some(p) = pw.upgrade() else { continue };
+                    match id.as_str() {
+                        "toggle" if p.window().is_visible() => {
                             let _ = p.hide();
-                        } else {
-                            show_popover(&p);
                         }
+                        "toggle" | "open" => show_popover(&p),
+                        "settings" => p.invoke_open_settings(),
+                        "quit" => {
+                            let _ = slint::quit_event_loop();
+                        }
+                        m => {
+                            if let Some(i) = m.strip_prefix("mode:").and_then(|i| i.parse::<i32>().ok()) {
+                                p.set_mode_index(i);
+                                p.invoke_mode_changed(i);
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = pw.upgrade() {
+                    for (i, item) in mode_items.iter().enumerate() {
+                        item.set_checked(p.get_mode_index() == i as i32);
                     }
                 }
                 if let Some(w) = pillw.upgrade() {
