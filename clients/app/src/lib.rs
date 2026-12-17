@@ -1,7 +1,8 @@
 //! SkyNet for Windows, the app (`skynet.exe`): a tray icon with a popover
 //! (ask field, mode switch, task list, Stop), the one-time disclosure,
 //! Settings (model, keys, voice, confirmations, launch at login), the
-//! confirm pill and voice (push to talk, spoken replies, `voice`). It runs
+//! confirm pill, voice (push to talk, spoken replies, `voice`) and Live mode
+//! (a spoken conversation with its transcript, `live`). It runs
 //! the brain (`supervisor`) and one session with it (`session`).
 //! Everything that decides something lives here and is tested with fakes
 //! on any OS; `main.rs` only draws it and calls Windows.
@@ -9,6 +10,7 @@
 pub mod disclosure;
 pub mod hotkey;
 pub mod icon;
+pub mod live;
 pub mod login;
 pub mod paths;
 pub mod pill;

@@ -28,6 +28,9 @@ slint::slint! {
 
     export struct Row { title: string, state: string }
 
+    // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
+    export struct LiveTurn { who: string, text: string, done: bool }
+
     // The SkyNet drop: a tip at the top left, a round body at the bottom right.
     component Logo inherits Rectangle {
         width: 22px;
@@ -240,6 +243,8 @@ slint::slint! {
     component Toggle inherits Rectangle {
         in property <string> text;
         in-out property <bool> on;
+        // Only a click: setting `on` from code is not a flip.
+        callback toggled(bool);
         min-height: 30px;
         HorizontalLayout {
             spacing: 12px;
@@ -274,7 +279,10 @@ slint::slint! {
                     }
                     TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.on = !root.on; }
+                        clicked => {
+                            root.on = !root.on;
+                            root.toggled(root.on);
+                        }
                     }
                 }
             }
@@ -375,8 +383,11 @@ slint::slint! {
         in-out property <string> app-name;
         in-out property <bool> live;
         in property <bool> talking;
+        // Live: Starting, Listening and watching, or empty.
+        in property <string> live-detail;
+        // The last few turns of the Live conversation.
+        in property <[LiveTurn]> transcript;
         callback live-toggled(bool);
-        changed live => { root.live-toggled(root.live); }
         callback ask(string);
         callback stop();
         callback mode-changed(int);
@@ -500,6 +511,42 @@ slint::slint! {
                 Toggle {
                     text: "Live: talk and SkyNet acts while you speak";
                     on <=> root.live;
+                    toggled(v) => { root.live-toggled(v); }
+                }
+                if root.live && root.live-detail != "": Text {
+                    text: root.live-detail;
+                    font-size: 12px;
+                    color: Theme.ink2;
+                }
+                if root.transcript.length > 0: Card {
+                    height: lines.height;
+                    lines := Flickable {
+                        height: min(turns.preferred-height, 150px);
+                        viewport-height: turns.preferred-height;
+                        // The newest turn in view.
+                        viewport-y: min(0px, self.height - turns.preferred-height);
+                        turns := VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            for t in root.transcript: HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: t.who;
+                                    width: 44px;
+                                    font-size: 12px;
+                                    font-weight: 650;
+                                    color: t.who == "You" ? Theme.ink2 : Theme.canopy;
+                                }
+                                Text {
+                                    text: t.text;
+                                    font-size: 12px;
+                                    color: t.done ? Theme.ink : Theme.ink2;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
                 }
                 Text {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
@@ -797,6 +844,7 @@ slint::slint! {
         in-out property <bool> speak;
         in property <[string]> mic-names: ["System default"];
         in-out property <int> mic-index: 0;
+        in-out property <string> live-provider;
         callback save();
         callback save-key(int, string);
         callback delete-key(int);
@@ -868,6 +916,14 @@ slint::slint! {
                     Toggle { text: "Speak replies"; on <=> root.speak; }
                     Text {
                         text: "Off by default. Answers are always written on screen; this reads them out loud too, with the voice Windows has: no key, nothing leaves your computer. Ctrl+Space, Stop or Esc stop it at once.";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
+                    }
+                    Text { text: "Live model"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
+                    Text {
+                        text: "Live streams your voice and the screen to this model (its key above) and answers in its own voice when Speak replies is on. Gemini Live, OpenAI Realtime, or fake:fixture to try it offline.";
                         font-size: 12px;
                         color: Theme.ink2;
                         wrap: word-wrap;

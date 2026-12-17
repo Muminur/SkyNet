@@ -160,7 +160,8 @@ pub trait Sound: Send + Sync {
 
 /// Routes the session's events to the sound: the agent's voice always
 /// plays; replies are spoken only with Speak replies on and Live off (Live
-/// answers in its own voice); Stop and Esc twice hush it.
+/// answers in its own voice); Stop, Esc twice, Live ending and the person
+/// talking over SkyNet (barge-in) hush it.
 pub struct Replies {
     sound: Box<dyn Sound>,
     speak: AtomicBool,
@@ -195,7 +196,13 @@ impl Replies {
             Event::Said(text) if self.speak.load(Ordering::SeqCst) && !self.live.load(Ordering::SeqCst) => {
                 self.sound.say(text)
             }
-            Event::Live { on, .. } => self.live.store(*on, Ordering::SeqCst),
+            Event::Live { on, .. } => {
+                if !self.live.swap(*on, Ordering::SeqCst) || *on {
+                    return false;
+                }
+                self.sound.hush(); // what Live was saying ends with it
+            }
+            Event::Activity { interrupted: true, .. } => self.sound.hush(),
             Event::Stopped => self.sound.hush(),
             _ => {}
         }
@@ -339,10 +346,18 @@ mod tests {
         assert!(r.on_event(&Event::Voice(vec![0; 4])), "voice is sound only");
         r.on_event(&Event::Live { on: true, error: None });
         r.on_event(&Event::Said("Live answers in its own voice.".into()));
+        let cut = Event::Activity { who: "agent".into(), active: false, interrupted: true };
+        assert!(!r.on_event(&cut), "barge-in: the transcript shows it too");
+        r.on_event(&Event::Activity { who: "user".into(), active: true, interrupted: false });
+        r.on_event(&Event::Live { on: false, error: None });
         r.on_event(&Event::Live { on: false, error: None });
         r.on_event(&Event::Stopped);
         r.hush();
         r.set_speak(false);
-        assert_eq!(*log.lock().unwrap(), ["say Opened Notepad.", "play 4", "hush", "hush", "hush"]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["say Opened Notepad.", "play 4", "hush", "hush", "hush", "hush", "hush"],
+            "barge-in, Live ending (once), Stop, Esc, Speak replies off"
+        );
     }
 }
