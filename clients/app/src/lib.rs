@@ -1,11 +1,12 @@
 //! SkyNet for Windows, the app (`skynet.exe`): a tray icon with a popover
 //! (ask field, mode switch, task list, Stop), the one-time disclosure,
-//! Settings (model, keys, confirmations, launch at login) and the confirm
+//! Drive mode's consent, Settings (model, keys, confirmations, launch at login) and the confirm
 //! pill. It runs the brain (`supervisor`) and one session with it
 //! (`session`). Everything that decides something lives here and is tested
 //! with fakes on any OS; `main.rs` only draws it and calls Windows.
 
 pub mod disclosure;
+pub mod drive;
 pub mod icon;
 pub mod login;
 pub mod paths;
@@ -26,12 +27,14 @@ pub fn brain_env(settings: &Settings, keys: &dyn secrets::KeyStore) -> Result<Ve
     Ok(env)
 }
 
-/// The mode a settings value names.
+/// The mode a settings value names. Drive needs its consent too: the
+/// session gets it from [`session::Target::for_settings`].
 pub fn mode_of(name: &str) -> skynet_client_core::protocol::Mode {
     use skynet_client_core::protocol::Mode;
     match name {
         "background" => Mode::Background,
         "guide" => Mode::Guide,
+        "drive" => Mode::Drive,
         _ => Mode::DryRun,
     }
 }

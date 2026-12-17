@@ -1,9 +1,9 @@
 # skynet-app: SkyNet for Windows (`skynet.exe`)
 
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
-switch (Dry-run, Background, Guide), task list and Stop. Settings holds the
-model, the safety checker, API keys, the confirmation countdown and launch
-at login.
+switch (Dry-run, Background, Guide, Drive), task list and Stop. Settings
+holds the model, the safety checker, API keys, the confirmation countdown,
+Drive mode's consent and launch at login.
 
 | Part | File | What it does |
 |---|---|---|
@@ -13,6 +13,7 @@ at login.
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs |
 | Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
+| Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
 
@@ -45,6 +46,25 @@ Everything that decides something is tested with fakes on any OS:
 cargo test --manifest-path clients/Cargo.toml -p skynet-app --locked
 ```
 
-Drive mode stays off until its consent flow (Phase 4). First runs on a
-Windows 10 desktop: the disclosure, brain start-up, mode switch and the
-confirm pill work; the full click-through is still being checked.
+**Drive mode** posts real mouse and keyboard input (SendInput, tagged so
+the input monitor knows it from yours). Choosing Drive in the mode switch or
+the tray's Mode menu first shows a consent dialog: SkyNet will move the
+pointer, click and type; moving the mouse, a click or a key press takes over
+and lets go of anything it holds; Esc twice or Stop stops everything;
+confirmations still apply. Allow stores the consent's version in
+`settings.json` (`drive_consent`); Settings > Safety > Allow Drive mode
+takes it back, and Drive falls back to Dry-run. Without consent nothing
+changes: the settings never load as Drive, the session tells the brain
+`drive_consent: false` and the core refuses every drive command. Before
+every command the session reads your input first, and on a takeover, Esc
+twice, a failed post or Quit it lets go of every key and button the agent
+holds. The headless `skynet-windows` client still refuses Drive: it has no
+consent dialog.
+
+First runs on a Windows 10 desktop: the disclosure, brain start-up, mode
+switch and the confirm pill work; the full click-through is still being
+checked. Drive is tested with fakes only so far; it still needs a run on a
+real desktop (takeover by mouse moves while input is posted, letting go on
+Quit, drags on mixed-DPI monitors). Inside one long typed line, a key, click
+or scroll stops it at once; pointer moves alone stop it before the next
+command.

@@ -1,6 +1,7 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
-//! mode, the Private-mode app, confirmations, the disclosure the user
-//! accepted and launch at login. Keys never live here (`secrets.rs`).
+//! mode, the Private-mode app, confirmations, the disclosure and Drive
+//! consent the user accepted and launch at login. Keys never live here
+//! (`secrets.rs`).
 
 use std::path::Path;
 
@@ -8,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::write_atomic;
 
-/// The modes the popover offers. Drive waits for its consent flow (Phase 4).
-pub const MODES: [&str; 3] = ["dry-run", "background", "guide"];
+/// The modes the popover offers, in its order. Drive needs consent first
+/// (`drive.rs`).
+pub const MODES: [&str; 4] = ["dry-run", "background", "guide", "drive"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +31,8 @@ pub struct Settings {
     pub countdown_s: u32,
     /// The disclosure version the user accepted (0: not yet).
     pub disclosure: u32,
+    /// The Drive consent version the user accepted (0: not yet, or taken back).
+    pub drive_consent: u32,
     pub launch_at_login: bool,
 }
 
@@ -43,6 +47,7 @@ impl Default for Settings {
             confirmations: true,
             countdown_s: 3,
             disclosure: 0,
+            drive_consent: 0,
             launch_at_login: false,
         }
     }
@@ -70,7 +75,8 @@ impl Settings {
     /// Values a hand-edited file may have pushed out of range, put back.
     pub fn clamped(mut self) -> Settings {
         self.countdown_s = self.countdown_s.clamp(1, 10);
-        if !MODES.contains(&self.mode.as_str()) {
+        // Drive only with the current consent: a hand-edited file cannot skip it.
+        if !MODES.contains(&self.mode.as_str()) || (self.mode == "drive" && !self.drive_allowed()) {
             self.mode = "dry-run".into();
         }
         if self.provider.trim().is_empty() {
@@ -90,6 +96,11 @@ impl Settings {
             ("SKYNET_STT".into(), self.stt.clone()),
             ("SKYNET_CONFIRMATIONS".into(), if self.confirmations { "1" } else { "0" }.into()),
         ]
+    }
+
+    /// Where the mode sits in the mode switch and the tray menu.
+    pub fn mode_index(&self) -> usize {
+        MODES.iter().position(|m| *m == self.mode).unwrap_or(0)
     }
 
     /// Why the current mode cannot start, if it cannot.
@@ -114,8 +125,14 @@ mod tests {
         s.provider = "openrouter:google/gemini-3.1-flash-lite".into();
         s.save(&path).unwrap();
         let back = Settings::load(&path).unwrap();
-        assert_eq!((back.countdown_s, back.mode.as_str()), (10, "dry-run"), "drive waits for its consent flow");
+        assert_eq!((back.countdown_s, back.mode.as_str()), (10, "dry-run"), "drive without consent is dry-run");
         assert_eq!(back.provider, "openrouter:google/gemini-3.1-flash-lite");
+        s.allow_drive(true);
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!((back.mode.as_str(), back.drive_consent), ("drive", crate::drive::VERSION), "consent is kept");
+        std::fs::write(&path, "{\"mode\": \"drive\", \"drive_consent\": 0}").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().mode, "dry-run", "a hand-edited file cannot skip the consent");
         std::fs::write(&path, "{\"countdown_s\": 0, \"unknown\": 1}").unwrap();
         assert_eq!(Settings::load(&path).unwrap().countdown_s, 1, "older and newer files still load");
         std::fs::write(&path, "{nope").unwrap();
@@ -129,6 +146,7 @@ mod tests {
         assert!(s.mode_problem().is_some());
         s.app = "Notepad".into();
         assert!(s.mode_problem().is_none());
+        assert_eq!(s.mode_index(), 1);
         assert!(s.brain_env().contains(&("SKYNET_PROVIDER".into(), "fake:demo".into())));
     }
 }
