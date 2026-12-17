@@ -6,6 +6,7 @@
 //! (`session`). Everything that decides something lives here and is tested
 //! with fakes on any OS; `main.rs` only draws it and calls Windows.
 
+pub mod accounts;
 pub mod disclosure;
 pub mod icon;
 pub mod login;

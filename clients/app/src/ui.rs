@@ -128,6 +128,7 @@ slint::slint! {
         border-radius: 10px;
         background: Theme.sunken;
         Rectangle {
+            visible: root.current >= 0;
             x: 3px + root.current * root.seg;
             y: 3px;
             width: root.seg;
@@ -783,6 +784,9 @@ slint::slint! {
         }
     }
 
+    // An agent CLI signed in on this PC, on the model step.
+    export struct AgentRow { name: string, line: string, button: string, selected: bool }
+
     // First run: Welcome, what is sent, the model and key, voice, then
     // launch at login and Try it. `onboarding.rs` decides; this draws.
     export component Onboarding inherits Window {
@@ -812,6 +816,18 @@ slint::slint! {
         in property <string> error;
         in-out property <bool> confirm-leave;
         in property <string> leave-note;
+        in property <[AgentRow]> agents;
+        in property <string> agents-note;
+        in property <bool> demo-chosen;
+        in property <bool> trying;
+        in property <string> try-line;
+        in property <[string]> planned;
+        callback use-agent(int);
+        callback check-agents();
+        // Detection finished off the UI thread (the app reads its result).
+        callback agents-ready();
+        callback use-demo();
+        callback try-it();
         callback next();
         callback back();
         callback skip-key();
@@ -934,9 +950,48 @@ slint::slint! {
                                 }
                             }
                         }
-                        // 3. The model and its key.
+                        // 3. The model and its key: agents already signed in first.
                         if root.step == 2: VerticalLayout {
                             spacing: 10px;
+                            HorizontalLayout {
+                                SectionTitle { text: "SIGNED IN ON THIS PC"; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "Check again"; accent-text: true; clicked => { root.check-agents(); } }
+                            }
+                            if root.agents-note != "": Text {
+                                text: root.agents-note;
+                                font-size: 12px;
+                                color: Theme.ink2;
+                                wrap: word-wrap;
+                            }
+                            for a[i] in root.agents: Card {
+                                border-color: a.selected ? Theme.canopy : Theme.hairline;
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text { text: a.name; font-size: 13px; font-weight: 650; color: Theme.ink; }
+                                            Text { text: "Signed in on this PC"; font-size: 12px; color: Theme.ink3; vertical-alignment: center; }
+                                        }
+                                        Text { text: a.line; font-size: 12px; color: Theme.ink2; wrap: word-wrap; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if a.selected: Text { text: "Selected"; font-size: 12px; font-weight: 650; color: Theme.landed; }
+                                        if !a.selected: Button { text: a.button; clicked => { root.use-agent(i); } }
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "SkyNet only asks each tool whether it is signed in. It never opens their sign-in files.";
+                                font-size: 11px;
+                                color: Theme.ink3;
+                                wrap: word-wrap;
+                            }
                             SectionTitle { text: "MODEL PROVIDER"; }
                             Segmented {
                                 items: root.providers;
@@ -960,6 +1015,11 @@ slint::slint! {
                                 font-size: 12px;
                                 color: Theme.ink3;
                                 wrap: word-wrap;
+                            }
+                            if root.demo-chosen: SectionTitle { text: "DEMO MODEL: NO KEY YET"; color: Theme.canopy; }
+                            if !root.demo-chosen: HorizontalLayout {
+                                alignment: start;
+                                Button { text: "No key yet? Use the Demo model"; accent-text: true; clicked => { root.use-demo(); } }
                             }
                         }
                         // 4. Voice.
@@ -1002,8 +1062,42 @@ slint::slint! {
                                     Toggle { text: "Start SkyNet when I sign in to Windows"; on <=> root.at-login; }
                                 }
                             }
+                            // Try it: one dry run on this screen, its plan shown here.
+                            Card {
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Button { text: root.trying ? "Planning..." : "Try it"; accent-text: true; clicked => { root.try-it(); } }
+                                        }
+                                        Text {
+                                            text: "A dry run on this screen: SkyNet looks and plans the steps, and clicks nothing.";
+                                            font-size: 12px;
+                                            color: Theme.ink2;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.try-line != "": Text {
+                                        text: root.try-line;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.ink;
+                                        wrap: word-wrap;
+                                    }
+                                    for p[i] in root.planned: HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: (i + 1) + "."; font-size: 12px; color: Theme.ink3; min-width: 18px; }
+                                        Text { text: p; font-size: 12px; font-family: "Cascadia Mono"; color: Theme.ink2; wrap: word-wrap; horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
                             Text {
-                                text: "Try it opens SkyNet by the tray. Type a request and press Enter; Esc twice stops everything.";
+                                text: "Done opens SkyNet by the tray. Type a request and press Enter; Esc twice stops everything.";
                                 font-size: 12px;
                                 color: Theme.ink2;
                                 wrap: word-wrap;
