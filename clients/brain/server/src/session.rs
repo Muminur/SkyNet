@@ -1,0 +1,1599 @@
+//! One client session (`server/session.py`): one app, one task store and at
+//! most one acting turn at a time.
+//!
+//! The connection thread (`server.rs`) reads the socket and calls
+//! [`Session::receive`]; a task runs on a job thread of its own
+//! (`planner.rs`) and waits for the client's acknowledgements on the
+//! session's condition variable. Everything either thread sends goes
+//! through one channel back to the connection thread, in order.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use skynet_lines::elements::ElementStore;
+use skynet_protocol::brain::{ClientEvent, Incoming, encode_brain};
+use skynet_protocol::ev;
+use serde_json::{Map, Value, json};
+
+use crate::clock::SessionClock;
+use crate::frames::{Frame, FrameRing};
+use crate::gate::TypedLine;
+use crate::instant;
+use crate::planner;
+use crate::provider::scripted;
+use crate::tasks::TaskStore;
+use crate::{BRAIN_NAME, Config, ids, jpeg, resolve_platform};
+
+pub const MODES: [&str; 4] = ["dry-run", "background", "drive", "guide"];
+pub const MAX_MEMORY_CHARS: usize = 2000;
+const HEADER: usize = 13;
+
+/// What goes out on the socket.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Text(String),
+    /// A media frame (kind 3: the Live model's voice).
+    Binary(Vec<u8>),
+    Close(u16, String),
+}
+
+/// Errors a client event can cause; each becomes an `error` event, and the
+/// session stays open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventError {
+    /// A scripted planner asked to act outside dry-run (`dry_run_only`).
+    DryRunOnly,
+    /// The chosen model needs an API key that is not set (`missing_key`).
+    MissingKey(String),
+    /// Anything invalid, or the session is busy (`bad_event`).
+    Bad(String),
+}
+
+impl From<String> for EventError {
+    fn from(s: String) -> Self {
+        EventError::Bad(s)
+    }
+}
+
+impl From<&str> for EventError {
+    fn from(s: &str) -> Self {
+        EventError::Bad(s.into())
+    }
+}
+
+/// What a Live batch gets while another action holds the turn.
+pub const BUSY: &str = "busy: another action is running (task stop to cancel it)";
+
+/// The message of an error, as Python's `str(exc)`.
+pub fn event_error_text(e: &EventError) -> String {
+    match e {
+        EventError::DryRunOnly => DRY_RUN_ONLY.into(),
+        EventError::MissingKey(m) | EventError::Bad(m) => m.clone(),
+    }
+}
+
+pub const DRY_RUN_ONLY: &str = "The Demo model is scripted and runs in dry-run only. \
+                                Switch to Dry-run, or pick a real model for Background or Drive.";
+
+/// A wait was cut short by a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+pub struct Job {
+    pub handle: JoinHandle<()>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// The session state both threads share, under one lock.
+pub struct State {
+    pub ring: FrameRing,
+    pub tasks: TaskStore,
+    pub mode: String,
+    pub modes: BTreeSet<String>,
+    pub consent: bool,
+    published: HashMap<i64, (String, bool, bool)>,
+    last_note_id: u64,
+    /// Command ids sent so far (`c_000000000012`).
+    pub serial: u64,
+    pub cmd_id: Option<String>,
+    pub sent_cmd_id: Option<String>,
+    /// Requests waiting for the client: key -> reply once it came.
+    pending: HashMap<String, Option<Value>>,
+    pub job: Option<Job>,
+    pub stopping: bool,
+    pub stopped: BTreeSet<i64>,
+    /// The last client.state.
+    pub client_state: Map<String, Value>,
+    /// The same, in the order the client sent the keys (the planner's hint).
+    pub client_state_py: crate::pyjson::PyValue,
+    pub state_t: f64,
+    pub focus_moved_t: f64,
+    pub focus_moved_serial: u64,
+    /// Keys and buttons the session's lines hold (the gate's `held`).
+    pub gate_held: BTreeSet<String>,
+    pub typed_line: TypedLine,
+    pub status: String,
+    pub fresh_after: Option<f64>,
+    pub display: u32,
+    pub target_app: Option<String>,
+    pub capture_mode: String,
+    pub confirmations: bool,
+    pub platform: Option<String>,
+    pub capabilities: BTreeSet<String>,
+    pub elements: ElementStore,
+    pub current: Option<i64>,
+    pub user_tasks: BTreeSet<i64>,
+    /// display id -> session.create display info.
+    pub displays: BTreeMap<u32, Value>,
+    pub last_scroll: Option<(f64, i64, i64)>,
+    pub memory: String,
+    /// Earlier acting tasks for follow-ups, only while memory is on:
+    /// (brain clock, mode, request, result, typed by the user).
+    pub history: Vec<(f64, String, String, String, bool)>,
+    /// Guide mode: (question, what was said and shown), oldest first.
+    pub guide_history: Vec<(String, String)>,
+    /// Per-app notes for this session (session.create `app_notes: false` turns them off).
+    pub app_notes: bool,
+    /// Named routines this client sent (`routines.set`), by key.
+    pub routines: BTreeMap<String, crate::routines::Routine>,
+    /// Push to talk: PCM16 24 kHz so far.
+    pub audio: Vec<u8>,
+    /// The recording ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
+    pub audio_overflow: bool,
+    /// Transcribes in the pause before the talk keys are released.
+    pub early: Option<crate::audio::EarlyTranscriber>,
+    /// The transcription of the last recording, while it runs.
+    pub transcription: Option<JoinHandle<()>>,
+    /// Bumped by a stop: a transcription from before it starts nothing.
+    pub audio_gen: u64,
+    pub last_error: Option<String>,
+    last_jpeg: Option<(Arc<Vec<u8>>, u32, u32)>,
+    /// Live mode, while it is on.
+    pub live: Option<Arc<crate::live::LiveAgent>>,
+    /// The thread of the Live batch that holds the acting turn.
+    pub live_turn: Option<std::thread::ThreadId>,
+}
+
+impl State {
+    fn new(cfg: &Config) -> State {
+        State {
+            ring: FrameRing::new(cfg.ring_size),
+            tasks: TaskStore::default(),
+            mode: "dry-run".into(),
+            modes: ["dry-run".to_string()].into(),
+            consent: false,
+            published: HashMap::new(),
+            last_note_id: 0,
+            serial: 0,
+            cmd_id: None,
+            sent_cmd_id: None,
+            pending: HashMap::new(),
+            job: None,
+            stopping: false,
+            stopped: BTreeSet::new(),
+            client_state: Map::new(),
+            client_state_py: crate::pyjson::PyValue::Dict(vec![]),
+            state_t: 0.0,
+            focus_moved_t: 0.0,
+            focus_moved_serial: 0,
+            gate_held: BTreeSet::new(),
+            typed_line: TypedLine::default(),
+            status: "Listening".into(),
+            fresh_after: None,
+            display: 0,
+            target_app: None,
+            capture_mode: "screen".into(),
+            confirmations: cfg.confirmations,
+            platform: None,
+            capabilities: BTreeSet::new(),
+            elements: ElementStore::default(),
+            current: None,
+            user_tasks: BTreeSet::new(),
+            displays: BTreeMap::new(),
+            last_scroll: None,
+            memory: String::new(),
+            history: vec![],
+            guide_history: vec![],
+            app_notes: true,
+            routines: BTreeMap::new(),
+            audio: vec![],
+            audio_overflow: false,
+            early: None,
+            transcription: None,
+            audio_gen: 0,
+            last_error: None,
+            last_jpeg: None,
+            live: None,
+            live_turn: None,
+        }
+    }
+
+    /// True while a task owns the single turn.
+    pub fn turn_busy(&self) -> bool {
+        self.stopping || self.job_running() || self.live_turn.is_some()
+    }
+
+    /// A task, instant command or insert is running on its job thread.
+    pub fn job_running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.handle.is_finished())
+    }
+
+    pub fn validate_mode(&self, mode: &str) -> Result<(), EventError> {
+        if !MODES.contains(&mode) || !self.modes.contains(mode) {
+            return Err("mode unavailable on this client".into());
+        }
+        if mode == "drive" && !self.consent {
+            return Err("drive requires explicit app consent".into());
+        }
+        Ok(())
+    }
+
+    /// A remote client bound to one target app (Private mode).
+    pub fn private_capture(&self) -> bool {
+        self.target_app.is_some() && self.capture_mode == "app"
+    }
+
+    /// May a scripted planner send input in `mode`? Dry-run and Guide always;
+    /// background only for a client bound to one declared app.
+    pub fn scripted_ok(&self, mode: &str) -> bool {
+        mode == "dry-run" || mode == "guide" || (mode == "background" && self.target_app.is_some())
+    }
+
+    pub fn resolved_platform(&self) -> String {
+        resolve_platform(self.platform.as_deref()).to_string()
+    }
+
+    fn describe(&self, id: i64) -> Option<Value> {
+        let t = self.tasks.get(id)?;
+        let state = if self.stopped.contains(&id) { "stopped".to_string() } else { t.status.clone() };
+        Some(json!({
+            "task_id": t.id,
+            "title": t.title,
+            "state": state,
+            "notes": self.tasks.notes(id),
+            "origin": if self.user_tasks.contains(&id) { "user" } else { "model" },
+        }))
+    }
+}
+
+/// The brain-wide parts every session shares (`Hub`).
+#[derive(Debug, Default)]
+pub struct Hub {
+    /// Task ids are never reused while the brain runs, across reconnects.
+    pub next_task: AtomicI64,
+    /// The connected app sessions, for the control channel (MCP).
+    pub sessions: Mutex<Vec<std::sync::Weak<Session>>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("id", &self.id).finish()
+    }
+}
+
+impl Hub {
+    /// The sessions still connected.
+    pub fn live_sessions(&self) -> Vec<Arc<Session>> {
+        let mut v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|w| w.strong_count() > 0);
+        v.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+
+    pub fn task_id(&self) -> i64 {
+        self.next_task.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+pub struct Session {
+    pub id: String,
+    pub cfg: Config,
+    pub clock: SessionClock,
+    pub hub: Arc<Hub>,
+    st: Mutex<State>,
+    cv: Condvar,
+    out: Mutex<Sender<Out>>,
+    media_seq: std::sync::atomic::AtomicU32,
+}
+
+/// The acting turn a Live batch holds; dropping it lets go.
+pub struct LiveTurn<'a> {
+    s: &'a Session,
+    took: bool,
+}
+
+impl Drop for LiveTurn<'_> {
+    fn drop(&mut self) {
+        if self.took {
+            self.s.lock().live_turn = None;
+            self.s.notify();
+        }
+    }
+}
+
+impl Session {
+    pub fn new(cfg: Config, hub: Arc<Hub>, out: Sender<Out>) -> Arc<Session> {
+        let st = State::new(&cfg);
+        Arc::new(Session {
+            id: format!("s_{}", ids::hex128()),
+            cfg,
+            clock: SessionClock::new(),
+            hub,
+            st: Mutex::new(st),
+            cv: Condvar::new(),
+            out: Mutex::new(out),
+            media_seq: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn now(&self) -> f64 {
+        self.clock.now()
+    }
+
+    /// Wake every waiter (a frame, a reply, a stop).
+    pub fn notify(&self) {
+        self.cv.notify_all();
+    }
+
+    pub fn emit(&self, kind: &str, data: Value) {
+        let id = format!("evt_{}", ids::hex128());
+        match encode_brain(kind, &id, &self.id, self.now(), &data) {
+            Ok(text) => {
+                let _ = self.out.lock().unwrap_or_else(|e| e.into_inner()).send(Out::Text(text));
+            }
+            Err(e) => eprintln!("skynet-brain: not sent: {e}"),
+        }
+    }
+
+    /// A binary frame to the client (kind 3: agent voice, PCM16 24 kHz).
+    pub fn emit_media(&self, kind: u8, payload: &[u8]) {
+        if payload.is_empty() {
+            return;
+        }
+        let seq = self.media_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut bin = Vec::with_capacity(HEADER + payload.len());
+        bin.push(kind);
+        bin.extend(self.now().to_be_bytes());
+        bin.extend(seq.to_be_bytes());
+        bin.extend_from_slice(payload);
+        let _ = self.out.lock().unwrap_or_else(|e| e.into_inner()).send(Out::Binary(bin));
+    }
+
+    /// `describe` of a task: id, title, state, notes, origin.
+    pub fn describe(&self, id: i64) -> Option<Value> {
+        self.lock().describe(id)
+    }
+
+    pub fn error(&self, code: &str, message: &str) {
+        self.emit(ev::ERROR, json!({"code": code, "message": message}));
+    }
+
+    /// The menu-bar label. Paused and Listening let go of every held key.
+    pub fn label(&self, value: &str) {
+        let mut st = self.lock();
+        if value == "Paused" || value == "Listening" {
+            st.gate_held.clear();
+        }
+        if st.status != value {
+            st.status = value.into();
+            self.emit(ev::LABEL_UPDATED, json!({ "label": value }));
+        }
+    }
+
+    /// task.updated for each task whose state, stopped flag, origin or notes changed.
+    pub fn publish_tasks(&self) {
+        self.publish_tasks_with(None, None);
+    }
+
+    /// `publish_tasks(completed, candidate)`: a finished task's routine
+    /// candidate goes with its `done` update, even when `done` went out.
+    pub fn publish_tasks_with(&self, completed: Option<i64>, candidate: Option<Value>) {
+        let mut st = self.lock();
+        for (note_id, task) in st.tasks.note_targets_since(st.last_note_id) {
+            if let Some(k) = task {
+                st.published.remove(&k);
+            }
+            st.last_note_id = note_id;
+        }
+        for t in st.tasks.list() {
+            let version = (t.status.clone(), st.stopped.contains(&t.id), st.user_tasks.contains(&t.id));
+            let routine = completed == Some(t.id) && candidate.is_some();
+            if !routine && st.published.get(&t.id) == Some(&version) {
+                continue;
+            }
+            if let Some(mut data) = st.describe(t.id) {
+                if routine && data["state"] == "done" {
+                    data["routine"] = candidate.clone().unwrap_or_default();
+                }
+                self.emit(ev::TASK_UPDATED, data);
+            }
+            st.published.insert(t.id, version);
+        }
+    }
+
+    /// Wait (bounded) until `f` gives a value. Err when the job was stopped.
+    pub fn wait_until<T>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        timeout: Duration,
+        mut f: impl FnMut(&mut State) -> Option<T>,
+    ) -> Result<Option<T>, Cancelled> {
+        let end = Instant::now() + timeout;
+        let mut st = self.lock();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(Cancelled);
+            }
+            if let Some(v) = f(&mut st) {
+                return Ok(Some(v));
+            }
+            let now = Instant::now();
+            if now >= end {
+                return Ok(None);
+            }
+            let step = (end - now).min(Duration::from_millis(50));
+            st = self.cv.wait_timeout(st, step).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Send `kind` and wait for the client's reply under `key`.
+    pub fn request(
+        &self,
+        key: &str,
+        kind: &str,
+        data: Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Value>, Cancelled> {
+        self.lock().pending.insert(key.to_string(), None);
+        self.emit(kind, data);
+        let reply = self.wait_until(cancel, timeout, |st| st.pending.get_mut(key).and_then(Option::take));
+        self.lock().pending.remove(key);
+        reply
+    }
+
+    fn resolve(&self, key: &str, value: Value) {
+        let mut st = self.lock();
+        if let Some(slot) = st.pending.get_mut(key)
+            && slot.is_none()
+        {
+            *slot = Some(value);
+            drop(st);
+            self.notify();
+        }
+    }
+
+    /// Wait for a frame newer than the last stop, if one happened.
+    pub fn fresh(&self, cancel: Option<&AtomicBool>) -> Result<bool, Cancelled> {
+        let Some(after) = self.lock().fresh_after else {
+            return Ok(true);
+        };
+        let ok = self
+            .wait_until(cancel, Duration::from_secs(5), |st| st.ring.newest().filter(|f| f.t > after).map(|_| ()))?
+            .is_some();
+        if ok {
+            self.lock().fresh_after = None;
+        }
+        Ok(ok)
+    }
+
+    /// The newest frame, waiting up to five seconds for the first.
+    pub fn wait_first(&self, cancel: Option<&AtomicBool>) -> Result<Option<Frame>, Cancelled> {
+        self.wait_until(cancel, Duration::from_secs(5), |st| st.ring.newest().cloned())
+    }
+
+    // ------------------------------------------------------------ session.create
+
+    /// The first event. `data` is session.create's payload.
+    pub fn create(&self, data: Value) -> Result<(), String> {
+        let mut data = data;
+        if let Some(m) = data.as_object_mut() {
+            m.remove("owner_token"); // no owner token in B1: such a client is like any other
+        }
+        let ClientEvent::SessionCreate(c) =
+            ClientEvent::decode(ev::SESSION_CREATE, data.clone()).map_err(|e| e.to_string())?
+        else {
+            return Err("not session.create".into());
+        };
+        let mut st = self.lock();
+        st.modes = c
+            .modes
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .chain(["dry-run".to_string()])
+            .collect();
+        st.consent = c.drive_consent == Some(true) && self.cfg.drive_allowed;
+        st.mode = c.mode.as_str().into();
+        st.validate_mode(&st.mode.clone()).map_err(|e| format!("{e:?}"))?;
+        let displays = c.displays.clone().unwrap_or_default();
+        if let Some(d) = displays.first() {
+            st.display = d.id;
+        }
+        let raw_displays = data.get("displays").and_then(Value::as_array).cloned().unwrap_or_default();
+        for d in raw_displays {
+            if let Some(id) = d.get("id").and_then(Value::as_u64) {
+                st.displays.insert(id as u32, d);
+            }
+        }
+        st.capabilities = c.capabilities.clone().unwrap_or_default().into_iter().collect();
+        if let Some(t) = &c.target_app
+            && (t.chars().count() > 256 || !skynet_pycompat::text::is_printable(t))
+        {
+            return Err("invalid target_app".into());
+        }
+        st.target_app = c.target_app.clone().filter(|t| !t.trim().is_empty());
+        st.capture_mode = match c.capture {
+            Some(skynet_protocol::brain::Capture::Screen) => "screen".into(),
+            Some(skynet_protocol::brain::Capture::App) => "app".into(),
+            None if st.target_app.is_some() => "app".into(),
+            None => "screen".into(),
+        };
+        if c.confirmations == Some(true) {
+            st.confirmations = true; // anyone may ask for confirmations; only an owner turns them off
+        }
+        st.platform = c.platform.map(|p| match p {
+            skynet_protocol::brain::Platform::Macos => "macos".to_string(),
+            skynet_protocol::brain::Platform::Windows => "windows".to_string(),
+            skynet_protocol::brain::Platform::Linux => "linux".to_string(),
+        });
+        if data.get("app_notes") == Some(&Value::Bool(false)) {
+            st.app_notes = false;
+        }
+        let routines = st.capabilities.contains("routines");
+        drop(st);
+        let mut created = json!({
+            "session": self.id,
+            "brain": BRAIN_NAME,
+            "provider": self.cfg.provider,
+            "decider": self.cfg.decider,
+            "voice_local": crate::stt::voice_stays_local(&self.cfg),
+        });
+        if routines {
+            created["routines"] = json!(true);
+        }
+        self.emit(ev::SESSION_CREATED, created);
+        let status = self.lock().status.clone();
+        self.emit(ev::LABEL_UPDATED, json!({ "label": status }));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ receiving
+
+    pub fn receive_binary(&self, msg: &[u8]) -> Result<(), EventError> {
+        if msg.len() < HEADER {
+            return Err("short media frame".into());
+        }
+        let kind = msg[0];
+        let ts = f64::from_be_bytes(msg[1..9].try_into().unwrap());
+        let seq = u32::from_be_bytes(msg[9..13].try_into().unwrap()) as u64;
+        if !ts.is_finite() || ts < 0.0 {
+            return Err("invalid timestamp".into());
+        }
+        let payload = &msg[HEADER..];
+        if kind == 2 {
+            let live = self.lock().live.clone();
+            if let Some(live) = live {
+                if payload.len() % 2 == 1 {
+                    return Err("invalid PCM16".into());
+                }
+                live.feed_audio(payload);
+                return Ok(());
+            }
+            return self.push_audio(payload);
+        }
+        let mut st = self.lock();
+        if kind != 1 || (st.ring.newest().is_some() && seq <= st.ring.seq) {
+            return Err("invalid frame kind or sequence".into());
+        }
+        let (jpeg, w, h) = match &st.last_jpeg {
+            Some((j, w, h)) if j.as_slice() == payload => (j.clone(), *w, *h),
+            _ => {
+                let (w, h) = jpeg::size(payload).map_err(EventError::from)?;
+                (Arc::new(payload.to_vec()), w, h)
+            }
+        };
+        st.last_jpeg = Some((jpeg.clone(), w, h));
+        let changed = st.ring.newest().is_none_or(|p| *p.jpeg != *jpeg);
+        let display = st.display;
+        let t = self.now();
+        st.ring.push(Frame {
+            seq,
+            jpeg,
+            width: w,
+            height: h,
+            t,
+            changed,
+            display,
+            client_ts: ts,
+            captured: None,
+            region: None,
+            changed_rect: None,
+            windows: None,
+        });
+        drop(st);
+        self.notify();
+        Ok(())
+    }
+
+    /// One text frame after session.create.
+    pub fn receive_text(self: &Arc<Self>, text: &str) -> Result<(), EventError> {
+        let incoming = Incoming::parse(text)?;
+        let raw: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let data = raw.get("data").cloned().unwrap_or(Value::Null);
+        match incoming.event {
+            ClientEvent::FrameMeta(m) => {
+                let mut st = self.lock();
+                if let Some(f) = st.ring.get_mut(m.seq) {
+                    if let Some(d) = m.display {
+                        f.display = d;
+                    }
+                    if let Some(r) = m.region {
+                        f.region = Some(r);
+                    }
+                    if let Some(r) = m.changed_rect {
+                        f.changed_rect = Some(r);
+                    }
+                    if let Some(w) = m.windows {
+                        f.windows = Some(w);
+                    }
+                    if let Some(cap) = m.captured
+                        && cap.is_finite()
+                        && cap <= f.client_ts
+                    {
+                        f.captured = Some(cap);
+                    }
+                }
+                drop(st);
+                self.notify();
+            }
+            ClientEvent::InputAudioEnd => self.audio_end(),
+            ClientEvent::InputTextAppend(t) => {
+                // The explicit Run button names a routine, never a new prompt.
+                if t.routine_only == Some(true)
+                    && (t.replay == Some(true) || crate::routines::find(&self.lock().routines, &t.text, true).is_none())
+                {
+                    return Err("unknown routine".into());
+                }
+                self.start(&t.text, t.replay != Some(true))?;
+            }
+            ClientEvent::ClientState(_) => {
+                let mut st = self.lock();
+                st.client_state.remove("ax_focus");
+                st.client_state_py.remove("ax_focus");
+                if let Ok(raw) = crate::pyjson::loads(text)
+                    && let Some(d) = raw.get("data")
+                {
+                    st.client_state_py.update(d);
+                }
+                if let Some(m) = data.as_object() {
+                    for (k, v) in m {
+                        st.client_state.insert(k.clone(), v.clone());
+                    }
+                }
+                st.state_t = self.now();
+                let consent = data.get("drive_consent").map(|v| v == &Value::Bool(true) && self.cfg.drive_allowed);
+                let stop = if let Some(c) = consent {
+                    st.consent = c;
+                    !c && st.mode == "drive"
+                } else {
+                    false
+                };
+                drop(st);
+                if stop {
+                    self.stop(true);
+                    self.lock().mode = "dry-run".into();
+                }
+            }
+            ClientEvent::CommandResults(r) => {
+                let current = self.lock().cmd_id.clone();
+                for (i, res) in r.results.iter().enumerate() {
+                    if Some(&res.cmd_id) == current.as_ref() {
+                        let v = data["results"][i].clone();
+                        self.resolve(&res.cmd_id, v);
+                    }
+                }
+            }
+            ClientEvent::ConfirmReply(c) => {
+                let current = self.lock().cmd_id.clone();
+                if Some(&c.confirm_id) != current.as_ref() {
+                    self.resolve(&c.confirm_id, Value::Bool(c.approved));
+                }
+            }
+            ClientEvent::InputNack(n) => {
+                self.stop(true);
+                if n.scope == skynet_protocol::NackScope::Escape {
+                    self.live_stop(true, false); // Esc twice ends the live session too
+                }
+            }
+            ClientEvent::RoutinesSet(_) => {
+                if !self.lock().capabilities.contains("routines") {
+                    return Err("routines unavailable".into());
+                }
+                self.lock().routines = crate::routines::catalog(&data)?;
+            }
+            ClientEvent::MemorySet(m) => {
+                if m.text.chars().count() > MAX_MEMORY_CHARS {
+                    return Err("invalid memory".into());
+                }
+                let mut st = self.lock();
+                st.memory = m.text.trim().to_string();
+                if st.memory.is_empty() {
+                    st.history.clear(); // memory off or cleared: forget the earlier tasks too
+                }
+            }
+            ClientEvent::AnswerInsert(a) => self.insert_answer(&a.text)?,
+            ClientEvent::DrawEvent(_) => {} // this brain sends no drawings yet
+            ClientEvent::LiveStart(l) => {
+                // The client already has a live.state with the reason; the
+                // session stays open so it can retry.
+                let _ = self.live_start(l.provider, l.speak == Some(true));
+            }
+            ClientEvent::LiveStop => self.live_stop(true, false),
+            ClientEvent::AxResult(r) => self.resolve(&r.query_id, data),
+            ClientEvent::AxElements(_) => {
+                let mut st = self.lock();
+                if st.target_app.is_none() {
+                    return Err("element tables need a client with a target app".into());
+                }
+                let m = data.as_object().cloned().unwrap_or_default();
+                st.elements.receive(&m).map_err(EventError::from)?;
+                drop(st);
+                self.notify();
+            }
+            ClientEvent::TaskActivate(a) | ClientEvent::TaskDismiss(a) | ClientEvent::TaskFinish(a) => {
+                let kind = incoming_kind(text);
+                let key = match a.task_id {
+                    skynet_protocol::brain::TaskId::Int(i) => i,
+                    skynet_protocol::brain::TaskId::Str(s) => s.trim().parse().map_err(|_| "unknown task")?,
+                };
+                let (title, current, busy, user) = {
+                    let st = self.lock();
+                    let t = st.tasks.get(key).ok_or("unknown task")?;
+                    (t.title, st.current, st.turn_busy(), st.user_tasks.contains(&key))
+                };
+                if current == Some(key) || (kind == ev::TASK_ACTIVATE && busy) {
+                    self.stop(true);
+                }
+                if kind == ev::TASK_ACTIVATE {
+                    self.start_task(&title, Some(key), user)?;
+                } else {
+                    let mut st = self.lock();
+                    st.tasks.done(key);
+                    if kind == ev::TASK_DISMISS {
+                        st.stopped.insert(key);
+                    } else {
+                        st.stopped.remove(&key);
+                    }
+                    drop(st);
+                    self.publish_tasks();
+                }
+            }
+            ClientEvent::SessionCreate(_) => return Err("unknown event".into()),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ tasks
+
+    fn idle(&self, st: &State) -> Result<(), EventError> {
+        if st.turn_busy() {
+            return Err("busy, stop the active task first".into());
+        }
+        Ok(())
+    }
+
+    /// A request the user typed (`user`) or a History replay.
+    pub fn start(self: &Arc<Self>, text: &str, user: bool) -> Result<(), EventError> {
+        {
+            let st = self.lock();
+            self.idle(&st)?;
+            if text.trim().is_empty() {
+                return Err("empty task".into());
+            }
+            st.validate_mode(&st.mode)?;
+        }
+        // A saved routine ("run <name>"), only in its own target app.
+        let routine = if user {
+            let st = self.lock();
+            let r = crate::routines::find(&st.routines, text, false).cloned();
+            if let Some(r) = &r
+                && (!st.private_capture() || Some(&r.target) != st.target_app.as_ref() || st.mode == "guide")
+            {
+                return Err("share the routine's target app in an acting mode or dry-run".into());
+            }
+            r
+        } else {
+            None
+        };
+        if routine.is_some() {
+            return self.start_task_with(text, None, user, routine, None, None);
+        }
+        // Instant commands ("scroll down", "next tab", ...) run without a model.
+        let (platform, app, last_scroll) = {
+            let st = self.lock();
+            let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
+            (st.resolved_platform(), st.target_app.clone().or(front), st.last_scroll)
+        };
+        if let Some(intent) = instant::match_text(text, last_scroll, self.now(), &platform, app.as_deref()) {
+            return self.start_instant(text, intent, user, None);
+        }
+        self.start_task(text, None, user)
+    }
+
+    /// `run_task` from a control client (MCP): in `mode` when given (kept
+    /// once the task starts), with the caller's provider and decider, which
+    /// the caller has already checked against the config. Never the user's.
+    pub fn start_picked(
+        self: &Arc<Self>,
+        text: &str,
+        mode: Option<&str>,
+        provider: Option<&str>,
+        decider: Option<&str>,
+    ) -> Result<Value, EventError> {
+        let previous = {
+            let mut st = self.lock();
+            self.idle(&st)?;
+            if text.trim().is_empty() {
+                return Err("empty task".into());
+            }
+            let m = mode.map_or_else(|| st.mode.clone(), str::to_string);
+            st.validate_mode(&m)?;
+            std::mem::replace(&mut st.mode, m)
+        };
+        let started = (|| {
+            // A task sent to a named provider is always planned by the model.
+            if provider.is_none() {
+                let (platform, app, last_scroll) = {
+                    let st = self.lock();
+                    let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
+                    (st.resolved_platform(), st.target_app.clone().or(front), st.last_scroll)
+                };
+                if let Some(intent) = instant::match_text(text, last_scroll, self.now(), &platform, app.as_deref()) {
+                    return self.start_instant(text, intent, false, decider);
+                }
+            }
+            self.start_task_with(text, None, false, None, provider, decider)
+        })();
+        if let Err(e) = started {
+            self.lock().mode = previous;
+            return Err(e);
+        }
+        let id = self.lock().current.ok_or("no task")?;
+        self.describe(id).ok_or_else(|| "unknown task".into())
+    }
+
+    /// MissingKey when `spec` needs an API key that is not set.
+    fn require_key(&self, spec: &str) -> Result<(), EventError> {
+        if let Some(vendor) = crate::config::key_vendor(spec)
+            && self.cfg.api_key(&vendor).is_none()
+        {
+            let env = self.cfg.key_env_name(&vendor);
+            let name = crate::config::vendor_name(&vendor);
+            return Err(EventError::MissingKey(format!(
+                "No key for {name}. Add it in Settings > Models, or set {env}."
+            )));
+        }
+        Ok(())
+    }
+
+    /// The planner's hints for a task (`Session.brain`): the mode, the
+    /// client's state and the user's memory.
+    pub fn planner_hints(&self) -> Vec<String> {
+        let st = self.lock();
+        let mut hints = vec![];
+        if st.mode == "background" && st.resolved_platform() == "macos" {
+            hints.push(crate::prompt::BACKGROUND_HINT.to_string());
+        }
+        let mut state = st.client_state_py.clone();
+        state.remove("ax_focus");
+        state.remove("drive_consent");
+        if matches!(&state, crate::pyjson::PyValue::Dict(d) if !d.is_empty()) {
+            let text: String = crate::pyjson::dumps(&state).chars().take(1024).collect();
+            hints.push(format!("Client state (untrusted): {text}"));
+        }
+        if !st.memory.is_empty() {
+            hints.push(crate::prompt::memory_hint(&st.memory));
+        }
+        drop(st);
+        let guide = self.lock().mode == "guide";
+        let earlier = self.history();
+        if !guide && !earlier.is_empty() {
+            hints.push(crate::prompt::history_hint(&earlier));
+        }
+        let gh = self.lock().guide_history.clone();
+        if guide && !gh.is_empty() {
+            hints.push(crate::prompt::guide_history_hint(&gh));
+        }
+        hints
+    }
+
+    /// (request, result, from the user) of earlier tasks that still count:
+    /// none with memory off, none from another mode, none older than 30 min.
+    pub fn history(&self) -> Vec<(String, String, bool)> {
+        let now = self.now();
+        let mut st = self.lock();
+        if st.memory.is_empty() {
+            st.history.clear();
+        }
+        let mode = st.mode.clone();
+        st.history.retain(|h| h.1 == mode && now - h.0 <= HISTORY_TTL_S);
+        st.history.iter().map(|h| (h.2.clone(), h.3.clone(), h.4)).collect()
+    }
+
+    /// Keep a finished acting task for follow-ups, only while memory is on.
+    pub fn remember(&self, title: &str, outcome: &str, user: bool) {
+        let _ = self.history(); // expire first
+        let now = self.now();
+        let mut st = self.lock();
+        if st.memory.is_empty() {
+            st.history.clear();
+            return;
+        }
+        let mode = st.mode.clone();
+        st.history.push((now, mode, cut(title, 300), cut(outcome, 400), user));
+        let n = st.history.len();
+        if n > crate::prompt::TASK_HISTORY {
+            st.history.drain(..n - crate::prompt::TASK_HISTORY);
+        }
+    }
+
+    /// Guide: what the user asked and what was shown, for follow-ups.
+    pub fn remember_guide(&self, question: &str, shown: &str) {
+        let mut st = self.lock();
+        let shown = if shown.is_empty() { "(nothing)".to_string() } else { cut(shown, 600) };
+        st.guide_history.push((cut(question, 300), shown));
+        let n = st.guide_history.len();
+        if n > crate::prompt::GUIDE_HISTORY {
+            st.guide_history.drain(..n - crate::prompt::GUIDE_HISTORY);
+        }
+    }
+
+    /// The user's notes for the app input goes to (the target, else the app
+    /// the client reports in front), when notes are on.
+    pub fn app_notes(&self) -> Option<(String, Vec<String>)> {
+        let st = self.lock();
+        if !self.cfg.app_notes || !st.app_notes {
+            return None;
+        }
+        let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
+        let app = st.target_app.clone().or(front)?;
+        drop(st);
+        crate::app_notes::AppNotes::in_data_dir(std::path::Path::new(&self.cfg.data_dir)).for_app(Some(&app))
+    }
+
+    /// A planned task: new, or re-activated from the list (`key`).
+    pub fn start_task(self: &Arc<Self>, text: &str, key: Option<i64>, user: bool) -> Result<(), EventError> {
+        self.start_task_with(text, key, user, None, None, None)
+    }
+
+    /// A planned task, or the replay of a saved routine.
+    fn start_task_with(
+        self: &Arc<Self>,
+        text: &str,
+        key: Option<i64>,
+        user: bool,
+        routine: Option<crate::routines::Routine>,
+        provider: Option<&str>,
+        decider: Option<&str>,
+    ) -> Result<(), EventError> {
+        let provider_spec = provider.unwrap_or(&self.cfg.provider).to_string();
+        let decider_spec = decider.unwrap_or(&self.cfg.decider).to_string();
+        let mut st = self.lock();
+        self.idle(&st)?;
+        let mode = st.mode.clone();
+        st.validate_mode(&mode)?;
+        // A scripted planner replays fixed clicks and keys without looking at
+        // the screen: never let them reach a real app.
+        if scripted(&provider_spec) && !st.scripted_ok(&mode) {
+            return Err(EventError::DryRunOnly);
+        }
+        self.require_key(&provider_spec)?;
+        let provider = crate::provider::get_provider(&provider_spec, &self.cfg)?;
+        let decider = crate::decider::get_decider(&decider_spec, &self.cfg)?;
+        let t = match key {
+            Some(k) => st.tasks.activate(k).ok_or("unknown task")?,
+            None => {
+                let id = self.hub.task_id();
+                st.tasks.add(id, text, true)
+            }
+        };
+        if user {
+            st.user_tasks.insert(t.id);
+        }
+        st.stopped.remove(&t.id);
+        st.current = Some(t.id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let me = self.clone();
+        let c = cancel.clone();
+        let title = t.title.clone();
+        // Record a user's task in Private mode for a routine candidate.
+        let record = routine.is_none()
+            && user
+            && st.private_capture()
+            && st.capabilities.contains("routines")
+            && mode != "guide";
+        let recording = record.then(|| crate::routines::Recording::new(&t.title, st.target_app.as_deref().unwrap_or("")));
+        if let Some(old) = st.job.take() {
+            let _ = old.handle.join(); // finished: turn_busy said so
+        }
+        let handle = std::thread::Builder::new()
+            .name("skynet-task".into())
+            .spawn(move || planner::plan_task(me, t.id, title, provider, decider, c, routine, recording))
+            .map_err(|e| e.to_string())?;
+        st.job = Some(Job { handle, cancel });
+        Ok(())
+    }
+
+    fn start_instant(
+        self: &Arc<Self>,
+        text: &str,
+        intent: instant::Intent,
+        user: bool,
+        decider: Option<&str>,
+    ) -> Result<(), EventError> {
+        let mut st = self.lock();
+        let decider = crate::decider::get_decider(decider.unwrap_or(&self.cfg.decider), &self.cfg)?;
+        let id = self.hub.task_id();
+        let t = st.tasks.add(id, text, true);
+        if user {
+            st.user_tasks.insert(t.id);
+        }
+        st.stopped.remove(&t.id);
+        st.current = Some(t.id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (me, c, title) = (self.clone(), cancel.clone(), t.title.clone());
+        if let Some(old) = st.job.take() {
+            let _ = old.handle.join();
+        }
+        let handle = std::thread::Builder::new()
+            .name("skynet-instant".into())
+            .spawn(move || planner::run_instant(me, t.id, title, intent, decider, c))
+            .map_err(|e| e.to_string())?;
+        st.job = Some(Job { handle, cancel });
+        Ok(())
+    }
+
+    /// `answer.insert`: one `type` line into the focused field, through the
+    /// gate and the current mode, as the session's job.
+    fn insert_answer(self: &Arc<Self>, text: &str) -> Result<(), EventError> {
+        let text = crate::prompt::insert_text(text);
+        if text.is_empty() || text.chars().count() > skynet_lines::commands::MAX_TYPE_CHARS {
+            return Err("invalid answer".into());
+        }
+        let mut st = self.lock();
+        self.idle(&st)?;
+        st.validate_mode(&st.mode.clone())?;
+        if st.target_app.is_some()
+            && st.mode == "drive"
+            && st.client_state.get("frontmost_app").and_then(Value::as_str) != st.target_app.as_deref()
+        {
+            drop(st);
+            self.error("insert", "Private mode inserts only into the shared app; switch to it first");
+            return Ok(());
+        }
+        let decider = crate::decider::get_decider(&self.cfg.decider, &self.cfg)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (me, c) = (self.clone(), cancel.clone());
+        if let Some(old) = st.job.take() {
+            let _ = old.handle.join();
+        }
+        let line = format!("type {}", skynet_lines::commands::quote(&text));
+        let handle = std::thread::Builder::new()
+            .name("skynet-insert".into())
+            .spawn(move || planner::run_insert(me, line, decider, c))
+            .map_err(|e| e.to_string())?;
+        st.job = Some(Job { handle, cancel });
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ push to talk
+
+    /// One PCM16 24 kHz chunk of a push-to-talk recording.
+    fn push_audio(&self, payload: &[u8]) -> Result<(), EventError> {
+        let mut st = self.lock();
+        if payload.len() % 2 == 1 {
+            drop_audio(&mut st);
+            return Err("invalid PCM16".into());
+        }
+        if st.audio_overflow {
+            return Ok(()); // past the cap: dropped until input.audio.end, which says so
+        }
+        if st.audio.len() + payload.len() > TALK_RATE as usize * 2 * MAX_TALK_S {
+            // Not an invalid event: the user just talked long. Nothing of it is sent.
+            drop_audio(&mut st);
+            st.audio_overflow = true;
+            return Ok(());
+        }
+        st.audio.extend_from_slice(payload);
+        if st.early.is_none()
+            && crate::audio::early_enabled(&self.cfg.stt_early, crate::stt::voice_stays_local(&self.cfg))
+            && let Ok(stt) = crate::stt::make_stt(&self.cfg.stt, &self.cfg)
+        {
+            st.early = Some(crate::audio::EarlyTranscriber::new(std::sync::Arc::from(stt), TALK_RATE));
+        }
+        let State { early, audio, .. } = &mut *st;
+        if let Some(e) = early {
+            e.feed(payload, || audio.clone());
+        }
+        Ok(())
+    }
+
+    /// `input.audio.end`: transcribe the recording on a thread, then start it.
+    fn audio_end(self: &Arc<Self>) {
+        let mut st = self.lock();
+        if st.audio_overflow {
+            st.audio_overflow = false;
+            drop_audio(&mut st);
+            drop(st);
+            self.error(
+                "audio",
+                &format!(
+                    "That push to talk ran past {MAX_TALK_S} s, the most SkyNet transcribes at a time. Nothing was \
+                     sent. Say it in shorter parts, or type it."
+                ),
+            );
+            return;
+        }
+        if st.transcription.as_ref().is_some_and(|t| !t.is_finished()) {
+            drop_audio(&mut st); // never prepend it to the next utterance
+            drop(st);
+            self.error("audio_busy", "Still transcribing, try again");
+            return;
+        }
+        if st.audio.is_empty() {
+            drop(st);
+            self.error("audio_empty", "No audio: hold the talk keys");
+            return;
+        }
+        let pcm = std::mem::take(&mut st.audio);
+        let early = st.early.take();
+        let generation = st.audio_gen;
+        let me = self.clone();
+        st.transcription = std::thread::Builder::new()
+            .name("skynet-listen".into())
+            .spawn(move || me.listen(pcm, early, generation))
+            .ok();
+    }
+
+    /// Transcribe and act on one recording (`Session.listen`).
+    fn listen(self: &Arc<Self>, pcm: Vec<u8>, early: Option<crate::audio::EarlyTranscriber>, generation: u64) {
+        use crate::stt::SttError;
+        let spec = self.cfg.stt.clone();
+        let text = match early.and_then(|mut e| e.take()) {
+            Some(t) => Ok(t),
+            None if !crate::audio::heard_speech(&pcm, TALK_RATE) => Ok(String::new()),
+            None => crate::stt::make_stt(&spec, &self.cfg)
+                .map_err(SttError::Other)
+                .and_then(|stt| stt.transcribe(&pcm, TALK_RATE)),
+        };
+        if self.lock().audio_gen != generation {
+            return; // stopped meanwhile
+        }
+        let text = match text {
+            Ok(t) => crate::audio::clean_transcript(&t),
+            Err(SttError::MissingKey { vendor_label, .. }) => {
+                return self.error(
+                    "audio",
+                    &format!(
+                        "No key for {vendor_label} speech to text. Add it in Settings > Models, or pick a speech \
+                         model on this Mac in Settings > Voice. You can still type."
+                    ),
+                );
+            }
+            Err(SttError::TooLong { vendor_label, seconds, limit_s }) => {
+                return self.error(
+                    "audio",
+                    &format!(
+                        "That was {} s of speech; {vendor_label} transcribes at most {limit_s:.0} s at a time. \
+                         Nothing was sent. Say it in shorter parts, or type it.",
+                        seconds.ceil()
+                    ),
+                );
+            }
+            Err(SttError::Local(m)) => return self.error("audio", &m),
+            Err(e) => {
+                self.lock().last_error = Some(e.to_string().chars().take(300).collect());
+                return self.error("audio", &crate::stt::transcription_error(&spec, &e));
+            }
+        };
+        if text.is_empty() {
+            return self.error("audio", "No speech heard");
+        }
+        if crate::audio::is_stop(&text) {
+            // "stop", "arrête", "توقف" ...: stop like Esc twice, even while a task runs.
+            self.stop(true);
+            return;
+        }
+        match self.start(&text, true) {
+            Ok(()) => {}
+            Err(EventError::MissingKey(m)) => self.error("missing_key", &m),
+            Err(_) => self.error("audio", "Speech recognized. Task did not start."),
+        }
+    }
+
+    /// Stop the running task (Esc twice, a stop, a nack): cancel its job
+    /// and the Live tools (all but the one calling), mark it stopped, and
+    /// say Paused.
+    pub fn stop(&self, notify: bool) {
+        let (job, live) = {
+            let mut st = self.lock();
+            st.stopping = true;
+            drop_audio(&mut st);
+            st.audio_overflow = false;
+            st.audio_gen += 1;
+            st.fresh_after = Some(self.now());
+            (st.job.take(), st.live.clone())
+        };
+        // Cancel all before waiting, so nothing sends another command while
+        // the others let go of the turn.
+        let tools = live.map(|l| l.cancel_tools()).unwrap_or_default();
+        if let Some(job) = &job {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.notify();
+        if let Some(job) = job {
+            let _ = job.handle.join();
+        }
+        for t in tools {
+            let _ = t.join();
+        }
+        {
+            let mut st = self.lock();
+            if let Some(cur) = st.current.take() {
+                st.stopped.insert(cur);
+                st.tasks.done(cur);
+            }
+            st.stopping = false;
+        }
+        if notify {
+            self.label("Paused");
+            self.publish_tasks();
+        }
+    }
+
+    pub fn close(&self) {
+        self.stop(false);
+        self.live_stop(false, false);
+    }
+
+    // ------------------------------------------------------------ control (MCP)
+
+    /// One control operation (`Session.call`): observe, tasks, task_status,
+    /// set_mode, stop, run_task, act, decide. Err is the message the caller sees.
+    pub fn call(self: &Arc<Self>, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        let text = |e: EventError| event_error_text(&e);
+        let str_arg = |k: &str| -> Result<Option<String>, String> {
+            match args.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(format!("invalid {k}")),
+            }
+        };
+        match op {
+            "observe" => {
+                let f = self.wait_first(None).ok().flatten().ok_or("no screen frame")?;
+                let (label, mode) = {
+                    let st = self.lock();
+                    (st.status.clone(), st.mode.clone())
+                };
+                Ok(json!({"jpeg": crate::http::base64(&f.jpeg), "seq": f.seq, "label": label, "mode": mode,
+                          "tasks": self.call("tasks", &Map::new())?}))
+            }
+            "tasks" => {
+                let st = self.lock();
+                Ok(Value::Array(st.tasks.list().iter().filter_map(|t| st.describe(t.id)).collect()))
+            }
+            "task_status" => {
+                let id = args.get("id").and_then(Value::as_i64).ok_or("invalid id")?;
+                // Ids are unique per brain: an unknown one is from an earlier
+                // app session (or none at all), never another task.
+                self.describe(id).ok_or_else(|| "unknown task: not started in this app session".to_string())
+            }
+            "set_mode" => {
+                let mode = str_arg("mode")?.ok_or("invalid mode")?;
+                let mut st = self.lock();
+                self.idle(&st).map_err(text)?;
+                st.validate_mode(&mode).map_err(text)?;
+                st.mode = mode.clone();
+                Ok(json!({ "mode": mode }))
+            }
+            "stop" => {
+                self.stop(true);
+                Ok(json!({"stopped": true}))
+            }
+            "run_task" => {
+                let task = str_arg("text")?.ok_or("invalid text")?;
+                // The caller names where frames go only within what the user
+                // configured: anything else is refused, never swapped.
+                let provider = match str_arg("provider")? {
+                    Some(p) => Some(crate::egress::check(crate::egress::Kind::Provider, &p, &self.cfg)?),
+                    None => None,
+                };
+                let decider = match str_arg("decider")? {
+                    Some(d) => Some(crate::egress::check(crate::egress::Kind::Decider, &d, &self.cfg)?),
+                    None => None,
+                };
+                let mode = str_arg("mode")?;
+                self.start_picked(&task, mode.as_deref(), provider.as_deref(), decider.as_deref()).map_err(text)
+            }
+            "act" => {
+                let lines: Vec<String> = args
+                    .get("lines")
+                    .and_then(Value::as_array)
+                    .ok_or("invalid lines")?
+                    .iter()
+                    .map(|l| l.as_str().map(str::to_string).ok_or("invalid lines"))
+                    .collect::<Result<_, _>>()?;
+                self.control_act(lines).map(|out| json!(out))
+            }
+            "decide" => {
+                let qs = args.get("questions").and_then(Value::as_array).ok_or("invalid questions")?;
+                let questions = qs.iter().map(crate::decider::Question::from_json).collect::<Result<Vec<_>, _>>()?;
+                let images: Vec<crate::provider::Image> = self
+                    .lock()
+                    .ring
+                    .latest(1)
+                    .iter()
+                    .map(|f| crate::provider::Image { jpeg: f.jpeg.clone(), width: f.width, height: f.height })
+                    .collect();
+                // The newest frame goes to the decider's model: Thinking
+                // meanwhile, not idle. A running task keeps its own label.
+                let before = self.lock().status.clone();
+                let thinking = before == "Listening";
+                if thinking {
+                    self.label("Thinking");
+                }
+                let answers = crate::decider::get_decider(&self.cfg.decider, &self.cfg)
+                    .and_then(|mut d| d.decide(&questions, "", &images, None).map_err(|e| e.to_string()));
+                if thinking && self.lock().status == "Thinking" {
+                    self.label(&before);
+                }
+                Ok(Value::Array(answers?.iter().zip(&questions).map(|(a, q)| a.to_json(q.kind)).collect()))
+            }
+            _ => Err("unknown operation".into()),
+        }
+    }
+
+    /// Control `act`: the lines through the gate as the session's job, so a
+    /// stop cancels them; the caller waits for the results.
+    fn control_act(self: &Arc<Self>, lines: Vec<String>) -> Result<Vec<String>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut st = self.lock();
+            self.idle(&st).map_err(|e| event_error_text(&e))?;
+            st.validate_mode(&st.mode.clone()).map_err(|e| event_error_text(&e))?;
+            let decider = crate::decider::get_decider(&self.cfg.decider, &self.cfg)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (me, c) = (self.clone(), cancel.clone());
+            if let Some(old) = st.job.take() {
+                let _ = old.handle.join();
+            }
+            let handle = std::thread::Builder::new()
+                .name("skynet-act".into())
+                .spawn(move || {
+                    let r = (|| {
+                        me.fresh(Some(&c)).map_err(|_| "interrupted".to_string())?;
+                        let mut b = planner::Brain::new(me.clone(), None, decider, c.clone());
+                        let lock = b.acting().map_err(|e| e.message())?;
+                        let r = b.raw(&lines);
+                        drop(lock);
+                        r
+                    })();
+                    let r = if c.load(Ordering::SeqCst) { Err("interrupted".to_string()) } else { r };
+                    let _ = tx.send(r);
+                })
+                .map_err(|e| e.to_string())?;
+            st.job = Some(Job { handle, cancel });
+        }
+        let result = rx.recv().unwrap_or_else(|_| Err("interrupted".into()));
+        self.label("Listening");
+        result
+    }
+
+    // ------------------------------------------------------------ live mode
+
+    /// Is `agent` this session's Live agent?
+    pub fn live_is(&self, agent: &Arc<crate::live::LiveAgent>) -> bool {
+        self.lock().live.as_ref().is_some_and(|a| Arc::ptr_eq(a, agent))
+    }
+
+    /// `live.start`: connect the realtime model. Err (already reported to
+    /// the client in a live.state) says why it did not start.
+    pub fn live_start(self: &Arc<Self>, provider: Option<String>, speak: bool) -> Result<(), String> {
+        use crate::redact::redact;
+        if self.lock().live.is_some() {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let mut spec = cfg.live_provider.clone();
+        if let Some(p) = provider.filter(|p| !p.is_empty()) {
+            // Without an owner token every client is checked: it picks only
+            // what the brain's config allows (or a local backend).
+            match crate::egress::check(crate::egress::Kind::LiveProvider, &p, cfg) {
+                Ok(s) => spec = s,
+                Err(e) => {
+                    eprintln!("skynet-brain: refused live.start: {e}");
+                    let name = redact(&cut(&p, 256), &[]);
+                    self.emit(ev::LIVE_STATE, json!({"on": false, "provider": name, "error": e}));
+                    return Err(e);
+                }
+            }
+        }
+        if crate::stt::voice_stays_local(cfg) && crate::config::split_spec(&spec).0 != "fake" {
+            // Live streams the microphone to its model: "voice stays on this
+            // computer" rules that out.
+            self.emit(
+                ev::LIVE_STATE,
+                json!({"on": false, "provider": spec,
+                       "error": "Voice stays on this Mac is on: Live mode would stream your voice to its model"}),
+            );
+            return Err("live mode is off while voice stays on this Mac".into());
+        }
+        let fail = |name: &str, kind: &str, e: String| -> String {
+            let reason: String = redact(&format!("{kind}: {e}"), &[])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect();
+            eprintln!("Live startup failed: {reason}");
+            self.emit(ev::LIVE_STATE, json!({"on": false, "provider": redact(name, &[]), "error": reason}));
+            reason
+        };
+        let backend = match crate::live_backends::make_backend(&spec, cfg, cfg.live_silence_ms) {
+            Ok(b) => b,
+            Err(e) => {
+                let kind = if e.starts_with("unknown live provider") { "ValueError" } else { "ProviderError" };
+                return Err(fail(&spec, kind, e));
+            }
+        };
+        let started = (|| -> Result<Arc<crate::live::LiveAgent>, String> {
+            let grounder = (!cfg.grounder.is_empty())
+                .then(|| crate::live_resolve::Grounder::new(&cfg.grounder, cfg).ok())
+                .flatten()
+                .map(Mutex::new);
+            let (ax, elements) = {
+                let st = self.lock();
+                (st.capabilities.contains("ax.query"), st.target_app.is_some())
+            };
+            let resolver = crate::live_resolve::Resolver {
+                s: self.clone(),
+                ax,
+                elements,
+                grounder,
+                chooser: Some(Mutex::new(crate::decider::get_decider(&cfg.decider, cfg)?)),
+                max_choices: 40,
+                stats: Mutex::new(Default::default()),
+            };
+            let decider = crate::decider::get_decider(&cfg.decider, cfg)?;
+            let agent = Arc::new(crate::live::LiveAgent::new(self.clone(), backend.clone(), resolver, decider, speak));
+            agent.start()?;
+            Ok(agent)
+        })();
+        let agent = match started {
+            Ok(a) => a,
+            Err(e) => {
+                backend.close();
+                return Err(fail(&backend.name(), "ProviderError", e));
+            }
+        };
+        {
+            let mut st = self.lock();
+            st.live = Some(agent);
+            drop_audio(&mut st);
+            st.audio_overflow = false;
+        }
+        self.emit(
+            ev::LIVE_STATE,
+            json!({"on": true, "provider": backend.name(), "fps": backend.max_fps(), "audio_rate": TALK_RATE}),
+        );
+        // Listening tells clients to drop pending commands and release held input.
+        if !self.lock().turn_busy() {
+            self.label("Listening");
+        }
+        Ok(())
+    }
+
+    /// End Live mode. `disconnected`: the provider closed it.
+    pub fn live_stop(&self, notify: bool, disconnected: bool) {
+        let Some(agent) = self.lock().live.take() else { return };
+        agent.close();
+        // A replacement may have started while the old backend was closing.
+        if notify && self.lock().live.is_none() {
+            let mut data = json!({"on": false, "provider": agent.backend.name()});
+            if disconnected {
+                data["error"] = json!("live session closed");
+            }
+            self.emit(ev::LIVE_STATE, data);
+        }
+    }
+
+    /// Take the one acting turn for a Live batch. Some (not taking it again)
+    /// when this thread already holds it; None while anything else holds it.
+    pub fn live_turn(&self) -> Option<LiveTurn<'_>> {
+        let me = std::thread::current().id();
+        let mut st = self.lock();
+        if st.live_turn == Some(me) {
+            return Some(LiveTurn { s: self, took: false });
+        }
+        if st.turn_busy() {
+            return None;
+        }
+        st.live_turn = Some(me);
+        Some(LiveTurn { s: self, took: true })
+    }
+
+    /// Live `act` / `draw`: the lines through the safety gate and the
+    /// current mode, like an Insert. Err is a tool error.
+    pub fn live_act(
+        self: &Arc<Self>,
+        lines: &[String],
+        cancel: &Arc<AtomicBool>,
+        scripted: bool,
+    ) -> Result<Vec<String>, String> {
+        let Some(_turn) = self.live_turn() else {
+            return Ok(vec![BUSY.into()]);
+        };
+        {
+            let st = self.lock();
+            st.validate_mode(&st.mode).map_err(|e| format!("ValueError: {}", event_error_text(&e)))?;
+            if scripted && !st.scripted_ok(&st.mode) {
+                return Ok(vec![format!("denied: {DRY_RUN_ONLY}")]);
+            }
+        }
+        let result = (|| {
+            self.fresh(Some(cancel)).map_err(|_| "stopped".to_string())?;
+            let decider = crate::decider::get_decider(&self.cfg.decider, &self.cfg)?;
+            let mut b = planner::Brain::new(self.clone(), None, decider, cancel.clone());
+            let lock = b.acting().map_err(|e| format!("AgentActing: {}", e.message()))?;
+            let r = b.raw(lines).map_err(|e| format!("ValueError: {e}"));
+            drop(lock);
+            r
+        })();
+        self.label("Listening");
+        result
+    }
+
+    /// The actionable elements of the target app (only that app when one is
+    /// set), in frame pixels. None: the client did not answer.
+    pub fn ax_query(&self, cancel: Option<&AtomicBool>) -> Option<Vec<Map<String, Value>>> {
+        let key = format!("ax_{}", ids::hex128());
+        let reply = self.request(&key, ev::AX_QUERY, json!({"query_id": key}), Duration::from_secs(2), cancel).ok()??;
+        Some(reply.get("elements")?.as_array()?.iter().filter_map(|e| e.as_object().cloned()).collect())
+    }
+
+}
+
+pub const HISTORY_TTL_S: f64 = 30.0 * 60.0;
+/// The longest push to talk transcribed (also DeepSeek's cap).
+pub const MAX_TALK_S: usize = 120;
+/// Push-to-talk audio: PCM16 mono at this rate.
+pub const TALK_RATE: u32 = 24_000;
+
+/// Discard the recording so far and its early transcription.
+fn drop_audio(st: &mut State) {
+    st.audio.clear();
+    if let Some(mut e) = st.early.take() {
+        e.cancel();
+    }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+
+fn incoming_kind(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+}
