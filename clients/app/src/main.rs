@@ -196,6 +196,11 @@ mod app {
         settings.set_decider("local".into());
         settings.set_key_status("Saved: Anthropic".into());
         settings.set_key_index(2);
+        let monitors: Vec<SharedString> = [skynet_app::monitors::FOLLOW, "Display 1 · 2560 × 1440 · 125 % · main", "DELL P2419H · 1920 × 1080 · 100 %"]
+            .iter()
+            .map(|m| (*m).into())
+            .collect();
+        settings.set_monitor_names(ModelRc::new(VecModel::from(monitors)));
         let disclosure_w = Disclosure::new().map_err(|e| e.to_string())?;
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
@@ -294,10 +299,12 @@ mod app {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
         let cfg = BrainConfig { exe: brain_exe(), env, log: paths::logs_dir().join("brain.log") };
         let port = sup.lock().unwrap_or_else(|e| e.into_inner()).ensure(&cfg)?;
+        let app = (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string());
         let target = Target {
             url: format!("ws://127.0.0.1:{port}/v1/session"),
             mode: mode_of(&s.mode),
-            app: (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string()),
+            display: skynet_app::monitors::rule(s, app.is_some()),
+            app,
             countdown_s: s.countdown_s as f64,
         };
         cmds.send(Cmd::Connect(target)).map_err(|_| "the session has ended".to_string())
@@ -462,11 +469,18 @@ mod app {
         // Settings.
         let key_names: Vec<SharedString> = KEYS.iter().map(|(label, _)| (*label).into()).collect();
         settings_win.set_key_names(ModelRc::new(VecModel::from(key_names)));
+        // The monitors the picker listed, so Save reads the same rows.
+        let listed: Rc<std::cell::RefCell<Vec<skynet_client_core::displays::Monitor>>> = Rc::default();
         let fill_settings = {
-            let (w, settings, keys) = (settings_win.as_weak(), settings.clone(), keys.clone());
+            let (w, settings, keys, listed) = (settings_win.as_weak(), settings.clone(), keys.clone(), listed.clone());
             move || {
                 let Some(w) = w.upgrade() else { return };
                 let s = settings.borrow();
+                *listed.borrow_mut() = skynet_windows::win::capture::monitors();
+                let picker = skynet_app::monitors::picker(&s, &listed.borrow());
+                let rows: Vec<SharedString> = picker.rows.into_iter().map(SharedString::from).collect();
+                w.set_monitor_names(ModelRc::new(VecModel::from(rows)));
+                w.set_monitor_index(picker.index as i32);
                 w.set_provider(s.provider.clone().into());
                 w.set_decider(s.decider.clone().into());
                 w.set_countdown(s.countdown_s as i32);
@@ -490,9 +504,11 @@ mod app {
         }
         {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
+            let listed = listed.clone();
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
+                *s = skynet_app::monitors::pick(s.clone(), &listed.borrow(), w.get_monitor_index().max(0) as usize);
                 s.provider = w.get_provider().trim().to_string();
                 s.decider = w.get_decider().trim().to_string();
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
