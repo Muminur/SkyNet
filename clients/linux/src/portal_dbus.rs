@@ -396,6 +396,8 @@ impl Capture for PortalCapture {
             width: canvas.width,
             height: canvas.height,
             owner,
+            // No change gate on Linux yet: every frame is sent.
+            grid: None,
         })
     }
 }
