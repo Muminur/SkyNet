@@ -83,6 +83,7 @@ impl Link {
 #[derive(Debug, Default)]
 pub struct Switch {
     on: bool,
+    resume: bool,
 }
 
 impl Switch {
@@ -95,14 +96,31 @@ impl Switch {
     pub fn flip(&mut self, on: bool) -> bool {
         let changed = self.on != on;
         self.on = on;
+        self.resume &= on;
         changed
+    }
+
+    /// The brain restarts with new settings: Live comes back once the new
+    /// session is up, if it was on.
+    pub fn restarting(&mut self) {
+        self.resume |= self.on;
+    }
+
+    /// True when this event is the new session after a restart and Live
+    /// should start again.
+    pub fn resumes(&mut self, e: &Event) -> bool {
+        matches!(e, Event::Connected { .. }) && std::mem::take(&mut self.resume)
     }
 
     /// A session event: true when Live just ended (close the microphone,
     /// show the switch off).
     pub fn on_event(&mut self, e: &Event) -> bool {
         match e {
-            Event::Live { on: false, .. } | Event::Stopped | Event::Disconnected(_) => std::mem::take(&mut self.on),
+            Event::Stopped => {
+                self.resume = false; // a stop means off, restart or not
+                std::mem::take(&mut self.on)
+            }
+            Event::Live { on: false, .. } | Event::Disconnected(_) => std::mem::take(&mut self.on),
             _ => false,
         }
     }
@@ -280,6 +298,24 @@ mod tests {
         l.ask(true);
         l.state(false, Some("closed".into()));
         assert!(l.drops_audio(), "after the brain ended it too");
+    }
+
+    #[test]
+    fn live_comes_back_after_a_restart() {
+        let connected = Event::Connected { brain: "skynet/0.2".into() };
+        let mut s = Switch::default();
+        s.restarting();
+        assert!(!s.resumes(&connected), "it was off");
+        s.flip(true);
+        s.restarting();
+        assert!(s.on_event(&Event::Live { on: false, error: None }), "the old session ends it");
+        assert!(!s.resumes(&Event::Disconnected("restarting".into())), "only the new session");
+        assert!(s.resumes(&connected));
+        assert!(!s.resumes(&connected), "once");
+        s.flip(true);
+        s.restarting();
+        s.on_event(&Event::Stopped);
+        assert!(!s.resumes(&connected), "Stop during the restart wins");
     }
 
     #[test]
