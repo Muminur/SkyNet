@@ -193,6 +193,20 @@ mod app {
             }
         }
 
+        /// The screen's scale (1.25 at 120 dpi). A window that was only just
+        /// shown can still report 1.0 for its own, so sizes use the larger.
+        pub fn screen_scale() -> f32 {
+            use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC};
+            // SAFETY: reads the screen DC's dpi and releases it.
+            let dpi = unsafe {
+                let dc = GetDC(None);
+                let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+                ReleaseDC(None, dc);
+                dpi
+            };
+            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+        }
+
         /// The primary screen without the taskbar, in physical pixels.
         pub fn work_area() -> (i32, i32, i32, i32) {
             let mut r = RECT::default();
@@ -215,7 +229,7 @@ mod app {
     /// The space a window may take on the primary screen, in logical pixels:
     /// the work area less a margin and a title bar.
     fn room(w: &slint::Window, framed: bool) -> (f32, f32) {
-        let sf = w.scale_factor();
+        let sf = w.scale_factor().max(system::screen_scale());
         let (left, top, right, bottom) = system::work_area();
         let title = if framed { 32.0 } else { 0.0 };
         ((right - left) as f32 / sf - 24.0, (bottom - top) as f32 / sf - 24.0 - title)
@@ -226,13 +240,16 @@ mod app {
     /// screen at 150 % still shows every window whole (they scroll inside).
     fn fit(w: &slint::Window, width: f32, height: f32) {
         let (rw, rh) = room(w, true);
-        w.set_size(slint::LogicalSize::new(width.min(rw), height.min(rh)));
-        let size = w.size();
+        let (lw, lh) = (width.min(rw), height.min(rh));
+        w.set_size(slint::LogicalSize::new(lw, lh));
+        // From the size asked for: the window's own may not have caught up.
+        let sf = w.scale_factor().max(system::screen_scale());
+        let (pw, ph) = ((lw * sf) as i32, (lh * sf) as i32);
         let (left, top, right, bottom) = system::work_area();
-        let caption = (32.0 * w.scale_factor()) as i32;
+        let caption = (32.0 * sf) as i32;
         w.set_position(slint::PhysicalPosition::new(
-            left + (right - left - size.width as i32) / 2,
-            (top + (bottom - top - size.height as i32 - caption) / 2).max(top),
+            left + (right - left - pw) / 2,
+            (top + (bottom - top - ph - caption) / 2).max(top),
         ));
     }
 
@@ -241,13 +258,15 @@ mod app {
         p.global::<Theme>().set_dark(dark);
         let _ = p.show();
         let (_, rh) = room(p.window(), false);
-        p.window().set_size(slint::LogicalSize::new(400.0, 560.0f32.min(rh).max(420.0)));
-        let size = p.window().size();
-        let margin = (12.0 * p.window().scale_factor()) as i32;
-        let (_, _, right, bottom) = system::work_area();
+        let (w, h) = (400.0f32, 560.0f32.min(rh).max(420.0));
+        p.window().set_size(slint::LogicalSize::new(w, h));
+        // From the size asked for: the window's own may not have caught up.
+        let sf = p.window().scale_factor().max(system::screen_scale());
+        let margin = (12.0 * sf) as i32;
+        let (_, top, right, bottom) = system::work_area();
         p.window().set_position(slint::PhysicalPosition::new(
-            right - size.width as i32 - margin,
-            bottom - size.height as i32 - margin,
+            right - (w * sf) as i32 - margin,
+            (bottom - (h * sf) as i32 - margin).max(top),
         ));
         system::to_front("SkyNet");
     }
@@ -258,13 +277,11 @@ mod app {
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
         let _ = w.show();
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
-        let size = w.window().size();
+        let sf = w.window().scale_factor().max(system::screen_scale());
+        let (pw, ph) = ((460.0 * sf) as i32, (56.0 * sf) as i32);
         let (left, _, right, bottom) = system::work_area();
-        let margin = (24.0 * w.window().scale_factor()) as i32;
-        w.window().set_position(slint::PhysicalPosition::new(
-            left + (right - left - size.width as i32) / 2,
-            bottom - size.height as i32 - margin,
-        ));
+        let margin = (24.0 * sf) as i32;
+        w.window().set_position(slint::PhysicalPosition::new(left + (right - left - pw) / 2, bottom - ph - margin));
     }
 
     /// Onboarding as `f` stands.
