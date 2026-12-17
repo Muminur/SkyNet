@@ -1,0 +1,758 @@
+//! The app's windows, in Slint: the popover, the confirm pill, the
+//! disclosure and Settings. One look across them (`Theme`), taken from the
+//! Mac app: the orange canopy accent, ink greys, rounded cards, a segmented
+//! mode switch and a countdown ring. Light and dark follow Windows.
+
+slint::slint! {
+    export global Theme {
+        in-out property <bool> dark;
+        out property <color> canopy: root.dark ? rgb(255,114,70) : rgb(255,98,51);
+        out property <color> canopy-hi: root.dark ? rgb(255,156,115) : rgb(255,143,97);
+        out property <color> canopy-deep: root.dark ? rgb(240,88,43) : rgb(227,74,28);
+        out property <color> canopy-soft: root.dark ? rgba(255,114,70,0.161) : rgba(255,98,51,0.122);
+        out property <color> hold: root.dark ? rgb(255,187,46) : rgb(242,166,0);
+        out property <color> landed: root.dark ? rgb(56,201,139) : rgb(31,169,113);
+        out property <color> cutaway: root.dark ? rgb(255,85,119) : rgb(227,54,90);
+        out property <color> sky: root.dark ? rgb(126,175,255) : rgb(94,155,255);
+        out property <color> ink: root.dark ? rgb(243,244,247) : rgb(21,23,28);
+        out property <color> ink2: root.dark ? rgb(164,169,181) : rgb(90,96,108);
+        out property <color> ink3: root.dark ? rgb(109,115,128) : rgb(140,145,156);
+        out property <color> hairline: root.dark ? rgba(255,255,255,0.090) : rgba(21,23,28,0.102);
+        out property <color> hairline-strong: root.dark ? rgba(255,255,255,0.161) : rgba(21,23,28,0.161);
+        out property <color> surface: root.dark ? rgb(29,31,38) : rgb(255,255,255);
+        out property <color> sunken: root.dark ? rgb(21,23,28) : rgb(242,243,245);
+        out property <color> raised: root.dark ? rgb(42,45,54) : rgb(255,255,255);
+        out property <color> hover: root.dark ? rgba(255,255,255,0.078) : rgba(21,23,28,0.059);
+        out property <string> font: "Segoe UI Variable Text";
+    }
+
+    export struct Row { title: string, state: string }
+
+    // The SkyNet drop: a tip at the top left, a round body at the bottom right.
+    component Logo inherits Rectangle {
+        width: 22px;
+        height: 22px;
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M 1 1 L 13.5 4.6 A 8.6 8.6 0 1 1 4.6 13.5 Z";
+            fill: @linear-gradient(135deg, rgb(255,143,97) 0%, rgb(255,98,51) 55%, rgb(227,74,28) 100%);
+        }
+        Rectangle {
+            x: parent.width * 0.28;
+            y: parent.height * 0.34;
+            width: parent.width * 0.2;
+            height: parent.height * 0.13;
+            border-radius: self.height / 2;
+            background: rgba(255,255,255,0.400);
+        }
+    }
+
+    component Button inherits Rectangle {
+        in property <string> text;
+        in property <bool> primary;
+        in property <bool> danger;
+        in property <bool> accent-text;
+        callback clicked;
+        height: 32px;
+        min-width: label.preferred-width + 28px;
+        border-radius: 8px;
+        background: root.primary
+            ? (ta.pressed ? Theme.canopy-deep : ta.has-hover ? Theme.canopy-hi : Theme.canopy)
+            : (ta.pressed ? Theme.hairline-strong : ta.has-hover ? Theme.hover : Theme.sunken);
+        animate background { duration: 120ms; }
+        label := Text {
+            text: root.text;
+            font-family: Theme.font;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.primary ? rgb(255,255,255) : root.danger ? Theme.cutaway : root.accent-text ? Theme.canopy : Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    component Field inherits Rectangle {
+        in property <string> placeholder;
+        in-out property <string> text;
+        in property <bool> secret;
+        in property <length> font-size: 13px;
+        callback accepted(string);
+        forward-focus: input;
+        height: 38px;
+        border-radius: 8px;
+        background: Theme.sunken;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.canopy : Theme.hairline;
+        animate border-color { duration: 150ms; }
+        placeholder-text := Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: root.placeholder;
+            visible: root.text == "";
+            color: Theme.ink3;
+            font-family: Theme.font;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text <=> root.text;
+            single-line: true;
+            color: Theme.ink;
+            font-family: Theme.font;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            input-type: root.secret ? InputType.password : InputType.text;
+            selection-background-color: Theme.canopy-soft;
+            accepted => { root.accepted(self.text); }
+        }
+    }
+
+    component Segmented inherits Rectangle {
+        in property <[string]> items;
+        in-out property <int> current;
+        callback changed(int);
+        property <length> seg: (self.width - 6px) / max(1, root.items.length);
+        height: 36px;
+        border-radius: 10px;
+        background: Theme.sunken;
+        Rectangle {
+            x: 3px + root.current * root.seg;
+            y: 3px;
+            width: root.seg;
+            height: parent.height - 6px;
+            border-radius: 8px;
+            background: Theme.raised;
+            drop-shadow-blur: 6px;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-color: Theme.dark ? rgba(0,0,0,0.400) : rgba(21,23,28,0.122);
+            animate x { duration: 220ms; easing: ease-out; }
+        }
+        for item[i] in root.items: TouchArea {
+            x: 3px + i * root.seg;
+            y: 0;
+            width: root.seg;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => {
+                root.current = i;
+                root.changed(i);
+            }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: item;
+                font-family: Theme.font;
+                font-size: 13px;
+                font-weight: i == root.current ? 650 : 500;
+                color: i == root.current ? Theme.ink : Theme.ink2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    component Toggle inherits Rectangle {
+        in property <string> text;
+        in-out property <bool> on;
+        min-height: 30px;
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+            Text {
+                text: root.text;
+                font-family: Theme.font;
+                font-size: 13px;
+                color: Theme.ink;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 40px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: root.on ? Theme.canopy : Theme.hairline-strong;
+                    animate background { duration: 150ms; }
+                    Rectangle {
+                        x: root.on ? 21px : 3px;
+                        y: 3px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: rgb(255,255,255);
+                        drop-shadow-blur: 2px;
+                        drop-shadow-color: rgba(0,0,0,0.200);
+                        animate x { duration: 160ms; easing: ease-out; }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.on = !root.on; }
+                    }
+                }
+            }
+        }
+    }
+
+    component Card inherits Rectangle {
+        border-radius: 10px;
+        background: Theme.dark ? rgba(255,255,255,0.039) : rgba(21,23,28,0.031);
+        border-width: 1px;
+        border-color: Theme.hairline;
+    }
+
+    component SectionTitle inherits Text {
+        font-family: Theme.font;
+        font-size: 11px;
+        font-weight: 650;
+        color: Theme.ink3;
+        letter-spacing: 0.4px;
+    }
+
+    // A task: its title, a state chip, and Stop while it runs.
+    component TaskCard inherits Card {
+        in property <string> title;
+        in property <string> state;
+        callback stop();
+        property <color> tint: root.state == "active" ? Theme.canopy
+            : root.state == "done" ? Theme.landed
+            : root.state == "stopped" ? Theme.ink3
+            : Theme.sky;
+        property <string> word: root.state == "active" ? "Working"
+            : root.state == "done" ? "Done"
+            : root.state == "stopped" ? "Stopped"
+            : root.state == "queued" ? "Queued" : root.state;
+        min-height: 52px;
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.tint;
+                }
+            }
+            Text {
+                text: root.title;
+                font-family: Theme.font;
+                font-size: 13px;
+                font-weight: root.state == "active" ? 650 : 500;
+                color: root.state == "stopped" ? Theme.ink2 : Theme.ink;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 22px;
+                    width: chip.preferred-width + 16px;
+                    border-radius: 11px;
+                    background: root.tint.with-alpha(0.14);
+                    chip := Text {
+                        text: root.word;
+                        font-family: Theme.font;
+                        font-size: 11px;
+                        font-weight: 650;
+                        color: root.tint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            if root.state == "active": Button {
+                text: "Stop";
+                danger: true;
+                height: 28px;
+                clicked => { root.stop(); }
+            }
+        }
+    }
+
+    export component Popover inherits Window {
+        title: "SkyNet";
+        width: 400px;
+        preferred-height: 560px;
+        min-height: 420px;
+        no-frame: true;
+        always-on-top: true;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in property <string> status: "Starting";
+        in property <string> message;
+        in property <[Row]> tasks;
+        in-out property <int> mode-index: 0;
+        in-out property <string> app-name;
+        callback ask(string);
+        callback stop();
+        callback mode-changed(int);
+        callback app-changed(string);
+        callback open-settings();
+        callback hide-me();
+        property <color> status-tint: root.status == "Offline" ? Theme.cutaway
+            : root.status == "Waiting for you" ? Theme.hold
+            : (root.status == "Thinking" || root.status == "Working" || root.status == "Acting") ? Theme.canopy
+            : (root.status == "Paused" || root.status == "Stopped" || root.status == "Starting") ? Theme.ink3
+            : Theme.landed;
+        Rectangle {
+            border-width: 1px;
+            border-color: Theme.hairline-strong;
+        }
+        FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape) {
+                    root.hide-me();
+                    return accept;
+                }
+                reject
+            }
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                // Header: the drop, the name, the state, Settings.
+                HorizontalLayout {
+                    spacing: 10px;
+                    Logo { }
+                    Text {
+                        text: "SkyNet";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: root.status-tint;
+                                animate background { duration: 200ms; }
+                            }
+                        }
+                        Text {
+                            text: root.status;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.ink2;
+                            vertical-alignment: center;
+                        }
+                    }
+                    gear := TouchArea {
+                        width: 28px;
+                        mouse-cursor: pointer;
+                        clicked => { root.open-settings(); }
+                        Rectangle {
+                            border-radius: 6px;
+                            background: gear.has-hover ? Theme.hover : transparent;
+                        }
+                        Text {
+                            text: "⚙";
+                            font-size: 16px;
+                            color: Theme.ink2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                ask-field := Field {
+                    height: 46px;
+                    font-size: 14px;
+                    placeholder: "Ask SkyNet to do something";
+                    accepted(text) => {
+                        root.ask(text);
+                        self.text = "";
+                    }
+                }
+                Segmented {
+                    items: ["Dry-run", "Background", "Guide"];
+                    current <=> root.mode-index;
+                    changed(i) => { root.mode-changed(i); }
+                }
+                Text {
+                    text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
+                        : root.mode-index == 1 ? "Works inside the app you pick. Your pointer stays put."
+                        : "Points and explains. You do the clicking.";
+                    font-size: 12px;
+                    color: Theme.ink2;
+                    wrap: word-wrap;
+                }
+                if root.mode-index == 1: Field {
+                    placeholder: "Which app? (e.g. Notepad), then Enter";
+                    text: root.app-name;
+                    accepted(t) => { root.app-changed(t); }
+                }
+                if root.message != "": Rectangle {
+                    border-radius: 8px;
+                    background: Theme.hold.with-alpha(0.12);
+                    min-height: msg.preferred-height + 16px;
+                    msg := Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text: root.message;
+                        font-size: 12px;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
+                if root.tasks.length == 0: Text {
+                    text: "Type a request above and press Enter. Dry-run is on, so nothing is clicked.";
+                    font-size: 12px;
+                    color: Theme.ink3;
+                    wrap: word-wrap;
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        for t in root.tasks: TaskCard {
+                            title: t.title;
+                            state: t.state;
+                            stop => { root.stop(); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Esc twice stops everything";
+                        font-size: 11px;
+                        color: Theme.ink3;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Stop";
+                        danger: true;
+                        clicked => { root.stop(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // The countdown ring: an arc for the time left.
+    component Ring inherits Rectangle {
+        in property <float> fraction;
+        in property <string> label;
+        width: 28px;
+        height: 28px;
+        property <float> f: max(0.001, min(0.999, root.fraction));
+        property <angle> sweep: root.f * 360deg;
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 28;
+            viewbox-height: 28;
+            stroke: Theme.hairline-strong;
+            stroke-width: 2.4px;
+            commands: "M 14 2.5 A 11.5 11.5 0 1 1 13.99 2.5";
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 28;
+            viewbox-height: 28;
+            stroke: Theme.hold;
+            stroke-width: 2.4px;
+            commands: "M 14 2.5 A 11.5 11.5 0 " + (root.f > 0.5 ? "1" : "0") + " 1 "
+                + (14 + 11.5 * sin(root.sweep)) + " " + (14 - 11.5 * cos(root.sweep));
+        }
+        Text {
+            text: root.label;
+            font-family: "Cascadia Mono";
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    export component ConfirmPill inherits Window {
+        title: "SkyNet asks";
+        preferred-width: 460px;
+        preferred-height: 56px;
+        no-frame: true;
+        always-on-top: true;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in property <string> summary;
+        in property <int> seconds;
+        in property <float> fraction: 1;
+        callback cancel();
+        callback now();
+        callback hover(bool);
+        Rectangle {
+            border-width: 1px;
+            border-color: Theme.hairline-strong;
+            border-radius: 0;
+        }
+        ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            changed has-hover => { root.hover(self.has-hover); }
+        }
+        HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Ring {
+                        fraction: root.fraction;
+                        label: root.seconds;
+                    }
+                }
+                Text {
+                    text: root.summary;
+                    font-size: 13px;
+                    font-weight: 650;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "in " + root.seconds + " s";
+                    font-size: 12px;
+                    color: Theme.ink2;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 1px; height: 20px; background: Theme.hairline-strong; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button { text: "Cancel"; clicked => { root.cancel(); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button { text: "Now"; accent-text: true; clicked => { root.now(); } }
+                }
+        }
+    }
+
+    export component Disclosure inherits Window {
+        title: "Welcome to SkyNet";
+        width: 560px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in property <string> heading;
+        in property <[string]> points;
+        callback accept();
+        callback quit();
+        VerticalLayout {
+            Rectangle {
+                height: 120px;
+                background: @linear-gradient(180deg, rgb(141,179,236) 0%, rgb(201,211,234) 40%, rgb(246,201,168) 75%, rgb(244,162,124) 100%);
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    alignment: end;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Logo { width: 28px; height: 28px; }
+                        Text {
+                            text: "SkyNet";
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: rgb(21,23,28);
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: "You talk. It clicks.";
+                        font-size: 13px;
+                        color: rgba(21,23,28,0.702);
+                    }
+                }
+            }
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: root.heading;
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+                for p[i] in root.points: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: start;
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 11px;
+                            background: Theme.canopy-soft;
+                            Text {
+                                text: i + 1;
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: Theme.canopy;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: p;
+                        font-size: 13px;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    padding-top: 8px;
+                    Button { text: "Quit"; clicked => { root.quit(); } }
+                    Button { text: "I understand, continue"; primary: true; clicked => { root.accept(); } }
+                }
+            }
+        }
+    }
+
+    export component SettingsWindow inherits Window {
+        title: "SkyNet Settings";
+        width: 520px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        in-out property <string> provider;
+        in-out property <string> decider;
+        in-out property <int> countdown: 3;
+        in-out property <bool> confirmations: true;
+        in-out property <bool> at-login;
+        in property <[string]> key-names;
+        in property <string> key-status;
+        in-out property <int> key-index: 0;
+        in-out property <string> key-value;
+        callback save();
+        callback save-key(int, string);
+        callback delete-key(int);
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 10px;
+                Logo { }
+                Text { text: "Settings"; font-size: 18px; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
+            }
+            SectionTitle { text: "MODEL"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Planner"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.provider; placeholder: "vendor:model, e.g. anthropic:claude-sonnet-5-5"; }
+                    Text { text: "Safety checker"; font-size: 12px; color: Theme.ink2; }
+                    Field { text <=> root.decider; placeholder: "local (no key) or a model"; }
+                }
+            }
+            SectionTitle { text: "API KEYS · STORED IN WINDOWS CREDENTIAL MANAGER"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Segmented {
+                        items: root.key-names;
+                        current <=> root.key-index;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            horizontal-stretch: 1;
+                            secret: true;
+                            text <=> root.key-value;
+                            placeholder: "Paste the key";
+                        }
+                        Button {
+                            text: "Save";
+                            primary: true;
+                            height: 38px;
+                            clicked => {
+                                root.save-key(root.key-index, root.key-value);
+                                root.key-value = "";
+                            }
+                        }
+                        Button { text: "Remove"; height: 38px; clicked => { root.delete-key(root.key-index); } }
+                    }
+                    Text { text: root.key-status; font-size: 12px; color: Theme.ink2; wrap: word-wrap; }
+                }
+            }
+            SectionTitle { text: "SAFETY"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Toggle { text: "Ask before sending, deleting, paying or entering credentials"; on <=> root.confirmations; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Countdown before the answer is no";
+                            font-size: 13px;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Button { text: "−"; width: 32px; clicked => { root.countdown = max(1, root.countdown - 1); } }
+                        Text {
+                            text: root.countdown + " s";
+                            font-family: "Cascadia Mono";
+                            font-size: 13px;
+                            color: Theme.ink;
+                            min-width: 36px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Button { text: "+"; width: 32px; clicked => { root.countdown = min(10, root.countdown + 1); } }
+                    }
+                }
+            }
+            SectionTitle { text: "STARTUP"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    Toggle { text: "Start SkyNet when I sign in to Windows"; on <=> root.at-login; }
+                }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Built with Slint";
+                    font-size: 11px;
+                    color: Theme.ink3;
+                    vertical-alignment: center;
+                }
+                Button { text: "Save settings"; primary: true; clicked => { root.save(); } }
+            }
+        }
+    }
+}
