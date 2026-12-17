@@ -1,0 +1,619 @@
+//! The overlay on Windows: the model's drawings and the companion, drawn
+//! with Direct2D into layered, click-through, topmost windows that never
+//! take focus. One window spans the virtual desktop for the drawings
+//! (redrawn on a change and while something fades or inks); a small one
+//! carries the companion beside the pointer. A thread of its own owns them.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use skynet_client_core::draw::{Companion, Overlay, Placed, Scene, Shape};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory,
+    ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG,
+    PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{Result as WinResult, w};
+use windows_numerics::Vector2;
+
+use crate::overlay_geom::{Flight, answer_spot, arrow_bend, arrow_head, ink_points, to_layer};
+
+enum Msg {
+    Update { scene: Scene, now: f64, companion: Companion, target: Option<(f64, f64)> },
+    Quit,
+}
+
+/// The overlay the session draws on (`Client::set_overlay`).
+pub struct WinOverlay {
+    tx: Sender<Msg>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WinOverlay {
+    pub fn start() -> Result<WinOverlay, String> {
+        let (tx, rx) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let thread = std::thread::Builder::new()
+            .name("skynet-overlay".into())
+            .spawn(move || match Painter::new() {
+                Ok(p) => {
+                    let _ = ready_tx.send(Ok(()));
+                    p.run(rx);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|_| "the overlay did not start".to_string())??;
+        Ok(WinOverlay { tx, thread: Some(thread) })
+    }
+}
+
+impl Overlay for WinOverlay {
+    fn update(&mut self, scene: &Scene, now: f64, companion: Companion, target: Option<(f64, f64)>) {
+        let _ = self.tx.send(Msg::Update { scene: scene.clone(), now, companion, target });
+    }
+}
+
+impl Drop for WinOverlay {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Draw `scene` offscreen, `w` x `h` pixels from screen point (x, y), as
+/// RGBA over a neutral backdrop (screenshots: nothing of the real screen).
+pub fn render_rgba(scene: &Scene, now: f64, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    let p = Painter::new().map_err(|e| e.to_string())?;
+    let mut layer = Layer::new(&p.factory, x, y, w, h).map_err(|e| e.to_string())?;
+    let (ox, oy) = (x as f64, y as f64);
+    // SAFETY: drawing into our own offscreen bitmap; nothing is shown.
+    unsafe {
+        let rt: &ID2D1RenderTarget = &layer.rt;
+        rt.BeginDraw();
+        rt.Clear(Some(&D2D1_COLOR_F { r: 0.93, g: 0.94, b: 0.96, a: 1.0 }));
+        for item in &scene.items {
+            draw_one(rt, &p.factory, &p.dwrite, &p.text, &p.bold, &p.round, item, now, ox, oy);
+        }
+        rt.EndDraw(None, None).map_err(|e| e.to_string())?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut info = info;
+        SelectObject(layer.dc, layer.old);
+        let lines = windows::Win32::Graphics::Gdi::GetDIBits(layer.dc, layer.bitmap, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        layer.old = SelectObject(layer.dc, layer.bitmap.into());
+        if lines == 0 {
+            return Err("no pixels".into());
+        }
+        for c in px.chunks_exact_mut(4) {
+            c.swap(0, 2);
+            c[3] = 255;
+        }
+        Ok(px)
+    }
+}
+
+/// A layered window with its own bitmap and Direct2D target.
+struct Layer {
+    hwnd: HWND,
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    rt: ID2D1DCRenderTarget,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    shown: bool,
+}
+
+impl Layer {
+    fn new(factory: &ID2D1Factory, x: i32, y: i32, w: i32, h: i32) -> WinResult<Layer> {
+        // SAFETY: creating our own window, DC and bitmap; all released in Drop.
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let class = w!("SkyNetOverlay");
+            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&wc); // a second registration fails harmlessly
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!("SkyNet overlay"),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(dc, bitmap.into());
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = factory.CreateDCRenderTarget(&props)?;
+            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            Ok(Layer { hwnd, dc, bitmap, old, rt, w, h, x, y, shown: false })
+        }
+    }
+
+    /// Paint with `f`, then put the bitmap on screen at (x, y).
+    fn paint(&mut self, x: i32, y: i32, f: impl FnOnce(&ID2D1RenderTarget)) {
+        // SAFETY: our own DC and window.
+        unsafe {
+            let rt: &ID2D1RenderTarget = &self.rt;
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            f(rt);
+            let _ = rt.EndDraw(None, None);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let pos = POINT { x, y };
+            let size = SIZE { cx: self.w, cy: self.h };
+            let src = POINT { x: 0, y: 0 };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&pos),
+                Some(&size),
+                Some(self.dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            if !self.shown {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.shown = true;
+            }
+            self.x = x;
+            self.y = y;
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.shown {
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.shown = false;
+        }
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        // SAFETY: releasing what `new` made.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    // SAFETY: the default handling for our plain popup windows.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// The virtual desktop, `[x, y, w, h]` in physical pixels.
+fn virtual_screen() -> [i32; 4] {
+    // SAFETY: plain metrics.
+    unsafe {
+        [
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        ]
+    }
+}
+
+fn rgba(c: [u8; 4], alpha: f64) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c[0] as f32 / 255.0, g: c[1] as f32 / 255.0, b: c[2] as f32 / 255.0, a: (c[3] as f64 / 255.0 * alpha) as f32 }
+}
+
+fn pt(x: f64, y: f64) -> Vector2 {
+    Vector2 { X: x as f32, Y: y as f32 }
+}
+
+struct Painter {
+    factory: ID2D1Factory,
+    text: IDWriteTextFormat,
+    bold: IDWriteTextFormat,
+    round: ID2D1StrokeStyle,
+    dwrite: IDWriteFactory,
+    drawings: Layer,
+    buddy: Layer,
+}
+
+impl Painter {
+    fn new() -> Result<Painter, String> {
+        let e = |e: windows::core::Error| e.to_string();
+        // SAFETY: factory creation and plain metrics.
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(e)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(e)?;
+            let format = |weight, size: f32| {
+                dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )
+            };
+            let text = format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0).map_err(e)?;
+            text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).map_err(e)?;
+            let bold = format(DWRITE_FONT_WEIGHT_BOLD, 13.0).map_err(e)?;
+            let round = factory
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .map_err(e)?;
+            let [vx, vy, vw, vh] = virtual_screen();
+            let drawings = Layer::new(&factory, vx, vy, vw, vh).map_err(e)?;
+            let buddy = Layer::new(&factory, 0, 0, 260, 48).map_err(e)?;
+            Ok(Painter { factory, text, bold, round, dwrite, drawings, buddy })
+        }
+    }
+
+    fn run(mut self, rx: Receiver<Msg>) {
+        let start = Instant::now();
+        let clock = || start.elapsed().as_secs_f64();
+        let (mut scene, mut offset) = (Scene::default(), 0.0);
+        let mut companion = Companion::Idle;
+        let mut flight = Flight::default();
+        let mut dirty = true;
+        loop {
+            // SAFETY: a standard message pump for this thread's windows.
+            unsafe {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(33)) {
+                Ok(Msg::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(Msg::Update { scene: s, now, companion: c, target }) => {
+                    scene = s;
+                    offset = now - clock(); // session clock = ours + offset
+                    companion = c;
+                    if let Some(t) = target {
+                        flight.go(t, clock());
+                    }
+                    dirty = true;
+                }
+                Err(_) => {}
+            }
+            let now = clock() + offset;
+            let animating = scene.items.iter().any(|p| !p.drawing.keep && now - p.born > 5.0)
+                || scene.items.iter().any(|p| matches!(p.drawing.shape, Shape::Pen { .. }) && now - p.born < 10.0);
+            if dirty || animating {
+                scene.prune(now);
+                self.paint_drawings(&scene, now);
+                dirty = false;
+            }
+            self.paint_buddy(companion, &mut flight, clock());
+        }
+    }
+
+    fn paint_drawings(&mut self, scene: &Scene, now: f64) {
+        if scene.items.is_empty() {
+            self.drawings.hide();
+            return;
+        }
+        // A monitor came, went or moved: the layer follows the virtual
+        // desktop, so drawings on any monitor (negative origins too) show.
+        let v = virtual_screen();
+        if [self.drawings.x, self.drawings.y, self.drawings.w, self.drawings.h] != v
+            && let Ok(layer) = Layer::new(&self.factory, v[0], v[1], v[2], v[3])
+        {
+            self.drawings = layer;
+        }
+        let (ox, oy) = (self.drawings.x as f64, self.drawings.y as f64);
+        let (x, y) = (self.drawings.x, self.drawings.y);
+        let (factory, dwrite, text, bold, round) = (&self.factory, &self.dwrite, &self.text, &self.bold, &self.round);
+        self.drawings.paint(x, y, |rt| {
+            for p in &scene.items {
+                draw_one(rt, factory, dwrite, text, bold, round, p, now, ox, oy);
+            }
+        });
+    }
+
+    fn paint_buddy(&mut self, companion: Companion, flight: &mut Flight, now: f64) {
+        if companion == Companion::Idle && !flight.flying() {
+            self.buddy.hide();
+            return;
+        }
+        let mut cur = POINT::default();
+        // SAFETY: reads the pointer position.
+        unsafe {
+            let _ = GetCursorPos(&mut cur);
+        }
+        let (bx, by) = flight.step((cur.x as f64, cur.y as f64), now);
+        let color = companion.color();
+        let word = companion.word();
+        let (text, dwrite) = (&self.bold, &self.dwrite);
+        self.buddy.paint(bx as i32 - 4, by as i32 - 4, |rt| unsafe {
+            // The drop: a tip at the top left, a round body.
+            let fill = rt.CreateSolidColorBrush(&rgba(color, 1.0), None);
+            if let Ok(fill) = fill {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: pt(17.0, 17.0), radiusX: 11.0, radiusY: 11.0 }, &fill);
+                if let Ok(path) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = path.Open()
+                {
+                    sink.BeginFigure(pt(4.0, 4.0), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(pt(19.0, 7.0));
+                    sink.AddLine(pt(7.0, 19.0));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    rt.FillGeometry(&path, &fill, None);
+                }
+                if !word.is_empty() {
+                    let wide: Vec<u16> = word.encode_utf16().collect();
+                    if let Ok(layout) = dwrite.CreateTextLayout(&wide, text, 200.0, 24.0) {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        let _ = layout.GetMetrics(&mut m);
+                        let bg = rt.CreateSolidColorBrush(&rgba([29, 31, 38, 230], 1.0), None);
+                        if let Ok(bg) = bg {
+                            let r = D2D_RECT_F { left: 32.0, top: 10.0, right: 32.0 + m.width + 20.0, bottom: 10.0 + m.height + 8.0 };
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &bg);
+                        }
+                        let white = rt.CreateSolidColorBrush(&rgba([255, 255, 255, 255], 1.0), None);
+                        if let Ok(white) = white {
+                            rt.DrawTextLayout(pt(42.0, 14.0), &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Text in a rounded box with an outline in the drawing's color.
+#[allow(clippy::too_many_arguments)]
+unsafe fn boxed_text(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    s: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    color: [u8; 4],
+    alpha: f64,
+) {
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    // SAFETY: the caller's render target is drawing.
+    unsafe {
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, format, max_w, 2000.0) else { return };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = layout.GetMetrics(&mut m);
+        let r = D2D_RECT_F { left: x, top: y, right: x + m.width + 20.0, bottom: y + m.height + 14.0 };
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 };
+        if let Ok(bg) = rt.CreateSolidColorBrush(&rgba([255, 255, 255, 240], alpha), None) {
+            rt.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Ok(edge) = rt.CreateSolidColorBrush(&rgba(color, alpha), None) {
+            rt.DrawRoundedRectangle(&rr, &edge, 1.5, None);
+        }
+        if let Ok(ink) = rt.CreateSolidColorBrush(&rgba([21, 23, 28, 255], alpha), None) {
+            rt.DrawTextLayout(pt(x as f64 + 10.0, y as f64 + 7.0), &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_one(
+    rt: &ID2D1RenderTarget,
+    factory: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    text: &IDWriteTextFormat,
+    bold: &IDWriteTextFormat,
+    round: &ID2D1StrokeStyle,
+    p: &Placed,
+    now: f64,
+    ox: f64,
+    oy: f64,
+) {
+    let d = &p.drawing;
+    let alpha = p.alpha(now);
+    let w = d.width as f32;
+    let q = |x: f64, y: f64| {
+        let (lx, ly) = to_layer(x, y, [ox as i32, oy as i32]);
+        pt(lx, ly)
+    };
+    // SAFETY: drawing between BeginDraw and EndDraw on our target.
+    unsafe {
+        let Ok(brush) = rt.CreateSolidColorBrush(&rgba(d.color, alpha), None) else { return };
+        let soft = rt.CreateSolidColorBrush(&rgba(d.color, alpha * 0.12), None).ok();
+        let path = |points: &[(f64, f64)], curve: Option<(f64, f64)>| -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+            let g = factory.CreatePathGeometry().ok()?;
+            let sink = g.Open().ok()?;
+            let (x0, y0) = *points.first()?;
+            sink.BeginFigure(q(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+            match curve {
+                Some((cx, cy)) if points.len() == 2 => {
+                    let (x1, y1) = points[1];
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: q(cx, cy), point2: q(cx, cy), point3: q(x1, y1) });
+                }
+                _ => {
+                    for (x, y) in &points[1..] {
+                        sink.AddLine(q(*x, *y));
+                    }
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close().ok()?;
+            Some(g)
+        };
+        let label_at = |x: f64, y: f64| {
+            if let Some(t) = &d.text {
+                boxed_text(rt, dwrite, text, t, (x - ox) as f32, (y - oy) as f32, 320.0, d.color, alpha);
+            }
+        };
+        match &d.shape {
+            Shape::Box { x, y, w: bw, h } => {
+                let r = D2D_RECT_F { left: (x - ox) as f32, top: (y - oy) as f32, right: (x - ox + bw) as f32, bottom: (y - oy + h) as f32 };
+                let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 };
+                if let Some(s) = &soft {
+                    rt.FillRoundedRectangle(&rr, s);
+                }
+                rt.DrawRoundedRectangle(&rr, &brush, w, Some(round));
+                label_at(*x, y + h + 6.0);
+            }
+            Shape::Ellipse { x, y, w: ew, h } => {
+                let e = D2D1_ELLIPSE { point: q(x + ew / 2.0, y + h / 2.0), radiusX: (*ew / 2.0) as f32, radiusY: (*h / 2.0) as f32 };
+                rt.DrawEllipse(&e, &brush, w, Some(round));
+                label_at(*x, y + h + 6.0);
+            }
+            Shape::Circle { x, y, r } => {
+                let e = D2D1_ELLIPSE { point: q(*x, *y), radiusX: *r as f32, radiusY: *r as f32 };
+                if let Some(s) = &soft {
+                    rt.FillEllipse(&e, s);
+                }
+                rt.DrawEllipse(&e, &brush, w, Some(round));
+                label_at(x - r, y + r + 6.0);
+            }
+            Shape::Line { x1, y1, x2, y2 } => rt.DrawLine(q(*x1, *y1), q(*x2, *y2), &brush, w, Some(round)),
+            Shape::Arrow { x1, y1, x2, y2, straight } => {
+                let curve = (!straight).then(|| arrow_bend(*x1, *y1, *x2, *y2));
+                if let Some(g) = path(&[(*x1, *y1), (*x2, *y2)], curve) {
+                    rt.DrawGeometry(&g, &brush, w, Some(round));
+                }
+                let (fx, fy) = curve.unwrap_or((*x1, *y1));
+                let [a, b] = arrow_head(fx, fy, *x2, *y2, 12.0 + d.width * 2.0);
+                rt.DrawLine(q(a.0, a.1), q(*x2, *y2), &brush, w, Some(round));
+                rt.DrawLine(q(b.0, b.1), q(*x2, *y2), &brush, w, Some(round));
+                label_at(*x1, *y1 - 34.0);
+            }
+            Shape::Stroke { points } => {
+                if let Some(g) = path(points, None) {
+                    rt.DrawGeometry(&g, &brush, w, Some(round));
+                }
+            }
+            Shape::Pen { x, y, moves, marker } => {
+                let pts = ink_points(*x, *y, moves, d.speed, now - p.born);
+                let (b, width) = if *marker {
+                    (rt.CreateSolidColorBrush(&rgba(d.color, alpha * 0.35), None).ok(), w * 4.0)
+                } else {
+                    (None, w)
+                };
+                if let Some(g) = path(&pts, None) {
+                    rt.DrawGeometry(&g, b.as_ref().unwrap_or(&brush), width, Some(round));
+                }
+            }
+            Shape::Step { k, x, y } => {
+                let e = D2D1_ELLIPSE { point: q(*x, *y), radiusX: 14.0, radiusY: 14.0 };
+                rt.FillEllipse(&e, &brush);
+                let wide: Vec<u16> = k.to_string().encode_utf16().collect();
+                if let (Ok(layout), Ok(white)) =
+                    (dwrite.CreateTextLayout(&wide, bold, 28.0, 28.0), rt.CreateSolidColorBrush(&rgba([255, 255, 255, 255], alpha), None))
+                {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                    rt.DrawTextLayout(q(x - m.width as f64 / 2.0, y - m.height as f64 / 2.0), &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                label_at(x + 20.0, y - 14.0);
+            }
+            Shape::Label { x, y } | Shape::Text { x, y } => label_at(*x, *y),
+            Shape::Card { x, y } => {
+                if let Some(t) = &d.text {
+                    boxed_text(rt, dwrite, text, t, (x - ox) as f32, (y - oy) as f32, 300.0, d.color, alpha);
+                }
+            }
+            Shape::Answer { at } => {
+                // Without a place: near the top right of the main screen
+                // (the primary monitor; its top left is (0, 0)).
+                let (x, y) = at.unwrap_or_else(|| {
+                    answer_spot([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)])
+                });
+                if let Some(t) = &d.text {
+                    boxed_text(rt, dwrite, text, t, (x - ox) as f32, (y - oy) as f32, 380.0, d.color, alpha);
+                }
+            }
+        }
+    }
+}
+

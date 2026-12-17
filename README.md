@@ -106,9 +106,10 @@ SkyNet is moving to **one native Rust codebase** on Windows: no Python runtime t
 | Windows client: Windows.Graphics.Capture, UI Automation, background messages, `SendInput`, low-level hooks | ✅ In the repo, preview ([`clients/windows`](clients/windows/README.md)) |
 | Linux client: X11 and Wayland | ✅ In the repo, preview ([`clients/linux`](clients/README.md)) |
 | Safety gate and command-line parser in Rust, checked case by case against the reference rules | ✅ In the repo ([`clients/brain`](clients/brain)) |
-| Full brain in Rust (`skynet-brain`): planner and providers, memory and routines, speech to text, Live mode, MCP server and CLI, checked against the Python brain | ✅ In the repo ([`clients/brain/server`](clients/brain/server/README.md)); on-device speech waits for its ONNX Runtime build |
-| Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 In progress |
-| Companion overlay and drawing, voice and Live in the app, Drive mode with consent | 🗓️ Planned |
+| Full brain in Rust (`skynet-brain`): planner and providers, memory and routines, speech to text, Live mode, MCP server and CLI, checked against the Python brain | ✅ In the repo ([`clients/brain/server`](clients/brain/server/README.md)) |
+| Native Windows tray app: popover, onboarding, settings, confirm prompt, launch at login | 🚧 Built and unit-tested ([`clients/app`](clients/app/README.md)); first runs on a real desktop next |
+| Companion overlay and drawing (`x-draw`, `draw.event`) | 🚧 Built on Windows ([`windows-overlay`](clients/windows/src/win/overlay.rs)) |
+| Voice and Live in the app, Drive mode with consent | 🗓️ Planned |
 | Signed installer | 🗓️ Planned |
 
 Why it feels fast, on every platform:
