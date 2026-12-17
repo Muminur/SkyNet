@@ -23081,5 +23081,602 @@
     "wss://x.example/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
    ]
   ]
+ },
+ "chatgpt": {
+  "tool_spec": {
+   "type": "function",
+   "name": "skynet_commands",
+   "description": "Hand SkyNet the next command lines to run on the user's Mac. Each string is one command in the SkyNet grammar from your instructions (for example: press cmd+t, click 412 230, type \"hello\", done \"summary\"). SkyNet checks every line with its safety gate before anything happens.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "lines": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 24,
+      "description": "Command lines, in order, one command per string."
+     }
+    },
+    "required": [
+     "lines"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "tool_preamble": "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\n",
+  "sign_in_hint": "Run `codex login` in Terminal and choose Sign in with ChatGPT.",
+  "install_hint": "SkyNet could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), run `codex login`, or set codex_bin / SKYNET_CODEX_BIN to its absolute path.",
+  "split_lines": [
+   [
+    {
+     "lines": [
+      "press cmd+t",
+      " ",
+      3,
+      "a\nb",
+      "  wait 10  "
+     ]
+    },
+    [
+     "press cmd+t",
+     "a",
+     "b",
+     "wait 10"
+    ]
+   ],
+   [
+    {
+     "lines": "done \"x\""
+    },
+    [
+     "done \"x\""
+    ]
+   ],
+   [
+    {
+     "nope": 1
+    },
+    []
+   ],
+   [
+    null,
+    []
+   ],
+   [
+    [
+     "click 1 2",
+     "\r\npress tab\r"
+    ],
+    [
+     "click 1 2",
+     "press tab"
+    ]
+   ],
+   [
+    "type \"x\"",
+    [
+     "type \"x\""
+    ]
+   ],
+   [
+    {
+     "lines": [
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1",
+      "wait 1"
+     ]
+    },
+    [
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1",
+     "wait 1"
+    ]
+   ],
+   [
+    {
+     "lines": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     ]
+    },
+    [
+     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+   ],
+   [
+    {
+     "lines": [
+      " say \"hi\"　",
+      "\u001cdone"
+     ]
+    },
+    [
+     "say \"hi\"",
+     "done"
+    ]
+   ],
+   [
+    {
+     "lines": [
+      null,
+      true,
+      [
+       "nested"
+      ]
+     ]
+    },
+    []
+   ]
+  ],
+  "build_input": [
+   {
+    "messages": [
+     [
+      "system",
+      "SYS"
+     ],
+     [
+      "user",
+      "do it"
+     ]
+    ],
+    "images": 0,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nSYS",
+     [
+      {
+       "type": "text",
+       "text": "do it",
+       "text_elements": []
+      }
+     ]
+    ]
+   },
+   {
+    "messages": [
+     [
+      "system",
+      "SYS"
+     ],
+     [
+      "user",
+      "do it"
+     ]
+    ],
+    "images": 1,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nSYS",
+     [
+      {
+       "type": "image",
+       "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+      },
+      {
+       "type": "text",
+       "text": "do it",
+       "text_elements": []
+      }
+     ]
+    ]
+   },
+   {
+    "messages": [
+     [
+      "system",
+      "SYS"
+     ]
+    ],
+    "images": 0,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nSYS",
+     [
+      {
+       "type": "text",
+       "text": "Look at the screen and choose the next commands.",
+       "text_elements": []
+      }
+     ]
+    ]
+   },
+   {
+    "messages": [
+     [
+      "system",
+      "SYS"
+     ]
+    ],
+    "images": 1,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nSYS",
+     [
+      {
+       "type": "image",
+       "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+      },
+      {
+       "type": "text",
+       "text": "Look at the screen and choose the next commands.",
+       "text_elements": []
+      }
+     ]
+    ]
+   },
+   {
+    "messages": [
+     [
+      "system",
+      "A"
+     ],
+     [
+      "system",
+      ""
+     ],
+     [
+      "system",
+      "B"
+     ],
+     [
+      "user",
+      "u1"
+     ],
+     [
+      "assistant",
+      "a1"
+     ],
+     [
+      "user",
+      ""
+     ]
+    ],
+    "images": 0,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nA\n\nB",
+     [
+      {
+       "type": "text",
+       "text": "[user]\nu1\n\n[assistant]\na1",
+       "text_elements": []
+      }
+     ]
+    ]
+   },
+   {
+    "messages": [
+     [
+      "system",
+      "A"
+     ],
+     [
+      "system",
+      ""
+     ],
+     [
+      "system",
+      "B"
+     ],
+     [
+      "user",
+      "u1"
+     ],
+     [
+      "assistant",
+      "a1"
+     ],
+     [
+      "user",
+      ""
+     ]
+    ],
+    "images": 1,
+    "out": [
+     "You are running inside SkyNet through the Codex CLI. You have exactly one tool, skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end your turn. Do not write the commands as chat text and do not use any other tool.\n\nA\n\nB",
+     [
+      {
+       "type": "image",
+       "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+      },
+      {
+       "type": "text",
+       "text": "[user]\nu1\n\n[assistant]\na1",
+       "text_elements": []
+      }
+     ]
+    ]
+   }
+  ],
+  "launch": [
+   {
+    "features": [
+     "shell_tool",
+     "unified_exec",
+     "apps",
+     "plugins",
+     "web_search_request",
+     "view_image",
+     "multi_agent",
+     "image_generation",
+     "fast_mode"
+    ],
+    "servers": [
+     "demo-server",
+     "already-off",
+     "plugin-server"
+    ],
+    "argv": [
+     "/x/codex",
+     "app-server",
+     "--disable",
+     "shell_tool",
+     "--disable",
+     "unified_exec",
+     "--disable",
+     "apps",
+     "--disable",
+     "plugins",
+     "--disable",
+     "image_generation",
+     "--disable",
+     "view_image",
+     "--disable",
+     "multi_agent",
+     "--disable",
+     "web_search_request",
+     "-c",
+     "web_search=\"disabled\"",
+     "-c",
+     "mcp_servers.demo-server.enabled=false",
+     "-c",
+     "mcp_servers.already-off.enabled=false"
+    ]
+   },
+   {
+    "features": [
+     "unified_exec",
+     "apps",
+     "plugins",
+     "web_search_request",
+     "view_image",
+     "multi_agent",
+     "image_generation",
+     "fast_mode"
+    ],
+    "servers": [
+     "demo-server"
+    ],
+    "error": "this Codex CLI cannot turn off shell_tool, so SkyNet will not run it. Update Codex (`codex --version`) and try again."
+   },
+   {
+    "features": [
+     "shell_tool"
+    ],
+    "servers": [
+     "my.server"
+    ],
+    "error": "cannot turn off the Codex MCP server 'my.server' for SkyNet; rename or disable it in ~/.codex/config.toml"
+   },
+   {
+    "features": [
+     "shell_tool",
+     "plugins"
+    ],
+    "servers": null,
+    "error": "could not list Codex MCP servers, so SkyNet cannot turn them off"
+   },
+   {
+    "features": [
+     "shell_tool",
+     "shell_tool",
+     "unified_exec",
+     "apps",
+     "plugins",
+     "browser_use",
+     "browser_use_external",
+     "computer_use",
+     "in_app_browser",
+     "image_generation",
+     "view_image",
+     "multi_agent",
+     "multi_agent_v2",
+     "memories",
+     "hooks",
+     "goals",
+     "sleep_tool",
+     "tool_suggest",
+     "web_search_request",
+     "web_search_cached",
+     "standalone_web_search",
+     "skill_mcp_dependency_install",
+     "request_permissions_tool"
+    ],
+    "servers": [],
+    "argv": [
+     "/x/codex",
+     "app-server",
+     "--disable",
+     "shell_tool",
+     "--disable",
+     "unified_exec",
+     "--disable",
+     "apps",
+     "--disable",
+     "plugins",
+     "--disable",
+     "browser_use",
+     "--disable",
+     "browser_use_external",
+     "--disable",
+     "computer_use",
+     "--disable",
+     "in_app_browser",
+     "--disable",
+     "image_generation",
+     "--disable",
+     "view_image",
+     "--disable",
+     "multi_agent",
+     "--disable",
+     "multi_agent_v2",
+     "--disable",
+     "memories",
+     "--disable",
+     "hooks",
+     "--disable",
+     "goals",
+     "--disable",
+     "sleep_tool",
+     "--disable",
+     "tool_suggest",
+     "--disable",
+     "web_search_request",
+     "--disable",
+     "web_search_cached",
+     "--disable",
+     "standalone_web_search",
+     "--disable",
+     "skill_mcp_dependency_install",
+     "--disable",
+     "request_permissions_tool",
+     "-c",
+     "web_search=\"disabled\""
+    ]
+   }
+  ],
+  "login_status": [
+   [
+    0,
+    "Logged in using ChatGPT",
+    "chatgpt"
+   ],
+   [
+    0,
+    "Logged in using an API key - sk-proj-***ABCDE",
+    "api-key"
+   ],
+   [
+    1,
+    "Not logged in",
+    "signed-out"
+   ],
+   [
+    0,
+    "something new",
+    "unknown"
+   ],
+   [
+    0,
+    "Not logged in",
+    "signed-out"
+   ],
+   [
+    1,
+    "Logged in using ChatGPT",
+    "signed-out"
+   ]
+  ],
+  "mcp_names": [
+   [
+    "",
+    0,
+    null
+   ],
+   [
+    "{}",
+    0,
+    null
+   ],
+   [
+    "{\"name\": \"x\"}",
+    0,
+    null
+   ],
+   [
+    "[{\"enabled\": true}]",
+    0,
+    null
+   ],
+   [
+    "[{\"name\": 3}]",
+    0,
+    null
+   ],
+   [
+    "[\"x\"]",
+    0,
+    null
+   ],
+   [
+    "[]",
+    2,
+    null
+   ],
+   [
+    "[]",
+    0,
+    []
+   ],
+   [
+    "[{\"name\": \"a\"}, {\"name\": \"b-c_1\"}]",
+    0,
+    [
+     "a",
+     "b-c_1"
+    ]
+   ],
+   [
+    "[{\"name\": \"\"}]",
+    0,
+    null
+   ]
+  ]
  }
 }

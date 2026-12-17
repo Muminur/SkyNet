@@ -670,5 +670,71 @@ try:
 except Exception as exc:  # websockets missing: skip the module's own import
     out["gemini_live"] = {"skipped": repr(exc)}
 
+# ChatGPT plan (providers/chatgpt.py): tool lines, turn input, the tool, and
+# the locked-down command line for a scripted `codex` (codex_stub.py's answers).
+from types import SimpleNamespace as _NS  # noqa: E402
+from skynet.providers import chatgpt as CG  # noqa: E402
+
+
+def _codex_run(features, servers):
+    def run(argv):
+        args = argv[1:]
+        disabled = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--disable"]
+        if args[-2:] == ["features", "list"]:
+            return _NS(returncode=0, stdout="".join(f"{f:<40} stable             true\n" for f in features), stderr="")
+        if args[-3:] == ["mcp", "list", "--json"]:
+            if servers is None:
+                return _NS(returncode=1, stdout="", stderr="config error")
+            names = [s for s in servers if not (s == "plugin-server" and "plugins" in disabled)]
+            return _NS(returncode=0, stdout=json.dumps([{"name": n, "enabled": True} for n in names]), stderr="")
+        return None
+    return run
+
+
+def _launch(features, servers):
+    try:
+        return {"argv": CG.launch_argv("/x/codex", _codex_run(features, servers))}
+    except Exception as exc:  # ProviderError
+        return {"error": str(exc)}
+
+
+_stub_features = ["shell_tool", "unified_exec", "apps", "plugins", "web_search_request", "view_image", "multi_agent",
+                  "image_generation", "fast_mode"]
+_split = [{"lines": ["press cmd+t", " ", 3, "a\nb", "  wait 10  "]}, {"lines": 'done "x"'}, {"nope": 1}, None,
+          ["click 1 2", "\r\npress tab\r"], "type \"x\"", {"lines": ["wait 1"] * 30}, {"lines": ["x" * 2100]},
+          {"lines": ["\u00a0say \"hi\"\u3000", "\x1cdone"]}, {"lines": [None, True, ["nested"]]}]
+out["chatgpt"] = {
+    "tool_spec": CG.TOOL_SPEC,
+    "tool_preamble": CG.TOOL_PREAMBLE,
+    "sign_in_hint": CG.SIGN_IN_HINT,
+    "install_hint": CG.INSTALL_HINT,
+    "split_lines": [[raw, CG.split_lines(raw)] for raw in _split],
+    "build_input": [
+        {"messages": [[x.role, x.content] for x in m], "images": len(images),
+         "out": list(CG.build_input(m, images))}
+        for m in (msgs, [Message("system", "SYS")], [Message("system", "A"), Message("system", ""),
+                  Message("system", "B"), Message("user", "u1"), Message("assistant", "a1"), Message("user", "")])
+        for images in ([], [img])
+    ],
+    "launch": [
+        {"features": f, "servers": sv, **_launch(f, sv)}
+        for f, sv in [
+            (_stub_features, ["demo-server", "already-off", "plugin-server"]),
+            (_stub_features[1:], ["demo-server"]),
+            (["shell_tool"], ["my.server"]),
+            (["shell_tool", "plugins"], None),
+            (["shell_tool"] + list(CG.DISABLE_FEATURES), []),
+        ]
+    ],
+    "login_status": [[rc, text, CG.login_status("/x/codex", lambda argv, rc=rc, text=text: _NS(
+        returncode=rc, stdout=text, stderr=""))] for rc, text in [
+        (0, "Logged in using ChatGPT"), (0, "Logged in using an API key - sk-proj-***ABCDE"), (1, "Not logged in"),
+        (0, "something new"), (0, "Not logged in"), (1, "Logged in using ChatGPT")]],
+    "mcp_names": [[stdout, rc, CG.mcp_server_names("/x/codex", lambda argv, so=stdout, rc=rc: _NS(
+        returncode=rc, stdout=so, stderr=""))] for stdout, rc in [
+        ("", 0), ("{}", 0), ('{"name": "x"}', 0), ('[{"enabled": true}]', 0), ('[{"name": 3}]', 0), ('["x"]', 0),
+        ("[]", 2), ("[]", 0), ('[{"name": "a"}, {"name": "b-c_1"}]', 0), ('[{"name": ""}]', 0)]],
+}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")

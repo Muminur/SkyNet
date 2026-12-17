@@ -1,0 +1,1354 @@
+//! ChatGPT plan provider (`providers/chatgpt.py`): plans through the user's
+//! own Codex CLI, in app-server mode over stdio (JSON-RPC, one JSON object
+//! per line). People with a ChatGPT plan can run SkyNet without an API key.
+//!
+//! As in Python:
+//!
+//! - `codex` is looked for in the usual install folders, then absolute PATH
+//!   folders (never empty, relative or current-folder entries), or taken from
+//!   an absolute `codex_bin` / SKYNET_CODEX_BIN. The file and its folder must
+//!   be owned by root or the user and not writable by others. It is never
+//!   installed or downloaded, and every Codex command runs with that one path,
+//!   a trimmed environment (no API keys) and the home or an empty folder as
+//!   its working folder. Trust rests on POSIX owners and mode bits: on Windows
+//!   no Codex is trusted yet (`ownership_issue`), exactly like the Python
+//!   brain.
+//! - The user's Codex credentials are never read; sign-in state comes from
+//!   the protocol's `account/read` or from `codex login status`, whose output
+//!   is classified and never printed.
+//! - Codex runs locked down: its tools are disabled on the command line,
+//!   every configured MCP server is turned off (and the running app-server
+//!   must report none on), the sandbox is read-only, approvals are never
+//!   granted, threads are ephemeral and the working folder is empty. The
+//!   model gets exactly one tool, `skynet_commands`, whose lines go through
+//!   the same parser, gate and mode as every other provider's text. Any other
+//!   tool stops the step (fail closed).
+//!
+//! One app-server process is shared per command line (Python: per event loop
+//! and command line). A stream that ends early (stopped, an error) interrupts
+//! the Codex turn, fire and forget.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::config::Config;
+use crate::provider::{Delta, Image, Message, Provider, Request, Stream};
+use crate::redact::redact;
+
+pub const TOOL_NAME: &str = "skynet_commands";
+pub const MAX_LINES_PER_CALL: usize = 24;
+pub const MAX_LINE_CHARS: usize = 2000;
+
+pub const TOOL_DESCRIPTION: &str = "Hand SkyNet the next command lines to run on the user's Mac. Each string is one \
+     command in the SkyNet grammar from your instructions (for example: press cmd+t, click 412 230, type \"hello\", \
+     done \"summary\"). SkyNet checks every line with its safety gate before anything happens.";
+
+/// `TOOL_SPEC`: the one dynamic tool a SkyNet thread has.
+pub fn tool_spec() -> Value {
+    json!({
+        "type": "function",
+        "name": TOOL_NAME,
+        "description": TOOL_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_LINES_PER_CALL,
+                    "description": "Command lines, in order, one command per string.",
+                }
+            },
+            "required": ["lines"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+pub const TOOL_PREAMBLE: &str = "You are running inside SkyNet through the Codex CLI. You have exactly one tool, \
+     skynet_commands. Deliver this turn's command lines by calling skynet_commands once with all of them, then end \
+     your turn. Do not write the commands as chat text and do not use any other tool.\n\n";
+
+/// Codex features turned off for the SkyNet process, when this Codex version
+/// has them (an unknown `--disable` name makes Codex refuse to start).
+pub const DISABLE_FEATURES: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "image_generation",
+    "view_image",
+    "multi_agent",
+    "multi_agent_v2",
+    "memories",
+    "hooks",
+    "goals",
+    "sleep_tool",
+    "tool_suggest",
+    "web_search_request",
+    "web_search_cached",
+    "standalone_web_search",
+    "skill_mcp_dependency_install",
+    "request_permissions_tool",
+];
+/// Fail closed: refuse to run a Codex that cannot turn these off.
+pub const REQUIRED_DISABLED: &[&str] = &["shell_tool"];
+/// Thread items a SkyNet turn may contain. Anything else means Codex used a
+/// tool it should not have: the turn is interrupted and the step fails.
+pub const ALLOWED_ITEMS: &[&str] =
+    &["userMessage", "agentMessage", "reasoning", "plan", "dynamicToolCall", "contextCompaction"];
+const V1_APPROVALS: &[&str] = &["execCommandApproval", "applyPatchApproval"];
+const V2_APPROVALS: &[&str] = &["item/commandExecution/requestApproval", "item/fileChange/requestApproval"];
+
+pub const SIGN_IN_HINT: &str = "Run `codex login` in Terminal and choose Sign in with ChatGPT.";
+pub const INSTALL_HINT: &str = "SkyNet could not find a trusted Codex CLI. Install it yourself (see \
+     developers.openai.com/codex), run `codex login`, or set codex_bin / SKYNET_CODEX_BIN to its absolute path.";
+pub const MCP_LIST_FAILED: &str = "could not list Codex MCP servers, so SkyNet cannot turn them off";
+const NOT_SUPPORTED: &str = "not supported by SkyNet";
+
+fn bare_key(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Python's `str[:n]`.
+fn take(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Python's `str(x or default)` for the JSON values Codex sends.
+fn text_or(v: Option<&Value>, default: &str) -> String {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => default.into(),
+        Some(Value::String(s)) if s.is_empty() => default.into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => default.into(),
+        Some(Value::Array(a)) if a.is_empty() => default.into(),
+        Some(Value::Object(o)) if o.is_empty() => default.into(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// `x.get(key)` when `x` is a JSON object (Python's `(x or {}).get(key)`).
+fn field<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    v.and_then(Value::as_object).and_then(|m| m.get(key))
+}
+
+// ------------------------------------------------------------------ finding the CLI
+
+/// Groups whose members can already act as root (macOS): a folder they may
+/// write to is as trusted as a root-owned one (wheel, admin).
+#[cfg(unix)]
+const TRUSTED_GIDS: &[u32] = &[0, 80];
+const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+#[cfg(unix)]
+const PATH_SEP: char = ':';
+#[cfg(not(unix))]
+const PATH_SEP: char = ';';
+
+/// Where `codex` usually lives. Searched before PATH, so an earlier PATH
+/// folder cannot shadow a normal install.
+pub fn candidate_dirs(home: &Path) -> Vec<String> {
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let mut dirs = vec![
+        s(home.join(".local/bin")),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        s(home.join(".npm-global/bin")),
+        s(home.join(".bun/bin")),
+        s(home.join(".volta/bin")),
+        s(home.join(".cargo/bin")),
+    ];
+    // glob(home/.nvm/versions/node/*/bin), newest name first.
+    let mut nvm: Vec<String> = std::fs::read_dir(home.join(".nvm/versions/node"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path().join("bin"))
+        .filter(|p| p.exists())
+        .map(s)
+        .collect();
+    nvm.sort();
+    nvm.reverse();
+    dirs.extend(nvm);
+    dirs
+}
+
+/// Why no Codex can be trusted on this platform (Windows: no ownership check
+/// yet), or None.
+pub fn ownership_issue() -> Option<&'static str> {
+    if cfg!(unix) {
+        None
+    } else {
+        Some(
+            "SkyNet could not find a trusted Codex CLI because file ownership checks are unavailable on this \
+             platform. Choose another provider.",
+        )
+    }
+}
+
+#[cfg(unix)]
+mod posix {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+
+    pub fn uid() -> u32 {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        unsafe { getuid() }
+    }
+
+    /// `os.access(path, os.X_OK)`.
+    pub fn executable(path: &Path) -> bool {
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
+        // SAFETY: a valid NUL-terminated path; X_OK is 1 on every POSIX system.
+        unsafe { access(c.as_ptr(), 1) == 0 }
+    }
+}
+
+/// Owned by root or this user, not writable by others (or by a group that is
+/// not wheel/admin).
+#[cfg(unix)]
+pub fn safe_owner(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(st) = std::fs::metadata(path) else { return false };
+    if !(st.uid() == 0 || st.uid() == posix::uid()) || st.mode() & 0o002 != 0 {
+        return false;
+    }
+    st.mode() & 0o020 == 0 || TRUSTED_GIDS.contains(&st.gid())
+}
+
+#[cfg(not(unix))]
+pub fn safe_owner(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    posix::executable(path)
+}
+
+#[cfg(not(unix))]
+fn executable(_path: &Path) -> bool {
+    false
+}
+
+fn parent(p: &Path) -> PathBuf {
+    match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// `path` itself (absolute, unresolved) when it is an executable file that
+/// nobody but root, admins or this user can replace: the file, its folder,
+/// and the file and folder a symlink points to. Else None.
+pub fn trusted_executable(path: &Path) -> Option<String> {
+    if ownership_issue().is_some() || !path.is_absolute() {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.is_file() || !executable(&real) {
+        return None;
+    }
+    let checks = [parent(path), real.clone(), parent(&real)];
+    checks
+        .iter()
+        .all(|p| safe_owner(p))
+        .then(|| path.to_string_lossy().into_owned())
+}
+
+/// PATH folders that may be searched: absolute only, never empty, relative
+/// or the current folder.
+pub fn path_dirs(path: &str) -> Vec<String> {
+    let cwd = std::env::current_dir().ok().and_then(|d| std::fs::canonicalize(d).ok());
+    path.split(PATH_SEP)
+        .filter(|e| !e.is_empty() && Path::new(e).is_absolute())
+        .filter(|e| {
+            let real = std::fs::canonicalize(e).unwrap_or_else(|_| PathBuf::from(e));
+            Some(real) != cwd
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn expanduser(p: &str, home: &Path) -> String {
+    if p == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    match p.strip_prefix("~/") {
+        Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+        None => p.to_string(),
+    }
+}
+
+/// Absolute path to the user's Codex CLI, or None. Looks only; never installs.
+///
+/// An explicit `codex_bin` / SKYNET_CODEX_BIN must be an absolute path to a
+/// trusted executable, and nothing else is tried. Otherwise the usual install
+/// folders come first, then absolute PATH folders. Every candidate must pass
+/// `trusted_executable`. `env` reads the environment (SKYNET_CODEX_BIN, PATH).
+pub fn find_codex(codex_bin: &str, env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<String> {
+    if ownership_issue().is_some() {
+        return None;
+    }
+    let explicit = if codex_bin.is_empty() { env("SKYNET_CODEX_BIN").unwrap_or_default() } else { codex_bin.into() };
+    let explicit = explicit.trim();
+    if !explicit.is_empty() {
+        let p = expanduser(explicit, home);
+        return if Path::new(&p).is_absolute() { trusted_executable(Path::new(&p)) } else { None };
+    }
+    let mut seen = HashSet::new();
+    let path = env("PATH").unwrap_or_default();
+    for folder in candidate_dirs(home).into_iter().chain(path_dirs(&path)) {
+        if seen.contains(&folder) || !safe_owner(Path::new(&folder)) {
+            continue;
+        }
+        seen.insert(folder.clone());
+        if let Some(found) = trusted_executable(&Path::new(&folder).join("codex")) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// `find_codex` with the config and this process's environment and home.
+pub fn find_codex_for(cfg: &Config) -> Option<String> {
+    find_codex(&cfg.codex_bin, &|k| std::env::var(k).ok(), &crate::config::home())
+}
+
+/// Environment the Codex CLI gets: what it needs to run and reach the
+/// network, never the brain's API keys or anything else.
+pub const ENV_KEEP: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "TERM",
+    "CODEX_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "all_proxy",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+/// A trimmed environment for Codex. PATH holds only trusted folders: where
+/// `codex` was found, where it really lives (an npm install runs
+/// `#!/usr/bin/env node`), the usual install folders and the system ones.
+pub fn child_env(codex: &str, env: impl IntoIterator<Item = (String, String)>, home: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = env
+        .into_iter()
+        .filter(|(k, _)| k != "PATH" && (ENV_KEEP.contains(&k.as_str()) || k.starts_with("LC_")))
+        .collect();
+    let real = std::fs::canonicalize(codex).unwrap_or_else(|_| PathBuf::from(codex));
+    let mut folders = vec![parent(Path::new(codex)).to_string_lossy().into_owned(), parent(&real).to_string_lossy().into_owned()];
+    folders.extend(candidate_dirs(home));
+    folders.extend(SYSTEM_PATH.iter().map(|s| s.to_string()));
+    let mut path: Vec<String> = vec![];
+    for f in folders {
+        if !path.contains(&f) && Path::new(&f).is_dir() && safe_owner(Path::new(&f)) {
+            path.push(f);
+        }
+    }
+    out.push(("PATH".into(), path.join(&PATH_SEP.to_string())));
+    out
+}
+
+fn process_env(codex: &str) -> Vec<(String, String)> {
+    child_env(codex, std::env::vars(), &crate::config::home())
+}
+
+/// A finished CLI command.
+#[derive(Debug, Clone, Default)]
+pub struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// How Codex CLI commands are run (`_run`); tests pass their own.
+pub type Run<'a> = &'a dyn Fn(&[String]) -> Option<Output>;
+
+/// Run a Codex CLI command: trimmed environment, home folder as the working
+/// folder (no project config from wherever the brain was started), stdin
+/// closed, 15 s at most. None when it cannot start or takes too long.
+pub fn run(argv: &[String]) -> Option<Output> {
+    run_with_timeout(argv, Duration::from_secs(15))
+}
+
+pub fn run_with_timeout(argv: &[String], timeout: Duration) -> Option<Output> {
+    let (exe, args) = argv.split_first()?;
+    let mut child = Command::new(exe)
+        .args(args)
+        .env_clear()
+        .envs(process_env(exe))
+        .current_dir(crate::config::home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = vec![];
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(Output {
+        code: status.code().unwrap_or(-1),
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// "chatgpt", "api-key", "signed-out" or "unknown". Runs `codex login status`
+/// and classifies its words; the output itself is never returned or printed.
+pub fn login_status(codex: &str, run: Run) -> &'static str {
+    let Some(r) = run(&[codex.into(), "login".into(), "status".into()]) else { return "unknown" };
+    let text = format!("{}\n{}", r.stdout, r.stderr).to_lowercase();
+    if r.code != 0 || text.contains("not logged in") {
+        "signed-out"
+    } else if text.contains("chatgpt") {
+        "chatgpt"
+    } else if text.contains("api key") {
+        "api-key"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn available_features(codex: &str, run: Run) -> HashSet<String> {
+    match run(&[codex.into(), "features".into(), "list".into()]) {
+        Some(r) if r.code == 0 => r.stdout.lines().filter_map(|l| skynet_pycompat::text::split(l).first().copied()).map(str::to_string).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// Names of every MCP server in the user's Codex config (only the names are
+/// kept), or None when the list cannot be read completely. `flags` are the
+/// app-server's `--disable` flags: with plugins off, plugin servers are
+/// gone, and an override for a server Codex does not have makes it refuse to
+/// start.
+pub fn mcp_server_names(codex: &str, run: Run, flags: &[String]) -> Option<Vec<String>> {
+    let mut argv = vec![codex.to_string()];
+    argv.extend(flags.iter().cloned());
+    argv.extend(["mcp", "list", "--json"].map(String::from));
+    let r = run(&argv).filter(|r| r.code == 0)?;
+    let data: Value = serde_json::from_str(&r.stdout).ok()?;
+    let mut names = vec![];
+    for s in data.as_array()? {
+        // An entry we cannot name is a server we cannot turn off.
+        match s.get("name") {
+            Some(Value::String(n)) if !n.is_empty() => names.push(n.clone()),
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+/// The locked-down `codex app-server` command line. Errs when this Codex
+/// cannot be locked down (fail closed).
+pub fn launch_argv(codex: &str, run: Run) -> Result<Vec<String>, String> {
+    let features = available_features(codex, run);
+    let missing: Vec<&str> = REQUIRED_DISABLED.iter().copied().filter(|f| !features.contains(*f)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "this Codex CLI cannot turn off {}, so SkyNet will not run it. Update Codex (`codex --version`) and try \
+             again.",
+            missing.join(", ")
+        ));
+    }
+    let flags: Vec<String> = DISABLE_FEATURES
+        .iter()
+        .filter(|f| features.contains(**f))
+        .flat_map(|f| ["--disable".to_string(), f.to_string()])
+        .collect();
+    let names = mcp_server_names(codex, run, &flags).ok_or(MCP_LIST_FAILED)?;
+    let mut argv = vec![codex.to_string(), "app-server".into()];
+    argv.extend(flags);
+    argv.extend(["-c".to_string(), "web_search=\"disabled\"".to_string()]);
+    // Every server, also those already off: the override is what we can prove.
+    for name in names {
+        if !bare_key(&name) {
+            return Err(format!(
+                "cannot turn off the Codex MCP server {} for SkyNet; rename or disable it in ~/.codex/config.toml",
+                skynet_pycompat::text::repr(&name)
+            ));
+        }
+        argv.extend(["-c".to_string(), format!("mcp_servers.{name}.enabled=false")]);
+    }
+    Ok(argv)
+}
+
+/// The MCP server names `launch_argv` turned off.
+pub fn disabled_mcp_servers(argv: &[String]) -> HashSet<String> {
+    argv.iter()
+        .filter_map(|a| a.strip_prefix("mcp_servers.")?.strip_suffix(".enabled=false"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ask the running app-server which MCP servers it has. Every one must be a
+/// server SkyNet turned off, with no tools. Anything else, or no answer,
+/// stops the provider before any thread starts (fail closed).
+pub fn verify_no_mcp(client: &CodexClient, disabled: &HashSet<String>) -> Result<(), String> {
+    let mut cursor: Option<Value> = None;
+    for _ in 0..50 {
+        let mut params = json!({"detail": "toolsAndAuthOnly"});
+        if let Some(c) = &cursor {
+            params["cursor"] = c.clone();
+        }
+        let page = client.request("mcpServerStatus/list", params, Duration::from_secs(30)).map_err(|e| {
+            format!("could not confirm that Codex MCP servers are off ({e}), so SkyNet will not use this Codex")
+        })?;
+        let Some(data) = page.get("data").and_then(Value::as_array) else {
+            return Err("could not confirm that Codex MCP servers are off (unexpected answer)".into());
+        };
+        for server in data {
+            let name = server.get("name");
+            let off = matches!(name, Some(Value::String(n)) if disabled.contains(n));
+            if !off || truthy(server.get("tools")) {
+                let shown = match name {
+                    Some(Value::String(n)) => skynet_pycompat::text::repr(n),
+                    _ => "None".into(),
+                };
+                return Err(format!(
+                    "the Codex MCP server {shown} is still on, so SkyNet will not use this Codex. Disable it in \
+                     ~/.codex/config.toml"
+                ));
+            }
+        }
+        cursor = page.get("nextCursor").filter(|c| truthy(Some(c))).cloned();
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
+    Err("could not confirm that Codex MCP servers are off (too many pages)".into())
+}
+
+/// Python truthiness of a JSON value.
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// `cli.chatgpt_plan_check`: (status line, fix or None) for "Use my ChatGPT
+/// plan". Runs only `codex login status` and reports its category: never a
+/// token, never the CLI's own output, and no credential file is opened.
+pub fn plan_check(cfg: &Config, codex: Option<String>, status: Run) -> (String, Option<String>) {
+    let (vendor, _) = crate::config::split_spec(&cfg.provider);
+    let selected = vendor == "chatgpt" || vendor == "codex";
+    let Some(codex) = codex else {
+        if ownership_issue().is_some() {
+            let line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)";
+            let fix = "SkyNet cannot verify Codex CLI file ownership. Choose another provider.";
+            return (line.into(), selected.then(|| fix.into()));
+        }
+        return (
+            "Codex CLI not found (optional: lets SkyNet use your ChatGPT plan, provider chatgpt:)".into(),
+            selected.then(|| INSTALL_HINT.into()),
+        );
+    };
+    let state = login_status(&codex, status);
+    let words = match state {
+        "chatgpt" => "signed in with ChatGPT",
+        "api-key" => "signed in with an API key (not a ChatGPT plan)",
+        "signed-out" => "not signed in",
+        _ => "sign-in state unknown",
+    };
+    let tail = if selected { "; selected" } else { "; use it with --provider chatgpt:" };
+    let line = format!("Codex CLI at {codex}, {words}{tail}");
+    let fix = (selected && (state == "signed-out" || state == "unknown"))
+        .then(|| format!("The ChatGPT plan is selected but the Codex CLI is {words}. {SIGN_IN_HINT}"));
+    (line, fix)
+}
+
+// ---------------------------------------------------------------------- transport
+
+/// One JSON-RPC peer: newline-delimited JSON objects.
+pub trait Transport: Send + Sync {
+    fn send(&self, msg: &Value) -> Result<(), String>;
+    /// The next message, or None when the peer is gone. Only the client's
+    /// reader thread calls it.
+    fn recv(&self) -> Option<Map<String, Value>>;
+    fn close(&self);
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
+}
+
+/// Makes the transport for a command line and working folder (tests: an
+/// in-memory peer).
+pub type TransportFactory = Arc<dyn Fn(&[String], Option<&Path>) -> Result<Arc<dyn Transport>, String> + Send + Sync>;
+
+/// The longest line read from Codex; a longer one is skipped.
+const MAX_LINE: usize = 32 * 1024 * 1024;
+
+/// Runs the Codex CLI as a child process and speaks JSON-RPC on its stdio.
+pub struct ProcessTransport {
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    stdout: Mutex<BufReader<std::process::ChildStdout>>,
+    err: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl ProcessTransport {
+    /// Start `argv` in `cwd` with `env` (None: the trimmed Codex environment).
+    pub fn start(argv: &[String], cwd: Option<&Path>, env: Option<Vec<(String, String)>>) -> Result<ProcessTransport, String> {
+        let (exe, args) = argv.split_first().ok_or("the Codex CLI is not running")?;
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .env_clear()
+            .envs(env.unwrap_or_else(|| process_env(exe)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            let text = e.to_string();
+            let text = text.split(" (os error").next().unwrap_or_default().to_string();
+            format!("could not start the Codex CLI ({text})")
+        })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or("the Codex CLI is not running")?;
+        let err = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let err = err.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    let mut q = err.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() == 20 {
+                        q.pop_front();
+                    }
+                    q.push_back(line.trim_end().to_string());
+                }
+            });
+        }
+        Ok(ProcessTransport {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            stdout: Mutex::new(BufReader::new(stdout)),
+            err,
+        })
+    }
+}
+
+impl Transport for ProcessTransport {
+    fn send(&self, msg: &Value) -> Result<(), String> {
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let stdin = guard.as_mut().ok_or("the Codex CLI is not running")?;
+        let mut line = msg.to_string();
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|_| "the Codex CLI closed its input".to_string())
+    }
+
+    fn recv(&self) -> Option<Map<String, Value>> {
+        let mut out = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let mut buf = vec![];
+            let n = (&mut *out).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            if buf.len() > MAX_LINE && !buf.ends_with(b"\n") {
+                // An oversized line: skip the rest of it rather than stall.
+                loop {
+                    let mut rest = vec![];
+                    let m = (&mut *out).take(1 << 20).read_until(b'\n', &mut rest).ok()?;
+                    if m == 0 || rest.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(&buf) {
+                return Some(m);
+            }
+        }
+    }
+
+    fn close(&self) {
+        drop(self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn stderr_tail(&self) -> String {
+        let q = self.err.lock().unwrap_or_else(|e| e.into_inner());
+        let joined = q.iter().skip(q.len().saturating_sub(3)).cloned().collect::<Vec<_>>().join(" | ");
+        let chars: Vec<char> = joined.chars().collect();
+        chars[chars.len().saturating_sub(400)..].iter().collect()
+    }
+}
+
+// ------------------------------------------------------------------ JSON-RPC client
+
+type Reply = Result<Map<String, Value>, String>;
+
+/// JSON-RPC client for `codex app-server`. Routes server requests and
+/// notifications to the thread they belong to.
+pub struct CodexClient {
+    t: Arc<dyn Transport>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, Sender<Reply>>>,
+    threads: Mutex<HashMap<String, Sender<Option<Map<String, Value>>>>>,
+    closed: AtomicBool,
+    pub account: Mutex<Option<Value>>,
+}
+
+impl CodexClient {
+    /// A client on `t` with its reader thread running (no handshake yet).
+    pub fn new(t: Arc<dyn Transport>) -> Arc<CodexClient> {
+        let client = Arc::new(CodexClient {
+            t,
+            next: AtomicU64::new(0),
+            pending: Mutex::new(HashMap::new()),
+            threads: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            account: Mutex::new(None),
+        });
+        let reader = client.clone();
+        std::thread::Builder::new()
+            .name("skynet-codex".into())
+            .spawn(move || reader.read_loop())
+            .expect("spawn the Codex reader");
+        client
+    }
+
+    /// `initialize`, `initialized` and `account/read`.
+    pub fn start(&self) -> Result<(), String> {
+        self.request(
+            "initialize",
+            json!({
+                "clientInfo": {"name": "skynet", "title": "SkyNet", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true},
+            }),
+            Duration::from_secs(30),
+        )?;
+        self.t.send(&json!({"method": "initialized"}))?;
+        let acct = self.request("account/read", json!({}), Duration::from_secs(30))?;
+        *self.account.lock().unwrap_or_else(|e| e.into_inner()) = acct.get("account").cloned();
+        Ok(())
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn signed_in(&self) -> bool {
+        truthy(self.account.lock().unwrap_or_else(|e| e.into_inner()).as_ref())
+    }
+
+    pub fn stderr_tail(&self) -> String {
+        self.t.stderr_tail()
+    }
+
+    fn gone(&self) -> String {
+        let tail = self.t.stderr_tail();
+        if tail.is_empty() { "the Codex CLI stopped".into() } else { format!("the Codex CLI stopped: {tail}") }
+    }
+
+    fn read_loop(&self) {
+        while let Some(msg) = self.t.recv() {
+            if msg.contains_key("method") {
+                let tid = field(msg.get("params"), "threadId").and_then(Value::as_str).filter(|t| !t.is_empty());
+                let q = tid.and_then(|t| self.threads.lock().unwrap_or_else(|e| e.into_inner()).get(t).cloned());
+                match q {
+                    Some(q) => {
+                        let _ = q.send(Some(msg));
+                    }
+                    // A server request for no thread we run: refuse it.
+                    None if msg.contains_key("id") => {
+                        self.reply(&msg, None, Some(json!({"code": -32601, "message": NOT_SUPPORTED})));
+                    }
+                    None => {}
+                }
+            } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                let waiter = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                if let Some(w) = waiter {
+                    let _ = w.send(Ok(msg));
+                }
+            }
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        let gone = self.gone();
+        for (_, w) in self.pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            let _ = w.send(Err(gone.clone()));
+        }
+        for q in self.threads.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            let _ = q.send(None);
+        }
+    }
+
+    /// Send a request and wait for its answer: the `result`, or an error.
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        if self.closed() {
+            return Err("the Codex CLI is not running".into());
+        }
+        let rid = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(rid, tx);
+        if self.closed() {
+            // The reader ended between the check and the registration.
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+            return Err(self.gone());
+        }
+        if let Err(e) = self.t.send(&json!({"method": method, "id": rid, "params": params})) {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+            return Err(e);
+        }
+        let msg = match rx.recv_timeout(timeout) {
+            Ok(r) => r?,
+            Err(_) => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+                return Err(format!("the Codex CLI did not answer {method} in {:.0} s", timeout.as_secs_f64()));
+            }
+        };
+        if let Some(err) = msg.get("error") {
+            let message = text_or(field(Some(err), "message"), "error");
+            return Err(format!("Codex {method} failed: {}", take(&message, 200)));
+        }
+        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Answer a request from Codex with a result or an error.
+    pub fn reply(&self, request: &Map<String, Value>, result: Option<Value>, error: Option<Value>) {
+        let mut body = json!({"id": request.get("id").cloned().unwrap_or(Value::Null)});
+        match error {
+            Some(e) => body["error"] = e,
+            None => body["result"] = result.unwrap_or(Value::Null),
+        }
+        let _ = self.t.send(&body);
+    }
+
+    pub fn subscribe(&self, thread_id: &str) -> Receiver<Option<Map<String, Value>>> {
+        let (tx, rx) = mpsc::channel();
+        if self.closed() {
+            let _ = tx.send(None);
+        }
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).insert(thread_id.into(), tx);
+        rx
+    }
+
+    pub fn unsubscribe(&self, thread_id: &str) {
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).remove(thread_id);
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.t.close();
+    }
+}
+
+/// One app-server per command line. Held while one starts, so two planners
+/// never start two.
+fn clients() -> &'static Mutex<HashMap<Vec<String>, Arc<CodexClient>>> {
+    static CLIENTS: OnceLock<Mutex<HashMap<Vec<String>, Arc<CodexClient>>>> = OnceLock::new();
+    CLIENTS.get_or_init(Default::default)
+}
+
+/// The running app-server for `argv`, started (and checked: handshake, no MCP
+/// server on) when there is none.
+pub fn shared_client(argv: &[String], cwd: Option<&Path>, factory: Option<&TransportFactory>) -> Result<Arc<CodexClient>, String> {
+    let mut all = clients().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = all.get(argv)
+        && !c.closed()
+    {
+        return Ok(c.clone());
+    }
+    let transport: Arc<dyn Transport> = match factory {
+        Some(f) => f(argv, cwd)?,
+        None => Arc::new(ProcessTransport::start(argv, cwd, None)?),
+    };
+    let client = CodexClient::new(transport);
+    if let Err(e) = client.start().and_then(|_| verify_no_mcp(&client, &disabled_mcp_servers(argv))) {
+        client.close();
+        return Err(e);
+    }
+    all.insert(argv.to_vec(), client.clone());
+    Ok(client)
+}
+
+/// Stop the app-server for `argv`, if one runs.
+pub fn close(argv: &[String]) {
+    let c = clients().lock().unwrap_or_else(|e| e.into_inner()).remove(argv);
+    if let Some(c) = c {
+        c.close();
+    }
+}
+
+/// Stop every app-server this process started (tests, shutdown).
+pub fn close_all() {
+    let all: Vec<Arc<CodexClient>> = clients().lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, c)| c).collect();
+    for c in all {
+        c.close();
+    }
+}
+
+// ------------------------------------------------------------------------ provider
+
+/// Tool arguments -> clean command lines (strings only, no blank lines, capped).
+pub fn split_lines(raw: &Value) -> Vec<String> {
+    let items = match raw {
+        Value::Object(m) => m.get("lines").cloned().unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let items = match items {
+        Value::String(s) => vec![Value::String(s)],
+        Value::Array(a) => a,
+        _ => return vec![],
+    };
+    let mut out = vec![];
+    for item in items.iter().take(MAX_LINES_PER_CALL) {
+        let Some(item) = item.as_str() else { continue };
+        for line in item.replace('\r', "\n").split('\n') {
+            let line = skynet_pycompat::text::strip(line);
+            if !line.is_empty() {
+                out.push(take(line, MAX_LINE_CHARS));
+            }
+        }
+    }
+    out.truncate(MAX_LINES_PER_CALL);
+    out
+}
+
+/// (instructions, turn input). Images go inline as data URLs, never to disk.
+pub fn build_input(messages: &[Message], images: &[Image]) -> (String, Vec<Value>) {
+    let system: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == "system" && !m.content.is_empty())
+        .map(|m| m.content.as_str())
+        .collect();
+    let convo: Vec<&Message> = messages.iter().filter(|m| m.role != "system" && !m.content.is_empty()).collect();
+    let text = if convo.len() == 1 {
+        convo[0].content.clone()
+    } else {
+        convo.iter().map(|m| format!("[{}]\n{}", m.role, m.content)).collect::<Vec<_>>().join("\n\n")
+    };
+    let mut items: Vec<Value> = images.iter().map(|f| json!({"type": "image", "url": f.data_url()})).collect();
+    let text = if text.is_empty() { "Look at the screen and choose the next commands.".to_string() } else { text };
+    items.push(json!({"type": "text", "text": text, "text_elements": []}));
+    (format!("{TOOL_PREAMBLE}{}", system.join("\n\n")), items)
+}
+
+/// Plans with the user's ChatGPT plan through their own Codex CLI.
+pub struct ChatGPTProvider {
+    pub model: String,
+    name: String,
+    pub codex_bin: Option<String>,
+    pub workdir: Option<PathBuf>,
+    pub effort: String,
+    argv: Option<Vec<String>>,
+    factory: Option<TransportFactory>,
+    pub turn_timeout: Duration,
+    /// The last turn's token counts (`thread/tokenUsage/updated`).
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+impl ChatGPTProvider {
+    pub fn new(model: &str) -> ChatGPTProvider {
+        let model = if model.is_empty() || model == "default" { "" } else { model };
+        ChatGPTProvider {
+            model: model.into(),
+            name: format!("chatgpt:{}", if model.is_empty() { "default" } else { model }),
+            codex_bin: None,
+            workdir: None,
+            effort: "low".into(),
+            argv: None,
+            factory: None,
+            turn_timeout: Duration::from_secs(90),
+            input_tokens: None,
+            output_tokens: None,
+        }
+    }
+
+    /// A provider for a known command line and transport (tests).
+    pub fn with_transport(model: &str, argv: Vec<String>, factory: TransportFactory) -> ChatGPTProvider {
+        let mut p = ChatGPTProvider::new(model);
+        p.argv = Some(argv);
+        p.factory = Some(factory);
+        p
+    }
+
+    /// `create`: the Codex found for this config, `<data_dir>/chatgpt-workdir`.
+    pub fn from_config(model: &str, cfg: &Config) -> ChatGPTProvider {
+        let mut p = ChatGPTProvider::new(model);
+        p.codex_bin = find_codex_for(cfg);
+        let data_dir = expanduser(&cfg.data_dir, &crate::config::home());
+        p.workdir = Some(Path::new(&data_dir).join("chatgpt-workdir"));
+        p.effort = cfg.codex_effort.clone();
+        p
+    }
+
+    fn launch(&mut self) -> Result<Vec<String>, String> {
+        if self.argv.is_none() {
+            let Some(codex) = &self.codex_bin else {
+                return Err(ownership_issue().unwrap_or(INSTALL_HINT).into());
+            };
+            self.argv = Some(launch_argv(codex, &run)?);
+        }
+        Ok(self.argv.clone().unwrap_or_default())
+    }
+
+    fn client(&mut self) -> Result<Arc<CodexClient>, String> {
+        let argv = self.launch()?;
+        if let Some(dir) = &self.workdir {
+            make_private_dir(dir);
+        }
+        let client = shared_client(&argv, self.workdir.as_deref(), self.factory.as_ref())?;
+        if !client.signed_in() {
+            return Err(format!("the Codex CLI is not signed in. {SIGN_IN_HINT}"));
+        }
+        Ok(client)
+    }
+
+    /// Start the shared app-server now (no thread, no turn, nothing about the
+    /// screen), so the first request does not wait for it.
+    pub fn warm(&mut self) -> Result<(), String> {
+        self.client().map(|_| ())
+    }
+
+    fn thread_params(&self, instructions: &str) -> Value {
+        let mut p = json!({
+            "baseInstructions": instructions,
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "ephemeral": true,
+            "dynamicTools": [tool_spec()],
+            "config": {"web_search": "disabled"},
+            "serviceName": "skynet",
+        });
+        if let Some(d) = &self.workdir {
+            p["cwd"] = json!(d.to_string_lossy());
+        }
+        if !self.model.is_empty() {
+            p["model"] = json!(self.model);
+        }
+        p
+    }
+}
+
+/// `mkdir(mode=0o700, parents=True, exist_ok=True)`.
+fn make_private_dir(dir: &Path) {
+    if dir.is_dir() {
+        return;
+    }
+    if let Some(p) = dir.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    let _ = b.create(dir);
+}
+
+impl Provider for ChatGPTProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+        self.input_tokens = None;
+        self.output_tokens = None;
+        let client = self.client().map_err(|e| redact(&e, &[]))?;
+        let (instructions, items) = build_input(&req.messages, &req.images);
+        let started = client
+            .request("thread/start", self.thread_params(&instructions), Duration::from_secs(60))
+            .map_err(|e| redact(&e, &[]))?;
+        let thread_id = text_or(field(field(Some(&started), "thread"), "id"), "");
+        if thread_id.is_empty() {
+            return Err("Codex thread/start returned no thread id".into());
+        }
+        let queue = client.subscribe(&thread_id);
+        let mut s = CodexStream {
+            client,
+            thread_id,
+            turn_id: String::new(),
+            queue,
+            deadline: Instant::now(),
+            timeout: self.turn_timeout,
+            finished: false,
+            cleaned: false,
+            done: false,
+            sent_lines: 0,
+            text: vec![],
+            calls_seen: HashSet::new(),
+            attempt: 0,
+            attempt_len: 0,
+            out: VecDeque::new(),
+            input_tokens: &mut self.input_tokens,
+            output_tokens: &mut self.output_tokens,
+        };
+        let mut turn_params = json!({"threadId": s.thread_id, "input": items});
+        if !self.effort.is_empty() {
+            turn_params["effort"] = json!(self.effort);
+        }
+        let turn = s.client.request("turn/start", turn_params, Duration::from_secs(60));
+        let turn = match turn {
+            Ok(t) => t,
+            Err(e) => {
+                s.cleanup();
+                return Err(redact(&e, &[]));
+            }
+        };
+        s.turn_id = text_or(field(field(Some(&turn), "turn"), "id"), "");
+        s.deadline = Instant::now() + s.timeout;
+        Ok(Box::new(s))
+    }
+}
+
+/// One Codex turn as text deltas.
+struct CodexStream<'a> {
+    client: Arc<CodexClient>,
+    thread_id: String,
+    turn_id: String,
+    queue: Receiver<Option<Map<String, Value>>>,
+    deadline: Instant,
+    timeout: Duration,
+    finished: bool,
+    cleaned: bool,
+    done: bool,
+    sent_lines: usize,
+    text: Vec<String>,
+    // Each tool call runs once: Codex can deliver a call again (the same
+    // callId), also after a retry (an `error` with willRetry), which
+    // continues the reply rather than writing it again. The lines go out as
+    // Deltas at their offset in the reply, so the brain passes on only what
+    // did not already run (stream_guard.rs).
+    calls_seen: HashSet<String>,
+    attempt: u32,
+    attempt_len: usize,
+    out: VecDeque<Delta>,
+    input_tokens: &'a mut Option<i64>,
+    output_tokens: &'a mut Option<i64>,
+}
+
+impl CodexStream<'_> {
+    /// Stop listening; a turn that did not complete (stopped, an error) is
+    /// interrupted, fire and forget, so a stop is never held up.
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        self.client.unsubscribe(&self.thread_id);
+        if !self.turn_id.is_empty() && !self.finished && !self.client.closed() {
+            let client = self.client.clone();
+            let params = json!({"threadId": self.thread_id, "turnId": self.turn_id});
+            let _ = std::thread::Builder::new().name("skynet-codex-interrupt".into()).spawn(move || {
+                let _ = client.request("turn/interrupt", params, Duration::from_secs(5));
+            });
+        }
+    }
+
+    fn fail(&mut self, msg: String) -> Option<Result<Delta, String>> {
+        self.done = true;
+        self.cleanup();
+        Some(Err(redact(&msg, &[])))
+    }
+
+    fn deny(&self, msg: &Map<String, Value>) {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
+        if V2_APPROVALS.contains(&method) {
+            self.client.reply(msg, Some(json!({"decision": "cancel"})), None);
+        } else if V1_APPROVALS.contains(&method) {
+            self.client.reply(msg, Some(json!({"decision": "abort"})), None);
+        } else {
+            self.client.reply(msg, None, Some(json!({"code": -32601, "message": NOT_SUPPORTED})));
+        }
+    }
+}
+
+impl Iterator for CodexStream<'_> {
+    type Item = Result<Delta, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(d) = self.out.pop_front() {
+                return Some(Ok(d));
+            }
+            if self.done {
+                return None;
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            let msg = match self.queue.recv_timeout(left) {
+                Ok(Some(m)) => m,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                    let tail = self.client.stderr_tail();
+                    let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
+                    return self.fail(format!("the Codex CLI stopped mid-turn{tail}"));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return self
+                        .fail(format!("the Codex turn took longer than {:.0} s", self.timeout.as_secs_f64()));
+                }
+            };
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
+            let empty = Value::Object(Map::new());
+            let params = msg.get("params").filter(|p| truthy(Some(p))).unwrap_or(&empty);
+            if msg.contains_key("id") {
+                // A request from Codex.
+                if method == "item/tool/call"
+                    && params.get("tool").and_then(Value::as_str) == Some(TOOL_NAME)
+                    && !truthy(params.get("namespace"))
+                {
+                    let call = text_or(params.get("callId"), "");
+                    let mut lines = split_lines(params.get("arguments").unwrap_or(&Value::Null));
+                    let repeat = !call.is_empty() && self.calls_seen.contains(&call);
+                    self.calls_seen.insert(call);
+                    if repeat {
+                        lines.clear(); // already queued: answer again, run nothing
+                    }
+                    let text = format!(
+                        "SkyNet received {} line(s). Each one goes through its safety gate; you will see the result \
+                         in the next screenshot. End your turn now.",
+                        lines.len()
+                    );
+                    self.client.reply(
+                        &msg,
+                        Some(json!({"success": true, "contentItems": [{"type": "inputText", "text": text}]})),
+                        None,
+                    );
+                    for line in lines {
+                        self.sent_lines += 1;
+                        let n = line.chars().count();
+                        self.out.push_back(Delta::at(format!("{line}\n"), self.attempt_len, self.attempt));
+                        self.attempt_len += n + 1;
+                    }
+                    continue;
+                }
+                self.deny(&msg);
+                let what = if method.is_empty() { "a tool".to_string() } else { method };
+                return self.fail(format!("Codex asked for {what}, which SkyNet does not allow; the step was stopped"));
+            }
+            match method.as_str() {
+                "item/started" => {
+                    let item = params.get("item");
+                    let kind = field(item, "type");
+                    let tool = field(item, "tool").and_then(Value::as_str);
+                    let kind_name = kind.and_then(Value::as_str);
+                    let allowed = kind_name.is_some_and(|k| ALLOWED_ITEMS.contains(&k));
+                    if !allowed || (kind_name == Some("dynamicToolCall") && tool != Some(TOOL_NAME)) {
+                        let shown = match kind {
+                            None | Some(Value::Null) => "None".to_string(),
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                        };
+                        return self
+                            .fail(format!("Codex started a {shown} step, which SkyNet does not allow; the step was stopped"));
+                    }
+                }
+                "item/agentMessage/delta" => self.text.push(text_or(params.get("delta"), "")),
+                "thread/tokenUsage/updated" => {
+                    let last = field(params.get("tokenUsage"), "last");
+                    if let Some(n) = field(last, "inputTokens").and_then(Value::as_i64) {
+                        *self.input_tokens = Some(n);
+                    }
+                    if let Some(n) = field(last, "outputTokens").and_then(Value::as_i64) {
+                        *self.output_tokens = Some(n);
+                    }
+                }
+                "error" if !truthy(params.get("willRetry")) => {
+                    let message = text_or(field(params.get("error"), "message"), "unknown");
+                    return self.fail(format!("Codex error: {}", take(&message, 200)));
+                }
+                // Codex retries the request but continues the reply: a tool
+                // call it finished was saved before it ran, so the retry does
+                // not write those lines again. Only the failed attempt's chat
+                // text is dropped; the lines already sent keep their place.
+                "error" => self.text.clear(),
+                "turn/completed" => {
+                    self.finished = true;
+                    let t = params.get("turn");
+                    if field(t, "status").and_then(Value::as_str) == Some("failed") {
+                        let message = text_or(field(field(t, "error"), "message"), "unknown");
+                        return self.fail(format!("Codex turn failed: {}", take(&message, 200)));
+                    }
+                    self.done = true;
+                    self.cleanup();
+                    let joined = self.text.concat();
+                    let said = skynet_pycompat::text::strip(&joined);
+                    if self.sent_lines == 0 && !said.is_empty() {
+                        // The model wrote its lines as chat text: the parser
+                        // and the gate decide what they are.
+                        self.out.push_back(Delta::plain(format!("{said}\n")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for CodexStream<'_> {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}

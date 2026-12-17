@@ -42,7 +42,8 @@ catalog cache, default `~/.skynet`), `SKYNET_APP_NOTES`, `SKYNET_FAKE_UNRELIABLE
 `gemini-live:gemini-4-live`), `SKYNET_GROUNDER` (Live's pixel grounder,
 default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
-`SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick).
+`SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
+`SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
 `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`,
@@ -52,7 +53,7 @@ a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
-`vllm:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
+`vllm:`, `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
 `openai` (the Decisions API), `fake`.
 
 ### HTTPS
@@ -157,6 +158,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
 | `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, anthropic, gemini) |
+| `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
 | `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, fake) |
 | `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, ordered verdict, typed line), `decide/local.py` word lists; rules from `skynet-gate` |
@@ -199,6 +201,12 @@ All offline; every URL is http://127.0.0.1.
   installs nothing: `python -I clients/brain/server/tests/fixtures/gen_fixtures.py`.
 - `tests/providers.rs`: each adapter against a mock server replaying the
   API's stream and error shapes.
+- `tests/chatgpt.rs`: the `chatgpt:` provider (`test_chatgpt_provider.py`):
+  tool lines, turn input, the locked-down command line, sign-in categories
+  and MCP lists against Python; the JSON-RPC client against an in-memory
+  Codex (tool calls, other tools and approvals refused, interrupts, retries,
+  timeouts, the MCP proof) and against a child process (the test binary
+  re-run as a Codex stand-in that checks the lockdown on the wire).
 - `tests/planner_e2e.rs`: the Rust client, this brain and `ollama:` against
   a mock model server, end to end.
 - B3 parity (`fixtures/python.json` again): `instant_parity.rs` (every
@@ -233,14 +241,19 @@ All offline; every URL is http://127.0.0.1.
   zoom crops for `inspect`, the frame guard, background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
-  live`, `update`, and doctor's macOS permission, pointer, ChatGPT-plan
-  and agent-CLI checks.
+  live`, `update`, and doctor's macOS permission, pointer and agent-CLI
+  checks.
 - Refocusing (#236) is not ported: it belongs to the local terminal run
   (terminal confirmations, the OS front app); a session server has no
   terminal, and Python's server sessions do not refocus either. The Drive
   check that an opened app is in front (`_app_check`) is ported.
-- Providers not ported: Vercel AI Gateway, ChatGPT/Codex. Deciders not
-  ported: Jev, Nemotron.
+- Providers not ported: Vercel AI Gateway. Deciders not ported: Jev,
+  Nemotron.
+- ChatGPT plan (`chatgpt:`): as in Python, a Codex CLI is trusted only
+  through POSIX owners and mode bits, so on Windows none is (the provider
+  and doctor say file ownership checks are unavailable; choose another
+  provider). The app-server child is not killed at exit as Python's atexit
+  does; it ends when its stdin closes with the brain.
 - Live: no JPEG decoder, so frames go whole (no changed-region crops for
   OpenAI Realtime) and the change gate compares bytes; no frame guard
   (Python's bench-only check for light outside the target's windows; the

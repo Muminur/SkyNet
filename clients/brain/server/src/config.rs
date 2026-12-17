@@ -97,6 +97,12 @@ pub struct Config {
     /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
     pub allowed_providers: Vec<String>,
     pub allowed_deciders: Vec<String>,
+    /// ChatGPT plan (`chatgpt:`): "" = find a trusted `codex` in the usual
+    /// install folders, then absolute PATH folders; else an absolute path.
+    /// Never set by ./skynet.toml.
+    pub codex_bin: String,
+    /// Reasoning effort per planner turn; "" = the model's default.
+    pub codex_effort: String,
 }
 
 impl Default for Config {
@@ -137,6 +143,8 @@ impl Default for Config {
             live_silence_ms: 300,
             allowed_providers: vec![],
             allowed_deciders: vec![],
+            codex_bin: String::new(),
+            codex_effort: "low".into(),
         }
     }
 }
@@ -262,6 +270,12 @@ impl Config {
         if let Some(v) = env("SKYNET_GROUNDER") {
             c.grounder = v;
         }
+        if let Some(v) = env("SKYNET_CODEX_BIN") {
+            c.codex_bin = v;
+        }
+        if let Some(v) = env("SKYNET_CODEX_EFFORT") {
+            c.codex_effort = v;
+        }
         if let Some(v) = int("SKYNET_LIVE_SILENCE_MS")? {
             c.live_silence_ms = v.clamp(0, 60_000) as u32;
         }
@@ -316,6 +330,8 @@ impl Config {
                 "data_dir" => self.data_dir = string()?,
                 "live_provider" => self.live_provider = string()?,
                 "grounder" => self.grounder = string()?,
+                "codex_bin" => self.codex_bin = string()?,
+                "codex_effort" => self.codex_effort = string()?,
                 "live_silence_ms" => self.live_silence_ms = int()?.clamp(0, 60_000) as u32,
                 "allowed_providers" | "allowed_deciders" => {
                     let items = value
