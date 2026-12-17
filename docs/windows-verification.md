@@ -163,8 +163,8 @@ files lie next to it uses those instead of downloading, so only the
 ## The new SkyNet logo, installed
 
 After the rebrand (every logo rendered from `assets/brand/skynet-mark.svg`),
-the setup was rebuilt (`SkyNet-Setup.exe` 21.6 MB, SHA-256 621e233e…;
-offline 469 MB, d47f16bc…), installed over the previous one with `/quiet`
+the setup was rebuilt (`SkyNet-Setup.exe` 21.6 MB, SHA-256 91351cab…;
+offline 469.5 MB, bdaa7d4c…; full workspace tests 606 passed, 0 failed), installed over the previous one with `/quiet`
 (22 s, one Apps & features entry) and checked where Windows shows the icon:
 
 | Where | How it was checked | Result | Evidence |
