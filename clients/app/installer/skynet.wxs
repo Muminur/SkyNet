@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SkyNet for Windows: a per-user MSI (WiX v4 or later; no admin rights, no
+  Python, nothing else needed). Built by clients/scripts/build-msi.ps1,
+  which passes these values (wix build -d Name=Value):
+
+    Version      the workspace version from Cargo (x.y.z)
+    AppExe       skynet.exe, release build
+    BrainExe     skynet-brain.exe, release build
+    IconFile     skynet.ico (written by the app crate's icon example)
+    LicenseFile  the repository's LICENSE
+    SpeechDir    (with -Speech) the folder with DirectML.dll and the
+                 Visual C++ runtime DLLs for the speech brain
+
+  Installs to %LOCALAPPDATA%\Programs\SkyNet: skynet.exe and
+  skynet-brain.exe side by side (the app finds the brain next to itself,
+  supervisor::brain_exe), LICENSE.txt and skynet.ico, plus a Start menu
+  shortcut. Uninstalling removes those files, the shortcut and the launch
+  at login value; settings, logs and saved keys stay (see README.md).
+
+  Keep the UpgradeCode: it is how a newer MSI finds and replaces an older
+  one (MajorUpgrade).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="SkyNet"
+      Manufacturer="SkyNet contributors"
+      Version="$(var.Version)"
+      UpgradeCode="3EF93517-76D8-4326-BBBD-C50B3404B64B"
+      Scope="perUser"
+      Language="1033"
+      InstallerVersion="500"
+      Compressed="yes">
+
+    <SummaryInformation Description="SkyNet for Windows" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of SkyNet is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Apps & features: the drop, a link, no Modify (there is nothing to choose). -->
+    <Icon Id="skynet.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="skynet.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Muminur/SkyNet" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="SkyNet" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!--
+      Files in a user's profile need an HKCU value as each component's key
+      path (ICE38) and RemoveFolder for each folder made there (ICE64).
+      Such components cannot have generated GUIDs: each has a fixed one
+      (keep them, as with the UpgradeCode).
+      RemoveFolder only removes a folder that is empty, so a shared
+      %LOCALAPPDATA%\Programs stays when other programs use it.
+    -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="SkyNetExe" Guid="380110EF-B45F-5331-ACC9-9EEE0B8518DC">
+        <File Id="SkyNetExe" Name="skynet.exe" Source="$(var.AppExe)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="skynet.exe" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+        <RemoveRegistryKey Root="HKCU" Key="Software\SkyNet\Installer" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="SkyNetBrainExe" Guid="5371E370-EC85-5BA4-9CAB-76C34ACBF72A">
+        <File Id="SkyNetBrainExe" Name="skynet-brain.exe" Source="$(var.BrainExe)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="skynet-brain.exe" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="License" Guid="AC9146A9-DF37-59E6-822B-024C5E9F1E48">
+        <File Id="License" Name="LICENSE.txt" Source="$(var.LicenseFile)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="LICENSE.txt" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="IconFile" Guid="3F69FC6D-1B71-59D1-B37D-FC0FF32AA341">
+        <File Id="IconFile" Name="skynet.ico" Source="$(var.IconFile)" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="skynet.ico" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!--
+      On-device speech (build-msi.ps1 -Speech passes SpeechDir): the brain
+      is built with ONNX Runtime linked in and needs DirectML.dll and the
+      Visual C++ runtime beside it (app-local; the list matches $CrtDlls).
+    -->
+    <?ifdef SpeechDir?>
+    <ComponentGroup Id="SpeechFiles" Directory="INSTALLFOLDER">
+      <Component Guid="8CA43AEB-0340-55CA-B8E3-8E23D2B648BB">
+        <File Name="DirectML.dll" Source="$(var.SpeechDir)\DirectML.dll" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="DirectML.dll" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Guid="D88BB15C-A54D-51C5-8F60-153AF7BBFF89">
+        <File Name="msvcp140.dll" Source="$(var.SpeechDir)\msvcp140.dll" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="msvcp140.dll" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Guid="5984DE8B-66B9-5696-92CB-3FA565F71E1A">
+        <File Name="msvcp140_1.dll" Source="$(var.SpeechDir)\msvcp140_1.dll" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="msvcp140_1.dll" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Guid="43B87643-0FD0-583F-AE3E-67770DEB54A0">
+        <File Name="vcruntime140.dll" Source="$(var.SpeechDir)\vcruntime140.dll" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="vcruntime140.dll" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Guid="13C90682-2ED5-576D-85D4-262DF1F8591E">
+        <File Name="vcruntime140_1.dll" Source="$(var.SpeechDir)\vcruntime140_1.dll" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="vcruntime140_1.dll" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+    <?endif?>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+      <Shortcut
+          Id="SkyNetShortcut"
+          Name="SkyNet"
+          Description="You talk. It clicks."
+          Target="[#SkyNetExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="skynet.ico" />
+      <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="SkyNet" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <?ifdef SpeechDir?>
+      <ComponentGroupRef Id="SpeechFiles" />
+      <?endif?>
+    </Feature>
+
+    <!--
+      Launch at login is the app's: the "SkyNet" value under
+      HKCU\Software\Microsoft\Windows\CurrentVersion\Run (login.rs). On a
+      real uninstall (not the removal of an old version by an upgrade),
+      skynet.exe removes it itself, before its files go. Its exit code is
+      ignored: a missing value or a failure never blocks the uninstall.
+    -->
+    <CustomAction
+        Id="RemoveLoginItem"
+        FileRef="SkyNetExe"
+        ExeCommand="--remove-login-item"
+        Execute="deferred"
+        Impersonate="yes"
+        Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveLoginItem" Before="RemoveFiles" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

@@ -45,8 +45,58 @@ pub fn drop_rgba(size: u32) -> Vec<u8> {
     out
 }
 
+/// The sizes in `skynet.ico`: the Start menu, the taskbar, Explorer and
+/// Apps & features, at 100% to 200% scaling.
+pub const ICO_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
+
+/// `skynet.ico` for the installer (shortcut and Apps & features): the drop
+/// at each of `ICO_SIZES`, as PNG images (Windows Vista and later).
+pub fn ico() -> Vec<u8> {
+    let images: Vec<(u32, Vec<u8>)> =
+        ICO_SIZES.iter().map(|&n| (n, crate::png::encode_rgba(n, n, &drop_rgba(n)))).collect();
+    let mut out = vec![0, 0, 1, 0]; // reserved, type 1 (icon)
+    out.extend((images.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * images.len() as u32;
+    for (n, png) in &images {
+        let side = if *n >= 256 { 0 } else { *n as u8 }; // 0 means 256
+        out.extend([side, side, 0, 0]); // width, height, no palette, reserved
+        out.extend(1u16.to_le_bytes()); // planes
+        out.extend(32u16.to_le_bytes()); // bits per pixel
+        out.extend((png.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in images {
+        out.extend(png);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ico_of_pngs() {
+        let ico = super::ico();
+        let u16_at = |i: usize| u16::from_le_bytes([ico[i], ico[i + 1]]) as usize;
+        let u32_at = |i: usize| u32::from_le_bytes([ico[i], ico[i + 1], ico[i + 2], ico[i + 3]]) as usize;
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        assert_eq!(u16_at(4), super::ICO_SIZES.len());
+        let mut end = 6 + 16 * super::ICO_SIZES.len();
+        for (k, &n) in super::ICO_SIZES.iter().enumerate() {
+            let e = 6 + 16 * k;
+            let side = if n == 256 { 0 } else { n as u8 };
+            assert_eq!(&ico[e..e + 2], &[side, side], "{n}");
+            assert_eq!((u16_at(e + 4), u16_at(e + 6)), (1, 32));
+            let (len, at) = (u32_at(e + 8), u32_at(e + 12));
+            assert_eq!(at, end, "images follow each other");
+            assert_eq!(&ico[at..at + 8], b"\x89PNG\r\n\x1a\n");
+            let png_side = u32::from_be_bytes([ico[at + 16], ico[at + 17], ico[at + 18], ico[at + 19]]);
+            assert_eq!(png_side, n);
+            end = at + len;
+        }
+        assert_eq!(end, ico.len());
+    }
+
     #[test]
     fn a_drop_with_a_tip_and_a_body() {
         let n = 32;

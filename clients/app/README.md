@@ -188,6 +188,27 @@ launch at login on). Older downloads are removed at the next start.
 has no Ed25519 verifier and `update_keys.json` has no key yet, so the card
 says it cannot verify updates and nothing is asked.
 
+## Install
+
+`SkyNet-<version>-x64.msi` installs SkyNet for the current user on Windows
+10 or 11 (x64): no admin rights, no Python, nothing else to install. It
+puts `skynet.exe` and `skynet-brain.exe` side by side in
+`%LOCALAPPDATA%\Programs\SkyNet` and adds SkyNet to the Start menu; a newer
+MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
+the shortcut and the launch at login item, and keeps the settings
+(`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
+
+Build it with WiX v4 or later (the MSI is not signed yet):
+
+```
+powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -BrainWorkspace <a clients folder with brain\server>
+```
+
+How it is built, what stays after an uninstall and how to sign a release:
+[installer/README.md](installer/README.md).
+
+## Tests
+
 Everything that decides something is tested with fakes on any OS:
 
 ```
