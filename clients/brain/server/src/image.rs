@@ -1,6 +1,6 @@
 //! Pixels from JPEG frames, for what the Python brain does with Pillow:
-//! `inspect` zoom crops (crop, bicubic enlargement, JPEG at quality 80)
-//! and the frame guard's lit-pixel count (`privacy.py`).
+//! `inspect` zoom crops (crop, bicubic enlargement, JPEG at quality 80),
+//! `copy` crops (PNG) and the frame guard's lit-pixel count (`privacy.py`).
 //!
 //! Decoding is zune-jpeg (pure Rust). Encoding is a small baseline JPEG
 //! encoder written here (standard Annex K tables, IJG quality scaling, 4:4:4
@@ -344,6 +344,60 @@ pub fn encode(img: &Rgb, quality: u8) -> Vec<u8> {
     out
 }
 
+/// A PNG of `img` (8-bit RGB, no filter, stored deflate blocks), for
+/// `copy`: the client decodes it, so size matters less than no new crate.
+pub fn png(img: &Rgb) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = crc32(&out[start..]);
+        out.extend(crc.to_be_bytes());
+    }
+    let row = img.width as usize * 3;
+    let mut raw = Vec::with_capacity((row + 1) * img.height as usize);
+    for y in 0..img.height as usize {
+        raw.push(0); // filter: none
+        raw.extend_from_slice(&img.data[y * row..(y + 1) * row]);
+    }
+    // zlib: no compression, then stored blocks of at most 65535 bytes.
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if raw.is_empty() { vec![&[]] } else { raw.chunks(65535).collect() };
+    for (i, b) in blocks.iter().enumerate() {
+        z.push((i + 1 == blocks.len()) as u8);
+        z.extend((b.len() as u16).to_le_bytes());
+        z.extend((!(b.len() as u16)).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + v as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = vec![];
+    ihdr.extend(img.width.to_be_bytes());
+    ihdr.extend(img.height.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &v in data {
+        c ^= v as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
 /// `_inspect`'s zoom: the box (left, top, right, bottom) of the frame,
 /// enlarged up to 4x so its longer side is at most 640 px, as JPEG at
 /// quality 80. Returns (jpeg, width, height).
@@ -395,6 +449,22 @@ mod tests {
                 / img.data.len() as f64;
             assert!(err < 6.0, "{w}x{h}: mean error {err}");
         }
+    }
+
+    #[test]
+    fn png_matches_zlib_stored_blocks() {
+        // Python: zlib.compress(rows, 0) in IDAT; Pillow reads it back.
+        let img = Rgb { width: 2, height: 2, data: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30] };
+        let want = "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73\
+                    00000019494441547801010e00f1ff00ff000000ff00000000ff0a141e1a58033acd98db4b\
+                    0000000049454e44ae426082";
+        let got: String = png(&img).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got, want);
+        // More than one stored block.
+        let big = pattern(300, 100);
+        let p = png(&big);
+        assert_eq!(&p[16..24], &[0, 0, 1, 44, 0, 0, 0, 100]);
+        assert_eq!(&p[p.len() - 12..], &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
     }
 
     #[test]

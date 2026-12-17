@@ -4,9 +4,12 @@
 //! through the safety gate, send it to the client and wait for the
 //! acknowledgement, until `done`, a stop, or the turn or time limit.
 //!
-//! The pointer lane (`point.rs`), `inspect` zooms and the run log are
-//! here. Not ported: `copy`, drawings, letting go of a held mouse button
-//! where it went down (see the README).
+//! The pointer lane (`point.rs`), `inspect` zooms, drawings (sent to a
+//! client that offers `draw`, the four v1 ink lines to any client, within
+//! the draw budget; `draw.event` comes back as feedback), `copy` (the
+//! region cut from the turn's frame as a PNG) and the run log are here.
+//! Not ported: letting go of a held mouse button where it went down (see
+//! the README).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,7 @@ use std::time::Duration;
 use skynet_gate::Action;
 use skynet_gate::rules::{FOCUS_KEYS, MODIFIER_KEYS};
 use skynet_lines::commands::{Elements, LineParser};
+use skynet_lines::draw::{DrawBudget, feedback_line, is_any_draw_verb, is_legacy};
 use skynet_lines::elements::{ElementTable, clean_text};
 use skynet_lines::{Command, Parsed, parse_line};
 use skynet_protocol::ev;
@@ -36,7 +40,15 @@ const MUTATING: &[&str] = &[
 const COORD_VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "inspect", "point_at", "circle", "arrow", "highlight", "copy",
 ];
-const GUIDE_VERBS: &[&str] = &["say", "done", "note", "task", "wait", "inspect"];
+/// Guide points and draws but never acts (`commands.GUIDE_VERBS`: these plus
+/// `SHOW_VERBS`, i.e. point_at, el_point and every drawing verb).
+pub const GUIDE_VERBS: &[&str] = &[
+    "say", "done", "note", "task", "wait", "inspect", "point_at", "el_point", "box", "highlight", "circle", "ellipse",
+    "line", "arrow", "stroke", "step", "label", "card", "text", "pen", "marker", "erase", "answer", "clear", "el_box",
+    "el_highlight", "el_circle", "el_ellipse", "el_arrow", "el_step", "el_label", "el_card", "el_answer",
+];
+/// `CLIPBOARD_NOTICE`: said once per task when `copy` replaced the user's clipboard.
+pub const CLIPBOARD_NOTICE: &str = "I copied a picture to your clipboard. It replaced what you had copied before.";
 const TEXT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"];
 pub const STOPPED_BEFORE_SEND: &str = "stopped before send";
 const MAX_RECOVERIES: u32 = 2;
@@ -156,6 +168,9 @@ pub struct Outcome {
     pub verdict: Option<Action>,
     pub error: Option<String>,
     pub skipped: bool,
+    /// Not drawn (no `draw` capability, or past the draw budget): refused
+    /// before it got a command id, and not a denial that stops anything.
+    pub soft: bool,
 }
 
 /// What the gate needs about where a line lands (`_plan`).
@@ -230,6 +245,49 @@ pub struct Brain {
     /// The pointer lane (`point "..."`): a Private-mode client and a
     /// configured pointer only.
     pointer: Option<crate::point::DexterPointer>,
+    /// The draw budget and the `draw.event` feedback, shared with the
+    /// session while this brain plans a task.
+    pub draw_lane: Arc<Mutex<DrawLane>>,
+    /// `copy` already told the user their clipboard changed (once per task).
+    clipboard_said: bool,
+}
+
+/// What a planning brain shares with its session about drawings: the draw
+/// budget, and `draw.event` feedback for the next turn (`Brain.draw_event`).
+#[derive(Debug, Default)]
+pub struct DrawLane {
+    pub budget: DrawBudget,
+    pub feedback: Vec<String>,
+}
+
+impl DrawLane {
+    /// `Brain.draw_event`: the client reported something about the drawings.
+    pub fn event(&mut self, kind: &str, ids: &[String], by: &str) {
+        if kind == "cleared" {
+            self.budget.cleared();
+        } else if kind == "dismissed" {
+            self.budget.dismissed(ids);
+        }
+        let line = feedback_line(kind, ids, by);
+        // The same news twice tells the model nothing new (a drawing that
+        // settled twice, a repeated pause): keep the first copy.
+        if !self.feedback.contains(&line) {
+            self.feedback.push(line);
+        }
+    }
+}
+
+/// `_draw_refusal`: why a draw line may not go out (capability, limits),
+/// or None (and it is counted against the budget).
+pub fn draw_refusal(draw: bool, budget: &mut DrawBudget, cmd: &Command, now: f64) -> Option<String> {
+    if !draw && !is_legacy(&cmd.verb, &cmd.args) {
+        return Some(
+            "this client cannot draw that; use say, point, or plain circle, arrow and highlight lines without \
+             labels, ids or options"
+                .into(),
+        );
+    }
+    budget.check(&cmd.verb, &cmd.args, now)
 }
 
 enum TurnError {
@@ -330,6 +388,8 @@ impl Brain {
             timings: vec![],
             extra_images: vec![],
             pointer,
+            draw_lane: Arc::new(Mutex::new(DrawLane::default())),
+            clipboard_said: false,
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
@@ -519,13 +579,19 @@ impl Brain {
         if self.guide && !is(v, GUIDE_VERBS) {
             return Some("guide_mode: Guide never acts".into());
         }
-        if skynet_lines::draw::is_any_draw_verb(v) {
-            return Some("drawing is not in the SkyNet Rust brain yet".into());
-        }
-        if v == "copy" {
-            return Some("copy is not in the SkyNet Rust brain yet".into());
-        }
         None
+    }
+
+    fn lane(&self) -> std::sync::MutexGuard<'_, DrawLane> {
+        self.draw_lane.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A kept drawing counted by the budget never stayed on screen (the
+    /// gate or the client refused it, or a stop skipped it): free its slot.
+    fn release_draw(&self, cmd: &Command) {
+        if is_any_draw_verb(&cmd.verb) {
+            self.lane().budget.release(&cmd.verb, &cmd.args);
+        }
     }
 
     fn repeats(&mut self, cmd: &Command) -> bool {
@@ -553,6 +619,7 @@ impl Brain {
                 verdict: None,
                 error: None,
                 skipped: true,
+                soft: false,
             });
             return Ok(());
         }
@@ -565,8 +632,28 @@ impl Brain {
                 verdict: Some(Action::Deny),
                 error: Some(why),
                 skipped: false,
+                soft: false,
             });
             return Ok(());
+        }
+        if is_any_draw_verb(&cmd.verb) {
+            let now = self.s.now();
+            let why = draw_refusal(self.prompt.draw, &mut self.lane().budget, &cmd, now);
+            if let Some(why) = why {
+                // Over a limit or not drawable on this client: no command id,
+                // the run goes on (a drawing is not an action).
+                self.turn_verbs.insert(cmd.verb.clone());
+                self.confirmed.push(format!("{} (not drawn: {why})", cmd.as_written()));
+                self.feedback.push(format!("{} not drawn: {why}", cmd.as_written()));
+                self.s.log("draw_refused", json!({"line": cmd.raw, "reason": why}));
+                self.outcomes.push(Outcome {
+                    verdict: Some(Action::Deny),
+                    error: None,
+                    skipped: false,
+                    soft: true,
+                });
+                return Ok(());
+            }
         }
         if cmd.verb == "point" {
             return self.point(&cmd, frame);
@@ -629,7 +716,11 @@ impl Brain {
             return Ok(());
         }
         let error = out.error.clone();
-        if error.is_some() && cmd.verb == "inspect" {
+        if error.is_some() && (cmd.verb == "inspect" || is_any_draw_verb(&cmd.verb)) {
+            // A drawing the client could not show (over a password field, too
+            // many on screen, drawing paused), or an inspect the client
+            // failed: the model gets the feedback line, nothing was acted on,
+            // the run goes on.
             return Ok(());
         }
         if error.is_some() || out.verdict == Some(Action::Deny) {
@@ -692,6 +783,7 @@ impl Brain {
                 verdict: Some(Action::Deny),
                 error: None,
                 skipped: true,
+                soft: false,
             });
         }
         self.showed = true;
@@ -701,7 +793,7 @@ impl Brain {
         let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         match cmd.verb.as_str() {
             "inspect" => self.inspect(cmd, frame),
-            "say" => self.said.push(text.clone()),
+            "say" | "answer" | "el_answer" => self.said.push(text.clone()),
             "done" => self.done_summary = Some(if text.is_empty() { "done".into() } else { text.clone() }),
             _ => {}
         }
@@ -762,11 +854,13 @@ impl Brain {
             };
         }
         if verdict.action == Action::Deny {
+            self.release_draw(cmd);
             self.confirmed.push(format!("{} (denied: {})", cmd.as_written(), verdict.reason));
             return Ok(Outcome {
                 verdict: Some(Action::Deny),
                 error: None,
                 skipped: false,
+                soft: false,
             });
         }
         {
@@ -787,11 +881,13 @@ impl Brain {
             st.typed_line = line;
         }
         if self.stopping() {
+            self.release_draw(cmd);
             self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
             return Ok(Outcome {
                 verdict: Some(verdict.action),
                 error: None,
                 skipped: true,
+                soft: false,
             });
         }
         let changes0 = s.lock().ring.changes;
@@ -847,22 +943,26 @@ impl Brain {
             if verdict.action == Action::Deny {
                 (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
             } else if self.stopping() {
+                self.release_draw(cmd);
                 self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
                 return Ok(Outcome {
                     verdict: Some(verdict.action),
                     error: None,
                     skipped: true,
+                    soft: false,
                 });
             } else {
                 (error, client_t) = self.execute(cmd, cmd_id, frame, false)?;
             }
         }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
+            self.release_draw(cmd);
             self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
             return Ok(Outcome {
                 verdict: Some(verdict.action),
                 error: None,
                 skipped: true,
+                soft: false,
             });
         }
         if moves_focus(cmd) {
@@ -894,12 +994,14 @@ impl Brain {
             s.lock().tasks.note(&text, note_task);
         }
         if let Some(e) = &error {
+            self.release_draw(cmd); // not on screen: its kept slot is free
             self.feedback.push(format!("{} failed: {e}", cmd.as_written()));
         }
         Ok(Outcome {
             verdict: Some(verdict.action),
             error,
             skipped: false,
+            soft: false,
         })
     }
 
@@ -914,7 +1016,12 @@ impl Brain {
                  click/move/scroll lines instead."
                     .into(),
             );
-            self.outcomes.push(Outcome { verdict: Some(Action::Allow), error: Some("no_pointer".into()), skipped: false });
+            self.outcomes.push(Outcome {
+                verdict: Some(Action::Allow),
+                error: Some("no_pointer".into()),
+                skipped: false,
+                soft: false,
+            });
             return Ok(());
         };
         let instruction = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1059,6 +1166,14 @@ impl Brain {
         if let Some(p) = target(cmd, frame) {
             item["target"] = p;
         }
+        if cmd.verb == "copy" {
+            // The picture is cut from the frame the model looked at, so it is
+            // exactly what it asked for and nothing the client did not send.
+            let Some(image) = crop_png(&frame.jpeg, cmd) else {
+                return Ok((Some("bad_command: nothing to copy in that region".into()), None));
+            };
+            item["image"] = image;
+        }
         if command_element(cmd).is_some() {
             let Some(table) = cmd.args.get("table").filter(|t| !t.is_null()) else {
                 return Ok((Some("no element table".into()), None));
@@ -1091,6 +1206,11 @@ impl Brain {
                 return Ok((Some(why.to_string()), None));
             }
         };
+        if cmd.verb == "copy" && mode != "dry-run" && !self.clipboard_said {
+            // The picture replaced whatever the user had copied: say so, once per task.
+            self.clipboard_said = true;
+            s.emit(ev::SAY, json!({"text": CLIPBOARD_NOTICE}));
+        }
         if cmd.verb == "scroll" {
             s.lock().last_scroll = Some((s.now(), cmd.int("dx"), cmd.int("dy")));
         }
@@ -1221,6 +1341,15 @@ impl Brain {
         let frame = frames.last().cloned().ok_or(TurnError::Model("no frame".into()))?;
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
+        {
+            let mut lane = self.draw_lane.lock().unwrap_or_else(|e| e.into_inner());
+            lane.budget.new_turn();
+            for line in std::mem::take(&mut lane.feedback) {
+                if !self.feedback.contains(&line) {
+                    self.feedback.push(line);
+                }
+            }
+        }
         self.planned_held = self.s.lock().gate_held.clone();
         if !self.extra_images.is_empty() {
             // The number of full screenshots is only known on this turn.
@@ -1697,7 +1826,7 @@ impl Brain {
                 break;
             }
             let last = self.outcomes.last();
-            if self.interrupted || last.is_some_and(|o| o.verdict == Some(Action::Deny)) {
+            if self.interrupted || last.is_some_and(|o| o.verdict == Some(Action::Deny) && !o.soft) {
                 break;
             }
         }
@@ -1937,6 +2066,21 @@ impl ReplanJob {
     }
 }
 
+/// `crop_png`: `copy X Y W H`'s region of a JPEG frame as a base64 PNG
+/// with its size, clipped to the frame, or None when less than 2x2 of it is
+/// inside.
+pub fn crop_png(jpeg: &[u8], cmd: &Command) -> Option<Value> {
+    let img = crate::image::decode(jpeg).ok()?;
+    let (x, y, w, h) = (cmd.int("x"), cmd.int("y"), cmd.int("w"), cmd.int("h"));
+    let (left, top) = (x.max(0), y.max(0));
+    let (right, bottom) = ((img.width as i64).min(x + w), (img.height as i64).min(y + h));
+    if right - left < 2 || bottom - top < 2 {
+        return None;
+    }
+    let crop = img.crop(left as u32, top as u32, right as u32, bottom as u32);
+    Some(json!({"png": crate::http::base64(&crate::image::png(&crop)), "width": crop.width, "height": crop.height}))
+}
+
 fn image(f: &Frame) -> Image {
     Image {
         jpeg: f.jpeg.clone(),
@@ -2039,6 +2183,8 @@ pub fn plan_task(
             r.error = "waiting for a fresh frame".into();
             return Ok(r);
         }
+        // `draw.event` from the client reaches this brain while it plans.
+        s.lock().planning = Some(b.draw_lane.clone());
         match &routine {
             None => b.run(&title),
             Some(r) => match b.replay(r)? {
@@ -2066,11 +2212,13 @@ pub fn plan_task(
                     b = Brain::new(s.clone(), Some(provider), decider, cancel.clone());
                     b.hints = s.planner_hints();
                     b.hints.push(hint);
+                    s.lock().planning = Some(b.draw_lane.clone());
                     b.run(&r.request)
                 }
             },
         }
     })();
+    s.lock().planning = None;
     drop(lock);
     let Ok(result) = outcome else {
         return; // stopped: Session::stop marks the task and says Paused

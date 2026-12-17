@@ -848,5 +848,98 @@ out["gestures"] = {
     "lane": {"capture": [50, 40, 301, 199], "steps": [[[g.kind, g.x, g.y, g.ticks], _lane.lines(g)] for g in _gs]},
 }
 
+# Drawings and copy in the planner (brain/loop.py, server/dispatch.py,
+# server/session.py): Guide's verbs, which draw lines a client with or
+# without `draw` gets (and the budget's answers), draw.event feedback, and
+# copy's crop of the frame. The brain's methods run on plain namespaces.
+import io as _io  # noqa: E402
+from types import SimpleNamespace as _NS  # noqa: E402
+
+try:
+    from PIL import Image as _Image  # noqa: E402
+
+    from skynet import draw as DR  # noqa: E402
+    from skynet.brain.loop import Brain as _Brain, BrainConfig as _BrainConfig  # noqa: E402
+
+    sys.modules["skynet.brain"].BrainConfig = _BrainConfig  # what the session takes from the stubbed package
+
+    stub_package("skynet.server", SRC / "skynet" / "server")
+    stt.__getattr__ = lambda name: _Anything  # the session's speech imports, never called here
+    from skynet.server import dispatch as DS  # noqa: E402
+    from skynet.server.session import Session as _Session  # noqa: E402
+
+    class _Table:
+        table = "t_fixture"
+        items = {3: {"role": "button", "title": "Send", "x": 600, "y": 300, "w": 80, "h": 30}}
+
+        def get(self, n):
+            return self.items.get(n)
+
+    _draw_lines = [
+        'circle 640 315 24 "Send"', "circle 640 315 24", "arrow 10 20 300 200", "arrow 10 20 300 200 straight",
+        "highlight 100 100 200 50", "highlight 100 100 200 50 keep", "clear", "box 100 100 200 50",
+        "rect 100 100 200 50", "oval 10 10 50 40", "badge 1 640 315", "callout 640 315 \"Click here\"",
+        "polyline 10 10 50 50 90 10", "highlighter 100 100 40 0", "eraser @a", "erase 0 0 100 100",
+        'answer "The **Start** button is at the bottom left."', "answer The menu is at the top",
+        "box #3 \"Send\"", "circle #3", "arrow #3 \"here\"", "step 2 #3", "label #3 \"Send\"", 'card #3 "Click it"',
+        'answer #3 "Click Send"', "highlight #3", "ellipse #3", "line 0 0 100 100", "text 50 50 \"hi\"",
+        "pen 100 100 10 0 0 10", "marker 100 100 40 0", 'label 10 10 "x" @n1 color=red keep',
+        "circle 640 315 24 @c keep", "circle 640 315 24 @c keep", "erase @c", 'answer "one"', 'answer "two"',
+        'answer "three"',
+    ]
+    _draw_out = {"guide_verbs": sorted(commands.GUIDE_VERBS), "show_verbs": sorted(commands.SHOW_VERBS),
+                 "refusals": [], "events": [], "brain_events": [], "copy": {}}
+    for _can in (True, False):
+        _now = [0.0]
+        _ns = _NS(cfg=_NS(draw=_can), draw_budget=DR.DrawBudget(), clock=_NS(now=lambda: _now[0]))
+        for _i, _line in enumerate(_draw_lines):
+            if _i % 7 == 0:
+                _ns.draw_budget.new_turn()  # a new planner turn every 7 lines
+            _now[0] = _i * 0.375
+            _c = commands.parse_line(_line, width=1280, height=720, elements=_Table())
+            _why = _Brain._draw_refusal(_ns, _c)
+            _draw_out["refusals"].append(
+                [_can, _line, _now[0], _c.raw, _c.verb, DR.is_legacy(_c), DR.text_of(_c), _why]
+            )
+    for _d in [
+        {"kind": "cleared"}, {"kind": "cleared", "by": "client"}, {"kind": "dismissed", "ids": ["a", "b-2"]},
+        {"kind": "dismissed", "by": "client"}, {"kind": "moved", "ids": ["x"]}, {"kind": "paused"},
+        {"kind": "resumed"}, {"kind": "paused"}, {"kind": "dismissed", "ids": ["bad id"]},
+        {"kind": "dismissed", "ids": ["a" * 25]}, {"kind": "dismissed", "ids": ["a"] * 33},
+        {"kind": "dismissed", "ids": ["a"] * 32}, {"kind": "moved"},
+    ]:
+        _sess = _NS(planning=None, draw_notes=[])
+        _sess.draw_notes = list(_draw_out["events"][-1]["notes"]) if _draw_out["events"] else []
+        try:
+            _Session.draw_event(_sess, _d)
+            _draw_out["events"].append({"in": _d, "error": None, "notes": _sess.draw_notes})
+        except ValueError as _e:
+            _draw_out["events"].append({"in": _d, "error": str(_e), "notes": _sess.draw_notes})
+    _bns = _NS(draw_budget=DR.DrawBudget(), feedback=[])
+    for _kind, _ids, _by in [("cleared", [], "user"), ("cleared", [], "user"), ("dismissed", ["k1"], "user"),
+                             ("dismissed", [], "client"), ("moved", ["k1", "k2"], "user"), ("paused", [], "user")]:
+        _c = commands.parse_line("circle 10 10 5 @k1 keep", width=1280, height=720)
+        _bns.draw_budget.check(_c, 1.0)
+        _Brain.draw_event(_bns, _kind, _ids, _by)
+        _draw_out["brain_events"].append([_kind, _ids, _by, list(_bns.feedback), sorted(_bns.draw_budget.kept),
+                                          _bns.draw_budget.kept_anonymous])
+    _pic = _Image.new("RGB", (64, 48))
+    for _y in range(48):
+        for _x in range(64):
+            _pic.putpixel((_x, _y), (_x * 4, _y * 5, 128))
+    _buf = _io.BytesIO()
+    _pic.save(_buf, "JPEG", quality=90)
+    _frame = _NS(jpeg=_buf.getvalue())
+    _crops = []
+    for _a in [(0, 0, 64, 48), (10, 10, 20, 8), (60, 40, 20, 20), (63, 47, 8, 8), (62, 10, 8, 8), (-5, -5, 20, 20),
+               (0, 0, 8, 8), (64, 0, 8, 8)]:
+        _r = DS.crop_png(_frame, dict(zip("xywh", _a)))
+        _crops.append([list(_a), None if _r is None else [_r["width"], _r["height"]]])
+    _draw_out["copy"] = {"jpeg": base64.b64encode(_buf.getvalue()).decode(), "crops": _crops,
+                         "notice": DS.CLIPBOARD_NOTICE}
+    out["draw"] = _draw_out
+except Exception as exc:  # noqa: BLE001
+    out["draw"] = {"skipped": repr(exc)}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")
