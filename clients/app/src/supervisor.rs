@@ -38,13 +38,22 @@ impl BrainConfig {
     }
 }
 
+/// The brain's file name. The installer puts it next to `skynet.exe`
+/// (`installer/skynet.wxs`).
+pub const BRAIN_NAME: &str = if cfg!(windows) { "skynet-brain.exe" } else { "skynet-brain" };
+
 /// The brain next to this program (`skynet-brain.exe`), or SKYNET_BRAIN.
 pub fn brain_exe() -> PathBuf {
-    if let Some(p) = std::env::var_os("SKYNET_BRAIN") {
+    brain_exe_from(std::env::var_os("SKYNET_BRAIN"), std::env::current_exe().ok())
+}
+
+/// `brain_exe` with the override and this program's path given; an empty
+/// override counts as unset.
+pub fn brain_exe_from(over: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = over.filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    let name = if cfg!(windows) { "skynet-brain.exe" } else { "skynet-brain" };
-    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).unwrap_or_else(|| PathBuf::from(name))
+    exe.and_then(|e| e.parent().map(|d| d.join(BRAIN_NAME))).unwrap_or_else(|| PathBuf::from(BRAIN_NAME))
 }
 
 pub trait Running: Send {
@@ -330,6 +339,18 @@ mod tests {
              "spawn 9003 SKYNET_PROVIDER,OPENAI_API_KEY", "stop 9003"]
         );
         assert!(!format!("{b:?}").contains("sk-1"), "keys never in debug output");
+    }
+
+    #[test]
+    fn the_brain_sits_next_to_the_app() {
+        // Where the MSI puts both (installer/skynet.wxs).
+        let dir = Path::new(r"C:\Users\u\AppData\Local\Programs\SkyNet");
+        let app = || Some(dir.join("skynet.exe"));
+        assert_eq!(brain_exe_from(None, app()), dir.join(BRAIN_NAME));
+        assert_eq!(brain_exe_from(Some("".into()), app()), dir.join(BRAIN_NAME), "empty: unset");
+        let own = r"D:\b\skynet-brain.exe";
+        assert_eq!(brain_exe_from(Some(own.into()), app()), PathBuf::from(own), "SKYNET_BRAIN wins");
+        assert_eq!(brain_exe_from(None, None), PathBuf::from(BRAIN_NAME));
     }
 
     #[test]
