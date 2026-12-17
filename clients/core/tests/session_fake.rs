@@ -1276,3 +1276,39 @@ fn a_confirmation_carries_the_gates_reason() {
     assert_eq!(asked[0].reason.as_deref(), Some("sends: control+enter"));
     assert_eq!(asked[1].reason, None);
 }
+
+/// A 2x2 RGB PNG from Python's zlib (row 2 with the Up filter).
+const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFUlEQVR42mP4z8DA8J+BCUj8//8fAB/8Bf3VYIUKAAAAAElFTkSuQmCC";
+
+#[test]
+fn copy_puts_the_brains_picture_on_the_clipboard() {
+    let copy = |mode: Mode, image: Value| {
+        let (mut c, mut brain, _) = session(mode, mode == Mode::Background);
+        let clip = fakes::FakeClipboard::default();
+        c.set_clipboard(Box::new(clip.clone()));
+        let cmd = json!([{"cmd_id": "c1", "line": "copy 10 20 2 2", "frame_seq": 1, "image": image}]);
+        (command(&mut brain, &mut c, cmd)[0].clone(), clip)
+    };
+    let image = json!({"png": PICTURE, "width": 2, "height": 2});
+    // Background: the PNG as it came, and the same pixels as a bitmap.
+    let (r, clip) = copy(Mode::Background, image.clone());
+    assert_eq!((r["ok"].clone(), r["observed"]["via"].clone()), (json!(true), json!("clipboard")), "{r}");
+    assert_eq!(r["observed"]["copied"], "picture");
+    let pictures = clip.pictures.borrow();
+    let (png, dib) = &pictures[0];
+    assert_eq!(png[..4], [0x89, b'P', b'N', b'G']);
+    assert_eq!(dib.len(), 124 + 2 * 2 * 4);
+    assert_eq!(&dib[124..128], &[255, 0, 255, 255], "bottom row first, BGRA");
+    // Dry-run: acknowledged, the clipboard untouched.
+    let (r, clip) = copy(Mode::DryRun, image.clone());
+    assert_eq!((r["ok"].clone(), r["observed"]["via"].clone()), (json!(true), json!("dry-run")), "{r}");
+    assert!(clip.pictures.borrow().is_empty());
+    // Guide never acts; a copy without its picture fails, as does a damaged one.
+    let (r, _) = copy(Mode::Guide, image);
+    assert_eq!(r["ok"], json!(false));
+    let (r, _) = copy(Mode::Background, Value::Null);
+    assert_eq!(r["error"], json!("bad_command: copy came without a picture"));
+    let (r, clip) = copy(Mode::Background, json!({"png": "aGVsbG8="}));
+    assert!(r["error"].as_str().unwrap().starts_with("bad_command: the picture"), "{r}");
+    assert!(clip.pictures.borrow().is_empty());
+}

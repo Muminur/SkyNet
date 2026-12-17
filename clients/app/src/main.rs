@@ -855,7 +855,9 @@ mod app {
         let overlay = win::overlay::WinOverlay::start()
             .ok()
             .map(|o| Box::new(o) as Box<dyn skynet_client_core::draw::Overlay>);
-        Ok(Parts { transport, backends, monitor: Some(Box::new(move || monitor.drain())), binding, overlay })
+        let clipboard = Some(Box::new(win::clipboard::WinClipboard) as Box<dyn skynet_client_core::clip::Clipboard>);
+        let monitor = Some(Box::new(move || monitor.drain()) as skynet_client_core::session::UserMonitor);
+        Ok(Parts { transport, backends, monitor, binding, overlay, clipboard })
     }
 
     fn icon() -> tray_icon::Icon {

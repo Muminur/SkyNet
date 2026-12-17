@@ -361,6 +361,20 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// Only with `copy X Y W H`: that region of the frame, cut by the brain,
+    /// for the clipboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<CopyImage>,
+}
+
+/// `WireCommand.image`: a base64 PNG and its size.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CopyImage {
+    pub png: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

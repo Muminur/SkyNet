@@ -183,6 +183,8 @@ pub struct Parts<T: Transport> {
     pub binding: Option<TargetBinding>,
     /// Drawings and the companion; with one, the session offers `draw`.
     pub overlay: Option<Box<dyn skynet_client_core::draw::Overlay>>,
+    /// Where `copy` puts its picture.
+    pub clipboard: Option<Box<dyn skynet_client_core::clip::Clipboard>>,
 }
 
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
@@ -605,6 +607,9 @@ fn open<T: Transport>(
     if let Some(o) = parts.overlay {
         c.set_overlay(o);
     }
+    if let Some(cb) = parts.clipboard {
+        c.set_clipboard(cb);
+    }
     let (p, n, limit, app) = (pill.clone(), notify.clone(), t.countdown_s, t.app.clone());
     c.set_confirmer(Box::new(move |r| {
         // Plain words for what, where and why; the line only when nothing better exists.
@@ -676,7 +681,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, p2, move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -733,7 +738,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, Arc::new(|_| {}), p2, move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -808,7 +813,7 @@ mod tests {
                 backends.input = Box::new(input.clone());
                 let user = user.clone();
                 let monitor: UserMonitor = Box::new(move || std::mem::take(&mut *user.lock().unwrap()));
-                Ok(Parts { transport: t, backends, monitor: Some(monitor), binding: None, overlay: None })
+                Ok(Parts { transport: t, backends, monitor: Some(monitor), binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -896,7 +901,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, Pill::default(), move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -953,7 +958,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, Pill::default(), move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -1120,7 +1125,7 @@ mod tests {
                     let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
                     if e3.swap(false, Ordering::SeqCst) { vec![key(10.0), key(10.3)] } else { vec![] }
                 });
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None, clipboard: None })
             })
         });
         let created = json!({"session": "s_1", "brain": "skynet/0.2"});
@@ -1191,7 +1196,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, Pill::default(), move |_t| {
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         // Memory set before the session starts goes out right after session.create.
@@ -1288,7 +1293,7 @@ mod tests {
             run(rx, notify, Pill::default(), move |t| {
                 o2.lock().unwrap().push(t.clone());
                 let t = transports.pop().ok_or("no more connections in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         let user = Target { mode: Mode::Background, ..target() };
@@ -1356,7 +1361,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, Arc::new(|_| {}), Pill::default(), move |_t| {
                 let t = transports.pop().ok_or("no more connections in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         tx.send(Cmd::Connect(Target { mode: Mode::Guide, ..target() })).unwrap();
@@ -1418,7 +1423,7 @@ mod tests {
         let session = std::thread::spawn(move || {
             run(rx, notify, Pill::default(), move |_t| {
                 let t = transports.pop().ok_or("no more connections in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         tx.send(Cmd::Memory("Recent tasks: open notepad".into())).unwrap();
@@ -1465,7 +1470,7 @@ mod tests {
                     return Err("cannot reach the brain: refused".to_string());
                 }
                 let t = transport.take().ok_or("one connection in this test")?;
-                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
             })
         });
         tx.send(Cmd::Connect(target())).unwrap();

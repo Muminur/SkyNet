@@ -175,6 +175,23 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+/// A clipboard that keeps every picture put on it (PNG, bitmap).
+#[derive(Clone, Default)]
+pub struct FakeClipboard {
+    pub pictures: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>,
+    pub fail: Rc<RefCell<Option<String>>>,
+}
+
+impl crate::clip::Clipboard for FakeClipboard {
+    fn put_picture(&mut self, png: &[u8], dib: &[u8]) -> Result<(), String> {
+        if let Some(e) = self.fail.borrow().clone() {
+            return Err(e);
+        }
+        self.pictures.borrow_mut().push((png.to_vec(), dib.to_vec()));
+        Ok(())
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
