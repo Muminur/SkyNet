@@ -177,11 +177,11 @@ fn chatgpt_needs_no_api_key_and_no_model() {
     assert_eq!(ChatGPTProvider::from_config("", &cfg).codex_bin, None);
     // Not found (or, without ownership checks, not trusted): plain words.
     let err = run(&mut ChatGPTProvider::from_config("", &cfg)).unwrap_err();
-    let want = if cfg!(unix) { "could not find a trusted Codex CLI" } else { "ownership" };
+    let want = if cfg!(any(unix, windows)) { "could not find a trusted Codex CLI" } else { "ownership" };
     assert!(err.contains(want), "{err}");
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn without_posix_ownership_checks_no_codex_is_trusted() {
     let dir = std::env::temp_dir().join(format!("skynet-codex-{}", skynet_brain::ids::hex128()));
@@ -198,6 +198,68 @@ fn without_posix_ownership_checks_no_codex_is_trusted() {
     let err = run(&mut ChatGPTProvider::from_config("", &cfg)).unwrap_err();
     assert!(err.contains("ownership") && err.contains("Choose another provider"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows: the lookup takes codex.exe or an npm shim, never runs either,
+/// and says why a Codex it found is refused. The trust rule itself is
+/// tested on a descriptor model in `tests/codex_trust.rs`.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("skynet-codex-{}", skynet_brain::ids::hex128()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_shim_without_its_native_binary_is_refused_with_a_reason() {
+        let t = tmp();
+        let npm = t.join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("codex.cmd"), "\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n").unwrap();
+        let dir = npm.to_string_lossy().into_owned();
+        let env = move |k: &str| (k == "PATH").then(|| dir.clone());
+        let nobody = t.join("nobody");
+        assert_eq!(chatgpt::find_codex("", &env, &nobody), None);
+        let why = chatgpt::locate("", &env, &nobody).unwrap_err().unwrap();
+        assert!(why.contains("npm shim") && why.contains("no native codex.exe"), "{why}");
+        let shim = npm.join("codex.cmd").to_string_lossy().into_owned();
+        let why = chatgpt::locate(&shim, &|_: &str| None, &nobody).unwrap_err().unwrap();
+        assert!(why.contains("no native codex.exe"), "{why}");
+        // The provider and doctor say why, and the rule.
+        let cfg = skynet_brain::Config { codex_bin: shim, provider: "chatgpt:".into(), ..Default::default() };
+        let err = run(&mut ChatGPTProvider::from_config("", &cfg)).unwrap_err();
+        assert!(err.contains("will not run the Codex CLI it found") && err.contains("TrustedInstaller"), "{err}");
+        let unexpected = |_: &[String]| -> Option<Output> { panic!("doctor must not run an untrusted Codex") };
+        let (line, fix) = chatgpt::plan_check_why(&cfg, chatgpt::locate_for(&cfg), &unexpected);
+        assert!(line.contains("not trusted"), "{line}");
+        assert!(fix.unwrap().contains("no native codex.exe"));
+        // Relative choices and other names are not taken.
+        assert_eq!(chatgpt::locate("codex.cmd", &|_: &str| None, &nobody), Err(None));
+        std::fs::remove_file(npm.join("codex.cmd")).unwrap();
+        std::fs::write(npm.join("codex.bat"), "@echo off\r\n").unwrap();
+        assert_eq!(chatgpt::locate("", &env, &nobody), Err(None));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_codex_environment_keeps_what_windows_needs() {
+        let env = [
+            ("SystemRoot", r"C:\Windows"),
+            ("USERPROFILE", r"C:\Users\u"),
+            ("Path", r"C:\evil"),
+            ("OPENAI_API_KEY", "sk-test-0000"),
+            ("Temp", r"C:\t"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let out = child_env(r"C:\nonexistent\codex.exe", env, Path::new(r"C:\nonexistent-home"));
+        let keys: HashSet<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, HashSet::from(["SystemRoot", "USERPROFILE", "Temp", "PATH"]));
+        let path = &out.iter().find(|(k, _)| k == "PATH").unwrap().1;
+        assert!(!path.contains("evil") && !path.contains("nonexistent"), "{path}");
+    }
 }
 
 #[cfg(unix)]
@@ -909,5 +971,11 @@ fn doctor_reports_presence_and_sign_in_without_tokens() {
             assert!(line.contains("Codex CLI not found") && !line.contains("ownership"));
             assert_eq!(fix.as_deref(), (provider != "fake:demo").then_some(chatgpt::INSTALL_HINT));
         }
+        // A Codex found but refused (Windows): why, and the rule.
+        let why = Err(Some("Users can change the folder C:\\x".into()));
+        let (line, fix) = chatgpt::plan_check_why(&cfg(provider), why, &unexpected);
+        assert!(line.contains("found but not trusted") && !line.contains("not found"), "{line}");
+        assert_eq!(fix.is_some(), provider != "fake:demo");
+        assert!(fix.is_none_or(|f| f.contains("Users can change the folder") && f.contains("TrustedInstaller")));
     }
 }

@@ -10,9 +10,12 @@
 //!   be owned by root or the user and not writable by others. It is never
 //!   installed or downloaded, and every Codex command runs with that one path,
 //!   a trimmed environment (no API keys) and the home or an empty folder as
-//!   its working folder. Trust rests on POSIX owners and mode bits: on Windows
-//!   no Codex is trusted yet (`ownership_issue`), exactly like the Python
-//!   brain.
+//!   its working folder. Trust rests on POSIX owners and mode bits. On
+//!   Windows (where the Python brain trusts no Codex) the rule is in
+//!   `codex_trust`: `codex.exe` and every folder up to the drive root must be
+//!   owned and changeable only by the user, SYSTEM, Administrators or
+//!   TrustedInstaller; an npm `codex.cmd` / `codex.ps1` shim is read, never
+//!   run, and stands for the native `codex.exe` its package ships.
 //! - The user's Codex credentials are never read; sign-in state comes from
 //!   the protocol's `account/read` or from `codex login status`, whose output
 //!   is classified and never printed.
@@ -162,6 +165,15 @@ const PATH_SEP: char = ';';
 /// folder cannot shadow a normal install.
 pub fn candidate_dirs(home: &Path) -> Vec<String> {
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // npm's default global folder (%APPDATA%\npm), then Cargo and
+        // ~/.local/bin.
+        return vec![
+            s(home.join("AppData").join("Roaming").join("npm")),
+            s(home.join(".cargo").join("bin")),
+            s(home.join(".local").join("bin")),
+        ];
+    }
     let mut dirs = vec![
         s(home.join(".local/bin")),
         "/opt/homebrew/bin".into(),
@@ -187,10 +199,10 @@ pub fn candidate_dirs(home: &Path) -> Vec<String> {
     dirs
 }
 
-/// Why no Codex can be trusted on this platform (Windows: no ownership check
-/// yet), or None.
+/// Why no Codex can be trusted on this platform (neither POSIX nor Windows:
+/// no ownership check), or None.
 pub fn ownership_issue() -> Option<&'static str> {
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         None
     } else {
         Some(
@@ -236,7 +248,13 @@ pub fn safe_owner(path: &Path) -> bool {
     st.mode() & 0o020 == 0 || TRUSTED_GIDS.contains(&st.gid())
 }
 
-#[cfg(not(unix))]
+/// Windows: the folder and every folder above it pass `codex_trust`.
+#[cfg(windows)]
+pub fn safe_owner(path: &Path) -> bool {
+    crate::codex_trust::folder(path).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn safe_owner(_path: &Path) -> bool {
     false
 }
@@ -244,11 +262,6 @@ pub fn safe_owner(_path: &Path) -> bool {
 #[cfg(unix)]
 fn executable(path: &Path) -> bool {
     posix::executable(path)
-}
-
-#[cfg(not(unix))]
-fn executable(_path: &Path) -> bool {
-    false
 }
 
 fn parent(p: &Path) -> PathBuf {
@@ -261,7 +274,32 @@ fn parent(p: &Path) -> PathBuf {
 /// `path` itself (absolute, unresolved) when it is an executable file that
 /// nobody but root, admins or this user can replace: the file, its folder,
 /// and the file and folder a symlink points to. Else None.
+///
+/// Windows: the resolved `codex.exe` (for an npm shim, the one its package
+/// ships) when it passes `codex_trust`.
 pub fn trusted_executable(path: &Path) -> Option<String> {
+    vet(path).ok()
+}
+
+/// `trusted_executable`, with why not on Windows (elsewhere the reason is
+/// None, as in Python).
+#[cfg(windows)]
+fn vet(path: &Path) -> Result<String, Option<String>> {
+    crate::codex_trust::resolve(path).map_err(Some)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn vet(_path: &Path) -> Result<String, Option<String>> {
+    Err(None)
+}
+
+#[cfg(unix)]
+fn vet(path: &Path) -> Result<String, Option<String>> {
+    posix_trusted_executable(path).ok_or(None)
+}
+
+#[cfg(unix)]
+fn posix_trusted_executable(path: &Path) -> Option<String> {
     if ownership_issue().is_some() || !path.is_absolute() {
         return None;
     }
@@ -307,32 +345,64 @@ fn expanduser(p: &str, home: &Path) -> String {
 /// folders come first, then absolute PATH folders. Every candidate must pass
 /// `trusted_executable`. `env` reads the environment (SKYNET_CODEX_BIN, PATH).
 pub fn find_codex(codex_bin: &str, env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<String> {
+    locate(codex_bin, env, home).ok()
+}
+
+/// `find_codex`, with why the first Codex it found was refused (Windows
+/// only; Err(None) when none was found, and always on POSIX).
+pub fn locate(codex_bin: &str, env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Result<String, Option<String>> {
     if ownership_issue().is_some() {
-        return None;
+        return Err(None);
     }
     let explicit = if codex_bin.is_empty() { env("SKYNET_CODEX_BIN").unwrap_or_default() } else { codex_bin.into() };
     let explicit = explicit.trim();
     if !explicit.is_empty() {
         let p = expanduser(explicit, home);
-        return if Path::new(&p).is_absolute() { trusted_executable(Path::new(&p)) } else { None };
+        return if Path::new(&p).is_absolute() { vet(Path::new(&p)) } else { Err(None) };
     }
     let mut seen = HashSet::new();
+    let mut why = None;
     let path = env("PATH").unwrap_or_default();
     for folder in candidate_dirs(home).into_iter().chain(path_dirs(&path)) {
-        if seen.contains(&folder) || !safe_owner(Path::new(&folder)) {
+        if seen.contains(&folder) {
+            continue;
+        }
+        if cfg!(windows) {
+            // The file PATH would run (codex.exe before the npm shims); its
+            // check covers this folder and every one above it.
+            seen.insert(folder.clone());
+            let Some(file) = CODEX_NAMES.iter().map(|n| Path::new(&folder).join(n)).find(|p| p.is_file()) else {
+                continue;
+            };
+            match vet(&file) {
+                Ok(found) => return Ok(found),
+                Err(e) => why = why.or(e),
+            }
+            continue;
+        }
+        if !safe_owner(Path::new(&folder)) {
             continue;
         }
         seen.insert(folder.clone());
-        if let Some(found) = trusted_executable(&Path::new(&folder).join("codex")) {
-            return Some(found);
+        if let Ok(found) = vet(&Path::new(&folder).join("codex")) {
+            return Ok(found);
         }
     }
-    None
+    Err(why)
 }
+
+/// What `codex` is on a Windows PATH, in PATHEXT order (.bat and .com are
+/// not taken).
+const CODEX_NAMES: &[&str] = &["codex.exe", "codex.cmd", "codex.ps1"];
 
 /// `find_codex` with the config and this process's environment and home.
 pub fn find_codex_for(cfg: &Config) -> Option<String> {
-    find_codex(&cfg.codex_bin, &|k| std::env::var(k).ok(), &crate::config::home())
+    locate_for(cfg).ok()
+}
+
+/// `locate` with the config and this process's environment and home.
+pub fn locate_for(cfg: &Config) -> Result<String, Option<String>> {
+    locate(&cfg.codex_bin, &|k| std::env::var(k).ok(), &crate::config::home())
 }
 
 /// Environment the Codex CLI gets: what it needs to run and reach the
@@ -359,18 +429,54 @@ pub const ENV_KEEP: &[&str] = &[
     "__CF_USER_TEXT_ENCODING",
 ];
 
+/// Also kept on Windows (names compared without case): what a Windows
+/// program needs to start, find the profile and reach the network.
+pub const WINDOWS_ENV_KEEP: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "COMPUTERNAME",
+    "PATHEXT",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+fn keep_env(k: &str) -> bool {
+    if cfg!(windows) {
+        let up = k.to_ascii_uppercase();
+        up != "PATH" && (ENV_KEEP.contains(&k) || WINDOWS_ENV_KEEP.contains(&up.as_str()) || k.starts_with("LC_"))
+    } else {
+        k != "PATH" && (ENV_KEEP.contains(&k) || k.starts_with("LC_"))
+    }
+}
+
 /// A trimmed environment for Codex. PATH holds only trusted folders: where
 /// `codex` was found, where it really lives (an npm install runs
 /// `#!/usr/bin/env node`), the usual install folders and the system ones.
 pub fn child_env(codex: &str, env: impl IntoIterator<Item = (String, String)>, home: &Path) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = env
-        .into_iter()
-        .filter(|(k, _)| k != "PATH" && (ENV_KEEP.contains(&k.as_str()) || k.starts_with("LC_")))
-        .collect();
+    let mut out: Vec<(String, String)> = env.into_iter().filter(|(k, _)| keep_env(k)).collect();
     let real = std::fs::canonicalize(codex).unwrap_or_else(|_| PathBuf::from(codex));
     let mut folders = vec![parent(Path::new(codex)).to_string_lossy().into_owned(), parent(&real).to_string_lossy().into_owned()];
     folders.extend(candidate_dirs(home));
-    folders.extend(SYSTEM_PATH.iter().map(|s| s.to_string()));
+    if cfg!(windows) {
+        // canonicalize's \\?\ form is the same folder as the plain one.
+        folders.retain(|f| !f.starts_with(r"\\?\"));
+        let root = out
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("SYSTEMROOT"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| r"C:\Windows".into());
+        folders.extend([Path::new(&root).join("System32").to_string_lossy().into_owned(), root]);
+    } else {
+        folders.extend(SYSTEM_PATH.iter().map(|s| s.to_string()));
+    }
     let mut path: Vec<String> = vec![];
     for f in folders {
         if !path.contains(&f) && Path::new(&f).is_dir() && safe_owner(Path::new(&f)) {
@@ -586,8 +692,23 @@ fn truthy(v: Option<&Value>) -> bool {
 /// plan". Runs only `codex login status` and reports its category: never a
 /// token, never the CLI's own output, and no credential file is opened.
 pub fn plan_check(cfg: &Config, codex: Option<String>, status: Run) -> (String, Option<String>) {
+    plan_check_why(cfg, codex.ok_or(None), status)
+}
+
+/// `plan_check` with `locate`'s answer: on Windows, why the Codex it found
+/// is not trusted.
+pub fn plan_check_why(cfg: &Config, codex: Result<String, Option<String>>, status: Run) -> (String, Option<String>) {
     let (vendor, _) = crate::config::split_spec(&cfg.provider);
     let selected = vendor == "chatgpt" || vendor == "codex";
+    let codex = match codex {
+        Ok(c) => Some(c),
+        Err(Some(why)) => {
+            let line =
+                "Codex CLI found but not trusted (optional: lets SkyNet use your ChatGPT plan, provider chatgpt:)";
+            return (line.into(), selected.then(|| untrusted_message(&why)));
+        }
+        Err(None) => None,
+    };
     let Some(codex) = codex else {
         if ownership_issue().is_some() {
             let line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)";
@@ -611,6 +732,11 @@ pub fn plan_check(cfg: &Config, codex: Option<String>, status: Run) -> (String, 
     let fix = (selected && (state == "signed-out" || state == "unknown"))
         .then(|| format!("The ChatGPT plan is selected but the Codex CLI is {words}. {SIGN_IN_HINT}"));
     (line, fix)
+}
+
+/// Why SkyNet will not run the Codex it found, and the rule.
+pub fn untrusted_message(why: &str) -> String {
+    format!("SkyNet will not run the Codex CLI it found: {why}. {}", crate::codex_trust::RULE)
 }
 
 // ---------------------------------------------------------------------- transport
@@ -1001,6 +1127,8 @@ pub struct ChatGPTProvider {
     pub model: String,
     name: String,
     pub codex_bin: Option<String>,
+    /// Why the Codex that was found is not trusted (Windows).
+    pub untrusted: Option<String>,
     pub workdir: Option<PathBuf>,
     pub effort: String,
     argv: Option<Vec<String>>,
@@ -1018,6 +1146,7 @@ impl ChatGPTProvider {
             model: model.into(),
             name: format!("chatgpt:{}", if model.is_empty() { "default" } else { model }),
             codex_bin: None,
+            untrusted: None,
             workdir: None,
             effort: "low".into(),
             argv: None,
@@ -1039,7 +1168,10 @@ impl ChatGPTProvider {
     /// `create`: the Codex found for this config, `<data_dir>/chatgpt-workdir`.
     pub fn from_config(model: &str, cfg: &Config) -> ChatGPTProvider {
         let mut p = ChatGPTProvider::new(model);
-        p.codex_bin = find_codex_for(cfg);
+        match locate_for(cfg) {
+            Ok(c) => p.codex_bin = Some(c),
+            Err(why) => p.untrusted = why,
+        }
         let data_dir = expanduser(&cfg.data_dir, &crate::config::home());
         p.workdir = Some(Path::new(&data_dir).join("chatgpt-workdir"));
         p.effort = cfg.codex_effort.clone();
@@ -1049,6 +1181,9 @@ impl ChatGPTProvider {
     fn launch(&mut self) -> Result<Vec<String>, String> {
         if self.argv.is_none() {
             let Some(codex) = &self.codex_bin else {
+                if let Some(why) = &self.untrusted {
+                    return Err(untrusted_message(why));
+                }
                 return Err(ownership_issue().unwrap_or(INSTALL_HINT).into());
             };
             self.argv = Some(launch_argv(codex, &run)?);
