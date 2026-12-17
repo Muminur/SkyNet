@@ -1,0 +1,261 @@
+# skynet-brain (Rust brain, phases B1 to B6)
+
+The SkyNet brain in Rust: a loopback-only WebSocket server at
+`ws://127.0.0.1:8765/v1/session` speaking protocol v1 like the Python
+`skynet serve` (B1), the planner with real model providers (B2), the
+decision backends, instant commands, memory, app notes and routines (B3),
+voice (B4), Live mode (B5), and the MCP server and command line (B6). The
+default planner is the scripted `fake:demo` (as in
+`clients/scripts/fake_brain.py`), so it runs with no key and no network.
+
+```
+cargo run --manifest-path clients/Cargo.toml -p skynet-brain            # ws://127.0.0.1:8765/v1/session
+cargo run --manifest-path clients/Cargo.toml -p skynet-brain -- --provider ollama:qwen3-vl:8b --decider local
+cargo run --manifest-path clients/Cargo.toml -p skynet-brain -- models openrouter
+cargo run --manifest-path clients/Cargo.toml -p skynet-windows -- --fake --text "show me a dry run"
+cargo test --manifest-path clients/Cargo.toml -p skynet-brain --locked
+```
+
+`--host` must be loopback (127.0.0.1, ::1 or localhost); anything else is
+refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
+closes (tests).
+
+## Configuration
+
+`~/.config/skynet/config.toml` (same keys as Python's config file), then
+`./skynet.toml` in the working directory (which may not set keys,
+endpoints, the model, the decider or safety settings: those keys are
+dropped with a warning), then SKYNET_* environment variables, then flags;
+`--config PATH` reads that file instead of both. TOML is parsed by
+`toml.rs`, a hand-written subset (no dates, no arrays of tables) checked
+against Python's `tomllib`. Environment variables and flags: `SKYNET_PROVIDER` (or
+`--provider`), `SKYNET_DECIDER` (`--decider`), `SKYNET_MAX_TURNS`,
+`SKYNET_MAX_TOKENS`, `SKYNET_FRAMES_PER_TURN`, `SKYNET_COORDINATE_SPACE`,
+`SKYNET_RISK_THRESHOLD`, `SKYNET_RISK_TIMEOUT_S`, `SKYNET_CONFIRMATIONS`,
+`SKYNET_STT_LANGUAGE`, `SKYNET_REASONING_EFFORT`, `SKYNET_OLLAMA_THINK`,
+`SKYNET_<VENDOR>_BASE_URL` (e.g. `SKYNET_OLLAMA_BASE_URL`),
+`SKYNET_ALLOW_CLEARTEXT_BASE_URL=1`, `SKYNET_DATA_DIR` (app notes and
+catalog cache, default `~/.skynet`), `SKYNET_APP_NOTES`, `SKYNET_FAKE_UNRELIABLE`
+(a seed: the fake planner's chunks repeated and reordered), `SKYNET_STT`
+(speech to text, default `openai:gpt-4o-mini-transcribe`), `SKYNET_STT_EARLY`,
+`SKYNET_PARTIAL_EVERY_S`, `SKYNET_LIVE_PROVIDER` (default
+`gemini-live:gemini-4-live`), `SKYNET_GROUNDER` (Live's pixel grounder,
+default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
+`SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
+`SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick).
+Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`,
+`DASHSCOPE_API_KEY` (Qwen Live).
+`SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
+a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
+
+Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
+`openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
+`vllm:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
+`openai` (the Decisions API), `fake`.
+
+### HTTPS
+
+`http://` (local model servers, the tests) runs on std alone. `https://`
+goes through ureq 3.6.0 with rustls 0.23.49 on ring and Mozilla's roots
+(webpki-roots 1.0.12): the `tls` feature, on by default, approved by the
+user on 2026-12-16. It builds on the GNU toolchain without cmake or NASM.
+Redirects are never followed. Live mode's `wss://` sockets use the same
+rustls and roots under tungstenite (`wsclient.rs`), no further crate.
+Without the feature, `https://` and `wss://` fail with a clear error and
+nothing is sent in cleartext.
+
+### On-device speech (`onnx` feature)
+
+`speech.rs` holds what needs no runtime: NeMo's and Whisper's log-mel
+front ends (own FFT and Slaney filters), the NeMo and Whisper tokenizers,
+and greedy Parakeet TDT, Canary AED and Whisper decoding over a model
+trait; all unit-tested. `speech_onnx.rs` runs the networks with ort
+2.0.0-rc.10 (approved 2026-12-16) behind `--features onnx`, off by
+default: ort's prebuilt ONNX Runtime exists for the MSVC toolchain only.
+With Visual Studio's C++ tools installed it builds and the brain's tests
+pass: `cargo +stable-x86_64-pc-windows-msvc test -p skynet-brain --features
+onnx --locked`. On the GNU toolchain it type-checks with `cargo check -p
+skynet-brain --features onnx,ort/alternative-backend`.
+Without the feature an installed model reports NO_RUNTIME as before.
+Measured on a 4-core Windows 10 PC (release build), a 4.1 s clip of
+Windows text-to-speech: Parakeet v3, the default on-device model, 2.6 s
+once loaded (10.6 s with the first load); Whisper small 14 s, word for word.
+Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
+model and WAV of your choice. Parity with onnx-asr is not checked (it is
+not installed here). The app should load the model in the background when
+on-device voice is on (Windows app Phase 3).
+
+### MCP and the command line
+
+```
+skynet-brain mcp                          # stdio
+SKYNET_MCP_TOKEN=<32+ chars> skynet-brain mcp --http 127.0.0.1:8766   # POST /mcp, Bearer token
+skynet-brain doctor [--ping] [--ping-spec SPEC]...
+skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]
+skynet-brain replay [RUN.jsonl | runs/]
+skynet-brain bench [--provider SPEC] [--provider-n N]
+skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH]
+```
+
+A serving brain writes `~/.skynet/control-<port>.json` (a loopback port
+and a random token) and answers one JSON line per request for the app
+session connected to it (`control.rs`). `skynet-brain mcp` is its client
+and offers `skynet_observe`, `skynet_run_task`, `skynet_task_status`,
+`skynet_tasks`, `skynet_act`, `skynet_point`, `skynet_decide`,
+`skynet_stop` and `skynet_set_mode` with Python's semantics (a caller's
+provider or decider only within the config, `egress.rs`). With no brain or
+no app, a local session answers in dry-run without screen frames (this
+brain does not capture). HTTP is stateless Streamable HTTP on 127.0.0.1
+only; every request needs exactly `Authorization: Bearer <token>`, and
+`SKYNET_PORT` names the brain's port (8765).
+
+`doctor` checks keys (names only), local model servers, the brain's port,
+voice and Live; `--ping` sends a tiny request per keyed vendor. `replay`
+reads the Python brain's JSONL run logs (this brain writes none yet).
+`bench` times providers (capture is the client's). `run` starts this brain
+in-process and the Windows client (`--client`, `SKYNET_CLIENT`, or next to
+this program) against it: dry-run by default; `--live` refuses scripted
+models, asks you to type `live` (unless `--yes-live`), says Esc twice
+stops it, and runs in Background mode (the headless client refuses Drive
+until the app's consent flow exists).
+
+### Live mode
+
+`live.start` (optionally `{"provider": "...", "speak": true}`) connects one
+realtime model; `live.stop`, Esc twice (`computer.input.nack` with scope
+`escape`) or a provider disconnect end it, each with a `live.state`. The
+model hears the microphone (media kind 2 goes to it while Live is on) and
+sees frames (at most its fps while the user talks or a tool runs, one per
+3 s otherwise, only when the picture changed), and acts through six tools:
+`act` (command lines; `@"target"` and find refs become coordinates, a raw
+coordinate is refused unless it lies within 16 px of something `find`
+returned), `find` (AX tree via `ax.query`, then a choice question to the
+decider, then the grounder), `check` (a yes/no to the decider on a frame
+taken after the last action), `say`, `draw` and `task`
+(delegate/add/status/stop). A batch holds the one acting turn and goes
+through the gate, the mode and the acting lock like an Insert; a stop
+cancels every running tool. A call the provider delivers again after a
+reconnect is answered from memory, never run twice.
+
+Backends: `gemini-live:` (setup, tool calls, session resumption across
+`goAway` and drops), `openai-realtime:` (server VAD, `input_image` items,
+the two newest kept), `qwen:` (experimental, never run against the live
+API, as in Python) and `fake:fixture` (energy VAD and the FixtureApp
+script: search for Jev, then open the second result). A client may pick
+only the configured `live_provider`, one in `allowed_providers` or a local
+one (`safety/egress.py`); Live stays off while voice stays on this
+computer (`stt = whisper-local` or an on-device model).
+
+## Layout
+
+| File | Python reference |
+|---|---|
+| `server.rs` | `server/__init__.py` (Hub, listener) |
+| `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
+| `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
+| `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, anthropic, gemini) |
+| `http.rs` | `providers/_http.py` (SSE parsing, error text) |
+| `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, fake) |
+| `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, ordered verdict, typed line), `decide/local.py` word lists; rules from `skynet-gate` |
+| `config.rs` | `config.py` (keys, base URLs, checks), `cli._key_vendor` |
+| `redact.rs` | `redact.py` |
+| `catalog.rs` | `catalog.py` |
+| `pyjson.rs` | Python's `json.dumps` formatting for prompt text |
+| `instant.rs` | `instant.py`, `open_links.instant_link` |
+| `stream_guard.rs` | `brain/stream_guard.py` (and `fake.unreliable`) |
+| `acting.rs` | `safety/acting.py` (`~/.skynet/acting.lock`) |
+| `app_notes.rs` | `app_notes.py` (`<data dir>/app-notes.json`, same format) |
+| `routines.rs` | `tasks/routines.py`, `server/routines.py` |
+| `toml.rs` | the TOML subset the config files use |
+| `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
+| `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
+| `local_speech.rs`, `sha256.rs` | `audio/local_speech.py` (catalog, install, checks) |
+| `live.rs`, `live_text.rs` | `live/agent.py` (tools, pumps; prompt and tool table generated) |
+| `live_backends.rs` | `live/base.py`, `fake.py`, `gemini.py`, `openai.py`, `qwen.py`, `providers/gemini_live.py` |
+| `live_resolve.rs` | `live/resolve.py` |
+| `wsclient.rs` | `websockets` client (ws:// and wss://) |
+| `egress.rs` | `safety/egress.py` |
+| `control.rs`, `mcp.rs` | `server/__init__.py` control channel, `mcp/__init__.py` |
+| `cli.rs` | `cli.py` (doctor, notes, replay, bench, run) |
+| `speech.rs`, `speech_onnx.rs` | onnx-asr's front ends and decoders (on-device speech) |
+
+## Tests
+
+All offline; every URL is http://127.0.0.1.
+
+- `tests/client_parity.rs`: the six Rust client end-to-end runs of
+  `clients/core/tests/brain_e2e.rs`, unchanged, against this brain.
+- `tests/protocol.rs`: handshake rules, error events, the confirm flow,
+  Guide mode, instant commands; every brain frame is checked against the
+  protocol types.
+- `tests/prompt_parity.rs`, `tests/redact_parity.rs`, the payload test in
+  `tests/providers.rs`: Rust output against what the Python code produces
+  for the same inputs. `tests/fixtures/python.json` (and `prompt_text.rs`,
+  `decide_text.rs`) are written by `tests/fixtures/gen_fixtures.py`, which
+  imports the pure Python modules from `src/` with the system Python and
+  installs nothing: `python -I clients/brain/server/tests/fixtures/gen_fixtures.py`.
+- `tests/providers.rs`: each adapter against a mock server replaying the
+  API's stream and error shapes.
+- `tests/planner_e2e.rs`: the Rust client, this brain and `ollama:` against
+  a mock model server, end to end.
+- B3 parity (`fixtures/python.json` again): `instant_parity.rs` (every
+  phrase of the Python instant-command tests, four contexts),
+  `stream_guard_parity.rs`, `toml_parity.rs` (`tomllib`), `notes_parity.rs`
+  (memory and history hints, Insert text, app notes), `routines_parity.rs`
+  (field names, reading, resolving, catalog, recording).
+- `tests/session_b3.rs`: over the wire, a routine replayed through the gate
+  and handed to the planner, a second acting agent refused, memory, history
+  and app notes in the prompt, needs_replan stopping a stale plan, and the
+  Decisions request.
+- B4: `audio_parity.rs` (levels, VAD, stop words, WAV, resampling against
+  Python) and `voice_e2e.rs` (push to talk over the wire, `whisper-local`
+  against a mock, the 120 s cap).
+- B5: `live_parity.rs` (the resolver's matches, the Gemini setup message and
+  socket URLs against Python) and `live_e2e.rs` (`fake:fixture` end to end
+  with AX lookups and command batches; Gemini Live and OpenAI Realtime
+  against local ws:// mocks that check setup, tools, frames, audio,
+  resumption and a repeated call; refusals). Every Live frame is checked
+  against the protocol types.
+- B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
+  scripted app: observe, act, run_task, task_status, decide, set_mode,
+  stop, an egress refusal; HTTP auth; doctor; run's refusals) and unit
+  tests for the JSON-RPC handling, replay, notes and the timing table.
+- Test brains run with a home folder of their own (USERPROFILE/HOME), so
+  they never touch `~/.skynet` or the user's acting lock.
+
+## What differs from the Python brain
+
+- Not here: the owner token (Drive only with `drive_allowed`), telemetry and run logs,
+  the pointer lane, drawings and `point` (refused with feedback), `copy`,
+  zoom crops for `inspect`, the frame guard, background global-shortcut
+  refusal, letting go of a held mouse button where it went down; the CLI's
+  own capture and input (`run` uses the client), `bench capture`, `bench
+  live`, `update`, and doctor's macOS permission, pointer, ChatGPT-plan
+  and agent-CLI checks.
+- Refocusing (#236) is not ported: it belongs to the local terminal run
+  (terminal confirmations, the OS front app); a session server has no
+  terminal, and Python's server sessions do not refocus either. The Drive
+  check that an opened app is in front (`_app_check`) is ported.
+- Providers not ported: Vercel AI Gateway, ChatGPT/Codex. Deciders not
+  ported: Jev, Nemotron.
+- Live: no JPEG decoder, so frames go whole (no changed-region crops for
+  OpenAI Realtime) and the change gate compares bytes; no frame guard
+  (Python's bench-only check for light outside the target's windows; the
+  client's own window mask is what keeps Private mode private); no
+  WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
+  models install and check but do not transcribe yet (no ONNX runtime).
+- Config: no HTTP proxy support; TOML dates and arrays of tables are
+  refused; Python-only settings (capture, pointer) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
+- Gate: no fast path (every element line asks the decider), no "starts
+  another agent" rule, no backslash continuation in the typed line. The
+  decider timeout is the HTTP read timeout. Name checks fold the forms that
+  matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
+  scripts by code point range, without full NFKC or name tables.
+- The model stream is read on the task thread and lines are gated as they
+  are dispatched; the stream guard and the needs_replan watch (a thread per
+  turn) are as in Python.
+- Frames: the JPEG header is read, not decoded. A pixel line planned on an
+  older frame counts as stale whenever the newer picture differs.

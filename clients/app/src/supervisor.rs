@@ -355,7 +355,8 @@ mod tests {
 
     #[test]
     fn the_port_line() {
-        assert_eq!(read_port(&b"PORT 51234\n"[..], Duration::from_secs(1)).unwrap(), 51234);
-        assert!(read_port(&b"oops\n"[..], Duration::from_secs(1)).is_err());
+        // Generous waits: the reader thread can start late on a busy machine.
+        assert_eq!(read_port(&b"PORT 51234\n"[..], Duration::from_secs(10)).unwrap(), 51234);
+        assert!(read_port(&b"oops\n"[..], Duration::from_secs(10)).is_err());
     }
 }

@@ -1,0 +1,674 @@
+//! On-device speech recognition without the runtime: the parts of
+//! `onnx-asr` that are plain arithmetic, so they test without ONNX Runtime.
+//!
+//! - Front ends: NeMo's log-mel features (Parakeet, Canary: pre-emphasis,
+//!   512-point STFT of a 400-sample Hann window, Slaney mel filters, log,
+//!   per-feature normalization) and Whisper's (30 s window, reflect padding,
+//!   log10, dynamic range clamp).
+//! - Tokens: NeMo `vocab.txt` (SentencePiece pieces), Whisper `vocab.json`
+//!   and `added_tokens.json` (byte-level BPE).
+//! - Greedy decoders over a model trait: Parakeet TDT (token and duration
+//!   heads), Canary AED and Whisper (prompt, then argmax to end of text).
+//!
+//! `speech_onnx.rs` (the `onnx` feature) runs the networks behind these traits.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use regex::Regex;
+use serde_json::Value;
+
+pub const RATE: u32 = 16_000;
+pub const HOP: usize = 160;
+
+// ---------------------------------------------------------------- FFT
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct C {
+    re: f64,
+    im: f64,
+}
+
+impl C {
+    fn mul(self, o: C) -> C {
+        C { re: self.re * o.re - self.im * o.im, im: self.re * o.im + self.im * o.re }
+    }
+
+    fn add(self, o: C) -> C {
+        C { re: self.re + o.re, im: self.im + o.im }
+    }
+}
+
+/// A mixed-radix FFT for any size (smallest prime factor first; a plain
+/// DFT for a prime size). 512 and 400 are all the front ends use.
+pub struct Fft {
+    n: usize,
+    twiddles: Vec<C>,
+}
+
+fn smallest_factor(n: usize) -> usize {
+    (2..).take_while(|p| p * p <= n).find(|p| n % p == 0).unwrap_or(n)
+}
+
+impl Fft {
+    pub fn new(n: usize) -> Fft {
+        let twiddles = (0..n.max(1))
+            .map(|k| {
+                let a = -2.0 * PI * k as f64 / n as f64;
+                C { re: a.cos(), im: a.sin() }
+            })
+            .collect();
+        Fft { n, twiddles }
+    }
+
+    fn rec(&self, x: &[C], offset: usize, stride: usize, n: usize, out: &mut [C]) {
+        if n == 1 {
+            out[0] = x[offset];
+            return;
+        }
+        let p = smallest_factor(n);
+        let m = n / p;
+        for k in 0..p {
+            self.rec(x, offset + k * stride, stride * p, m, &mut out[k * m..(k + 1) * m]);
+        }
+        // W_n^e = twiddles[e * tw] with the table for size self.n.
+        let tw = self.n / n;
+        let mut tmp = vec![C::default(); p];
+        for j in 0..m {
+            for (q, t) in tmp.iter_mut().enumerate() {
+                let mut acc = C::default();
+                for k in 0..p {
+                    let e = (k * (j + q * m)) % n;
+                    acc = acc.add(out[k * m + j].mul(self.twiddles[e * tw]));
+                }
+                *t = acc;
+            }
+            for (q, t) in tmp.iter().enumerate() {
+                out[q * m + j] = *t;
+            }
+        }
+    }
+
+    /// |X[k]|^2 for k in 0..=n/2 of a real frame of length n.
+    pub fn power(&self, frame: &[f64]) -> Vec<f64> {
+        let x: Vec<C> = frame.iter().map(|&re| C { re, im: 0.0 }).collect();
+        let mut out = vec![C::default(); self.n];
+        self.rec(&x, 0, 1, self.n, &mut out);
+        out[..self.n / 2 + 1].iter().map(|c| c.re * c.re + c.im * c.im).collect()
+    }
+}
+
+// ---------------------------------------------------------------- mel filters
+
+fn hz_to_mel(f: f64) -> f64 {
+    // Slaney: linear below 1 kHz, logarithmic above (librosa's default).
+    let f_sp = 200.0 / 3.0;
+    if f >= 1000.0 { 15.0 + (f / 1000.0).ln() / (6.4f64.ln() / 27.0) } else { f / f_sp }
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    if m >= 15.0 { 1000.0 * ((6.4f64.ln() / 27.0) * (m - 15.0)).exp() } else { f_sp * m }
+}
+
+/// `librosa.filters.mel(sr, n_fft, n_mels, fmin, fmax, norm="slaney")`:
+/// n_mels rows of n_fft/2 + 1 weights.
+pub fn mel_filters(sr: u32, n_fft: usize, n_mels: usize, fmin: f64, fmax: f64) -> Vec<Vec<f64>> {
+    let bins = n_fft / 2 + 1;
+    let fft_freqs: Vec<f64> = (0..bins).map(|i| i as f64 * sr as f64 / 2.0 / (bins - 1) as f64).collect();
+    let (lo, hi) = (hz_to_mel(fmin), hz_to_mel(fmax));
+    let mel_f: Vec<f64> = (0..n_mels + 2).map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (n_mels + 1) as f64)).collect();
+    (0..n_mels)
+        .map(|i| {
+            let (f0, f1, f2) = (mel_f[i], mel_f[i + 1], mel_f[i + 2]);
+            let enorm = 2.0 / (f2 - f0);
+            fft_freqs
+                .iter()
+                .map(|&f| {
+                    let lower = (f - f0) / (f1 - f0);
+                    let upper = (f2 - f) / (f2 - f1);
+                    lower.min(upper).max(0.0) * enorm
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn hann(n: usize, periodic: bool) -> Vec<f64> {
+    let d = if periodic { n as f64 } else { (n - 1) as f64 };
+    (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / d).cos()).collect()
+}
+
+/// Features as [n_mels][frames], f32 for the encoder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Features {
+    pub n_mels: usize,
+    pub frames: usize,
+    /// Row-major: mel 0's frames first.
+    pub data: Vec<f32>,
+}
+
+impl Features {
+    pub fn at(&self, mel: usize, frame: usize) -> f32 {
+        self.data[mel * self.frames + frame]
+    }
+}
+
+/// Power spectra of centred frames (`torch.stft` / numpy with center=True).
+fn stft_power(x: &[f64], n_fft: usize, win: &[f64], reflect: bool) -> Vec<Vec<f64>> {
+    let pad = n_fft / 2;
+    let len = x.len();
+    let sample = |i: isize| -> f64 {
+        if i >= 0 && (i as usize) < len {
+            return x[i as usize];
+        }
+        if !reflect || len < 2 {
+            return 0.0;
+        }
+        // numpy "reflect": the edge sample is not repeated.
+        let period = 2 * (len as isize - 1);
+        let mut j = i.rem_euclid(period);
+        if j >= len as isize {
+            j = period - j;
+        }
+        x[j as usize]
+    };
+    // The window centred in the n_fft frame (torch pads a shorter window).
+    let left = (n_fft - win.len()) / 2;
+    let frames = 1 + len / HOP;
+    let fft = Fft::new(n_fft);
+    (0..frames)
+        .map(|t| {
+            let start = (t * HOP) as isize - pad as isize;
+            let frame: Vec<f64> = (0..n_fft)
+                .map(|i| {
+                    let w = if i >= left && i < left + win.len() { win[i - left] } else { 0.0 };
+                    if w == 0.0 { 0.0 } else { w * sample(start + i as isize) }
+                })
+                .collect();
+            fft.power(&frame)
+        })
+        .collect()
+}
+
+/// NeMo's `AudioToMelSpectrogramPreprocessor` at inference (no dither):
+/// 0.97 pre-emphasis, n_fft 512, window 400 (symmetric Hann), hop 160,
+/// zero padding, power, Slaney mels to 8 kHz, ln(x + 2^-24), then each mel
+/// normalized over time (mean, unbiased std + 1e-5).
+pub fn nemo_features(wave: &[f32], n_mels: usize) -> Features {
+    let mut x: Vec<f64> = wave.iter().map(|&v| v as f64).collect();
+    for i in (1..x.len()).rev() {
+        x[i] -= 0.97 * x[i - 1];
+    }
+    let spec = stft_power(&x, 512, &hann(400, false), false);
+    let fb = mel_filters(RATE, 512, n_mels, 0.0, 8000.0);
+    let frames = spec.len();
+    let guard = 2f64.powi(-24);
+    let mut rows: Vec<Vec<f64>> = fb
+        .iter()
+        .map(|w| spec.iter().map(|p| (w.iter().zip(p).map(|(a, b)| a * b).sum::<f64>() + guard).ln()).collect())
+        .collect();
+    let valid = wave.len() / HOP + 1;
+    for row in rows.iter_mut() {
+        let n = valid.min(frames);
+        let mean = row[..n].iter().sum::<f64>() / n as f64;
+        let var = if n > 1 { row[..n].iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
+        let std = var.sqrt() + 1e-5;
+        for (t, v) in row.iter_mut().enumerate() {
+            *v = if t < n { (*v - mean) / std } else { 0.0 };
+        }
+    }
+    Features { n_mels, frames, data: rows.into_iter().flatten().map(|v| v as f32).collect() }
+}
+
+pub const WHISPER_SAMPLES: usize = 30 * RATE as usize;
+pub const WHISPER_FRAMES: usize = 3000;
+
+/// `WhisperFeatureExtractor`: the wave padded (or cut) to 30 s, n_fft 400
+/// with a periodic Hann window, hop 160, reflect padding, power, Slaney
+/// mels, log10(max(x, 1e-10)) without the last frame, clamped to 8 below
+/// the peak, then (x + 4) / 4.
+pub fn whisper_features(wave: &[f32], n_mels: usize) -> Features {
+    let mut x: Vec<f64> = wave.iter().take(WHISPER_SAMPLES).map(|&v| v as f64).collect();
+    x.resize(WHISPER_SAMPLES, 0.0);
+    let spec = stft_power(&x, 400, &hann(400, true), true);
+    let fb = mel_filters(RATE, 400, n_mels, 0.0, 8000.0);
+    let frames = spec.len() - 1;
+    let mut rows: Vec<Vec<f64>> = fb
+        .iter()
+        .map(|w| {
+            spec[..frames].iter().map(|p| w.iter().zip(p).map(|(a, b)| a * b).sum::<f64>().max(1e-10).log10()).collect()
+        })
+        .collect();
+    let peak = rows.iter().flatten().copied().fold(f64::MIN, f64::max);
+    for row in rows.iter_mut() {
+        for v in row.iter_mut() {
+            *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+        }
+    }
+    Features { n_mels, frames, data: rows.into_iter().flatten().map(|v| v as f32).collect() }
+}
+
+/// PCM16LE at `rate` -> f32 samples at 16 kHz, linearly interpolated like
+/// the Python brain's `np.interp`.
+pub fn wave_16k(pcm: &[u8], rate: u32) -> Vec<f32> {
+    let w: Vec<f32> = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+    if rate == RATE || w.is_empty() {
+        return w;
+    }
+    let n = (w.len() as f64 * RATE as f64 / rate as f64) as usize;
+    (0..n)
+        .map(|i| {
+            let at = i as f64 * rate as f64 / RATE as f64;
+            let j = at as usize;
+            let f = (at - j as f64) as f32;
+            let a = w[j.min(w.len() - 1)];
+            let b = w[(j + 1).min(w.len() - 1)];
+            a + (b - a) * f
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- tokens
+
+/// NeMo's `vocab.txt`: one `piece id` per line.
+#[derive(Debug, Clone, Default)]
+pub struct Vocab {
+    pub pieces: Vec<String>,
+    pub ids: HashMap<String, i64>,
+}
+
+impl Vocab {
+    pub fn parse(text: &str) -> Result<Vocab, String> {
+        let mut v = Vocab::default();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let (piece, id) = line.rsplit_once(' ').ok_or_else(|| format!("bad vocab line {line:?}"))?;
+            let id: usize = id.trim().parse().map_err(|_| format!("bad vocab id in {line:?}"))?;
+            if v.pieces.len() <= id {
+                v.pieces.resize(id + 1, String::new());
+            }
+            v.pieces[id] = piece.to_string();
+            v.ids.insert(piece.to_string(), id as i64);
+        }
+        Ok(v)
+    }
+
+    pub fn id(&self, piece: &str) -> Result<i64, String> {
+        self.ids.get(piece).copied().ok_or_else(|| format!("the vocabulary has no {piece}"))
+    }
+
+    /// SentencePiece pieces to text: `▁` is a space; no space at the start
+    /// or before punctuation (onnx-asr's DECODE_SPACE_PATTERN).
+    pub fn decode(&self, tokens: &[i64]) -> String {
+        let joined: String = tokens
+            .iter()
+            .filter_map(|&t| self.pieces.get(t as usize))
+            .filter(|p| !(p.starts_with("<|") && p.ends_with("|>")) && p.as_str() != "<blk>")
+            .map(|p| p.replace('\u{2581}', " "))
+            .collect();
+        space_pattern()
+            .replace_all(&joined, |c: &regex::Captures| if c.get(1).is_some() { " " } else { "" })
+            .into_owned()
+    }
+}
+
+fn space_pattern() -> &'static Regex {
+    static R: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| Regex::new(r"\A\s|\s\B|(\s)\b").unwrap())
+}
+
+/// GPT-2's byte <-> printable character table (`bytes_to_unicode`).
+fn byte_decoder() -> HashMap<char, u8> {
+    let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32).chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
+    let mut cs = bs.clone();
+    let mut n = 0;
+    for b in 0..256u32 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    bs.into_iter().zip(cs).map(|(b, c)| (char::from_u32(c).unwrap(), b as u8)).collect()
+}
+
+/// Whisper's tokenizer: `vocab.json` and `added_tokens.json`.
+#[derive(Debug, Clone, Default)]
+pub struct WhisperTokens {
+    pub tokens: HashMap<i64, String>,
+    pub special: HashMap<String, i64>,
+}
+
+impl WhisperTokens {
+    pub fn parse(vocab_json: &str, added_json: &str) -> Result<WhisperTokens, String> {
+        let table = |text: &str| -> Result<Vec<(String, i64)>, String> {
+            let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            Ok(v.as_object().ok_or("not a JSON object")?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_i64()?))).collect())
+        };
+        let mut t = WhisperTokens::default();
+        for (k, id) in table(vocab_json)? {
+            t.tokens.insert(id, k);
+        }
+        for (k, id) in table(added_json)? {
+            t.special.insert(k, id);
+        }
+        Ok(t)
+    }
+
+    /// A special token's id: `added_tokens.json`, else `vocab.json` (where
+    /// `<|endoftext|>` lives).
+    pub fn id(&self, name: &str) -> Result<i64, String> {
+        self.special
+            .get(name)
+            .copied()
+            .or_else(|| self.tokens.iter().find(|(_, t)| t.as_str() == name).map(|(id, _)| *id))
+            .ok_or_else(|| format!("the tokenizer has no {name}"))
+    }
+
+    /// Language tokens (`<|en|>` ...): id -> code.
+    pub fn languages(&self) -> Vec<(i64, String)> {
+        let mut v: Vec<(i64, String)> = self
+            .special
+            .iter()
+            .filter_map(|(k, &id)| {
+                let code = k.strip_prefix("<|")?.strip_suffix("|>")?;
+                (code.len() <= 3 && code.chars().all(|c| c.is_ascii_lowercase()) || code == "haw" || code == "yue")
+                    .then(|| (id, code.to_string()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Byte-level BPE to text, special tokens dropped.
+    pub fn decode(&self, ids: &[i64]) -> String {
+        let eot = self.id("<|endoftext|>").unwrap_or(i64::MAX);
+        let table = byte_decoder();
+        let bytes: Vec<u8> = ids
+            .iter()
+            .filter(|&&id| id < eot)
+            .filter_map(|id| self.tokens.get(id))
+            .flat_map(|t| t.chars().filter_map(|c| table.get(&c).copied()).collect::<Vec<_>>())
+            .collect();
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    }
+}
+
+// ---------------------------------------------------------------- decoders
+
+fn argmax(v: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, x) in v.iter().enumerate() {
+        if *x > v[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The TDT prediction and joint network for one encoder frame.
+pub trait TdtJoint {
+    type State: Clone;
+    fn initial(&mut self) -> Result<Self::State, String>;
+    /// Logits over the vocabulary (blank included) then the durations, and
+    /// the state after feeding `token`.
+    fn step(&mut self, frame: &[f32], token: i64, state: &Self::State) -> Result<(Vec<f32>, Self::State), String>;
+}
+
+pub const TDT_MAX_TOKENS_PER_STEP: usize = 10;
+
+/// Greedy TDT decoding (`NemoConformerTdt._decoding`): at each frame emit
+/// the best token (the state moves on only for a real token), then jump by
+/// the best duration; a blank or ten tokens at one frame move one frame.
+/// `frames`: encoder frames, each of the encoder's width. Returns (token, frame).
+pub fn tdt_greedy<J: TdtJoint>(
+    joint: &mut J,
+    frames: &[Vec<f32>],
+    vocab_size: usize,
+    blank: i64,
+) -> Result<Vec<(i64, usize)>, String> {
+    let mut state = joint.initial()?;
+    let mut out: Vec<(i64, usize)> = vec![];
+    let (mut t, mut emitted) = (0usize, 0usize);
+    while t < frames.len() {
+        let last = out.last().map_or(blank, |(tok, _)| *tok);
+        let (logits, next) = joint.step(&frames[t], last, &state)?;
+        if logits.len() < vocab_size {
+            return Err("the joint network returned too few logits".into());
+        }
+        let token = argmax(&logits[..vocab_size]) as i64;
+        let step = if logits.len() > vocab_size { argmax(&logits[vocab_size..]) } else { 0 };
+        if token != blank {
+            state = next;
+            out.push((token, t));
+            emitted += 1;
+        }
+        if step > 0 {
+            t += step;
+            emitted = 0;
+        } else if token == blank || emitted == TDT_MAX_TOKENS_PER_STEP {
+            t += 1;
+            emitted = 0;
+        }
+    }
+    Ok(out)
+}
+
+/// An autoregressive decoder: logits for the next token after `tokens`
+/// (the model may cache everything but the last one).
+pub trait NextToken {
+    fn next(&mut self, tokens: &[i64]) -> Result<Vec<f32>, String>;
+}
+
+/// Argmax until `eos` or `max_len` tokens in all; the prompt is not returned.
+pub fn greedy<D: NextToken>(dec: &mut D, prompt: &[i64], eos: i64, max_len: usize) -> Result<Vec<i64>, String> {
+    let mut tokens = prompt.to_vec();
+    while tokens.len() < max_len {
+        let logits = dec.next(&tokens)?;
+        let t = argmax(&logits) as i64;
+        if t == eos {
+            break;
+        }
+        tokens.push(t);
+    }
+    Ok(tokens[prompt.len()..].to_vec())
+}
+
+/// Canary's decoder prompt: transcribe `lang` to `lang`, punctuation and
+/// capitals on, no ITN, no timestamps, no diarization.
+pub fn canary_prompt(v: &Vocab, lang: &str) -> Result<Vec<i64>, String> {
+    [
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|emo:undefined|>",
+        &format!("<|{lang}|>"),
+        &format!("<|{lang}|>"),
+        "<|pnc|>",
+        "<|noitn|>",
+        "<|notimestamp|>",
+        "<|nodiarize|>",
+    ]
+    .iter()
+    .map(|p| v.id(p))
+    .collect()
+}
+
+pub const CANARY_MAX_LEN: usize = 1024;
+pub const WHISPER_MAX_LEN: usize = 448;
+
+/// Whisper's prompt: start, the language (given, else the decoder's best
+/// language token after the start), transcribe, no timestamps.
+pub fn whisper_prompt<D: NextToken>(t: &WhisperTokens, dec: &mut D, lang: Option<&str>) -> Result<Vec<i64>, String> {
+    let sot = t.id("<|startoftranscript|>")?;
+    let lang_id = match lang {
+        Some(l) => t.id(&format!("<|{l}|>"))?,
+        None => {
+            let logits = dec.next(&[sot])?;
+            t.languages()
+                .into_iter()
+                .filter(|(id, _)| (*id as usize) < logits.len())
+                .max_by(|a, b| logits[a.0 as usize].total_cmp(&logits[b.0 as usize]))
+                .map(|(id, _)| id)
+                .ok_or("no language tokens")?
+        }
+    };
+    Ok(vec![sot, lang_id, t.id("<|transcribe|>")?, t.id("<|notimestamps|>")?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_matches_a_plain_dft() {
+        for n in [8usize, 12, 400, 512, 7] {
+            let frame: Vec<f64> = (0..n).map(|i| ((i * 7 % 13) as f64 - 6.0) / 3.0).collect();
+            let fast = Fft::new(n).power(&frame);
+            for (k, p) in fast.iter().enumerate() {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, x) in frame.iter().enumerate() {
+                    let a = -2.0 * PI * (k * i) as f64 / n as f64;
+                    re += x * a.cos();
+                    im += x * a.sin();
+                }
+                assert!((p - (re * re + im * im)).abs() < 1e-6 * (1.0 + p.abs()), "n {n} bin {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn slaney_mel_filters() {
+        let fb = mel_filters(16_000, 400, 80, 0.0, 8000.0);
+        assert_eq!((fb.len(), fb[0].len()), (80, 201));
+        // By hand: 8 kHz is 45.245 Slaney mels, so the first triangle spans
+        // 0, 37.24 and 74.48 Hz; bin 1 (40 Hz) sits on its falling edge:
+        // (74.48 - 40) / 37.24 * 2 / 74.48 = 0.02486.
+        assert!((fb[0][1] - 0.024_86).abs() < 2e-5, "{}", fb[0][1]);
+        assert_eq!(fb[0][0], 0.0);
+        // Slaney area normalization: wider filters are lower.
+        let peak = |r: &Vec<f64>| r.iter().copied().fold(0.0, f64::max);
+        assert!(peak(&fb[79]) < peak(&fb[10]));
+        assert!((hz_to_mel(mel_to_hz(30.0)) - 30.0).abs() < 1e-9 && (hz_to_mel(1000.0) - 15.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nemo_features_shape_and_normalization() {
+        let wave: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let f = nemo_features(&wave, 128);
+        assert_eq!((f.n_mels, f.frames), (128, 101));
+        for m in [0, 40, 127] {
+            let row: Vec<f64> = (0..f.frames).map(|t| f.at(m, t) as f64).collect();
+            let mean = row.iter().sum::<f64>() / row.len() as f64;
+            assert!(mean.abs() < 1e-4, "mel {m} mean {mean}");
+        }
+        assert!(f.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn whisper_features_fill_thirty_seconds() {
+        let wave: Vec<f32> = (0..8_000).map(|i| (i as f32 * 0.2).sin() * 0.5).collect();
+        let f = whisper_features(&wave, 80);
+        assert_eq!((f.n_mels, f.frames), (80, 3000));
+        let max = f.data.iter().copied().fold(f32::MIN, f32::max);
+        let min = f.data.iter().copied().fold(f32::MAX, f32::min);
+        assert!(max - min <= 2.0 + 1e-5, "clamped to 8 below the peak: {min}..{max}");
+        // Silence after the speech sits at the floor.
+        assert!((f.at(0, 2999) - min).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reflect_padding_mirrors_without_the_edge() {
+        let x = [1.0, 2.0, 3.0, 4.0];
+        let power = stft_power(&x, 4, &[1.0, 1.0, 1.0, 1.0], true);
+        // Frame 0 centred at 0: [3, 2, 1, 2] -> DC = 8.
+        assert!((power[0][0] - 64.0).abs() < 1e-9);
+        let zero = stft_power(&x, 4, &[1.0, 1.0, 1.0, 1.0], false);
+        assert!((zero[0][0] - 9.0).abs() < 1e-9, "[0, 0, 1, 2]");
+    }
+
+    #[test]
+    fn sentencepiece_text() {
+        let v = Vocab::parse("<unk> 0\n\u{2581}Hello 1\n, 2\n\u{2581}world 3\n! 4\n<|en|> 5\n<blk> 6\n").unwrap();
+        assert_eq!(v.decode(&[1, 2, 3, 4]), "Hello, world!");
+        assert_eq!(v.decode(&[5, 1, 6]), "Hello");
+        assert_eq!(v.id("<blk>").unwrap(), 6);
+    }
+
+    #[test]
+    fn whisper_byte_level_text() {
+        let vocab = r#"{"Hello": 0, "Ġworld": 1, "Ã©": 2}"#;
+        let added = r#"{"<|endoftext|>": 50257, "<|startoftranscript|>": 50258, "<|en|>": 50259, "<|fr|>": 50260,
+                        "<|transcribe|>": 50359, "<|notimestamps|>": 50363}"#;
+        let t = WhisperTokens::parse(vocab, added).unwrap();
+        assert_eq!(t.decode(&[0, 1, 2, 50257]), "Hello worldé");
+        assert_eq!(t.languages().iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), ["en", "fr"]);
+    }
+
+    struct Script(Vec<Vec<f32>>, usize);
+
+    impl NextToken for Script {
+        fn next(&mut self, _tokens: &[i64]) -> Result<Vec<f32>, String> {
+            self.1 += 1;
+            Ok(self.0[(self.1 - 1).min(self.0.len() - 1)].clone())
+        }
+    }
+
+    fn onehot(n: usize, i: usize) -> Vec<f32> {
+        (0..n).map(|j| if j == i { 1.0 } else { 0.0 }).collect()
+    }
+
+    #[test]
+    fn greedy_stops_at_end_of_text_and_detects_the_language() {
+        let mut d = Script(vec![onehot(8, 3), onehot(8, 4), onehot(8, 7)], 0);
+        assert_eq!(greedy(&mut d, &[1, 2], 7, 100).unwrap(), [3, 4]);
+        let mut d = Script(vec![onehot(8, 3); 10], 0);
+        assert_eq!(greedy(&mut d, &[1], 7, 4).unwrap(), [3, 3, 3], "max length");
+        let added = r#"{"<|endoftext|>": 5, "<|startoftranscript|>": 6, "<|en|>": 2, "<|fr|>": 3, "<|transcribe|>": 7, "<|notimestamps|>": 8}"#;
+        let t = WhisperTokens::parse("{}", added).unwrap();
+        let mut d = Script(vec![onehot(9, 3)], 0);
+        assert_eq!(whisper_prompt(&t, &mut d, None).unwrap(), [6, 3, 7, 8], "detected fr");
+        assert_eq!(whisper_prompt(&t, &mut d, Some("en")).unwrap(), [6, 2, 7, 8]);
+    }
+
+    /// A joint that reads its decision from the frame: [token, duration].
+    struct Joint {
+        calls: usize,
+    }
+
+    impl TdtJoint for Joint {
+        type State = i64;
+
+        fn initial(&mut self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn step(&mut self, frame: &[f32], token: i64, state: &i64) -> Result<(Vec<f32>, i64), String> {
+            self.calls += 1;
+            let mut logits = onehot(5, frame[0] as usize);
+            logits.extend(onehot(5, frame[1] as usize));
+            Ok((logits, state + token + 1))
+        }
+    }
+
+    #[test]
+    fn tdt_jumps_by_durations_and_skips_blanks() {
+        // vocab 5 with blank 4; durations 0..4.
+        let frames = vec![
+            vec![1.0, 0.0], // token 1, stay: the next call is still frame 0
+            vec![4.0, 0.0],
+            vec![2.0, 2.0], // token 2, jump 2
+            vec![4.0, 1.0],
+            vec![3.0, 1.0],
+        ];
+        let mut frames = frames;
+        // Frame 0 answers token 1 then (after the state moves) blank.
+        frames[0] = vec![1.0, 1.0];
+        let mut j = Joint { calls: 0 };
+        let out = tdt_greedy(&mut j, &frames, 5, 4).unwrap();
+        assert_eq!(out, [(1, 0), (4, 1)].iter().filter(|(t, _)| *t != 4).copied().chain([(2, 2), (3, 4)]).collect::<Vec<_>>());
+        // Ten tokens at one frame move on by one.
+        let mut j = Joint { calls: 0 };
+        let out = tdt_greedy(&mut j, &[vec![1.0, 0.0]], 5, 4).unwrap();
+        assert_eq!(out.len(), TDT_MAX_TOKENS_PER_STEP);
+    }
+}
