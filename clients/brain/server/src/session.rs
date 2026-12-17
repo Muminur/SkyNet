@@ -95,6 +95,8 @@ pub struct State {
     pub mode: String,
     pub modes: BTreeSet<String>,
     pub consent: bool,
+    /// The frame guard tripped and this session was stopped for it.
+    pub guard_stopped: bool,
     /// This session presented the owner token of the app that started the
     /// brain (`Hub::is_owner`).
     pub owner: bool,
@@ -169,6 +171,7 @@ impl State {
             mode: "dry-run".into(),
             modes: ["dry-run".to_string()].into(),
             consent: false,
+            guard_stopped: false,
             owner: false,
             published: HashMap::new(),
             last_note_id: 0,
@@ -357,6 +360,9 @@ pub struct Session {
     media_seq: std::sync::atomic::AtomicU32,
     /// The session's run log (`log_sessions`), or None.
     pub telemetry: Option<crate::telemetry::Telemetry>,
+    /// Optional per-frame privacy check (`privacy::FrameGuard`), for benches
+    /// against one fixture app; None for the app's sessions.
+    pub frame_guard: Mutex<Option<crate::privacy::FrameGuard>>,
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -389,6 +395,7 @@ impl Session {
         Arc::new(Session {
             id,
             telemetry,
+            frame_guard: Mutex::new(None),
             cfg,
             clock: SessionClock::new(),
             hub,
@@ -683,6 +690,23 @@ impl Session {
             }
         };
         st.last_jpeg = Some((jpeg.clone(), w, h));
+        let refused = {
+            let mut g = self.frame_guard.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_mut().map(|g| (!g.check(&jpeg), g.tripped.clone()))
+        };
+        if let Some((true, tripped)) = refused {
+            // Dropped before the ring, so no model ever sees it. A tripped
+            // guard ends Live and any task at once; a frame of a new size
+            // waits for window rects (`guard_learn`).
+            if tripped.is_some() && !st.guard_stopped {
+                st.guard_stopped = true;
+                drop(st);
+                eprintln!("skynet-brain: frame guard tripped: {}", tripped.unwrap_or_default());
+                self.live_stop(true, false);
+                self.stop(false);
+            }
+            return Ok(());
+        }
         let changed = st.ring.newest().is_none_or(|p| *p.jpeg != *jpeg);
         let display = st.display;
         let t = self.now();
@@ -870,7 +894,27 @@ impl Session {
         if st.turn_busy() {
             return Err("busy, stop the active task first".into());
         }
+        if self.guard_tripped() {
+            return Err("the frame guard tripped: this session runs no more tasks".into());
+        }
         Ok(())
+    }
+
+    /// Install a frame guard (benches against one fixture app).
+    pub fn set_frame_guard(&self, guard: Option<crate::privacy::FrameGuard>) {
+        *self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()) = guard;
+    }
+
+    /// The frame guard tripped: no frame reaches a model any more.
+    pub fn guard_tripped(&self) -> bool {
+        self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.tripped.is_some())
+    }
+
+    /// Window rects for one frame size (from an ax.query answer).
+    pub fn guard_learn(&self, size: (u32, u32), rects: &[[i64; 4]]) {
+        if let Some(g) = self.frame_guard.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            g.learn(size, rects);
+        }
     }
 
     /// A request the user typed (`user`) or a History replay.
@@ -1493,7 +1537,7 @@ impl Session {
     /// the client in a live.state) says why it did not start.
     pub fn live_start(self: &Arc<Self>, provider: Option<String>, speak: bool) -> Result<(), String> {
         use crate::redact::redact;
-        if self.lock().live.is_some() {
+        if self.lock().live.is_some() || self.guard_tripped() {
             return Ok(());
         }
         let cfg = &self.cfg;
@@ -1655,6 +1699,24 @@ impl Session {
     pub fn ax_query(&self, cancel: Option<&AtomicBool>) -> Option<Vec<Map<String, Value>>> {
         let key = format!("ax_{}", ids::hex128());
         let reply = self.request(&key, ev::AX_QUERY, json!({"query_id": key}), Duration::from_secs(2), cancel).ok()??;
+        // The target's window rects, in the pixels of one frame size.
+        let windows: Vec<[i64; 4]> = reply
+            .get("windows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let r = r.as_array().filter(|r| r.len() == 4)?;
+                let v: Vec<i64> = r.iter().filter_map(Value::as_f64).map(|x| x as i64).collect();
+                (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+            })
+            .collect();
+        let size = reply.get("frame").and_then(Value::as_array).filter(|f| f.len() == 2).and_then(|f| {
+            Some((f[0].as_u64()? as u32, f[1].as_u64()? as u32))
+        });
+        if let Some(size) = size {
+            self.guard_learn(size, &windows);
+        }
         Some(reply.get("elements")?.as_array()?.iter().filter_map(|e| e.as_object().cloned()).collect())
     }
 

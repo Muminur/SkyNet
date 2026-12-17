@@ -40,6 +40,9 @@ webpki-roots = { version = "=1.0.12", optional = true }
 # 2026-12-16): the session API only; the features and decoders are ours.
 # Its build downloads the prebuilt runtime (download-binaries).
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"], optional = true }
+# JPEG decoding for inspect zoom crops and the frame guard (approved by the
+# owner 2026-12-17): pure Rust, scalar code only (no SIMD features).
+zune-jpeg = { version = "=0.5.17", default-features = false, features = ["std"] }
 # The wire contract: client event decoding and brain envelopes.
 skynet-protocol.workspace = true
 # The safety gate's deny and key-combination rules.
