@@ -965,7 +965,12 @@ slint::slint! {
                 Rectangle { height: 1px; background: Theme.hairline; }
                 SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
                 if root.tasks.length == 0: Text {
-                    text: "Type a request above and press Enter. Dry-run is on, so nothing is clicked.";
+                    // The second sentence follows the mode.
+                    text: "Type a request above and press Enter. " + (
+                        root.mode-index == 0 ? "Dry-run is on, so nothing is clicked."
+                        : root.mode-index == 1 ? "Background is on: SkyNet works only in the app you picked."
+                        : root.mode-index == 2 ? "Guide is on: SkyNet points, and you do the clicking."
+                        : "Drive is on: SkyNet uses your mouse and keyboard. Move the mouse to take over.");
                     font-size: 12px;
                     color: Theme.ink3;
                     wrap: word-wrap;
@@ -1327,7 +1332,16 @@ slint::slint! {
         in property <string> key-status;
         in-out property <int> key-index: 0;
         in-out property <string> key-value;
+        // The saved speech to text (kept for a custom value), the picker's
+        // rows and choice, and an on-device model's line and button.
         in-out property <string> stt;
+        in property <[string]> stt-names;
+        in-out property <int> stt-index: 0;
+        in property <string> stt-status;
+        in property <string> stt-action;
+        callback stt-changed(int);
+        callback stt-act();
+        changed stt-index => { root.stt-changed(self.stt-index); }
         in-out property <bool> speak;
         in property <[string]> mic-names: ["System default"];
         in-out property <int> mic-index: 0;
@@ -1551,9 +1565,20 @@ slint::slint! {
                                         }
                                         Rectangle { height: 4px; }
                                         Label { text: "Speech to text"; }
-                                        Field { text <=> root.stt; placeholder: "parakeet:v3 (on this PC) or openai:gpt-4o-mini-transcribe"; }
+                                        Picker { label: "Speech to text"; items: root.stt-names; current <=> root.stt-index; }
                                         Hint {
-                                            text: root.stt == "" ? "Empty: voice is off and Ctrl+Space does not listen." : "Turns what you say into the request.";
+                                            text: root.stt-index == 5 ? "None: voice is off and Ctrl+Space does not listen."
+                                                : root.stt-index < 2 ? "Your voice stays on this computer; the text of what you say still goes to your model. Live mode streams your voice to its own model."
+                                                : root.stt-index < 5 ? "Your voice goes to this cloud service (its key in Models) and comes back as the request."
+                                                : "Turns what you say into the request.";
+                                        }
+                                        if root.stt-status != "" || root.stt-action != "": HorizontalLayout {
+                                            spacing: 8px;
+                                            Hint { text: root.stt-status; vertical-alignment: center; horizontal-stretch: 1; }
+                                            if root.stt-action != "": Button {
+                                                text: root.stt-action;
+                                                clicked => { root.stt-act(); }
+                                            }
                                         }
                                     }
                                 }

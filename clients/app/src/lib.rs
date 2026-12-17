@@ -9,6 +9,7 @@
 //! with fakes on any OS; `main.rs` only draws it and calls Windows.
 
 pub mod accounts;
+pub mod confirm_text;
 pub mod disclosure;
 pub mod drive;
 pub mod history;
@@ -28,7 +29,9 @@ pub mod png;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod speech_model;
 pub mod supervisor;
+pub mod tray;
 pub mod ui;
 pub mod update;
 #[cfg(windows)]

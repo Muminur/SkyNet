@@ -104,8 +104,13 @@ pub struct Client<T: Transport> {
     monitor: Option<UserMonitor>,
     /// Answers confirmations under `ConfirmPolicy::Ask`.
     confirmer: Option<Confirmer>,
+    /// Why the gate asks, by command (`computer.safety.finished` with
+    /// outcome "confirm"), newest last, for the confirm pill's words.
+    confirm_reasons: VecDeque<(String, String)>,
     /// Drawings and the companion (an app with an overlay sends `draw`).
     overlay: Option<Box<dyn crate::draw::Overlay>>,
+    /// Where `copy` puts its picture.
+    clipboard: Option<Box<dyn crate::clip::Clipboard>>,
     pub scene: crate::draw::Scene,
     companion: crate::draw::Companion,
     audio_seq: u32,
@@ -147,7 +152,9 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirmer: None,
+            confirm_reasons: VecDeque::new(),
             overlay: None,
+            clipboard: None,
             scene: crate::draw::Scene::default(),
             companion: crate::draw::Companion::Idle,
             audio_seq: 0,
@@ -430,10 +437,27 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        // One message this client cannot read is skipped, not the end of the
+        // session: only the socket itself failing ends it.
+        let event = match BrainEvent::parse(&text) {
+            Ok(e) => e,
+            Err(why) => {
+                self.log.push(format!("skipped: {why}"));
+                return Ok(None);
+            }
+        };
         if let BrainEvent::Other(kind) = &event
             && let Ok(v) = serde_json::from_str::<Value>(&text)
         {
+            if kind == ev::SAFETY_FINISHED
+                && v["data"]["outcome"] == "confirm"
+                && let (Some(id), Some(why)) = (v["data"]["cmd_id"].as_str(), v["data"]["reason"].as_str())
+            {
+                self.confirm_reasons.push_back((id.to_string(), why.to_string()));
+                while self.confirm_reasons.len() > 16 {
+                    self.confirm_reasons.pop_front();
+                }
+            }
             self.events.push_back((kind.clone(), v["data"].clone()));
             while self.events.len() > 256 {
                 self.events.pop_front();
@@ -465,11 +489,21 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                // The gate's reason for this command, when the brain sent it before.
+                let mut r = r.clone();
+                if r.reason.is_none() {
+                    r.reason = self
+                        .confirm_reasons
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| Some(id) == r.cmd_id.as_ref())
+                        .map(|(_, why)| why.clone());
+                }
                 let approved = !self.stopped
                     && match self.cfg.confirm {
                         ConfirmPolicy::Deny => false,
                         ConfirmPolicy::Approve => true,
-                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(r)),
+                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(&r)),
                     };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
@@ -483,10 +517,14 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
+                    (Some(target), Some(m)) => match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
+                        // The app's tree could not be read: no elements, the session goes on.
+                        Err(why) => {
+                            self.log.push(format!("ax.query: {why}"));
+                            (Vec::new(), Some(m.frame))
+                        }
+                    },
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {
@@ -570,7 +608,13 @@ impl<T: Transport> Client<T> {
         if self.overlay.is_some() && crate::draw::verb_of(&c.line).is_some() {
             return self.run_draw(c);
         }
+        if let Some(point) = crate::draw::parse_point(&c.line) {
+            return self.run_point(c, point.map_err(|e| format!("bad_command: {e}"))?);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Copy { .. } = line {
+            return self.copy(c);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -697,6 +741,80 @@ impl<T: Transport> Client<T> {
         self.scene.apply(line, now).map_err(|e| format!("bad_command: {e}"))?;
         self.show_overlay(None);
         Ok(json!({ "via": "overlay" }))
+    }
+
+    /// `point X Y "label"` / `point #N "label"` (Guide's point_at and
+    /// el_point): the companion flies there, an element is outlined and the
+    /// label written under it, as on the Mac. Nothing is posted. Without an
+    /// overlay there is nothing to show.
+    fn run_point(
+        &mut self,
+        c: &WireCommand,
+        (at, label): (crate::draw::PointAt, Option<String>),
+    ) -> Result<Value, String> {
+        use crate::draw::{DEFAULT_COLOR, DrawLine, Drawing, PointAt, Shape};
+        if self.overlay.is_none() {
+            return Ok(json!({ "via": "noop" }));
+        }
+        let seq = c.frame_seq.or(c.seq);
+        let mapping = seq.and_then(|s| self.frames.iter().find(|(f, _)| *f == s).map(|(_, m)| *m));
+        let mapping = mapping.or_else(|| self.frames.back().map(|(_, m)| *m)).ok_or("no_frame_mapping")?;
+        let (point, area) = match at {
+            PointAt::Xy(x, y) => (mapping.point(x, y), None),
+            PointAt::Element(n) => {
+                let table = match &c.element {
+                    Some(r) => self.tables.iter().find(|(t, _)| *t == r.table).map(|(_, e)| e.clone()),
+                    None => self.last_table.as_ref().map(|(t, _)| t.clone()),
+                };
+                let e = table.unwrap_or_default().into_iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+                let (x0, y0) = mapping.point(e.x as f64, e.y as f64);
+                let (x1, y1) = mapping.point((e.x + e.w) as f64, (e.y + e.h) as f64);
+                (((x0 + x1) / 2.0, (y0 + y1) / 2.0), Some([x0, y0, x1 - x0, y1 - y0]))
+            }
+        };
+        let now = self.now();
+        let mark = |shape: Shape, text: Option<String>| {
+            let (color, keep, width, speed) = (DEFAULT_COLOR, false, 3.0, 600.0);
+            DrawLine::Draw(Drawing { id: None, shape, text, color, keep, width, speed })
+        };
+        // Under the companion, which lands on the point.
+        let mut below = point.1 + 34.0;
+        if let Some([x, y, w, h]) = area.filter(|r| r[2] > 2.0 && r[3] > 2.0) {
+            let outline = Shape::Box { x: x - 4.0, y: y - 4.0, w: w + 8.0, h: h + 8.0 };
+            self.scene.apply(mark(outline, None), now).map_err(|e| format!("bad_command: {e}"))?;
+            below = below.max(y + h + 8.0);
+        }
+        if let Some(text) = label.filter(|t| !t.trim().is_empty()) {
+            let at = Shape::Label { x: point.0, y: below };
+            self.scene.apply(mark(at, Some(text)), now).map_err(|e| format!("bad_command: {e}"))?;
+        }
+        self.show_overlay(Some(point));
+        Ok(json!({ "via": "overlay" }))
+    }
+
+    /// Where `copy` puts its picture (the OS clipboard). Without one, `copy`
+    /// outside Dry-run fails and says so.
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn crate::clip::Clipboard>) {
+        self.clipboard = Some(clipboard);
+    }
+
+    /// `copy X Y W H`: the picture the brain sent with the line goes to the
+    /// clipboard (PNG and bitmap). No input events. Dry-run reads the
+    /// picture and reports only; Guide refuses, as for any acting line.
+    fn copy(&mut self, c: &WireCommand) -> Result<Value, String> {
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, true)?;
+        let missing = || "bad_command: copy came without a picture".to_string();
+        let image = c.image.as_ref().ok_or_else(missing)?;
+        let png = crate::clip::base64_decode(&image.png).map_err(|_| missing())?;
+        let (w, h, rgba) = crate::clip::png_rgba(&png).map_err(|e| format!("bad_command: the picture: {e}"))?;
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["copy picture"], "copied": "picture" }));
+        }
+        let clipboard = self.clipboard.as_mut().ok_or("copy_failed: this client has no clipboard")?;
+        clipboard
+            .put_picture(&png, &crate::clip::dibv5(w, h, &rgba))
+            .map_err(|e| format!("copy_failed: {e}"))?;
+        Ok(json!({ "via": "clipboard", "copied": "picture", "width": w, "height": h }))
     }
 
     /// One chunk of microphone audio: PCM16 mono at 24 kHz (push to talk,
