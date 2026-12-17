@@ -37,7 +37,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
+| Monitors | `EnumDisplayMonitors`, `GetMonitorInfoW` (`MONITORINFOEXW`), `GetDpiForMonitor` (effective DPI), `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (the monitor's name and device path) | `monitors.rs` (names, keys, ids that stay with each monitor, which streams a new layout closes), core `displays.rs` (the monitor under a point, the display rule) |
+| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame | `frame.rs` (crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
@@ -68,11 +69,21 @@ Shift+Delete and checks other combos for risk, and typed text goes through
 the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
-physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
-showing the largest part of the app's topmost visible window. It stays on
-that monitor for the session. If you move the app to another monitor, start
-a new session there.
+physical pixels of one virtual desktop and every display reports scale 1:
+a monitor left of or above the primary has a negative origin, and monitors
+at 100 % and 150 % share the same space. Frames (`plan::Mapping`), input
+(`keys::absolute` over the virtual desktop) and the overlay
+(`overlay_geom::to_layer`) map through it. Monitor ids stay with their
+monitor while the process runs (display 1 is the primary at startup; a
+monitor that comes back gets its old id, a new one the next), so a frame of
+a monitor that went away is never mapped onto another.
+
+Which monitor: the `skynet-windows` binary captures the primary monitor
+(display 1) on the whole screen; `--private APP` picks, at startup, the
+monitor showing the largest part of the app's topmost visible window and
+stays there. The app (`skynet.exe`) follows the macOS rule: the pointer's
+monitor when a request starts, and in Private mode the app's monitor frame
+by frame or the one picked in Settings (`clients/app/README.md`).
 
 ## Tests
 
