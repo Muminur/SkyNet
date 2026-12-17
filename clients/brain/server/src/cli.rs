@@ -216,7 +216,7 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     if let Some(f) = point_fix {
         fixes.push(f);
     }
-    let (plan_line, plan_fix) = crate::chatgpt::plan_check(cfg, crate::chatgpt::find_codex_for(cfg), &crate::chatgpt::run);
+    let (plan_line, plan_fix) = crate::chatgpt::plan_check_why(cfg, crate::chatgpt::locate_for(cfg), &crate::chatgpt::run);
     p(format!("ChatGPT plan: {plan_line}"));
     // The user's ChatGPT plan is a usable model with no key.
     let plan_up = plan_line.contains("signed in with ChatGPT");

@@ -60,6 +60,17 @@ regex.workspace = true
 # The name floor's word lists, which use one look-ahead.
 fancy-regex.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Owners and access lists for the Codex CLI trust rule (`codex_trust.rs`).
+# Same pin as the Windows client (=0.62.2, already in Cargo.lock); only
+# these features.
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # The parity tests run the real Rust client (fake OS backends) against this brain.
 skynet-client-core.workspace = true
