@@ -2,7 +2,8 @@
 //! icon, the popover (ask field, mode switch, task list, Stop), Settings,
 //! first-run onboarding, Drive's consent and the confirm pill; starts the
 //! brain and the session. `--tray` (launch at login) starts with the popover
-//! hidden.
+//! hidden; `--remove-login-item` (the uninstaller) removes the login item
+//! and exits.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -550,6 +551,11 @@ mod app {
 
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == login::REMOVE_FLAG) {
+            // The uninstaller: no window, no brain, no settings read.
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            return login::remove(&login::Registry, &exe);
+        }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
             use skynet_client_core::draw::{Companion, Overlay, Scene, parse};
