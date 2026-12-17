@@ -13,6 +13,7 @@ at login.
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs |
 | Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
+| Onboarding | `onboarding.rs` | First-run steps: what is sent, model and key, voice, launch at login |
 | Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
 
@@ -28,6 +29,18 @@ segmented mode switch, task cards with state chips and a confirm pill with a
 countdown ring. Light and dark follow Windows (Settings > Personalization >
 Colors). `skynet --shots DIR` renders every window in both themes as PNGs
 (how the pictures above were made); nothing is started or sent.
+
+**Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
+`ui.rs` draws): Welcome; what leaves your computer (the disclosure, word
+for word; agreeing records its version); the model provider and its API key
+(saved straight to Credential Manager, checked for its shape only, never sent
+to test it; or Skip, I'll add it in Settings, which keeps the Demo); voice
+(on-device Parakeet by default, or none; Ctrl+Space push-to-talk shown); then
+launch at login and Try it, which opens the popover. Back and Next move
+between steps; Esc or the close box asks before leaving, and leaving before
+agreeing quits with nothing shared. Finishing stores `onboarding` (a version)
+in settings, so a later onboarding with new steps runs again; Settings > Run
+setup again starts it over. `skynet --shots DIR` includes each step.
 
 **Drawings and the companion.** The session offers the `draw` capability:
 the model's boxes, circles, arrows, step badges, labels, cards, pen and

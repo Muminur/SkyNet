@@ -657,6 +657,7 @@ slint::slint! {
         callback save();
         callback save-key(int, string);
         callback delete-key(int);
+        callback run-setup();
         VerticalLayout {
             padding: 20px;
             spacing: 14px;
@@ -751,7 +752,309 @@ slint::slint! {
                     color: Theme.ink3;
                     vertical-alignment: center;
                 }
-                Button { text: "Save settings"; primary: true; clicked => { root.save(); } }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Run setup again"; clicked => { root.run-setup(); } }
+                    Button { text: "Save settings"; primary: true; clicked => { root.save(); } }
+                }
+            }
+        }
+    }
+
+    // A keycap, for the push-to-talk keys.
+    component Keycap inherits Rectangle {
+        in property <string> text;
+        height: 28px;
+        min-width: cap.preferred-width + 18px;
+        border-radius: 6px;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.hairline-strong;
+        drop-shadow-blur: 2px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: Theme.dark ? rgba(0,0,0,0.400) : rgba(21,23,28,0.122);
+        cap := Text {
+            text: root.text;
+            font-size: 13px;
+            font-weight: 650;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // First run: Welcome, what is sent, the model and key, voice, then
+    // launch at login and Try it. `onboarding.rs` decides; this draws.
+    export component Onboarding inherits Window {
+        title: "Set up SkyNet";
+        width: 600px;
+        height: 660px;
+        background: Theme.surface;
+        default-font-family: Theme.font;
+        forward-focus: scope;
+        in property <int> step;
+        in property <int> steps: 5;
+        in property <string> heading;
+        in property <string> subtitle;
+        in property <string> primary-text;
+        in property <bool> can-back;
+        in property <[string]> points;
+        in property <[string]> providers;
+        in-out property <int> provider-index;
+        in property <bool> needs-key;
+        in property <bool> can-skip;
+        in-out property <string> key-value;
+        in property <string> key-note;
+        in property <[string]> voices;
+        in-out property <int> voice-index;
+        in property <[string]> talk-keys: ["Ctrl", "Space"];
+        in-out property <bool> at-login;
+        in property <string> error;
+        in-out property <bool> confirm-leave;
+        in property <string> leave-note;
+        callback next();
+        callback back();
+        callback skip-key();
+        callback provider-picked(int);
+        callback leave();
+        scope := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape) {
+                    root.confirm-leave = !root.confirm-leave;
+                    return accept;
+                }
+                reject
+            }
+            VerticalLayout {
+                // The name and the progress dots.
+                HorizontalLayout {
+                    padding-left: 32px;
+                    padding-right: 32px;
+                    padding-top: 20px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+                    Logo { }
+                    Text {
+                        text: "SkyNet";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for i in root.steps: Rectangle {
+                                width: i == root.step ? 22px : 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: i <= root.step ? Theme.canopy : Theme.hairline-strong;
+                                animate width, background { duration: 200ms; easing: ease-out; }
+                            }
+                        }
+                    }
+                    Text {
+                        text: (root.step + 1) + " of " + root.steps;
+                        font-size: 12px;
+                        color: Theme.ink3;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.step == 0: Rectangle {
+                    height: 150px;
+                    background: @linear-gradient(180deg, rgb(141,179,236) 0%, rgb(201,211,234) 40%, rgb(246,201,168) 75%, rgb(244,162,124) 100%);
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Logo { width: 56px; height: 56px; }
+                        }
+                        Text {
+                            text: "You talk. It clicks.";
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: rgba(21,23,28,0.800);
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-left: 32px;
+                        padding-right: 32px;
+                        padding-top: 16px;
+                        padding-bottom: 12px;
+                        spacing: 14px;
+                        Text {
+                            text: root.heading;
+                            font-size: 24px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.subtitle;
+                            font-size: 14px;
+                            color: Theme.ink2;
+                            wrap: word-wrap;
+                        }
+                        // 2. What is sent: the disclosure, point by point.
+                        if root.step == 1: VerticalLayout {
+                            spacing: 12px;
+                            for p[i] in root.points: HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 22px;
+                                        height: 22px;
+                                        border-radius: 11px;
+                                        background: Theme.canopy-soft;
+                                        Text {
+                                            text: i + 1;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: Theme.canopy;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: p;
+                                    font-size: 13px;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        // 3. The model and its key.
+                        if root.step == 2: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle { text: "MODEL PROVIDER"; }
+                            Segmented {
+                                items: root.providers;
+                                current <=> root.provider-index;
+                                changed(i) => { root.provider-picked(i); }
+                            }
+                            if root.needs-key: Field {
+                                secret: true;
+                                text <=> root.key-value;
+                                placeholder: "Paste the API key";
+                                accepted => { root.next(); }
+                            }
+                            Text {
+                                text: root.key-note;
+                                font-size: 12px;
+                                color: Theme.ink2;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Only the format is checked here. Nothing is sent until you ask SkyNet something.";
+                                font-size: 12px;
+                                color: Theme.ink3;
+                                wrap: word-wrap;
+                            }
+                        }
+                        // 4. Voice.
+                        if root.step == 3: VerticalLayout {
+                            spacing: 12px;
+                            Card {
+                                HorizontalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text { text: "Hold"; font-size: 15px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                                    for k[i] in root.talk-keys: HorizontalLayout {
+                                        spacing: 8px;
+                                        if i > 0: Text { text: "+"; font-size: 15px; color: Theme.ink2; vertical-alignment: center; }
+                                        VerticalLayout { alignment: center; Keycap { text: k; } }
+                                    }
+                                    Text { text: "to talk, in any app."; font-size: 15px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                                }
+                            }
+                            SectionTitle { text: "SPEECH TO TEXT"; }
+                            Segmented {
+                                items: root.voices;
+                                current <=> root.voice-index;
+                            }
+                            Text {
+                                text: root.voice-index == 0
+                                    ? "Parakeet v3 turns your voice into text on this computer. The audio is not sent anywhere."
+                                    : "SkyNet does not listen. Run setup again from Settings to turn voice on.";
+                                font-size: 12px;
+                                color: Theme.ink2;
+                                wrap: word-wrap;
+                            }
+                        }
+                        // 5. Launch at login, then Try it.
+                        if root.step == 4: VerticalLayout {
+                            spacing: 12px;
+                            Card {
+                                VerticalLayout {
+                                    padding: 12px;
+                                    Toggle { text: "Start SkyNet when I sign in to Windows"; on <=> root.at-login; }
+                                }
+                            }
+                            Text {
+                                text: "Try it opens SkyNet by the tray. Type a request and press Enter; Esc twice stops everything.";
+                                font-size: 12px;
+                                color: Theme.ink2;
+                                wrap: word-wrap;
+                            }
+                        }
+                        if root.error != "": Text {
+                            text: root.error;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.cutaway;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                // Esc or the close box: leave only after a second yes.
+                if root.confirm-leave: Rectangle {
+                    background: Theme.hold.with-alpha(0.12);
+                    HorizontalLayout {
+                        padding-left: 32px;
+                        padding-right: 32px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Leave setup?"; font-size: 13px; font-weight: 650; color: Theme.ink; }
+                            Text { text: root.leave-note; font-size: 12px; color: Theme.ink2; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button { text: "Keep going"; clicked => { root.confirm-leave = false; } }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button { text: "Leave"; danger: true; clicked => { root.leave(); } }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding-left: 32px;
+                    padding-right: 32px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 10px;
+                    if root.can-back: Button { text: "Back"; clicked => { root.back(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.can-skip: Button { text: "Skip, I'll add it in Settings"; clicked => { root.skip-key(); } }
+                    Button { text: root.primary-text; primary: true; clicked => { root.next(); } }
+                }
             }
         }
     }

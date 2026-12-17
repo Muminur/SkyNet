@@ -1,5 +1,6 @@
 //! SkyNet for Windows, the app (`skynet.exe`): a tray icon with a popover
-//! (ask field, mode switch, task list, Stop), the one-time disclosure,
+//! (ask field, mode switch, task list, Stop), first-run onboarding (with the
+//! disclosure),
 //! Settings (model, keys, confirmations, launch at login) and the confirm
 //! pill. It runs the brain (`supervisor`) and one session with it
 //! (`session`). Everything that decides something lives here and is tested
@@ -8,6 +9,7 @@
 pub mod disclosure;
 pub mod icon;
 pub mod login;
+pub mod onboarding;
 pub mod paths;
 pub mod pill;
 pub mod png;
