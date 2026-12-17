@@ -84,6 +84,9 @@ pub enum Event {
     Tasks(Vec<TaskRow>),
     Said(String),
     Error(String),
+    /// The command lines of a batch the brain sent (in dry-run: what it
+    /// would do; nothing was clicked).
+    Planned(Vec<String>),
     /// The confirm pill has something to show (read it from the `Pill`).
     Confirm,
     /// The agent's voice, PCM16 24 kHz mono, to play.
@@ -237,6 +240,9 @@ pub fn run<T: Transport>(
                     // Nothing heard, nothing to do: frames stop with the request.
                     busy = tasks.values().any(|r| r.state == "active");
                     notify(Event::Error(e.message))
+                }
+                BrainEvent::Commands(batch) => {
+                    notify(Event::Planned(batch.cmds.iter().map(|c| c.line.clone()).collect()));
                 }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
@@ -412,9 +418,13 @@ mod tests {
 
         let task = json!({"task_id": 1, "state": "active", "title": "open the settings"});
         brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        // A batch: its lines are shown as planned (dry-run clicks nothing).
+        let batch = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 20"}]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &batch)).unwrap();
+        recv(&mut brain, ev::COMMAND_RESULTS);
         // A confirmation: the pill shows it; Now answers yes.
         let req = json!({"confirm_id": "k_1", "summary": "Send the email", "countdown_s": 30.0});
-        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 3, &req)).unwrap();
+        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 4, &req)).unwrap();
         let shown = loop {
             if let Some(s) = pill.shown() {
                 break s;
@@ -435,6 +445,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&Event::Connected { brain: "skynet/0.2".into() }));
         assert!(seen.contains(&Event::Confirm));
+        assert!(seen.contains(&Event::Planned(vec!["click 10 20".into()])));
         assert!(seen.iter().any(|e| matches!(e, Event::Tasks(t) if t.len() == 1 && t[0].state == "active")));
     }
 
