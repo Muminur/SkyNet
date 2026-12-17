@@ -52,8 +52,9 @@
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (6.6 MB) and `skynet-brain.exe` (6.5 MB). One per-user MSI, **no admin rights, no Python**, nothing else to install.
+- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (11.3 MB) and `skynet-brain.exe` (27.9 MB with on-device speech). One 21.5 MB per-user MSI, **no admin rights, no Python**, nothing else to install.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working.
+- **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in **1.2 s** the first time after start and **0.9 s** after that, on a 4-core laptop.
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task in about **0.6 s**.
 - **🧠 Any model, your key, your PC.** Claude, OpenAI, Gemini, OpenRouter, DeepSeek, Ollama / LM Studio / vLLM, or your ChatGPT plan through the Codex CLI. Keys live in Windows Credential Manager. Other agents (Claude Code, Codex, Cursor) can drive it through MCP.
 
@@ -61,7 +62,7 @@
 
 ### Install (Windows 10 or 11, x64)
 
-1. Download **`SkyNet-<version>-x64.msi`** from [**Releases**](https://github.com/Muminur/SkyNet/releases/latest) and double-click it. It installs for your user only: no admin prompt, no Python. The MSI with on-device speech is about 21.4 MB.
+1. Download **`SkyNet-<version>-x64.msi`** from [**Releases**](https://github.com/Muminur/SkyNet/releases/latest) and double-click it. It installs for your user only: no admin prompt, no Python. The MSI with on-device speech is about 21.5 MB.
 2. The MSI is not code-signed yet, so SmartScreen may say *"Windows protected your PC"*. Click **More info**, then **Run anyway**.
 3. Open **SkyNet** from the Start menu. It lives in the tray, by the clock.
 
