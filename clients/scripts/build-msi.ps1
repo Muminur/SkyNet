@@ -14,6 +14,11 @@
     -BrainWorkspace (a clients folder with brain\server, built here), or
     this workspace when it has brain\server.
 
+    -Speech builds the brain with on-device speech (the onnx feature, MSVC
+    toolchain; ONNX Runtime is linked in) and ships what it needs next to
+    it: DirectML.dll and the Visual C++ runtime DLLs (app-local, from the
+    Visual Studio redistributable folder).
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -BrainWorkspace D:\SkyNet\repo-brain\clients
 
@@ -29,10 +34,14 @@ param(
     # Parallel jobs for cargo (cargo's default when 0).
     [int]$Jobs = 0,
     # Build and stage the files, but do not run WiX.
-    [switch]$NoMsi
+    [switch]$NoMsi,
+    # The brain with on-device speech, and the DLLs it needs.
+    [switch]$Speech
 )
 
 $ErrorActionPreference = 'Stop'
+# What the speech brain imports from the Visual C++ runtime (skynet.wxs lists the same).
+$CrtDlls = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 Set-StrictMode -Version 3
 
 $clients = Split-Path -Parent $PSScriptRoot
@@ -108,10 +117,23 @@ if ($Brain) {
     $brainPkg = $brainMeta.packages | Where-Object { $_.name -eq 'skynet-brain' }
     if ($null -eq $brainPkg) { throw "no skynet-brain package in $brainManifest" }
     if ($brainPkg.version -ne $version) { Write-Warning "skynet-brain is $($brainPkg.version), the app $version" }
-    # The default features only: the onnx build needs the MSVC runtime and
-    # ONNX Runtime DLLs, which this installer does not ship.
-    Invoke-Checked 'building skynet-brain.exe' 'cargo' (@('build', '--release', '--locked', '--manifest-path', $brainManifest, '-p', 'skynet-brain', '--bin', 'skynet-brain') + (Get-JobArgs))
-    $brainExe = Join-Path (Join-Path $brainMeta.target_directory 'release') 'skynet-brain.exe'
+    $brainArgs = @('build', '--release', '--locked', '--manifest-path', $brainManifest, '-p', 'skynet-brain', '--bin', 'skynet-brain')
+    if ($Speech) {
+        # ort's prebuilt ONNX Runtime links with the MSVC toolchain only; its
+        # own target folder keeps it apart from the GNU builds.
+        $brainTarget = Join-Path $brainMeta.target_directory 'speech'
+        $rustflags = $env:RUSTFLAGS
+        $env:RUSTFLAGS = ''
+        try {
+            Invoke-Checked 'building skynet-brain.exe (speech)' 'cargo' (@('+stable-x86_64-pc-windows-msvc') + $brainArgs + @('--features', 'onnx', '--target-dir', $brainTarget) + (Get-JobArgs))
+        } finally {
+            $env:RUSTFLAGS = $rustflags
+        }
+    } else {
+        $brainTarget = $brainMeta.target_directory
+        Invoke-Checked 'building skynet-brain.exe' 'cargo' ($brainArgs + (Get-JobArgs))
+    }
+    $brainExe = Join-Path (Join-Path $brainTarget 'release') 'skynet-brain.exe'
 }
 if (-not (Test-Path $brainExe)) { throw "no brain at $brainExe" }
 
@@ -120,6 +142,18 @@ $appExe = Join-Path $stage 'skynet.exe'
 Copy-Item (Join-Path $release 'skynet.exe') $appExe
 Copy-Item $brainExe (Join-Path $stage 'skynet-brain.exe')
 Copy-Item $license (Join-Path $stage 'LICENSE.txt')
+if ($Speech) {
+    # DirectML.dll comes with ort's ONNX Runtime download (copy-dylibs).
+    $directml = Get-ChildItem -Recurse -Filter 'DirectML.dll' (Split-Path -Parent $brainExe) | Select-Object -First 1
+    if ($null -eq $directml) { throw "no DirectML.dll beside ${brainExe}: build the brain with -Speech" }
+    Copy-Item $directml.FullName (Join-Path $stage 'DirectML.dll')
+    # The Visual C++ runtime, app-local (Microsoft's redistributable files).
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = & $vswhere -latest -products * -property installationPath
+    $crt = Get-ChildItem -Directory (Join-Path $vs 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT') | Sort-Object FullName | Select-Object -Last 1
+    if ($null -eq $crt) { throw "no Visual C++ redistributable folder under $vs" }
+    foreach ($dll in $CrtDlls) { Copy-Item (Join-Path $crt.FullName $dll) (Join-Path $stage $dll) }
+}
 Get-ChildItem $stage | ForEach-Object { Write-Host ("  {0,-18} {1,12:N0} bytes" -f $_.Name, $_.Length) }
 
 if ($NoMsi) {
@@ -129,7 +163,7 @@ if ($NoMsi) {
 
 $out = Join-Path $target 'msi'
 $msi = Join-Path $out "SkyNet-$version-x64.msi"
-Invoke-Checked 'wix build' 'wix' @(
+$wixArgs = @(
     'build', $wxs, '-arch', 'x64',
     '-d', "Version=$version",
     '-d', "AppExe=$appExe",
@@ -138,6 +172,8 @@ Invoke-Checked 'wix build' 'wix' @(
     '-d', "LicenseFile=$(Join-Path $stage 'LICENSE.txt')",
     '-o', $msi
 )
+if ($Speech) { $wixArgs += @('-d', "SpeechDir=$stage") }
+Invoke-Checked 'wix build' 'wix' $wixArgs
 $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash
 Write-Host "Built $msi"
 Write-Host "SHA-256 $hash"

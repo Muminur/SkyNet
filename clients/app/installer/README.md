@@ -39,10 +39,15 @@ stages the files in `<target>\msi\stage` and writes
 `<target>\msi\SkyNet-<version>-x64.msi` with its SHA-256. `-NoMsi` stops
 after staging (no WiX needed); `-Jobs N` limits cargo's parallel jobs.
 
-The brain is built with its default features (HTTPS models, no on-device
-speech). The `onnx` build needs the MSVC runtime and ONNX Runtime DLLs,
-which this MSI does not ship. With the GNU toolchain both programs import
-only DLLs that come with Windows.
+By default the brain is built with its default features (HTTPS models, no
+on-device speech); with the GNU toolchain both programs import only DLLs
+that come with Windows. `-Speech` builds the brain with on-device speech
+(Parakeet, Whisper: the `onnx` feature, MSVC toolchain, ONNX Runtime
+linked in) and ships what it imports beside it: `DirectML.dll` from ort's
+ONNX Runtime download and the Visual C++ runtime (`msvcp140.dll`,
+`msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), copied
+app-local from the Visual Studio redistributable folder. The speech models
+themselves are downloaded by the brain on first use, not shipped.
 
 `wix build` does not run the Windows Installer checks (ICEs); to run them
 too: `wix msi validate <target>\msi\SkyNet-<version>-x64.msi`.
