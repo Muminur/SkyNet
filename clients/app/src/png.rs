@@ -29,6 +29,16 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend(crc32(&body).to_be_bytes());
 }
 
+/// The same RGBA pixels with every alpha at 255: a window is opaque, but
+/// the software renderer's snapshot leaves alpha at 0 (viewers show white).
+pub fn opaque(rgba: &[u8]) -> Vec<u8> {
+    let mut px = rgba.to_vec();
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    px
+}
+
 /// PNG bytes for `width` x `height` RGBA pixels, row by row.
 pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     assert_eq!(rgba.len(), (width * height * 4) as usize, "RGBA size");
@@ -64,6 +74,11 @@ pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_are_made_opaque() {
+        assert_eq!(opaque(&[29, 31, 38, 0, 255, 255, 255, 0]), vec![29, 31, 38, 255, 255, 255, 255, 255], "colours kept, alpha 255");
+    }
 
     #[test]
     fn checksums_and_layout() {
