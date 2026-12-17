@@ -16,6 +16,13 @@ cargo run --manifest-path clients/Cargo.toml -p skynet-windows -- --fake --text 
 cargo test --manifest-path clients/Cargo.toml -p skynet-brain --locked
 ```
 
+The app that starts the brain may put a fresh random token (32+
+characters) in `SKYNET_OWNER_TOKEN`: it is read once and removed from the
+environment, and a session that presents it as `owner_token` in
+session.create may turn confirmations off, grant Drive and pick any Live
+provider; every other client can only make settings stricter than the
+config (`drive_allowed`, `allowed_providers`).
+
 `--host` must be loopback (127.0.0.1, ::1 or localhost); anything else is
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
 closes (tests).
@@ -249,12 +256,14 @@ All offline; every URL is http://127.0.0.1.
   scripted app: observe, act, run_task, task_status, decide, set_mode,
   stop, an egress refusal; HTTP auth; doctor; run's refusals) and unit
   tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
+- `tests/owner_token.rs`: only the owner token turns confirmations off
+  and grants Drive; it never shows in debug output.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
 ## What differs from the Python brain
 
-- Not here: the owner token (Drive only with `drive_allowed`), the pointer lane, drawings and `point` (refused with feedback), `copy`,
+- Not here: the pointer lane, drawings and `point` (refused with feedback), `copy`,
   zoom crops for `inspect`, the frame guard, background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench

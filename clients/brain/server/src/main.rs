@@ -40,6 +40,8 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      [--client PATH] [--seconds N]";
 
 fn main() {
+    // First, before any thread starts: read and drop SKYNET_OWNER_TOKEN.
+    let owner_token = skynet_brain::session::take_owner_token();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --config PATH: that file instead of the user and working-directory ones.
     let config_path = args.iter().position(|a| a == "--config").map(|i| {
@@ -112,7 +114,10 @@ fn main() {
         eprintln!("skynet-brain listening on ws://{addr}/v1/session ({})", cfg.provider);
     }
     // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json.
-    let hub = std::sync::Arc::new(skynet_brain::session::Hub::default());
+    let hub = std::sync::Arc::new(skynet_brain::session::Hub {
+        owner_token,
+        ..Default::default()
+    });
     let _control = skynet_brain::control::start(hub.clone(), addr.port())
         .map_err(|e| eprintln!("skynet-brain: no control channel for MCP: {e}"))
         .ok();
