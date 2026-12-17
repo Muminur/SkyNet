@@ -8,6 +8,7 @@
 //! requires the same verdict and reason. Regenerate the fixture with
 //! `make parity-fixtures` (dev repo) after any change to the Python gate.
 
+pub mod agent;
 pub mod deny;
 pub mod keys;
 #[rustfmt::skip]
@@ -17,5 +18,6 @@ pub mod rules;
 /// Python's character tables and the pattern translator (shared crate).
 pub use skynet_pycompat::{pattern, pyclass};
 
+pub use agent::{join_continuations, starts_skynet_agent};
 pub use deny::{deny_text, normalize_for_deny, windows_deny_text};
 pub use rules::{Action, Command, Platform, Rules, Verdict};

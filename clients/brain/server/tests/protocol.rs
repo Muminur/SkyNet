@@ -40,8 +40,12 @@ impl Drop for Brain {
 }
 
 fn start(script: Option<&str>) -> Brain {
+    start_with(script, &[])
+}
+
+fn start_with(script: Option<&str>, args: &[&str]) -> Brain {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
-    cmd.args(["--port", "0", "--print-port"]);
+    cmd.args(["--port", "0", "--print-port"]).args(args);
     cmd.env("USERPROFILE", test_home()).env("HOME", test_home());
     let mut dir = None;
     match script {
@@ -278,6 +282,52 @@ fn instant_commands_run_without_the_model() {
     assert_eq!(state, "done", "{:?}", c.log);
     assert_eq!(c.results.len(), 1);
     assert!(c.results[0].observed.as_ref().unwrap()["planned"].to_string().contains("scroll"));
+}
+
+#[test]
+fn a_session_run_log_replays_with_its_timing_table() {
+    let runs = test_home().join("runs");
+    let runs_arg = runs.to_string_lossy().into_owned();
+    let b = start_with(Some("click 640 315\ndone \"clicked\"\n"), &["--runs-dir", &runs_arg]);
+    let (backends, _h) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private { display: 1, binding: APP, name: "FixtureApp".into() };
+    let t = WsTransport::connect(&b.url(), Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, backends);
+    c.start(Duration::from_secs(5)).unwrap();
+    c.capture_once().unwrap();
+    c.send_text("send it").unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut state = String::new();
+    while Instant::now() < end && state.is_empty() {
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+            && (t.state == "done" || t.state == "stopped")
+        {
+            state = t.state;
+        }
+    }
+    assert_eq!(state, "done", "{:?}", c.log);
+    drop(b);
+    let logs: Vec<_> = std::fs::read_dir(&runs).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(logs.len(), 1, "one log per session: {logs:?}");
+    let text = std::fs::read_to_string(&logs[0]).unwrap();
+    let events: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    for k in ["task_start", "turn", "turn_done", "timing", "run_done"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(text.lines().all(|l| l.starts_with("{\"t\":")), "t comes first");
+    let timing = events.iter().find(|e| e["type"] == "timing").unwrap();
+    assert_eq!(timing["command"], "click 640 315");
+    assert!(timing["clocks"]["observation"].is_number() && timing["clocks"]["total"].is_number(), "{timing}");
+    let done = events.iter().find(|e| e["type"] == "run_done").unwrap();
+    assert_eq!((done["status"].as_str(), done["commands"].as_u64()), (Some("done"), Some(2)));
+    let (mut out, mut err) = (vec![], vec![]);
+    assert_eq!(skynet_brain::cli::replay(&runs, &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("| click 640 315") && out.contains("done: clicked"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("1.1 ") && l.contains("click 640 315")), "{out}");
 }
 
 /// A fresh, empty home folder for one test brain.
