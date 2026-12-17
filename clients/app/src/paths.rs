@@ -1,6 +1,6 @@
 //! Where the app keeps its files: settings in `%APPDATA%\SkyNet`, logs in
-//! `%LOCALAPPDATA%\SkyNet\Logs`, History and Memory in `%LOCALAPPDATA%\SkyNet`
-//! (the home folder's `.skynet` off Windows).
+//! `%LOCALAPPDATA%\SkyNet\Logs`, History, Memory and update downloads in
+//! `%LOCALAPPDATA%\SkyNet` (the home folder's `.skynet` off Windows).
 
 use std::path::PathBuf;
 
@@ -21,6 +21,14 @@ pub fn logs_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
         Some(d) if !d.is_empty() => PathBuf::from(d).join("SkyNet").join("Logs"),
         _ => home().join(".skynet").join("logs"),
+    }
+}
+
+/// `%LOCALAPPDATA%\SkyNet\Updates`: a downloaded, verified MSI.
+pub fn updates_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("SkyNet").join("Updates"),
+        _ => home().join(".skynet").join("updates"),
     }
 }
 

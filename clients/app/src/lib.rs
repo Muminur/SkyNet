@@ -29,6 +29,9 @@ pub mod session;
 pub mod settings;
 pub mod supervisor;
 pub mod ui;
+pub mod update;
+#[cfg(windows)]
+pub mod update_win;
 pub mod voice;
 
 pub use settings::Settings;

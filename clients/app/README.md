@@ -125,8 +125,9 @@ The real microphone is checked by an ignored test:
   Once it has run (or is stopped, or Esc is pressed twice) the session goes
   back to your own mode; asking something in the popover meanwhile goes
   back first (so does push to talk or turning Live on; a replay ends Live).
-  Your mode setting is never changed. It waits while a task runs. *Copy log* puts the task's lines on the clipboard, one per action
-  with its time as the Mac copies it (`click 712 116<TAB>0.42 s`; the time
+  Your mode setting is never changed. It waits while a task runs. *Copy
+  log* puts the task's lines on the clipboard, one per action with its
+  time as the Mac copies it (`click 712 116<TAB>0.42 s`; the time
   is the command's clocks from `clock.report`, 0.00 s when none came)
   (`panels.rs`, `session.rs`).
 - *Memory* (Settings switch, on by default) keeps the tasks you start and
@@ -144,6 +145,28 @@ The real microphone is checked by an ignored test:
   executable (`notepad`, `olk`), the name the client reports for its target
   (`notes.rs`; the app list is `skynet-windows`' `apps.rs` and
   `win/desktop.rs`).
+
+**Updates.** Settings > Updates shows this version, when updates were last
+checked and what was found, with "Check now", "Install and restart" and a
+daily check toggle (off by default). Same scheme as the Mac app and
+`src/skynet/update.py`: the GitHub releases of `Muminur/SkyNet` (drafts
+never, pre-releases only with `"update_prereleases": true` in
+settings.json), a newer `vX.Y.Z` release whose `skynet-update.json` is
+signed with Ed25519 by a key in `src/skynet/update_keys.json`, and its
+`windows-x64` MSI. Every request and redirect is HTTPS to a GitHub host
+(WinHTTP, Windows' certificates and proxy), with only `Accept` and
+`User-Agent: SkyNet-update-check`. Nothing installs on its own: "Install
+and restart" downloads the MSI into `%LOCALAPPDATA%\SkyNet\Updates`, keeps
+it only if its size and SHA-256 match the signed manifest, checks the hash
+again, runs `msiexec /i <msi> /passive` (per user, no elevation) and quits
+SkyNet and its brain so the MSI can replace the files. Never while a task
+runs. The MSI does not start SkyNet again: open it from the Start menu
+once the installer's progress window closes (or at the next sign-in with
+launch at login on). Older downloads are removed at the next start.
+`update.rs` decides everything (tested with a fake GitHub, offline);
+`update_win.rs` is WinHTTP, CNG SHA-256, msiexec and the card. This build
+has no Ed25519 verifier and `update_keys.json` has no key yet, so the card
+says it cannot verify updates and nothing is asked.
 
 Everything that decides something is tested with fakes on any OS:
 

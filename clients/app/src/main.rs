@@ -317,6 +317,9 @@ mod app {
         settings.set_decider("local".into());
         settings.set_key_status("Saved: Anthropic".into());
         settings.set_key_index(2);
+        settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
+        settings.set_update_checked("2 hours ago".into());
+        settings.set_update_status("SkyNet is up to date.".into());
         let disclosure_w = Disclosure::new().map_err(|e| e.to_string())?;
         disclosure_w.set_heading(disclosure::TITLE.into());
         let points: Vec<SharedString> = disclosure::POINTS.iter().map(|p| (*p).into()).collect();
@@ -1017,6 +1020,16 @@ mod app {
                 }
             });
         }
+
+        // Settings > Updates: "Check now", the daily check, "Install and restart".
+        let busy: Rc<dyn Fn() -> bool> = {
+            let pw = popover.as_weak();
+            Rc::new(move || {
+                use slint::Model;
+                pw.upgrade().is_some_and(|p| p.get_tasks().iter().any(|r| r.state == "active" || r.state == "queued"))
+            })
+        };
+        let _updates = skynet_app::update_win::attach(&settings_win, settings.clone(), settings_path.clone(), busy);
 
         // The confirm pill follows the shared state.
         {

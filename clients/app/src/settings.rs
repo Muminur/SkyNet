@@ -44,6 +44,13 @@ pub struct Settings {
     pub live_provider: String,
     /// Memory: remember recent tasks and stated preferences for the planner.
     pub memory: bool,
+    /// Ask GitHub for a signed newer release at most once a day (off: only
+    /// "Check now" in Settings > Updates).
+    pub update_auto_check: bool,
+    /// Offer GitHub pre-releases too (settings.json only).
+    pub update_prereleases: bool,
+    /// When updates were last checked, Unix seconds (0: never).
+    pub update_last_check: u64,
 }
 
 impl Default for Settings {
@@ -64,6 +71,9 @@ impl Default for Settings {
             mic_device: String::new(),
             live_provider: crate::live::DEFAULT_PROVIDER.into(),
             memory: true,
+            update_auto_check: false,
+            update_prereleases: false,
+            update_last_check: 0,
         }
     }
 }
@@ -156,6 +166,7 @@ mod tests {
         std::fs::write(&path, "{\"countdown_s\": 0, \"unknown\": 1}").unwrap();
         assert_eq!(Settings::load(&path).unwrap().countdown_s, 1, "older and newer files still load");
         assert!(Settings::load(&path).unwrap().memory, "Memory is on unless turned off, as on the Mac");
+        assert!(!Settings::load(&path).unwrap().update_auto_check, "no update request unless turned on");
         std::fs::write(&path, "{nope").unwrap();
         assert!(Settings::load(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
