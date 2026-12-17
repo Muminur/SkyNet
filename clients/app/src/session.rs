@@ -124,6 +124,26 @@ pub enum Event {
     Clock { session: String, cmd_id: String, ms: f64 },
 }
 
+/// A lost connection is tried again after this long, then twice as long
+/// each time up to `RETRY_MAX`, for as long as the brain may be there.
+pub const RETRY_FIRST: Duration = Duration::from_millis(500);
+pub const RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// The wait before the next try after one that failed.
+pub fn next_retry(d: Duration) -> Duration {
+    (d * 2).min(RETRY_MAX)
+}
+
+/// What a request without a session is told: with a target the session is
+/// reconnecting on its own.
+pub fn offline_note(reconnecting: bool) -> String {
+    if reconnecting {
+        "SkyNet is not connected to its brain right now; it is reconnecting. Try again in a moment.".into()
+    } else {
+        "SkyNet is not connected to its brain yet.".into()
+    }
+}
+
 /// How long a finished replay's dry-run session stays, for the last clock
 /// reports, before the user's own mode comes back.
 pub const REPLAY_SETTLE: Duration = Duration::from_secs(1);
@@ -188,6 +208,10 @@ pub fn run<T: Transport>(
     // During a History replay: the user's own target, and when to go back.
     let mut restore: Option<Target> = None;
     let mut restore_at: Option<Instant> = None;
+    // Without a session but with a target: when to connect again, and the
+    // wait after that one.
+    let mut retry_at: Option<Instant> = None;
+    let mut retry_wait = RETRY_FIRST;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -218,6 +242,7 @@ pub fn run<T: Transport>(
                 return;
             }
             Some(Cmd::Connect(t)) => {
+                (retry_at, retry_wait) = (None, RETRY_FIRST);
                 reopen(&t, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
                 (busy, lines, reported) = (false, BTreeMap::new(), 0);
                 tasks.clear();
@@ -260,7 +285,7 @@ pub fn run<T: Transport>(
                 }
             },
             Some(Cmd::Ask(text)) => match client.as_mut() {
-                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                None => notify(Event::Error(offline_note(target.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
                     c.choose_display();
@@ -284,7 +309,7 @@ pub fn run<T: Transport>(
                 }
             }
             Some(Cmd::AudioEnd) => match client.as_mut() {
-                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                None => notify(Event::Error(offline_note(target.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
@@ -301,7 +326,7 @@ pub fn run<T: Transport>(
             },
             Some(Cmd::Live { on, speak }) => match client.as_mut() {
                 None if on => {
-                    let why = "SkyNet is not connected to its brain yet.".to_string();
+                    let why = offline_note(target.is_some());
                     notify(Event::Live { on: false, error: Some(why) });
                 }
                 None => {}
@@ -350,6 +375,30 @@ pub fn run<T: Transport>(
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
             target = Some(user);
+        }
+        // The connection was lost (or never made): try again, with a
+        // growing wait, as long as there is a target. A new target resets it.
+        if client.is_none()
+            && let Some(t) = target.clone()
+        {
+            let now = Instant::now();
+            match retry_at {
+                None => retry_at = Some(now + retry_wait),
+                Some(at) if now >= at => {
+                    client = open(&t, &notify, &pill, &mut connect);
+                    if client.is_some() {
+                        send_memory(&mut client, &memory, &notify);
+                        (busy, lines, reported) = (false, BTreeMap::new(), 0);
+                        tasks.clear();
+                        notify(Event::Tasks(vec![]));
+                        (retry_at, retry_wait) = (None, RETRY_FIRST);
+                    } else {
+                        retry_wait = next_retry(retry_wait);
+                        retry_at = Some(now + retry_wait);
+                    }
+                }
+                Some(_) => {}
+            }
         }
         let Some(c) = client.as_mut() else { continue };
         // Live streams the microphone: never sit on its chunks for long.
@@ -407,7 +456,7 @@ pub fn run<T: Transport>(
                 if live.end() {
                     notify(Event::Live { on: false, error: None });
                 }
-                notify(Event::Disconnected(e));
+                notify(Event::Disconnected(format!("Lost the connection to the brain ({e}). Reconnecting…")));
                 if restore.is_some() {
                     restore_at = Some(Instant::now()); // a lost replay: the user's mode again
                 }
@@ -1280,6 +1329,118 @@ mod tests {
         assert_eq!(recv(&mut brains[2], "input.text.append")["data"], json!({"text": "save it"}));
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
+    }
+
+    /// Push to talk with nothing heard (or no speech model): the brain says
+    /// so with an `error` and keeps the socket open; so does the app.
+    #[test]
+    fn a_push_to_talk_the_brain_refuses_keeps_the_session() {
+        let (tx, seen, mut brain, session) = connected();
+        for i in 0..30u8 {
+            tx.send(Cmd::Audio(vec![i, 0, i, 0])).unwrap();
+        }
+        // While the audio streams: the label, and an event this app does not know.
+        brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 2, &json!({"label": "Listening"}))).unwrap();
+        brain.send_text(encode("speech.model.progress", Some("s_1"), 1.0, 3, &json!({"percent": 5}))).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        recv(&mut brain, "input.audio.end");
+        let missing = "The speech model parakeet:v3 is not downloaded. Download it in Settings > Voice.";
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 2.0, 4, &json!({"code": "audio", "message": missing}))).unwrap();
+        assert!(told(&seen, &Event::Error(missing.into())));
+        // Again, with nothing heard.
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd).unwrap();
+        recv(&mut brain, "input.audio.end");
+        let nothing = json!({"code": "audio", "message": "No speech heard"});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 3.0, 5, &nothing)).unwrap();
+        assert!(told(&seen, &Event::Error("No speech heard".into())));
+        // The same session still takes a request.
+        tx.send(Cmd::Ask("open notepad".into())).unwrap();
+        assert_eq!(recv(&mut brain, "input.text.append")["data"]["text"], "open notepad");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|e| matches!(e, Event::Disconnected(_))), "{seen:?}");
+        assert_eq!(seen.iter().filter(|e| matches!(e, Event::Connected { .. })).count(), 1);
+    }
+
+    #[test]
+    fn a_lost_connection_reconnects_on_its_own() {
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..2).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for (i, b) in brains.iter_mut().enumerate() {
+            let created = json!({"session": format!("s_{}", i + 1), "brain": "skynet/0.2"});
+            b.send_text(encode(ev::SESSION_CREATED, Some(&format!("s_{}", i + 1)), 0.0, 1, &created)).unwrap();
+        }
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transports.pop().ok_or("no more connections in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        tx.send(Cmd::Memory("Recent tasks: open notepad".into())).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brains[0], "session.create");
+        // The socket goes away while the brain lives on.
+        let first = brains.remove(0);
+        drop(first);
+        assert_eq!(recv(&mut brains[0], "session.create")["data"]["mode"], "dry-run", "a new session, same target");
+        assert_eq!(recv(&mut brains[0], "memory.set")["data"]["text"], "Recent tasks: open notepad");
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert_eq!(recv(&mut brains[0], "input.text.append")["data"]["text"], "save it");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let kinds: Vec<&str> = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Connected { .. } => Some("connected"),
+                Event::Disconnected(_) => Some("lost"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["connected", "lost", "connected"]);
+    }
+
+    #[test]
+    fn a_brain_that_is_not_up_yet_is_tried_again_with_a_growing_wait() {
+        let (transport, mut brain) = mem_pair();
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        let mut transport = Some(transport);
+        let tries: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let t2 = tries.clone();
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let mut tries = t2.lock().unwrap();
+                tries.push(Instant::now());
+                if tries.len() < 3 {
+                    return Err("cannot reach the brain: refused".to_string());
+                }
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        assert!(told(&seen, &Event::Connected { brain: "skynet/0.2".into() }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let tries = tries.lock().unwrap();
+        assert_eq!(tries.len(), 3);
+        let (a, b) = (tries[1] - tries[0], tries[2] - tries[1]);
+        assert!(a >= RETRY_FIRST && b >= next_retry(RETRY_FIRST), "{a:?} {b:?}");
+        assert_eq!(next_retry(RETRY_FIRST), Duration::from_secs(1));
+        assert_eq!(next_retry(Duration::from_secs(8)), RETRY_MAX);
+        assert!(offline_note(true).contains("reconnecting") && !offline_note(false).contains("reconnecting"));
     }
 
     #[test]

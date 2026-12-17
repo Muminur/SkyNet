@@ -1230,3 +1230,21 @@ fn private_mode_follows_the_app_or_keeps_to_the_chosen_monitor() {
     assert!(c.capture_once().unwrap());
     assert_eq!(frame_meta(&mut brain)["display"], json!(2));
 }
+
+#[test]
+fn a_message_the_client_cannot_read_does_not_end_the_session() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    // An event this client does not know, and a known one with bad data.
+    brain.say("speech.model.progress", json!({"percent": 40}));
+    assert_eq!(c.pump(T), Ok(None));
+    brain.say("error", json!({"message": "no code"}));
+    assert_eq!(c.pump(T), Ok(None));
+    brain.0.send_text("not json".into()).unwrap();
+    assert_eq!(c.pump(T), Ok(None));
+    assert_eq!(c.log.iter().filter(|l| l.starts_with("skipped: ")).count(), 3, "{:?}", c.log);
+    // The brain's own error (nothing heard) is shown, and the session goes on.
+    brain.say("error", json!({"code": "audio", "message": "No speech heard"}));
+    assert!(matches!(c.pump(T), Ok(Some(BrainEvent::Error(e))) if e.message == "No speech heard"));
+    c.send_text("open notepad").unwrap();
+    assert_eq!(brain.expect("input.text.append")["text"], "open notepad");
+}
