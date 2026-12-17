@@ -1,7 +1,7 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
 //! mode, the Private-mode app, confirmations, voice, the disclosure, the
-//! Drive consent and the onboarding the user accepted or finished, and
-//! launch at login. Keys never live here (`secrets.rs`).
+//! Drive consent and the onboarding the user accepted or finished, launch
+//! at login and Memory. Keys never live here (`secrets.rs`).
 
 use std::path::Path;
 
@@ -42,6 +42,8 @@ pub struct Settings {
     pub mic_device: String,
     /// Live mode's model, `vendor:model` (`live::provider`).
     pub live_provider: String,
+    /// Memory: remember recent tasks and stated preferences for the planner.
+    pub memory: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             speak_replies: false,
             mic_device: String::new(),
             live_provider: crate::live::DEFAULT_PROVIDER.into(),
+            memory: true,
         }
     }
 }
@@ -152,6 +155,7 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap().mode, "dry-run", "a hand-edited file cannot skip the consent");
         std::fs::write(&path, "{\"countdown_s\": 0, \"unknown\": 1}").unwrap();
         assert_eq!(Settings::load(&path).unwrap().countdown_s, 1, "older and newer files still load");
+        assert!(Settings::load(&path).unwrap().memory, "Memory is on unless turned off, as on the Mac");
         std::fs::write(&path, "{nope").unwrap();
         assert!(Settings::load(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);

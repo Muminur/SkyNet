@@ -967,3 +967,26 @@ fn the_person_moving_the_mouse_takes_over_a_drive_batch() {
     assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
     assert_eq!(h.held.borrow().names(), ["control"]);
 }
+
+#[test]
+fn memory_goes_out_as_memory_set_capped_and_task_origin_is_read() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.set_memory("Stated preferences: I use Arc").unwrap();
+    assert_eq!(brain.expect("memory.set"), json!({"text": "Stated preferences: I use Arc"}));
+    c.set_memory(&"é".repeat(2500)).unwrap();
+    let sent = brain.expect("memory.set");
+    assert_eq!(sent["text"].as_str().unwrap().chars().count(), skynet_client_core::session::MEMORY_CHARS);
+    c.set_memory("").unwrap();
+    assert_eq!(brain.expect("memory.set"), json!({"text": ""}), "empty clears it");
+    let task = json!({"task_id": 1, "state": "active", "title": "hi", "notes": ["a"], "origin": "user"});
+    brain.say("task.updated", task);
+    match c.pump(T).unwrap() {
+        Some(BrainEvent::TaskUpdated(t)) => {
+            assert_eq!(t.origin.as_deref(), Some("user"));
+            assert_eq!(t.notes, Some(json!(["a"])));
+        }
+        other => panic!("{other:?}"),
+    }
+    brain.say("task.updated", json!({"task_id": 2, "state": "done", "title": "older brain"}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::TaskUpdated(t)) if t.origin.is_none()));
+}

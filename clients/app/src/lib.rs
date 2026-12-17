@@ -1,20 +1,26 @@
 //! SkyNet for Windows, the app (`skynet.exe`): a tray icon with a popover
 //! (ask field, mode switch, task list, Stop), first-run onboarding (with the
 //! disclosure), Drive mode's consent, Settings (model, keys, voice,
-//! confirmations, launch at login), the confirm pill, voice (push to talk,
-//! spoken replies, `voice`) and Live mode (a spoken conversation with its
-//! transcript, `live`). It runs the brain (`supervisor`) and one session with it
-//! (`session`). Everything that decides something lives here and is tested
-//! with fakes on any OS; `main.rs` only draws it and calls Windows.
+//! confirmations, launch at login, Memory), the confirm pill, voice (push to
+//! talk, spoken replies, `voice`), Live mode (a spoken conversation with its
+//! transcript, `live`), History and per-app notes. It runs the brain
+//! (`supervisor`) and one session with it (`session`). Everything that
+//! decides something lives here and is tested with fakes on any OS;
+//! `main.rs` only draws it and calls Windows.
 
 pub mod accounts;
 pub mod disclosure;
 pub mod drive;
+pub mod history;
 pub mod hotkey;
 pub mod icon;
+pub mod journal;
 pub mod live;
 pub mod login;
+pub mod memory;
+pub mod notes;
 pub mod onboarding;
+pub mod panels;
 pub mod paths;
 pub mod pill;
 pub mod png;
