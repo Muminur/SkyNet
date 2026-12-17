@@ -2,9 +2,9 @@
 //! gate's risk score, step_done, the target of "this". Backends: `local`
 //! (the offline heuristic), `fake` (scripted, for tests),
 //! `structured:<provider spec>` (JSON answers from any planner model) and
-//! `openai[:gpt-6-luna]` (the OpenAI Decisions API; it needs HTTPS, so it
-//! fails over to the offline check until this build has TLS). Not yet:
-//! TypeSafe Jev and Nemotron.
+//! `openai[:gpt-6-luna]` (the OpenAI Decisions API), TypeSafe Jev
+//! (`jev[:<model>]`, `jev:openrouter:<model>`) and Nemotron Decision on the
+//! user's own server (`nemotron[:<model>]`, text only).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -598,6 +598,231 @@ impl Decider for OpenAIDecisions {
     }
 }
 
+// ------------------------------------------------------------------ System One (Jev, Nemotron)
+
+/// `systemone_questions`: question name -> item, as TypeSafe's System One
+/// (and Nemotron Decision) take them.
+pub fn systemone_questions(questions: &[Question]) -> Value {
+    let mut items = serde_json::Map::new();
+    for q in questions {
+        let mut item = serde_json::json!({"instructions": q.instructions, "type": q.kind.as_str()});
+        match q.kind {
+            Kind::Predicate => item["type"] = "noul".into(),
+            Kind::Choice => {
+                let criteria: serde_json::Map<String, Value> =
+                    q.options.iter().flatten().map(|o| (o.clone(), Value::String(o.clone()))).collect();
+                item["criteria"] = Value::Object(criteria);
+            }
+            Kind::Score => {
+                let n = q.levels.unwrap_or(5);
+                item["criteria"] = (0..n).map(|i| format!("Level {i} on a scale from 0 to {}", n - 1)).collect();
+            }
+        }
+        items.insert(q.name.clone(), item);
+    }
+    Value::Object(items)
+}
+
+/// `systemone_answers`: answers from a System One reply; an error when it is
+/// malformed.
+pub fn systemone_answers(questions: &[Question], reply: &Value, backend: &str, start: Instant) -> Result<Vec<Answer>, String> {
+    let table = reply
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or("System One reply has no answers object")?;
+    let mut rows = vec![];
+    for (name, row) in table {
+        let mut row = row.as_object().ok_or("Invalid decision answer")?.clone();
+        if row.get("type").and_then(Value::as_str) == Some("noul") {
+            let p = row.get("noul").cloned().ok_or("Missing noul in decision answer")?;
+            row = serde_json::Map::new();
+            row.insert("type".into(), "predicate".into());
+            row.insert("probability".into(), p);
+        }
+        row.insert("name".into(), Value::String(name.clone()));
+        rows.push(Value::Object(row));
+    }
+    answers(questions, &rows, backend, start)
+}
+
+/// `str(uuid4())`: 8-4-4-4-12 hex digits.
+fn uuid4() -> String {
+    let h = crate::ids::hex128();
+    format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..32])
+}
+
+/// TypeSafe System One: Jev directly (`POST /systemone`) or through
+/// OpenRouter's Decisions API (`POST /decisions`, one key for planner and
+/// decider).
+pub struct JevDecider {
+    pub model: String,
+    pub key: Option<String>,
+    pub base_url: String,
+    pub openrouter: bool,
+    name: String,
+}
+
+impl JevDecider {
+    pub fn new(model: &str, key: Option<String>, base_url: &str, openrouter: bool) -> JevDecider {
+        JevDecider {
+            model: model.into(),
+            key,
+            base_url: base_url.trim_end_matches('/').into(),
+            openrouter,
+            name: format!("{}:{model}", if openrouter { "openrouter" } else { "typesafe" }),
+        }
+    }
+
+    /// (path, body, extra headers) of one request.
+    pub fn request(&self, questions: &[Question], text: &str, images: &[Image]) -> (String, Value, Vec<(&'static str, String)>) {
+        let mut evidence = serde_json::json!({"text": text, "context": {}});
+        let mut body = serde_json::json!({"model": self.model, "questions": systemone_questions(questions)});
+        let mut headers = vec![];
+        let mut path = "systemone";
+        if self.openrouter {
+            // OpenRouter takes inline image parts in a `state` array.
+            path = "decisions";
+            let dumped = dumps(&PyValue::Dict(vec![
+                ("text".into(), PyValue::Str(text.into())),
+                ("context".into(), PyValue::Dict(vec![])),
+            ]));
+            let mut state = vec![Value::String(dumped)];
+            state.extend(images.iter().map(|f| serde_json::json!({"type": "image_url", "image_url": {"url": f.data_url()}})));
+            body["state"] = Value::Array(state);
+        } else {
+            if !images.is_empty() {
+                let assets: serde_json::Map<String, Value> = images
+                    .iter()
+                    .map(|f| (uuid4(), serde_json::json!({"type": "image", "format": "jpg", "data_base64": f.b64()})))
+                    .collect();
+                evidence["frames"] = assets.keys().cloned().collect();
+                body["assets"] = Value::Object(assets);
+                headers.push(("TypeSafe-Danger-Zone-Images", "true".to_string()));
+            }
+            body["state"] = evidence;
+        }
+        (path.into(), body, headers)
+    }
+}
+
+/// POST a System One body: the reply's status and bytes, or a failed decider.
+fn post_systemone(url: &str, headers: &[(&str, String)], body: &Value, timeout: Duration) -> Result<(u16, String, Vec<u8>), DecideError> {
+    let mut h: Vec<(&str, String)> = vec![("Content-Type", "application/json".into())];
+    h.extend(headers.iter().cloned());
+    let resp = crate::http::post_json(url, &h, &body.to_string(), Some(timeout))
+        .map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
+    let (status, host) = (resp.status, resp.host.clone());
+    let bytes = resp.bytes(1 << 20).map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
+    Ok((status, host, bytes))
+}
+
+impl Decider for JevDecider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn decide(
+        &mut self,
+        questions: &[Question],
+        text: &str,
+        images: &[Image],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Answer>, DecideError> {
+        if questions.is_empty() {
+            return Ok(vec![]);
+        }
+        validate(questions).map_err(DecideError::Malformed)?;
+        let env = if self.openrouter { "OPENROUTER_API_KEY" } else { "TYPESAFE_API_KEY" };
+        let key = self.key.clone().or_else(|| std::env::var(env).ok()).ok_or_else(|| {
+            let who = if self.openrouter { "OpenRouter" } else { "TypeSafe" };
+            DecideError::Failed(format!("no {who} API key (set {env})"))
+        })?;
+        let start = Instant::now();
+        let (path, body, extra) = self.request(questions, text, images);
+        let mut headers = vec![("Authorization", format!("Bearer {key}"))];
+        headers.extend(extra);
+        let timeout = timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30));
+        let (status, host, bytes) = post_systemone(&format!("{}/{path}", self.base_url), &headers, &body, timeout)?;
+        if status >= 400 {
+            let reason = crate::redact::safe_error_text(&bytes, 200);
+            let tail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+            return Err(DecideError::Failed(format!("HTTP {status} from {host}{tail}")));
+        }
+        // Python raises plain errors here: a failed decider (offline check).
+        let reply: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| DecideError::Failed("the System One reply was not valid JSON".into()))?;
+        systemone_answers(questions, &reply, &self.name, start).map_err(DecideError::Failed)
+    }
+}
+
+pub const NEMOTRON_MODEL: &str = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4";
+
+/// NVIDIA Nemotron 3.5 Decision on the user's own vLLM or SGLang server: the
+/// System One request with no key and no frames (it reads text only). A
+/// reply that is not a complete, well-formed answer set is Malformed (the
+/// gate asks); a server that cannot be reached is a failed decider. Errors
+/// never echo the reply body or the URL.
+pub struct NemotronDecider {
+    pub model: String,
+    pub base_url: String,
+    name: String,
+}
+
+impl NemotronDecider {
+    pub fn new(model: &str, base_url: &str) -> NemotronDecider {
+        NemotronDecider {
+            model: model.into(),
+            base_url: base_url.trim_end_matches('/').into(),
+            name: format!("nemotron:{model}"),
+        }
+    }
+
+    pub fn body(&self, questions: &[Question], text: &str) -> Value {
+        serde_json::json!({
+            "model": self.model,
+            "state": {"text": text, "context": {}},
+            "questions": systemone_questions(questions),
+        })
+    }
+}
+
+impl Decider for NemotronDecider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn text_only(&self) -> bool {
+        true
+    }
+
+    fn decide(
+        &mut self,
+        questions: &[Question],
+        text: &str,
+        images: &[Image],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Answer>, DecideError> {
+        if questions.is_empty() {
+            return Ok(vec![]);
+        }
+        validate(questions).map_err(DecideError::Malformed)?;
+        if !images.is_empty() && text.is_empty() {
+            return Err(DecideError::Failed("Nemotron Decision reads text only and got only a screenshot".into()));
+        }
+        let start = Instant::now();
+        let timeout = timeout.unwrap_or(Duration::from_secs(10)).min(Duration::from_secs(10));
+        let url = format!("{}/systemone", self.base_url);
+        let (status, _, bytes) = post_systemone(&url, &[], &self.body(questions, text), timeout)
+            .map_err(|_| DecideError::Failed("the Nemotron server could not be reached".into()))?;
+        if status >= 400 {
+            return Err(DecideError::Malformed(format!("Nemotron server answered HTTP {status}")));
+        }
+        let unusable = || DecideError::Malformed("Nemotron server sent no usable answers".into());
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| unusable())?;
+        systemone_answers(questions, &reply, &self.name, start).map_err(|_| unusable())
+    }
+}
+
 /// A decider for `spec`. SKYNET_FAKE_ANSWERS may hold JSON, question name ->
 /// number, for `fake`.
 pub fn get_decider(spec: &str, cfg: &Config) -> Result<Box<dyn Decider>, String> {
@@ -629,8 +854,22 @@ pub fn get_decider(spec: &str, cfg: &Config) -> Result<Box<dyn Decider>, String>
                 base_url: if base.is_empty() { "https://api.openai.com/v1".into() } else { base },
             }))
         }
-        "jev" | "typesafe" | "nemotron" => {
-            Err(format!("decider {kind:?} is not in the SkyNet Rust brain yet; use local or structured:<provider>"))
+        "jev" | "typesafe" => {
+            if let Some(model) = rest.strip_prefix("openrouter:") {
+                // jev:openrouter:typesafe/jev-1.14 -> OpenRouter Decisions API
+                let base = cfg.base_url("openrouter")?;
+                let base = if base.is_empty() { "https://openrouter.ai/api/v1".to_string() } else { base };
+                return Ok(Box::new(JevDecider::new(model, cfg.api_key("openrouter"), &base, true)));
+            }
+            let base = cfg.base_url("typesafe")?;
+            let base = if base.is_empty() { "https://api.typesafe.ai/v1".to_string() } else { base };
+            let model = if rest.is_empty() { "jev-latest" } else { rest.as_str() };
+            Ok(Box::new(JevDecider::new(model, cfg.api_key("typesafe"), &base, false)))
+        }
+        "nemotron" => {
+            let base = cfg.base_url("nemotron")?;
+            let base = if base.is_empty() { "http://127.0.0.1:8000/v1".to_string() } else { base };
+            Ok(Box::new(NemotronDecider::new(if rest.is_empty() { NEMOTRON_MODEL } else { &rest }, &base)))
         }
         _ => Err(format!(
             "unknown decider {kind:?}; known: decisions, fake, heuristic, jev, local, nemotron, none, openai, \

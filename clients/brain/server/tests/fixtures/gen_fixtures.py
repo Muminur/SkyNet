@@ -757,5 +757,44 @@ out["vercel"] = {
                 for m in (msgs, [Message("system", "SYS")]) for images in ([], [img])],
 }
 
+# Jev and Nemotron (decide/jev.py): the System One questions and answers.
+from skynet.decide import base as DB  # noqa: E402
+from skynet.decide import jev as JV  # noqa: E402
+
+_qs = [DB.risk(5), DB.step_done(), DB.target(["Send", "Cancel"]), DB.risk(3)]
+_qs[3].name = "risk3"
+_so_replies = [
+    {"answers": {"risk": {"type": "score", "score": 2}, "step_done": {"type": "noul", "noul": 0.75},
+                 "target": {"type": "choice", "choice": "Send", "probabilities": {"Send": 0.9, "Cancel": 0.1}},
+                 "risk3": {"type": "score", "score": 1.5}}},
+    {"answers": {"risk": {"type": "score", "score": 2}, "step_done": {"type": "noul"},
+                 "target": {"type": "choice", "choice": "Send"}, "risk3": {"type": "score", "score": 1}}},
+    {"answers": []},
+    {},
+    [],
+    {"answers": {"risk": 3, "step_done": {"type": "noul", "noul": 0.1}, "target": {"type": "choice", "choice": "Send"},
+                 "risk3": {"type": "score", "score": 1}}},
+    {"answers": {"risk": {"type": "score", "score": 9}, "step_done": {"type": "noul", "noul": 0.1},
+                 "target": {"type": "choice", "choice": "Send"}, "risk3": {"type": "score", "score": 1}}},
+    {"answers": {"step_done": {"type": "noul", "noul": 0.1}}},
+    {"answers": {"risk": {"type": "score", "score": 0}, "step_done": {"type": "predicate", "probability": 1},
+                 "target": {"choice": "Cancel", "confidence": 0.5}, "risk3": {"type": "score", "score": 2}}},
+]
+
+
+def _so(reply):
+    try:
+        return {"answers": [{k: v for k, v in a.__dict__.items() if k != "latency_ms"}
+                            for a in JV.systemone_answers(_qs, reply, "b", 0)]}
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+out["systemone"] = {
+    "questions": [[q.name, q.kind, q.instructions, q.options, q.levels] for q in _qs],
+    "systemone_questions": JV.systemone_questions(_qs),
+    "answers": [[r, _so(r)] for r in _so_replies],
+}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")
