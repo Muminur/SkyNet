@@ -1,7 +1,8 @@
 //! The app's settings (`%APPDATA%\SkyNet\settings.json`): the model, the
-//! mode, the Private-mode app, confirmations, voice, the disclosure, the
-//! Drive consent and the onboarding the user accepted or finished, launch
-//! at login and Memory. Keys never live here (`secrets.rs`).
+//! mode, the Private-mode app and its monitor, confirmations, voice, the
+//! disclosure, the Drive consent and the onboarding the user accepted or
+//! finished, launch at login and Memory. Keys never live here
+//! (`secrets.rs`).
 
 use std::path::Path;
 
@@ -25,6 +26,11 @@ pub struct Settings {
     pub mode: String,
     /// Private mode: share and act on this app only (Background needs one).
     pub app: String,
+    /// Private mode's monitor, by its stable key (`displays::Monitor::key`);
+    /// empty: follow the app to whichever monitor it is on.
+    pub private_monitor: String,
+    /// That monitor's name, shown while it is not connected.
+    pub private_monitor_name: String,
     /// Ask before sending, deleting, paying or entering credentials.
     pub confirmations: bool,
     /// Seconds the confirm pill waits before answering no (1 to 10).
@@ -61,6 +67,8 @@ impl Default for Settings {
             stt: "openai:gpt-4o-mini-transcribe".into(),
             mode: "dry-run".into(),
             app: String::new(),
+            private_monitor: String::new(),
+            private_monitor_name: String::new(),
             confirmations: true,
             countdown_s: 3,
             disclosure: 0,
@@ -187,6 +195,24 @@ mod tests {
         let older = Settings::load(&path).unwrap();
         assert_eq!((older.mic_device.as_str(), older.speak_replies), ("", true), "a file from before keeps the default microphone");
         assert_eq!(older.live_provider, crate::live::DEFAULT_PROVIDER);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_private_monitor_round_trips() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-monitor-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = Settings {
+            private_monitor: r"\\?\DISPLAY#DELA0F4#5&1&UID4353".into(),
+            private_monitor_name: "DELL P2419H".into(),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+        // A file from before the setting existed: follow the app.
+        std::fs::write(&path, "{\"app\": \"Notepad\"}").unwrap();
+        let old = Settings::load(&path).unwrap();
+        assert_eq!((old.app.as_str(), old.private_monitor.as_str()), ("Notepad", ""));
         let _ = std::fs::remove_dir_all(dir);
     }
 

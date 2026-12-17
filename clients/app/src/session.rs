@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Backends;
+use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
 use skynet_client_core::protocol::{BrainEvent, ClockReport, Mode};
 use skynet_client_core::safety::ConfirmPolicy;
@@ -36,6 +37,8 @@ pub struct Target {
     /// The user accepted Drive's consent. Without it the core refuses every
     /// drive command (`safety::check_mode`) and the brain is told so.
     pub drive_consent: bool,
+    /// Which monitor is shared (`monitors::rule`).
+    pub display: DisplayRule,
 }
 
 impl Target {
@@ -47,15 +50,21 @@ impl Target {
             Mode::Drive if !drive_consent => Mode::DryRun,
             m => m,
         };
+        let app = (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string());
         Target {
             url,
             mode,
-            app: (s.mode == "background" && !s.app.trim().is_empty()).then(|| s.app.trim().to_string()),
             countdown_s: s.countdown_s as f64,
             drive_consent,
+            display: crate::monitors::rule(s, app.is_some()),
+            app,
         }
     }
 }
+
+/// How often a running request looks at the screen (as on macOS, at most
+/// four frames a second); unchanged frames are not sent again (`FrameGate`).
+const FRAME_EVERY: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
     Connect(Target),
@@ -228,7 +237,10 @@ pub fn run<T: Transport>(
                     }
                     let sent = match client.as_mut() {
                         None => Err(None), // `open` said why
-                        Some(c) => c.capture_once().and_then(|_| c.send_replay(&text)).map_err(Some),
+                        Some(c) => {
+                            c.choose_display();
+                            c.capture_once().and_then(|_| c.send_replay(&text)).map_err(Some)
+                        }
                     };
                     match sent {
                         Ok(()) => {
@@ -247,21 +259,21 @@ pub fn run<T: Transport>(
                     }
                 }
             },
-            Some(Cmd::Ask(text)) => {
-                match client.as_mut() {
-                    None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
-                    Some(c) => {
-                        let sent = c.capture_once().and_then(|_| c.send_text(&text));
-                        match sent {
-                            Ok(()) => {
-                                busy = true;
-                                last_frame = Instant::now();
-                            }
-                            Err(e) => notify(Event::Error(e)),
+            Some(Cmd::Ask(text)) => match client.as_mut() {
+                None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
+                Some(c) => {
+                    // The monitor the user works on now (or the app's).
+                    c.choose_display();
+                    let sent = c.capture_once().and_then(|_| c.send_text(&text));
+                    match sent {
+                        Ok(()) => {
+                            busy = true;
+                            last_frame = Instant::now();
                         }
+                        Err(e) => notify(Event::Error(e)),
                     }
                 }
-            }
+            },
             Some(Cmd::Audio(pcm)) => {
                 // A failed chunk is not reported 25 times a second: a broken
                 // connection shows up on the next pump.
@@ -274,7 +286,9 @@ pub fn run<T: Transport>(
             Some(Cmd::AudioEnd) => match client.as_mut() {
                 None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
                 Some(c) => {
-                    // The frame the brain plans on comes before the words.
+                    // The monitor the user works on now (or the app's), then
+                    // the frame the brain plans on, before the words.
+                    c.choose_display();
                     let sent = c.capture_once().and_then(|_| c.audio_end());
                     match sent {
                         Ok(()) => {
@@ -293,7 +307,12 @@ pub fn run<T: Transport>(
                 None => {}
                 Some(c) if live.ask(on) => {
                     // The brain's own Live model (Settings > Live model).
-                    let r = if on { c.capture_once().and_then(|_| c.live_start(None, speak)) } else { c.live_stop() };
+                    let r = if on {
+                        c.choose_display();
+                        c.capture_once().and_then(|_| c.live_start(None, speak))
+                    } else {
+                        c.live_stop()
+                    };
                     last_frame = Instant::now();
                     if let Err(e) = r {
                         live.end();
@@ -441,7 +460,7 @@ pub fn run<T: Transport>(
             }
             continue;
         }
-        if (busy || live.on()) && last_frame.elapsed() >= Duration::from_secs(1) {
+        if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
             if let Err(e) = c.capture_once() {
                 notify(Event::Error(e));
             }
@@ -525,6 +544,8 @@ fn open<T: Transport>(
     cfg.mode = t.mode;
     cfg.drive_consent = t.mode == Mode::Drive && t.drive_consent;
     cfg.confirm = ConfirmPolicy::Ask;
+    // Display 1 (the primary) until `start` applies the rule.
+    cfg.display_rule = t.display.clone();
     if let (Some(name), Some(binding)) = (&t.app, parts.binding) {
         cfg.scope = CaptureScope::Private { display: 1, binding, name: name.clone() };
     }
@@ -565,7 +586,14 @@ mod tests {
     use super::*;
 
     fn target() -> Target {
-        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0, drive_consent: false }
+        Target {
+            url: "mem".into(),
+            mode: Mode::DryRun,
+            app: None,
+            countdown_s: 3.0,
+            drive_consent: false,
+            display: DisplayRule::Fixed,
+        }
     }
 
     /// The scripted brain's side: read what the client sent, by type.

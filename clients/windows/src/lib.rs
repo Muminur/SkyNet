@@ -4,7 +4,7 @@
 //! `skynet-client-core`. This crate adds the Windows backends:
 //!
 //! - capture: Windows.Graphics.Capture. Full screen (the default): one
-//!   monitor item. Private mode (opt-in): one item per top-level window of
+//!   monitor item, any monitor of the virtual desktop ([`monitors`]). Private mode (opt-in): one item per top-level window of
 //!   the bound process (pid plus creation time), composited on black; no
 //!   window, no frame ([`frame`], [`winlist`], `win::capture`).
 //! - accessibility: UI Automation, one cache request on the target's own
@@ -27,6 +27,7 @@ pub mod background;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod monitors;
 pub mod overlay_geom;
 pub mod playout;
 pub mod uia;

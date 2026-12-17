@@ -15,17 +15,28 @@ pub struct Mapping {
 }
 
 impl Mapping {
+    /// Global points per frame pixel, across and down. The region may sit
+    /// anywhere on the virtual desktop (negative origins included) and the
+    /// frame may be scaled down from it; one linear map covers both.
+    pub fn scale(&self) -> (f64, f64) {
+        let [w, h] = self.frame;
+        (self.region[2] / w.max(1) as f64, self.region[3] / h.max(1) as f64)
+    }
+
+    /// A frame position (pixel edges, any real number) in global points.
+    /// Input and the overlay both map through here.
+    pub fn point(&self, x: f64, y: f64) -> (f64, f64) {
+        let (sx, sy) = self.scale();
+        (self.region[0] + x * sx, self.region[1] + y * sy)
+    }
+
+    /// The center of frame pixel `(px, py)` in global points.
     pub fn to_global(&self, px: i64, py: i64) -> Result<(f64, f64), String> {
         let [w, h] = self.frame;
         if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
             return Err("bad_command: point outside the frame".into());
         }
-        let sx = self.region[2] / w as f64;
-        let sy = self.region[3] / h as f64;
-        Ok((
-            self.region[0] + (px as f64 + 0.5) * sx,
-            self.region[1] + (py as f64 + 0.5) * sy,
-        ))
+        Ok(self.point(px as f64 + 0.5, py as f64 + 0.5))
     }
 }
 
@@ -234,6 +245,20 @@ mod tests {
         assert_eq!(MAP.to_global(1279, 799).unwrap(), (739.75, 449.75));
         assert!(MAP.to_global(1280, 0).is_err());
         assert!(MAP.to_global(-1, 0).is_err());
+    }
+
+    #[test]
+    fn a_downscaled_frame_of_a_monitor_left_of_the_primary_maps_back() {
+        // A 3840 x 2160 monitor at (-3840, -300) (150 % on a 100 % primary:
+        // physical pixels either way), sent as 1920 x 1080.
+        let m = Mapping {
+            region: [-3840.0, -300.0, 3840.0, 2160.0],
+            frame: [1920, 1080],
+        };
+        assert_eq!(m.scale(), (2.0, 2.0));
+        assert_eq!(m.to_global(0, 0).unwrap(), (-3839.0, -299.0));
+        assert_eq!(m.to_global(1919, 1079).unwrap(), (-1.0, 1859.0), "the last pixel ends at the primary's edge");
+        assert_eq!(m.point(960.0, 540.0), (-1920.0, 780.0));
     }
 
     #[test]

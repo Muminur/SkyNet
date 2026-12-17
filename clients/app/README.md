@@ -3,7 +3,7 @@
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
 switch (Dry-run, Background, Guide, Drive), task list and Stop. Settings
 holds the model, the safety checker, API keys, voice, the confirmation
-countdown, Drive mode's consent and launch at login.
+countdown, Drive mode's consent, Private mode's monitor and launch at login.
 
 | Part | File | What it does |
 |---|---|---|
@@ -11,7 +11,8 @@ countdown, Drive mode's consent and launch at login.
 | Keys | `secrets.rs` | Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
-| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs |
+| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
+| Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Private mode |
 | Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
@@ -65,6 +66,25 @@ dry-run (it plans on the real screen and clicks nothing), then shows the
 planned command lines; when it ends, the session goes back to the mode you
 picked. With no model to plan with (a provider whose key is not saved) it
 explains that instead and sends nothing.
+
+**Monitors.** On the whole screen SkyNet shares the monitor the pointer is
+on when a request starts (as the Mac app does), and stays on it until the
+next request. In Private mode, Settings > Private mode · Monitor lists
+"Follow the app" and every monitor by name, resolution and scale (for
+example `DELL P2419H · 1920 × 1080 · 100 %`). Follow the app shares the
+monitor showing most of the app's top window and moves with it, frame by
+frame. A picked monitor shares only the app's windows on that monitor;
+it is remembered by its device path (`private_monitor` in
+`settings.json`), so it survives replugging and other monitors coming and
+going, and while it is not connected SkyNet follows the app. Monitors left
+of or above the main one and monitors at different scales work the same:
+frames, clicks and drawings all use the physical pixels of the virtual
+desktop.
+
+**Unchanged frames.** While a request runs the screen is looked at four
+times a second; a frame is sent only when something changed (a 256 x 160
+luma grid, as on the Mac, `core/src/frame_gate.rs`) or once a second as a
+heartbeat, and its `changed_rect` says where.
 
 **Drawings and the companion.** The session offers the `draw` capability:
 the model's boxes, circles, arrows, step badges, labels, cards, pen and
@@ -196,3 +216,6 @@ real desktop (takeover by mouse moves while input is posted, letting go on
 Quit, drags on mixed-DPI monitors). Inside one long typed line, a key, click
 or scroll stops it at once; pointer moves alone stop it before the next
 command.
+Several monitors (negative origins, mixed scales, replugging) are tested
+with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
+--nocapture` checks them on a real desk.
