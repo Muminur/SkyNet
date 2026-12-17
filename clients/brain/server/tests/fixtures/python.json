@@ -23678,5 +23678,191 @@
     null
    ]
   ]
+ },
+ "vercel": {
+  "tool_call_line": [
+   [
+    "click",
+    "{\"y\": 2, \"x\": 1}",
+    true,
+    "click 1 2"
+   ],
+   [
+    "click",
+    "{\"y\": 2, \"x\": 1}",
+    false,
+    "click 2 1"
+   ],
+   [
+    "type",
+    "{\"text\": \"hi \\\"you\\\"\"}",
+    false,
+    "type \"hi \\\"you\\\"\""
+   ],
+   [
+    "scroll",
+    "{\"x\": 1.0, \"y\": 2, \"dx\": 0, \"dy\": -3}",
+    false,
+    "scroll 1 2 0 -3"
+   ],
+   [
+    "act",
+    "{\"line\": \"press cmd+t\"}",
+    false,
+    "press cmd+t"
+   ],
+   [
+    "act",
+    "{\"command\": \"  wait 5 \"}",
+    false,
+    "wait 5"
+   ],
+   [
+    "act",
+    "{\"line\": \"x\", \"other\": 1}",
+    false,
+    "act \"x\" 1"
+   ],
+   [
+    "done",
+    "not json",
+    false,
+    "done"
+   ],
+   [
+    "done",
+    "",
+    false,
+    "done"
+   ],
+   [
+    "done",
+    "[1, 2]",
+    false,
+    "done"
+   ],
+   [
+    " say ",
+    "{\"text\": \"a\\nb\\tc\", \"loud\": true, \"n\": null}",
+    false,
+    "say \"a\\nb\\tc\" true"
+   ],
+   [
+    "move",
+    "{\"x\": 1.5, \"y\": 1e20, \"z\": -0.0}",
+    false,
+    "move 1.5 100000000000000000000 0"
+   ],
+   [
+    "note",
+    "{\"items\": [\"a\", 1, true, null], \"d\": {\"k\": \"v\"}}",
+    false,
+    "note \"['a', 1, True, None]\" \"{'k': 'v'}\""
+   ],
+   [
+    "click",
+    "{\"x\": 10, \"y\": 20, \"x\": 30}",
+    true,
+    "click 30 20"
+   ],
+   [
+    "big",
+    "{\"n\": 123456789012345678901234567890}",
+    false,
+    "big 123456789012345678901234567890"
+   ]
+  ],
+  "payload": [
+   {
+    "model": "google/gemini-3.1-flash-lite",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": "do it"
+     }
+    ],
+    "stream": true,
+    "max_tokens": 600,
+    "temperature": 0.2,
+    "stream_options": {
+     "include_usage": true
+    }
+   },
+   {
+    "model": "google/gemini-3.1-flash-lite",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "max_tokens": 600,
+    "temperature": 0.2,
+    "stream_options": {
+     "include_usage": true
+    }
+   },
+   {
+    "model": "google/gemini-3.1-flash-lite",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     }
+    ],
+    "stream": true,
+    "max_tokens": 600,
+    "temperature": 0.2,
+    "stream_options": {
+     "include_usage": true
+    }
+   },
+   {
+    "model": "google/gemini-3.1-flash-lite",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "max_tokens": 600,
+    "temperature": 0.2,
+    "stream_options": {
+     "include_usage": true
+    }
+   }
+  ]
  }
 }

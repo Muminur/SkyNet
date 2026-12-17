@@ -736,5 +736,26 @@ out["chatgpt"] = {
         ("[]", 2), ("[]", 0), ('[{"name": "a"}, {"name": "b-c_1"}]', 0), ('[{"name": ""}]', 0)]],
 }
 
+# Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
+# the request body (Chat Completions, no extras).
+from skynet.providers import vercel as VC  # noqa: E402
+from skynet.providers.base import ToolSpec as _TS  # noqa: E402
+
+_click = _TS("click", "Click at a point", {"type": "object", "properties": {"x": {"type": "integer"},
+                                                                          "y": {"type": "integer"}}})
+_calls = [
+    ("click", '{"y": 2, "x": 1}', True), ("click", '{"y": 2, "x": 1}', False), ("type", '{"text": "hi \\"you\\""}', False),
+    ("scroll", '{"x": 1.0, "y": 2, "dx": 0, "dy": -3}', False), ("act", '{"line": "press cmd+t"}', False),
+    ("act", '{"command": "  wait 5 "}', False), ("act", '{"line": "x", "other": 1}', False), ("done", "not json", False),
+    ("done", "", False), ("done", "[1, 2]", False), (" say ", '{"text": "a\\nb\\tc", "loud": true, "n": null}', False),
+    ("move", '{"x": 1.5, "y": 1e20, "z": -0.0}', False), ("note", '{"items": ["a", 1, true, null], "d": {"k": "v"}}', False),
+    ("click", '{"x": 10, "y": 20, "x": 30}', True), ("big", '{"n": 123456789012345678901234567890}', False),
+]
+out["vercel"] = {
+    "tool_call_line": [[n, a, t, VC.tool_call_line(n, a, [_click] if t else [])] for n, a, t in _calls],
+    "payload": [VC.VercelProvider("google/gemini-3.1-flash-lite", "k", VC.BASE_URL).request(m, images, [], 600)
+                for m in (msgs, [Message("system", "SYS")]) for images in ([], [img])],
+}
+
 (HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 print("wrote", HERE / "python.json")
