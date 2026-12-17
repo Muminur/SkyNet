@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Backends;
+use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
 use skynet_client_core::protocol::{BrainEvent, Mode};
 use skynet_client_core::safety::ConfirmPolicy;
@@ -32,7 +33,13 @@ pub struct Target {
     pub app: Option<String>,
     /// Settings' countdown for the confirm pill.
     pub countdown_s: f64,
+    /// Which monitor is shared (`monitors::rule`).
+    pub display: DisplayRule,
 }
+
+/// How often a running request looks at the screen (as on macOS, at most
+/// four frames a second); unchanged frames are not sent again (`FrameGate`).
+const FRAME_EVERY: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
     Connect(Target),
@@ -107,6 +114,8 @@ pub fn run<T: Transport>(
             Some(Cmd::Ask(text)) => match client.as_mut() {
                 None => notify(Event::Error("SkyNet is not connected to its brain yet.".into())),
                 Some(c) => {
+                    // The monitor the user works on now (or the app's).
+                    c.choose_display();
                     let sent = c.capture_once().and_then(|_| c.send_text(&text));
                     match sent {
                         Ok(()) => {
@@ -166,7 +175,7 @@ pub fn run<T: Transport>(
             }
             continue;
         }
-        if busy && last_frame.elapsed() >= Duration::from_secs(1) {
+        if busy && last_frame.elapsed() >= FRAME_EVERY {
             if let Err(e) = c.capture_once() {
                 notify(Event::Error(e));
             }
@@ -192,6 +201,8 @@ fn open<T: Transport>(
     cfg.platform = Some(if cfg!(windows) { "windows" } else { "linux" }.into());
     cfg.mode = t.mode;
     cfg.confirm = ConfirmPolicy::Ask;
+    // Display 1 (the primary) until `start` applies the rule.
+    cfg.display_rule = t.display.clone();
     if let (Some(name), Some(binding)) = (&t.app, parts.binding) {
         cfg.scope = CaptureScope::Private { display: 1, binding, name: name.clone() };
     }
@@ -229,7 +240,7 @@ mod tests {
     use super::*;
 
     fn target() -> Target {
-        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0 }
+        Target { url: "mem".into(), mode: Mode::DryRun, app: None, countdown_s: 3.0, display: DisplayRule::Fixed }
     }
 
     /// The scripted brain's side: read what the client sent, by type.
