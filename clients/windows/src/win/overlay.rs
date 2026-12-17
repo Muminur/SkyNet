@@ -32,14 +32,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
 use windows_numerics::Vector2;
 
-use crate::overlay_geom::{Flight, arrow_bend, arrow_head, ink_points};
+use crate::overlay_geom::{Flight, answer_spot, arrow_bend, arrow_head, ink_points, to_layer};
 
 enum Msg {
     Update { scene: Scene, now: f64, companion: Companion, target: Option<(f64, f64)> },
@@ -265,6 +266,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: windows::Win32::Foundation:
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// The virtual desktop, `[x, y, w, h]` in physical pixels.
+fn virtual_screen() -> [i32; 4] {
+    // SAFETY: plain metrics.
+    unsafe {
+        [
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        ]
+    }
+}
+
 fn rgba(c: [u8; 4], alpha: f64) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c[0] as f32 / 255.0, g: c[1] as f32 / 255.0, b: c[2] as f32 / 255.0, a: (c[3] as f64 / 255.0 * alpha) as f32 }
 }
@@ -316,9 +330,8 @@ impl Painter {
                     None,
                 )
                 .map_err(e)?;
-            let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-            let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            let drawings = Layer::new(&factory, vx, vy, vw.max(1), vh.max(1)).map_err(e)?;
+            let [vx, vy, vw, vh] = virtual_screen();
+            let drawings = Layer::new(&factory, vx, vy, vw, vh).map_err(e)?;
             let buddy = Layer::new(&factory, 0, 0, 260, 48).map_err(e)?;
             Ok(Painter { factory, text, bold, round, dwrite, drawings, buddy })
         }
@@ -369,6 +382,14 @@ impl Painter {
         if scene.items.is_empty() {
             self.drawings.hide();
             return;
+        }
+        // A monitor came, went or moved: the layer follows the virtual
+        // desktop, so drawings on any monitor (negative origins too) show.
+        let v = virtual_screen();
+        if [self.drawings.x, self.drawings.y, self.drawings.w, self.drawings.h] != v
+            && let Ok(layer) = Layer::new(&self.factory, v[0], v[1], v[2], v[3])
+        {
+            self.drawings = layer;
         }
         let (ox, oy) = (self.drawings.x as f64, self.drawings.y as f64);
         let (x, y) = (self.drawings.x, self.drawings.y);
@@ -479,7 +500,10 @@ fn draw_one(
     let d = &p.drawing;
     let alpha = p.alpha(now);
     let w = d.width as f32;
-    let q = |x: f64, y: f64| pt(x - ox, y - oy);
+    let q = |x: f64, y: f64| {
+        let (lx, ly) = to_layer(x, y, [ox as i32, oy as i32]);
+        pt(lx, ly)
+    };
     // SAFETY: drawing between BeginDraw and EndDraw on our target.
     unsafe {
         let Ok(brush) = rt.CreateSolidColorBrush(&rgba(d.color, alpha), None) else { return };
@@ -580,8 +604,11 @@ fn draw_one(
                 }
             }
             Shape::Answer { at } => {
-                // Without a place: near the top right of the main screen.
-                let (x, y) = at.unwrap_or((ox + GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64 - 420.0, oy + 80.0));
+                // Without a place: near the top right of the main screen
+                // (the primary monitor; its top left is (0, 0)).
+                let (x, y) = at.unwrap_or_else(|| {
+                    answer_spot([0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)])
+                });
                 if let Some(t) = &d.text {
                     boxed_text(rt, dwrite, text, t, (x - ox) as f32, (y - oy) as f32, 380.0, d.color, alpha);
                 }
