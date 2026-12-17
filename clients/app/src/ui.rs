@@ -222,6 +222,45 @@ slint::slint! {
         letter-spacing: 0.4px;
     }
 
+    // One choice of a list: a radio dot and its text.
+    component Choice inherits Rectangle {
+        in property <string> text;
+        in property <bool> selected;
+        callback clicked;
+        min-height: 30px;
+        border-radius: 6px;
+        background: ta.has-hover ? Theme.hover : transparent;
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    border-width: root.selected ? 5px : 1.5px;
+                    border-color: root.selected ? Theme.canopy : Theme.hairline-strong;
+                    background: Theme.surface;
+                }
+            }
+            Text {
+                text: root.text;
+                font-family: Theme.font;
+                font-size: 13px;
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+
     // A task: its title, a state chip, and Stop while it runs.
     component TaskCard inherits Card {
         in property <string> title;
@@ -650,6 +689,9 @@ slint::slint! {
         in-out property <int> countdown: 3;
         in-out property <bool> confirmations: true;
         in-out property <bool> at-login;
+        // Private mode's monitor: "Follow the app", then each monitor.
+        in property <[string]> monitor-names;
+        in-out property <int> monitor-index: 0;
         in property <[string]> key-names;
         in property <string> key-status;
         in-out property <int> key-index: 0;
@@ -733,6 +775,24 @@ slint::slint! {
                             vertical-alignment: center;
                         }
                         Button { text: "+"; width: 32px; clicked => { root.countdown = min(10, root.countdown + 1); } }
+                    }
+                }
+            }
+            SectionTitle { text: "PRIVATE MODE · MONITOR"; }
+            Card {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+                    for name[i] in root.monitor-names: Choice {
+                        text: name;
+                        selected: i == root.monitor-index;
+                        clicked => { root.monitor-index = i; }
+                    }
+                    Text {
+                        text: "Only the app's windows on this monitor are shared. On the whole screen, SkyNet shares the monitor your pointer is on.";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        wrap: word-wrap;
                     }
                 }
             }

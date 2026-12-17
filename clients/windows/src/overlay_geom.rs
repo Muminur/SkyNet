@@ -1,6 +1,11 @@
 //! The overlay's geometry, OS-neutral and tested anywhere: arrowheads, the
-//! curve of an arrow, pen ink revealed at its pace, and the companion's
-//! flight to where a command acts (`win::overlay` draws them).
+//! curve of an arrow, pen ink revealed at its pace, the companion's flight
+//! to where a command acts, and where the drawing layer sits on the virtual
+//! desktop (`win::overlay` draws them).
+//!
+//! Drawings arrive in global points, mapped from frame pixels by the same
+//! `Mapping` input uses, so a box drawn around a button lands where a click
+//! on it would, on any monitor.
 
 /// Two points of an arrowhead at `(x2, y2)` coming from `(x1, y1)`.
 pub fn arrow_head(x1: f64, y1: f64, x2: f64, y2: f64, size: f64) -> [(f64, f64); 2] {
@@ -40,6 +45,19 @@ pub fn ink_points(x: f64, y: f64, moves: &[(f64, f64)], pace: f64, t: f64) -> Ve
         }
     }
     out
+}
+
+/// A global point in the drawing layer's own pixels; the layer covers the
+/// virtual desktop from `origin` (negative when a monitor sits left of or
+/// above the primary).
+pub fn to_layer(x: f64, y: f64, origin: [i32; 2]) -> (f64, f64) {
+    (x - origin[0] as f64, y - origin[1] as f64)
+}
+
+/// Where an answer without a place goes: near the top right of the primary
+/// monitor (`[left, top, right, bottom]`), never off on another monitor.
+pub fn answer_spot(primary: [i32; 4]) -> (f64, f64) {
+    ((primary[2] - 420).max(primary[0]) as f64, (primary[1] + 80) as f64)
 }
 
 /// Ease out (cubic), 0..1.
@@ -120,6 +138,15 @@ mod tests {
         assert!((a.1 + b.1).abs() < 1e-9, "symmetric");
         let (cx, cy) = arrow_bend(0.0, 0.0, 100.0, 0.0);
         assert_eq!((cx, cy), (50.0, -20.0));
+    }
+
+    #[test]
+    fn the_layer_starts_at_the_leftmost_monitor_and_answers_go_on_the_primary() {
+        // A 1080p monitor left of a 4K primary: the layer starts at x = -1920.
+        assert_eq!(to_layer(-1900.0, 310.0, [-1920, 0]), (20.0, 310.0));
+        assert_eq!(to_layer(100.0, 50.0, [-1920, 0]), (2020.0, 50.0));
+        assert_eq!(answer_spot([0, 0, 3840, 2160]), (3420.0, 80.0));
+        assert_eq!(answer_spot([0, 0, 300, 200]), (0.0, 80.0), "a tiny screen: its left edge");
     }
 
     #[test]
