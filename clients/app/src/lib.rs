@@ -6,6 +6,7 @@
 //! with fakes on any OS; `main.rs` only draws it and calls Windows.
 
 pub mod disclosure;
+pub mod hotkey;
 pub mod icon;
 pub mod login;
 pub mod paths;

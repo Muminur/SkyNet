@@ -30,6 +30,8 @@ pub struct Settings {
     /// The disclosure version the user accepted (0: not yet).
     pub disclosure: u32,
     pub launch_at_login: bool,
+    /// Say replies with the voice Windows has.
+    pub speak_replies: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             countdown_s: 3,
             disclosure: 0,
             launch_at_login: false,
+            speak_replies: false,
         }
     }
 }
