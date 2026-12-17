@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! skynet-brain [--host 127.0.0.1] [--port 8765] [--provider fake:demo] [--decider fake]
-//!              [--max-turns N] [--print-port]
+//!              [--max-turns N] [--runs-dir DIR] [--print-port]
 //! skynet-brain models openrouter|vercel [--refresh] [--all] [--json]
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use skynet_brain::{Config, DEFAULT_PORT, catalog, server};
 
 const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--port 8765] [--provider vendor:model] \
-                     [--decider local|fake|structured:<provider>] [--max-turns N] [--print-port]\n       \
+                     [--decider local|fake|structured:<provider>] [--max-turns N] [--runs-dir DIR] [--print-port]\n       \
                      skynet-brain models openrouter|vercel [--refresh] [--all] [--json]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
@@ -80,6 +80,11 @@ fn main() {
             "--provider" => cfg.provider = value(),
             "--decider" => cfg.decider = value(),
             "--max-turns" => cfg.max_turns = value().parse().unwrap_or_else(|_| fail("max-turns must be a number")),
+            // A run log per app session in DIR (`skynet-brain replay DIR`).
+            "--runs-dir" => {
+                cfg.runs_dir = value();
+                cfg.log_sessions = true;
+            }
             "--print-port" => print_port = true,
             "--help" | "-h" => {
                 println!("{USAGE}");

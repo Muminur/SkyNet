@@ -217,6 +217,15 @@ pub struct Brain {
     refused_turn: bool,
     showed: bool,
     inspected: bool,
+    /// Run-log clocks of this turn (`ActionTiming`): the turn, the request
+    /// and first-reply times, and the current line's start and end.
+    turn_no: u32,
+    turn_index: u32,
+    turn_frame_t: f64,
+    request_t: f64,
+    headers_t: Option<f64>,
+    line_marks: (Option<f64>, Option<f64>),
+    timings: Vec<crate::telemetry::ActionTiming>,
 }
 
 enum TurnError {
@@ -298,6 +307,13 @@ impl Brain {
             last_dispatch_t: None,
             last_dispatch_client_t: None,
             changes_at_mutation: 0,
+            turn_no: 0,
+            turn_index: 0,
+            turn_frame_t: 0.0,
+            request_t: 0.0,
+            headers_t: None,
+            line_marks: (None, None),
+            timings: vec![],
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
@@ -546,7 +562,37 @@ impl Brain {
             None => s.emit(ev::SAFETY_STARTED, json!({"cmd_id": cmd_id})),
         }
         let started = s.now();
+        self.turn_index += 1;
+        let (line_start_t, line_done_t) = std::mem::take(&mut self.line_marks);
+        let mut timing = crate::telemetry::ActionTiming {
+            turn: self.turn_no,
+            index: self.turn_index,
+            command: cmd.raw.clone(),
+            frame_t: Some(if self.turn_no > 0 { self.turn_frame_t } else { frame.t }),
+            request_t: (self.turn_no > 0).then_some(self.request_t),
+            headers_t: self.headers_t,
+            line_start_t: line_start_t.or(Some(started)),
+            line_done_t: line_done_t.or(Some(started)),
+            ..Default::default()
+        };
         let out = self.gate_and_run(&cmd, &cmd_id, frame, plan);
+        timing.dispatched_t = Some(s.now());
+        if let Ok(o) = &out {
+            let verdict = match o.verdict {
+                Some(Action::Deny) => "deny",
+                Some(Action::Confirm) => "confirm",
+                Some(Action::Allow) => "allow",
+                None => "none",
+            };
+            timing.extra.insert("verdict".into(), json!(verdict));
+            if o.skipped {
+                timing.extra.insert("skipped".into(), json!(true));
+            }
+            if let Some(e) = &o.error {
+                timing.extra.insert("error".into(), json!(e));
+            }
+        }
+        self.timings.push(timing);
         if preview.is_some() && s.lock().sent_cmd_id.as_deref() != Some(cmd_id.as_str()) {
             // It showed where it would act but never went out: take the overlay back.
             s.emit(ev::SAFETY_FINISHED, json!({"cmd_id": cmd_id, "withdrawn": true}));
@@ -1073,6 +1119,13 @@ impl Brain {
         self.planned_held = self.s.lock().gate_held.clone();
         let req = self.prompt(&frames, turn);
         self.feedback.clear();
+        (self.turn_no, self.turn_index, self.turn_frame_t, self.request_t) = (turn, 0, frame.t, self.s.now());
+        (self.headers_t, self.line_marks) = (None, (None, None));
+        self.s.log(
+            "turn",
+            json!({"turn": turn, "frame_seq": frame.seq, "frame_t": frame.t, "request_t": self.request_t,
+                   "elements": self.table.as_ref().map_or(0, |t| t.elements.len())}),
+        );
         let elements = self.table.as_ref().map(|t| Elements {
             table: Value::String(t.table.clone()),
             items: t.elements.iter().map(|(n, el)| (*n, Value::Object(el.clone()))).collect(),
@@ -1085,10 +1138,19 @@ impl Brain {
         let mut n = 0;
         let mut stopped = false;
         let mut done_queued = false;
+        let mut text_parts = String::new();
+        let mut first_chunk_t: Option<f64> = None;
+        let mut guard_counts = (0, 0, 0);
+        let mut prose: Vec<String> = vec![];
         let result = (|| -> Result<(), TurnError> {
-            let stream = provider.stream(&req).map_err(TurnError::Model)?;
+            let stream = provider.stream(&req).map_err(|e| {
+                self.s.log("provider_error", json!({"error": crate::redact::error_text(&e, 500)}));
+                TurnError::Model(e)
+            })?;
+            self.headers_t = Some(self.s.now());
             // Each part of the reply once, in order (`stream_guard.py`).
             let mut guard = crate::stream_guard::StreamGuard::new();
+            let mut line_start: Option<f64> = None;
             for chunk in stream {
                 self.check()?;
                 if self.stopping() {
@@ -1104,12 +1166,20 @@ impl Brain {
                     stopped = true;
                     break;
                 }
+                guard_counts = (guard.repeats, guard.reordered, guard.restarts);
                 if chunk.is_empty() {
                     continue;
                 }
+                let now = self.s.now();
+                first_chunk_t.get_or_insert(now);
+                text_parts.push_str(&chunk);
+                let start = *line_start.get_or_insert(now);
                 for p in parser.feed(&chunk) {
+                    self.line_marks = (Some(start), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
+                // What follows the last line break started with this chunk.
+                line_start = if chunk.ends_with('\n') { None } else { Some(now) };
             }
             if !stopped && guard.missing() > 0 {
                 // A gap that was never filled: the lines after it never run.
@@ -1117,12 +1187,22 @@ impl Brain {
                 stopped = true;
             }
             if !stopped {
+                let now = self.s.now();
                 for p in parser.flush() {
+                    self.line_marks = (line_start.or(Some(now)), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
             }
             Ok(())
         })();
+        prose.extend(parser.prose.iter().rev().take(5).rev().cloned());
+        let ttft = first_chunk_t.map(|t| (t - self.request_t) * 1000.0);
+        self.s.log(
+            "turn_done",
+            json!({"turn": turn, "commands": n, "text": text_parts, "prose": prose, "ttft_ms": ttft,
+                   "input_tokens": null, "output_tokens": null, "repeated_chunks": guard_counts.0,
+                   "reordered_chunks": guard_counts.1, "restarts": guard_counts.2}),
+        );
         self.provider = Some(provider);
         if let Some(r) = &self.replan {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
@@ -1453,7 +1533,20 @@ impl Brain {
             }
         }
         result.turns = turn;
+        self.log_run_done(&result);
         Ok(result)
+    }
+
+    /// The run log's last records (`timing` per command, then `run_done`).
+    pub fn log_run_done(&mut self, result: &RunResult) {
+        for t in std::mem::take(&mut self.timings) {
+            self.s.log("timing", t.to_json());
+        }
+        self.s.log(
+            "run_done",
+            json!({"status": result.status, "summary": result.summary, "turns": result.turns,
+                   "commands": result.commands, "error": if result.error.is_empty() { Value::Null } else { json!(result.error) }}),
+        );
     }
 
     /// Direct lines (instant commands, Insert): each through the gate and the

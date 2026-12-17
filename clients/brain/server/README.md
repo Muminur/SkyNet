@@ -119,7 +119,10 @@ only; every request needs exactly `Authorization: Bearer <token>`, and
 
 `doctor` checks keys (names only), local model servers, the brain's port,
 voice and Live; `--ping` sends a tiny request per keyed vendor. `replay`
-reads the Python brain's JSONL run logs (this brain writes none yet).
+reads a JSONL run log: this brain writes one per app session with
+`--runs-dir DIR` (or `log_sessions = true` and `runs_dir`, also
+`SKYNET_LOG_SESSIONS`, `SKYNET_RUNS_DIR`): task_start, turn, turn_done,
+timing (each command's clocks) and run_done records, as Python's.
 `bench` times providers (capture is the client's). `run` starts this brain
 in-process and the Windows client (`--client`, `SKYNET_CLIENT`, or next to
 this program) against it: dry-run by default; `--live` refuses scripted
@@ -177,6 +180,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `app_notes.rs` | `app_notes.py` (`<data dir>/app-notes.json`, same format) |
 | `routines.rs` | `tasks/routines.py`, `server/routines.py` |
 | `toml.rs` | the TOML subset the config files use |
+| `telemetry.rs` | `telemetry.py`, `clock.ActionTiming` (run logs) |
 | `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
 | `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
 | `local_speech.rs`, `sha256.rs` | `audio/local_speech.py` (catalog, install, checks) |
@@ -244,14 +248,13 @@ All offline; every URL is http://127.0.0.1.
 - B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
   scripted app: observe, act, run_task, task_status, decide, set_mode,
   stop, an egress refusal; HTTP auth; doctor; run's refusals) and unit
-  tests for the JSON-RPC handling, replay, notes and the timing table.
+  tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
 ## What differs from the Python brain
 
-- Not here: the owner token (Drive only with `drive_allowed`), telemetry and run logs,
-  the pointer lane, drawings and `point` (refused with feedback), `copy`,
+- Not here: the owner token (Drive only with `drive_allowed`), the pointer lane, drawings and `point` (refused with feedback), `copy`,
   zoom crops for `inspect`, the frame guard, background global-shortcut
   refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
@@ -286,6 +289,10 @@ All offline; every URL is http://127.0.0.1.
   `skynet-gate` (`agent.rs`). The decider timeout is the HTTP read timeout. Name checks fold the forms that
   matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
   scripts by code point range, without full NFKC or name tables.
+- Run logs: the `turn` record has no `context` (Python's leaves out
+  private hints; this brain logs none), and timings have no app-response
+  or feedback clocks (no screen-change watchers yet), so replay shows `-`
+  there. Token counts are null.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
   turn) are as in Python.
