@@ -48,7 +48,7 @@ Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
 `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
 `OPENAI_COMPATIBLE_API_KEY`,
-`DASHSCOPE_API_KEY` (Qwen Live).
+`DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev).
 `SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
 a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
@@ -56,7 +56,10 @@ Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
 `vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
 line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
-`openai` (the Decisions API), `fake`.
+`openai` (the Decisions API), `jev[:<model>]` and `jev:openrouter:<model>`
+(TypeSafe System One), `nemotron[:<model>]` (Nemotron Decision on your own
+server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
+text only, no key), `fake`.
 
 ### HTTPS
 
@@ -162,7 +165,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini) |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
-| `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, fake) |
+| `decider.rs`, `decide_text.rs` | `decide/` (base questions, local, structured, openai_decisions, jev, nemotron, fake) |
 | `gate.rs`, `risky.rs` | `safety/gate.py` (assess, risk, floor, ordered verdict, typed line), `decide/local.py` word lists; rules from `skynet-gate` |
 | `config.rs` | `config.py` (keys, base URLs, checks), `cli._key_vendor` |
 | `redact.rs` | `redact.py` |
@@ -210,6 +213,10 @@ All offline; every URL is http://127.0.0.1.
   Codex (tool calls, other tools and approvals refused, interrupts, retries,
   timeouts, the MCP proof) and against a child process (the test binary
   re-run as a Codex stand-in that checks the lockdown on the wire).
+- `tests/deciders.rs`: Jev (direct, with frames as assets, and through
+  OpenRouter with inline images) and Nemotron (text only; bad replies fail
+  closed) against a mock server; System One questions and answers against
+  Python's `decide/jev.py`.
 - `tests/planner_e2e.rs`: the Rust client, this brain and `ollama:` against
   a mock model server, end to end.
 - B3 parity (`fixtures/python.json` again): `instant_parity.rs` (every
@@ -250,7 +257,8 @@ All offline; every URL is http://127.0.0.1.
   (terminal confirmations, the OS front app); a session server has no
   terminal, and Python's server sessions do not refocus either. The Drive
   check that an opened app is in front (`_app_check`) is ported.
-- Deciders not ported: Jev, Nemotron.
+- Deciders: Rust deciders take no `state` (MCP's), so System One's
+  `context` is always `{}`.
 - ChatGPT plan (`chatgpt:`): as in Python, a Codex CLI is trusted only
   through POSIX owners and mode bits, so on Windows none is (the provider
   and doctor say file ownership checks are unavailable; choose another

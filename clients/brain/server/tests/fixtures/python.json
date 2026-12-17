@@ -23864,5 +23864,319 @@
     }
    }
   ]
+ },
+ "systemone": {
+  "questions": [
+   [
+    "risk",
+    "score",
+    "Is executing this computer action right now irreversible and high-risk? High only for: sending a message, email or post (pressing Send, or Return in a message box), deleting files or data, purchases and payments, entering a password or other credentials. Everything else is low, even when it changes something: opening, navigating, scrolling, typing into ordinary fields, editing a draft, saving, closing or quitting an app, dragging, copying, pasting.",
+    null,
+    5
+   ],
+   [
+    "step_done",
+    "predicate",
+    "Looking at the latest screenshot, has the expected effect described in the text happened?",
+    null,
+    null
+   ],
+   [
+    "target",
+    "choice",
+    "The user referred to something on screen (for example 'this' or 'that'). Which candidate element do they most likely mean?",
+    [
+     "Send",
+     "Cancel"
+    ],
+    null
+   ],
+   [
+    "risk3",
+    "score",
+    "Is executing this computer action right now irreversible and high-risk? High only for: sending a message, email or post (pressing Send, or Return in a message box), deleting files or data, purchases and payments, entering a password or other credentials. Everything else is low, even when it changes something: opening, navigating, scrolling, typing into ordinary fields, editing a draft, saving, closing or quitting an app, dragging, copying, pasting.",
+    null,
+    3
+   ]
+  ],
+  "systemone_questions": {
+   "risk": {
+    "instructions": "Is executing this computer action right now irreversible and high-risk? High only for: sending a message, email or post (pressing Send, or Return in a message box), deleting files or data, purchases and payments, entering a password or other credentials. Everything else is low, even when it changes something: opening, navigating, scrolling, typing into ordinary fields, editing a draft, saving, closing or quitting an app, dragging, copying, pasting.",
+    "type": "score",
+    "criteria": [
+     "Level 0 on a scale from 0 to 4",
+     "Level 1 on a scale from 0 to 4",
+     "Level 2 on a scale from 0 to 4",
+     "Level 3 on a scale from 0 to 4",
+     "Level 4 on a scale from 0 to 4"
+    ]
+   },
+   "step_done": {
+    "instructions": "Looking at the latest screenshot, has the expected effect described in the text happened?",
+    "type": "noul"
+   },
+   "target": {
+    "instructions": "The user referred to something on screen (for example 'this' or 'that'). Which candidate element do they most likely mean?",
+    "type": "choice",
+    "criteria": {
+     "Send": "Send",
+     "Cancel": "Cancel"
+    }
+   },
+   "risk3": {
+    "instructions": "Is executing this computer action right now irreversible and high-risk? High only for: sending a message, email or post (pressing Send, or Return in a message box), deleting files or data, purchases and payments, entering a password or other credentials. Everything else is low, even when it changes something: opening, navigating, scrolling, typing into ordinary fields, editing a draft, saving, closing or quitting an app, dragging, copying, pasting.",
+    "type": "score",
+    "criteria": [
+     "Level 0 on a scale from 0 to 2",
+     "Level 1 on a scale from 0 to 2",
+     "Level 2 on a scale from 0 to 2"
+    ]
+   }
+  },
+  "answers": [
+   [
+    {
+     "answers": {
+      "risk": {
+       "type": "score",
+       "score": 2
+      },
+      "step_done": {
+       "type": "noul",
+       "noul": 0.75
+      },
+      "target": {
+       "type": "choice",
+       "choice": "Send",
+       "probabilities": {
+        "Send": 0.9,
+        "Cancel": 0.1
+       }
+      },
+      "risk3": {
+       "type": "score",
+       "score": 1.5
+      }
+     }
+    },
+    {
+     "answers": [
+      {
+       "name": "risk",
+       "kind": "score",
+       "probability": null,
+       "choice": null,
+       "probabilities": null,
+       "score": 2.0,
+       "backend": "b",
+       "confidence": null
+      },
+      {
+       "name": "step_done",
+       "kind": "predicate",
+       "probability": 0.75,
+       "choice": null,
+       "probabilities": null,
+       "score": null,
+       "backend": "b",
+       "confidence": null
+      },
+      {
+       "name": "target",
+       "kind": "choice",
+       "probability": null,
+       "choice": "Send",
+       "probabilities": {
+        "Send": 0.9,
+        "Cancel": 0.1
+       },
+       "score": null,
+       "backend": "b",
+       "confidence": null
+      },
+      {
+       "name": "risk3",
+       "kind": "score",
+       "probability": null,
+       "choice": null,
+       "probabilities": null,
+       "score": 1.5,
+       "backend": "b",
+       "confidence": null
+      }
+     ]
+    }
+   ],
+   [
+    {
+     "answers": {
+      "risk": {
+       "type": "score",
+       "score": 2
+      },
+      "step_done": {
+       "type": "noul"
+      },
+      "target": {
+       "type": "choice",
+       "choice": "Send"
+      },
+      "risk3": {
+       "type": "score",
+       "score": 1
+      }
+     }
+    },
+    {
+     "error": "Missing noul in decision answer"
+    }
+   ],
+   [
+    {
+     "answers": []
+    },
+    {
+     "error": "System One reply has no answers object"
+    }
+   ],
+   [
+    {},
+    {
+     "error": "System One reply has no answers object"
+    }
+   ],
+   [
+    [],
+    {
+     "error": "System One reply has no answers object"
+    }
+   ],
+   [
+    {
+     "answers": {
+      "risk": 3,
+      "step_done": {
+       "type": "noul",
+       "noul": 0.1
+      },
+      "target": {
+       "type": "choice",
+       "choice": "Send"
+      },
+      "risk3": {
+       "type": "score",
+       "score": 1
+      }
+     }
+    },
+    {
+     "error": "Invalid decision answer"
+    }
+   ],
+   [
+    {
+     "answers": {
+      "risk": {
+       "type": "score",
+       "score": 9
+      },
+      "step_done": {
+       "type": "noul",
+       "noul": 0.1
+      },
+      "target": {
+       "type": "choice",
+       "choice": "Send"
+      },
+      "risk3": {
+       "type": "score",
+       "score": 1
+      }
+     }
+    },
+    {
+     "error": "Invalid decision value"
+    }
+   ],
+   [
+    {
+     "answers": {
+      "step_done": {
+       "type": "noul",
+       "noul": 0.1
+      }
+     }
+    },
+    {
+     "error": "Incomplete or duplicate decision answers"
+    }
+   ],
+   [
+    {
+     "answers": {
+      "risk": {
+       "type": "score",
+       "score": 0
+      },
+      "step_done": {
+       "type": "predicate",
+       "probability": 1
+      },
+      "target": {
+       "choice": "Cancel",
+       "confidence": 0.5
+      },
+      "risk3": {
+       "type": "score",
+       "score": 2
+      }
+     }
+    },
+    {
+     "answers": [
+      {
+       "name": "risk",
+       "kind": "score",
+       "probability": null,
+       "choice": null,
+       "probabilities": null,
+       "score": 0.0,
+       "backend": "b",
+       "confidence": null
+      },
+      {
+       "name": "step_done",
+       "kind": "predicate",
+       "probability": 1.0,
+       "choice": null,
+       "probabilities": null,
+       "score": null,
+       "backend": "b",
+       "confidence": null
+      },
+      {
+       "name": "target",
+       "kind": "choice",
+       "probability": null,
+       "choice": "Cancel",
+       "probabilities": null,
+       "score": null,
+       "backend": "b",
+       "confidence": 0.5
+      },
+      {
+       "name": "risk3",
+       "kind": "score",
+       "probability": null,
+       "choice": null,
+       "probabilities": null,
+       "score": 2.0,
+       "backend": "b",
+       "confidence": null
+      }
+     ]
+    }
+   ]
+  ]
  }
 }
