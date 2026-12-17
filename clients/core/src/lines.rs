@@ -15,11 +15,10 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/skynet-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Drawing lines (box, circle, arrow, step, label, card, pen, marker, erase,
+//! clear, answer: `x-draw` in protocol/skynet-protocol.v1.json) are parsed in
+//! `draw.rs` and run on the client's overlay when it has one (the Windows app
+//! does); without an overlay the client does not offer `draw`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {

@@ -4097,6 +4097,7 @@ version = "0.2.0"
 dependencies = [
  "skynet-client-core",
  "windows 0.62.2",
+ "windows-numerics",
 ]
 
 [[package]]
