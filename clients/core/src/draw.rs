@@ -146,6 +146,50 @@ pub fn verb_of(line: &str) -> Option<&'static str> {
     VERBS.iter().copied().find(|v| *v == first)
 }
 
+/// Where `point` shows: a frame pixel, or an element of the table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointAt {
+    Xy(f64, f64),
+    Element(u32),
+}
+
+/// `point X Y ["label"]` or `point #N ["label"]` (also written `point_at`
+/// and `el_point`). None: not such a line (`point "what"` is the brain's
+/// own pointer lane, nothing to show).
+pub fn parse_point(line: &str) -> Option<Result<(PointAt, Option<String>), String>> {
+    let line = line.trim();
+    let verb = line.split_whitespace().next()?.to_ascii_lowercase();
+    if !matches!(verb.as_str(), "point" | "point_at" | "el_point") {
+        return None;
+    }
+    let toks = match tokens(line[verb.len()..].trim()) {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let (at, used) = match (word(0), word(1)) {
+        (Some(w), _) if w.starts_with('#') => match w[1..].parse::<u32>() {
+            Ok(n) if n > 0 => (PointAt::Element(n), 1),
+            _ => return Some(Err(format!("bad element {w}"))),
+        },
+        (Some(x), Some(y)) => match (x.trim_end_matches(',').parse::<f64>(), y.parse::<f64>()) {
+            (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => (PointAt::Xy(x, y), 2),
+            _ => return Some(Err("point needs X Y or #N".into())),
+        },
+        _ => return None,
+    };
+    let label = match &toks[used..] {
+        [] => None,
+        [Tok::Quoted(t)] if t.chars().count() <= MAX_LABEL => Some(t.clone()),
+        [Tok::Quoted(_)] => return Some(Err(format!("a label is at most {MAX_LABEL} characters"))),
+        _ => return Some(Err("point X Y \"label\" or point #N \"label\"".into())),
+    };
+    Some(Ok((at, label)))
+}
+
 /// Parse a drawing line. None: not a drawing line at all.
 pub fn parse(line: &str, element: ElementRect<'_>) -> Option<Result<DrawLine, String>> {
     let verb = verb_of(line)?;
@@ -613,5 +657,21 @@ mod tests {
         assert_eq!(Companion::from_label("Waiting for you"), Companion::Waiting);
         assert_eq!(Companion::from_label("Listening").word(), "Listening");
         assert_eq!(Companion::from_label("whatever"), Companion::Idle);
+    }
+
+    #[test]
+    fn point_lines() {
+        let ok = |l: &str| parse_point(l).unwrap().unwrap();
+        assert_eq!(ok("point 10 20"), (PointAt::Xy(10.0, 20.0), None));
+        assert_eq!(ok("point 10, 20 \"Send\""), (PointAt::Xy(10.0, 20.0), Some("Send".into())));
+        assert_eq!(ok("point_at 1 2"), (PointAt::Xy(1.0, 2.0), None));
+        assert_eq!(ok("el_point #4 \"Search\""), (PointAt::Element(4), Some("Search".into())));
+        assert_eq!(ok("point #4"), (PointAt::Element(4), None));
+        assert_eq!(parse_point("point \"the send button\""), None, "the brain's pointer lane");
+        assert_eq!(parse_point("click 1 2"), None);
+        assert!(parse_point("point #0").unwrap().is_err());
+        assert!(parse_point("point 1 x").unwrap().is_err());
+        assert!(parse_point("point 1 2 extra").unwrap().is_err());
+        assert!(parse_point(&format!("point 1 2 \"{}\"", "x".repeat(MAX_LABEL + 1))).unwrap().is_err());
     }
 }

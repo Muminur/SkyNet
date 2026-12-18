@@ -113,6 +113,15 @@ fn main() {
     } else {
         eprintln!("skynet-brain listening on ws://{addr}/v1/session ({})", cfg.provider);
     }
+    // An on-device speech model loads now, in the background, so the first
+    // push to talk does not wait for it (a request meanwhile waits for it).
+    if skynet_brain::local_speech::is_local(&cfg.stt) {
+        let m = skynet_brain::local_speech::model(&cfg.stt);
+        if let Some(why) = m.and_then(skynet_brain::local_speech::problem) {
+            eprintln!("note: push to talk will not work yet. {why}");
+        }
+        let _ = skynet_brain::local_speech::preload(&cfg.stt);
+    }
     // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json.
     let hub = std::sync::Arc::new(skynet_brain::session::Hub {
         owner_token,

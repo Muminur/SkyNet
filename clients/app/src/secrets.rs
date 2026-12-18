@@ -74,8 +74,8 @@ pub use win::CredentialStore;
 mod win {
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
     use windows::Win32::Security::Credentials::{
-        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-        CredWriteW,
+        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
+        CredReadW, CredWriteW,
     };
     use windows::core::{HSTRING, PWSTR};
 
@@ -83,6 +83,41 @@ mod win {
 
     /// Windows Credential Manager, this user's vault.
     pub struct CredentialStore;
+
+    impl CredentialStore {
+        /// Remove every `SkyNet/...` generic credential, the keys Settings
+        /// offers and any other (`forget`, the uninstaller's "Remove my
+        /// data"). Returns how many were removed.
+        pub fn delete_all(&self) -> Result<usize, String> {
+            let mut count = 0u32;
+            let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: `list` receives an array of `count` pointers that CredFree releases below.
+            match unsafe { CredEnumerateW(&HSTRING::from(target("*")), None, &mut count, &mut list) } {
+                Ok(()) => {}
+                Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(0),
+                Err(e) => return Err(format!("Credential Manager could not list the keys ({})", e.code())),
+            }
+            let mut names = vec![];
+            for i in 0..count as usize {
+                // SAFETY: CredEnumerateW returned `count` valid credential pointers.
+                let cred = unsafe { &**list.add(i) };
+                if cred.Type == CRED_TYPE_GENERIC && !cred.TargetName.is_null() {
+                    // SAFETY: TargetName is a NUL-terminated string inside the block.
+                    names.push(unsafe { cred.TargetName.to_string() }.unwrap_or_default());
+                }
+            }
+            // SAFETY: allocated by CredEnumerateW.
+            unsafe { CredFree(list as *const _) };
+            let mut removed = 0;
+            for name in names.iter().filter(|n| n.starts_with(&target(""))) {
+                // SAFETY: plain call with an owned string.
+                if unsafe { CredDeleteW(&HSTRING::from(name.as_str()), CRED_TYPE_GENERIC, None) }.is_ok() {
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()

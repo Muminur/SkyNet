@@ -3,10 +3,14 @@
 //! removal and every value the build script must pass. Text checks only;
 //! no WiX needed.
 
-use skynet_app::{login, supervisor};
+use skynet_app::{forget, login, supervisor};
 
 const WXS: &str = include_str!("../installer/skynet.wxs");
 const SCRIPT: &str = include_str!("../../scripts/build-msi.ps1");
+const BUNDLE: &str = include_str!("../../../packaging/windows/bundle.wxs");
+const THEME: &str = include_str!("../../../packaging/windows/theme.xml");
+const MODEL: &str = include_str!("../../../packaging/windows/speech-model.wxs");
+const SETUP_SCRIPT: &str = include_str!("../../../packaging/windows/build-setup.ps1");
 
 /// The text between `start` and the next `end`.
 fn between<'a>(s: &'a str, start: &str, end: &str) -> &'a str {
@@ -42,6 +46,7 @@ fn upgrades_keep_one_upgrade_code() {
     // Changing it would install a second SkyNet beside the old one.
     assert!(WXS.contains(r#"UpgradeCode="3EF93517-76D8-4326-BBBD-C50B3404B64B""#));
     assert!(WXS.contains("<MajorUpgrade "));
+    assert!(WXS.contains(r#"AllowSameVersionUpgrades="yes""#), "a rebuilt MSI replaces, never sits beside");
     assert!(WXS.contains(r#"Version="$(var.Version)""#));
 }
 
@@ -68,4 +73,49 @@ fn the_script_passes_every_value() {
     }
     assert!(n >= 5);
     assert!(SCRIPT.contains("--locked"));
+}
+
+#[test]
+fn remove_my_data_only_when_asked_and_never_on_an_upgrade() {
+    assert!(WXS.contains(&format!(r#"ExeCommand="{}""#, forget::FLAG)));
+    assert!(WXS.contains(r#"Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND REMOVEUSERDATA="1"'"#));
+    // The setup passes the uninstall page's checkbox, off by default.
+    assert!(BUNDLE.contains(r#"<MsiProperty Name="REMOVEUSERDATA" Value="[RemoveUserData]" />"#));
+    assert!(BUNDLE.contains(r#"<Variable Name="RemoveUserData" Type="numeric" Value="0""#));
+    let modify = between(THEME, r#"<Page Name="Modify">"#, "</Page>");
+    assert!(modify.contains(r#"<Checkbox Name="RemoveUserData""#));
+}
+
+#[test]
+fn the_setup_chains_the_app_and_an_optional_model() {
+    // One stable identity for the bundle; the MSIs stay hidden (Burn's default).
+    assert!(BUNDLE.contains(r#"UpgradeCode="09EAF144-3765-43EE-80A1-104BAC49C802""#));
+    assert!(!BUNDLE.contains(r#"Visible="yes""#), "one entry in Apps & features");
+    let model = between(BUNDLE, r#"Id="SpeechModel""#, "</MsiPackage>");
+    assert!(model.contains(r#"Vital="no""#), "a failed download never fails the setup");
+    assert!(model.contains(r#"InstallCondition="InstallSpeechModel = 1""#));
+    assert!(model.contains(r#"Cache="remove""#), "no second 650 MB copy in the package cache");
+    let options = between(THEME, r#"<Page Name="Options">"#, "</Page>");
+    assert!(options.contains(r#"<Checkbox Name="InstallSpeechModel""#));
+    let launch = r#"<Variable Name="LaunchTarget" Value="[LocalAppDataFolder]Programs\SkyNet\skynet.exe" />"#;
+    assert!(BUNDLE.contains(launch));
+    // The model lands where the brain looks (local_speech.rs: ~\.skynet\models\<folder>).
+    assert!(MODEL.contains(r#"Value="[%USERPROFILE]\.skynet""#));
+    assert!(MODEL.contains(r#"<Directory Id="MODELSROOT" Name="models">"#));
+    assert!(MODEL.contains(r#"Name="parakeet-tdt-0.6b-v3-int8""#));
+    assert!(MODEL.contains(r#"Scope="perUser""#) && BUNDLE.contains(r#"Compressed="yes""#));
+}
+
+#[test]
+fn the_setup_script_passes_every_value() {
+    for src in [BUNDLE, MODEL] {
+        let mut rest = src;
+        while let Some(i) = rest.find("$(var.") {
+            let name = &rest[i + 6..i + 6 + rest[i + 6..].find(')').unwrap()];
+            let here = src.contains(&format!("<?define {name} ")) || src.contains(&format!("<?foreach {name} "));
+            assert!(here || SETUP_SCRIPT.contains(&format!("{name}=")), "build-setup.ps1 must pass -d {name}=...");
+            rest = &rest[i + 6..];
+        }
+    }
+    assert!(SETUP_SCRIPT.contains("'Offline=1'"));
 }

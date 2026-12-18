@@ -62,11 +62,6 @@ slint::slint! {
         out property <color> scrollbar-hover: root.dark ? rgba(255,255,255,0.500) : rgba(21,23,28,0.500);
         // The keyboard focus ring.
         out property <color> focus: root.dark ? rgb(255,128,88) : rgb(184,54,10);
-        // The drop: the same orange in both themes.
-        out property <color> logo-hi: rgb(255,143,97);
-        out property <color> logo: rgb(255,98,51);
-        out property <color> logo-deep: rgb(227,74,28);
-        out property <color> logo-shine: rgba(255,255,255,0.400);
         // The welcome sky: dawn in light, dusk in dark, and the words on it.
         out property <color> hero-1: root.dark ? rgb(30,42,72) : rgb(141,179,236);
         out property <color> hero-2: root.dark ? rgb(44,50,80) : rgb(201,211,234);
@@ -94,25 +89,17 @@ slint::slint! {
     // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
     export struct LiveTurn { who: string, text: string, done: bool }
 
-    // The SkyNet drop: a tip at the top left, a round body at the bottom right.
+    // The SkyNet mark (assets/brand, rendered from skynet-mark.svg): the
+    // small mark's own pixels up to 32 px, the full mark above.
     component Logo inherits Rectangle {
         width: 22px;
         height: 22px;
-        Path {
+        Image {
             width: 100%;
             height: 100%;
-            viewbox-width: 24;
-            viewbox-height: 24;
-            commands: "M 1 1 L 13.5 4.6 A 8.6 8.6 0 1 1 4.6 13.5 Z";
-            fill: @linear-gradient(135deg, Theme.logo-hi 0%, Theme.logo 55%, Theme.logo-deep 100%);
-        }
-        Rectangle {
-            x: parent.width * 0.28;
-            y: parent.height * 0.34;
-            width: parent.width * 0.2;
-            height: parent.height * 0.13;
-            border-radius: self.height / 2;
-            background: Theme.logo-shine;
+            source: root.width <= 32px ? @image-url("../../../assets/brand/skynet-mark-small-48.png") : @image-url("../../../assets/brand/skynet-mark-128.png");
+            image-fit: contain;
+            image-rendering: smooth;
         }
     }
 
@@ -762,6 +749,7 @@ slint::slint! {
 
     export component Popover inherits Window {
         title: "SkyNet";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         width: 400px;
         preferred-height: 560px;
         min-height: 420px;
@@ -809,7 +797,7 @@ slint::slint! {
             VerticalLayout {
                 padding: 16px;
                 spacing: 12px;
-                // Header: the drop, the name, the state, Settings.
+                // Header: the mark, the name, the state, Settings.
                 HorizontalLayout {
                     spacing: 10px;
                     VerticalLayout { alignment: center; Logo { } }
@@ -965,7 +953,12 @@ slint::slint! {
                 Rectangle { height: 1px; background: Theme.hairline; }
                 SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
                 if root.tasks.length == 0: Text {
-                    text: "Type a request above and press Enter. Dry-run is on, so nothing is clicked.";
+                    // The second sentence follows the mode.
+                    text: "Type a request above and press Enter. " + (
+                        root.mode-index == 0 ? "Dry-run is on, so nothing is clicked."
+                        : root.mode-index == 1 ? "Background is on: SkyNet works only in the app you picked."
+                        : root.mode-index == 2 ? "Guide is on: SkyNet points, and you do the clicking."
+                        : "Drive is on: SkyNet uses your mouse and keyboard. Move the mouse to take over.");
                     font-size: 12px;
                     color: Theme.ink3;
                     wrap: word-wrap;
@@ -1071,6 +1064,7 @@ slint::slint! {
 
     export component ConfirmPill inherits Window {
         title: "SkyNet asks";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         preferred-width: 460px;
         preferred-height: 56px;
         no-frame: true;
@@ -1147,6 +1141,7 @@ slint::slint! {
 
     export component Disclosure inherits Window {
         title: "Welcome to SkyNet";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         width: 560px;
         background: Theme.surface;
         default-font-family: Theme.font;
@@ -1302,6 +1297,7 @@ slint::slint! {
     // Save stays at the bottom. Enter saves, Esc closes without saving.
     export component SettingsWindow inherits Window {
         title: "SkyNet Settings";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         preferred-width: 760px;
         preferred-height: 560px;
         min-width: 640px;
@@ -1327,7 +1323,16 @@ slint::slint! {
         in property <string> key-status;
         in-out property <int> key-index: 0;
         in-out property <string> key-value;
+        // The saved speech to text (kept for a custom value), the picker's
+        // rows and choice, and an on-device model's line and button.
         in-out property <string> stt;
+        in property <[string]> stt-names;
+        in-out property <int> stt-index: 0;
+        in property <string> stt-status;
+        in property <string> stt-action;
+        callback stt-changed(int);
+        callback stt-act();
+        changed stt-index => { root.stt-changed(self.stt-index); }
         in-out property <bool> speak;
         in property <[string]> mic-names: ["System default"];
         in-out property <int> mic-index: 0;
@@ -1551,9 +1556,20 @@ slint::slint! {
                                         }
                                         Rectangle { height: 4px; }
                                         Label { text: "Speech to text"; }
-                                        Field { text <=> root.stt; placeholder: "parakeet:v3 (on this PC) or openai:gpt-4o-mini-transcribe"; }
+                                        Picker { label: "Speech to text"; items: root.stt-names; current <=> root.stt-index; }
                                         Hint {
-                                            text: root.stt == "" ? "Empty: voice is off and Ctrl+Space does not listen." : "Turns what you say into the request.";
+                                            text: root.stt-index == 5 ? "None: voice is off and Ctrl+Space does not listen."
+                                                : root.stt-index < 2 ? "Your voice stays on this computer; the text of what you say still goes to your model. Live mode streams your voice to its own model."
+                                                : root.stt-index < 5 ? "Your voice goes to this cloud service (its key in Models) and comes back as the request."
+                                                : "Turns what you say into the request.";
+                                        }
+                                        if root.stt-status != "" || root.stt-action != "": HorizontalLayout {
+                                            spacing: 8px;
+                                            Hint { text: root.stt-status; vertical-alignment: center; horizontal-stretch: 1; }
+                                            if root.stt-action != "": Button {
+                                                text: root.stt-action;
+                                                clicked => { root.stt-act(); }
+                                            }
                                         }
                                     }
                                 }
@@ -1735,6 +1751,7 @@ slint::slint! {
     // launch at login and Try it. `onboarding.rs` decides; this draws.
     export component Onboarding inherits Window {
         title: "Set up SkyNet";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         width: 600px;
         preferred-height: 660px;
         min-height: 420px;
@@ -2095,6 +2112,7 @@ slint::slint! {
     // Enter allows (the user picked Drive to get here), Esc is Not now.
     export component DriveConsent inherits Window {
         title: "SkyNet Drive mode";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         width: 480px;
         background: Theme.surface;
         default-font-family: Theme.font;
@@ -2224,6 +2242,7 @@ slint::slint! {
     // History: past tasks newest first, a page at a time, and one task's actions.
     export component HistoryWindow inherits Window {
         title: "SkyNet History";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         preferred-width: 780px;
         preferred-height: 520px;
         min-width: 640px;
@@ -2431,6 +2450,7 @@ slint::slint! {
     // Memory (what is remembered, Clear) and the notes for one app.
     export component MemoryWindow inherits Window {
         title: "SkyNet Memory and Notes";
+        icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         preferred-width: 560px;
         preferred-height: 640px;
         min-width: 480px;
