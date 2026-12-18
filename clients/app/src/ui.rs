@@ -774,6 +774,7 @@ slint::slint! {
         callback stop();
         callback mode-changed(int);
         callback app-changed(string);
+        in property <string> hide-shortcut: "Ctrl+Alt+S";
         callback open-settings();
         callback open-history();
         callback hide-me();
@@ -827,6 +828,14 @@ slint::slint! {
                             font-weight: 600;
                             color: Theme.ink2;
                             vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: "–";
+                            label: "Hide SkyNet (" + root.hide-shortcut + ")";
+                            clicked => { root.hide-me(); }
                         }
                     }
                     VerticalLayout {
