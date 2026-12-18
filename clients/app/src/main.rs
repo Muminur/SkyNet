@@ -1809,21 +1809,21 @@ mod app {
             })
         };
         {
-            let (sw, ow, flow, keys2) = (settings_win.as_weak(), onboard.as_weak(), flow.clone(), keys.clone());
+            let (sw, ow, flow2, keys2) = (settings_win.as_weak(), onboard.as_weak(), flow.clone(), keys.clone());
             KEY_REDRAW.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
                     let st = lock(statuses()).clone();
                     if let Some(w) = sw.upgrade() {
                         sync_setting_keys(&w, keys2.as_ref(), &st);
                     }
-                    if let (Some(w), Ok(f)) = (ow.upgrade(), flow.try_borrow()) {
+                    if let (Some(w), Ok(f)) = (ow.upgrade(), flow2.try_borrow()) {
                         sync_setup_keys(&w, &f, keys2.as_ref(), &st);
                     }
                 }))
             });
-            let (ow, flow, keys2) = (onboard.as_weak(), flow.clone(), keys.clone());
+            let (ow, flow2, keys2) = (onboard.as_weak(), flow.clone(), keys.clone());
             onboard.on_voice_changed(move |_| {
-                if let (Some(w), Ok(f)) = (ow.upgrade(), flow.try_borrow()) {
+                if let (Some(w), Ok(f)) = (ow.upgrade(), flow2.try_borrow()) {
                     sync_setup_keys(&w, &f, keys2.as_ref(), &lock(statuses()));
                 }
             });
