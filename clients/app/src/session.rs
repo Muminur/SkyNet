@@ -291,7 +291,10 @@ pub fn run<T: Transport>(
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
                     c.choose_display();
-                    let sent = c.capture_once().and_then(|_| c.send_text(&text));
+                    let from = c.log.len();
+                    let frame = c.capture_once();
+                    crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", &c.log[from..]));
+                    let sent = frame.and_then(|_| c.send_text(&text));
                     match sent {
                         Ok(()) => {
                             busy = true;
@@ -316,7 +319,10 @@ pub fn run<T: Transport>(
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
                     c.choose_display();
-                    let sent = c.capture_once().and_then(|_| c.audio_end());
+                    let from = c.log.len();
+                    let frame = c.capture_once();
+                    crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", &c.log[from..]));
+                    let sent = frame.and_then(|_| c.audio_end());
                     match sent {
                         Ok(()) => {
                             busy = true;
@@ -414,6 +420,7 @@ pub fn run<T: Transport>(
                 BrainEvent::Label(l) => notify(Event::Label(l.label)),
                 BrainEvent::Say(s) => notify(Event::Said(s.text)),
                 BrainEvent::Error(e) => {
+                    crate::applog::line(&format!("brain error {}: {}", e.code, e.message));
                     // Nothing heard, nothing to do: frames stop with the request.
                     busy = tasks.values().any(|r| r.state == "active");
                     notify(Event::Error(e.message))

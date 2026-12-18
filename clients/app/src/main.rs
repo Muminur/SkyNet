@@ -722,6 +722,23 @@ mod app {
     /// Listen on the microphone chosen in Settings (an unplugged one: the
     /// default). `talk`: a push to talk; otherwise Live.
     fn listen(cmds: &Sender<Cmd>, mic: &str, talk: bool) -> Result<voice::Listening, String> {
+        // A recorded clip instead of the microphone (SKYNET_MIC_WAV: PCM16
+        // 24 kHz mono), for checking voice end to end on a machine nobody
+        // talks to. Played in real time, then silence.
+        if let Ok(path) = std::env::var("SKYNET_MIC_WAV") {
+            let pcm = std::fs::read(&path).map_err(|e| format!("Microphone clip {path}: {e}"))?;
+            let pcm = pcm.get(44..).unwrap_or_default().to_vec();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for c in pcm.chunks(1920).chain(std::iter::repeat_n(&[0u8; 1920][..], 250)) {
+                    if tx.send(c.to_vec()).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+            return voice::Listening::start(rx, cmds.clone(), talk);
+        }
         let m = skynet_windows::win::audio::Mic::start_on(mic).map_err(|e| format!("Microphone unavailable: {e}"))?;
         voice::Listening::start(MicChunks(m), cmds.clone(), talk)
     }
@@ -1946,7 +1963,14 @@ mod app {
         } else {
             start(settings.borrow().clone());
             if !tray_only {
-                show_popover(&popover, dark_now(&settings.borrow()));
+                // Once the event loop runs: shown before it, Windows counted
+                // the popover as visible but nothing was drawn until a click.
+                let (pw, settings) = (popover.as_weak(), settings.clone());
+                slint::Timer::single_shot(Duration::from_millis(200), move || {
+                    if let Some(p) = pw.upgrade() {
+                        show_popover(&p, dark_now(&settings.borrow()));
+                    }
+                });
             }
         }
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
