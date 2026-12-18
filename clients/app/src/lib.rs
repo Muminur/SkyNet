@@ -13,6 +13,7 @@ pub mod applog;
 pub mod confirm_text;
 pub mod disclosure;
 pub mod drive;
+pub mod explain;
 pub mod forget;
 pub mod history;
 pub mod hotkey;
