@@ -17,10 +17,10 @@ from skynet.live import LIVE_VENDORS
 from skynet.providers import VENDORS
 from skynet.server.dispatch import MissingKey
 
-# STT vendors make_stt accepts (audio/stt.py). groq has no default key env:
-# its endpoint and key both come from config (base_urls, key_envs).
+# STT vendors make_stt accepts (audio/stt.py). groq reads GROQ_API_KEY at
+# Groq's endpoint by default (config.py), like the Rust brain.
 STT_VENDORS = {"openai", "groq", "openai-compatible", "deepseek", "gemini", "whisper-local", "fake"}
-CONFIGURED_ONLY = {"groq"}
+CONFIGURED_ONLY: set[str] = set()
 
 
 @pytest.mark.parametrize("vendor", sorted(set(VENDORS) | set(DECIDERS) | set(LIVE_VENDORS) | STT_VENDORS))

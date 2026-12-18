@@ -28,6 +28,7 @@ pub mod panels;
 pub mod paths;
 pub mod pill;
 pub mod png;
+pub mod providers;
 pub mod secrets;
 pub mod session;
 pub mod settings;

@@ -335,6 +335,27 @@ impl Provider for OpenAIResponses {
 
 pub const OLLAMA_PORT: u16 = 11434;
 pub const VERCEL_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
+/// Groq's OpenAI-compatible endpoint (`config.rs` DEFAULT_BASE_URLS).
+pub const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+/// The Groq planner the apps offer: Groq's vision model (console.groq.com/docs/vision,
+/// read 2026-12-18; a Preview model there, so it may change). `groq:<model>` picks another.
+pub const GROQ_DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
+/// Groq's vision models take at most 3 images per request (the same page).
+pub const GROQ_MAX_IMAGES: usize = 3;
+
+/// `chat_payload` for Groq: `max_completion_tokens` (Groq deprecated
+/// `max_tokens`), no `stream_options`, and the newest [`GROQ_MAX_IMAGES`]
+/// frames as OpenAI-style `image_url` parts.
+pub fn groq_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32) -> Value {
+    let images = &images[images.len().saturating_sub(GROQ_MAX_IMAGES)..];
+    let mut p = chat_payload(model, messages, images, max_tokens);
+    if let Value::Object(o) = &mut p {
+        o.remove("max_tokens");
+        o.remove("stream_options");
+        o.insert("max_completion_tokens".into(), json!(max_tokens));
+    }
+    p
+}
 
 /// `build_payload` of the Chat Completions adapters.
 pub fn chat_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32) -> Value {
@@ -381,6 +402,8 @@ pub enum Flavor {
     Compatible,
     OpenRouter,
     DeepSeek,
+    /// Groq (`groq:<model>`): OpenAI-compatible chat completions.
+    Groq,
     /// Vercel AI Gateway (`providers/vercel.py`): one key, many labs' models;
     /// a streamed tool call comes back as one command line.
     Vercel,
@@ -403,6 +426,7 @@ impl ChatCompletions {
         let missing = match self.flavor {
             Flavor::OpenRouter => Some("no OpenRouter API key (set OPENROUTER_API_KEY)"),
             Flavor::DeepSeek => Some("no DeepSeek API key (set DEEPSEEK_API_KEY)"),
+            Flavor::Groq => Some("no Groq API key (set GROQ_API_KEY)"),
             Flavor::Vercel => Some("no Vercel AI Gateway key (set AI_GATEWAY_API_KEY)"),
             Flavor::Compatible => None,
         };
@@ -422,6 +446,9 @@ impl ChatCompletions {
     }
 
     pub fn payload(&self, req: &Request) -> Value {
+        if self.flavor == Flavor::Groq {
+            return groq_payload(&self.model, &req.messages, &req.images, req.max_tokens);
+        }
         let mut p = chat_payload(&self.model, &req.messages, &req.images, req.max_tokens);
         if self.flavor == Flavor::Compatible {
             if self.think_off {
@@ -437,7 +464,7 @@ impl ChatCompletions {
                 p["usage"] = json!({"include": true});
             }
             Flavor::DeepSeek => p["thinking"] = json!({"type": "disabled"}),
-            Flavor::Compatible | Flavor::Vercel => {}
+            Flavor::Compatible | Flavor::Vercel | Flavor::Groq => {}
         }
         p
     }
@@ -922,11 +949,12 @@ impl OpenAIResponses {
 }
 
 impl ChatCompletions {
-    /// `vendor`: openai-compatible, ollama, lmstudio, vllm, openrouter or deepseek.
+    /// `vendor`: openai-compatible, ollama, lmstudio, vllm, openrouter, deepseek, groq or vercel.
     pub fn new(vendor: &str, model: &str, key: Option<String>, base_url: &str, think_off: bool, reasoning_effort: &str) -> ChatCompletions {
         let flavor = match vendor {
             "openrouter" => Flavor::OpenRouter,
             "deepseek" => Flavor::DeepSeek,
+            "groq" => Flavor::Groq,
             "vercel" => Flavor::Vercel,
             _ => Flavor::Compatible,
         };
@@ -972,7 +1000,7 @@ impl Gemini {
 
 /// Vendor aliases the Rust brain has adapters for.
 pub const VENDORS: &[&str] = &[
-    "openai", "openai-responses", "anthropic", "claude", "gemini", "google", "openrouter", "deepseek",
+    "openai", "openai-responses", "anthropic", "claude", "gemini", "google", "openrouter", "deepseek", "groq",
     "openai-compatible", "ollama", "lmstudio", "vllm", "vercel", "chatgpt", "codex", "fake",
 ];
 
@@ -1052,6 +1080,20 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 reasoning_effort: String::new(),
             })
         }
+        "groq" => Box::new(ChatCompletions {
+            flavor: Flavor::Groq,
+            name: format!("groq:{model}"),
+            space: model_space(&model),
+            key: cfg.api_key("groq"),
+            base_url: {
+                let u = cfg.base_url("groq")?;
+                if u.is_empty() { GROQ_BASE_URL.into() } else { u }
+            },
+            vendor,
+            model,
+            think_off: false,
+            reasoning_effort: String::new(),
+        }),
         "vercel" => Box::new(ChatCompletions {
             flavor: Flavor::Vercel,
             name: format!("vercel:{model}"),
@@ -1146,5 +1188,28 @@ mod tests {
         assert_eq!(get_provider("deepseek:deepseek-flash", &cfg).unwrap().coordinate_space(), NORM1000);
         assert_eq!(get_provider("openai:gpt-x", &cfg).unwrap().coordinate_space(), PIXELS);
         assert!(unreadable_reply("ollama error: XML syntax error on line 3"));
+    }
+
+    #[test]
+    fn groq_is_a_planner_with_its_own_key_and_endpoint() {
+        let mut cfg = Config::default();
+        assert!(get_provider("groq", &cfg).err().unwrap().contains("needs a model"));
+        cfg.key_envs.insert("groq".into(), vec!["SKYNET_TEST_NO_SUCH_GROQ_KEY".into()]);
+        let mut p = get_provider(&format!("groq:{GROQ_DEFAULT_MODEL}"), &cfg).unwrap();
+        assert_eq!((p.name(), p.coordinate_space()), ("groq:qwen/qwen3.8-27b", PIXELS));
+        let req = Request { messages: vec![], images: vec![], max_tokens: 10, timeout: None };
+        assert_eq!(p.stream(&req).err().unwrap(), "no Groq API key (set GROQ_API_KEY)");
+        assert_eq!(Config::default().base_url("groq").unwrap(), GROQ_BASE_URL);
+        assert_eq!(Config::default().key_env_name("groq"), "GROQ_API_KEY");
+
+        let img = |w| Image { jpeg: Arc::new(vec![]), width: w, height: 1 };
+        let images: Vec<Image> = (1..=5).map(img).collect();
+        let p = groq_payload("m", &[Message::new("user", "go")], &images, 600);
+        assert_eq!(p["max_completion_tokens"], 600);
+        assert!(p.get("max_tokens").is_none() && p.get("stream_options").is_none());
+        let parts = p["messages"][0]["content"].as_array().unwrap();
+        let shown = parts.iter().filter(|x| x["type"] == "image_url").count();
+        assert_eq!(shown, GROQ_MAX_IMAGES, "Groq takes at most 3 images: the newest");
+        assert_eq!(parts.last().unwrap()["text"], "go");
     }
 }

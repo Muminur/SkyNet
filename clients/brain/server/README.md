@@ -57,14 +57,16 @@ default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
 `SKYNET_POINTER_GUARD_BOX` (the pointer lane).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
 `OPENAI_COMPATIBLE_API_KEY`,
 `DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev).
 `SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
 a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
-`openrouter:`, `deepseek:`, `openai-compatible:`, `ollama:`, `lmstudio:`,
+`openrouter:`, `deepseek:`, `groq:` (Groq's OpenAI-compatible endpoint; the
+apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, which takes at most
+3 images a request), `openai-compatible:`, `ollama:`, `lmstudio:`,
 `vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
 line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
 `openai` (the Decisions API), `jev[:<model>]` and `jev:openrouter:<model>`
@@ -176,7 +178,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
-| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini) |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini); `groq:` has no Python adapter |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `codex_trust.rs` | none (the Windows trust rule for the Codex CLI; Python trusts no Codex on Windows) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |

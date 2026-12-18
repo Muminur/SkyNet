@@ -9,7 +9,7 @@ and the theme.
 | Part | File | What it does |
 |---|---|---|
 | Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
-| Keys | `secrets.rs` | Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
+| Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
@@ -48,8 +48,9 @@ opaque PNGs (how the pictures above were made); nothing is started or sent.
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
 `ui.rs` draws): Welcome; what leaves your computer (the disclosure, word
 for word; agreeing records its version); the model; voice (on-device Parakeet
-by default, or none; hold Ctrl+Space to talk, the microphone and spoken
-replies are in Settings > Voice); then launch at login,
+by default; Groq, OpenAI or Gemini in the cloud, with their key; or none.
+Hold Ctrl+Space to talk; the microphone and spoken replies are in
+Settings > Voice); then launch at login,
 Try it and Done, which opens the popover. Back and Next move between steps;
 Esc or the close box asks before leaving, and leaving before agreeing quits
 with nothing shared. Finishing stores `onboarding` (a version) in settings, so
@@ -67,10 +68,29 @@ simply not found. Only a category is kept; SkyNet never opens another tool's
 credential files. A ChatGPT sign-in in Codex offers the ChatGPT plan
 (`chatgpt:`, no key); a signed-in Claude Code leads to an Anthropic API key
 (other apps may not use a Claude plan); Antigravity to a Gemini key. Then the
-provider and its API key (saved straight to Credential Manager, checked for
-its shape only, never sent to test it), or Skip, I'll add it in Settings, or
+provider (OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq) and its key
+row, or Skip, I'll add it in Settings, or
 **No key yet? Use the Demo model**: the brain's scripted model (`fake:demo`),
 no key and no network; it plans and never acts.
+
+**Key rows.** Wherever a provider is picked (Settings > Models: the planner
+and the safety checker; Settings > Voice: speech to text and the Live model;
+setup's model and voice steps) a key row sits right under the picker when
+that provider needs a key, and only then (`providers.rs`; a test walks every
+option of every picker, and a brain test checks the table against the env
+names the brain reads). With no key saved: a masked field with Show, Paste,
+**Test key** and Save. Test key is one GET of the provider's models list
+over WinHTTP (8 s timeout, the key in its header only); the row shows the
+answer in plain words and app.log gets the provider and "accepted" or "not
+accepted", never the key. Save checks the key's shape and stores it in
+Credential Manager. Once saved, the field goes away: the provider, a masked
+preview (a known prefix, dots and the last four characters, such as
+`gsk_••••••••3XHH`; only dots under 12 characters), Saved ✓ (Tested ✓ after
+a test that worked), Replace, and Remove, which asks once more inline. A
+saved or removed key restarts the brain. Settings > Models also lists every
+key the brain reads (Vercel AI Gateway, TypeSafe, Deepgram, DashScope, an
+OpenAI-compatible server's) under All API keys. Live runs only on Gemini Live
+or OpenAI Realtime, so its row says an Anthropic key can't run Live.
 
 **Try it** on the last step saves the choices and runs one task, *Find the
 most obvious button on screen and say what it does*, through the session in
