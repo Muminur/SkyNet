@@ -722,6 +722,23 @@ mod app {
     /// Listen on the microphone chosen in Settings (an unplugged one: the
     /// default). `talk`: a push to talk; otherwise Live.
     fn listen(cmds: &Sender<Cmd>, mic: &str, talk: bool) -> Result<voice::Listening, String> {
+        // A recorded clip instead of the microphone (SKYNET_MIC_WAV: PCM16
+        // 24 kHz mono), for checking voice end to end on a machine nobody
+        // talks to. Played in real time, then silence.
+        if let Ok(path) = std::env::var("SKYNET_MIC_WAV") {
+            let pcm = std::fs::read(&path).map_err(|e| format!("Microphone clip {path}: {e}"))?;
+            let pcm = pcm.get(44..).unwrap_or_default().to_vec();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for c in pcm.chunks(1920).chain(std::iter::repeat_n(&[0u8; 1920][..], 250)) {
+                    if tx.send(c.to_vec()).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+            return voice::Listening::start(rx, cmds.clone(), talk);
+        }
         let m = skynet_windows::win::audio::Mic::start_on(mic).map_err(|e| format!("Microphone unavailable: {e}"))?;
         voice::Listening::start(MicChunks(m), cmds.clone(), talk)
     }
@@ -891,6 +908,13 @@ mod app {
     }
 
     pub fn run() -> Result<(), String> {
+        // A panic anywhere leaves its message and place in app.log: the app
+        // has no console, so it would otherwise vanish without a word.
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            skynet_app::applog::line(&format!("panic: {info}"));
+            default(info);
+        }));
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == login::REMOVE_FLAG) {
             // The uninstaller: no window, no brain, no settings read.
@@ -986,6 +1010,8 @@ mod app {
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let downloading = speech.downloads.clone();
+        // The last failed step's error, for the message when a task stops.
+        let failure: Arc<Mutex<Option<String>>> = Arc::default();
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -995,6 +1021,7 @@ mod app {
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
+            let last_failure = failure.clone();
             let downloading = downloading.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 to_try(&e);
@@ -1025,7 +1052,21 @@ mod app {
                         p.set_message(m.into());
                     }
                     Event::Label(l) => p.set_status(l.into()),
-                    Event::Said(s) | Event::Error(s) => p.set_message(s.into()),
+                    Event::Said(s) => p.set_message(s.into()),
+                    Event::Error(s) => {
+                        // A stop names its failed step's reason, not just "denied".
+                        let failed = lock(&last_failure).take();
+                        let shown = match failed {
+                            Some(e) if s.contains("command failed or denied") => {
+                                skynet_app::explain::stopped(&e, &p.get_app_name())
+                            }
+                            _ => s,
+                        };
+                        p.set_message(shown.into());
+                    }
+                    Event::Step { step, .. } if !step.ok => {
+                        *lock(&last_failure) = step.error.clone();
+                    }
                     Event::Tasks(rows) => {
                         let rows: Vec<Row> =
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
@@ -1243,7 +1284,7 @@ mod app {
         {
             let (cmds, live_switch, streaming, settings, pw) =
                 (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
-            let (talking, transcript) = (talking.clone(), transcript.clone());
+            let (talking, transcript, keys) = (talking.clone(), transcript.clone(), keys.clone());
             popover.on_live_toggled(move |on| {
                 if !lock(&live_switch).flip(on) {
                     return;
@@ -1252,6 +1293,16 @@ mod app {
                     l.cancel();
                 }
                 let Some(p) = pw.upgrade() else { return };
+                if on
+                    && let Some(why) =
+                        live::missing_key(&settings.borrow().live_provider, |k| keys.get(k).ok().flatten().is_some())
+                {
+                    // No key for the Live model: say so instead of a silent switch.
+                    lock(&live_switch).flip(false);
+                    p.set_live(false);
+                    p.set_message(why.into());
+                    return;
+                }
                 if on {
                     if let Some(l) = talking.borrow_mut().take() {
                         l.cancel(); // one microphone stream at a time
@@ -1946,7 +1997,14 @@ mod app {
         } else {
             start(settings.borrow().clone());
             if !tray_only {
-                show_popover(&popover, dark_now(&settings.borrow()));
+                // Once the event loop runs: shown before it, Windows counted
+                // the popover as visible but nothing was drawn until a click.
+                let (pw, settings) = (popover.as_weak(), settings.clone());
+                slint::Timer::single_shot(Duration::from_millis(200), move || {
+                    if let Some(p) = pw.upgrade() {
+                        show_popover(&p, dark_now(&settings.borrow()));
+                    }
+                });
             }
         }
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
