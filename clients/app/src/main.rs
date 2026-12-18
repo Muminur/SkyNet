@@ -1010,6 +1010,8 @@ mod app {
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let downloading = speech.downloads.clone();
+        // The last failed step's error, for the message when a task stops.
+        let failure: Arc<Mutex<Option<String>>> = Arc::default();
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -1019,6 +1021,7 @@ mod app {
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
+            let last_failure = failure.clone();
             let downloading = downloading.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 to_try(&e);
@@ -1049,7 +1052,21 @@ mod app {
                         p.set_message(m.into());
                     }
                     Event::Label(l) => p.set_status(l.into()),
-                    Event::Said(s) | Event::Error(s) => p.set_message(s.into()),
+                    Event::Said(s) => p.set_message(s.into()),
+                    Event::Error(s) => {
+                        // A stop names its failed step's reason, not just "denied".
+                        let failed = lock(&last_failure).take();
+                        let shown = match failed {
+                            Some(e) if s.contains("command failed or denied") => {
+                                skynet_app::explain::stopped(&e, &p.get_app_name())
+                            }
+                            _ => s,
+                        };
+                        p.set_message(shown.into());
+                    }
+                    Event::Step { step, .. } if !step.ok => {
+                        *lock(&last_failure) = step.error.clone();
+                    }
                     Event::Tasks(rows) => {
                         let rows: Vec<Row> =
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
@@ -1267,7 +1284,7 @@ mod app {
         {
             let (cmds, live_switch, streaming, settings, pw) =
                 (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
-            let (talking, transcript) = (talking.clone(), transcript.clone());
+            let (talking, transcript, keys) = (talking.clone(), transcript.clone(), keys.clone());
             popover.on_live_toggled(move |on| {
                 if !lock(&live_switch).flip(on) {
                     return;
@@ -1276,6 +1293,16 @@ mod app {
                     l.cancel();
                 }
                 let Some(p) = pw.upgrade() else { return };
+                if on
+                    && let Some(why) =
+                        live::missing_key(&settings.borrow().live_provider, |k| keys.get(k).ok().flatten().is_some())
+                {
+                    // No key for the Live model: say so instead of a silent switch.
+                    lock(&live_switch).flip(false);
+                    p.set_live(false);
+                    p.set_message(why.into());
+                    return;
+                }
                 if on {
                     if let Some(l) = talking.borrow_mut().take() {
                         l.cancel(); // one microphone stream at a time

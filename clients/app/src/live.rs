@@ -22,6 +22,47 @@ pub fn provider(spec: &str) -> String {
     if VENDORS.contains(&vendor.as_str()) { spec.to_string() } else { DEFAULT_PROVIDER.to_string() }
 }
 
+/// The key a Live model needs (its Credential Manager name), or None when it
+/// needs none (the offline fake).
+pub fn key_for(spec: &str) -> Option<&'static str> {
+    match provider(spec).split(':').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "gemini-live" | "gemini" => Some("GEMINI_API_KEY"),
+        "openai-realtime" | "realtime" | "openai" => Some("OPENAI_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Why Live cannot start with the saved keys, in plain words; None when it can.
+pub fn missing_key(spec: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    let key = key_for(spec)?;
+    if has(key) {
+        return None;
+    }
+    let who = if key == "GEMINI_API_KEY" { "a Gemini" } else { "an OpenAI" };
+    Some(format!(
+        "Live needs {who} key (Live model {spec}). Add it in Settings > Models, or pick another Live model in Settings > Voice."
+    ))
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn live_says_which_key_it_needs() {
+        assert_eq!(key_for("gemini-live:gemini-4-live"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_for("openai-realtime:gpt-realtime"), Some("OPENAI_API_KEY"));
+        assert_eq!(key_for("fake:fixture"), None, "the offline model needs no key");
+        let only_anthropic = |k: &str| k == "ANTHROPIC_API_KEY";
+        let why = missing_key("gemini-live:gemini-4-live", only_anthropic).unwrap();
+        assert!(why.starts_with("Live needs a Gemini key"), "{why}");
+        assert!(why.contains("Settings > Models"));
+        assert!(missing_key("gemini-live:gemini-4-live", |k| k == "GEMINI_API_KEY").is_none());
+        assert!(missing_key("fake:fixture", only_anthropic).is_none());
+        assert!(missing_key("openai-realtime:x", only_anthropic).unwrap().starts_with("Live needs an OpenAI key"));
+    }
+}
+
 /// The session's side of Live: what it asked the brain for, and which
 /// live.state replies are echoes of a request since overtaken (on, off, on
 /// again quickly: the brain answers on, off, on).
