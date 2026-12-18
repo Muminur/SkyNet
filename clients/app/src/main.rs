@@ -1010,6 +1010,27 @@ mod app {
             .expect("a valid icon")
     }
 
+    fn show_targets(p: &Popover, selected: &str) {
+        let mut names: Vec<slint::SharedString> = vec!["Choose an open app…".into()];
+        let mut index = 0;
+        for app in skynet_windows::win::desktop::running_apps() {
+            let exe = app.exe.trim_end_matches(".exe");
+            if exe.eq_ignore_ascii_case("skynet") {
+                continue;
+            }
+            if exe.eq_ignore_ascii_case(selected.trim_end_matches(".exe")) {
+                index = names.len() as i32;
+            }
+            names.push(app.exe.into());
+        }
+        if index == 0 && !selected.is_empty() {
+            index = names.len() as i32;
+            names.push(selected.into());
+        }
+        p.set_target_apps(ModelRc::new(VecModel::from(names)));
+        p.set_target_index(index);
+    }
+
     pub fn run() -> Result<(), String> {
         // A panic anywhere leaves its message and place in app.log: the app
         // has no console, so it would otherwise vanish without a word.
@@ -1061,7 +1082,14 @@ mod app {
         }
         let tray_only = args.iter().any(|a| a == "--tray");
         let settings_path = paths::settings_file();
-        let settings = Rc::new(std::cell::RefCell::new(Settings::load(&settings_path)?));
+        let mut saved = Settings::load(&settings_path)?;
+        let was_background = saved.mode == "background";
+        if (was_background || !saved.app.is_empty())
+            && !saved.validate_target(|name| skynet_windows::win::find_target(name).is_ok())
+        {
+            saved.save(&settings_path)?;
+        }
+        let settings = Rc::new(std::cell::RefCell::new(saved));
         let keys: Arc<dyn KeyStore> = Arc::new(CredentialStore);
         let pill = Pill::default();
 
@@ -1072,6 +1100,21 @@ mod app {
         popover.set_tasks(ModelRc::from(tasks_model.clone()));
         popover.set_mode_index(settings.borrow().mode_index() as i32);
         popover.set_app_name(settings.borrow().app.clone().into());
+        popover.set_picking_app(was_background && settings.borrow().app.is_empty());
+        if was_background {
+            popover.set_mode_index(1);
+            show_targets(&popover, &settings.borrow().app);
+        }
+        let weak = popover.as_weak();
+        popover.on_refresh_targets(move || {
+            if let Some(p) = weak.upgrade() {
+                let current = p.get_app_name();
+                if !current.is_empty() && skynet_windows::win::find_target(&current).is_err() {
+                    p.invoke_app_changed("".into());
+                }
+                show_targets(&p, &p.get_app_name());
+            }
+        });
 
         // Sound out: the agent's voice and spoken replies.
         let out = Out {
@@ -1372,6 +1415,16 @@ mod app {
                 match drive::choose(&s, name) {
                     drive::Choice::Switch => {
                         s.mode = name.to_string();
+                        let picking = name == "background"
+                            && !s.validate_target(|app| skynet_windows::win::find_target(app).is_ok());
+                        if let Some(p) = pw.upgrade() {
+                            p.set_picking_app(picking);
+                            p.set_mode_index(i);
+                            p.set_app_name(s.app.clone().into());
+                            if name == "background" {
+                                show_targets(&p, &s.app);
+                            }
+                        }
                         let _ = s.save(&path);
                         start(s.clone());
                     }
@@ -1390,9 +1443,21 @@ mod app {
         }
         {
             let (settings, start, path) = (settings.clone(), start.clone(), settings_path.clone());
+            let pw = popover.as_weak();
             popover.on_app_changed(move |name| {
+                let Some(p) = pw.upgrade() else { return };
                 let mut s = settings.borrow_mut();
+                if p.get_mode_index() != 1 {
+                    return;
+                }
+                s.mode = "background".into();
                 s.app = name.trim().to_string();
+                let valid = s.validate_target(|app| skynet_windows::win::find_target(app).is_ok());
+                p.set_picking_app(!valid);
+                if !valid {
+                    p.set_target_index(0);
+                }
+                p.set_app_name(s.app.clone().into());
                 let _ = s.save(&path);
                 start(s.clone());
             });
@@ -1500,6 +1565,7 @@ mod app {
                 show_speech(&w, &lock(&downloads));
                 w.set_speak(s.speak_replies);
                 w.set_live_provider(s.live_provider.clone().into());
+                w.set_allow_gemini_live(s.allow_gemini_live);
                 let devices: Vec<(String, String)> = skynet_windows::win::audio::microphones()
                     .unwrap_or_default()
                     .into_iter()
@@ -1591,6 +1657,7 @@ mod app {
                 w.set_stt(s.stt.clone().into());
                 s.speak_replies = w.get_speak();
                 s.live_provider = w.get_live_provider().trim().to_string();
+                s.allow_gemini_live = w.get_allow_gemini_live();
                 replies.set_speak(s.speak_replies);
                 if let Some((id, _)) = mic_rows.borrow().get(w.get_mic_index().max(0) as usize) {
                     s.mic_device = id.clone();

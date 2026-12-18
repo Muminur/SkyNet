@@ -51,6 +51,8 @@ pub struct Settings {
     pub mic_device: String,
     /// Live mode's model, `vendor:model` (`live::provider`).
     pub live_provider: String,
+    #[serde(default)]
+    pub allow_gemini_live: bool,
     /// Memory: remember recent tasks and stated preferences for the planner.
     pub memory: bool,
     /// Ask GitHub for a signed newer release at most once a day (off: only
@@ -85,6 +87,7 @@ impl Default for Settings {
             speak_replies: false,
             mic_device: String::new(),
             live_provider: crate::live::DEFAULT_PROVIDER.into(),
+            allow_gemini_live: false,
             memory: true,
             update_auto_check: false,
             update_prereleases: false,
@@ -159,12 +162,28 @@ impl Settings {
         }
         env.push(("SKYNET_CONFIRMATIONS".into(), if self.confirmations { "1" } else { "0" }.into()));
         env.push(("SKYNET_LIVE_PROVIDER".into(), crate::live::provider(&self.live_provider)));
+        env.push(("SKYNET_ALLOW_GEMINI_LIVE".into(), if self.allow_gemini_live { "1" } else { "0" }.into()));
         env
     }
 
     /// Where the mode sits in the mode switch and the tray menu.
     pub fn mode_index(&self) -> usize {
         MODES.iter().position(|m| *m == self.mode).unwrap_or(0)
+    }
+
+    /// Only a visible executable can become a Background target. Keep the
+    /// session in Dry-run while choosing a replacement, even after restart.
+    pub fn validate_target(&mut self, visible: impl FnOnce(&str) -> bool) -> bool {
+        let name = self.app.trim();
+        if !name.is_empty() && !name.contains(['/', '\\', ':']) && visible(name) {
+            self.app = name.to_owned();
+            return true;
+        }
+        self.app.clear();
+        if self.mode == "background" {
+            self.mode = "dry-run".into();
+        }
+        false
     }
 
     /// Why the current mode cannot start, if it cannot.
@@ -177,6 +196,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_requires_a_visible_executable() {
+        let mut s = Settings { mode: "background".into(), ..Settings::default() };
+        for name in ["", "open skynet new installer", "open /Notepad", "ClosedApp"] {
+            s.mode = "background".into();
+            s.app = name.into();
+            assert!(!s.validate_target(|n| n.ends_with("Notepad")));
+            assert!(s.app.is_empty());
+            assert_eq!(s.mode, "dry-run");
+        }
+        s.mode = "background".into();
+        s.app = " Notepad ".into();
+        assert!(s.validate_target(|n| n == "Notepad"));
+        assert_eq!(s.app, "Notepad");
+        assert_eq!(s.mode, "background");
+        assert!(!s.validate_target(|_| false));
+        assert_eq!(s.mode, "dry-run");
+        assert!(s.app.is_empty());
+    }
 
     #[test]
     fn defaults_round_trip_and_clamp() {

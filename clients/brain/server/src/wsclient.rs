@@ -146,7 +146,7 @@ impl WsClient {
                     Recv::Closed(c.as_ref().map_or(1005, |c| u16::from(c.code)), c.map(|c| c.reason.to_string()).unwrap_or_default())
                 }
                 Ok(_) => continue,
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || e.raw_os_error() == Some(997) => {
                     // tungstenite may hold a queued write: flush it now.
                     let _ = self.ws.flush();
                     Recv::Idle

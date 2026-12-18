@@ -65,6 +65,9 @@ answer "text"                             (a written answer card: full detail, \
 pub const MAC_SPOTLIGHT_LINE: &str = r#"- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."#;
 pub const MAC_OPEN_LINES: &str = r#"- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."#;
+pub const WINDOWS_START_LINE: &str = r#"- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."#;
+pub const WINDOWS_OPEN_LINES: &str = r#"- To open an app or a folder, or to switch to an app, write open "Name" (open "Notepad", open "Claude", open "Downloads"). Never use the Start menu (win) or alt+tab for that: in background mode those keys do not reach the app you are working in.
+- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+n a new window or document."#;
 pub const OPEN_COMMAND_LINE: &str = r#"open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)
 open "Name"               (open an app or folder, or switch to an app: open "Safari")
 copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)

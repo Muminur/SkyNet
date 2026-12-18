@@ -98,6 +98,7 @@ pub struct Config {
     pub base_urls: BTreeMap<String, String>,
     /// Live mode's realtime model (`gemini-live:gemini-4-live`).
     pub live_provider: String,
+    pub allow_gemini_live: bool,
     /// The pixel grounder Live mode's resolver falls back to ("" = AX only).
     pub grounder: String,
     /// End-of-speech silence before the Live model answers.
@@ -161,6 +162,7 @@ impl Default for Config {
                 .collect(),
             base_urls: DEFAULT_BASE_URLS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             live_provider: "gemini-live:gemini-4-live".into(),
+            allow_gemini_live: false,
             grounder: "gemini-computer-use:gemini-3.5-flash-lite".into(),
             live_silence_ms: 300,
             allowed_providers: vec![],
@@ -303,6 +305,9 @@ impl Config {
         }
         if let Some(v) = env("SKYNET_LIVE_PROVIDER") {
             c.live_provider = v;
+        }
+        if let Some(v) = env("SKYNET_ALLOW_GEMINI_LIVE") {
+            c.allow_gemini_live = truthy(&v);
         }
         if let Some(v) = env("SKYNET_GROUNDER") {
             c.grounder = v;

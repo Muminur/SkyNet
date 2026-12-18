@@ -145,6 +145,13 @@ pub fn system_prompt(o: &PromptOptions) -> String {
             .replace(t::MAC_SPOTLIGHT_LINE, t::MAC_OPEN_LINES)
             .replacen("wait MS ", &format!("{}wait MS ", t::OPEN_COMMAND_LINE), 1);
     }
+    if o.app_client && !o.guide && platform == "windows" {
+        prompt = prompt.replace(t::WINDOWS_START_LINE, t::WINDOWS_OPEN_LINES).replacen(
+            "wait MS ",
+            &format!("{}wait MS ", t::OPEN_COMMAND_LINE.replace("press cmd+v", "press ctrl+v")),
+            1,
+        );
+    }
     if !o.draw {
         prompt = prompt.replace(t::DRAW_SECTION, "");
     }

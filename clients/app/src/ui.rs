@@ -777,6 +777,10 @@ slint::slint! {
         in property <[Row]> tasks;
         in-out property <int> mode-index: 0;
         in-out property <string> app-name;
+        in-out property <bool> picking-app;
+        in property <[string]> target-apps;
+        in-out property <int> target-index;
+        callback refresh-targets();
         in-out property <bool> live;
         in property <bool> talking;
         // Live: Starting, Listening and watching, or empty.
@@ -908,6 +912,21 @@ slint::slint! {
                     current <=> root.mode-index;
                     changed(i) => { root.mode-changed(i); }
                 }
+                if root.mode-index == 1: HorizontalLayout {
+                    spacing: 8px;
+                    Picker {
+                        horizontal-stretch: 1;
+                        label: "Background app";
+                        items: root.target-apps;
+                        current <=> root.target-index;
+                        changed(i) => { root.app-changed(i > 0 ? root.target-apps[i] : ""); }
+                    }
+                    Button { text: "Refresh"; clicked => { root.refresh-targets(); } }
+                }
+                if root.mode-index == 1: Hint {
+                    text: root.picking-app ? "Choose an open app to start Background. Dry-run stays on until then."
+                        : "Background targets " + root.app-name + ". Your pointer stays put.";
+                }
                 Toggle {
                     text: "Live: talk and SkyNet acts while you speak";
                     on <=> root.live;
@@ -946,16 +965,10 @@ slint::slint! {
                         }
                     }
                 }
-                Hint {
+                if root.mode-index != 1: Hint {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
-                        : root.mode-index == 1 ? "Works inside the app you pick. Your pointer stays put."
                         : root.mode-index == 2 ? "Points and explains. You do the clicking."
                         : "Uses your real mouse and keyboard. Move the mouse to take over.";
-                }
-                if root.mode-index == 1: Field {
-                    placeholder: "Which app? (e.g. Notepad), then Enter";
-                    text: root.app-name;
-                    accepted(t) => { root.app-changed(t); }
                 }
                 if root.message != "": Rectangle {
                     border-radius: 8px;
@@ -979,6 +992,7 @@ slint::slint! {
                     // The second sentence follows the mode.
                     text: "Type a request above and press Enter. " + (
                         root.mode-index == 0 ? "Dry-run is on, so nothing is clicked."
+                        : root.mode-index == 1 && root.picking-app ? "Open the app first, then click Refresh."
                         : root.mode-index == 1 ? "Background is on: SkyNet works only in the app you picked."
                         : root.mode-index == 2 ? "Guide is on: SkyNet points, and you do the clicking."
                         : "Drive is on: SkyNet uses your mouse and keyboard. Move the mouse to take over.");
@@ -1523,6 +1537,7 @@ slint::slint! {
         in property <[string]> mic-names: ["System default"];
         in-out property <int> mic-index: 0;
         in-out property <string> live-provider;
+        in-out property <bool> allow-gemini-live;
         // What the last Save did, next to the button.
         in property <string> save-status;
         callback save();
@@ -1740,7 +1755,7 @@ slint::slint! {
                                         Picker { label: "Speech to text"; items: root.stt-names; current <=> root.stt-index; }
                                         Hint {
                                             text: root.stt-index == 5 ? "None: voice is off and Ctrl+Space does not listen."
-                                                : root.stt-index < 2 ? "Your voice stays on this computer; the text of what you say still goes to your model. Live mode streams your voice to its own model."
+                                                : root.stt-index < 2 ? "Push-to-talk audio stays on this computer. Your model receives the transcript. Live has a separate permission below."
                                                 : root.stt-index < 5 ? "Your voice goes to this cloud service with its key, below, and comes back as the request."
                                                 : "Turns what you say into the request.";
                                         }
@@ -1777,6 +1792,7 @@ slint::slint! {
                                         padding: 12px;
                                         spacing: 6px;
                                         Label { text: "Live model"; }
+                                        Toggle { text: "Allow Gemini Live with local push-to-talk"; on <=> root.allow-gemini-live; }
                                         Picker { label: "Live model"; items: root.live-names; current <=> root.live-index; changed(i) => { root.live-picked(i); } }
                                         Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
                                         Hint {

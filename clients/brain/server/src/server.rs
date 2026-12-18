@@ -93,7 +93,7 @@ fn read(ws: &mut WebSocket<TcpStream>) -> Read {
     match ws.read() {
         Ok(Message::Close(_)) => Read::Closed,
         Ok(m) => Read::Msg(m),
-        Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Read::Idle,
+        Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || e.raw_os_error() == Some(997) => Read::Idle,
         Err(_) => Read::Closed,
     }
 }

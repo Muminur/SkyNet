@@ -68,6 +68,14 @@ impl WsTransport {
     }
 }
 
+/// A read that only ran out of time. On Windows a socket read with a
+/// timeout can also end with ERROR_IO_PENDING (997, "Overlapped I/O operation
+/// is in progress") instead of WSAETIMEDOUT; nothing was lost, so it is a
+/// timeout too, not a broken connection.
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || e.raw_os_error() == Some(997)
+}
+
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
@@ -86,9 +94,7 @@ impl Transport for WsTransport {
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(_)) => Ok(Some(Incoming::Closed)),
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    Ok(None)
-                }
+                Err(tungstenite::Error::Io(e)) if timed_out(&e) => Ok(None),
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     Ok(Some(Incoming::Closed))
                 }
@@ -141,5 +147,18 @@ mod tests {
         assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
         assert!(loopback_addr(&with_credentials).is_err());
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::timed_out;
+
+    #[test]
+    fn a_pending_read_is_a_timeout_not_a_failure() {
+        assert!(timed_out(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        assert!(timed_out(&std::io::Error::from(std::io::ErrorKind::WouldBlock)));
+        assert!(timed_out(&std::io::Error::from_raw_os_error(997)), "ERROR_IO_PENDING on Windows");
+        assert!(!timed_out(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
     }
 }

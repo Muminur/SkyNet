@@ -65,10 +65,26 @@
 
 ### Install (Windows 10 or 11, x64)
 
-1. Download **`SkyNet-Setup.exe`** from [**Releases**](https://github.com/Muminur/SkyNet/releases/latest) and double-click it. One file with everything SkyNet needs: the app, the brain, on-device speech and its runtime. It installs for your user only: no admin prompt, no Python, no Visual C++ package. During setup it downloads the on-device speech model (Parakeet v3, about 650 MB, every file checked); untick it under **Options** if you don't want it.
-2. No internet on that PC? Take **`SkyNet-Setup-Offline.exe`** instead: the same setup with the speech model inside (470 MB), nothing downloaded.
-3. The setup is not code-signed yet, so SmartScreen may say *"Windows protected your PC"*. Click **More info**, then **Run anyway**.
-4. Click **Launch SkyNet** on the last page, or open **SkyNet** from the Start menu. It lives in the tray, by the clock. To remove it: Settings > Apps > **SkyNet** > Uninstall (your settings and keys stay unless you tick **Remove my data too**).
+1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If no release is available, follow the source build instructions below and open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
+   - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 650 MB).
+   - **`SkyNet-Setup-Offline.exe`** includes the model and works without internet.
+2. Setup is unsigned. In PowerShell, open the installer folder and run `Get-FileHash .\SkyNet-Setup-Offline.exe -Algorithm SHA256` (substitute your chosen filename). Compare the hash with the matching entry in a trusted `SHA256SUMS.txt`. Stop if it differs or you cannot verify the source.
+3. For a clean reinstall, quit SkyNet from the system tray, then open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10). Select **SkyNet > Uninstall**. Leave **Remove my data too** unchecked to keep settings, history and API keys. Checking it permanently deletes those data.
+4. Double-click the verified `.exe`. Choose **Options** to skip on-device speech if desired, then **Install**. Setup installs for your Windows account without administrator rights or Python.
+5. Click **Launch SkyNet** or open **SkyNet** from Start. Look for its icon in the system tray near the clock. If the model download failed, open **Settings > Voice > Download** in SkyNet.
+
+### Background and Gemini Live
+
+- Type commands in **Ask SkyNet**. For **Background**, first open the target
+  app, then pick it from **Choose an open app** under the Background tab.
+  Click **Refresh** if you just opened it. Dry-run stays active until you choose.
+  If SkyNet cannot find a visible window, it clears the target and uses **Dry-run**.
+- To use **Gemini Live** with local push-to-talk, open **Settings > Voice**,
+  select Gemini Live, save your Gemini key, and enable **Allow Gemini Live
+  with local push-to-talk**. Save settings, then turn **Live** on in the main
+  window. While Live is on, Gemini receives microphone audio and screen frames.
+  Provider charges may apply. Turn Live off to stop streaming. Ordinary
+  push-to-talk still uses your selected local speech model.
 
 ### First run: five short steps
 

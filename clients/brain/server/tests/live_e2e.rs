@@ -248,7 +248,7 @@ fn voice_on_this_computer_keeps_live_off() {
     let mut r = Raw::connect(&b, json!([]));
     r.send("live.start", json!({}));
     let s = r.until(|m| m["type"] == "live.state").unwrap();
-    assert_eq!(s["data"]["error"], "Voice stays on this Mac is on: Live mode would stream your voice to its model");
+    assert!(s["data"]["error"].as_str().unwrap().contains("Settings > Voice"));
 }
 
 // ---------------------------------------------------------------- ws:// mocks

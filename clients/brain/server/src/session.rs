@@ -1582,15 +1582,19 @@ impl Session {
                 }
             }
         }
-        if crate::stt::voice_stays_local(cfg) && crate::config::split_spec(&spec).0 != "fake" {
-            // Live streams the microphone to its model: "voice stays on this
-            // computer" rules that out.
+        let vendor = crate::config::split_spec(&spec).0;
+        let allowed = cfg.allow_gemini_live && spec == cfg.live_provider && vendor == "gemini-live";
+        if crate::stt::voice_stays_local(cfg) && vendor != "fake" && !allowed {
+            let reason = if vendor == "gemini-live" {
+                "Local speech is on. In Settings > Voice, allow Gemini Live to share audio and screen while Live is on."
+            } else {
+                "Local speech blocks this Live provider. Select Gemini Live and allow it in Settings > Voice."
+            };
             self.emit(
                 ev::LIVE_STATE,
-                json!({"on": false, "provider": spec,
-                       "error": "Voice stays on this Mac is on: Live mode would stream your voice to its model"}),
+                json!({"on": false, "provider": spec, "error": reason}),
             );
-            return Err("live mode is off while voice stays on this Mac".into());
+            return Err(reason.into());
         }
         let fail = |name: &str, kind: &str, e: String| -> String {
             let reason: String = redact(&format!("{kind}: {e}"), &[])
