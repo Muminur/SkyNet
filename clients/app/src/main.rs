@@ -1010,6 +1010,8 @@ mod app {
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let downloading = speech.downloads.clone();
+        // The last failed step's error, for the message when a task stops.
+        let failure: Arc<Mutex<Option<String>>> = Arc::default();
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -1019,6 +1021,7 @@ mod app {
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
+            let last_failure = failure.clone();
             let downloading = downloading.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 to_try(&e);
@@ -1049,7 +1052,21 @@ mod app {
                         p.set_message(m.into());
                     }
                     Event::Label(l) => p.set_status(l.into()),
-                    Event::Said(s) | Event::Error(s) => p.set_message(s.into()),
+                    Event::Said(s) => p.set_message(s.into()),
+                    Event::Error(s) => {
+                        // A stop names its failed step's reason, not just "denied".
+                        let failed = lock(&last_failure).take();
+                        let shown = match failed {
+                            Some(e) if s.contains("command failed or denied") => {
+                                skynet_app::explain::stopped(&e, &p.get_app_name())
+                            }
+                            _ => s,
+                        };
+                        p.set_message(shown.into());
+                    }
+                    Event::Step { step, .. } if !step.ok => {
+                        *lock(&last_failure) = step.error.clone();
+                    }
                     Event::Tasks(rows) => {
                         let rows: Vec<Row> =
                             rows.into_iter().map(|r| Row { title: r.title.into(), state: r.state.into() }).collect();
@@ -1163,11 +1180,26 @@ mod app {
         };
 
         {
-            let cmds = cmds.clone();
+            let (cmds, settings, pw) = (cmds.clone(), settings.clone(), popover.as_weak());
             popover.on_ask(move |text| {
-                if !text.trim().is_empty() {
-                    let _ = cmds.send(Cmd::Ask(text.to_string()));
+                if text.trim().is_empty() {
+                    return;
                 }
+                // Background aims at one app: if it is not open, say so first.
+                let s = settings.borrow();
+                if s.mode == "background" {
+                    let running: Vec<String> = skynet_windows::win::desktop::running_apps()
+                        .into_iter()
+                        .flat_map(|a| std::iter::once(a.exe).chain(a.description))
+                        .collect();
+                    if let Some(why) = skynet_app::explain::target_missing(&s.app, &running)
+                        && let Some(p) = pw.upgrade()
+                    {
+                        p.set_message(why.into());
+                        return;
+                    }
+                }
+                let _ = cmds.send(Cmd::Ask(text.to_string()));
             });
         }
         // Push to talk while Ctrl+Space is held (None: not talking).
@@ -1267,7 +1299,7 @@ mod app {
         {
             let (cmds, live_switch, streaming, settings, pw) =
                 (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
-            let (talking, transcript) = (talking.clone(), transcript.clone());
+            let (talking, transcript, keys) = (talking.clone(), transcript.clone(), keys.clone());
             popover.on_live_toggled(move |on| {
                 if !lock(&live_switch).flip(on) {
                     return;
@@ -1276,6 +1308,16 @@ mod app {
                     l.cancel();
                 }
                 let Some(p) = pw.upgrade() else { return };
+                if on
+                    && let Some(why) =
+                        live::missing_key(&settings.borrow().live_provider, |k| keys.get(k).ok().flatten().is_some())
+                {
+                    // No key for the Live model: say so instead of a silent switch.
+                    lock(&live_switch).flip(false);
+                    p.set_live(false);
+                    p.set_message(why.into());
+                    return;
+                }
                 if on {
                     if let Some(l) = talking.borrow_mut().take() {
                         l.cancel(); // one microphone stream at a time
@@ -1304,6 +1346,23 @@ mod app {
         let (talk_tx, talk_rx) = channel();
         if let Err(e) = skynet_app::hotkey::start(talk_tx) {
             popover.set_message(format!("The talk shortcut is unavailable: {e}").into());
+        }
+        // Show or hide SkyNet from anywhere (Settings > General).
+        let (show_tx, show_rx) = channel::<()>();
+        {
+            let text = settings.borrow().show_hotkey.clone();
+            match skynet_app::shortcut::parse(&text) {
+                Ok(c) => {
+                    if let Some(why) = skynet_app::shortcut::clashes(c) {
+                        popover.set_message(format!("The show/hide shortcut {text} is not used: {why}.").into());
+                    } else if let Err(e) = skynet_app::shortcut::start(c, show_tx) {
+                        popover.set_message(format!("The show/hide shortcut {text} is unavailable: {e}.").into());
+                    } else {
+                        popover.set_hide_shortcut(text.into());
+                    }
+                }
+                Err(e) => popover.set_message(format!("The show/hide shortcut {text} is not valid: {e}.").into()),
+            }
         }
 
         // Settings.
@@ -1520,7 +1579,7 @@ mod app {
             mode_items.iter().map(|m| m as &dyn tray_icon::menu::IsMenuItem).collect();
         let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &mode_refs).map_err(|e| e.to_string())?;
         let menu = Menu::with_items(&[
-            &MenuItem::with_id("open", "Open SkyNet", true, None),
+            &MenuItem::with_id("open", format!("Open SkyNet	{}", settings.borrow().show_hotkey), true, None),
             &MenuItem::with_id("settings", "Settings…", true, None),
             &MenuItem::with_id("history", "History…", true, None),
             &PredefinedMenuItem::separator(),
@@ -1561,7 +1620,21 @@ mod app {
             let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
             let (cmds, talking, live_switch, replies, settings) =
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
+            let settings_hide = settings_win.as_weak();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                while show_rx.try_recv().is_ok() {
+                    if let Some(p) = pw.upgrade() {
+                        if p.window().is_visible() {
+                            trace("hidden (shortcut)", &p);
+                            let _ = p.hide();
+                            if let Some(w) = settings_hide.upgrade() {
+                                let _ = w.hide();
+                            }
+                        } else {
+                            show_popover(&p, dark_now(&settings.borrow()));
+                        }
+                    }
+                }
                 while let Ok(t) = talk_rx.try_recv() {
                     match t {
                         skynet_app::hotkey::Talk::Down => {
