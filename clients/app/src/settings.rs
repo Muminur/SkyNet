@@ -62,6 +62,8 @@ pub struct Settings {
     pub update_last_check: u64,
     /// The look of every window: "system" (follow Windows), "light" or "dark".
     pub theme: String,
+    /// The global shortcut that shows or hides SkyNet (`shortcut::parse`).
+    pub show_hotkey: String,
 }
 
 impl Default for Settings {
@@ -88,6 +90,7 @@ impl Default for Settings {
             update_prereleases: false,
             update_last_check: 0,
             theme: "system".into(),
+            show_hotkey: crate::shortcut::DEFAULT.into(),
         }
     }
 }

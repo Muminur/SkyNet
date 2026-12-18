@@ -26,12 +26,36 @@ pub fn stopped(error: &str, target: &str) -> String {
     }
 }
 
+/// Background with a target app that is not running: what to say before the
+/// request goes out (None: the app is open, or no target is set). `running`
+/// holds the running apps' exe names and descriptions.
+pub fn target_missing(target: &str, running: &[String]) -> Option<String> {
+    let t = target.trim().to_lowercase();
+    let t = t.trim_end_matches(".exe");
+    if t.is_empty() || running.iter().any(|r| r.to_lowercase().trim_end_matches(".exe") == t) {
+        return None;
+    }
+    Some(format!(
+        "{} isn't open. Background works only inside the app named above: open {0}, type another app there, or switch to Drive.",
+        target.trim()
+    ))
+}
+
 /// The note after a Dry-run task: nothing happened, and how to make it act.
 pub const DRY_RUN_DONE: &str = "Dry-run: nothing was done. Switch to Background or Drive to let SkyNet act.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_target_is_named() {
+        let running = vec!["claude".to_string(), "Claude".to_string(), "explorer".to_string()];
+        assert!(target_missing("Notepad", &running).unwrap().starts_with("Notepad isn't open"));
+        assert!(target_missing("Claude", &running).is_none());
+        assert!(target_missing("claude.exe", &running).is_none());
+        assert!(target_missing("", &running).is_none(), "no target, nothing to say");
+    }
 
     #[test]
     fn a_stop_says_why() {

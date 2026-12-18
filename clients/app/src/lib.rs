@@ -32,6 +32,7 @@ pub mod png;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod shortcut;
 pub mod speech_model;
 pub mod supervisor;
 pub mod tray;
