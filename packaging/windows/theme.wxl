@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The strings of the SkyNet setup window (theme.xml). -->
+<WixLocalization Culture="en-us" Language="1033" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="Caption" Value="[WixBundleName] Setup" />
+  <String Id="Title" Value="[WixBundleName]" />
+  <String Id="Tagline" Value="You talk. It clicks." />
+  <String Id="CheckingForUpdatesLabel" Value="Checking for updates" />
+  <String Id="UpdateButton" Value="&amp;Update to version [WixStdBAUpdateAvailable]" />
+  <String Id="InstallHeader" Value="Install SkyNet for you" />
+  <String Id="InstallMessage" Value="SkyNet runs your PC by voice or text. Setup installs it for your user only, in your AppData folder: no admin rights, nothing else to install. It adds SkyNet to the Start menu." />
+  <String Id="InstallSpeechOn" Value="[SpeechOptionOn]" />
+  <String Id="InstallSpeechOff" Value="Without on-device speech: you can download it later in Settings &gt; Voice. Options to change." />
+  <String Id="InstallVersion" Value="Version [WixBundleVersion]" />
+  <String Id="InstallLicenseLinkText" Value="SkyNet is free software under the &lt;a href=&quot;#&quot;&gt;MIT license&lt;/a&gt;." />
+  <String Id="InstallAcceptCheckbox" Value="I &amp;agree to the license terms and conditions" />
+  <String Id="InstallOptionsButton" Value="&amp;Options" />
+  <String Id="InstallInstallButton" Value="&amp;Install" />
+  <String Id="InstallCancelButton" Value="&amp;Cancel" />
+  <String Id="ConfirmCancelMessage" Value="Are you sure you want to cancel?" />
+  <String Id="ExecuteUpgradeRelatedBundleMessage" Value="Previous version" />
+  <String Id="HelpHeader" Value="Setup Help" />
+  <String Id="HelpText" Value="/install | /uninstall | /layout [directory] - installs, uninstalls or creates a complete local copy of the setup in directory. Install is the default.&#xA;&#xA;/passive | /quiet - minimal UI with no prompts, or no UI and no prompts.&#xA;&#xA;InstallSpeechModel=0 - without on-device speech.&#xA;&#xA;/norestart - never restart. /log log.txt - logs to a specific file (by default a log file is created in %TEMP%)." />
+  <String Id="HelpCloseButton" Value="&amp;Close" />
+  <String Id="OptionsHeader" Value="Setup Options" />
+  <String Id="OptionsSpeechCheckbox" Value="On-device &amp;speech (about 650 MB)" />
+  <String Id="OptionsSpeechText" Value="[SpeechOptionText]" />
+  <String Id="OptionsLocationText" Value="SkyNet installs in %LOCALAPPDATA%\Programs\SkyNet; the speech model in %USERPROFILE%\.skynet\models." />
+  <String Id="OptionsOkButton" Value="&amp;OK" />
+  <String Id="OptionsCancelButton" Value="&amp;Cancel" />
+  <String Id="ProgressHeader" Value="Installing" />
+  <String Id="ProgressLabel" Value="Processing:" />
+  <String Id="OverallProgressPackageText" Value="Initializing..." />
+  <String Id="ProgressSpeechText" Value="[SpeechProgressText]" />
+  <String Id="ProgressCancelButton" Value="&amp;Cancel" />
+  <String Id="ModifyHeader" Value="SkyNet is installed" />
+  <String Id="ModifyText" Value="Uninstall removes SkyNet and the speech model it installed. Your settings, history and saved keys stay, so a reinstall picks up where you left off, unless you tick the box below." />
+  <String Id="ModifyRemoveDataCheckbox" Value="Remove &amp;my data too" />
+  <String Id="ModifyRemoveDataText" Value="Settings, history, memory, logs and the API keys SkyNet saved in Windows Credential Manager. This cannot be undone." />
+  <String Id="ModifyRepairButton" Value="&amp;Repair" />
+  <String Id="ModifyUninstallButton" Value="&amp;Uninstall" />
+  <String Id="ModifyCancelButton" Value="&amp;Cancel" />
+  <String Id="SuccessHeader" Value="Done" />
+  <String Id="SuccessCacheHeader" Value="Cache Successfully Completed" />
+  <String Id="SuccessInstallHeader" Value="SkyNet is installed" />
+  <String Id="SuccessLayoutHeader" Value="Layout Successfully Completed" />
+  <String Id="SuccessModifyHeader" Value="Modify Successfully Completed" />
+  <String Id="SuccessRepairHeader" Value="SkyNet is repaired" />
+  <String Id="SuccessUninstallHeader" Value="SkyNet is uninstalled" />
+  <String Id="SuccessUnsafeUninstallHeader" Value="SkyNet is uninstalled" />
+  <String Id="SuccessInstallText" Value="Open it from the Start menu, or click Launch SkyNet: it lives in the tray, by the clock, and walks you through five short setup steps. Hold Ctrl+Space to talk.&#xA;&#xA;No speech model? Settings &gt; Voice &gt; Download gets it any time." />
+  <String Id="SuccessUninstallText" Value="Your settings, history and saved keys are still on this PC: a reinstall picks up where you left off." />
+  <String Id="SuccessUninstallDataText" Value="Your settings, history, memory, logs and saved keys were removed too." />
+  <String Id="SuccessLaunchButton" Value="&amp;Launch SkyNet" />
+  <String Id="SuccessRestartText" Value="You must restart your computer before you can use the software." />
+  <String Id="SuccessUninstallRestartText" Value="You must restart your computer to complete the removal of the software." />
+  <String Id="SuccessRestartButton" Value="&amp;Restart" />
+  <String Id="SuccessCloseButton" Value="&amp;Close" />
+  <String Id="FailureHeader" Value="Setup Failed" />
+  <String Id="FailureCacheHeader" Value="Cache Failed" />
+  <String Id="FailureInstallHeader" Value="Setup Failed" />
+  <String Id="FailureLayoutHeader" Value="Layout Failed" />
+  <String Id="FailureModifyHeader" Value="Modify Failed" />
+  <String Id="FailureRepairHeader" Value="Repair Failed" />
+  <String Id="FailureUninstallHeader" Value="Uninstall Failed" />
+  <String Id="FailureUnsafeUninstallHeader" Value="Uninstall Failed" />
+  <String Id="FailureHyperlinkLogText" Value="Something stopped the setup. Nothing was left half installed. For the details, see the &lt;a href=&quot;#&quot;&gt;log file&lt;/a&gt;." />
+  <String Id="FailureRestartText" Value="You must restart your computer to complete the rollback of the software." />
+  <String Id="FailureRestartButton" Value="&amp;Restart" />
+  <String Id="FailureCloseButton" Value="&amp;Close" />
+  <String Id="FilesInUseTitle" Value="Files In Use" />
+  <String Id="FilesInUseLabel" Value="The following applications are using files that need to be updated:" />
+  <String Id="FilesInUseNetfxCloseRadioButton" Value="Close the &amp;applications." />
+  <String Id="FilesInUseCloseRadioButton" Value="Close the &amp;applications and attempt to restart them." />
+  <String Id="FilesInUseDontCloseRadioButton" Value="&amp;Do not close applications. A reboot will be required." />
+  <String Id="FilesInUseRetryButton" Value="&amp;Retry" />
+  <String Id="FilesInUseIgnoreButton" Value="&amp;Ignore" />
+  <String Id="FilesInUseExitButton" Value="E&amp;xit" />
+</WixLocalization>

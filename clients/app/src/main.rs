@@ -34,10 +34,11 @@ mod app {
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
-    use skynet_app::{Settings, disclosure, drive, live, login, paths, voice};
+    use skynet_app::{Settings, disclosure, drive, live, login, paths, speech_model, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
     };
+    use skynet_app::tray::Toggle;
     use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -159,38 +160,123 @@ mod app {
             }
         }
 
-        /// This app's window titled `title`, if there is one.
+        /// This app's window titled `title`, if there is one. FindWindowW
+        /// alone gives the first window of any program with that title (an
+        /// Explorer window on a folder named SkyNet would hide the popover),
+        /// so every window with the title is looked at until one is ours.
         fn ours(title: &str) -> Option<windows::Win32::Foundation::HWND> {
-            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-            // SAFETY: looks a window up by title and reads its process id.
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+            let name = HSTRING::from(title);
+            let mut after = None;
+            // SAFETY: looks top-level windows up by title and reads their process ids.
             unsafe {
-                let h = FindWindowW(windows::core::PCWSTR::null(), &HSTRING::from(title)).ok()?;
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                (pid == std::process::id()).then_some(h)
+                for _ in 0..64 {
+                    let h = FindWindowExW(None, after, windows::core::PCWSTR::null(), &name).ok()?;
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid == std::process::id() {
+                        return Some(h);
+                    }
+                    after = Some(h);
+                }
+            }
+            None
+        }
+
+        /// Whether Windows shows this app's window `title` (None: not found).
+        pub fn on_screen(title: &str) -> Option<bool> {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+            // SAFETY: reads a flag of our own window.
+            ours(title).map(|h| unsafe { IsWindowVisible(h).as_bool() })
+        }
+
+        /// Show (and bring forward) or hide this app's window `title` with
+        /// Windows itself, when the toolkit's own call did not.
+        pub fn set_shown(title: &str, shown: bool) {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow};
+            if let Some(h) = ours(title) {
+                // SAFETY: shows or hides our own window.
+                unsafe {
+                    let _ = ShowWindow(h, if shown { SW_SHOW } else { SW_HIDE });
+                    if shown {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
             }
         }
 
         /// The title bar of this app's window `title` dark or light, to
-        /// match the theme (Windows 10 1809 and later; a no-op before).
-        pub fn title_bar(title: &str, dark: bool) {
-            use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        /// match the theme, both ways (Windows 10 1809 and later; a no-op
+        /// before). Windows 10 keeps drawing an open window's title bar in
+        /// its old colours until the frame is activated again, so it is
+        /// told the window's activation anew right after.
+        /// The large icon (Alt+Tab, the taskbar at large sizes) from the
+        /// program's own icon resource: the toolkit sets only the small one.
+        fn big_icon(h: windows::Win32::Foundation::HWND) {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
             use windows::Win32::UI::WindowsAndMessaging::{
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                GetSystemMetrics, ICON_BIG, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SendMessageW, WM_SETICON,
+            };
+            // SAFETY: loads icon resource 1 of this exe (None = this module)
+            // and hands it to our own window; shared icons are never freed.
+            unsafe {
+                let size = GetSystemMetrics(SM_CXICON);
+                let id = windows::core::PCWSTR(skynet_app::icon::RESOURCE_ID as usize as *const u16);
+                let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+                if let Ok(icon) = LoadImageW(module.map(Into::into), id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                    let _ = SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+                }
+            }
+        }
+
+        pub fn title_bar(title: &str, dark: bool) {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::Graphics::Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SendMessageW, SetWindowPos, WM_NCACTIVATE,
             };
             let Some(h) = ours(title) else { return };
+            big_icon(h);
             let on = windows::core::BOOL::from(dark);
-            // SAFETY: sets one DWORD attribute of our own window, then
-            // asks Windows to redraw its frame.
+            // SAFETY: sets one DWORD attribute of our own window, then asks
+            // Windows to redraw its frame and caption.
             unsafe {
-                let _ = DwmSetWindowAttribute(
-                    h,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&on as *const windows::core::BOOL).cast(),
-                    std::mem::size_of::<windows::core::BOOL>() as u32,
-                );
+                let set = |attr: DWMWINDOWATTRIBUTE| {
+                    DwmSetWindowAttribute(
+                        h,
+                        attr,
+                        (&on as *const windows::core::BOOL).cast(),
+                        std::mem::size_of::<windows::core::BOOL>() as u32,
+                    )
+                };
+                // 20 since Windows 10 20H1; 19 on 1809 to 1909.
+                if set(DWMWA_USE_IMMERSIVE_DARK_MODE).is_err() {
+                    let _ = set(DWMWINDOWATTRIBUTE(19));
+                }
                 let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if IsWindowVisible(h).as_bool() {
+                    let active = GetForegroundWindow() == h;
+                    let _ = SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(usize::from(!active))), Some(LPARAM(0)));
+                    let _ = SendMessageW(h, WM_NCACTIVATE, Some(WPARAM(usize::from(active))), Some(LPARAM(0)));
+                }
             }
+        }
+
+        /// The screen's scale (1.25 at 120 dpi). A window that was only just
+        /// shown can still report 1.0 for its own, so sizes use the larger.
+        pub fn screen_scale() -> f32 {
+            use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC};
+            // SAFETY: reads the screen DC's dpi and releases it.
+            let dpi = unsafe {
+                let dc = GetDC(None);
+                let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+                ReleaseDC(None, dc);
+                dpi
+            };
+            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
         }
 
         /// The primary screen without the taskbar, in physical pixels.
@@ -215,7 +301,7 @@ mod app {
     /// The space a window may take on the primary screen, in logical pixels:
     /// the work area less a margin and a title bar.
     fn room(w: &slint::Window, framed: bool) -> (f32, f32) {
-        let sf = w.scale_factor();
+        let sf = w.scale_factor().max(system::screen_scale());
         let (left, top, right, bottom) = system::work_area();
         let title = if framed { 32.0 } else { 0.0 };
         ((right - left) as f32 / sf - 24.0, (bottom - top) as f32 / sf - 24.0 - title)
@@ -226,30 +312,79 @@ mod app {
     /// screen at 150 % still shows every window whole (they scroll inside).
     fn fit(w: &slint::Window, width: f32, height: f32) {
         let (rw, rh) = room(w, true);
-        w.set_size(slint::LogicalSize::new(width.min(rw), height.min(rh)));
-        let size = w.size();
+        let (lw, lh) = (width.min(rw), height.min(rh));
+        w.set_size(slint::LogicalSize::new(lw, lh));
+        // From the size asked for: the window's own may not have caught up.
+        let sf = w.scale_factor().max(system::screen_scale());
+        let (pw, ph) = ((lw * sf) as i32, (lh * sf) as i32);
         let (left, top, right, bottom) = system::work_area();
-        let caption = (32.0 * w.scale_factor()) as i32;
+        let caption = (32.0 * sf) as i32;
         w.set_position(slint::PhysicalPosition::new(
-            left + (right - left - size.width as i32) / 2,
-            (top + (bottom - top - size.height as i32 - caption) / 2).max(top),
+            left + (right - left - pw) / 2,
+            (top + (bottom - top - ph - caption) / 2).max(top),
         ));
+    }
+
+    /// A line in `%LOCALAPPDATA%\SkyNet\Logs\app.log` about the popover's
+    /// window: what was done, and what the toolkit and Windows say about it
+    /// (when the two disagree, the tray could not show it).
+    fn trace(what: &str, p: &Popover) {
+        use std::io::Write;
+        let line = format!(
+            "{} popover {what}: toolkit {}, windows {:?}\n",
+            history::now_ms(),
+            p.window().is_visible(),
+            system::on_screen(POPOVER_TITLE)
+        );
+        let dir = paths::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("app.log");
+        let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+        let file = std::fs::OpenOptions::new().create(true).append(!full).write(true).truncate(full).open(&path);
+        if let Ok(mut f) = file {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// The popover's title (ui.rs): how Windows finds its window.
+    const POPOVER_TITLE: &str = "SkyNet";
+
+    /// Hide the popover, in the toolkit and, if it stays on screen, in Windows.
+    fn hide_popover(p: &Popover, why: &str) {
+        let _ = p.hide();
+        if system::on_screen(POPOVER_TITLE) == Some(true) {
+            system::set_shown(POPOVER_TITLE, false);
+        }
+        trace(&format!("hidden ({why})"), p);
     }
 
     /// The popover above the tray, at the bottom right of the work area.
     fn show_popover(p: &Popover, dark: bool) {
         p.global::<Theme>().set_dark(dark);
+        // The toolkit thinks it is shown while Windows has it hidden: a show
+        // would do nothing, so it is hidden in the toolkit first.
+        if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE)) == Toggle::Reshow {
+            trace("out of step, shown again", p);
+            let _ = p.hide();
+        }
         let _ = p.show();
         let (_, rh) = room(p.window(), false);
-        p.window().set_size(slint::LogicalSize::new(400.0, 560.0f32.min(rh).max(420.0)));
-        let size = p.window().size();
-        let margin = (12.0 * p.window().scale_factor()) as i32;
-        let (_, _, right, bottom) = system::work_area();
+        let (w, h) = (400.0f32, 560.0f32.min(rh).max(420.0));
+        p.window().set_size(slint::LogicalSize::new(w, h));
+        // From the size asked for: the window's own may not have caught up.
+        let sf = p.window().scale_factor().max(system::screen_scale());
+        let margin = (12.0 * sf) as i32;
+        let (_, top, right, bottom) = system::work_area();
         p.window().set_position(slint::PhysicalPosition::new(
-            right - size.width as i32 - margin,
-            bottom - size.height as i32 - margin,
+            right - (w * sf) as i32 - margin,
+            (bottom - (h * sf) as i32 - margin).max(top),
         ));
-        system::to_front("SkyNet");
+        system::to_front(POPOVER_TITLE);
+        if skynet_app::tray::needs_force(system::on_screen(POPOVER_TITLE)) {
+            trace("still hidden after show, shown by Windows", p);
+            system::set_shown(POPOVER_TITLE, true);
+        }
+        trace("shown", p);
     }
 
     /// The confirm pill at the bottom centre, above the taskbar.
@@ -258,13 +393,11 @@ mod app {
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
         let _ = w.show();
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
-        let size = w.window().size();
+        let sf = w.window().scale_factor().max(system::screen_scale());
+        let (pw, ph) = ((460.0 * sf) as i32, (56.0 * sf) as i32);
         let (left, _, right, bottom) = system::work_area();
-        let margin = (24.0 * w.window().scale_factor()) as i32;
-        w.window().set_position(slint::PhysicalPosition::new(
-            left + (right - left - size.width as i32) / 2,
-            bottom - size.height as i32 - margin,
-        ));
+        let margin = (24.0 * sf) as i32;
+        w.window().set_position(slint::PhysicalPosition::new(left + (right - left - pw) / 2, bottom - ph - margin));
     }
 
     /// Onboarding as `f` stands.
@@ -640,6 +773,86 @@ mod app {
         p.set_transcript(ModelRc::new(VecModel::from(rows)));
     }
 
+    /// Settings > Voice's line and button for the speech to text picked now.
+    fn show_speech(w: &SettingsWindow, d: &speech_model::Downloads) {
+        let stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+        w.set_stt_status(speech_model::status_text(&stt, d).unwrap_or_default().into());
+        w.set_stt_action(speech_model::button_text(&stt, d).into());
+    }
+
+    /// The download, shared with the installer's thread.
+    #[derive(Clone)]
+    struct Speech {
+        downloads: Arc<Mutex<speech_model::Downloads>>,
+        job: Arc<Mutex<Option<speech_model::Job>>>,
+        settings: slint::Weak<SettingsWindow>,
+        popover: slint::Weak<Popover>,
+    }
+
+    impl Speech {
+        /// Settings > Voice as the download stands (from any thread).
+        fn redraw(&self) {
+            let me = self.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = me.settings.upgrade() {
+                    show_speech(&w, &lock(&me.downloads));
+                }
+            });
+        }
+
+        /// Download `spec` with the brain's own installer, off the UI thread.
+        /// `tell`: the popover says when it starts and ends (after setup).
+        fn download(&self, spec: &str, tell: bool) {
+            let Some(m) = speech_model::model(spec) else { return };
+            if !lock(&self.downloads).begin(m.spec) {
+                return;
+            }
+            let (lines, end) = (self.clone(), self.clone());
+            let started = speech_model::Job::start(
+                &brain_exe(),
+                m.spec,
+                move |l| {
+                    lock(&lines.downloads).line(&l);
+                    lines.redraw();
+                },
+                move |_ok| {
+                    let ready = lock(&end.downloads).ended();
+                    drop(lock(&end.job).take());
+                    end.redraw();
+                    if tell {
+                        let note = speech_model::ended_note(m, ready.is_some(), &lock(&end.downloads));
+                        let p = end.popover.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(p) = p.upgrade() {
+                                p.set_message(note.into());
+                            }
+                        });
+                    }
+                },
+            );
+            match started {
+                Ok(job) => *lock(&self.job) = Some(job),
+                Err(e) => {
+                    let mut d = lock(&self.downloads);
+                    d.line(&format!("error {e}"));
+                    d.ended();
+                }
+            }
+            self.redraw();
+            if tell && let Some(p) = self.popover.upgrade() {
+                p.set_message(speech_model::started_note(m).into());
+            }
+        }
+
+        fn cancel(&self) {
+            if let Some(j) = lock(&self.job).take() {
+                j.cancel();
+            }
+            lock(&self.downloads).cancel();
+            self.redraw();
+        }
+    }
+
     /// The brain for the current settings and keys, then a session on it.
     fn reconnect(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings, cmds: &Sender<Cmd>) -> Result<(), String> {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
@@ -662,11 +875,19 @@ mod app {
         let overlay = win::overlay::WinOverlay::start()
             .ok()
             .map(|o| Box::new(o) as Box<dyn skynet_client_core::draw::Overlay>);
-        Ok(Parts { transport, backends, monitor: Some(Box::new(move || monitor.drain())), binding, overlay })
+        let clipboard = Some(Box::new(win::clipboard::WinClipboard) as Box<dyn skynet_client_core::clip::Clipboard>);
+        let monitor = Some(Box::new(move || monitor.drain()) as skynet_client_core::session::UserMonitor);
+        Ok(Parts { transport, backends, monitor, binding, overlay, clipboard })
     }
 
+    /// The tray icon: the exe's icon resource at the size Windows draws tray
+    /// icons at (16 to 24 px get the small mark's own pixels), or the
+    /// built-in 32 px tile when the exe was built without the resource.
     fn icon() -> tray_icon::Icon {
-        tray_icon::Icon::from_rgba(skynet_app::icon::drop_rgba(32), 32, 32).expect("a valid icon")
+        use skynet_app::icon;
+        tray_icon::Icon::from_resource(icon::RESOURCE_ID, None)
+            .or_else(|_| tray_icon::Icon::from_rgba(icon::tray_rgba().to_vec(), icon::TRAY_SIDE, icon::TRAY_SIDE))
+            .expect("a valid icon")
     }
 
     pub fn run() -> Result<(), String> {
@@ -675,6 +896,21 @@ mod app {
             // The uninstaller: no window, no brain, no settings read.
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             return login::remove(&login::Registry, &exe);
+        }
+        if args.iter().any(|a| a == skynet_app::forget::FLAG) {
+            // The uninstaller, "Remove my data" ticked: no window, no brain.
+            use skynet_app::paths;
+            // Only with the real folders known (paths' fallbacks point into ~\.skynet).
+            let known = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
+            let (Some(home), Some(_), Some(_)) = (known("USERPROFILE"), known("APPDATA"), known("LOCALAPPDATA")) else {
+                return Err("USERPROFILE, APPDATA or LOCALAPPDATA is not set: nothing removed".into());
+            };
+            let brain_home = std::path::PathBuf::from(home).join(".skynet");
+            let mut failed = skynet_app::forget::remove_files(&paths::data_dir(), &paths::local_dir(), &brain_home);
+            if let Err(e) = skynet_app::secrets::CredentialStore.delete_all() {
+                failed.push(e);
+            }
+            return if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) };
         }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
@@ -727,11 +963,18 @@ mod app {
             popover.on_hide_me(move || {
                 replies.hush();
                 if let Some(p) = pw.upgrade() {
-                    let _ = p.hide();
+                    hide_popover(&p, "Esc");
                 }
             });
         }
 
+        // On-device speech model downloads (Settings > Voice, and after setup).
+        let speech = Speech {
+            downloads: Arc::default(),
+            job: Arc::default(),
+            settings: settings_win.as_weak(),
+            popover: popover.as_weak(),
+        };
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
         // History and Memory, kept on this PC; fed on the session's thread.
@@ -742,6 +985,7 @@ mod app {
         let weak = popover.as_weak();
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
+        let downloading = speech.downloads.clone();
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -751,6 +995,7 @@ mod app {
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
+            let downloading = downloading.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 to_try(&e);
                 let Some(p) = weak.upgrade() else { return };
@@ -771,7 +1016,9 @@ mod app {
                 match e {
                     Event::Connected { .. } => {
                         p.set_status("Ready".into());
-                        p.set_message("".into());
+                        // A speech model still downloading stays said.
+                        let working = lock(&downloading).working.and_then(speech_model::model);
+                        p.set_message(working.map(speech_model::started_note).unwrap_or_default().into());
                     }
                     Event::Disconnected(m) => {
                         p.set_status("Offline".into());
@@ -1044,6 +1291,7 @@ mod app {
         let listed: Rc<std::cell::RefCell<Vec<skynet_client_core::displays::Monitor>>> = Rc::default();
         let fill_settings = {
             let (w, settings, keys) = (settings_win.as_weak(), settings.clone(), keys.clone());
+            let downloads = speech.downloads.clone();
             let (mic_rows, listed) = (mic_rows.clone(), listed.clone());
             move || {
                 let Some(w) = w.upgrade() else { return };
@@ -1059,6 +1307,12 @@ mod app {
                 w.set_confirmations(s.confirmations);
                 w.set_at_login(s.launch_at_login);
                 w.set_stt(s.stt.clone().into());
+                let (rows, i) = speech_model::stt_rows(&s.stt);
+                let rows: Vec<SharedString> = rows.into_iter().map(SharedString::from).collect();
+                w.set_stt_names(ModelRc::new(VecModel::from(rows)));
+                w.set_stt_index(i as i32);
+                lock(&downloads).refresh(&speech_model::models_root_now());
+                show_speech(&w, &lock(&downloads));
                 w.set_speak(s.speak_replies);
                 w.set_live_provider(s.live_provider.clone().into());
                 let devices: Vec<(String, String)> = skynet_windows::win::audio::microphones()
@@ -1104,6 +1358,23 @@ mod app {
             });
         }
         {
+            // Settings > Voice: the picker shows the chosen model's state; its
+            // button downloads it (the brain's installer) or cancels.
+            let sp = speech.clone();
+            settings_win.on_stt_changed(move |_| sp.redraw());
+            let (sp, sw) = (speech.clone(), settings_win.as_weak());
+            settings_win.on_stt_act(move || {
+                let Some(w) = sw.upgrade() else { return };
+                let stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+                let working = lock(&sp.downloads).working;
+                match speech_model::model(&stt) {
+                    Some(m) if working == Some(m.spec) => sp.cancel(),
+                    Some(m) => sp.download(m.spec, false),
+                    None => {}
+                }
+            });
+        }
+        {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
@@ -1133,7 +1404,8 @@ mod app {
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
                 s.confirmations = w.get_confirmations();
                 s.launch_at_login = w.get_at_login();
-                s.stt = w.get_stt().trim().to_string();
+                s.stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+                w.set_stt(s.stt.clone().into());
                 s.speak_replies = w.get_speak();
                 s.live_provider = w.get_live_provider().trim().to_string();
                 replies.set_speak(s.speak_replies);
@@ -1278,7 +1550,7 @@ mod app {
                             if let Some(why) = voice::talk_blocked(&settings.borrow().stt) {
                                 if let Some(p) = pw.upgrade() {
                                     p.set_message(why.into());
-                                    if !p.window().is_visible() {
+                                    if system::on_screen(POPOVER_TITLE) != Some(true) {
                                         show_popover(&p, dark_now(&settings.borrow()));
                                     }
                                 }
@@ -1320,8 +1592,12 @@ mod app {
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
                     match id.as_str() {
-                        "toggle" if p.window().is_visible() => {
-                            let _ = p.hide();
+                        // By what Windows shows, not only what the toolkit believes.
+                        "toggle"
+                            if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE))
+                                == Toggle::Hide =>
+                        {
+                            hide_popover(&p, "tray");
                         }
                         "toggle" | "open" => show_popover(&p, dark_now(&settings.borrow())),
                         "settings" => p.invoke_open_settings(),
@@ -1397,7 +1673,7 @@ mod app {
         {
             let (w, flow, settings, keys, start, path) =
                 (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone(), start.clone(), settings_path.clone());
-            let pw = popover.as_weak();
+            let (pw, sp) = (popover.as_weak(), speech.clone());
             onboard.on_next(move || {
                 let Some(w) = w.upgrade() else { return };
                 let mut f = flow.borrow_mut();
@@ -1410,10 +1686,14 @@ mod app {
                     let _ = w.hide();
                     start(s.clone());
                     if let Some(p) = pw.upgrade() {
-                        if let Err(e) = done {
-                            p.set_message(e.into());
-                        }
                         show_popover(&p, dark_now(&s));
+                    }
+                    // On this computer was picked: its model downloads now.
+                    if let Some(m) = speech_model::after_setup(&s.stt, &speech_model::models_root_now()) {
+                        sp.download(m.spec, true);
+                    }
+                    if let (Err(e), Some(p)) = (done, pw.upgrade()) {
+                        p.set_message(e.into());
                     }
                     return;
                 }

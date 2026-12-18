@@ -194,7 +194,7 @@ computer (`stt = whisper-local` or an on-device model).
 | `toml.rs` | the TOML subset the config files use |
 | `telemetry.rs` | `telemetry.py`, `clock.ActionTiming` (run logs) |
 | `point.rs` | `point/` (dexter-server wire, gestures, DexterPointer), `cli.pointer_check` |
-| `image.rs`, `privacy.rs` | `brain/loop.py` `_inspect` (Pillow crop, resize, JPEG), `privacy.py` (frame guard) |
+| `image.rs`, `privacy.rs` | `brain/loop.py` `_inspect` (Pillow crop, resize, JPEG), `server/dispatch.py` `crop_png`, `privacy.py` (frame guard) |
 | `tasks.rs`, `frames.rs`, `jpeg.rs` | `tasks/__init__.py` (in memory), `capture/ring.py` |
 | `stt.rs`, `audio.rs`, `voice.rs` | `audio/stt.py`, `vad.py`, `utterance.py`, `early.py`, `voice.py` |
 | `local_speech.rs`, `sha256.rs` | `audio/local_speech.py` (catalog, install, checks) |
@@ -274,6 +274,14 @@ All offline; every URL is http://127.0.0.1.
   first press, a denied line, the press limit, the guard box, an
   unreachable server; gestures and lines against Python; and a `point` line
   from the planner through the gate and the client end to end.
+- `tests/draw_parity.rs` (against `python.json`, `draw`): Guide's verbs,
+  which draw lines a client with or without `draw` gets and the draw
+  budget's answers, `draw.event` feedback, and `copy`'s crop sizes.
+  `tests/drawings.rs`: drawings over the wire in Dry-run, Background,
+  Drive and Guide, element drawings, aliases, `clear`, `answer`, the
+  budget, `draw.event` feedback, a client without `draw`, and `copy` (the
+  PNG and the one clipboard notice). `tests/protocol.rs`: Guide pointing
+  and drawing on the Rust client's overlay.
 - `image.rs` and `privacy.rs` unit tests: the encoder round trip through
   the decoder, zoom sizes as Pillow computes them, lit-outside shares and
   the frame guard's hold, pass and trip.
@@ -282,9 +290,7 @@ All offline; every URL is http://127.0.0.1.
 
 ## What differs from the Python brain
 
-- Not here: drawings (refused with feedback), `copy`,
-  background global-shortcut
-  refusal, letting go of a held mouse button where it went down; the CLI's
+- Not here: background global-shortcut refusal, letting go of a held mouse button where it went down; the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
   live`, `update`, and doctor's macOS permission and agent-CLI
   checks.
@@ -324,6 +330,17 @@ All offline; every URL is http://127.0.0.1.
   the bytes differ from Python's; the AX chain under the region's centre is
   not added. Frames decode with zune-jpeg 0.5.17 (pure Rust, approved by
   the owner 2026-12-17).
+- Drawings: a client that offers `draw` gets every draw line (Guide too),
+  within the draw budget (12 a turn, 24 in 10 s, 8 kept, 2 answer cards a
+  turn); a client without it gets only plain `circle`, `arrow`,
+  `highlight` and `clear`, and the rest come back to the model as "not
+  drawn" feedback. Drawings are never acted on or confirmed; a drawing the
+  client could not show is feedback, and the run goes on. `draw.event`
+  (Esc clears, dismissed, moved, paused) becomes the next turn's feedback,
+  or the next task's hints between tasks. `copy X Y W H` sends the region
+  of the turn's frame as a PNG (stored deflate blocks from this brain's own
+  encoder, so the bytes differ from Pillow's; sizes are the same) and says
+  once per task, outside Dry-run, that the clipboard changed.
 - The frame guard (`privacy.rs`, `Session::set_frame_guard`) is ported:
   lit pixels outside the target's window rects (learned from `ax.query`
   answers per frame size) drop the frame and, once tripped, stop Live and

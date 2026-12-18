@@ -96,6 +96,9 @@ $release = Join-Path $target 'release'
 Write-Host "SkyNet $version, target $target"
 
 # The app, then the icon (an example in the app crate, same release build).
+# Both programs carry the icon as a resource (their build.rs): a build that
+# cannot embed it fails here instead of shipping without it.
+$env:SKYNET_REQUIRE_ICON = '1'
 Invoke-Checked 'building skynet.exe' 'cargo' (@('build', '--release', '--locked', '--manifest-path', $manifest, '-p', 'skynet-app', '--bin', 'skynet') + (Get-JobArgs))
 $stage = Join-Path $target 'msi\stage'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

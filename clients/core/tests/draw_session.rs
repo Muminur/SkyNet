@@ -140,3 +140,54 @@ fn voice_in_and_out() {
     c.pump(T).unwrap();
     assert_eq!(c.events.pop_front().unwrap(), ("live.transcript".into(), json!({"role": "user", "text": "hi", "final": true})));
 }
+
+#[test]
+fn point_flies_the_companion_and_writes_the_label() {
+    let (client_end, mut brain) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), client_end, backends);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    c.set_overlay(Box::new(FakeOverlay(seen.clone())));
+    say(&mut brain, "session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    c.start(Duration::from_secs(1)).unwrap();
+    next_text(&mut brain, "session.create");
+    assert!(c.capture_once().unwrap());
+    say(
+        &mut brain,
+        "computer.commands",
+        json!({"frame_seq": 1, "cmds": [
+            {"cmd_id": "c1", "line": "circle 100 100 20"},
+            {"cmd_id": "c2", "line": "point 100 100 \"Send\""},
+            {"cmd_id": "c3", "line": "point_at 100 100"},
+            {"cmd_id": "c4", "line": "point #3 \"Search\""},
+        ]}),
+    );
+    c.pump(T).unwrap();
+    let results = next_text(&mut brain, "computer.command.results")["results"].as_array().unwrap().clone();
+    let via: Vec<Value> = results.iter().map(|r| r["observed"]["via"].clone()).collect();
+    assert_eq!(via[..3], [json!("overlay"), json!("overlay"), json!("overlay")], "{results:?}");
+    assert_eq!(results[3]["error"], "stale_target", "no element table to point at");
+    let s = seen.lock().unwrap();
+    let scene = s.scenes.last().unwrap();
+    let Shape::Circle { x, y, .. } = scene.items[0].drawing.shape else { panic!("{scene:?}") };
+    // The companion flies to the same place a drawing at that pixel lands.
+    assert_eq!(s.targets.last().copied(), Some((x, y)));
+    let label = &scene.items[1].drawing;
+    assert_eq!((label.shape.clone(), label.text.as_deref()), (Shape::Label { x, y: y + 34.0 }, Some("Send")));
+    assert_eq!(scene.items.len(), 2, "point_at without a label writes nothing");
+}
+
+#[test]
+fn without_an_overlay_point_is_acknowledged_and_shows_nothing() {
+    let (client_end, mut brain) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), client_end, backends);
+    say(&mut brain, "session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    c.start(Duration::from_secs(1)).unwrap();
+    next_text(&mut brain, "session.create");
+    assert!(c.capture_once().unwrap());
+    say(&mut brain, "computer.commands", json!({"frame_seq": 1, "cmds": [{"cmd_id": "c1", "line": "point 5 5 \"x\""}]}));
+    c.pump(T).unwrap();
+    let results = next_text(&mut brain, "computer.command.results")["results"].as_array().unwrap().clone();
+    assert_eq!((results[0]["ok"].clone(), results[0]["observed"]["via"].clone()), (json!(true), json!("noop")));
+}

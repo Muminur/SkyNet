@@ -28,7 +28,9 @@ pub const MODELS: &[LocalModel] = &[
         spec: "parakeet:v3",
         folder: "parakeet-tdt-0.6b-v3-int8",
         repo: "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        revision: "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        // The upstream history was rewritten on 2026-12-17; this commit still has
+        // exactly the files (and SHA-256s) below.
+        revision: "676e7dfc730a954fba4463b3c03611ab513fa273",
         files: &[
             ("config.json", "config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             ("vocab.txt", "vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -362,24 +364,153 @@ pub fn language_for(m: &LocalModel, hint: &str) -> Option<String> {
     Some(m.languages[0].to_string())
 }
 
-/// One loaded model at a time, shared, one utterance at a time.
+/// One loaded model at a time, shared, one load and one utterance at a
+/// time (Python's `_run` and its lock): a request that comes while the
+/// model loads waits for that load instead of starting another.
+pub struct ModelSlot<T> {
+    slot: std::sync::Mutex<Option<(&'static str, T)>>,
+}
+
+impl<T> ModelSlot<T> {
+    pub const fn new() -> Self {
+        ModelSlot { slot: std::sync::Mutex::new(None) }
+    }
+
+    /// `run` on the model `spec`, loaded with `load` first unless it is the
+    /// one already loaded (the other one is freed first).
+    pub fn with<R>(
+        &self,
+        spec: &'static str,
+        load: impl FnOnce() -> Result<T, String>,
+        run: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, String> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|(s, _)| *s != spec) {
+            *slot = None;
+            *slot = Some((spec, load()?));
+        }
+        let (_, loaded) = slot.as_mut().expect("loaded above");
+        Ok(run(loaded))
+    }
+
+    /// The spec loaded now, if any (waits for a load under way).
+    pub fn loaded(&self) -> Option<&'static str> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| *s)
+    }
+}
+
+impl<T> Default for ModelSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Load `spec`'s model with `load` on a thread of its own, so the first push
+/// to talk does not wait seconds for it (Python's `local_speech.preload`).
+/// Nothing when it cannot run (not installed, no runtime) or is not local.
+pub fn preload_with<T: Send + 'static>(
+    slot: &'static ModelSlot<T>,
+    spec: &str,
+    load: impl FnOnce(&'static LocalModel) -> Result<T, String> + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    let m = model(spec)?;
+    if problem(m).is_some() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("speech-model".into())
+        .spawn(move || {
+            if let Err(e) = slot.with(m.spec, || load(m), |_| ()) {
+                eprintln!("skynet-brain: the speech model {} did not load: {e}", m.spec);
+            }
+        })
+        .ok()
+}
+
 #[cfg(feature = "onnx")]
-fn run_onnx(m: &LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
-    use std::sync::Mutex;
-    static LOADED: Mutex<Option<(&'static str, crate::speech_onnx::Loaded)>> = Mutex::new(None);
+static LOADED: ModelSlot<crate::speech_onnx::Loaded> = ModelSlot::new();
+
+/// At startup with an on-device model set: load it in the background.
+pub fn preload(spec: &str) -> Option<std::thread::JoinHandle<()>> {
+    #[cfg(feature = "onnx")]
+    {
+        preload_with(&LOADED, spec, |m| {
+            let mut loaded = crate::speech_onnx::load(m, &model_dir(m))?;
+            // One second of silence through the model: ONNX Runtime prepares
+            // its graphs on the first run, which would otherwise land on the
+            // first push to talk (8.5 s against 0.9 s once warm on a laptop).
+            let _ = loaded.transcribe(&vec![0.0; crate::speech::RATE as usize], None);
+            Ok(loaded)
+        })
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = spec;
+        None
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn run_onnx(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
     let wave = crate::speech::wave_16k(pcm, rate);
     if wave.len() < (crate::speech::RATE / 10) as usize {
         return Ok(String::new());
     }
-    let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_none_or(|(spec, _)| *spec != m.spec) {
-        *slot = None; // free the old model first
-        let loaded = crate::speech_onnx::load(m, &model_dir(m)).map_err(SttError::Local)?;
-        *slot = Some((m.spec, loaded));
-    }
-    let (_, loaded) = slot.as_mut().expect("loaded above");
     let lang = language_for(m, hint);
-    loaded.transcribe(&wave, lang.as_deref()).map(|t| t.trim().to_string()).map_err(SttError::Local)
+    LOADED
+        .with(m.spec, || crate::speech_onnx::load(m, &model_dir(m)), |loaded| loaded.transcribe(&wave, lang.as_deref()))
+        .and_then(|r| r)
+        .map(|t| t.trim().to_string())
+        .map_err(SttError::Local)
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_request_during_the_load_waits_for_it_and_nothing_loads_twice() {
+        static SLOT: ModelSlot<String> = ModelSlot::new();
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let load = |spec: &'static str| {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            Ok::<_, String>(format!("model {spec}"))
+        };
+        // As at startup, in the background.
+        let t0 = Instant::now();
+        let bg = std::thread::spawn(move || SLOT.with("parakeet:v3", || load("parakeet:v3"), |_| ()));
+        while LOADS.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // A push to talk meanwhile: it waits, and uses the same model.
+        let heard = SLOT.with("parakeet:v3", || load("again"), |m| format!("{m} heard it")).unwrap();
+        assert_eq!(heard, "model parakeet:v3 heard it");
+        assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the load");
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1);
+        bg.join().unwrap().unwrap();
+        // Another model frees this one and loads its own.
+        SLOT.with("whisper:small", || load("whisper:small"), |_| ()).unwrap();
+        assert_eq!((SLOT.loaded(), LOADS.load(Ordering::SeqCst)), (Some("whisper:small"), 2));
+        // A load that fails leaves nothing loaded, and says why.
+        let e = SLOT.with("parakeet:v3", || Err::<String, _>("bad file".into()), |_| ()).unwrap_err();
+        assert_eq!((e.as_str(), SLOT.loaded()), ("bad file", None));
+    }
+
+    #[test]
+    fn only_a_model_that_can_run_is_preloaded() {
+        static SLOT: ModelSlot<u8> = ModelSlot::new();
+        assert!(preload_with(&SLOT, "openai:gpt-4o-mini-transcribe", |_| Ok(1)).is_none(), "not on this computer");
+        assert!(preload_with(&SLOT, "nope:1", |_| Ok(1)).is_none());
+        // Without the runtime, or without the files, nothing loads.
+        let parakeet = model("parakeet:v3").unwrap();
+        if problem(parakeet).is_some() {
+            assert!(preload_with(&SLOT, "parakeet:v3", |_| Ok(1)).is_none());
+        }
+        assert_eq!(SLOT.loaded(), None);
+    }
 }
 
 #[cfg(test)]

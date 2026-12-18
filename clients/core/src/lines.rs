@@ -80,6 +80,14 @@ pub enum Line {
     FocusElement {
         n: u32,
     },
+    /// `copy X Y W H`: the picture the brain cut from that region goes to
+    /// the clipboard. Posts no input events, but it acts.
+    Copy {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+    },
     /// Open or bring forward an app, or open a folder, by name. Posts no input
     /// events, but it acts.
     Open {
@@ -334,6 +342,12 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "copy" => Line::Copy {
+            x: int(toks.next())?,
+            y: int(toks.next())?,
+            w: int(toks.next())?,
+            h: int(toks.next())?,
+        },
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
