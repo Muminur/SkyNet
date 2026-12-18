@@ -26,7 +26,10 @@ def no_keys(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-@pytest.mark.parametrize("spec", ["gemini:gemini-3.5-flash-lite", "openai:gpt-4o-mini-transcribe", "deepseek:asr"])
+@pytest.mark.parametrize(
+    "spec",
+    ["gemini:gemini-3.5-flash-lite", "openai:gpt-4o-mini-transcribe", "deepseek:asr", "groq:whisper-large-v3-turbo"],
+)
 def test_cloud_speech_to_text_without_a_key_is_missing_one(no_keys, spec):
     assert missing_key(make_stt(spec, Config()))
 

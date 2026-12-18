@@ -29,6 +29,7 @@ mod app {
     use std::time::Duration;
 
     use skynet_app::pill::Pill;
+    use skynet_app::providers::{self, Statuses};
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
     use skynet_app::session::{self, Cmd, Event, Parts, Target};
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
@@ -36,7 +37,8 @@ mod app {
     use skynet_app::settings::{MODES, THEMES};
     use skynet_app::{Settings, disclosure, drive, live, login, paths, speech_model, voice};
     use skynet_app::ui::{
-        AgentRow, ConfirmPill, Disclosure, DriveConsent, LiveTurn, Onboarding, Popover, Row, SettingsWindow, Theme,
+        AgentRow, ConfirmPill, Disclosure, DriveConsent, KeyRowData, LiveTurn, Onboarding, Popover, Row, SettingsWindow,
+        Theme,
     };
     use skynet_app::tray::Toggle;
     use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
@@ -400,12 +402,99 @@ mod app {
         w.window().set_position(slint::PhysicalPosition::new(left + (right - left - pw) / 2, bottom - ph - margin));
     }
 
+    /// A key row as `ui.rs` draws it.
+    fn key_row(r: providers::Row) -> KeyRowData {
+        KeyRowData {
+            shown: r.shown,
+            label: r.label.into(),
+            env: r.env.into(),
+            saved: r.saved,
+            preview: r.preview.into(),
+            tested: r.tested,
+            status: r.status.into(),
+            can_test: r.can_test,
+            hint: r.hint.into(),
+        }
+    }
+
+    /// Settings' pickers and key rows, from what the window shows now.
+    fn sync_setting_keys(w: &SettingsWindow, keys: &dyn KeyStore, st: &Statuses) {
+        let (planner, decider, live_spec) = (w.get_provider(), w.get_decider(), w.get_live_provider());
+        w.set_planner_index(providers::index_of(providers::PLANNERS, &planner) as i32);
+        w.set_decider_index(providers::index_of(providers::DECIDERS, &decider) as i32);
+        w.set_live_index(providers::index_of(providers::LIVE, &live_spec) as i32);
+        w.set_planner_key(key_row(providers::row_for(&planner, keys, st)));
+        w.set_decider_key(key_row(providers::row_for(&decider, keys, st)));
+        let stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
+        w.set_stt_key(key_row(providers::row_for(&stt, keys, st)));
+        let mut live_row = providers::row_for(&live_spec, keys, st);
+        if live_row.shown {
+            live_row.hint = providers::LIVE_NOTE.into();
+        }
+        w.set_live_key(key_row(live_row));
+        w.set_live_note(providers::LIVE_NOTE.into());
+        let any = KEYS.get(w.get_key_index().max(0) as usize).or(KEYS.first());
+        w.set_any_key(key_row(providers::row(any, keys, st)));
+    }
+
+    /// The pickers' rows (each ends with "Custom").
+    fn fill_pickers(w: &SettingsWindow) {
+        let model =
+            |v: Vec<String>| ModelRc::new(VecModel::from(v.into_iter().map(SharedString::from).collect::<Vec<_>>()));
+        w.set_planner_names(model(providers::rows(providers::PLANNERS)));
+        w.set_decider_names(model(providers::rows(providers::DECIDERS)));
+        w.set_live_names(model(providers::rows(providers::LIVE)));
+        w.set_key_names(model(KEYS.iter().map(|k| k.label.to_string()).collect()));
+    }
+
+    /// Setup's key rows: the chosen model's and the chosen voice's.
+    fn sync_setup_keys(w: &Onboarding, f: &Flow, keys: &dyn KeyStore, st: &Statuses) {
+        w.set_model_key(key_row(providers::row(f.chosen().key(), keys, st)));
+        let voice = w.get_voice_index().clamp(0, onboarding::NO_VOICE as i32) as usize;
+        w.set_voice_key(key_row(providers::row_for(onboarding::VOICES[voice].1, keys, st)));
+        w.set_voice_note(onboarding::voice_note(voice).into());
+    }
+
+    thread_local! {
+        /// Redraw every key row (UI thread only): a Test key that ended.
+        static KEY_REDRAW: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn redraw_keys() {
+        KEY_REDRAW.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+
+    /// The key rows' status lines (the last Test key, save or removal).
+    fn statuses() -> &'static Mutex<Statuses> {
+        static S: std::sync::OnceLock<Mutex<Statuses>> = std::sync::OnceLock::new();
+        S.get_or_init(Mutex::default)
+    }
+
+    /// Test key, off the UI thread: one GET of the provider's models list.
+    /// app.log gets the provider and the outcome, never the key.
+    fn test_key(env: String, value: String, keys: Arc<dyn KeyStore>) {
+        let st = statuses();
+        lock(st).insert(env.clone(), providers::Status { text: "Testing…".into(), tested: false });
+        redraw_keys();
+        let _ = std::thread::Builder::new().name("skynet-key-test".into()).spawn(move || {
+            let v = providers::test(&env, &value, keys.as_ref(), &skynet_app::update_win::KeyProbe);
+            drop(value);
+            skynet_app::applog::line(&providers::log_line(&env, &v));
+            lock(st).insert(env, providers::Status { text: v.text, tested: v.ok });
+            let _ = slint::invoke_from_event_loop(redraw_keys);
+        });
+    }
+
     /// Onboarding as `f` stands.
-    fn sync_onboarding(w: &Onboarding, f: &Flow, keys: &dyn KeyStore, s: &Settings) {
+    fn sync_onboarding(w: &Onboarding, f: &Flow, keys: &dyn KeyStore, s: &Settings, st: &Statuses) {
         let model = |v: Vec<SharedString>| ModelRc::new(VecModel::from(v));
         w.set_points(model(disclosure::POINTS.iter().map(|p| (*p).into()).collect()));
         w.set_providers(model(onboarding::PROVIDERS.iter().map(|p| p.label.into()).collect()));
-        w.set_voices(model(onboarding::VOICES.iter().map(|v| (*v).into()).collect()));
+        w.set_voices(model(onboarding::VOICES.iter().map(|v| v.0.into()).collect()));
         w.set_talk_keys(model(onboarding::TALK_KEYS.iter().map(|k| (*k).into()).collect()));
         w.set_steps(Step::ALL.len() as i32);
         w.set_step(f.step.index() as i32);
@@ -414,7 +503,7 @@ mod app {
         w.set_primary_text(f.step.primary().into());
         w.set_can_back(f.can_go_back());
         w.set_provider_index(f.provider_index());
-        w.set_needs_key(f.chosen().env.is_some());
+        w.set_needs_key(f.chosen().env().is_some());
         w.set_demo_chosen(f.demo_chosen());
         let agents: Vec<AgentRow> = f
             .agent_cards()
@@ -432,6 +521,7 @@ mod app {
         w.set_can_skip(f.can_skip_key());
         w.set_key_note(f.key_note(keys).into());
         w.set_voice_index(f.voice as i32);
+        sync_setup_keys(w, f, keys, st);
         w.set_at_login(f.at_login);
         w.set_leave_note(
             if disclosure::needed(s.disclosure) {
@@ -513,14 +603,24 @@ mod app {
         pill.set_fraction(0.62);
         pill.window().set_size(slint::LogicalSize::new(460.0, 56.0));
         let settings = SettingsWindow::new().map_err(|e| e.to_string())?;
-        let names: Vec<SharedString> = KEYS.iter().map(|(l, _)| (*l).into()).collect();
-        settings.set_key_names(ModelRc::new(VecModel::from(names)));
+        // Fake keys, in memory only: a saved Anthropic key (masked) and the
+        // rest still to paste.
+        let shot_keys = skynet_app::secrets::MemoryStore::default();
+        shot_keys.set("ANTHROPIC_API_KEY", &format!("sk-ant-{}a1B2", "x".repeat(40)))?;
+        let mut shot_status = Statuses::default();
+        let works = providers::Status { text: "The key works: Anthropic accepted it.".into(), tested: true };
+        shot_status.insert("ANTHROPIC_API_KEY".into(), works);
+        fill_pickers(&settings);
         settings.set_provider("anthropic:claude-sonnet-5-5".into());
         settings.set_decider("local".into());
-        settings.set_key_status("Saved: Anthropic".into());
-        settings.set_key_index(2);
-        settings.set_stt("parakeet:v3".into());
+        settings.set_key_index(5);
+        settings.set_stt("groq:whisper-large-v3-turbo".into());
+        let (stt_rows, stt_i) = speech_model::stt_rows("groq:whisper-large-v3-turbo");
+        let stt_rows: Vec<SharedString> = stt_rows.into_iter().map(SharedString::from).collect();
+        settings.set_stt_names(ModelRc::new(VecModel::from(stt_rows)));
+        settings.set_stt_index(stt_i as i32);
         settings.set_live_provider(live::DEFAULT_PROVIDER.into());
+        sync_setting_keys(&settings, &shot_keys, &shot_status);
         settings.set_mic_names(model(&["System default", "Microphone (Realtek High Definition Audio)", "Headset (Jabra Evolve2 65)"]));
         settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
         settings.set_update_checked("2 hours ago".into());
@@ -638,13 +738,16 @@ mod app {
                 shot!(onboard, format!("onboarding-{}", step.index() + 1), Some((600.0, 660.0)), move |w: &Onboarding| {
                     let s = Settings::default();
                     let mut f = Flow { step, ..Flow::new(&s) };
+                    if step == onboarding::Step::Voice {
+                        f.voice = 1; // Groq: its key row shows
+                    }
                     {
                         use skynet_app::accounts::{Account, Cli};
                         f.agents = Some(vec![(Cli::Codex, Account::SignedIn), (Cli::Claude, Account::SignedIn)]);
                         f.trial.state = onboarding::TrialState::Done;
                         f.trial.planned = vec!["move 960 1050".into(), "click 960 1050".into()];
                     }
-                    sync_onboarding(w, &f, &skynet_app::secrets::MemoryStore::default(), &s);
+                    sync_onboarding(w, &f, &skynet_app::secrets::MemoryStore::default(), &s, &Statuses::default());
                 });
             }
         }
@@ -1366,8 +1469,7 @@ mod app {
         }
 
         // Settings.
-        let key_names: Vec<SharedString> = KEYS.iter().map(|(label, _)| (*label).into()).collect();
-        settings_win.set_key_names(ModelRc::new(VecModel::from(key_names)));
+        fill_pickers(&settings_win);
         // The microphone picker's rows, `(id, label)`, as last shown.
         let mic_rows: Rc<std::cell::RefCell<Vec<(String, String)>>> = Rc::default();
         // The monitors the picker listed, so Save reads the same rows.
@@ -1412,9 +1514,7 @@ mod app {
                 w.set_memory(s.memory);
                 w.set_theme_index(s.theme_index() as i32);
                 w.set_save_status("".into());
-                let saved: Vec<&str> =
-                    KEYS.iter().filter(|(_, env)| keys.get(env).ok().flatten().is_some()).map(|(l, _)| *l).collect();
-                w.set_key_status(if saved.is_empty() { "No keys saved.".into() } else { format!("Saved: {}", saved.join(", ")).into() });
+                sync_setting_keys(&w, keys.as_ref(), &lock(statuses()));
             }
         };
         {
@@ -1507,33 +1607,52 @@ mod app {
                 start(s.clone());
             });
         }
+        // The key rows: under each picker (Settings > Models and Voice), and
+        // all of them under Models. A saved or removed key restarts the brain.
         {
-            let (keys, settings, start, fill) = (keys.clone(), settings.clone(), start.clone(), fill_settings.clone());
             let sw = settings_win.as_weak();
-            settings_win.on_save_key(move |i, value| {
-                let Some((_, env)) = KEYS.get(i as usize) else { return };
-                match keys.set(env, &value) {
-                    Ok(()) => {
-                        fill();
-                        start(settings.borrow().clone()); // a new key restarts the brain
-                    }
-                    Err(e) => {
-                        if let Some(w) = sw.upgrade() {
-                            w.set_key_status(e.into());
-                        }
-                    }
+            let keys2 = keys.clone();
+            settings_win.on_keys_changed(move || {
+                if let Some(w) = sw.upgrade() {
+                    sync_setting_keys(&w, keys2.as_ref(), &lock(statuses()));
                 }
             });
-        }
-        {
-            let (keys, settings, start, fill) = (keys.clone(), settings.clone(), start.clone(), fill_settings.clone());
-            settings_win.on_delete_key(move |i| {
-                if let Some((_, env)) = KEYS.get(i as usize)
-                    && keys.delete(env).is_ok()
-                {
-                    fill();
-                    start(settings.borrow().clone());
+            let sw = settings_win.as_weak();
+            settings_win.on_planner_picked(move |i| {
+                if let Some(w) = sw.upgrade() {
+                    w.set_provider(providers::picked(providers::PLANNERS, i.max(0) as usize, &w.get_provider()).into());
                 }
+            });
+            let sw = settings_win.as_weak();
+            settings_win.on_decider_picked(move |i| {
+                if let Some(w) = sw.upgrade() {
+                    w.set_decider(providers::picked(providers::DECIDERS, i.max(0) as usize, &w.get_decider()).into());
+                }
+            });
+            let sw = settings_win.as_weak();
+            settings_win.on_live_picked(move |i| {
+                if let Some(w) = sw.upgrade() {
+                    let spec = providers::picked(providers::LIVE, i.max(0) as usize, &w.get_live_provider());
+                    w.set_live_provider(spec.into());
+                }
+            });
+            let keys2 = keys.clone();
+            settings_win.on_test_key(move |env, value| test_key(env.to_string(), value.to_string(), keys2.clone()));
+            let (keys2, settings2, start2) = (keys.clone(), settings.clone(), start.clone());
+            settings_win.on_save_key(move |env, value| {
+                let ok = providers::save(&env, &value, keys2.as_ref(), &mut lock(statuses())).is_ok();
+                if ok {
+                    start2(settings2.borrow().clone()); // a new key restarts the brain
+                }
+                redraw_keys();
+                ok
+            });
+            let (keys2, settings2, start2) = (keys.clone(), settings.clone(), start.clone());
+            settings_win.on_remove_key(move |env| {
+                if providers::remove(&env, keys2.as_ref(), &mut lock(statuses())).is_ok() {
+                    start2(settings2.borrow().clone());
+                }
+                redraw_keys();
             });
         }
 
@@ -1750,7 +1869,7 @@ mod app {
                 w.set_error("".into());
                 w.set_confirm_leave(false);
                 detect_agents(&w, &found);
-                sync_onboarding(&w, &flow.borrow(), keys.as_ref(), &s);
+                sync_onboarding(&w, &flow.borrow(), keys.as_ref(), &s, &lock(statuses()));
                 let dark = dark_now(&s);
                 w.global::<Theme>().set_dark(dark);
                 let shown = w.window().is_visible();
@@ -1762,9 +1881,42 @@ mod app {
                 system::to_front("Set up SkyNet");
             })
         };
+        {
+            let (sw, ow, flow2, keys2) = (settings_win.as_weak(), onboard.as_weak(), flow.clone(), keys.clone());
+            KEY_REDRAW.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    let st = lock(statuses()).clone();
+                    if let Some(w) = sw.upgrade() {
+                        sync_setting_keys(&w, keys2.as_ref(), &st);
+                    }
+                    if let (Some(w), Ok(f)) = (ow.upgrade(), flow2.try_borrow()) {
+                        sync_setup_keys(&w, &f, keys2.as_ref(), &st);
+                    }
+                }))
+            });
+            let (ow, flow2, keys2) = (onboard.as_weak(), flow.clone(), keys.clone());
+            onboard.on_voice_changed(move |_| {
+                if let (Some(w), Ok(f)) = (ow.upgrade(), flow2.try_borrow()) {
+                    sync_setup_keys(&w, &f, keys2.as_ref(), &lock(statuses()));
+                }
+            });
+            let keys2 = keys.clone();
+            onboard.on_test_key(move |env, value| test_key(env.to_string(), value.to_string(), keys2.clone()));
+            let keys2 = keys.clone();
+            onboard.on_save_key(move |env, value| {
+                let ok = providers::save(&env, &value, keys2.as_ref(), &mut lock(statuses())).is_ok();
+                redraw_keys();
+                ok
+            });
+            let keys2 = keys.clone();
+            onboard.on_remove_key(move |env| {
+                let _ = providers::remove(&env, keys2.as_ref(), &mut lock(statuses()));
+                redraw_keys();
+            });
+        }
         // The UI's choices into the flow, before any move.
         fn read_back(w: &Onboarding, f: &mut Flow) {
-            f.voice = w.get_voice_index().clamp(0, 1) as usize;
+            f.voice = w.get_voice_index().clamp(0, onboarding::NO_VOICE as i32) as usize;
             f.at_login = w.get_at_login();
         }
         {
@@ -1807,7 +1959,7 @@ mod app {
                         w.set_error(e.into());
                     }
                 }
-                sync_onboarding(&w, &f, keys.as_ref(), &s);
+                sync_onboarding(&w, &f, keys.as_ref(), &s, &lock(statuses()));
             });
         }
         {
@@ -1818,7 +1970,7 @@ mod app {
                 read_back(&w, &mut f);
                 f.back();
                 w.set_error("".into());
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1829,7 +1981,7 @@ mod app {
                 f.skip_key();
                 w.set_key_value("".into());
                 w.set_error("".into());
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1840,7 +1992,7 @@ mod app {
                 f.pick_provider(i.max(0) as usize);
                 w.set_key_value("".into());
                 w.set_error("".into());
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1873,7 +2025,7 @@ mod app {
                 let Some(r) = found.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
                 let mut f = flow.borrow_mut();
                 f.agents = Some(r);
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1884,7 +2036,7 @@ mod app {
                 let mut f = flow.borrow_mut();
                 f.agents = None;
                 detect_agents(&w, &found);
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1897,7 +2049,7 @@ mod app {
                 }
                 w.set_key_value("".into());
                 w.set_error("".into());
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         {
@@ -1908,7 +2060,7 @@ mod app {
                 f.use_demo();
                 w.set_key_value("".into());
                 w.set_error("".into());
-                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow());
+                sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });
         }
         // Try it: save the choices, then one dry-run task through the session
