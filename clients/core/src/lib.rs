@@ -14,6 +14,7 @@ pub mod fakes;
 pub mod frame_gate;
 pub mod lines;
 pub mod media;
+pub mod open;
 pub mod plan;
 pub mod privacy;
 pub use skynet_protocol as protocol;

@@ -640,6 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn window_control_combos_in_drive() {
+        // Minimize, maximize and close the front window without new verbs:
+        // press win+down, win+up and alt+f4 (the gate asks before alt+f4).
+        use skynet_client_core::plan::{Mapping, plan};
+        let map = Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
+        let keys = |line: &str| {
+            let events = plan(&skynet_client_core::lines::parse(line).unwrap(), &map).unwrap();
+            records(&events, [0, 0, 1920, 1080])
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::Key { vk, flags, .. } => Some((vk, flags & KEYEVENTF_KEYUP != 0)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys("press win+down"), [(0x5B, false), (0x28, false), (0x28, true), (0x5B, true)]);
+        assert_eq!(keys("press win+up"), [(0x5B, false), (0x26, false), (0x26, true), (0x5B, true)]);
+        assert_eq!(keys("press alt+f4"), [(0xA4, false), (0x73, false), (0x73, true), (0xA4, true)]);
+    }
+
+    #[test]
     fn records_for_a_click_a_combo_text_and_scroll() {
         let screen = [0, 0, 1920, 1080];
         let ev = |e| vec![e];

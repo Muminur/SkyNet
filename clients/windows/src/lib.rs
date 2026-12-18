@@ -27,6 +27,7 @@ pub mod background;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod launch;
 pub mod monitors;
 pub mod overlay_geom;
 pub mod playout;

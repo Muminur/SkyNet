@@ -331,6 +331,38 @@ mod tests {
     }
 
     #[test]
+    fn title_bar_buttons_are_in_the_element_table() {
+        // UIA's control view puts a TitleBar (50037) under a classic window
+        // with Minimize, Maximize and Close buttons: Background minimizes,
+        // maximizes or closes the target with press #N on them.
+        let me = TargetBinding { pid: 10, start_time: 99 };
+        let el = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        let mut bar = el(50037, "", [0, 0, 400, 30]);
+        bar.children = vec![
+            el(control::BUTTON, "Minimize", [300, 0, 30, 30]),
+            el(control::BUTTON, "Maximize", [330, 0, 30, 30]),
+            el(control::BUTTON, "Close", [360, 0, 40, 30]),
+        ];
+        let mut window = el(control::WINDOW, "Untitled - Notepad", [0, 0, 400, 300]);
+        window.children = vec![bar, el(control::DOCUMENT, "Text Editor", [0, 30, 400, 270])];
+        let (table, _) = element_table(&[to_ax(&window, &|_| Some(99))], me, [400, 300]);
+        let buttons: Vec<_> = table
+            .iter()
+            .filter(|e| e.role == "button")
+            .map(|e| e.title.clone().unwrap())
+            .collect();
+        assert_eq!(buttons, ["Minimize", "Maximize", "Close"]);
+        assert_eq!(role(50037), "group", "the bar itself is not listed");
+    }
+
+    #[test]
     fn rects_map_into_the_frame() {
         // A 2560-wide region shown in a 1280-wide frame, offset by its origin.
         assert_eq!(

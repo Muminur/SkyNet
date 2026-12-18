@@ -2,6 +2,7 @@
 //! implements them for tests on any OS.
 
 use crate::displays::Monitor;
+use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -102,10 +103,36 @@ pub trait Input {
     }
 }
 
+/// `open "name"`: what is on this computer, and opening it. The decisions
+/// (which name means what, what a session may open) are in [`crate::open`].
+pub trait Launcher {
+    /// Top-level windows the user can see (minimized included), topmost
+    /// first, never this client's own.
+    fn windows(&self) -> Vec<AppWindow>;
+    /// Start menu shortcuts: the user's own first, then everyone's.
+    fn shortcuts(&self) -> Vec<Shortcut>;
+    /// Store and packaged apps (shell:AppsFolder).
+    fn packaged(&self) -> Vec<PackagedApp>;
+    /// `name.exe` in a PATH folder (never a script).
+    fn on_path(&self, name: &str) -> Option<String>;
+    fn known_folder(&self, folder: KnownFolder) -> Option<String>;
+    fn is_dir(&self, path: &str) -> bool;
+    /// The executable of process `pid` when it is a registered web browser.
+    fn browser(&self, pid: u32) -> Option<String>;
+    /// Restore a minimized window; with `foreground`, bring it to the front.
+    /// Returns whether it is in front now.
+    fn bring(&mut self, window: &AppWindow, foreground: bool) -> Result<bool, String>;
+    /// Launch an app, open a folder or a link; without `foreground`, it
+    /// starts without taking focus. Returns the new process, when known.
+    fn launch(&mut self, target: &OpenTarget, foreground: bool) -> Result<Option<u32>, String>;
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    /// `open`; None: the client cannot open apps (it says so).
+    pub launcher: Option<Box<dyn Launcher>>,
 }
