@@ -908,6 +908,13 @@ mod app {
     }
 
     pub fn run() -> Result<(), String> {
+        // A panic anywhere leaves its message and place in app.log: the app
+        // has no console, so it would otherwise vanish without a word.
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            skynet_app::applog::line(&format!("panic: {info}"));
+            default(info);
+        }));
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == login::REMOVE_FLAG) {
             // The uninstaller: no window, no brain, no settings read.
