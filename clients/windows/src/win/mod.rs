@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod desktop;
 pub mod input;
 pub mod jpeg;
+pub mod launch;
 pub mod monitor;
 pub mod overlay;
 pub mod probe;
@@ -48,5 +49,6 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
+        launcher: Some(Box::new(launch::WinLauncher)),
     })
 }

@@ -2271,6 +2271,17 @@ const INSTANT_ERRORS: &[(&str, &str)] = &[
     ("guide_mode", "Guide mode never acts; switch to Background or Drive to run it"),
 ];
 
+/// Why an instant command did not run, in the user's words. A client that
+/// says why it refused an app (`off_target_app: Background acts only in
+/// Notepad. ...`) is shown as it said it; other codes get their fixed words.
+fn instant_reason(why: &str) -> String {
+    let (code, detail) = why.split_once(':').map_or((why, ""), |(c, d)| (c, d.trim()));
+    if code == "off_target_app" && !detail.is_empty() {
+        return detail.to_string();
+    }
+    INSTANT_ERRORS.iter().find(|(c, _)| *c == code).map_or(why.to_string(), |(_, m)| m.to_string())
+}
+
 /// The job of an instant command (`Session.run_instant`).
 pub fn run_instant(
     s: Arc<Session>,
@@ -2335,8 +2346,7 @@ pub fn run_instant(
                 Some(_) => "blocked by the safety gate".into(),
                 None => "stopped".into(),
             };
-            let code = why.split(':').next().unwrap_or_default();
-            let why = INSTANT_ERRORS.iter().find(|(c, _)| *c == code).map_or(why.clone(), |(_, m)| m.to_string());
+            let why = instant_reason(&why);
             let short: String = title.chars().take(80).collect();
             let message: String = format!("“{short}” did not run: {why}").chars().take(300).collect();
             s.error("instant", &message);
@@ -2392,5 +2402,17 @@ mod tests {
         assert_eq!(failure_note(&r, "m"), "Not verified: did it");
         assert_eq!(recoverable("off_target_app: x", "background").is_some(), true);
         assert_eq!(recoverable("off_target_app", "drive"), None);
+    }
+
+    #[test]
+    fn instant_refusals_keep_the_clients_reason() {
+        assert_eq!(
+            instant_reason("off_target_app: Background acts only in Notepad. Pick Claude as the app, or use Drive."),
+            "Background acts only in Notepad. Pick Claude as the app, or use Drive."
+        );
+        assert_eq!(instant_reason("off_target_app"), "this session only acts in its target app");
+        assert_eq!(instant_reason("open_not_found"), "no app or folder by that name");
+        assert_eq!(instant_reason("open_invalid_url: x"), "check the link or mail address");
+        assert_eq!(instant_reason("open_failed: boom"), "open_failed: boom");
     }
 }

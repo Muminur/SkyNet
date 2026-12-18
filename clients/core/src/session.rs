@@ -894,20 +894,60 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
+    /// `open "name"`: no input events (`crate::open` decides what the name
+    /// means). As on macOS: Dry-run resolves and reports only; Background
+    /// opens without taking focus (a minimized window is restored behind the
+    /// user's); Drive brings the app to the front and names it in
+    /// `opened_app`. A session with a target app opens only that app, and
+    /// says why otherwise.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
+        let mode = self.cfg.mode;
+        let target = match &self.cfg.scope {
+            CaptureScope::Private { name, binding, .. } => Some((name.clone(), binding.pid)),
+            CaptureScope::FullScreen { .. } => None,
+        };
+        let Some(launcher) = self.b.launcher.as_mut() else {
+            let app = |s: &str| crate::open::app_key(s);
+            if let Some((t, _)) = &target
+                && app(name) != app(t)
+            {
+                return Err(crate::open::off_target(mode, t, name, "app"));
+            }
+            if mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            }
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        };
+        let mut found = crate::open::resolve(name, launcher.as_ref(), target.as_ref().map(|t| t.1))?;
+        if let Some((t, pid)) = &target {
+            let l = &*launcher;
+            crate::open::check_target(&mut found, name, crate::open::Target { name: t, pid: *pid }, mode, || {
+                l.browser(*pid)
+            })?;
+        }
+        let kind = found.kind();
+        if mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": [found.plan()], "open": kind, "found": found.source() }));
+        }
+        let foreground = mode == Mode::Drive;
+        let (launched, front) = match &found {
+            crate::open::OpenTarget::Window(w) => (false, launcher.bring(w, foreground)?),
+            other => {
+                launcher.launch(other, foreground)?;
+                (true, foreground)
+            }
+        };
+        let mut observed = json!({ "via": "workspace", "open": kind, "found": found.source(), "launched": launched });
+        if !launched {
+            observed["activated"] = json!(front);
+        }
+        if mode == Mode::Drive
+            && let Some(app) = found.app_name()
         {
-            return Err("off_target_app".into());
+            observed["opened_app"] = json!(app);
         }
-        if self.cfg.mode == Mode::DryRun {
-            return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
-        }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        self.log.push(format!("open {kind}: {}", found.plan()));
+        Ok(observed)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use skynet_client_core::backend::AxAction;
 use skynet_client_core::fakes::{self, FakeHandles};
 use skynet_client_core::media;
+use skynet_client_core::open::{AppWindow, Shortcut};
 use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use skynet_client_core::protocol::*;
 use skynet_client_core::safety::{ConfirmPolicy, Decision, EVENT_TAG, UserEvent, UserEventKind};
@@ -808,21 +809,87 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     assert!(h.held.borrow().is_empty());
 }
 
+fn open(name: &str, mode: Mode) -> Value {
+    json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode.as_str()}])
+}
+
+fn app_window(pid: u32, exe: &str, title: &str, minimized: bool) -> AppWindow {
+    AppWindow {
+        hwnd: pid as isize,
+        pid,
+        exe: exe.into(),
+        description: Some(title.into()),
+        title: title.into(),
+        minimized,
+    }
+}
+
 #[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
-    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
-    let (mut c, mut brain, _) = session(Mode::DryRun, false);
-    let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
-    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    h.launcher.borrow_mut().windows.push(app_window(77, "claude", "Claude", true));
+    let r = command(&mut brain, &mut c, open("Claude", Mode::DryRun));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "dry-run", "planned": ["restore and bring forward Claude"], "open": "app", "found": "running"})
+    );
+    let r = command(&mut brain, &mut c, open("Nowhere", Mode::DryRun));
+    assert_eq!(r[0]["error"], json!("open_not_found"));
+    assert!(h.launcher.borrow().brought.is_empty() && h.launcher.borrow().launched.is_empty());
+
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    let r = command(&mut brain, &mut c, open("Notepad", "background"));
-    assert_eq!(r[0]["error"], json!("off_target_app"));
-    let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    h.launcher.borrow_mut().windows.push(app_window(77, "claude", "Claude", false));
+    let r = command(&mut brain, &mut c, open("Claude", Mode::Background));
     assert_eq!(
         r[0]["error"],
-        json!("bad_command: this client cannot open apps or folders yet")
+        json!("off_target_app: Background acts only in FixtureApp. Pick Claude as the app, or use Drive.")
     );
+    assert!(h.launcher.borrow().brought.is_empty());
     assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn background_restores_its_own_app_without_taking_focus() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.launcher.borrow_mut().windows.push(app_window(APP.pid, "FixtureApp", "Fixture", true));
+    let r = command(&mut brain, &mut c, open("fixtureapp.exe", Mode::Background));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "workspace", "open": "app", "found": "running", "launched": false, "activated": false})
+    );
+    let l = h.launcher.borrow();
+    assert_eq!(l.brought.len(), 1);
+    assert_eq!((l.brought[0].0.pid, l.brought[0].1), (APP.pid, false), "never brought to the front");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn drive_brings_a_running_app_forward_or_launches_it() {
+    let (mut c, mut brain, h) = drive_session();
+    h.launcher.borrow_mut().windows.push(app_window(77, "claude", "Claude", true));
+    let r = command(&mut brain, &mut c, open("claude", Mode::Drive));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "workspace", "open": "app", "found": "running", "launched": false, "activated": true, "opened_app": "Claude"})
+    );
+    assert_eq!(h.launcher.borrow().brought[0].1, true);
+
+    h.launcher.borrow_mut().shortcuts.push(Shortcut { name: "Slack".into(), path: r"C:\S\Slack.lnk".into() });
+    let r = command(&mut brain, &mut c, open("Slack", Mode::Drive));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "workspace", "open": "app", "found": "start-menu", "launched": true, "opened_app": "Slack"})
+    );
+    let r = command(&mut brain, &mut c, open("https://example.com", Mode::Drive));
+    assert_eq!(r[0]["observed"], json!({"via": "workspace", "open": "url", "found": "link", "launched": true}));
+    let launched = h.launcher.borrow().launched.clone();
+    assert_eq!(launched.len(), 2);
+    assert!(launched.iter().all(|(_, front)| *front));
+
+    h.launcher.borrow_mut().fail = Some("open_failed: no".into());
+    let r = command(&mut brain, &mut c, open("Slack", Mode::Drive));
+    assert_eq!(r[0]["error"], json!("open_failed: no"));
+    assert!(h.posted.borrow().is_empty(), "open posts no input");
 }
 
 #[test]

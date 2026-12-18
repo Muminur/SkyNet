@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher};
+use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -192,6 +193,91 @@ impl crate::clip::Clipboard for FakeClipboard {
     }
 }
 
+/// What a fake computer has to open, and what was asked of it.
+#[derive(Debug, Default)]
+pub struct LauncherState {
+    pub windows: Vec<AppWindow>,
+    pub shortcuts: Vec<Shortcut>,
+    pub packaged: Vec<PackagedApp>,
+    /// Executables on PATH by name ("notepad" -> its path).
+    pub path: HashMap<String, String>,
+    pub folders: HashMap<String, String>,
+    pub dirs: Vec<String>,
+    /// pid -> executable of a registered browser.
+    pub browsers: HashMap<u32, String>,
+    /// Which lists were read, in order (windows, shortcuts, packaged, path).
+    pub asked: Vec<&'static str>,
+    /// Every bring and launch, with its foreground flag.
+    pub brought: Vec<(AppWindow, bool)>,
+    pub launched: Vec<(OpenTarget, bool)>,
+    /// Bring answers this (in front); default true in the foreground.
+    pub stays_behind: bool,
+    pub fail: Option<String>,
+}
+
+/// A launcher over a scripted computer: nothing is started or brought forward.
+#[derive(Clone, Default)]
+pub struct FakeLauncher {
+    pub state: Rc<RefCell<LauncherState>>,
+}
+
+fn folder_key(f: KnownFolder) -> &'static str {
+    match f {
+        KnownFolder::Home => "home",
+        KnownFolder::Desktop => "desktop",
+        KnownFolder::Documents => "documents",
+        KnownFolder::Downloads => "downloads",
+        KnownFolder::Pictures => "pictures",
+        KnownFolder::Music => "music",
+        KnownFolder::Videos => "videos",
+        KnownFolder::Public => "public",
+    }
+}
+
+impl Launcher for FakeLauncher {
+    fn windows(&self) -> Vec<AppWindow> {
+        self.state.borrow_mut().asked.push("windows");
+        self.state.borrow().windows.clone()
+    }
+    fn shortcuts(&self) -> Vec<Shortcut> {
+        self.state.borrow_mut().asked.push("shortcuts");
+        self.state.borrow().shortcuts.clone()
+    }
+    fn packaged(&self) -> Vec<PackagedApp> {
+        self.state.borrow_mut().asked.push("packaged");
+        self.state.borrow().packaged.clone()
+    }
+    fn on_path(&self, name: &str) -> Option<String> {
+        self.state.borrow_mut().asked.push("path");
+        self.state.borrow().path.get(name).cloned()
+    }
+    fn known_folder(&self, folder: KnownFolder) -> Option<String> {
+        self.state.borrow().folders.get(folder_key(folder)).cloned()
+    }
+    fn is_dir(&self, path: &str) -> bool {
+        self.state.borrow().dirs.iter().any(|d| d.eq_ignore_ascii_case(path))
+    }
+    fn browser(&self, pid: u32) -> Option<String> {
+        self.state.borrow().browsers.get(&pid).cloned()
+    }
+    fn bring(&mut self, window: &AppWindow, foreground: bool) -> Result<bool, String> {
+        let mut s = self.state.borrow_mut();
+        if let Some(e) = s.fail.clone() {
+            return Err(e);
+        }
+        s.brought.push((window.clone(), foreground));
+        Ok(foreground && !s.stays_behind)
+    }
+    fn launch(&mut self, target: &OpenTarget, foreground: bool) -> Result<Option<u32>, String> {
+        let mut s = self.state.borrow_mut();
+        if let Some(e) = s.fail.clone() {
+            return Err(e);
+        }
+        s.launched.push((target.clone(), foreground));
+        Ok(Some(9000 + s.launched.len() as u32))
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
@@ -203,6 +289,7 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub launcher: Rc<RefCell<LauncherState>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -221,6 +308,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let launcher = FakeLauncher::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
@@ -231,6 +319,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        launcher: launcher.state.clone(),
     };
     (
         Backends {
@@ -238,6 +327,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            launcher: Some(Box::new(launcher)),
         },
         handles,
     )
