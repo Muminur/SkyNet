@@ -12,7 +12,8 @@ use crate::Settings;
 use crate::accounts::{self, Account, Cli, Route};
 use crate::disclosure;
 use crate::login::{self, RunKey};
-use crate::secrets::{KeyStore, check_key};
+use crate::providers::{self, KeyKind};
+use crate::secrets::KeyStore;
 use crate::session::Event;
 
 /// Raise it when the steps change enough to show them again.
@@ -85,60 +86,43 @@ impl Step {
     }
 }
 
-/// A model provider the model step offers.
+/// A model provider the model step offers. Its key, if any, comes from
+/// the provider table (`providers::key_for`).
 pub struct Provider {
     pub label: &'static str,
     /// The planner, `vendor:model`.
     pub planner: &'static str,
-    /// The key's environment name (one of `secrets::KEYS`), if it needs one.
-    pub env: Option<&'static str>,
-    /// How its keys start: a format check only, nothing is sent anywhere.
-    pub prefix: &'static str,
-    /// Where to get a key, plain words.
+    /// What the step says without a key (the Demo, the ChatGPT plan).
     pub hint: &'static str,
 }
 
+impl Provider {
+    /// The key it needs, if any.
+    pub fn key(&self) -> Option<&'static KeyKind> {
+        providers::key_for(self.planner)
+    }
+
+    /// The key's environment name (one of `providers::KEYS`), if it needs one.
+    pub fn env(&self) -> Option<&'static str> {
+        self.key().map(|k| k.env)
+    }
+
+    /// Where to get a key, or what it is without one.
+    pub fn hint(&self) -> &'static str {
+        self.key().map_or(self.hint, |k| k.hint)
+    }
+}
+
 pub const PROVIDERS: &[Provider] = &[
-    Provider {
-        label: "OpenRouter",
-        planner: "openrouter:google/gemini-3.1-flash-lite",
-        env: Some("OPENROUTER_API_KEY"),
-        prefix: "sk-or-",
-        hint: "One key for many models: openrouter.ai/keys",
-    },
-    Provider {
-        label: "OpenAI",
-        planner: "openai:gpt-6-luna",
-        env: Some("OPENAI_API_KEY"),
-        prefix: "sk-",
-        hint: "Get one at platform.openai.com/api-keys",
-    },
-    Provider {
-        label: "Anthropic",
-        planner: "anthropic:claude-haiku-5-5",
-        env: Some("ANTHROPIC_API_KEY"),
-        prefix: "sk-ant-",
-        hint: "Get one at console.anthropic.com/settings/keys",
-    },
-    Provider {
-        label: "Gemini",
-        planner: "gemini:gemini-3.1-flash-lite",
-        env: Some("GEMINI_API_KEY"),
-        prefix: "AIza",
-        hint: "Get one at aistudio.google.com/apikey",
-    },
-    Provider {
-        label: "DeepSeek",
-        planner: "deepseek:deepseek-flash",
-        env: Some("DEEPSEEK_API_KEY"),
-        prefix: "sk-",
-        hint: "Get one at platform.deepseek.com/api_keys",
-    },
+    Provider { label: "OpenRouter", planner: "openrouter:google/gemini-3.1-flash-lite", hint: "" },
+    Provider { label: "OpenAI", planner: "openai:gpt-6-luna", hint: "" },
+    Provider { label: "Anthropic", planner: "anthropic:claude-haiku-5-5", hint: "" },
+    Provider { label: "Gemini", planner: "gemini:gemini-3.1-flash-lite", hint: "" },
+    Provider { label: "DeepSeek", planner: "deepseek:deepseek-flash", hint: "" },
+    Provider { label: "Groq", planner: providers::GROQ_PLANNER, hint: "" },
     Provider {
         label: "Demo",
         planner: DEMO,
-        env: None,
-        prefix: "",
         hint: "Demo model, for no key yet: scripted, no network. It shows a plan and where it would act, and \
                never acts. Pick a real model to get work done.",
     },
@@ -152,8 +136,6 @@ pub const DEMO: &str = "fake:demo";
 pub const CHATGPT: Provider = Provider {
     label: "ChatGPT plan",
     planner: "chatgpt:default",
-    env: None,
-    prefix: "",
     hint: "Your ChatGPT plan through the Codex CLI signed in on this PC. No API key.",
 };
 
@@ -182,8 +164,8 @@ pub fn try_blocker(s: &Settings, keys: &dyn KeyStore) -> Option<String> {
         "openai-responses" => "openai",
         other => other,
     };
-    let p = PROVIDERS.iter().find(|p| p.env.is_some() && vendor(p.planner) == v)?;
-    let saved = p.env.is_some_and(|env| keys.get(env).ok().flatten().is_some_and(|k| !k.is_empty()));
+    let p = PROVIDERS.iter().find(|p| p.env().is_some() && vendor(p.planner) == v)?;
+    let saved = p.env().is_some_and(|env| keys.get(env).ok().flatten().is_some_and(|k| !k.is_empty()));
     (!saved).then(|| {
         format!(
             "No {} key is saved, so there is no model to plan with. Go Back and paste one, or pick the Demo \
@@ -330,21 +312,36 @@ pub struct AgentCard {
     pub selected: bool,
 }
 
-/// A pasted key, checked for its shape only (never sent anywhere to test it).
+/// A pasted key, checked for its shape only (Test key is its own button).
 /// Errors never repeat the key.
 pub fn check_format(p: &Provider, key: &str) -> Result<String, String> {
-    let k = check_key(key)?;
-    if !k.starts_with(p.prefix) {
-        return Err(format!("{} keys start with \"{}\". Check that the whole key was pasted.", p.label, p.prefix));
+    match p.key() {
+        Some(k) => providers::check_format(k, key),
+        None => crate::secrets::check_key(key),
     }
-    if k.len() < p.prefix.len() + 16 {
-        return Err("That key looks too short. Check that the whole key was pasted.".into());
-    }
-    Ok(k)
 }
 
-/// How the voice step's choices map to `Settings::stt`.
-pub const VOICES: [&str; 2] = ["On this computer (Parakeet)", "No voice"];
+/// The voice step's choices: (label, `Settings::stt`). On this computer
+/// first; the cloud ones need their key, asked for right there.
+pub const VOICES: [(&str, &str); 5] = [
+    ("On this PC", STT_LOCAL),
+    ("Groq", "groq:whisper-large-v3-turbo"),
+    ("OpenAI", "openai:gpt-4o-mini-transcribe"),
+    ("Gemini", "gemini:gemini-3.5-flash-lite"),
+    ("No voice", ""),
+];
+
+/// "No voice" on the voice step.
+pub const NO_VOICE: usize = VOICES.len() - 1;
+
+/// What the voice step says under the choice.
+pub fn voice_note(i: usize) -> &'static str {
+    match VOICES.get(i).map(|v| v.1) {
+        Some(STT_LOCAL) => "Parakeet v3 turns your voice into text on this computer. The audio is not sent anywhere.",
+        Some("") | None => "SkyNet does not listen. Turn voice on later in Settings > Voice.",
+        Some(_) => "Your voice goes to this cloud service and comes back as the request. It needs its key, below.",
+    }
+}
 
 /// What closing setup early does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,13 +378,14 @@ impl Flow {
         // The Demo is where a fresh install starts; offer a real model first.
         let provider = PROVIDERS
             .iter()
-            .position(|p| p.env.is_some() && vendor(p.planner) == have)
+            .position(|p| p.env().is_some() && vendor(p.planner) == have)
             .unwrap_or(0);
         Flow {
             step: Step::Welcome,
             provider,
             key: String::new(),
-            voice: if s.stt.trim().is_empty() && s.onboarding > 0 { 1 } else { 0 },
+            // A first run offers voice on this computer; a run again keeps the choice.
+            voice: if s.onboarding == 0 { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(0) },
             at_login: s.launch_at_login,
             skipped_key: false,
             chatgpt: is_chatgpt(&s.provider),
@@ -479,7 +477,7 @@ impl Flow {
 
     /// Is the chosen provider's key already in the store?
     pub fn key_saved(&self, keys: &dyn KeyStore) -> bool {
-        match self.chosen().env {
+        match self.chosen().env() {
             Some(env) => keys.get(env).ok().flatten().is_some_and(|v| !v.is_empty()),
             None => true,
         }
@@ -488,19 +486,19 @@ impl Flow {
     /// The line under the key field.
     pub fn key_note(&self, keys: &dyn KeyStore) -> String {
         let p = self.chosen();
-        match p.env {
-            None => p.hint.to_string(),
+        match p.env() {
+            None => p.hint().to_string(),
             Some(_) if self.key_saved(keys) => {
                 let a = if article(p.label) == "an" { "An" } else { "A" };
-                format!("{a} {} key is already saved. Paste a new one to replace it, or continue.", p.label)
+                format!("{a} {} key is already saved. Replace it, or continue.", p.label)
             }
-            Some(env) => format!("{}. Kept as SkyNet/{env} in Windows Credential Manager.", p.hint),
+            Some(env) => format!("{}. Kept as SkyNet/{env} in Windows Credential Manager.", p.hint()),
         }
     }
 
     /// Can the model step offer "Skip, I'll add it in Settings"?
     pub fn can_skip_key(&self) -> bool {
-        self.step == Step::Model && self.chosen().env.is_some()
+        self.step == Step::Model && self.chosen().env().is_some()
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -522,7 +520,7 @@ impl Flow {
             Step::Share => s.disclosure = disclosure::VERSION,
             Step::Model => {
                 let p = self.chosen();
-                if let Some(env) = p.env {
+                if let Some(env) = p.env() {
                     if !self.key.trim().is_empty() {
                         let k = check_format(p, &self.key)?;
                         keys.set(env, &k)?;
@@ -571,7 +569,7 @@ impl Flow {
         exe: &Path,
     ) -> Result<(), String> {
         s.provider = self.planner(s, keys);
-        s.stt = if self.voice == 0 { STT_LOCAL.to_string() } else { String::new() };
+        s.stt = VOICES[self.voice.min(NO_VOICE)].1.to_string();
         s.launch_at_login = self.at_login;
         s.disclosure = s.disclosure.max(disclosure::VERSION);
         s.onboarding = VERSION;
@@ -712,7 +710,7 @@ mod tests {
         assert!(check_format(by("OpenAI"), "").is_err());
         assert!(check_format(by("OpenAI"), "sk-proj abc def ghi jkl mno pqr").is_err());
         for p in PROVIDERS {
-            assert!(p.env.is_none_or(|e| KEYS.iter().any(|(_, k)| *k == e)), "{} is a Settings key", p.label);
+            assert!(p.env().is_none_or(|e| KEYS.iter().any(|k| k.env == e)), "{} is a Settings key", p.label);
         }
     }
 
@@ -747,7 +745,7 @@ mod tests {
         let (mut s, keys, run) = (Settings::default(), MemoryStore::default(), FakeRun(RefCell::new(Some("old".into()))));
         let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
         f.skip_key();
-        f.voice = 1;
+        f.voice = NO_VOICE;
         f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
         let back = Settings::load(&path).unwrap();
         assert_eq!(back.provider, "fake:demo", "no key: the Demo stays until one is added in Settings");
@@ -769,7 +767,7 @@ mod tests {
             ..Settings::default()
         };
         let f = Flow::new(&s);
-        assert_eq!((f.step, f.chosen().label, f.voice, f.at_login), (Step::Welcome, "Anthropic", 1, true));
+        assert_eq!((f.step, f.chosen().label, f.voice, f.at_login), (Step::Welcome, "Anthropic", NO_VOICE, true));
         assert_eq!(f.planner(&s, &keys), "anthropic:claude-sonnet-5-5", "the bigger model stays");
         assert!(f.key_note(&keys).starts_with("An Anthropic key is already saved."), "{}", f.key_note(&keys));
     }
@@ -848,7 +846,7 @@ mod tests {
 
         // Claude Code signed in: an Anthropic key, never the Claude plan.
         f.use_agent(Cli::Claude);
-        assert_eq!((f.chosen().label, f.chosen().env), ("Anthropic", Some("ANTHROPIC_API_KEY")));
+        assert_eq!((f.chosen().label, f.chosen().env()), ("Anthropic", Some("ANTHROPIC_API_KEY")));
         assert!(f.agent_cards()[1].selected);
         assert!(f.next(&mut s.clone(), &keys).is_err(), "it still needs the key");
 
@@ -942,6 +940,31 @@ mod tests {
         assert!(!t.on_event(&Event::Planned(vec!["click 5 5".into()])));
         assert!(t.on_event(&Event::Label("Paused".into())), "the task ended without a row");
         assert_eq!(t.line(), "Planned 1 step. Nothing was clicked.");
+    }
+
+    #[test]
+    fn groq_is_offered_for_the_model_and_the_voice() {
+        let path = temp("groq");
+        let (mut s, keys, run) = (Settings::default(), MemoryStore::default(), FakeRun::default());
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.pick_provider(PROVIDERS.iter().position(|p| p.label == "Groq").unwrap());
+        assert_eq!(f.chosen().env(), Some("GROQ_API_KEY"));
+        assert!(f.key_note(&keys).contains("console.groq.com") && f.key_note(&keys).contains("SkyNet/GROQ_API_KEY"));
+        f.key = "sk-not-a-groq-key-0123456789abcdef".into();
+        assert!(f.next(&mut s, &keys).unwrap_err().contains("gsk_"));
+        f.key = format!("gsk_{}", "x".repeat(52));
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(f.step, Step::Voice);
+        f.voice = VOICES.iter().position(|v| v.0 == "Groq").unwrap();
+        assert!(voice_note(f.voice).contains("key"));
+        f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.provider, providers::GROQ_PLANNER);
+        assert_eq!(back.stt, "groq:whisper-large-v3-turbo");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("gsk_"), "keys never reach the settings file");
+        assert_eq!(Flow::new(&back).voice, f.voice, "running again keeps the cloud voice");
+        assert_eq!(Flow::new(&Settings::default()).voice, 0, "a first run offers voice on this computer");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -275,6 +275,12 @@ slint::slint! {
         in property <bool> secret;
         in property <length> font-size: 13px;
         callback accepted(string);
+        // Paste the clipboard here (the key row's Paste button).
+        public function paste() {
+            input.focus();
+            input.select-all();
+            input.paste();
+        }
         forward-focus: input;
         height: 38px;
         border-radius: 8px;
@@ -413,6 +419,14 @@ slint::slint! {
         in property <[string]> items;
         in-out property <int> current;
         in property <string> label;
+        // The user picked row `i` (a click or an arrow key).
+        callback changed(int);
+        function pick(i: int) {
+            if (i >= 0 && i < root.items.length && i != root.current) {
+                root.current = i;
+                root.changed(i);
+            }
+        }
         height: 38px;
         border-radius: 8px;
         background: open.pressed ? Theme.pressed : open.has-hover ? Theme.hover : Theme.sunken;
@@ -452,11 +466,11 @@ slint::slint! {
             focus-gained(r) => { Theme.reveal(root.absolute-position.x, root.absolute-position.y, root.height); }
             key-pressed(e) => {
                 if (e.text == Key.DownArrow) {
-                    root.current = min(root.items.length - 1, root.current + 1);
+                    root.pick(min(root.items.length - 1, root.current + 1));
                     return accept;
                 }
                 if (e.text == Key.UpArrow) {
-                    root.current = max(0, root.current - 1);
+                    root.pick(max(0, root.current - 1));
                     return accept;
                 }
                 if (e.text == Key.Return || e.text == " ") {
@@ -495,7 +509,7 @@ slint::slint! {
                         background: row.pressed ? Theme.pressed : row.has-hover ? Theme.hover : i == root.current ? Theme.canopy-soft : transparent;
                         row := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.current = i; }
+                            clicked => { root.pick(i); }
                         }
                         Text {
                             x: 10px;
@@ -1302,6 +1316,141 @@ slint::slint! {
         color: Theme.ink2;
     }
 
+    // A provider's key where the provider is chosen (`providers::Row`).
+    export struct KeyRowData {
+        shown: bool,
+        label: string,
+        env: string,
+        saved: bool,
+        preview: string,
+        tested: bool,
+        status: string,
+        can-test: bool,
+        hint: string,
+    }
+
+    // A provider's key, right under its picker. No key yet: a masked field
+    // (Show to check it), Paste, Test key and Save. Saved: the field goes
+    // away; the provider, a masked preview (prefix, dots, last four), Saved ✓
+    // or Tested ✓, Replace, and Remove (asked once more, inline).
+    component KeyRow inherits Rectangle {
+        in property <KeyRowData> data;
+        // The pasted key until it is saved (setup's Continue saves it too).
+        in-out property <string> value;
+        in property <bool> hint-visible: true;
+        callback test(string, string);
+        // True when it was saved: the field empties.
+        callback save(string, string) -> bool;
+        callback remove(string);
+        property <bool> show-key;
+        property <bool> replacing;
+        property <bool> confirm-remove;
+        property <bool> entering: !root.data.saved || root.replacing;
+        function save-now() {
+            if (root.value != "" && root.save(root.data.env, root.value)) {
+                root.value = "";
+                root.replacing = false;
+                root.show-key = false;
+            }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            if !root.entering: HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text { text: root.data.label + " key"; font-size: 13px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
+                        Text {
+                            text: root.data.tested ? "Tested ✓" : "Saved ✓";
+                            font-size: 12px;
+                            font-weight: 650;
+                            color: Theme.landed-ink;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: root.data.preview;
+                        font-family: "Cascadia Mono";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                        accessible-role: text;
+                        accessible-label: "Saved " + root.data.label + " key, shown masked";
+                    }
+                }
+                if !root.confirm-remove: HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    if root.data.can-test: VerticalLayout { alignment: center; Button { text: "Test key"; clicked => { root.test(root.data.env, ""); } } }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Replace";
+                            accent-text: true;
+                            clicked => {
+                                root.value = "";
+                                root.replacing = true;
+                            }
+                        }
+                    }
+                    VerticalLayout { alignment: center; Button { text: "Remove"; danger: true; clicked => { root.confirm-remove = true; } } }
+                }
+                if root.confirm-remove: HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    Text { text: "Remove key?"; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Yes";
+                            danger: true;
+                            clicked => {
+                                root.confirm-remove = false;
+                                root.replacing = false;
+                                root.remove(root.data.env);
+                            }
+                        }
+                    }
+                    VerticalLayout { alignment: center; Button { text: "Cancel"; clicked => { root.confirm-remove = false; } } }
+                }
+            }
+            if root.entering: HorizontalLayout {
+                spacing: 6px;
+                field := Field {
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    secret: !root.show-key;
+                    text <=> root.value;
+                    placeholder: "Paste the " + root.data.label + " key";
+                    accepted => { root.save-now(); }
+                }
+                Button { text: root.show-key ? "Hide" : "Show"; height: 38px; clicked => { root.show-key = !root.show-key; } }
+                Button { text: "Paste"; height: 38px; clicked => { field.paste(); } }
+                if root.data.can-test: Button {
+                    text: "Test key";
+                    height: 38px;
+                    enabled: root.value != "";
+                    clicked => { root.test(root.data.env, root.value); }
+                }
+                Button { text: "Save"; primary: true; height: 38px; enabled: root.value != ""; clicked => { root.save-now(); } }
+                if root.replacing: Button {
+                    text: "Cancel";
+                    height: 38px;
+                    clicked => {
+                        root.value = "";
+                        root.replacing = false;
+                    }
+                }
+            }
+            if root.data.status != "": Hint { text: root.data.status; color: root.data.tested ? Theme.landed-ink : Theme.ink2; }
+            if root.hint-visible && root.data.hint != "": Hint { text: root.data.hint; color: Theme.ink3; }
+        }
+    }
+
     // Settings, as on the Mac: sections in a sidebar, each one scrolls, and
     // Save stays at the bottom. Enter saves, Esc closes without saving.
     export component SettingsWindow inherits Window {
@@ -1328,10 +1477,35 @@ slint::slint! {
         // Private mode's monitor: "Follow the app", then each monitor.
         in property <[string]> monitor-names;
         in-out property <int> monitor-index: 0;
+        // Every key the app keeps (Models > Other API keys), and the one shown.
         in property <[string]> key-names;
-        in property <string> key-status;
         in-out property <int> key-index: 0;
-        in-out property <string> key-value;
+        // The pickers: their rows (the last one "Custom") and the user's picks.
+        in property <[string]> planner-names;
+        in-out property <int> planner-index;
+        callback planner-picked(int);
+        in property <[string]> decider-names;
+        in-out property <int> decider-index;
+        callback decider-picked(int);
+        in property <[string]> live-names;
+        in-out property <int> live-index;
+        callback live-picked(int);
+        // The key rows, each under its picker (`providers::Row`).
+        in property <KeyRowData> planner-key;
+        in property <KeyRowData> decider-key;
+        in property <KeyRowData> stt-key;
+        in property <KeyRowData> live-key;
+        in property <KeyRowData> any-key;
+        in property <string> live-note;
+        // A picker or a model id changed: the rows follow.
+        callback keys-changed();
+        changed provider => { root.keys-changed(); }
+        changed decider => { root.keys-changed(); }
+        changed live-provider => { root.keys-changed(); }
+        changed key-index => { root.keys-changed(); }
+        callback test-key(string, string);
+        callback save-key(string, string) -> bool;
+        callback remove-key(string);
         // The saved speech to text (kept for a custom value), the picker's
         // rows and choice, and an on-device model's line and button.
         in-out property <string> stt;
@@ -1341,7 +1515,10 @@ slint::slint! {
         in property <string> stt-action;
         callback stt-changed(int);
         callback stt-act();
-        changed stt-index => { root.stt-changed(self.stt-index); }
+        changed stt-index => {
+            root.stt-changed(self.stt-index);
+            root.keys-changed();
+        }
         in-out property <bool> speak;
         in property <[string]> mic-names: ["System default"];
         in-out property <int> mic-index: 0;
@@ -1350,8 +1527,6 @@ slint::slint! {
         in property <string> save-status;
         callback save();
         callback close();
-        callback save-key(int, string);
-        callback delete-key(int);
         callback run-setup();
         in-out property <bool> memory: true;
         callback open-memory();
@@ -1497,56 +1672,53 @@ slint::slint! {
                                     }
                                 }
                             }
-                            // Models: the planner, the safety checker, the keys.
+                            // Models: the planner, the safety checker, each with its key; then every key.
                             if root.pane == 1: VerticalLayout {
                                 spacing: 12px;
-                                SectionTitle { text: "MODEL"; }
+                                SectionTitle { text: "PLANNER"; }
                                 Card {
                                     VerticalLayout {
                                         padding: 12px;
                                         spacing: 6px;
                                         Label { text: "Planner"; }
+                                        Picker { label: "Planner"; items: root.planner-names; current <=> root.planner-index; changed(i) => { root.planner-picked(i); } }
                                         Field { text <=> root.provider; placeholder: "vendor:model, e.g. anthropic:claude-sonnet-5-5"; }
-                                        Rectangle { height: 4px; }
-                                        Label { text: "Safety checker"; }
-                                        Field { text <=> root.decider; placeholder: "local (no key) or a model"; }
+                                        if root.planner-key.shown: KeyRow {
+                                            data: root.planner-key;
+                                            test(e, v) => { root.test-key(e, v); }
+                                            save(e, v) => { return root.save-key(e, v); }
+                                            remove(e) => { root.remove-key(e); }
+                                        }
                                     }
                                 }
-                                SectionTitle { text: "API KEYS · STORED IN WINDOWS CREDENTIAL MANAGER"; }
+                                SectionTitle { text: "SAFETY CHECKER"; }
                                 Card {
                                     VerticalLayout {
                                         padding: 12px;
-                                        spacing: 10px;
-                                        Segmented {
-                                            label: "Provider";
-                                            items: root.key-names;
-                                            current <=> root.key-index;
+                                        spacing: 6px;
+                                        Label { text: "Safety checker"; }
+                                        Picker { label: "Safety checker"; items: root.decider-names; current <=> root.decider-index; changed(i) => { root.decider-picked(i); } }
+                                        Field { text <=> root.decider; placeholder: "local (no key) or a model"; }
+                                        if root.decider-key.shown: KeyRow {
+                                            data: root.decider-key;
+                                            test(e, v) => { root.test-key(e, v); }
+                                            save(e, v) => { return root.save-key(e, v); }
+                                            remove(e) => { root.remove-key(e); }
                                         }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Field {
-                                                horizontal-stretch: 1;
-                                                secret: true;
-                                                text <=> root.key-value;
-                                                placeholder: "Paste the " + (root.key-index >= 0 && root.key-index < root.key-names.length ? root.key-names[root.key-index] + " " : "") + "key";
-                                                accepted => {
-                                                    root.save-key(root.key-index, root.key-value);
-                                                    root.key-value = "";
-                                                }
-                                            }
-                                            Button {
-                                                text: "Save key";
-                                                primary: true;
-                                                height: 38px;
-                                                enabled: root.key-value != "";
-                                                clicked => {
-                                                    root.save-key(root.key-index, root.key-value);
-                                                    root.key-value = "";
-                                                }
-                                            }
-                                            Button { text: "Remove"; danger: true; height: 38px; clicked => { root.delete-key(root.key-index); } }
+                                    }
+                                }
+                                SectionTitle { text: "ALL API KEYS · STORED IN WINDOWS CREDENTIAL MANAGER"; }
+                                Card {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Picker { label: "Provider"; items: root.key-names; current <=> root.key-index; }
+                                        KeyRow {
+                                            data: root.any-key;
+                                            test(e, v) => { root.test-key(e, v); }
+                                            save(e, v) => { return root.save-key(e, v); }
+                                            remove(e) => { root.remove-key(e); }
                                         }
-                                        Hint { text: root.key-status; }
                                     }
                                 }
                             }
@@ -1569,8 +1741,14 @@ slint::slint! {
                                         Hint {
                                             text: root.stt-index == 5 ? "None: voice is off and Ctrl+Space does not listen."
                                                 : root.stt-index < 2 ? "Your voice stays on this computer; the text of what you say still goes to your model. Live mode streams your voice to its own model."
-                                                : root.stt-index < 5 ? "Your voice goes to this cloud service (its key in Models) and comes back as the request."
+                                                : root.stt-index < 5 ? "Your voice goes to this cloud service with its key, below, and comes back as the request."
                                                 : "Turns what you say into the request.";
+                                        }
+                                        if root.stt-key.shown: KeyRow {
+                                            data: root.stt-key;
+                                            test(e, v) => { root.test-key(e, v); }
+                                            save(e, v) => { return root.save-key(e, v); }
+                                            remove(e) => { root.remove-key(e); }
                                         }
                                         if root.stt-status != "" || root.stt-action != "": HorizontalLayout {
                                             spacing: 8px;
@@ -1599,10 +1777,18 @@ slint::slint! {
                                         padding: 12px;
                                         spacing: 6px;
                                         Label { text: "Live model"; }
+                                        Picker { label: "Live model"; items: root.live-names; current <=> root.live-index; changed(i) => { root.live-picked(i); } }
                                         Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
                                         Hint {
-                                            text: "Live streams your voice and the screen to this model (its key in Models) and answers in its own voice when Speak replies is on. Gemini Live, OpenAI Realtime, or fake:fixture to try it offline.";
+                                            text: "Live streams your voice and the screen to this model and answers in its own voice when Speak replies is on. Gemini Live, OpenAI Realtime, or the offline try-out.";
                                         }
+                                        if root.live-key.shown: KeyRow {
+                                            data: root.live-key;
+                                            test(e, v) => { root.test-key(e, v); }
+                                            save(e, v) => { return root.save-key(e, v); }
+                                            remove(e) => { root.remove-key(e); }
+                                        }
+                                        if !root.live-key.shown: Hint { text: root.live-note; }
                                     }
                                 }
                             }
@@ -1782,6 +1968,15 @@ slint::slint! {
         in property <string> key-note;
         in property <[string]> voices;
         in-out property <int> voice-index;
+        in property <string> voice-note;
+        // The model's key and the voice's key, as rows (`providers::Row`).
+        in property <KeyRowData> model-key;
+        in property <KeyRowData> voice-key;
+        callback voice-changed(int);
+        changed voice-index => { root.voice-changed(self.voice-index); }
+        callback test-key(string, string);
+        callback save-key(string, string) -> bool;
+        callback remove-key(string);
         in property <[string]> talk-keys: ["Ctrl", "Space"];
         in-out property <bool> at-login;
         in property <string> error;
@@ -1970,15 +2165,17 @@ slint::slint! {
                                 current <=> root.provider-index;
                                 changed(i) => { root.provider-picked(i); }
                             }
-                            if root.needs-key: Field {
-                                secret: true;
-                                text <=> root.key-value;
-                                placeholder: "Paste the API key";
-                                accepted => { root.next(); }
+                            if root.model-key.shown: KeyRow {
+                                data: root.model-key;
+                                value <=> root.key-value;
+                                hint-visible: false;
+                                test(e, v) => { root.test-key(e, v); }
+                                save(e, v) => { return root.save-key(e, v); }
+                                remove(e) => { root.remove-key(e); }
                             }
                             Hint { text: root.key-note; }
                             Text {
-                                text: "Only the format is checked here. Nothing is sent until you ask SkyNet something.";
+                                text: "Test key asks the provider for its list of models, once. Nothing else is sent until you ask SkyNet something.";
                                 font-size: 12px;
                                 color: Theme.ink3;
                                 wrap: word-wrap;
@@ -2012,10 +2209,12 @@ slint::slint! {
                                 items: root.voices;
                                 current <=> root.voice-index;
                             }
-                            Hint {
-                                text: root.voice-index == 0
-                                    ? "Parakeet v3 turns your voice into text on this computer. The audio is not sent anywhere."
-                                    : "SkyNet does not listen. Turn voice on later in Settings > Voice.";
+                            Hint { text: root.voice-note; }
+                            if root.voice-key.shown: KeyRow {
+                                data: root.voice-key;
+                                test(e, v) => { root.test-key(e, v); }
+                                save(e, v) => { return root.save-key(e, v); }
+                                remove(e) => { root.remove-key(e); }
                             }
                         }
                         // 5. Launch at login, then Try it.

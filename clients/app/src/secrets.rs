@@ -5,14 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// The keys Settings offers: (label, the brain's environment variable).
-pub const KEYS: &[(&str, &str)] = &[
-    ("OpenRouter", "OPENROUTER_API_KEY"),
-    ("OpenAI", "OPENAI_API_KEY"),
-    ("Anthropic", "ANTHROPIC_API_KEY"),
-    ("Gemini", "GEMINI_API_KEY"),
-    ("DeepSeek", "DEEPSEEK_API_KEY"),
-];
+/// The keys the app keeps: `providers::KEYS` (label, env name and more).
+pub use crate::providers::KEYS;
 
 pub fn target(env: &str) -> String {
     format!("SkyNet/{env}")
@@ -26,9 +20,9 @@ pub trait KeyStore: Send + Sync {
     /// Every saved key as (env name, value), for the brain's environment.
     fn env(&self) -> Result<Vec<(String, String)>, String> {
         let mut out = vec![];
-        for (_, env) in KEYS {
-            if let Some(v) = self.get(env)?.filter(|v| !v.is_empty()) {
-                out.push((env.to_string(), v));
+        for k in KEYS {
+            if let Some(v) = self.get(k.env)?.filter(|v| !v.is_empty()) {
+                out.push((k.env.to_string(), v));
             }
         }
         Ok(out)

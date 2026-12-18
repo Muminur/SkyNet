@@ -1,7 +1,8 @@
 //! The real parts of built-in updates (`update.rs` decides everything):
 //! HTTPS with WinHTTP (Windows' own TLS and proxy settings, redirects not
 //! followed so `update::open` checks each one), SHA-256 with CNG, starting
-//! msiexec, and the Settings > Updates card.
+//! msiexec, and the Settings > Updates card. The key rows' Test key uses the
+//! same HTTPS ([`KeyProbe`]).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -95,73 +96,107 @@ impl Read for Body {
 
 impl Http for WinHttp {
     fn get(&self, url: &str, accept: &str) -> Result<Answer, NetError> {
-        let t = split_url(url).ok_or(NetError::Unreachable)?;
-        // SAFETY: plain WinHTTP calls; every handle is closed by `Handle`, and
-        // the buffers passed live across each call.
-        unsafe {
-            let session = Handle(WinHttpOpen(
-                &HSTRING::from(update::USER_AGENT),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            ));
-            if session.0.is_null() {
-                return Err(last_error());
-            }
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000).map_err(|e| win_error(&e))?;
-            let port = t.port.unwrap_or(INTERNET_DEFAULT_HTTPS_PORT);
-            let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(t.host.as_str()), port, 0));
-            if connect.0.is_null() {
-                return Err(last_error());
-            }
-            let request = Handle(WinHttpOpenRequest(
-                connect.0,
-                &HSTRING::from("GET"),
-                &HSTRING::from(t.path.as_str()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            ));
-            if request.0.is_null() {
-                return Err(last_error());
-            }
-            let off = (WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS).to_ne_bytes();
-            WinHttpSetOption(Some(request.0.cast_const()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off[..]))
-                .map_err(|e| win_error(&e))?;
-            let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
-            WinHttpSendRequest(request.0, Some(&headers[..]), None, 0, 0, 0).map_err(|e| win_error(&e))?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| win_error(&e))?;
-            let mut status = 0u32;
-            let mut len = 4u32;
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&mut status as *mut u32).cast()),
-                &mut len,
-                std::ptr::null_mut(),
-            )
-            .map_err(|e| win_error(&e))?;
-            let mut buf = vec![0u16; 4096];
-            let mut bytes = (buf.len() * 2) as u32;
-            let location = WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_LOCATION,
-                PCWSTR::null(),
-                Some(buf.as_mut_ptr().cast()),
-                &mut bytes,
-                std::ptr::null_mut(),
-            )
-            .ok()
-            .map(|_| String::from_utf16_lossy(&buf[..(bytes as usize / 2).min(buf.len())]));
-            Ok(Answer {
-                status: status as u16,
-                location,
-                body: Box::new(Body { request, _connect: connect, _session: session }),
-            })
+        let mut headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
+        send(url, &mut headers, 10_000)
+    }
+}
+
+/// Test key's GET: the provider's models list with the key in its header, an
+/// 8 s timeout, only the status read. The wide header buffer WinHTTP gets is
+/// wiped after the call, and nothing here is logged.
+pub struct KeyProbe;
+
+impl crate::providers::Probe for KeyProbe {
+    fn status(&self, url: &str, headers: &[(&'static str, String)]) -> Result<u16, crate::providers::NetFail> {
+        use crate::providers::NetFail;
+        let mut text = String::from("Accept: application/json\r\n");
+        for (k, v) in headers {
+            text.push_str(&format!("{k}: {v}\r\n"));
         }
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let r = send(url, &mut wide, 8_000).map(|a| a.status);
+        r.map_err(|e| match e {
+            NetError::Timeout => NetFail::Timeout,
+            NetError::Tls => NetFail::Tls,
+            NetError::Unreachable => NetFail::Unreachable,
+        })
+    }
+}
+
+/// One HTTPS GET with these request headers (`Name: value\r\n` each), wiped
+/// once sent; timeouts in milliseconds.
+fn send(url: &str, headers: &mut [u16], timeout_ms: i32) -> Result<Answer, NetError> {
+    let r = send_inner(url, headers, timeout_ms);
+    headers.iter_mut().for_each(|u| *u = 0);
+    r
+}
+
+fn send_inner(url: &str, headers: &[u16], timeout_ms: i32) -> Result<Answer, NetError> {
+    let t = split_url(url).ok_or(NetError::Unreachable)?;
+    // SAFETY: plain WinHTTP calls; every handle is closed by `Handle`, and
+    // the buffers passed live across each call.
+    unsafe {
+        let session = Handle(WinHttpOpen(
+            &HSTRING::from(update::USER_AGENT),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err(last_error());
+        }
+        WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms).map_err(|e| win_error(&e))?;
+        let port = t.port.unwrap_or(INTERNET_DEFAULT_HTTPS_PORT);
+        let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(t.host.as_str()), port, 0));
+        if connect.0.is_null() {
+            return Err(last_error());
+        }
+        let request = Handle(WinHttpOpenRequest(
+            connect.0,
+            &HSTRING::from("GET"),
+            &HSTRING::from(t.path.as_str()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if request.0.is_null() {
+            return Err(last_error());
+        }
+        let off = (WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS).to_ne_bytes();
+        WinHttpSetOption(Some(request.0.cast_const()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off[..]))
+            .map_err(|e| win_error(&e))?;
+        WinHttpSendRequest(request.0, Some(headers), None, 0, 0, 0).map_err(|e| win_error(&e))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| win_error(&e))?;
+        let mut status = 0u32;
+        let mut len = 4u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast()),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| win_error(&e))?;
+        let mut buf = vec![0u16; 4096];
+        let mut bytes = (buf.len() * 2) as u32;
+        let location = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(buf.as_mut_ptr().cast()),
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .map(|_| String::from_utf16_lossy(&buf[..(bytes as usize / 2).min(buf.len())]));
+        Ok(Answer {
+            status: status as u16,
+            location,
+            body: Box::new(Body { request, _connect: connect, _session: session }),
+        })
     }
 }
 
