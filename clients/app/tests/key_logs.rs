@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use skynet_app::providers::{self, NetFail, Probe, Statuses};
-use skynet_app::secrets::{KeyStore, MemoryStore};
+use skynet_app::secrets::MemoryStore;
 use skynet_app::{Settings, applog, brain_env, supervisor};
 
 struct FakeProbe(RefCell<Vec<Result<u16, NetFail>>>);

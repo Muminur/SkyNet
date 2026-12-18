@@ -24,12 +24,9 @@ pub fn provider(spec: &str) -> String {
 
 /// The key a Live model needs (its Credential Manager name), or None when it
 /// needs none (the offline fake).
+/// From the provider table (`providers::key_for`), as the Live key row is.
 pub fn key_for(spec: &str) -> Option<&'static str> {
-    match provider(spec).split(':').next().unwrap_or_default().to_ascii_lowercase().as_str() {
-        "gemini-live" | "gemini" => Some("GEMINI_API_KEY"),
-        "openai-realtime" | "realtime" | "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
-    }
+    crate::providers::key_for(&provider(spec)).map(|k| k.env)
 }
 
 /// Why Live cannot start with the saved keys, in plain words; None when it can.
@@ -38,9 +35,10 @@ pub fn missing_key(spec: &str, has: impl Fn(&str) -> bool) -> Option<String> {
     if has(key) {
         return None;
     }
-    let who = if key == "GEMINI_API_KEY" { "a Gemini" } else { "an OpenAI" };
+    let who = crate::providers::by_env(key).map_or("its", |k| k.label);
+    let a = crate::onboarding::article(who);
     Some(format!(
-        "Live needs {who} key (Live model {spec}). Add it in Settings > Models, or pick another Live model in Settings > Voice."
+        "Live needs {a} {who} key (Live model {spec}). Add it under the Live model in Settings > Voice, or pick          another Live model there. Anthropic keys can't run Live."
     ))
 }
 
@@ -56,7 +54,7 @@ mod key_tests {
         let only_anthropic = |k: &str| k == "ANTHROPIC_API_KEY";
         let why = missing_key("gemini-live:gemini-4-live", only_anthropic).unwrap();
         assert!(why.starts_with("Live needs a Gemini key"), "{why}");
-        assert!(why.contains("Settings > Models"));
+        assert!(why.contains("Settings > Voice") && why.contains("Anthropic keys can't run Live"), "{why}");
         assert!(missing_key("gemini-live:gemini-4-live", |k| k == "GEMINI_API_KEY").is_none());
         assert!(missing_key("fake:fixture", only_anthropic).is_none());
         assert!(missing_key("openai-realtime:x", only_anthropic).unwrap().starts_with("Live needs an OpenAI key"));
