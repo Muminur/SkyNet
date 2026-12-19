@@ -48,15 +48,37 @@ fn no_key_reaches_app_log() {
     applog::line(&format!("row: {row:?}"));
     assert_eq!(row.preview, "gsk_••••••••xxxx");
 
+    // A Gemini key in Google's newer format ("AQ."), through the same paths.
+    let gemini = format!("AQ.Ab8R{}Z9q4", "y".repeat(40));
+    let e = providers::save("OPENAI_API_KEY", &gemini, &keys, &mut st).unwrap_err();
+    applog::line(&format!("save refused: {e}"));
+    providers::save("GEMINI_API_KEY", &gemini, &keys, &mut st).unwrap();
+    for status in answers {
+        let probe = FakeProbe(RefCell::new(vec![status]));
+        for value in [gemini.as_str(), ""] {
+            let v = providers::test("GEMINI_API_KEY", value, &keys, &probe);
+            applog::line(&providers::log_line("GEMINI_API_KEY", &v));
+            applog::line(&format!("status: {}", v.text));
+        }
+    }
+    let row = providers::row_for("gemini-live:gemini-4-live", &keys, &st);
+    applog::line(&format!("row: {row:?}"));
+    assert_eq!(row.preview, "AQ.••••••••Z9q4");
+
     let env = brain_env(&Settings::default(), &keys).unwrap();
     assert!(env.contains(&("GROQ_API_KEY".into(), key.clone())), "the key reaches the brain's environment");
-    let cfg = supervisor::BrainConfig { exe: "skynet-brain.exe".into(), env, log: dir.join("brain.log") };
+    assert!(env.contains(&("GEMINI_API_KEY".into(), gemini.clone())));
+    let owner = supervisor::owner_token();
+    let cfg = supervisor::BrainConfig { exe: "skynet-brain.exe".into(), env, log: dir.join("brain.log"), owner: Some(owner.into()) };
     applog::line(&format!("starting the brain: {cfg:?}"));
+    assert!(!owner.is_empty());
 
     let log = std::fs::read_to_string(dir.join("SkyNet").join("Logs").join("app.log")).unwrap();
     assert!(log.contains("key test Groq: accepted") && log.contains("GROQ_API_KEY"), "{log}");
-    for needle in [key.as_str(), &key[key.len() - 12..], &key[4..20]] {
+    assert!(log.contains("key test Gemini: accepted"), "{log}");
+    for needle in [key.as_str(), &key[key.len() - 12..], &key[4..20], gemini.as_str(), &gemini[gemini.len() - 12..], &gemini[3..20]] {
         assert!(!log.contains(needle), "app.log holds the key");
     }
+    assert!(!log.contains(owner), "app.log holds the owner token");
     let _ = std::fs::remove_dir_all(&dir);
 }

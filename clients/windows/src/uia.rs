@@ -5,7 +5,7 @@
 
 use skynet_client_core::backend::AxAction;
 use skynet_client_core::privacy::{AxNode, TargetBinding};
-use skynet_client_core::protocol::AxElement;
+use skynet_client_core::protocol::{AxElement, SECURE_FIELD_ELEMENT};
 
 /// UIA_*ControlTypeId values.
 pub mod control {
@@ -234,6 +234,14 @@ impl UiaAct {
     }
 }
 
+/// Whether the element picked from the table is a password field now: it was
+/// when the tree was read (`cached`), or its IsPassword, read just before it
+/// is acted on (`live`), says so. A field can turn into one after the read
+/// (a show/hide toggle); what cannot be read counts as one.
+pub fn password_now(cached: bool, live: Option<bool>) -> bool {
+    cached || live.unwrap_or(true)
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -241,12 +249,16 @@ impl UiaAct {
 /// actions whose whole point is focusing are refused with a recoverable
 /// `background_focus` error the planner can work around (invoke by
 /// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely, and whether the
-/// target window incidentally activates is the app's doing, reported
-/// honestly in the issue thread for the maintainer's call.
+/// them would break background element work entirely. A known limit:
+/// UI Automation's SetValue (`type #N`) on a classic edit brings the
+/// target window to the foreground (seen in every run of the real-desktop
+/// test, e2e_background.rs), so in Background a `type #N` may take the
+/// front from the person's window.
+/// A password field is never acted on by element, confirmed or not
+/// ([`SECURE_FIELD_ELEMENT`]).
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
-        return Err("bad_command: secure text fields are never read or typed by element".into());
+        return Err(SECURE_FIELD_ELEMENT.into());
     }
     if background {
         let wants_focus = match action {
@@ -481,6 +493,24 @@ mod tests {
             ..Default::default()
         };
         assert!(plan_act(&text, &AxAction::Press, None, false).is_err());
+    }
+
+    #[test]
+    fn a_field_that_turned_into_a_password_field_after_the_read_is_one() {
+        assert!(!password_now(false, Some(false)));
+        assert!(password_now(false, Some(true)), "it became one after the tree was read");
+        assert!(password_now(true, Some(false)), "the tree said so");
+        assert!(password_now(true, Some(true)));
+        assert!(password_now(true, None));
+        assert!(password_now(false, None), "unreadable: counts as one");
+        // And what `act` does with it: typing by element is refused, nothing is read first.
+        let mut field = UiaElement {
+            control_type: control::EDIT,
+            ..Default::default()
+        };
+        field.patterns.value = true;
+        field.is_password = password_now(field.is_password, Some(true));
+        assert!(plan_act(&field, &AxAction::Insert("x".into()), None, false).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the data folder (`app-notes.json`, the same format as Python's), capped
 //! so notes cannot crowd the prompt; the gate never reads them.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,103 @@ fn check_line(line: &str) -> Result<String, String> {
         return Err(format!("a note is at most {MAX_CHARS} characters"));
     }
     Ok(line.into())
+}
+
+/// How many times in a row the lock file may fail to open (10 ms apart) before
+/// that is the answer: it can fail for a moment while a writer is removing it.
+const OPEN_TRIES: u32 = 100;
+
+/// Open the lock file, creating it. On Windows nobody may delete it while it
+/// is open (it is shared for reading and writing only), so it can only be
+/// removed by a writer that has it to itself: a writer waiting on a file
+/// never finds it gone.
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true).truncate(false).read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        o.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    o.open(path)
+}
+
+/// Whether `file`, locked, is still the file at `path`. On Unix a writer that
+/// finished while this one waited has removed it, and the lock on it means
+/// nothing: whoever comes next creates another. (Windows never lets a file be
+/// removed while it is open here, so it always is.)
+#[cfg(unix)]
+fn is_current(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_current(_file: &File, _path: &Path) -> bool {
+    true
+}
+
+/// The lock file, locked: waits up to ten seconds for the writer that has it.
+/// The file stays open while waiting, which is what keeps a writer that
+/// finishes from removing it on Windows.
+fn take_lock(path: &Path) -> Result<File, String> {
+    let end = Instant::now() + LOCK_WAIT;
+    let mut failed_opens = 0;
+    let mut file: Option<File> = None;
+    loop {
+        match &file {
+            None => match open_lock(path) {
+                Ok(f) => {
+                    file = Some(f);
+                    failed_opens = 0;
+                    // Ask for the lock at once: it is free more often than not.
+                    continue;
+                }
+                Err(e) => {
+                    failed_opens += 1;
+                    if failed_opens >= OPEN_TRIES {
+                        return Err(e.to_string());
+                    }
+                }
+            },
+            Some(f) if f.try_lock().is_ok() => {
+                if is_current(f, path) {
+                    return Ok(file.take().expect("the file just locked"));
+                }
+                // Removed by the writer that had it: start again with the file there now.
+                file = None;
+                continue;
+            }
+            Some(_) => {}
+        }
+        if Instant::now() >= end {
+            return Err("another program kept the per-app notes locked; try again".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Let go of the lock and remove its file. When another writer has the file
+/// open already (Windows refuses to remove it then) that writer removes it
+/// once it is done.
+fn release_lock(lock: File, path: &Path) {
+    #[cfg(unix)]
+    {
+        // Removed while still locked: a writer waiting on this very file finds
+        // another one, or none, at the path once it has the lock, and starts over.
+        let _ = std::fs::remove_file(path);
+        drop(lock);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub type Notes = Vec<(String, Vec<String>)>;
@@ -119,25 +216,16 @@ impl AppNotes {
     }
 
     /// One writer at a time: a lock file next to the notes, held for the
-    /// whole read-modify-write (waits up to ten seconds).
+    /// whole read-modify-write (waits up to ten seconds) and removed again
+    /// when the lock is let go.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.path.with_file_name(format!("{FILE_NAME}.lock")))
-            .map_err(|e| e.to_string())?;
-        let end = Instant::now() + LOCK_WAIT;
-        while lock.try_lock().is_err() {
-            if Instant::now() >= end {
-                return Err("another program kept the per-app notes locked; try again".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        f()
+        let path = self.path.with_file_name(format!("{FILE_NAME}.lock"));
+        let lock = take_lock(&path)?;
+        let out = f();
+        release_lock(lock, &path);
+        out
     }
 
     /// Replace the file atomically (version first, as Python writes it).

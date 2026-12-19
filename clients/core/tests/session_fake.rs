@@ -248,6 +248,9 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     assert_eq!(r[4]["observed"]["via"], json!("pid-events"));
     assert_eq!(h.acted.borrow().len(), 2);
     assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
+    // Each element action that ran may have moved the focus: the input waits before it next
+    // tells the focus kind (as after a click or a Tab).
+    assert_eq!(*h.focus_moved.borrow(), 2, "press #1 and type #1");
 
     // The element moved: the old table no longer holds.
     h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
@@ -317,6 +320,200 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+#[test]
+fn keys_reach_a_password_field_only_on_a_line_the_user_confirmed() {
+    // The input backend sees that its keys would reach a password field. The
+    // session hands it the brain's `secure_ok` for that one line only.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    *h.focus_kind.borrow_mut() = skynet_client_core::safety::FocusKind::Password;
+    let line = |id: &str, line: &str, ok: Option<bool>| {
+        let mut l = json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
+        if let Some(ok) = ok {
+            l["secure_ok"] = json!(ok);
+        }
+        l
+    };
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            line("c1", "click 300 400", None),
+            line("c2", "type \"pw-test\"", None),
+            line("c3", "press return", Some(false)),
+            line("c4", "type \"pw-test\"", Some(true)),
+            line("c5", "type \"again\"", None),
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "clicking the field stays allowed: {}", r[0]);
+    for i in [1, 2, 4] {
+        assert_eq!(r[i]["ok"], json!(false), "{}", r[i]);
+        assert_eq!(r[i]["error"], json!(skynet_client_core::safety::SECURE_FIELD_KEYS), "{}", r[i]);
+    }
+    assert_eq!(r[3]["ok"], json!(true), "confirmed for it: {}", r[3]);
+    let typed: Vec<String> = h
+        .posted
+        .borrow()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            skynet_client_core::plan::PlannedEvent::Unicode { text } => Some(text.clone()),
+            skynet_client_core::plan::PlannedEvent::KeyDown { key } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, ["pw-test"], "only the confirmed line typed anything");
+    // An ordinary field needs nothing more.
+    *h.focus_kind.borrow_mut() = skynet_client_core::safety::FocusKind::Plain;
+    let r = command(&mut brain, &mut c, json!([line("c6", "type \"Ada\"", None)]));
+    assert_eq!(r[0]["ok"], json!(true), "{}", r[0]);
+}
+
+/// A session whose fake input can tell the focus kind (`tells`), started
+/// after the handles are set up.
+fn session_with(mode: Mode, private: bool, tells: bool, owner: Option<&str>) -> (Client<MemTransport>, Brain, FakeHandles, Value) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(private.then_some(APP));
+    *handles.tells_focus_kind.borrow_mut() = tells;
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
+    cfg.owner_token = owner.map(str::to_string);
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    (c, brain, handles, create)
+}
+
+#[test]
+fn a_client_that_can_tell_the_focus_kind_offers_it_and_answers_without_reading_the_tree() {
+    use skynet_client_core::safety::FocusKind;
+    let (_c, _brain, _h, create) = session_with(Mode::Background, true, false, None);
+    assert!(!create["capabilities"].as_array().unwrap().contains(&json!(CAP_FOCUS_KIND)), "{create}");
+
+    // Full screen (Drive): the system focus, no target.
+    let (mut c, mut brain, h, create) = session_with(Mode::Drive, false, true, None);
+    assert!(create["capabilities"].as_array().unwrap().contains(&json!(CAPABILITIES[2])), "{create}");
+    *h.focus_kind.borrow_mut() = FocusKind::Password;
+    brain.say("ax.query", json!({"query_id": "q1", "focus": true}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("ax.result"),
+        json!({"query_id": "q1", "app": null, "elements": [], "focus": "password"})
+    );
+    assert_eq!(*h.focus_asked.borrow(), [(Mode::Drive, None)]);
+
+    // Private Background: inside the bound target; its tree is not read.
+    let (mut c, mut brain, h, _) = session_with(Mode::Background, true, true, None);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    h.ax_reads.borrow_mut().clear();
+    for (kind, word) in [(FocusKind::Unknown, "unknown"), (FocusKind::Plain, "plain")] {
+        *h.focus_kind.borrow_mut() = kind;
+        brain.say("ax.query", json!({"query_id": "q2", "focus": true}));
+        c.pump(T).unwrap();
+        let res = brain.expect("ax.result");
+        assert_eq!(res["focus"], json!(word), "{res}");
+        assert_eq!(res["app"], json!("FixtureApp"));
+        assert_eq!(res["elements"], json!([]));
+    }
+    assert!(h.focus_asked.borrow().iter().all(|a| *a == (Mode::Background, Some(APP))));
+    assert!(h.ax_reads.borrow().is_empty(), "the focus kind needs no element table");
+    // An ordinary query has no focus kind.
+    brain.say("ax.query", json!({"query_id": "q3"}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert!(res.get("focus").is_none(), "{res}");
+    assert_eq!(h.focus_asked.borrow().len(), 2);
+}
+
+#[test]
+fn a_line_the_floor_stops_part_way_says_how_much_of_its_text_went_out() {
+    use skynet_client_core::safety::{FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_KEYS, SECURE_FIELD_UNCHECKED};
+    let (mut c, mut brain, h, _) = session_with(Mode::Background, true, true, None);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let line = |id: &str, line: &str, ok: bool| {
+        let mut l = json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
+        if ok {
+            l["secure_ok"] = json!(true);
+        }
+        l
+    };
+    // The user name goes in; the Tab moves the focus to a password field.
+    *h.focus_after_tab.borrow_mut() = Some(FocusKind::Password);
+    let r = command(&mut brain, &mut c, json!([line("c1", "type \"user\\tpassword\"", false)]));
+    assert_eq!(r[0]["ok"], json!(false), "{}", r[0]);
+    assert_eq!(r[0]["error"], json!(SECURE_FIELD_KEYS));
+    assert_eq!(r[0]["observed"], json!({"typed": 5}), "\"user\" and the Tab went out");
+    assert!(!r[0].to_string().contains("password"), "the text is never echoed: {}", r[0]);
+    let posted: Vec<String> = h
+        .posted
+        .borrow()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            skynet_client_core::plan::PlannedEvent::Unicode { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(posted, ["user\t"]);
+    // The Tab went out: the password field has the focus now, so the rest,
+    // confirmed, goes there (as the brain sends it after a yes).
+    assert_eq!(*h.focus_kind.borrow(), FocusKind::Password, "the Tab moved the focus");
+    let r = command(&mut brain, &mut c, json!([line("c1b", "type \"password\"", true)]));
+    assert_eq!(r[0]["ok"], json!(true), "{}", r[0]);
+    // Refused before anything went out: typed 0.
+    *h.focus_after_tab.borrow_mut() = None;
+    *h.focus_kind.borrow_mut() = FocusKind::Unknown;
+    let r = command(&mut brain, &mut c, json!([line("c2", "type \"pw-test\"", false)]));
+    assert_eq!((r[0]["error"].clone(), r[0]["observed"].clone()), (json!(SECURE_FIELD_UNCHECKED), json!({"typed": 0})));
+    *h.focus_kind.borrow_mut() = FocusKind::Plain;
+    let r = command(&mut brain, &mut c, json!([line("c3", "type \"pw-test\"", true)]));
+    assert_eq!((r[0]["error"].clone(), r[0]["observed"].clone()), (json!(NOT_SECURE_FIELD), json!({"typed": 0})));
+    // Confirmed, at a password field: it goes; any other failure carries no count.
+    *h.focus_kind.borrow_mut() = FocusKind::Password;
+    let r = command(&mut brain, &mut c, json!([line("c4", "type \"password\"", true)]));
+    assert_eq!(r[0]["ok"], json!(true), "{}", r[0]);
+    *h.focus_kind.borrow_mut() = FocusKind::Plain;
+    *h.fail_after.borrow_mut() = Some(0);
+    let r = command(&mut brain, &mut c, json!([line("c5", "type \"abc\"", false)]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(r[0].get("observed").is_none_or(Value::is_null), "{}", r[0]);
+}
+
+#[test]
+fn the_owner_token_goes_in_session_create_and_nowhere_else() {
+    let token = "0123456789abcdef".repeat(4);
+    let (c, _brain, _h, create) = session_with(Mode::Drive, false, false, Some(&token));
+    assert_eq!(create["owner_token"], json!(token));
+    assert!(!format!("{:?}", c.cfg).contains(&token), "Debug never prints it");
+    let (_c, _brain, _h, create) = session_with(Mode::Drive, false, false, None);
+    assert!(create.get("owner_token").is_none(), "{create}");
+}
+
+#[test]
+fn the_local_log_keeps_no_confirm_summary() {
+    let (mut c, mut brain, _h) = session(Mode::Background, true);
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c7", "summary": "type \"hunter2\"", "countdown_s": 60, "reason": "risk 0.9"}),
+    );
+    c.pump(T).unwrap();
+    brain.expect("confirm.reply");
+    let log = c.log.join("\n");
+    assert!(!log.contains("hunter2"), "{log}");
+    assert!(log.contains("confirm false: c7 (risk 0.9)"), "{log}");
 }
 
 #[test]

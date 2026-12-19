@@ -215,6 +215,32 @@ impl History {
         self.tasks.clear();
     }
 
+    /// `secret` (a password entry's text, `session::Event::Secret`) masked
+    /// wherever a record holds it: titles, notes, step lines and errors, in
+    /// every session's records. True when anything changed.
+    pub fn scrub(&mut self, secret: &str) -> bool {
+        let secrets = [secret.to_string()];
+        let mut changed = false;
+        let mut fix = |s: &mut String| {
+            let new = crate::session::scrubbed(s, &secrets);
+            if new != *s {
+                *s = new;
+                changed = true;
+            }
+        };
+        for t in &mut self.tasks {
+            fix(&mut t.title);
+            t.notes.iter_mut().for_each(&mut fix);
+            for s in &mut t.steps {
+                fix(&mut s.line);
+                if let Some(e) = s.error.as_mut() {
+                    fix(e);
+                }
+            }
+        }
+        changed
+    }
+
     /// The file's tasks; nothing for a missing or unreadable file (a broken
     /// file is replaced on the next save, as on the Mac).
     pub fn load(path: &Path) -> History {
@@ -237,32 +263,52 @@ impl History {
 /// Plain words for a command line ("click 712 116" -> "Clicked"), as the Mac
 /// History shows them. Lines it cannot read stay as they are.
 pub fn words(line: &str) -> String {
+    describe(line, false)
+}
+
+/// `words` for an action of a task that ran in `mode`. A Dry-run clicks and
+/// types nothing, so its actions read as plans ("Would click"), not as things
+/// done. Any other mode (and a task saved before modes were kept) did them.
+pub fn words_for(line: &str, mode: &str) -> String {
+    describe(line, mode == "dry-run")
+}
+
+/// `planned`: the line was only planned, nothing was done. What SkyNet said,
+/// noted or looked at did happen either way.
+fn describe(line: &str, planned: bool) -> String {
     use skynet_client_core::lines::{Line, parse};
     let verb = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     let quoted = || {
         let rest = line.trim().split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
         rest.trim_start_matches(':').trim().trim_matches('"').to_string()
     };
+    // (what was done, what would be done)
+    let act = |did: &'static str, would: &'static str| if planned { would } else { did };
     match parse(line) {
-        Ok(Line::Type { text }) | Ok(Line::TypeElement { text, .. }) => format!("Typed \"{text}\""),
+        Ok(Line::Type { text }) | Ok(Line::TypeElement { text, .. }) => {
+            format!("{} \"{text}\"", act("Typed", "Would type"))
+        }
         Ok(Line::Click { button, count, .. }) => match (button, count) {
-            (skynet_client_core::lines::Button::Right, _) => "Right-clicked".into(),
-            (_, 2) => "Double-clicked".into(),
-            _ => "Clicked".into(),
+            (skynet_client_core::lines::Button::Right, _) => act("Right-clicked", "Would right-click").into(),
+            (_, 2) => act("Double-clicked", "Would double-click").into(),
+            _ => act("Clicked", "Would click").into(),
         },
-        Ok(Line::Double { .. }) => "Double-clicked".into(),
-        Ok(Line::Press { keys }) => format!("Pressed {}", keys.join("+")),
-        Ok(Line::PressElement { .. }) => "Pressed".into(),
-        Ok(Line::FocusElement { .. }) => "Focused".into(),
-        Ok(Line::Scroll { .. }) => "Scrolled".into(),
-        Ok(Line::Drag { .. }) => "Dragged".into(),
-        Ok(Line::Move { .. }) => "Moved".into(),
-        Ok(Line::Hold { key }) => format!("Held {key}"),
-        Ok(Line::Release { key }) => format!("Released {key}"),
-        Ok(Line::Wait { ms }) => format!("Waited {ms} ms"),
-        Ok(Line::Open { target }) => format!("Opened {target}"),
+        Ok(Line::Double { .. }) => act("Double-clicked", "Would double-click").into(),
+        Ok(Line::Press { keys }) => format!("{} {}", act("Pressed", "Would press"), keys.join("+")),
+        Ok(Line::PressElement { .. }) => act("Pressed", "Would press").into(),
+        Ok(Line::FocusElement { .. }) => act("Focused", "Would focus").into(),
+        Ok(Line::Scroll { .. }) => act("Scrolled", "Would scroll").into(),
+        Ok(Line::Drag { .. }) => act("Dragged", "Would drag").into(),
+        Ok(Line::Move { .. }) => act("Moved", "Would move").into(),
+        Ok(Line::Hold { key }) => format!("{} {key}", act("Held", "Would hold")),
+        Ok(Line::Release { key }) => format!("{} {key}", act("Released", "Would release")),
+        Ok(Line::Wait { ms }) => format!("{} {ms} ms", act("Waited", "Would wait")),
+        Ok(Line::Open { target }) => format!("{} {target}", act("Opened", "Would open")),
         _ => match verb.as_str() {
             "say" => format!("Said \"{}\"", quoted()),
+            // The end of a plan: its summary says what the plan achieves, and nothing was.
+            "done" if planned && quoted().is_empty() => "Planned".into(),
+            "done" if planned => format!("Planned: {}", quoted()),
             "done" if quoted().is_empty() => "Done".into(),
             "done" => quoted(),
             "inspect" => "Looked closer".into(),
@@ -282,6 +328,16 @@ pub fn state_word(state: &str) -> &str {
         "stopped" => "Stopped",
         "queued" => "Queued",
         other => other,
+    }
+}
+
+/// `state_word` for a task that ran in `mode` (the mode it ran in, not the
+/// one the person has picked since). A Dry-run task that ran to its end
+/// planned its steps and did none of them: it is "Planned", not "Done".
+pub fn state_word_for<'a>(state: &'a str, mode: &str) -> &'a str {
+    match (state, mode) {
+        ("done", "dry-run") => "Planned",
+        _ => state_word(state),
     }
 }
 
@@ -367,7 +423,7 @@ pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
         mode_word(&t.mode),
         if n == 1 { "" } else { "s" },
         duration(t.duration_ms(now_ms)),
-        if t.finished() { String::new() } else { format!(" · {}", state_word(&t.state)) },
+        if t.finished() { String::new() } else { format!(" · {}", state_word_for(&t.state, &t.mode)) },
     )
 }
 
@@ -518,6 +574,65 @@ mod tests {
         assert_eq!(words("done \"Saved the file\""), "Saved the file");
         assert_eq!(words("done"), "Done");
         assert_eq!(words("frobnicate 1 2"), "frobnicate 1 2");
+    }
+
+    /// A dry run clicks and types nothing: what it did is only planned, and
+    /// the window must not say "Clicked".
+    #[test]
+    fn dry_run_actions_read_as_plans() {
+        let plan = |line: &str| words_for(line, "dry-run");
+        assert_eq!(plan("click 712 116"), "Would click");
+        assert_eq!(plan("click 712 116 right"), "Would right-click");
+        assert_eq!(plan("right_click 712 116"), "Would right-click");
+        assert_eq!(plan("double 3 4"), "Would double-click");
+        assert_eq!(plan("click 3 4 x2"), "Would double-click");
+        assert_eq!(plan("type \"Jev\""), "Would type \"Jev\"");
+        assert_eq!(plan("type #3 \"Jev\""), "Would type \"Jev\"");
+        assert_eq!(plan("press ctrl+s"), "Would press ctrl+s");
+        assert_eq!(plan("click #3"), "Would press");
+        assert_eq!(plan("focus #3"), "Would focus");
+        assert_eq!(plan("scroll 1 2 0 -3"), "Would scroll");
+        assert_eq!(plan("drag 1 2 3 4"), "Would drag");
+        assert_eq!(plan("move 5 6"), "Would move");
+        assert_eq!(plan("hold shift"), "Would hold shift");
+        assert_eq!(plan("release shift"), "Would release shift");
+        assert_eq!(plan("wait 500"), "Would wait 500 ms");
+        assert_eq!(plan("open \"Notepad\""), "Would open Notepad");
+        // What SkyNet said or noted did happen, and a line it cannot read stays as it is.
+        assert_eq!(plan("say \"Found it\""), "Said \"Found it\"");
+        assert_eq!(plan("frobnicate 1 2"), "frobnicate 1 2");
+        // The end of the plan is not "Done": nothing was, whatever the summary says.
+        assert_eq!(plan("done \"Saved the file\""), "Planned: Saved the file");
+        assert_eq!(plan("done"), "Planned");
+        assert_eq!(plan("done \"\""), "Planned");
+        // Every other mode really did it (and so do tasks saved before modes were kept).
+        for mode in ["background", "drive", "guide", ""] {
+            assert_eq!(words_for("click 712 116", mode), "Clicked", "{mode:?}");
+            assert_eq!(words_for("type \"Jev\"", mode), "Typed \"Jev\"", "{mode:?}");
+            assert_eq!(words_for("wait 500", mode), "Waited 500 ms", "{mode:?}");
+            assert_eq!(words_for("done \"Saved the file\"", mode), "Saved the file", "{mode:?}");
+            assert_eq!(words_for("done", mode), "Done", "{mode:?}");
+        }
+    }
+
+    /// A Dry-run task that ran to its end planned its steps; only a task that
+    /// acted is "Done". Keyed on the mode the task ran in, so the person
+    /// switching modes later changes nothing about it.
+    #[test]
+    fn a_finished_dry_run_task_is_planned_not_done() {
+        assert_eq!(state_word_for("done", "dry-run"), "Planned");
+        for mode in ["background", "drive", "guide", ""] {
+            assert_eq!(state_word_for("done", mode), "Done", "{mode:?}");
+        }
+        // Stopped, queued and running read the same in every mode.
+        for mode in ["dry-run", "background", ""] {
+            assert_eq!(state_word_for("stopped", mode), "Stopped", "{mode:?}");
+            assert_eq!(state_word_for("queued", mode), "Queued", "{mode:?}");
+            assert_eq!(state_word_for("active", mode), "Working", "{mode:?}");
+            assert_eq!(state_word_for("failed", mode), "failed", "{mode:?}: a state it does not know stays as it is");
+        }
+        // A task whose mode is not known (saved before modes were kept) acted.
+        assert_eq!(state_word("done"), "Done");
     }
 
     #[test]

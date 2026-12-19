@@ -5,7 +5,7 @@ use crate::displays::Monitor;
 use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, FocusKind, Mode};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -81,6 +81,34 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// Whether the user confirmed the next posts as keys typed into a
+    /// password field (the brain's `secure_ok` on the line). The session
+    /// sets it before each post and clears it after. A backend that can
+    /// tell what control its keys reach refuses keys and text to a password
+    /// field without it (`safety::secure_entry`); the default ignores it.
+    fn confirm_secure_entry(&mut self, _confirmed: bool) {}
+    /// Whether this backend can tell what the focus is
+    /// ([`Input::focus_kind`]): the session then offers `focus.kind`.
+    fn tells_focus_kind(&self) -> bool {
+        false
+    }
+    /// What the floor would decide for the control keys would reach now, in
+    /// `mode` (Background: inside `target`): a password field, not one, or
+    /// it cannot be checked. Never reads a value.
+    fn focus_kind(&mut self, _mode: Mode, _target: Option<TargetBinding>) -> FocusKind {
+        FocusKind::Unknown
+    }
+    /// After a post refused by the password-field floor
+    /// (`safety::secure_entry`): how many characters of the line's text went
+    /// out before it (focus-moving keys included; 0 when nothing did). None
+    /// for any other outcome. Taking it clears it.
+    fn take_typed(&mut self) -> Option<usize> {
+        None
+    }
+    /// An element action (`press #N`, `focus #N`, `type #N`, through the
+    /// accessibility backend) just ran: it may have moved the focus, so the
+    /// next `focus_kind` waits for the target first, as after a click.
+    fn focus_moved(&mut self) {}
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

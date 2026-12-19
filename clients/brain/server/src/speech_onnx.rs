@@ -441,3 +441,9 @@ impl Loaded {
         }
     }
 }
+
+impl crate::local_speech::Loaded for Loaded {
+    fn transcribe(&mut self, wave: &[f32], language: Option<&str>) -> Result<String, String> {
+        Loaded::transcribe(self, wave, language)
+    }
+}

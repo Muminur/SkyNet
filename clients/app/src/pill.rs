@@ -46,6 +46,8 @@ impl Pending {
 struct State {
     pending: Option<Pending>,
     next: u64,
+    /// What the last "no" was said to (see `Pill::take_refusal`).
+    refused: Option<String>,
 }
 
 /// Shared between the session thread (ask) and the UI (show, answer).
@@ -60,8 +62,23 @@ impl Pill {
     }
 
     /// Ask and wait for the answer; time running out is no. `notify` tells
-    /// the UI to show the pill.
+    /// the UI to show the pill. A no is remembered (`take_refusal`).
     pub fn ask(&self, summary: &str, total_s: f64, notify: impl Fn()) -> bool {
+        let approved = self.wait_for_answer(summary, total_s, notify);
+        if !approved {
+            self.lock().refused = Some(summary.to_string());
+        }
+        approved
+    }
+
+    /// The words of the step the last no was said to, once: the person
+    /// answered no, pressed Stop, or the countdown ran out. A task the brain
+    /// then stops without a reason of its own was stopped by that.
+    pub fn take_refusal(&self) -> Option<String> {
+        self.lock().refused.take()
+    }
+
+    fn wait_for_answer(&self, summary: &str, total_s: f64, notify: impl Fn()) -> bool {
         let id = {
             let mut st = self.lock();
             st.next += 1;
@@ -183,6 +200,38 @@ mod tests {
         assert!(!pill.ask("Delete", 1.0, || {}), "time-out means no");
         assert!(t0.elapsed() >= Duration::from_millis(950));
         assert!(pill.shown().is_none());
+    }
+
+    #[test]
+    fn a_no_is_remembered_once_for_the_stop_that_follows() {
+        let pill = Pill::default();
+        assert_eq!(pill.take_refusal(), None);
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Type “hi” in Notepad", 5.0, || {}));
+        let shown = loop {
+            if let Some(s) = pill.shown() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pill.answer(shown.id, true);
+        assert!(asked.join().unwrap());
+        assert_eq!(pill.take_refusal(), None, "a yes is not a refusal");
+        // Cancel (and a Stop, and the countdown running out) answer no.
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Type “hi” in Notepad", 5.0, || {}));
+        let shown = loop {
+            if let Some(s) = pill.shown() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pill.answer(shown.id, false);
+        assert!(!asked.join().unwrap());
+        assert_eq!(pill.take_refusal().as_deref(), Some("Type “hi” in Notepad"));
+        assert_eq!(pill.take_refusal(), None, "told once");
+        assert!(!pill.ask("Delete", 1.0, || {}));
+        assert_eq!(pill.take_refusal().as_deref(), Some("Delete"), "time-out means no");
     }
 
     #[test]

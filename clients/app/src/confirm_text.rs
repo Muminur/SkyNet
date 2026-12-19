@@ -7,12 +7,17 @@
 //! itself is shown only when nothing better can be said.
 
 use skynet_client_core::lines::{self, Button, Line};
+use skynet_client_core::protocol::{CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED, PASSWORD_MASK};
 
 /// The pill's text for a confirmation of `summary` (the brain's), asked for
 /// `reason` (the gate's), in `app` (Private mode's app, if any).
 pub fn describe(summary: &str, reason: Option<&str>, app: Option<&str>) -> String {
     let (line, notes) = split(summary);
-    let what = lines::parse(line).ok().and_then(|l| action(&l));
+    // For a password field (or one SkyNet could not check), what would be
+    // typed is never shown, even if the summary came unmasked.
+    let secure = reason.is_some_and(secure_reason);
+    let what = lines::parse(line).ok().map(|l| if secure { masked(l) } else { l }).and_then(|l| action(&l));
+    let what = what.or_else(|| secure.then(|| "Enter text or keys".to_string()));
     let Some(mut what) = what else {
         // A line this client does not read: the brain's words as they are.
         return match reason.and_then(why) {
@@ -69,6 +74,27 @@ fn split(summary: &str) -> (&str, Vec<&str>) {
         line = rest.trim_end();
     }
     (line, notes)
+}
+
+/// The gate asks because the line may go into a password field.
+fn secure_reason(reason: &str) -> bool {
+    let r = reason.trim();
+    r.starts_with(CONFIRM_SECURE_ENTRY) || r.starts_with(CONFIRM_SECURE_UNCHECKED)
+}
+
+/// `l` with its text and character keys masked (`PASSWORD_MASK`, `•`); a
+/// named key or a shortcut stays, as the app shows a masked line.
+fn masked(l: Line) -> Line {
+    const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
+    let dot = |k: String| if k.chars().count() == 1 { "\u{2022}".to_string() } else { k };
+    match l {
+        Line::Type { .. } => Line::Type { text: PASSWORD_MASK.into() },
+        Line::TypeElement { n, .. } => Line::TypeElement { n, text: PASSWORD_MASK.into() },
+        Line::Press { keys } if keys.iter().any(|k| SHORTCUT_KEYS.contains(&k.as_str())) => Line::Press { keys },
+        Line::Press { keys } => Line::Press { keys: keys.into_iter().map(dot).collect() },
+        Line::Hold { key } => Line::Hold { key: dot(key) },
+        other => other,
+    }
 }
 
 /// An element as the brain describes it: a role then a quoted name.
@@ -146,6 +172,9 @@ fn why(reason: &str) -> Option<String> {
         "this opens Run or locks the PC".into()
     } else if lower.starts_with("risk ") || lower.starts_with("no usable risk score") {
         "the safety check asks you first".into()
+    } else if r.starts_with(CONFIRM_SECURE_UNCHECKED) {
+        // Its own words already say it plainly.
+        CONFIRM_SECURE_UNCHECKED.into()
     } else if lower.starts_with("the focused element is unknown") {
         "SkyNet cannot tell what it would act on".into()
     } else if lower.starts_with("multiline text presses return") {
@@ -190,6 +219,18 @@ mod tests {
             ),
             ("right_click 5 5", None, None, "Right-click"),
             (
+                "type \"•••••••\"",
+                Some("enters text into a password field"),
+                Some("skynet-fixture.exe"),
+                "Type “•••••••” in skynet-fixture — this enters text into a password field",
+            ),
+            (
+                "type \"•••••••\"",
+                Some("SkyNet could not check whether this is a password field"),
+                Some("skynet-fixture.exe"),
+                "Type “•••••••” in skynet-fixture — SkyNet could not check whether this is a password field",
+            ),
+            (
                 "press win+r",
                 Some("opens Run or locks the PC: cmd+r"),
                 None,
@@ -198,6 +239,33 @@ mod tests {
         ] {
             assert_eq!(describe(summary, reason, app), said, "{summary}");
         }
+    }
+
+    /// A confirmation for a password field (or one SkyNet could not check)
+    /// never shows what would be typed, even if the brain sent it unmasked.
+    #[test]
+    fn a_password_field_confirmation_never_shows_the_text() {
+        use skynet_client_core::protocol::{CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED, PASSWORD_MASK};
+        for reason in [CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED] {
+            for (summary, said) in [
+                (format!("type \"{PASSWORD_MASK}\""), format!("Type “{PASSWORD_MASK}”")),
+                ("type \"pw-test\"".to_string(), format!("Type “{PASSWORD_MASK}”")),
+                ("type #4 \"pw-test\" (edit \"Password\")".to_string(), format!("Type “{PASSWORD_MASK}” on edit \"Password\"")),
+                ("press q".to_string(), "Press •".to_string()),
+                ("press shift+q".to_string(), "Press Shift+•".to_string()),
+                ("hold 7".to_string(), "Hold •".to_string()),
+                ("press enter".to_string(), "Press Enter".to_string()),
+            ] {
+                let shown = describe(&summary, Some(reason), None);
+                assert!(!shown.contains("pw-test"), "{shown}");
+                assert!(shown.starts_with(&said), "{summary}: {shown}");
+                if summary.starts_with("press q") || summary.starts_with("hold") {
+                    assert!(!shown.contains('q') && !shown.contains('7'), "{shown}");
+                }
+            }
+        }
+        // Any other reason: the text as it came.
+        assert_eq!(describe("type \"hello\"", Some("risk 0.9 >= 0.5"), None), "Type “hello” — the safety check asks you first");
     }
 
     #[test]

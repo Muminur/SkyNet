@@ -5,8 +5,10 @@
 //! --runs-dir DIR` turns it on). Each line is a JSON object with `t`
 //! (session seconds, 4 decimals), `type` and fields, in the order written.
 //! Frames are not stored, only their sizes and timestamps. Typed text is
-//! stored, so treat the runs folder as private: a new folder is owner-only
-//! and so is every log (POSIX modes; on Windows the user's profile ACLs).
+//! stored, except text typed into a password field, which the planner logs
+//! as `type "•••••••"` (`redact::masked_entry`). Treat the runs folder as
+//! private anyway: a new folder is owner-only and so is every log (POSIX
+//! modes; on Windows the user's profile ACLs).
 //! `skynet-brain replay` reads these files.
 
 use std::fs::File;

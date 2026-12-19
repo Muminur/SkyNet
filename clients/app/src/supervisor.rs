@@ -13,12 +13,58 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// How to start the brain.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BrainConfig {
     pub exe: PathBuf,
     /// Settings and keys, the brain's only copy of the keys.
     pub env: Vec<(String, String)>,
     pub log: PathBuf,
+    /// The app's owner token (`owner_token`), given to the brain as
+    /// SKYNET_OWNER_TOKEN and sent back in session.create: the brain then
+    /// lets this app open Drive sessions. Never in the fingerprint (it is
+    /// the same for the whole app run) nor in debug output.
+    pub owner: Option<String>,
+}
+
+impl Hash for BrainConfig {
+    /// What the brain reads at start, the owner token aside.
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.exe.hash(h);
+        self.env.hash(h);
+        self.log.hash(h);
+    }
+}
+
+/// The variable the brain reads the owner's token from.
+pub const OWNER_TOKEN_ENV: &str = "SKYNET_OWNER_TOKEN";
+
+/// This app run's owner token: 64 hex characters from the system's random
+/// generator, made once. "" when no random bytes could be had (the app then
+/// is not the owner, and Drive stays closed).
+pub fn owner_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        if !random(&mut bytes) {
+            return String::new();
+        }
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// `buf` filled from the system's random generator. False when it failed.
+#[cfg(windows)]
+fn random(buf: &mut [u8]) -> bool {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    // SAFETY: no algorithm handle with the system-preferred flag; `buf` is
+    // a valid, writable buffer for its whole length.
+    unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok()
+}
+
+#[cfg(not(windows))]
+fn random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
 }
 
 impl std::fmt::Debug for BrainConfig {
@@ -132,10 +178,29 @@ impl Running for Proc {
     }
 
     fn stop(&mut self) {
-        self._stdin.take(); // the brain exits when its stdin closes
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The brain exits when its stdin closes, removing its control file
+        // first; it is killed only when it has not gone within the grace.
+        stop_child(&mut self.child, self._stdin.take(), STOP_GRACE);
     }
+}
+
+/// How long a brain gets to exit by itself once its stdin closes.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Close `stdin`, wait up to `grace` for `child` to exit, then kill it.
+/// The exit status, when there is one.
+pub fn stop_child(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) -> Option<std::process::ExitStatus> {
+    drop(stdin);
+    let end = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 impl Drop for Proc {
@@ -177,22 +242,37 @@ pub fn read_port(stdout: impl std::io::Read + Send + 'static, wait: Duration) ->
         .ok_or_else(|| "the brain did not start (see the log)".to_string())
 }
 
+/// Set to `1` in the brain this app starts: the brain marks its control
+/// file as the app's, so `skynet-brain mcp` finds it without SKYNET_PORT.
+pub const APP_BRAIN_ENV: &str = "SKYNET_APP_BRAIN";
+
+/// The brain's command line and environment (stdio is the caller's).
+pub fn brain_command(cfg: &BrainConfig) -> Command {
+    let mut cmd = Command::new(&cfg.exe);
+    cmd.args(["--port", "0", "--print-port"]);
+    for (k, v) in &cfg.env {
+        cmd.env(k, v);
+    }
+    cmd.env(APP_BRAIN_ENV, "1");
+    // The app's own token, or none: a token inherited from whoever started
+    // the app never makes it the owner.
+    match cfg.owner.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) => cmd.env(OWNER_TOKEN_ENV, t),
+        None => cmd.env_remove(OWNER_TOKEN_ENV),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up
+    }
+    cmd
+}
+
 impl Spawner for ProcessSpawner {
     fn spawn(&self, cfg: &BrainConfig) -> Result<Box<dyn Running>, String> {
         let log = open_log(&cfg.log)?;
-        let mut cmd = Command::new(&cfg.exe);
-        cmd.args(["--port", "0", "--print-port"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(log));
-        for (k, v) in &cfg.env {
-            cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up
-        }
+        let mut cmd = brain_command(cfg);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(log));
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", cfg.exe.display()))?;
         #[cfg(windows)]
         let job = job::Job::kill_on_close().and_then(|j| j.assign(&child).map(|_| j)).ok();
@@ -317,6 +397,7 @@ mod tests {
             exe: "skynet-brain".into(),
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             log: "brain.log".into(),
+            owner: None,
         }
     }
 
@@ -351,6 +432,66 @@ mod tests {
         let own = r"D:\b\skynet-brain.exe";
         assert_eq!(brain_exe_from(Some(own.into()), app()), PathBuf::from(own), "SKYNET_BRAIN wins");
         assert_eq!(brain_exe_from(None, None), PathBuf::from(BRAIN_NAME));
+    }
+
+    #[test]
+    fn the_brain_knows_it_is_the_apps() {
+        // `skynet-brain mcp` prefers the brain whose control file says so.
+        let c = brain_command(&cfg(&[("SKYNET_PROVIDER", "fake:demo")]));
+        let envs: Vec<(String, Option<String>)> = c
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        assert!(envs.contains(&(APP_BRAIN_ENV.to_string(), Some("1".to_string()))), "{envs:?}");
+        assert!(envs.contains(&("SKYNET_PROVIDER".to_string(), Some("fake:demo".to_string()))));
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--port", "0", "--print-port"]);
+    }
+
+    /// The app is the brain's owner (Drive): one random token per app
+    /// run, given to the brain it starts and nowhere else. The token never
+    /// restarts a brain, nor shows in debug output; a token this app did not
+    /// make (inherited from whoever started it) never reaches the brain.
+    #[test]
+    fn the_brain_gets_the_apps_owner_token() {
+        let t = owner_token();
+        assert_eq!(t.len(), 64, "{}", t.len());
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(owner_token(), t, "one per app run");
+        assert_ne!(t, "0".repeat(64));
+        let envs = |c: &Command| -> Vec<(String, Option<String>)> {
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect()
+        };
+        let plain = cfg(&[("SKYNET_PROVIDER", "fake:demo")]);
+        let owned = BrainConfig { owner: Some(t.to_string()), ..plain.clone() };
+        assert!(envs(&brain_command(&owned)).contains(&(OWNER_TOKEN_ENV.to_string(), Some(t.to_string()))));
+        assert!(
+            envs(&brain_command(&plain)).contains(&(OWNER_TOKEN_ENV.to_string(), None)),
+            "an inherited token is removed"
+        );
+        // A brain started by someone with a token in this app's environment.
+        let mut inherited = cfg(&[("SKYNET_PROVIDER", "fake:demo"), (OWNER_TOKEN_ENV, "not-ours")]);
+        inherited.owner = Some(t.to_string());
+        let e = envs(&brain_command(&inherited));
+        assert!(e.contains(&(OWNER_TOKEN_ENV.to_string(), Some(t.to_string()))) && !format!("{e:?}").contains("not-ours"), "{e:?}");
+        assert_eq!(owned.fingerprint(), plain.fingerprint(), "the token never restarts the brain");
+        assert_eq!(format!("{owned:?}"), format!("{plain:?}"));
+        assert!(!format!("{owned:?}").contains(t));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_lets_the_brain_exit_on_its_own_first() {
+        // `sort` exits 0 when its stdin closes, as the brain does (after it
+        // removes its control file); a kill would end it with code 1.
+        let mut child = Command::new("sort").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let stdin = child.stdin.take();
+        let t0 = std::time::Instant::now();
+        let status = stop_child(&mut child, stdin, Duration::from_secs(10));
+        assert_eq!(status.and_then(|s| s.code()), Some(0), "exited by itself, not killed");
+        assert!(t0.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

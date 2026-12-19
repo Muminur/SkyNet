@@ -3,7 +3,9 @@
 //! ```text
 //! skynet-brain [--host 127.0.0.1] [--port 8765] [--provider fake:demo] [--decider fake]
 //!              [--max-turns N] [--runs-dir DIR] [--print-port]
+//! skynet-brain --version | --help
 //! skynet-brain models openrouter|vercel [--refresh] [--all] [--json]
+//! skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
 //! skynet-brain doctor [--ping] [--ping-spec SPEC]...
@@ -28,9 +30,17 @@ use std::path::PathBuf;
 
 use skynet_brain::{Config, DEFAULT_PORT, catalog, server};
 
+/// Set to `1` by the SkyNet app in the brain it starts (`clients/app`'s supervisor).
+const APP_BRAIN_ENV: &str = "SKYNET_APP_BRAIN";
+
+/// Every subcommand (`USAGE` lists each one).
+const SUBCOMMANDS: [&str; 8] = ["models", "speech-model", "mcp", "doctor", "notes", "replay", "bench", "run"];
+
 const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--port 8765] [--provider vendor:model] \
                      [--decider local|fake|structured:<provider>] [--max-turns N] [--runs-dir DIR] [--print-port]\n       \
-                     skynet-brain models openrouter|vercel [--refresh] [--all] [--json]\n       \
+                     skynet-brain --version | -V | --help | -h\n       \
+                     skynet-brain models openrouter|vercel|ollama|lmstudio|vllm|openai-compatible [--refresh] [--all] [--json]\n       \
+                     skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
                      skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]\n       \
@@ -42,6 +52,11 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
 fn main() {
     // First, before any thread starts: read and drop SKYNET_OWNER_TOKEN.
     let owner_token = skynet_brain::session::take_owner_token();
+    // SKYNET_APP_BRAIN=1: the SkyNet app started this brain (its control
+    // file says so, for `skynet-brain mcp`). Not passed on to programs it starts.
+    let app_brain = std::env::var(APP_BRAIN_ENV).is_ok_and(|v| v == "1");
+    // SAFETY: still before any other thread exists, as above.
+    unsafe { std::env::remove_var(APP_BRAIN_ENV) };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --config PATH: that file instead of the user and working-directory ones.
     let config_path = args.iter().position(|a| a == "--config").map(|i| {
@@ -49,6 +64,23 @@ fn main() {
         args.drain(i..i + 2);
         std::path::PathBuf::from(p)
     });
+    // Asked about before the settings are read: a config that cannot be read
+    // is no reason to be unable to say what this is.
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("skynet-brain {}", skynet_brain::cli::VERSION);
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return;
+        }
+        Some(sub) if SUBCOMMANDS.contains(&sub) && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
+            println!("{USAGE}");
+            return;
+        }
+        _ => {}
+    }
     let mut cfg = skynet_brain::config::load_config(config_path.as_deref(), None).unwrap_or_else(|e| fail(&e));
     if args.first().map(String::as_str) == Some("speech-model") {
         // install|status|remove [model]: short lines the app reads.
@@ -62,7 +94,7 @@ fn main() {
         return;
     }
     if let Some(cmd) = args.first().cloned()
-        && ["mcp", "doctor", "notes", "replay", "bench", "run"].contains(&cmd.as_str())
+        && SUBCOMMANDS.contains(&cmd.as_str())
     {
         args.remove(0);
         std::process::exit(command(&cmd, cfg, args));
@@ -92,6 +124,10 @@ fn main() {
                 println!("{USAGE}");
                 return;
             }
+            "--version" | "-V" => {
+                println!("skynet-brain {}", skynet_brain::cli::VERSION);
+                return;
+            }
             other => fail(&format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -104,33 +140,34 @@ fn main() {
     }
     let listener = server::bind(&host, port).unwrap_or_else(|e| fail(&e));
     let addr = listener.local_addr().unwrap_or_else(|e| fail(&e.to_string()));
+    // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json,
+    // written before the port is announced and removed on the way out.
+    let hub = std::sync::Arc::new(skynet_brain::session::Hub {
+        owner_token,
+        ..Default::default()
+    });
+    let control = skynet_brain::control::start(hub.clone(), addr.port(), app_brain)
+        .map_err(|e| eprintln!("skynet-brain: no control channel for MCP: {e}"))
+        .ok();
     if print_port {
         println!("PORT {}", addr.port());
         std::thread::spawn(move || {
             let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            skynet_brain::control::remove_own();
             std::process::exit(0);
         });
     } else {
         eprintln!("skynet-brain listening on ws://{addr}/v1/session ({})", cfg.provider);
     }
-    // An on-device speech model loads now, in the background, so the first
-    // push to talk does not wait for it (a request meanwhile waits for it).
-    if skynet_brain::local_speech::is_local(&cfg.stt) {
-        let m = skynet_brain::local_speech::model(&cfg.stt);
-        if let Some(why) = m.and_then(skynet_brain::local_speech::problem) {
-            eprintln!("note: push to talk will not work yet. {why}");
-        }
-        let _ = skynet_brain::local_speech::preload(&cfg.stt);
+    // An on-device speech model is not loaded now: it loads on the first push
+    // to talk that needs it. All that happens here is a note when the selected
+    // one could not run (not downloaded, or no runtime).
+    if let Some(note) = skynet_brain::local_speech::at_startup(&cfg.stt) {
+        eprintln!("{note}");
     }
-    // The control channel for `skynet-brain mcp`: ~/.skynet/control-<port>.json.
-    let hub = std::sync::Arc::new(skynet_brain::session::Hub {
-        owner_token,
-        ..Default::default()
-    });
-    let _control = skynet_brain::control::start(hub.clone(), addr.port())
-        .map_err(|e| eprintln!("skynet-brain: no control channel for MCP: {e}"))
-        .ok();
-    if let Err(e) = server::serve_with(listener, cfg, hub) {
+    let served = server::serve_with(listener, cfg, hub);
+    drop(control);
+    if let Err(e) = served {
         fail(&e);
     }
 }
@@ -196,10 +233,15 @@ fn command(cmd: &str, mut cfg: Config, args: Vec<String>) -> i32 {
     }
 }
 
-/// `models <vendor>`: the models that can drive the agent (images and tools).
+/// `models <vendor>`: the models that can drive the agent (images and tools)
+/// from a public catalog, or what a server on this computer says it serves.
 fn models(cfg: &Config, args: &[String]) {
     let Some(vendor) = args.first() else { fail(USAGE) };
     let has = |f: &str| args.iter().any(|a| a == f);
+    if catalog::is_local(vendor) {
+        let code = skynet_brain::cli::models_local(cfg, vendor, has("--json"), &mut std::io::stdout(), &mut std::io::stderr());
+        std::process::exit(code);
+    }
     let cat = catalog::load(vendor, cfg, &PathBuf::from(&cfg.data_dir), has("--refresh"), catalog::now()).unwrap_or_else(|e| fail(&e));
     let all = has("--all");
     let shown = cat.filtered(!all, !all);

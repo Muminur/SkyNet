@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, NackScope, ev};
+use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, FocusKind, Mode, NackScope, ev};
 
 // ------------------------------------------------------------------ client -> brain
 
@@ -258,6 +258,9 @@ pub struct AxResult {
     pub windows: Option<Vec<[i64; 4]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// The answer to a query with `focus: true` (capability `focus.kind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<FocusKind>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -548,6 +551,15 @@ pub struct LiveState {
     pub audio_rate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// With `error`, a stable reason a client can match: `live_needs_consent`
+    /// (the app did not agree to this company, or speech stays on this
+    /// computer and this provider is not allowed; `detail` names it: gemini,
+    /// openai, ...) or `missing_key` (`detail`:
+    /// the environment variable the key is read from).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

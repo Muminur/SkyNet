@@ -2,7 +2,9 @@
 //! `clients/core/tests/brain_e2e.rs`, unchanged, against `skynet-brain`
 //! (the scripted `fake:demo` planner) instead of `fake_brain.py`. Fake OS
 //! backends: nothing on this machine is captured or touched. Unlike the
-//! Python runs these never skip: the brain is this crate's own binary.
+//! Python runs these never skip: the brain is this crate's own binary. One
+//! run differs on purpose: the Python Demo acted in Background, this brain's
+//! Demo only plans (in Dry-run) and refuses to act anywhere else.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -11,7 +13,6 @@ use std::time::{Duration, Instant};
 use skynet_client_core::fakes;
 use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use skynet_client_core::protocol::{BrainEvent, Mode};
-use skynet_client_core::safety::ConfirmPolicy;
 use skynet_client_core::transport::WsTransport;
 use skynet_client_core::{Client, ClientConfig};
 
@@ -202,18 +203,12 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
 }
 
 #[test]
-fn private_background_demo_with_the_real_brain_stays_on_the_target() {
+fn private_background_demo_with_the_real_brain_never_acts() {
+    // The Python brain's Demo clicked the bound app in Background. The Demo only
+    // shows a plan: outside Dry-run the brain refuses it, says why, and nothing
+    // reaches the app.
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(Some(APP));
-    h.tree.borrow_mut().push(AxNode {
-        role: "button".into(),
-        title: Some("Search".into()),
-        enabled: true,
-        owner: Some(APP),
-        rect: [600, 300, 80, 30],
-        ..Default::default()
-    });
-    // The text field the demo clicks before it types.
     h.tree.borrow_mut().push(AxNode {
         role: "field".into(),
         title: Some("Message".into()),
@@ -229,21 +224,28 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         binding: APP,
         name: "FixtureApp".into(),
     };
-    // This client reports no keyboard focus and cannot approve (Deny). The
-    // demo clicks the text field under (640, 360) and types a phrase with
-    // spaces: the click names the focus (a "field"), so nothing asks.
-    assert_eq!(cfg.confirm, ConfirmPolicy::Deny);
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
-    run_demo(&mut c);
-    assert!(!c.log.iter().any(|l| l.starts_with("confirm ")), "{:?}", c.log);
-    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    let posted = h.posted.borrow();
-    assert!(!posted.is_empty(), "background input went to the fake target");
-    assert!(posted.iter().all(|(m, _)| *m == Mode::Background));
-    assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
-    assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
+    c.capture_once().unwrap();
+    c.send_text("show me a dry run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !c.log.iter().any(|l| l.starts_with("brain error")) {
+        c.pump(Duration::from_millis(100)).unwrap();
+    }
+    // Time for a task that had started to send its lines.
+    let settle = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle {
+        c.pump(Duration::from_millis(100)).unwrap();
+    }
+    assert_eq!(
+        c.log.iter().filter(|l| l.starts_with("brain error")).collect::<Vec<_>>(),
+        ["brain error dry_run_only: The Demo model only shows a plan. Pick a model in Settings to act."],
+        "{:?}",
+        c.log
+    );
+    assert!(c.results.is_empty(), "no line reached the client: {:?}", c.results);
+    assert!(h.posted.borrow().is_empty(), "nothing was posted to the target app");
 }
 
 /// A fresh, empty home folder for one test brain.

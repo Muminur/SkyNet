@@ -96,8 +96,22 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
+/// A client that can tell whether the focus is a password field: it answers
+/// an `ax.query` with `focus: true` with [`AxResult::focus`].
+pub const CAP_FOCUS_KIND: &str = "focus.kind";
+
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", CAP_FOCUS_KIND];
+
+/// What the client's password-field floor would decide for the focus at the
+/// instant it was asked: a password field, not one, or it could not check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FocusKind {
+    Password,
+    Plain,
+    Unknown,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -312,6 +326,9 @@ pub struct AxResult {
     pub elements: Vec<AxElement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// Only in the answer to a query with `focus: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<FocusKind>,
 }
 
 // ------------------------------------------------------------------ brain -> client
@@ -347,6 +364,166 @@ pub struct ElementRef {
     pub n: u32,
 }
 
+/// A client's refusal of a line that would type keys or text into a
+/// password field without `WireCommand::secure_ok`. Nothing was posted. Same
+/// family as the element refusal (`bad_command: secure text fields are never
+/// read or typed by element`): it stops a task, unless the brain asks the
+/// user and sends the line again with `secure_ok`.
+pub const SECURE_FIELD_KEYS: &str =
+    "bad_command: secure text fields are never typed into without the user's confirmation";
+
+/// The start every refusal of the secure-field family shares.
+pub const SECURE_FIELD_PREFIX: &str = "bad_command: secure text fields are never";
+
+/// The client could not check whether the focus is a password field (UI
+/// Automation failed, timed out or found no focus): it refuses as for
+/// [`SECURE_FIELD_KEYS`], and the brain asks with [`CONFIRM_SECURE_UNCHECKED`].
+pub const SECURE_FIELD_UNCHECKED: &str =
+    "bad_command: secure text fields are never typed into unchecked: SkyNet could not check whether this is a password field";
+
+/// A `type #N` or `press #N` on an element that is a password field. Never
+/// confirmed: the brain tells the model to click the field and type.
+pub const SECURE_FIELD_ELEMENT: &str = "bad_command: secure text fields are never read or typed by element";
+
+/// A line sent with `secure_ok` while the focus is now known not to be a
+/// password field. Nothing was posted for the part it refused.
+pub const NOT_SECURE_FIELD: &str =
+    "bad_command: not a password field: the line was confirmed for a password field and the focus is not one now";
+
+/// Keyboard-layout refusals of a key: fixed sentences, the key is never echoed.
+pub const KEY_NOT_ON_LAYOUT: &str =
+    "bad_command: that key is not on the target's keyboard layout; use type for the character";
+pub const KEY_NEEDS_MODIFIER: &str =
+    "bad_command: that key needs a modifier on the target's keyboard layout; use type for the character";
+pub const KEY_NEEDS_LAYOUT: &str = "bad_command: that key needs the target's keyboard layout";
+
+/// Confirm reasons of the password-field pill.
+pub const CONFIRM_SECURE_ENTRY: &str = "enters text into a password field";
+pub const CONFIRM_SECURE_UNCHECKED: &str = "SkyNet could not check whether this is a password field";
+
+/// What stands for keys or text that went, or may go, into a password field.
+pub const PASSWORD_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
+/// Typed texts shorter than this are never learned as secrets to scrub: they
+/// would blank ordinary words.
+pub const MIN_SECRET_CHARS: usize = 3;
+
+/// A refusal of the secure-field family: nothing was posted for it.
+pub fn secure_refusal(error: &str) -> bool {
+    error.starts_with(SECURE_FIELD_PREFIX)
+}
+
+/// Whether `text` names `part` (case ignored) as a token of its own: a word
+/// (`part` of letters and digits, between non-alphanumeric characters) or,
+/// for any other `part`, between spaces, quotes or the ends of `text`. For
+/// keys or text too short to replace in place: a message that merely holds
+/// the letters ("dangerous" holds "a") does not name them.
+pub fn names_token(text: &str, part: &str) -> bool {
+    let (text, part) = (text.to_lowercase(), part.to_lowercase());
+    !token_spans(&text, &part).is_empty()
+}
+
+/// `text` with every place it names `part` as a token of its own
+/// (`names_token`, case kept) replaced by `with`.
+pub fn replace_token(text: &str, part: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (i, end) in token_spans(text, part) {
+        out.push_str(&text[at..i]);
+        out.push_str(with);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The byte spans where `text` holds `part` as a token of its own.
+fn token_spans(text: &str, part: &str) -> Vec<(usize, usize)> {
+    if part.trim().is_empty() {
+        return vec![];
+    }
+    let word = part.chars().all(char::is_alphanumeric);
+    let edge = |c: Option<char>| match c {
+        None => true,
+        Some(c) if word => !c.is_alphanumeric(),
+        Some(c) => c.is_whitespace() || matches!(c, '"' | '\'' | '`'),
+    };
+    text.match_indices(part)
+        .map(|(i, m)| (i, i + m.len()))
+        .filter(|(i, end)| edge(text[..*i].chars().next_back()) && edge(text[*end..].chars().next()))
+        .collect()
+}
+
+/// A refusal that says the field IS a password field ([`SECURE_FIELD_KEYS`],
+/// [`SECURE_FIELD_ELEMENT`]); not one that could not check
+/// ([`SECURE_FIELD_UNCHECKED`]). Only these, or a yes to
+/// [`CONFIRM_SECURE_ENTRY`], teach that a text is a password.
+pub fn password_refusal(error: &str) -> bool {
+    error.starts_with(SECURE_FIELD_KEYS) || error.starts_with(SECURE_FIELD_ELEMENT)
+}
+
+/// Fixed `bad_command` sentences of the Rust clients (core and windows) that
+/// carry no part of the line: safe to show or keep as they are.
+pub const SAFE_BAD_COMMANDS: [&str; 27] = [
+    SECURE_FIELD_KEYS,
+    SECURE_FIELD_UNCHECKED,
+    SECURE_FIELD_ELEMENT,
+    NOT_SECURE_FIELD,
+    KEY_NOT_ON_LAYOUT,
+    KEY_NEEDS_MODIFIER,
+    KEY_NEEDS_LAYOUT,
+    "bad_command: shortcuts with modifiers need drive mode on Windows",
+    "bad_command: release Shift, Ctrl, Alt and Win before SkyNet types",
+    "bad_command: element takes no text",
+    "bad_command: nothing is posted in this mode",
+    "bad_command: could not read the current field value",
+    "bad_command: element has no press action",
+    "bad_command: the field is read-only",
+    "bad_command: no point for the click",
+    "bad_command: no point for the scroll",
+    "bad_command: point outside the frame",
+    "bad_command: guide mode never acts",
+    "bad_command: drive needs consent",
+    "bad_command: stopped by the user",
+    "bad_command: interrupted by the user",
+    "bad_command: not a drawing",
+    "bad_command: copy came without a picture",
+    "bad_command: this client cannot open apps or folders yet",
+    "bad_command: element line without a table",
+    "bad_command: element id differs from the table reference",
+    "bad_command: that key name is not a Windows key",
+];
+
+/// Client error codes whose messages the clients write without any part of
+/// the line: kept whole.
+const SAFE_ERROR_CODES: [&str; 11] = [
+    "stale_target",
+    "no_frame_mapping",
+    "no_target_app",
+    "off_target_window",
+    "off_target_app",
+    "off_target_element",
+    "element_disabled",
+    "background_focus",
+    "interrupted",
+    "input",
+    "uia",
+];
+
+/// A client error as it may be shown or kept for a line that enters keys or
+/// text: a fixed sentence or a known code's message as it is, else only
+/// `bad_command`, else `failed`. Never the typed text.
+pub fn safe_key_error(error: &str) -> String {
+    if SAFE_BAD_COMMANDS.contains(&error) {
+        return error.to_string();
+    }
+    let code = error.split(':').next().unwrap_or_default();
+    if SAFE_ERROR_CODES.contains(&code) {
+        return error.to_string();
+    }
+    if code == "bad_command" { "bad_command".into() } else { "failed".into() }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
     pub cmd_id: String,
@@ -361,6 +538,11 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// The user confirmed this line, in the confirm pill, as keys typed into
+    /// a password field. Without it the client never posts keys or text to
+    /// a password field: it refuses the line with [`SECURE_FIELD_KEYS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure_ok: Option<bool>,
     /// Only with `copy X Y W H`: that region of the frame, cut by the brain,
     /// for the clipboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +588,11 @@ pub struct Say {
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    /// More for a client to act on. With the Demo model's refusal
+    /// (`dry_run_only`): the providers whose key the brain has, comma
+    /// separated (`openai,gemini`); never a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -413,6 +600,10 @@ pub struct AxQuery {
     pub query_id: String,
     #[serde(default)]
     pub app: Option<String>,
+    /// Asks only for the focus kind (needs [`CAP_FOCUS_KIND`]): the answer
+    /// holds no elements and [`AxResult::focus`].
+    #[serde(default)]
+    pub focus: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -551,5 +742,140 @@ mod tests {
             BrainEvent::parse(r#"{"type":"live.state","data":{"on":false}}"#).unwrap(),
             BrainEvent::Other("live.state".into())
         );
+    }
+
+    #[test]
+    fn focus_kinds_use_wire_names() {
+        assert_eq!(serde_json::to_string(&FocusKind::Password).unwrap(), "\"password\"");
+        assert_eq!(serde_json::to_string(&FocusKind::Plain).unwrap(), "\"plain\"");
+        assert_eq!(serde_json::to_string(&FocusKind::Unknown).unwrap(), "\"unknown\"");
+        assert_eq!(serde_json::from_str::<FocusKind>("\"plain\"").unwrap(), FocusKind::Plain);
+        assert!(serde_json::from_str::<FocusKind>("\"Password\"").is_err());
+        assert_eq!(CAPABILITIES, ["ax.query", "ax.elements", "focus.kind"]);
+        assert_eq!(CAP_FOCUS_KIND, "focus.kind");
+        // The query and the answer: `focus` is optional both ways.
+        let q: AxQuery = serde_json::from_str(r#"{"query_id":"q1","focus":true}"#).unwrap();
+        assert_eq!(q.focus, Some(true));
+        let q: AxQuery = serde_json::from_str(r#"{"query_id":"q1"}"#).unwrap();
+        assert_eq!(q.focus, None);
+        let r = AxResult { query_id: "q1".into(), app: None, elements: vec![], frame: None, focus: Some(FocusKind::Unknown) };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["focus"], "unknown");
+        let r = AxResult { focus: None, ..r };
+        assert!(serde_json::to_value(&r).unwrap().get("focus").is_none());
+        assert_eq!(PASSWORD_MASK.chars().count(), 7);
+        assert_eq!(MIN_SECRET_CHARS, 3);
+    }
+
+    #[test]
+    fn secure_refusals_are_one_family() {
+        for e in [SECURE_FIELD_KEYS, SECURE_FIELD_UNCHECKED, SECURE_FIELD_ELEMENT] {
+            assert!(secure_refusal(e), "{e}");
+        }
+        assert!(!secure_refusal(NOT_SECURE_FIELD));
+        assert!(!secure_refusal("input: blocked part way"));
+        assert!(!secure_refusal("x bad_command: secure text fields are never"));
+        // Only a refusal that found a password field says the text is one.
+        assert!(password_refusal(SECURE_FIELD_KEYS) && password_refusal(SECURE_FIELD_ELEMENT));
+        assert!(!password_refusal(SECURE_FIELD_UNCHECKED), "could not check is not a password field");
+        assert!(!password_refusal(NOT_SECURE_FIELD));
+    }
+
+    #[test]
+    fn a_short_part_is_named_only_as_a_token_of_its_own() {
+        assert!(!names_token("dangerous shell text", "a"));
+        assert!(names_token("presses \"a\" here", "a") && names_token("the key A", "a") && names_token("a", "a"));
+        assert!(!names_token("booking", "ok") && names_token("types 'ok' now", "ok"));
+        assert!(!names_token("denied!", "!") && names_token("types \"!\"", "!") && names_token("press ! now", "!"));
+        assert!(!names_token("anything", " "));
+        assert_eq!(replace_token("the other one, the end", "the", "•"), "• other one, • end");
+        assert_eq!(replace_token("she sells shells", "she", "•"), "• sells shells");
+        assert_eq!(replace_token("nothing here", "xyz", "•"), "nothing here");
+    }
+
+    #[test]
+    fn key_errors_never_carry_what_was_typed() {
+        // Fixed sentences stay as they are.
+        for e in [
+            SECURE_FIELD_KEYS,
+            SECURE_FIELD_UNCHECKED,
+            SECURE_FIELD_ELEMENT,
+            NOT_SECURE_FIELD,
+            KEY_NOT_ON_LAYOUT,
+            KEY_NEEDS_MODIFIER,
+            KEY_NEEDS_LAYOUT,
+            "bad_command: shortcuts with modifiers need drive mode on Windows",
+            "bad_command: release Shift, Ctrl, Alt and Win before SkyNet types",
+            "bad_command: element takes no text",
+            "bad_command: nothing is posted in this mode",
+            "bad_command: could not read the current field value",
+        ] {
+            assert_eq!(safe_key_error(e), e);
+        }
+        // Client codes the client writes without the line's text.
+        for e in [
+            "stale_target",
+            "no_frame_mapping",
+            "no_target_app",
+            "off_target_window: the target app is no longer in front",
+            "off_target_app: Background acts only in Notepad. Use Drive.",
+            "off_target_element",
+            "element_disabled",
+            "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode",
+            "interrupted: user input while typing",
+            "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released",
+            "uia: the target app exited",
+        ] {
+            assert_eq!(safe_key_error(e), e);
+        }
+        // Anything else is cut to its code.
+        assert_eq!(safe_key_error("bad_command: key 'q' is not on the target's keyboard layout"), "bad_command");
+        assert_eq!(safe_key_error("bad_command: secure text fields are never typed into hunter2"), "bad_command");
+        assert_eq!(safe_key_error("bad_command: hunter2"), "bad_command");
+        assert_eq!(safe_key_error("bad_command"), "bad_command");
+        assert_eq!(safe_key_error("hunter2: typed"), "failed");
+        assert_eq!(safe_key_error("no acknowledgement for type \"hunter2\""), "failed");
+        assert_eq!(safe_key_error(""), "failed");
+        assert_eq!(safe_key_error("stale_targets: hunter2"), "failed");
+    }
+
+    /// Every fixed `bad_command` sentence the Rust clients write (outside
+    /// their tests) is in `SAFE_BAD_COMMANDS`: else the brain and the app cut
+    /// it to `bad_command` and the person never learns what went wrong.
+    #[test]
+    fn every_fixed_client_sentence_is_known_safe() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for c in ["core", "windows"] {
+            sources(&root.join(c).join("src"), &mut files);
+        }
+        assert!(files.len() > 10, "{files:?}");
+        let mut missing = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            // Only what ships: a file's own tests start at its first `#[cfg(test)]`.
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for part in code.split("\"bad_command: ").skip(1) {
+                let Some(end) = part.find('"') else { continue };
+                let sentence = format!("bad_command: {}", &part[..end]);
+                if part[..end].contains('{') || part[..end].contains('\\') {
+                    continue; // formatted: cut to its code, as it may hold the line
+                }
+                if !SAFE_BAD_COMMANDS.contains(&sentence.as_str()) {
+                    missing.push(format!("{}: {sentence}", f.display()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in SAFE_BAD_COMMANDS: {missing:#?}");
     }
 }

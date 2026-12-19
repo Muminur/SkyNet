@@ -14,8 +14,8 @@ prompt, no UAC):
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | 21.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 650 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
-| `SkyNet-Setup-Offline.exe` | 470 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
+| `SkyNet-Setup.exe` | about 22.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 650 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:
 
@@ -73,7 +73,7 @@ The download goes through `%LOCALAPPDATA%\Package Cache` (Burn's cache)
 and is deleted there once the model is installed: about 1.3 GB on the
 system drive while it installs, 650 MB after. Burn keeps only the setup's
 engine (about 1.4 MB, also for the offline setup) and the SkyNet MSI
-(about 21 MB) in that cache, for the uninstall.
+(about 21.5 MB) in that cache, for the uninstall.
 
 The setup's icon and the 64 px logo on its pages come from
 `assets/brand/skynet.ico` and `assets/brand/setup-logo-64.png`
@@ -126,9 +126,8 @@ setting changes.
 ## Build
 
 You need Rust (the GNU or MSVC toolchain), WiX v4 or later (the `wix`
-command) and the brain's sources (`clients/brain/server`, on the
-`rust-brain` branch until it is merged) or a built `skynet-brain.exe`.
-WiX is a .NET tool; with the .NET SDK (6 or later):
+command) and the brain's sources (`clients/brain/server`) or a built
+`skynet-brain.exe`. WiX is a .NET tool; with the .NET SDK (6 or later):
 
 ```
 dotnet tool install --global wix --version 5.0.2
@@ -137,11 +136,13 @@ dotnet tool install --global wix --version 5.0.2
 Then, from the repository root:
 
 ```
+powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1
 powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -BrainWorkspace <a clients folder with brain\server>
 powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Brain <skynet-brain.exe>
 ```
 
-The script builds `skynet.exe` and the brain in release with `--locked`,
+The script builds `skynet.exe` and the brain (this workspace's, when neither
+`-Brain` nor `-BrainWorkspace` is given) in release with `--locked`,
 writes `skynet.ico` (`cargo run -p skynet-app --example icon -- OUT.ico`,
 a copy of `assets\brand\skynet.ico`, which `packaging\brand\build-brand.ps1`
 renders from the mark's SVG; both programs also carry it as their icon

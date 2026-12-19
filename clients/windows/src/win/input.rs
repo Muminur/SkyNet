@@ -9,14 +9,33 @@
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
+//! In both modes, keys and text never go to a password field, or to a focus
+//! that cannot be checked, unless the user confirmed the line for it
+//! (`Input::confirm_secure_entry`, [`crate::secure`],
+//! `safety::secure_entry`); a confirmed line never goes to a field known not
+//! to be one. The check runs before the first key, and again before each
+//! part of typed text after a Tab or line break ([`SEGMENT_SETTLE`] after
+//! it): a refusal says how many characters went out first
+//! (`Input::take_typed`). The same check answers the brain's question about
+//! the focus (`Input::focus_kind`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Input;
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
-use skynet_client_core::protocol::Mode;
+use skynet_client_core::protocol::{FocusKind, Mode};
+use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Subtree,
+    UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
+};
+use windows::core::Interface;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow, PtInRect, ScreenToClient};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
@@ -38,6 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::secure;
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -54,6 +74,15 @@ pub struct WinInput {
     pressed: Option<Instant>,
     /// The target the last Background line went to (a stop lets go there).
     bound: Option<TargetBinding>,
+    /// The user confirmed the line being posted as keys into a password
+    /// field (`Input::confirm_secure_entry`); false for every other line.
+    secure_ok: bool,
+    /// The last post was refused by the password-field floor after this
+    /// many characters of its text (`Input::take_typed`).
+    typed: Option<usize>,
+    /// When the last line that may move the focus (a click, a Tab or line
+    /// break: [`keys::moves_focus`]) went out.
+    focus_moved: Option<Instant>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -155,6 +184,310 @@ fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: boo
             return Err("off_target_window".into());
         }
         Ok(h)
+    }
+}
+
+/// A search that found nothing is no error: UI Automation answers it with a
+/// null result, which the bindings turn into an error whose code is S_OK (a
+/// failure's code is negative). The two must never be taken for each other:
+/// "nothing found" is an answer, a failure is not ([`secure::Scan::Failed`]).
+fn nothing_found(e: &windows::core::Error) -> bool {
+    e.code().is_ok()
+}
+
+/// A UI Automation client for this thread, and the element of window `h`.
+/// None when it cannot be had (a window that is gone, an app that does not
+/// answer within a second).
+fn uia_window(h: HWND) -> Option<(IUIAutomation, IUIAutomationElement)> {
+    // SAFETY: COM is initialized on the calling thread (`win::init`); `h` is
+    // a window the caller checked.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(u2) = uia.cast::<IUIAutomation2>() {
+            let _ = u2.SetConnectionTimeout(1000);
+            let _ = u2.SetTransactionTimeout(1000);
+        }
+        let window = uia.ElementFromHandle(h).ok()?;
+        Some((uia, window))
+    }
+}
+
+/// Whether the element `window` or anything under it is a password field:
+/// its own IsPassword, then one search that stops at the first. IsPassword
+/// only, never a value.
+fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement) -> secure::Scan {
+    use secure::Scan;
+    // SAFETY: property reads and one search on elements UI Automation gave.
+    unsafe {
+        match window.CurrentIsPassword() {
+            Ok(password) if password.as_bool() => return Scan::Found,
+            Ok(_) => {}
+            Err(_) => return Scan::Failed,
+        }
+        let Ok(password) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
+            return Scan::Failed;
+        };
+        match window.FindFirst(TreeScope_Subtree, &password) {
+            Ok(_) => Scan::Found,
+            Err(e) if nothing_found(&e) => Scan::NoneFound,
+            Err(_) => Scan::Failed,
+        }
+    }
+}
+
+/// Background: whether window `h` (itself and everything under it), or else
+/// the top-level window it sits in, holds any password field.
+fn any_password(h: HWND) -> secure::Scan {
+    use secure::Scan;
+    let Some((uia, window)) = uia_window(h) else {
+        return Scan::Failed;
+    };
+    match search_password(&uia, &window) {
+        Scan::NoneFound => {}
+        found_or_failed => return found_or_failed,
+    }
+    // SAFETY: a plain query; a stale handle answers null.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() {
+        return Scan::Failed;
+    }
+    if root == h {
+        return Scan::NoneFound;
+    }
+    match uia_window(root) {
+        Some((uia, window)) => search_password(&uia, &window),
+        None => Scan::Failed,
+    }
+}
+
+/// Background: the element in window `h` (itself or under it) that has the
+/// keyboard focus, and whether it is a password field. A window that is not
+/// in front usually has none: `Nothing`, which is not "no password field".
+fn focused_element(h: HWND) -> secure::Focus {
+    use secure::Focus;
+    // Never more than a few elements have the focus (a container and its leaf).
+    const MAX_FOCUSED: i32 = 16;
+    let Some((uia, window)) = uia_window(h) else {
+        return Focus::Failed;
+    };
+    // SAFETY: property reads and one search on elements of window `h`.
+    unsafe {
+        let Ok(focused) = uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true)) else {
+            return Focus::Failed;
+        };
+        let found = match window.FindAll(TreeScope_Subtree, &focused) {
+            Ok(found) => found,
+            Err(e) if nothing_found(&e) => return Focus::Nothing,
+            Err(_) => return Focus::Failed,
+        };
+        let n = match found.Length() {
+            Ok(n) if (0..=MAX_FOCUSED).contains(&n) => n,
+            _ => return Focus::Failed,
+        };
+        if n == 0 {
+            return Focus::Nothing;
+        }
+        let (mut password, mut unread) = (false, false);
+        for i in 0..n {
+            let Ok(e) = found.GetElement(i) else {
+                return Focus::Failed;
+            };
+            match e.CurrentIsPassword() {
+                Ok(b) => password |= b.as_bool(),
+                Err(_) => unread = true,
+            }
+        }
+        // A password field among them is one; else what cannot be read is not "no".
+        if password {
+            Focus::Element { password: true }
+        } else if unread {
+            Focus::Failed
+        } else {
+            Focus::Element { password: false }
+        }
+    }
+}
+
+/// Drive: the system's focused element is where keys go; its IsPassword
+/// (and the window's own). A focus, or an IsPassword, that cannot be read
+/// is `Failed`.
+fn drive_focus(h: HWND) -> secure::Focus {
+    use secure::Focus;
+    let Some((uia, window)) = uia_window(h) else {
+        return Focus::Failed;
+    };
+    // SAFETY: property reads on the window and on the system's focused element.
+    unsafe {
+        match window.CurrentIsPassword() {
+            Ok(password) if password.as_bool() => return Focus::Element { password: true },
+            Ok(_) => {}
+            Err(_) => return Focus::Failed,
+        }
+        match uia.GetFocusedElement().and_then(|f| f.CurrentIsPassword()) {
+            Ok(password) => Focus::Element { password: password.as_bool() },
+            Err(_) => Focus::Failed,
+        }
+    }
+}
+
+/// How long the UI Automation questions about one line may take in all,
+/// before they count as not answered. UI Automation's own timeouts
+/// (SetConnectionTimeout, SetTransactionTimeout) do not bound them: a window
+/// whose app did not answer held one search for 140 s (the fixture's
+/// `--hang-uia`, e2e_background.rs). A search of a big window takes seconds
+/// (about a millisecond per classic control, measured there).
+const SEARCH_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Searches that may run at once, counting those past their deadline, which
+/// cannot be stopped: with that many unanswered, no more are started (their
+/// lines are refused at once, as for any search that fails).
+const MAX_SEARCHES: usize = 3;
+
+static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one running search; the count goes back when the thread ends,
+/// however it does.
+struct Running(&'static AtomicUsize);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `work` on a thread of its own, waited for at most `deadline`: its result,
+/// or `fail` when it does not come in time, when it ends without one (a
+/// panic), when the thread cannot be started, and at once when `max` such
+/// threads are running already (`running` counts them). A thread that is
+/// past its deadline runs on until the call it is in returns.
+fn bounded<T: Send + 'static>(
+    running: &'static AtomicUsize,
+    max: usize,
+    deadline: Duration,
+    fail: T,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    if running.fetch_add(1, Ordering::SeqCst) >= max {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return fail;
+    }
+    let count = Running(running);
+    let (tx, rx) = mpsc::channel();
+    let started = std::thread::Builder::new().name("skynet-uia".into()).spawn(move || {
+        let _count = count;
+        let _ = tx.send(work());
+    });
+    if started.is_err() {
+        return fail; // `count` went with the closure
+    }
+    rx.recv_timeout(deadline).unwrap_or(fail)
+}
+
+/// What window `h`, which keys would go to, is (or holds the focus on): a
+/// password field, not one, or unknown. A classic edit control says itself
+/// by its style; any other is asked through UI Automation on a thread of its
+/// own, within `deadline` (at most [`SEARCH_DEADLINE`]), and what is not
+/// answered in time, or cannot be asked (no free search slot, a null
+/// window), is Unknown ([`secure::receiver_kind`], [`secure::focus_kind`]).
+/// `background`: the Background rules (any password field in `h` or its
+/// top-level window, then the element of `h` that has the focus), else
+/// Drive's (the system's focus).
+fn receiver_kind(h: HWND, background: bool, deadline: Duration) -> FocusKind {
+    if h.0.is_null() {
+        return FocusKind::Unknown;
+    }
+    // SAFETY: a plain query; a stale handle answers 0.
+    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+    let class = probe::class_name(h);
+    if let Some(password) = secure::classic(&class, style) {
+        return if password { FocusKind::Password } else { FocusKind::Plain };
+    }
+    let raw = h.0 as isize;
+    bounded(&SEARCHES, MAX_SEARCHES, deadline.min(SEARCH_DEADLINE), FocusKind::Unknown, move || {
+        let _ = super::init(); // this thread's COM apartment
+        let h = probe::hwnd(raw);
+        if background {
+            secure::receiver_kind(&class, style, || any_password(h), || focused_element(h))
+        } else {
+            secure::focus_kind(&class, style, || drive_focus(h))
+        }
+    })
+}
+
+/// Drive: what the control that has the keyboard focus now, in the
+/// foreground window's thread (else the foreground window itself), is.
+fn drive_focus_kind(deadline: Duration) -> FocusKind {
+    // SAFETY: plain reads of the foreground window and its thread's focus.
+    let h = unsafe {
+        let front = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(front, None);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread, &mut gui).is_ok() && !gui.hwndFocus.0.is_null() {
+            gui.hwndFocus
+        } else {
+            front
+        }
+    };
+    receiver_kind(h, false, deadline) // a null window: nothing to tell by, Unknown
+}
+
+/// Before each later part of a typed line is checked again
+/// ([`skynet_client_core::safety::segments`]), the target gets this long to
+/// handle the Tab or line break before it (it may move the focus).
+pub const SEGMENT_SETTLE: Duration = Duration::from_millis(100);
+
+/// The waits and checks again of one line, in all: past it, every later
+/// part's focus is Unknown (asked for, never typed blind).
+const RECHECK_BUDGET: Duration = Duration::from_secs(8);
+
+/// What each later part of a typed line adds to [`RECHECK_BUDGET`]: its wait and a quick check.
+const RECHECK_PER_PART: Duration = Duration::from_millis(200);
+
+/// The budget of one line's checks again: [`RECHECK_BUDGET`], and more for
+/// each later part (`later_parts`), so a long text with many line breaks
+/// still has each part checked rather than called unchecked part way.
+fn recheck_budget(parts: usize) -> Duration {
+    RECHECK_BUDGET + RECHECK_PER_PART * u32::try_from(parts).unwrap_or(u32::MAX)
+}
+
+/// The parts of the line's typed text after the first (after each Tab or
+/// line break, `safety::segments`): each is checked again.
+fn later_parts(events: &[PlannedEvent]) -> usize {
+    events
+        .iter()
+        .map(|e| match e {
+            PlannedEvent::Unicode { text } => safety::segments(text).len().saturating_sub(1),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The checks again of one line, within [`recheck_budget`].
+struct Recheck {
+    left: Duration,
+}
+
+impl Recheck {
+    fn new(budget: Duration) -> Recheck {
+        Recheck { left: budget }
+    }
+
+    /// Waits [`SEGMENT_SETTLE`], then asks `check` with the time left (its
+    /// deadline). Once the budget is spent: Unknown, and nothing is asked.
+    fn kind(&mut self, check: impl FnOnce(Duration) -> FocusKind) -> FocusKind {
+        let start = Instant::now();
+        if self.left <= SEGMENT_SETTLE {
+            self.left = Duration::ZERO;
+            return FocusKind::Unknown;
+        }
+        std::thread::sleep(SEGMENT_SETTLE);
+        let left = self.left.saturating_sub(start.elapsed());
+        let kind = if left.is_zero() { FocusKind::Unknown } else { check(left) };
+        self.left = self.left.saturating_sub(start.elapsed());
+        kind
     }
 }
 
@@ -333,11 +666,73 @@ impl WinInput {
             let _ = self.release_pointer(false);
             self.bound = Some(target);
         }
-        let msgs = background::messages_with(events, &self.pointer)?;
-        let clicks = msgs.iter().any(|m| matches!(*m, Msg::Mouse { msg, .. } if is_press(msg)));
+        // The line's messages, each later part of its typed text (after a
+        // Tab or line break) marked with how many characters went before it:
+        // the focus is found and checked again there.
+        let mut msgs: Vec<(Msg, Option<usize>)> = Vec::new();
+        for (before, part) in keys::typed_parts(events) {
+            let start = msgs.len();
+            msgs.extend(background::messages_with(&part, &self.pointer)?.into_iter().map(|m| (m, None)));
+            if before > 0
+                && let Some(first) = msgs.get_mut(start)
+            {
+                first.1 = Some(before);
+            }
+        }
+        let clicks = msgs.iter().any(|(m, _)| matches!(*m, Msg::Mouse { msg, .. } if is_press(msg)));
         let lock = if clicks { ForegroundLock::take() } else { ForegroundLock(false) };
         let mut focus: Option<HWND> = None;
-        for m in msgs {
+        // The window keys were last checked against for a password field
+        // (again after every click: it may move the focus inside a window).
+        let mut checked: Option<HWND> = None;
+        // Characters of the line's text sent before the part being posted.
+        let mut sent = 0;
+        let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
+        let secure_ok = self.secure_ok;
+        for (m, part) in msgs {
+            if let Some(before) = part {
+                // The Tab or line break just posted may have moved the focus
+                // (to a password field): found and checked again, after a
+                // moment for the target to handle it.
+                sent = before;
+                let (clicked, just) = (self.clicked, self.just_clicked());
+                let mut found = None;
+                let kind = recheck.kind(|left| {
+                    let h = focus_window(target, clicked, just);
+                    let kind = match &h {
+                        Ok(h) => receiver_kind(*h, true, left),
+                        Err(_) => FocusKind::Unknown,
+                    };
+                    found = Some(h);
+                    kind
+                });
+                // Past the budget the focus was not asked about: still found, to post to.
+                let h = match found {
+                    Some(h) => h?,
+                    None => focus_window(target, clicked, just)?,
+                };
+                if let Err(e) = safety::secure_entry(kind, secure_ok) {
+                    self.typed = Some(sent);
+                    return Err(e);
+                }
+                focus = Some(h);
+                checked = Some(h);
+            }
+            if secure::enters(&m) {
+                let h = match focus {
+                    Some(h) => h,
+                    None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
+                };
+                if checked != Some(h) {
+                    // Before anything is typed there: never into a password
+                    // field the user did not confirm this line for.
+                    if let Err(e) = safety::secure_entry(receiver_kind(h, true, SEARCH_DEADLINE), secure_ok) {
+                        self.typed = Some(sent);
+                        return Err(e);
+                    }
+                    checked = Some(h);
+                }
+            }
             match m {
                 Msg::Mouse { msg, x, y, wparam } => {
                     let screen = screen_point(x, y);
@@ -367,6 +762,7 @@ impl WinInput {
                         self.clicked = Some(h.0 as isize);
                         self.pressed = Some(Instant::now());
                         focus = None;
+                        checked = None;
                     }
                 }
                 Msg::Wheel { msg, x, y, delta } => {
@@ -505,6 +901,15 @@ impl WinInput {
                 owned_by(front, target),
             )?;
         }
+        if safety::enters_keys(events)
+            && let Err(e) = safety::secure_entry(drive_focus_kind(SEARCH_DEADLINE), self.secure_ok)
+        {
+            // Keys go to whatever has the focus: never a password field the
+            // user did not confirm this line for (nor a confirmed line to a
+            // field that is not one). Checked before anything is sent.
+            self.typed = Some(0);
+            return Err(e);
+        }
         let (screen, layout) = screen_and_layout();
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, a held modifier or another window in
@@ -517,7 +922,12 @@ impl WinInput {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
-        keys::drive(
+        // Typed text is checked again before each part after a Tab or line
+        // break: it may have moved the system's focus to a password field.
+        let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
+        let secure_ok = self.secure_ok;
+        let mut refused_at = None;
+        let driven = keys::drive_checked(
             events,
             screen,
             &layout_fn(layout),
@@ -528,7 +938,15 @@ impl WinInput {
                 std::thread::sleep(Duration::from_millis(ms));
                 watch.check(held)
             },
-        )?;
+            &mut |before, _| {
+                let kind = recheck.kind(drive_focus_kind);
+                safety::secure_entry(kind, secure_ok).inspect_err(|_| refused_at = Some(before))
+            },
+        );
+        if driven.is_err() {
+            self.typed = refused_at;
+        }
+        driven?;
         Ok("hid-events")
     }
 }
@@ -538,17 +956,62 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn confirm_secure_entry(&mut self, confirmed: bool) {
+        self.secure_ok = confirmed;
+    }
+
+    fn tells_focus_kind(&self) -> bool {
+        true
+    }
+
+    /// What the floor would decide for the focus now: Background, the
+    /// control of the target keys would reach ([`focus_window`]; none found
+    /// is Unknown); Drive, the system's focus. A line that may have moved the
+    /// focus less than [`SEGMENT_SETTLE`] ago is waited out first.
+    fn focus_kind(&mut self, mode: Mode, target: Option<TargetBinding>) -> FocusKind {
+        if let Some(wait) = self.focus_moved.map(|t| SEGMENT_SETTLE.saturating_sub(t.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        match (mode, target) {
+            (Mode::Background, Some(target)) => match focus_window(target, self.clicked, self.just_clicked()) {
+                Ok(h) => receiver_kind(h, true, SEARCH_DEADLINE),
+                Err(_) => FocusKind::Unknown,
+            },
+            (Mode::Drive, _) => drive_focus_kind(SEARCH_DEADLINE),
+            _ => FocusKind::Unknown,
+        }
+    }
+
+    fn take_typed(&mut self) -> Option<usize> {
+        self.typed.take()
+    }
+
+    /// An element action through UI Automation (Focus, Invoke, a value set)
+    /// may have moved the focus: the next `focus_kind` waits as after a click.
+    fn focus_moved(&mut self) {
+        self.focus_moved = Some(Instant::now());
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
-        match mode {
-            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
+        self.typed = None;
+        let posted = match mode {
+            Mode::Background => match target {
+                Some(target) => self.background(events, target),
+                None => Err("no_target_app".into()),
+            },
             Mode::Drive => self.drive(events, target),
-            Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
+            Mode::DryRun | Mode::Guide => return Err("bad_command: nothing is posted in this mode".into()),
+        };
+        if keys::moves_focus(events) {
+            // Even when it stopped part way: what went out may move the focus.
+            self.focus_moved = Some(Instant::now());
         }
+        posted
     }
 
     /// Drive mode's held keys and buttons, then the buttons the Background
@@ -631,5 +1094,149 @@ impl WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{Error, HRESULT};
+
+    /// A search that found nothing comes back from UI Automation as a null
+    /// result, which the bindings make an error whose code is S_OK; every
+    /// failure has a negative code. Mixing them up is the bug this guards:
+    /// "nothing found" is an answer ("no password field here"), a failure
+    /// is not ("cannot tell", which counts as a password field).
+    #[test]
+    fn nothing_found_is_told_from_a_failure() {
+        assert!(nothing_found(&Error::empty()));
+        for code in [
+            0x8013_1505u32, // UIA_E_TIMEOUT
+            0x8013_1501,    // UIA_E_ELEMENTNOTAVAILABLE
+            0x8000_4005,    // E_FAIL
+            0x8007_0005,    // E_ACCESSDENIED
+            0x8001_0108,    // RPC_E_DISCONNECTED
+            0x8000_FFFF,    // E_UNEXPECTED
+        ] {
+            assert!(!nothing_found(&Error::from_hresult(HRESULT(code as i32))), "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn a_search_that_answers_in_time_is_taken_and_one_that_does_not_counts_as_failed() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(bounded(&RUNNING, 3, Duration::from_secs(10), 0, || 7), 7);
+        // Slow: `fail` after the deadline, not when the work ends.
+        let begun = Instant::now();
+        let slow = bounded(&RUNNING, 3, Duration::from_millis(100), 0, || {
+            std::thread::sleep(Duration::from_millis(1500));
+            7
+        });
+        assert_eq!(slow, 0);
+        assert!(begun.elapsed() < Duration::from_millis(1000), "waited for the work: {:?}", begun.elapsed());
+        // The thread runs on past its deadline, and counts until it ends.
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 1);
+        let end = Instant::now() + Duration::from_secs(10);
+        while RUNNING.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < end, "the count never went back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn no_more_searches_start_while_the_most_are_unanswered() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = mpsc::channel::<()>();
+        // One that never answers (until released) takes the only place.
+        assert_eq!(
+            bounded(&RUNNING, 1, Duration::from_millis(50), "failed", move || {
+                let _ = held.recv();
+                "answered"
+            }),
+            "failed"
+        );
+        // The next is refused at once, and its work does not start.
+        let begun = Instant::now();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let next = bounded(&RUNNING, 1, Duration::from_secs(10), "failed", move || {
+            flag.store(true, Ordering::SeqCst);
+            "answered"
+        });
+        assert_eq!(next, "failed");
+        assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
+        assert!(!started.load(Ordering::SeqCst));
+        // Once the first ends, the place is free again.
+        drop(release);
+        let end = Instant::now() + Duration::from_secs(10);
+        while RUNNING.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < end, "the count never went back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(bounded(&RUNNING, 1, Duration::from_secs(10), "failed", || "answered"), "answered");
+    }
+
+    /// The waits and checks again of one line share one budget: each waits
+    /// for the target first and gets what is left as its deadline; once it
+    /// is spent, every later part is Unknown without asking.
+    #[test]
+    fn checks_again_share_one_budget_and_past_it_the_focus_is_unknown() {
+        let mut r = Recheck::new(Duration::from_millis(300));
+        let begun = Instant::now();
+        let mut deadlines = Vec::new();
+        let kind = r.kind(|left| {
+            deadlines.push(left);
+            std::thread::sleep(Duration::from_millis(150));
+            FocusKind::Password
+        });
+        assert_eq!(kind, FocusKind::Password);
+        assert!(begun.elapsed() >= SEGMENT_SETTLE + Duration::from_millis(150), "waited for the target first");
+        assert!(deadlines[0] <= Duration::from_millis(200), "the deadline is what is left: {deadlines:?}");
+        // About 50 ms left: less than one wait, so no more asking.
+        let kind = r.kind(|_| panic!("nothing is asked past the budget"));
+        assert_eq!(kind, FocusKind::Unknown);
+        assert_eq!(r.kind(|_| FocusKind::Plain), FocusKind::Unknown, "and it stays spent");
+        const { assert!(RECHECK_BUDGET.as_secs() == 8 && SEGMENT_SETTLE.as_millis() == 100) };
+    }
+
+    /// A long text with many Tabs or line breaks: the budget grows with its
+    /// parts, so each still gets its wait and a check of its own (not
+    /// "could not check" part way because the line is long).
+    #[test]
+    fn the_budget_grows_with_the_parts_of_the_line() {
+        let text = |breaks: usize| vec![PlannedEvent::Unicode { text: "line\n".repeat(breaks) + "end" }];
+        assert_eq!(later_parts(&text(0)), 0);
+        assert_eq!(later_parts(&text(90)), 90);
+        assert_eq!(recheck_budget(0), RECHECK_BUDGET);
+        let parts = 90;
+        let mut r = Recheck::new(recheck_budget(later_parts(&text(parts))));
+        // Every part waits its settle and takes a quick check: none comes back Unknown.
+        for i in 0..parts {
+            let kind = r.kind(|left| {
+                assert!(left > Duration::ZERO);
+                FocusKind::Plain
+            });
+            assert_eq!(kind, FocusKind::Plain, "part {i}");
+        }
+    }
+
+    /// A focus that cannot be told about is never "plain": a null window,
+    /// and a search slot that is not free.
+    #[test]
+    fn what_cannot_be_asked_is_unknown() {
+        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), true, SEARCH_DEADLINE), FocusKind::Unknown);
+        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), false, SEARCH_DEADLINE), FocusKind::Unknown);
+    }
+
+    #[test]
+    fn a_search_that_panics_counts_as_failed_and_leaves_no_count() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let got = bounded(&RUNNING, 3, Duration::from_secs(10), "failed", || -> &'static str { panic!("a provider crashed") });
+        assert_eq!(got, "failed");
+        let end = Instant::now() + Duration::from_secs(10);
+        while RUNNING.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < end, "the count never went back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

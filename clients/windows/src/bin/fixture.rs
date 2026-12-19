@@ -25,6 +25,17 @@
 //!   process keeps its right to take the foreground until the person's next
 //!   input, and the first click SkyNet posts to it would use that right:
 //!   not what a real app that was shown active at launch can do.)
+//! - `--no-password`: no Password field (and no label for it): a window with
+//!   no password field in it at all.
+//! - `--controls=N`: N more small labels in the window (below its visible
+//!   part), for how a search of its UI Automation tree grows with its size.
+//! - `--hang-uia`: the window does not answer an accessibility client (its
+//!   thread sleeps 20 s in WM_GETOBJECT): an app that is hung as far as UI
+//!   Automation can tell. Nothing else of it is changed.
+//! - `--dialog-keys`: Tab moves the focus to the next field, as in a
+//!   dialog or a login form (the message loop goes through
+//!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
+//!   the Password field.
 
 #[cfg(not(windows))]
 fn main() {
@@ -51,10 +62,11 @@ mod app {
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
-        GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+        GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
         TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+        WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_TIMER,
         WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_GROUP, WS_MAXIMIZE, WS_POPUP, WS_TABSTOP,
         WS_VISIBLE,
     };
@@ -71,6 +83,9 @@ mod app {
     const MK_LBUTTON: usize = 0x0001;
     /// `--report`: say what changed and which mouse messages arrived.
     static REPORT: AtomicBool = AtomicBool::new(false);
+    /// `--hang-uia`: an accessibility client waits for the answer, in vain.
+    static HANG_UIA: AtomicBool = AtomicBool::new(false);
+    const HANG_UIA_MS: u64 = 20_000;
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
@@ -133,6 +148,11 @@ mod app {
             WM_MOUSEMOVE if report && wparam.0 & MK_LBUTTON != 0 => {
                 say(&format!("mouse drag {x} {y}"));
                 LRESULT(0)
+            }
+            WM_GETOBJECT if HANG_UIA.load(Ordering::Relaxed) => {
+                std::thread::sleep(std::time::Duration::from_millis(HANG_UIA_MS));
+                // SAFETY: default handling, after the wait.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_TIMER => {
                 // SAFETY: our own window and timer.
@@ -226,16 +246,18 @@ mod app {
                 NAME_ID,
                 [100, 12, 300, 26],
             )?;
-            child(hwnd, w!("STATIC"), w!("Password"), 0, 101, [12, 56, 80, 20])?;
-            let secret: Vec<u16> = SECRET.encode_utf16().chain(Some(0)).collect();
-            child(
-                hwnd,
-                w!("EDIT"),
-                PCWSTR(secret.as_ptr()),
-                (WS_BORDER | WS_TABSTOP).0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-                PASSWORD_ID,
-                [100, 52, 300, 26],
-            )?;
+            if !flag("--no-password") {
+                child(hwnd, w!("STATIC"), w!("Password"), 0, 101, [12, 56, 80, 20])?;
+                let secret: Vec<u16> = SECRET.encode_utf16().chain(Some(0)).collect();
+                child(
+                    hwnd,
+                    w!("EDIT"),
+                    PCWSTR(secret.as_ptr()),
+                    (WS_BORDER | WS_TABSTOP).0 | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+                    PASSWORD_ID,
+                    [100, 52, 300, 26],
+                )?;
+            }
             child(
                 hwnd,
                 w!("BUTTON"),
@@ -265,8 +287,16 @@ mod app {
                     [266, 150, 150, 24],
                 )?;
             }
+            let extra: i32 = std::env::args()
+                .skip(1)
+                .find_map(|a| a.strip_prefix("--controls=").and_then(|n| n.parse().ok()))
+                .unwrap_or(0);
+            for i in 0..extra.clamp(0, 5000) {
+                child(hwnd, w!("STATIC"), w!("x"), 0, 1000 + i, [0, 400, 10, 10])?;
+            }
             // From here on (the fields' initial text is no change to report).
             REPORT.store(report, Ordering::Relaxed);
+            HANG_UIA.store(flag("--hang-uia"), Ordering::Relaxed);
             let front = GetForegroundWindow();
             let shown = if maximized.0 != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW };
             let _ = ShowWindow(hwnd, shown);
@@ -278,11 +308,15 @@ mod app {
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
+            let dialog_keys = flag("--dialog-keys");
             let mut msg = MSG::default();
             // 0 is WM_QUIT and -1 an error: both end the loop (never spin on -1).
             while skynet_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
                 == skynet_windows::hooks::Pumped::Message
             {
+                if dialog_keys && IsDialogMessageW(hwnd, &msg).as_bool() {
+                    continue; // Tab moved the focus (handled as a dialog does)
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

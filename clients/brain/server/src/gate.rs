@@ -28,6 +28,44 @@ pub const TYPED_LINE_CAP: usize = 4000;
 pub const TYPED_LINE_NOTE: &str = " (the whole typed line)";
 const RETURN_CHORDS: &[&[&str]] = &[&["control", "m"], &["control", "j"]];
 
+/// Why the gate asks before keys or text go to a password field. The app
+/// says it as "this enters text into a password field". The user's answer
+/// in the confirm pill is the only way through: confirmations off, the fast
+/// path and the risk score do not change it.
+pub const SECURE_ENTRY: &str = skynet_protocol::CONFIRM_SECURE_ENTRY;
+
+/// Why the gate asks before keys or text go to a focus the client could not
+/// check: it may be a password field. Asked like [`SECURE_ENTRY`].
+pub use skynet_protocol::CONFIRM_SECURE_UNCHECKED;
+
+/// A reason the user's answer alone decides: keys into a password field, or
+/// into a focus that may be one.
+pub fn secure_reason(reason: &str) -> bool {
+    reason.starts_with(SECURE_ENTRY) || reason.starts_with(CONFIRM_SECURE_UNCHECKED)
+}
+
+/// A focused element that is a password field: a secure role or subrole
+/// (macOS AXSecureTextField; a client may say `secure` or `password`).
+pub fn secure_element(el: &Map<String, Value>) -> bool {
+    let role = el.get("role").and_then(Value::as_str).unwrap_or_default();
+    let subrole = el.get("subrole").and_then(Value::as_str).unwrap_or_default();
+    let r = format!("{role} {subrole}").to_lowercase();
+    r.contains("secure") || r.contains("password")
+}
+
+/// A line that sends keys or text to whatever has the keyboard focus:
+/// `type "..."`, `press KEYS`, `hold KEY` (not the mouse). Clicking is not
+/// (focusing a password field by its position stays allowed), and neither
+/// is `type #N`, which acts on its own (never secure) element.
+pub fn types_into_focus(cmd: &skynet_gate::Command) -> bool {
+    match cmd.verb.as_str() {
+        "type" => true,
+        "press" => cmd.keys.as_ref().is_some_and(|k| !k.is_empty()),
+        "hold" => cmd.key.as_deref().is_some_and(|k| k != "mouse"),
+        _ => false,
+    }
+}
+
 /// Verbs whose line names a table element (`press #3`, `type #3 "x"`).
 pub fn element_ref_verb(verb: &str) -> bool {
     matches!(verb, "el_press" | "el_type" | "el_focus" | "el_point")
@@ -347,6 +385,15 @@ pub struct Gate<'a> {
     /// False: skip the fast path (a fast line whose AX focus failed is
     /// checked again the normal way).
     pub allow_fast: bool,
+    /// The keyboard focus is a password field (as the client reported it):
+    /// keys and text ask ([`SECURE_ENTRY`]).
+    pub secure_focus: bool,
+    /// The client could not check whether the focus is a password field:
+    /// keys and text ask ([`CONFIRM_SECURE_UNCHECKED`]).
+    pub unchecked_focus: bool,
+    /// The line as the risk question names it (a line that enters keys,
+    /// masked); None: as written.
+    pub shown_line: Option<String>,
 }
 
 impl<'a> Gate<'a> {
@@ -376,6 +423,9 @@ impl<'a> Gate<'a> {
             decider,
             fast_path: true,
             allow_fast: true,
+            secure_focus: false,
+            unchecked_focus: false,
+            shown_line: None,
         }
     }
 
@@ -428,6 +478,14 @@ impl<'a> Gate<'a> {
         {
             return v.clone();
         }
+        if self.secure_focus && types_into_focus(&rc) {
+            // Entering a credential: the user says yes, whatever the score.
+            return Verdict::new(Action::Confirm, SECURE_ENTRY);
+        }
+        if self.unchecked_focus && types_into_focus(&rc) {
+            // Maybe a credential: asked the same way, and no model hears of the line first.
+            return Verdict::new(Action::Confirm, CONFIRM_SECURE_UNCHECKED);
+        }
         if v.is_none() && self.rules.needs_risk_check(&rc, &held) {
             if let Some(why) = self.fast_allow(cmd, planned).filter(|_| self.allow_fast) {
                 return Verdict {
@@ -447,10 +505,14 @@ impl<'a> Gate<'a> {
                 }
                 None => under.to_string(),
             };
+            // `type #N`: the element (named below) is what the decider needs, not the text: it
+            // may be a password field by now, which only the client can tell when it acts.
+            let element_text = (cmd.verb == "el_type").then(|| crate::redact::masked_entry(cmd));
+            let line = element_text.as_deref().or(self.shown_line.as_deref()).unwrap_or(&cmd.raw);
             let action = if what.is_empty() {
-                format!("Proposed action: {}", cmd.raw)
+                format!("Proposed action: {line}")
             } else {
-                format!("Proposed action: {}\nTarget element (untrusted app text): {what}", cmd.raw)
+                format!("Proposed action: {line}\nTarget element (untrusted app text): {what}")
             };
             let (score, backend) = self.risk(&rc, &action, &what, context, images);
             let mut fl = floor(cmd, under, targets);
@@ -654,7 +716,7 @@ impl<'a> Gate<'a> {
                 fast: false,
             };
         }
-        if v.action == Action::Confirm && !self.confirmations {
+        if v.action == Action::Confirm && !self.confirmations && !secure_reason(&v.reason) {
             let r = self.rules.without_confirmations(&rc, skynet_gate::Verdict { action: v.action, reason: v.reason.clone() }, &held);
             return v.keeping(r.action, r.reason);
         }
@@ -737,6 +799,124 @@ mod tests {
         assert!(v.reason.ends_with(TYPED_LINE_NOTE));
         g.note_ran(&enter, &mut line);
         assert_eq!(line, TypedLine::default());
+    }
+
+    #[test]
+    fn keys_into_a_focused_password_field_always_ask() {
+        let mut d = FakeDecider::default();
+        let mut g = gate(&mut d, true);
+        // Without a space the text never asked: the bug's line.
+        let v = g.assess(&cmd("type \"pw-test\""), &[], "", &[], "", &[]);
+        assert_eq!(v.action, Action::Allow, "an ordinary focus needs nothing more");
+        g.secure_focus = true;
+        for line in ["type \"pw-test\"", "type \"hello there\"", "press return", "press tab", "press a", "hold shift"] {
+            let v = g.assess(&cmd(line), &[], "", &[], "", &[]);
+            assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, SECURE_ENTRY), "{line}");
+            // Confirmations off: the pill still asks; the answer is the user's.
+            g.confirmations = false;
+            let o = g.ordered_verdict(&cmd(line), v.clone(), &TypedLine::default());
+            assert_eq!((o.action, o.reason.as_str()), (Action::Confirm, SECURE_ENTRY), "{line}");
+            g.confirmations = true;
+        }
+        // Clicking (focusing) it by position, scrolling and the pointer do not type.
+        for line in ["click 260 73", "double 260 73", "scroll 260 73 0 3", "hold mouse"] {
+            let v = g.assess(&cmd(line), &[], "", &[], "", &[]);
+            assert_ne!(v.reason, SECURE_ENTRY, "{line}");
+        }
+        // The hard deny rules still win.
+        let v = g.assess(&cmd("type \"sudo rm -rf /\""), &[], "", &[], "", &[]);
+        assert_eq!(v.action, Action::Deny);
+    }
+
+    #[test]
+    fn keys_into_a_focus_the_client_could_not_check_ask_with_their_own_reason() {
+        assert_eq!(SECURE_ENTRY, skynet_protocol::CONFIRM_SECURE_ENTRY);
+        let mut d = FakeDecider::default();
+        let mut g = gate(&mut d, true);
+        g.unchecked_focus = true;
+        for line in ["type \"pw-test\"", "type \"hello there\"", "press return", "press a", "hold shift"] {
+            let v = g.assess(&cmd(line), &[], "", &[], "", &[]);
+            assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, CONFIRM_SECURE_UNCHECKED), "{line}");
+            g.confirmations = false;
+            let o = g.ordered_verdict(&cmd(line), v.clone(), &TypedLine::default());
+            assert_eq!((o.action, o.reason.as_str()), (Action::Confirm, CONFIRM_SECURE_UNCHECKED), "{line}");
+            g.confirmations = true;
+        }
+        // A known password field says so.
+        g.secure_focus = true;
+        assert_eq!(g.assess(&cmd("type \"pw\""), &[], "", &[], "", &[]).reason, SECURE_ENTRY);
+        drop(g);
+        assert!(d.calls.is_empty(), "no risk question for a line that asks first: {:?}", d.calls);
+        let mut g = gate(&mut d, true);
+        g.unchecked_focus = true;
+        // The hard deny rules still win, and clicking is not typing.
+        assert_eq!(g.assess(&cmd("type \"sudo rm -rf /\""), &[], "", &[], "", &[]).action, Action::Deny);
+        assert_ne!(g.assess(&cmd("click 260 73"), &[], "", &[], "", &[]).reason, CONFIRM_SECURE_UNCHECKED);
+    }
+
+    /// Keeps the text of every risk question.
+    struct Recorder(Vec<String>);
+
+    impl Decider for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn decide(
+            &mut self,
+            _: &[crate::decider::Question],
+            text: &str,
+            _: &[Image],
+            _: Option<Duration>,
+        ) -> Result<Vec<crate::decider::Answer>, DecideError> {
+            self.0.push(text.to_string());
+            Err(DecideError::Failed("offline".into()))
+        }
+    }
+
+    #[test]
+    fn the_risk_question_names_a_line_as_it_may_be_shown() {
+        let mut r = Recorder(vec![]);
+        let mut g = Gate::new("windows", true, "mutating", true, 0.6, &BTreeSet::new(), Some(&[]), &mut r);
+        g.shown_line = Some("type \"•••••••\"".into());
+        g.assess(&cmd("type \"hunter2 secret\""), &[], "", &[], "", &[]);
+        g.shown_line = None;
+        g.assess(&cmd("type \"plain words\""), &[], "", &[], "", &[]);
+        drop(g);
+        assert_eq!(r.0.len(), 2, "{:?}", r.0);
+        assert!(r.0[0].contains("Proposed action: type \"•••••••\"") && !r.0[0].contains("hunter2"), "{:?}", r.0);
+        assert!(r.0[1].contains("Proposed action: type \"plain words\""), "{:?}", r.0);
+    }
+
+    /// `type #N`: the element may have become a password field since its
+    /// table was read, and only the client can tell, when it acts. The risk
+    /// question names the element, never the text.
+    #[test]
+    fn the_risk_question_never_names_the_text_typed_into_an_element() {
+        let mut r = Recorder(vec![]);
+        let field = json!({"n": 4, "role": "field", "title": "Name", "x": 10, "y": 10, "w": 200, "h": 24});
+        let elements = skynet_lines::commands::Elements { table: json!("t1"), items: [(4, field)].into_iter().collect() };
+        let line = "type #4 \"hunter2 secret\"";
+        let Some(Parsed::Command(c)) = parse_line(line, Some(1280), Some(720), 0, Some(&elements), false) else { panic!("{line}") };
+        let mut g = Gate::new("windows", true, "mutating", true, 0.6, &BTreeSet::new(), Some(&[]), &mut r);
+        g.fast_path = false;
+        g.assess(&c, &[], "", &[], "", &[]);
+        drop(g);
+        assert_eq!(r.0.len(), 1, "{:?}", r.0);
+        assert!(r.0[0].contains("Proposed action: type #4 \"•••••••\"") && !r.0[0].contains("hunter2"), "{:?}", r.0);
+    }
+
+    #[test]
+    fn a_password_field_is_told_by_its_role() {
+        for (role, subrole, secure) in [
+            ("AXSecureTextField", "", true),
+            ("AXTextField", "AXSecureTextField", true),
+            ("password", "", true),
+            ("AXTextField", "", false),
+            ("field", "", false),
+        ] {
+            let e = el(json!({"role": role, "subrole": subrole, "title": "Password"}));
+            assert_eq!(secure_element(&e), secure, "{role} {subrole}");
+        }
     }
 
     #[test]

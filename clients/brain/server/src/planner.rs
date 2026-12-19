@@ -11,7 +11,7 @@
 //! Not ported: letting go of a held mouse button where it went down (see
 //! the README).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,7 +27,11 @@ use serde_json::{Map, Value, json};
 
 use crate::decider::Decider;
 use crate::frames::Frame;
-use crate::gate::{AX_FOCUS_FAILED, Gate, Verdict, command_element, element_describe};
+use crate::gate::{AX_FOCUS_FAILED, Gate, SECURE_ENTRY, Verdict, command_element, element_describe, secure_reason};
+use skynet_protocol::{
+    CONFIRM_SECURE_UNCHECKED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, safe_key_error,
+    secure_refusal,
+};
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
@@ -51,6 +55,16 @@ pub const GUIDE_VERBS: &[&str] = &[
 pub const CLIPBOARD_NOTICE: &str = "I copied a picture to your clipboard. It replaced what you had copied before.";
 const TEXT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"];
 pub const STOPPED_BEFORE_SEND: &str = "stopped before send";
+/// How a task stopped by a failed or denied command begins its message: the
+/// words the app looks for to put its own explanation in its place, then the
+/// brain's own (`stop_why`).
+pub const GENERIC_STOP: &str = "command failed or denied";
+/// How much of the line and of the reason a stop message tells.
+const STOP_LINE_CHARS: usize = 60;
+const STOP_WHY_CHARS: usize = 160;
+/// Text typed into a password field is scrubbed from what the model said in
+/// the logs when it is at least this long (a shorter run would hit ordinary words).
+const MIN_SCRUBBED_SECRET: usize = 3;
 const MAX_RECOVERIES: u32 = 2;
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
 const DONE_THRESHOLD: f64 = 0.5;
@@ -167,6 +181,34 @@ fn moves_focus(cmd: &Command) -> bool {
     v == "press" && !keys(cmd).iter().all(|k| MODIFIER_KEYS.contains(&k.as_str()))
 }
 
+/// A line that sends keys or text to where the keyboard focus is (or to an
+/// element, `type #N`): it is shown masked until the client acknowledged it.
+fn enters_keys(cmd: &Command) -> bool {
+    cmd.verb == "el_type" || crate::gate::types_into_focus(&crate::gate::rule_command(cmd))
+}
+
+/// What the planner is told when a password field refused a line it will
+/// not confirm (`SECURE_FIELD_ELEMENT`, `NOT_SECURE_FIELD`), or None.
+fn secure_hint(error: &str) -> Option<&'static str> {
+    if error.starts_with(SECURE_FIELD_ELEMENT) {
+        Some(
+            "that element is a password field, and SkyNet never types into one by its number. Click the field by its \
+             position, then write type \"...\" without #N; the user is asked first.",
+        )
+    } else if error.starts_with(NOT_SECURE_FIELD) {
+        Some(
+            "the keyboard focus is not a password field any more, so the rest of that line was not typed. Look at \
+             the screenshot to see where the focus is before you type again.",
+        )
+    } else {
+        None
+    }
+}
+
+/// What a gate's or decider's words about a line that enters keys are
+/// replaced by when they could repeat keys too short to mask in place.
+pub const REASON_NOT_SHOWN: &str = "reason not shown: it could repeat the keys of the line";
+
 fn keys(cmd: &Command) -> Vec<String> {
     cmd.args
         .get("keys")
@@ -232,6 +274,8 @@ pub struct Outcome {
 pub struct Plan {
     pub targets: Vec<Map<String, Value>>,
     pub held: Vec<String>,
+    /// The keyboard focus is a password field when the line runs.
+    pub secure_focus: bool,
 }
 
 pub struct Brain {
@@ -244,6 +288,11 @@ pub struct Brain {
     guide: bool,
     max_turns: u32,
     scripted: bool,
+    /// The provider is the Demo model, whose lines are never sent to the
+    /// client outside dry-run (see `execute`).
+    demo: bool,
+    /// The lines now are a saved routine's own steps, not the provider's.
+    replaying: bool,
     elements_on: bool,
     /// The space the model writes X Y in: pixels or norm1000.
     space: String,
@@ -266,12 +315,39 @@ pub struct Brain {
     done_summary: Option<String>,
     interrupted: bool,
     killswitch: Option<String>,
+    /// What the gate (or the user at the pill) said to the line just denied.
+    denial: Option<String>,
+    /// Lines that sent text or keys into a password field, as written, each
+    /// with its masked form: wherever they are shown, logged or told to a
+    /// model they are the masked one (`redact::masked_entry`).
+    secure_lines: BTreeMap<String, String>,
+    /// Those of `secure_lines` masked only because SkyNet could not check
+    /// the field ("could not check"): not known to be a password, so their
+    /// text is no secret, and they are shown as written again once the
+    /// client finds an ordinary field.
+    unsure_lines: BTreeSet<String>,
+    /// The text typed into fields known to be password fields in this task:
+    /// scrubbed from the model's own words in what is logged.
+    secrets: BTreeSet<String>,
+    /// The task this brain plans and the person's words for it: retitled
+    /// (secrets masked) as soon as a line is known to enter a password field.
+    pub title_task: Option<(i64, String)>,
+    /// Direct lines (`raw`: instant commands, control `act`, Insert): a
+    /// refusal stops them, the model gets no hint.
+    direct: bool,
+    /// The last `execute` failed with the client's own words (not the brain's).
+    from_client: bool,
+    /// The client's `observed.typed` of the last line it refused.
+    last_typed: Option<usize>,
     recoveries: u32,
     table: Option<ElementTable>,
     focus: Option<Map<String, Value>>,
     pointer_at: Option<(i64, i64)>,
     planned_held: BTreeSet<String>,
     client_stale: bool,
+    /// The keyboard focus is a password field: the client reported it so,
+    /// and the lines since only typed into it.
+    focus_secure: bool,
     last_mutating: Option<Command>,
     last_dispatch_t: Option<f64>,
     last_dispatch_client_t: Option<f64>,
@@ -279,6 +355,8 @@ pub struct Brain {
     repeat_streak: u32,
     prev_actions: Vec<String>,
     turn_actions: Vec<String>,
+    /// `turn_actions` as they may be shown (`shown`).
+    turn_shown: Vec<String>,
     repeat_blocked: Vec<String>,
     turn_verbs: BTreeSet<String>,
     turn_mutated: bool,
@@ -383,6 +461,7 @@ impl Brain {
             None
         };
         let scripted = provider.as_ref().is_some_and(|p| crate::provider::scripted(p.name()));
+        let demo = provider.as_ref().is_some_and(|p| crate::provider::is_demo(p.name()));
         let max_turns = s.cfg.turns_for(&mode);
         let space = match s.cfg.coordinate_space.as_str() {
             "pixels" | "norm1000" => s.cfg.coordinate_space.clone(),
@@ -415,6 +494,8 @@ impl Brain {
             guide: mode == "guide",
             max_turns,
             scripted,
+            demo,
+            replaying: false,
             elements_on,
             confirmed: vec![],
             said: vec![],
@@ -423,12 +504,21 @@ impl Brain {
             done_summary: None,
             interrupted: false,
             killswitch: None,
+            denial: None,
+            secure_lines: BTreeMap::new(),
+            unsure_lines: BTreeSet::new(),
+            secrets: BTreeSet::new(),
+            title_task: None,
+            direct: false,
+            from_client: false,
+            last_typed: None,
             recoveries: 0,
             table: None,
             focus: None,
             pointer_at: None,
             planned_held: BTreeSet::new(),
             client_stale: false,
+            focus_secure: false,
             last_mutating: None,
             last_dispatch_t: None,
             last_dispatch_client_t: None,
@@ -447,6 +537,7 @@ impl Brain {
             repeat_streak: 0,
             prev_actions: vec![],
             turn_actions: vec![],
+            turn_shown: vec![],
             repeat_blocked: vec![],
             turn_verbs: BTreeSet::new(),
             turn_mutated: false,
@@ -500,6 +591,178 @@ impl Brain {
 
     fn trigger(&mut self, why: &str) {
         self.killswitch.get_or_insert_with(|| why.to_string());
+    }
+
+    // ------------------------------------------------- password fields
+
+    /// This line sends text or keys into a field known to be a password
+    /// field: from here on it is shown, logged and told to the model as its
+    /// masked form, and the text itself is scrubbed from what is logged.
+    fn mark_secure(&mut self, cmd: &Command) {
+        self.unsure_lines.remove(&cmd.raw);
+        self.unsure_lines.remove(cmd.as_written());
+        self.mark_masked(cmd, true);
+    }
+
+    /// This line may send text or keys into a password field: SkyNet could
+    /// not check the field. The line itself is masked wherever it is shown,
+    /// logged or told (until the client finds an ordinary field,
+    /// `unmark_unsure`), but its text is not learned as a secret: nothing
+    /// else is rewritten.
+    fn mark_unsure(&mut self, cmd: &Command) {
+        for key in [cmd.raw.clone(), cmd.as_written().to_string()] {
+            if !self.secure_lines.contains_key(&key) {
+                self.unsure_lines.insert(key);
+            }
+        }
+        self.mark_masked(cmd, false);
+    }
+
+    /// `mark_secure` (`known`) or `mark_unsure`, as the gate's `reason` says.
+    fn mark_for(&mut self, cmd: &Command, reason: &str) {
+        if reason.starts_with(CONFIRM_SECURE_UNCHECKED) { self.mark_unsure(cmd) } else { self.mark_secure(cmd) }
+    }
+
+    fn mark_masked(&mut self, cmd: &Command, known: bool) {
+        let masked = crate::redact::masked_entry(cmd);
+        let new = self.secure_lines.insert(cmd.raw.clone(), masked.clone()).is_none();
+        self.secure_lines.insert(cmd.as_written().to_string(), masked);
+        if known {
+            let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
+            self.learn_secret(text);
+        }
+        if (new || known) && let Some((id, title)) = self.title_task.clone() {
+            // The person's words may hold the line (or, known, the text): the task is listed masked from now on.
+            let shown = self.scrub(&title);
+            if shown != title {
+                self.s.retitle_task(id, &shown);
+            }
+        }
+    }
+
+    /// The client found the field of a line masked only for "could not
+    /// check" is an ordinary one: the line is shown as written again, and
+    /// the task's title with it.
+    fn unmark_unsure(&mut self, cmd: &Command) {
+        let mut changed = false;
+        for key in [cmd.raw.clone(), cmd.as_written().to_string()] {
+            if self.unsure_lines.remove(&key) {
+                self.secure_lines.remove(&key);
+                changed = true;
+            }
+        }
+        if changed && let Some((id, title)) = self.title_task.clone() {
+            let shown = self.scrub(&title);
+            self.s.retitle_task(id, &shown);
+        }
+    }
+
+    /// Text that went, or may go, into a password field: scrubbed from what
+    /// is kept from now on (when long enough not to hit ordinary words).
+    fn learn_secret(&mut self, text: &str) {
+        if text.chars().count() >= MIN_SCRUBBED_SECRET.max(skynet_protocol::MIN_SECRET_CHARS) {
+            self.secrets.insert(text.to_string());
+        }
+    }
+
+    /// A line as it may be shown before the client acknowledged it: a line
+    /// that enters keys is masked (its keys may be a password), any other as
+    /// written.
+    fn shown(&self, cmd: &Command) -> String {
+        if enters_keys(cmd) { crate::redact::masked_entry(cmd) } else { self.written_of(cmd) }
+    }
+
+    /// A line as it may be shown once the client acknowledged it ok: as
+    /// written unless it entered a password field, or this is a dry-run (whose
+    /// lines never reached a field the client could check).
+    fn shown_ran(&self, cmd: &Command) -> String {
+        if enters_keys(cmd) && self.dry_run { crate::redact::masked_entry(cmd) } else { self.written_of(cmd) }
+    }
+
+    /// Words from outside the brain (the gate's rules, the decider) about a
+    /// line that enters keys: what it would type is masked in them; keys too
+    /// short to mask in place drop the words for a fixed phrase when the
+    /// words name them (`protocol::names_token`: quoted, or a word of their own).
+    fn outside(&self, cmd: &Command, reason: &str) -> String {
+        if !enters_keys(cmd) || secure_reason(reason) {
+            return reason.to_string();
+        }
+        let mut out = reason.to_string();
+        let mut parts = crate::redact::entered_text(cmd);
+        parts.sort_by_key(|p| std::cmp::Reverse(p.chars().count()));
+        for part in parts {
+            if part.chars().count() >= skynet_protocol::MIN_SECRET_CHARS {
+                out = out.replace(part.as_str(), crate::redact::PASSWORD_MASK);
+            } else if skynet_protocol::names_token(&out, &part) {
+                return REASON_NOT_SHOWN.to_string();
+            }
+        }
+        out
+    }
+
+    /// The model's own text as it may be logged: every line in it that enters
+    /// keys masked (`type "..."`, `press a`, `hold x`), and secrets scrubbed.
+    fn masked_model_text(&self, text: &str) -> String {
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| {
+                let body = line.trim();
+                let verb = body.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+                if !matches!(verb.as_str(), "type" | "press" | "hold" | "key") {
+                    return line.to_string();
+                }
+                match parse_line(body, None, None, 0, None, cfg!(windows)) {
+                    Some(Parsed::Command(c)) if enters_keys(&c) => crate::redact::masked_entry(&c),
+                    Some(Parsed::Command(_)) => line.to_string(),
+                    // Not a line the brain could read: nothing of it is kept.
+                    _ if verb == "type" => format!("type \"{}\"", crate::redact::PASSWORD_MASK),
+                    _ => format!("{verb} \u{2022}"),
+                }
+            })
+            .collect();
+        self.scrub(&lines.join("\n"))
+    }
+
+    /// `cmd.raw` as it may be shown or kept.
+    fn raw_of(&self, cmd: &Command) -> String {
+        self.secure_lines.get(&cmd.raw).cloned().unwrap_or_else(|| cmd.raw.clone())
+    }
+
+    /// `cmd.as_written()` as it may be shown or kept.
+    fn written_of(&self, cmd: &Command) -> String {
+        self.secure_lines.get(cmd.as_written()).cloned().unwrap_or_else(|| cmd.as_written().to_string())
+    }
+
+    /// `text` (what the model said, say) with every line that entered a
+    /// password field, and the text typed there, masked.
+    fn scrub(&self, text: &str) -> String {
+        let mut lines: Vec<(&String, &String)> = self.secure_lines.iter().filter(|(l, _)| !l.is_empty()).collect();
+        // The longest first: a line goes whole before one inside it.
+        lines.sort_by_key(|(l, _)| std::cmp::Reverse(l.len()));
+        let mut out = text.to_string();
+        for (line, masked) in lines {
+            out = out.replace(line.as_str(), masked);
+        }
+        for secret in &self.secrets {
+            out = out.replace(secret.as_str(), crate::redact::PASSWORD_MASK);
+        }
+        out
+    }
+
+    /// The words a task stops on when `cmd` failed (`error`) or was denied
+    /// (no error: the gate or the user said no): the words every client
+    /// knows, then the line (masked if it entered a password field) and what
+    /// went wrong.
+    fn stop_why(&self, cmd: &Command, error: &str) -> String {
+        let line = clip(&self.shown(cmd), STOP_LINE_CHARS);
+        let why = match (error.is_empty(), &self.denial) {
+            (false, _) => crate::redact::error_text(error, STOP_WHY_CHARS),
+            (true, Some(denied)) => crate::redact::error_text(&format!("denied: {denied}"), STOP_WHY_CHARS),
+            (true, None) => String::new(),
+        };
+        let message = if why.is_empty() { format!("{GENERIC_STOP}: {line}") } else { format!("{GENERIC_STOP}: {line}: {why}") };
+        // What the client said may repeat the text it was given.
+        self.scrub(&message)
     }
 
     // ---------------------------------------------------------------- focus
@@ -573,6 +836,9 @@ impl Brain {
         let focus_key = (v == "press" && ks.iter().any(|k| FOCUS_KEYS.contains(&k.as_str())))
             || (v == "hold" && key.as_deref().is_some_and(|k| FOCUS_KEYS.contains(&k)));
         let text = a.get("text").and_then(Value::as_str).unwrap_or("");
+        // Before this line moves it: is the focus a password field?
+        let secure_focus = self.focus_secure
+            || (!self.client_stale && self.client_focus().is_some_and(|f| crate::gate::secure_element(&f)));
         let mut out: Vec<Option<Map<String, Value>>> = vec![];
         if matches!(v, "click" | "double") && a.contains_key("x") {
             out.push(self.hit(cmd.int("x"), cmd.int("y")));
@@ -604,6 +870,11 @@ impl Brain {
         }
         if moves_focus(cmd) {
             self.client_stale = true;
+            // Typing that stays in a password field leaves the focus there.
+            self.focus_secure = secure_focus
+                && v == "type"
+                && crate::gate::leaves_field_at(text).is_none()
+                && !skynet_gate::rules::has_line_break(text);
             if matches!(v, "el_type" | "type") && crate::gate::leaves_field_at(text).is_some() {
                 self.focus = None;
             } else if matches!(v, "el_focus" | "el_type") {
@@ -623,7 +894,7 @@ impl Brain {
                 self.focus = None;
             }
         }
-        Plan { targets, held }
+        Plan { targets, held, secure_focus }
     }
 
     // ---------------------------------------------------------------- one line
@@ -651,6 +922,9 @@ impl Brain {
     fn repeats(&mut self, cmd: &Command) -> bool {
         let i = self.turn_actions.len();
         self.turn_actions.push(cmd.as_written().to_string());
+        // As it may be shown (a line that enters keys, masked): for the words about repeats.
+        let shown = self.shown(cmd);
+        self.turn_shown.push(shown);
         self.repeat_streak >= 1
             && self.prev_actions.len() > i
             && self.turn_actions[..] == self.prev_actions[..i + 1]
@@ -668,7 +942,7 @@ impl Brain {
     pub fn dispatch(&mut self, cmd: Command, frame: &Frame, plan: Plan) -> Result<(), Cancelled> {
         self.check()?;
         if self.stopping() {
-            self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(&cmd)));
             self.outcomes.push(Outcome {
                 verdict: None,
                 error: None,
@@ -680,8 +954,8 @@ impl Brain {
         if let Some(why) = self.refusal(&cmd) {
             // Refused here, before it gets a command id: the run goes on.
             self.turn_verbs.insert(cmd.verb.clone());
-            self.confirmed.push(format!("{} (refused: {why})", cmd.as_written()));
-            self.feedback.push(format!("{} refused: {why}", cmd.as_written()));
+            self.confirmed.push(format!("{} (refused: {why})", self.shown(&cmd)));
+            self.feedback.push(format!("{} refused: {why}", self.shown(&cmd)));
             self.outcomes.push(Outcome {
                 verdict: Some(Action::Deny),
                 error: Some(why),
@@ -736,6 +1010,14 @@ impl Brain {
             ..Default::default()
         };
         let out = self.gate_and_run(&cmd, &cmd_id, frame, plan);
+        // Known to be a password entry by now (the gate, or the client, said so); a line that
+        // enters keys is kept as written only once the client acknowledged it.
+        let acked = out.as_ref().is_ok_and(|o| o.error.is_none() && !o.skipped && o.verdict != Some(Action::Deny));
+        timing.command = match (enters_keys(&cmd), acked) {
+            (false, _) => self.raw_of(&cmd),
+            (true, true) if !self.dry_run => self.raw_of(&cmd),
+            (true, _) => crate::redact::masked_entry(&cmd),
+        };
         timing.dispatched_t = Some(s.now());
         if let Ok(o) = &out {
             let verdict = match o.verdict {
@@ -795,9 +1077,18 @@ impl Brain {
                 // A call that was already under way may have acted before it failed.
                 let said = if may_have_posted(&e) { "reported an error" } else { "did not run" };
                 let maybe = if may_have_posted(&e) { " and may or may not have taken effect" } else { "" };
-                self.feedback.push(format!("{} {said} ({code}){maybe}: {hint}", cmd.raw));
+                let line = if enters_keys(&cmd) { crate::redact::masked_entry(&cmd) } else { self.raw_of(&cmd) };
+                self.feedback.push(self.scrub(&format!("{line} {said} ({code}){maybe}: {hint}")));
+            } else if let Some(hint) =
+                secure_hint(&e).filter(|_| enters_keys(&cmd) && !self.direct && self.recoveries < MAX_RECOVERIES)
+            {
+                // A password field the brain will not confirm this line for: the model tries
+                // another way (the line is told masked); direct lines stop (below).
+                self.recoveries += 1;
+                self.feedback.push(self.scrub(&format!("{} did not run (bad_command): {hint}", self.shown(&cmd))));
             } else {
-                self.trigger("command failed or denied");
+                let why = self.stop_why(&cmd, &e);
+                self.trigger(&why);
             }
         } else if cmd.verb == "note" {
             s.publish_tasks();
@@ -821,20 +1112,18 @@ impl Brain {
     fn gate_and_run(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame, plan: Plan) -> Result<Outcome, Cancelled> {
         let s = self.s.clone();
         self.turn_verbs.insert(cmd.verb.clone());
+        self.denial = None;
         if is(&cmd.verb, MUTATING) && self.repeats(cmd) {
             s.emit(
                 ev::SAFETY_FINISHED,
                 json!({"cmd_id": cmd_id, "outcome": "block", "reason": "repeated action"}),
             );
-            let blocked = if matches!(cmd.verb.as_str(), "type" | "el_type") {
-                "type [redacted]".to_string()
-            } else {
-                cmd.as_written().to_string()
-            };
+            // Named as it may be shown: a line that enters keys, masked.
+            let blocked = self.shown(cmd);
             self.repeat_blocked.push(blocked);
             self.confirmed.push(format!(
                 "{} (skipped: the same action already ran in the last two turns)",
-                cmd.as_written()
+                self.shown(cmd)
             ));
             return Ok(Outcome {
                 verdict: Some(Action::Deny),
@@ -877,6 +1166,25 @@ impl Brain {
                 st.typed_line.clone(),
             )
         };
+        // Keys for the keyboard focus, in a mode that posts them: a client that can tell is asked
+        // first whether the focus is a password field (`focus.kind`). A password field, or a
+        // focus it could not check, is asked about with its own reason, before any risk call.
+        let entering = enters_keys(cmd);
+        let kind = {
+            let mode = s.lock().mode.clone();
+            let keys_to_focus = crate::gate::types_into_focus(&crate::gate::rule_command(cmd));
+            if keys_to_focus && !plan.secure_focus && (mode == "background" || mode == "drive") {
+                s.focus_kind(self.cancel())?
+            } else {
+                None
+            }
+        };
+        match kind {
+            Some(FocusKind::Password) => self.mark_secure(cmd),
+            Some(FocusKind::Unknown) => self.mark_unsure(cmd),
+            _ => {}
+        }
+        let shown_line = entering.then(|| self.raw_of(cmd));
         let mut verdict = {
             let mut gate = Gate::new(
                 &platform,
@@ -890,20 +1198,33 @@ impl Brain {
             );
             gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
             gate.fast_path = s.cfg.risk_fast_path;
+            gate.secure_focus = plan.secure_focus || kind == Some(FocusKind::Password);
+            gate.unchecked_focus = kind == Some(FocusKind::Unknown);
+            gate.shown_line = shown_line.clone();
             let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
             gate.ordered_verdict(cmd, assessed, &line)
         };
+        // The user said yes to keys into a password field: the client may post them.
+        let mut secure_ok = false;
+        // The pill the user said yes to was "could not check" (not "a password field").
+        let mut pill_unchecked = false;
+        if secure_reason(&verdict.reason) {
+            // From here on the line is told masked, to the user at the pill and everywhere else.
+            self.mark_for(cmd, &verdict.reason);
+        }
         let outcome = match verdict.action {
             Action::Deny => "block",
             a => a.as_str(),
         };
-        let mut finished = json!({"cmd_id": cmd_id, "outcome": outcome, "reason": verdict.reason});
+        let mut finished = json!({"cmd_id": cmd_id, "outcome": outcome, "reason": self.outside(cmd, &verdict.reason)});
         if let Some(r) = verdict.risk {
             finished["risk"] = json!(r);
         }
         s.emit(ev::SAFETY_FINISHED, finished);
         if verdict.action == Action::Confirm && live {
             let ok = self.ask(cmd, cmd_id, &verdict)?;
+            secure_ok = ok && secure_reason(&verdict.reason);
+            pill_unchecked = secure_ok && verdict.reason.starts_with(CONFIRM_SECURE_UNCHECKED);
             verdict = if ok {
                 Verdict { action: Action::Allow, reason: format!("{} (confirmed by user)", verdict.reason), ..verdict }
             } else {
@@ -912,7 +1233,9 @@ impl Brain {
         }
         if verdict.action == Action::Deny {
             self.release_draw(cmd);
-            self.confirmed.push(format!("{} (denied: {})", cmd.as_written(), verdict.reason));
+            let reason = self.outside(cmd, &verdict.reason);
+            self.denial = Some(reason.clone());
+            self.confirmed.push(format!("{} (denied: {reason})", self.shown(cmd)));
             return Ok(Outcome {
                 verdict: Some(Action::Deny),
                 error: None,
@@ -939,7 +1262,7 @@ impl Brain {
         }
         if self.stopping() {
             self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
             return Ok(Outcome {
                 verdict: Some(verdict.action),
                 error: None,
@@ -948,7 +1271,9 @@ impl Brain {
             });
         }
         let changes0 = s.lock().ring.changes;
-        let (mut error, mut client_t) = self.execute(cmd, cmd_id, frame, verdict.fast)?;
+        // The line the client was last sent: this one, or the rest of it after a partial refusal.
+        let mut sent = cmd.clone();
+        let (mut error, mut client_t) = self.execute(cmd, cmd_id, frame, verdict.fast, secure_ok)?;
         if verdict.fast && error.as_deref().is_some_and(|e| e.starts_with(AX_FOCUS_FAILED)) {
             // The fast path assumed AX focus. The field refused it, and the
             // client did not fall back to a click or keys at the element's
@@ -985,12 +1310,20 @@ impl Brain {
                 );
                 gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
                 gate.allow_fast = false;
+                gate.secure_focus = plan.secure_focus || kind == Some(FocusKind::Password);
+                gate.unchecked_focus = kind == Some(FocusKind::Unknown);
+                gate.shown_line = shown_line.clone();
                 let assessed = gate.assess(cmd, &plan.held, &under, &plan.targets, &context, &[image(frame)]);
                 gate.ordered_verdict(cmd, assessed, &line)
             };
             verdict = again;
+            if secure_reason(&verdict.reason) {
+                self.mark_for(cmd, &verdict.reason);
+            }
             if verdict.action == Action::Confirm && live {
                 let ok = self.ask(cmd, cmd_id, &verdict)?;
+                secure_ok = ok && secure_reason(&verdict.reason);
+                pill_unchecked = secure_ok && verdict.reason.starts_with(CONFIRM_SECURE_UNCHECKED);
                 verdict = if ok {
                     Verdict { action: Action::Allow, reason: format!("{} (confirmed by user)", verdict.reason), ..verdict }
                 } else {
@@ -998,10 +1331,11 @@ impl Brain {
                 };
             }
             if verdict.action == Action::Deny {
-                (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
+                (error, client_t) = (Some(format!("denied: {}", self.outside(cmd, &verdict.reason))), None);
+                self.from_client = false;
             } else if self.stopping() {
                 self.release_draw(cmd);
-                self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
                 return Ok(Outcome {
                     verdict: Some(verdict.action),
                     error: None,
@@ -1009,12 +1343,132 @@ impl Brain {
                     soft: false,
                 });
             } else {
-                (error, client_t) = self.execute(cmd, cmd_id, frame, false)?;
+                (error, client_t) = self.execute(cmd, cmd_id, frame, false, secure_ok)?;
             }
+        }
+        let refused = error.clone().filter(|e| !secure_ok && self.from_client && secure_refusal(e));
+        if let Some(e) = refused {
+            if e.starts_with(SECURE_FIELD_ELEMENT) {
+                // An element that is a password field is never typed into by its number, and
+                // never confirmed: the planner is told to click it and type (see `dispatch`).
+                self.mark_secure(cmd);
+            } else {
+                // The client saw its keys would reach a password field (or could not check the
+                // focus) and posted nothing from there on. Entering a credential asks the user,
+                // whatever the gate said and with confirmations off too; waiting out the pill
+                // is no. One question for the line: yes sends what was not typed yet, marked as
+                // confirmed for it.
+                let unchecked = e.starts_with(SECURE_FIELD_UNCHECKED);
+                let reason = if unchecked { CONFIRM_SECURE_UNCHECKED } else { SECURE_ENTRY };
+                self.mark_for(cmd, reason);
+                let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+                let typed = self.last_typed.unwrap_or(0);
+                let rest: String = text.chars().skip(typed).collect();
+                if !unchecked {
+                    self.learn_secret(&rest);
+                }
+                let resend = if typed == 0 {
+                    Some(cmd.clone())
+                } else if cmd.verb == "type" && typed < text.chars().count() {
+                    let line = format!("type {}", skynet_lines::commands::quote(&rest));
+                    match parse_line(&line, Some(frame.width as i64), Some(frame.height as i64), cmd.index, None, cfg!(windows)) {
+                        Some(Parsed::Command(c)) if c.args.get("text").and_then(Value::as_str) == Some(rest.as_str()) => Some(c),
+                        _ => None,
+                    }
+                } else {
+                    None // past the end of the line, or nothing left: the failure stands
+                };
+                if let Some(rest_line) = resend {
+                    self.mark_for(&rest_line, reason);
+                    verdict = Verdict::new(Action::Confirm, reason);
+                    s.emit(ev::SAFETY_FINISHED, json!({"cmd_id": cmd_id, "outcome": "confirm", "reason": reason}));
+                    let ok = live && self.ask(&rest_line, cmd_id, &verdict)?;
+                    if !ok {
+                        verdict = Verdict::new(Action::Deny, format!("{reason} (not confirmed)"));
+                        (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
+                        self.from_client = false;
+                    } else if self.stopping() {
+                        self.release_draw(cmd);
+                        self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
+                        return Ok(Outcome {
+                            verdict: Some(Action::Allow),
+                            error: None,
+                            skipped: true,
+                            soft: false,
+                        });
+                    } else {
+                        verdict = Verdict::new(Action::Allow, format!("{reason} (confirmed by user)"));
+                        secure_ok = true;
+                        pill_unchecked = unchecked;
+                        (error, client_t) = self.execute(&rest_line, cmd_id, frame, false, true)?;
+                        sent = rest_line;
+                    }
+                }
+            }
+        }
+        if secure_ok
+            && self.from_client
+            && error.as_deref().is_some_and(|e| e.starts_with(NOT_SECURE_FIELD))
+            && self.last_typed.unwrap_or(0) == 0
+            && pill_unchecked
+        {
+            // Said yes to "could not check", and the client now finds the focus is no password
+            // field: nothing was typed. The line is no password entry, and nobody saw its text
+            // or checked its risk: it goes through the gate once more as an ordinary line (the
+            // risk check, and a pill that shows it if that asks), and is typed only if that
+            // lets it. Once only: sent unflagged, the client never answers this again.
+            self.unmark_unsure(cmd);
+            self.unmark_unsure(&sent);
+            let mut again = self.assess_plain(&sent, &plan, &under, &context, frame);
+            let outcome = match again.action {
+                Action::Deny => "block",
+                a => a.as_str(),
+            };
+            let mut finished = json!({"cmd_id": cmd_id, "outcome": outcome, "reason": self.outside(&sent, &again.reason)});
+            if let Some(r) = again.risk {
+                finished["risk"] = json!(r);
+            }
+            s.emit(ev::SAFETY_FINISHED, finished);
+            if again.action == Action::Confirm && live {
+                let ok = self.ask(&sent, cmd_id, &again)?;
+                again = if ok {
+                    Verdict { action: Action::Allow, reason: format!("{} (confirmed by user)", again.reason), ..again }
+                } else {
+                    Verdict { action: Action::Deny, reason: format!("{} (not confirmed)", again.reason), ..again }
+                };
+            }
+            verdict = again;
+            if verdict.action != Action::Allow {
+                self.release_draw(cmd);
+                let reason = self.outside(&sent, &verdict.reason);
+                self.denial = Some(reason.clone());
+                self.confirmed.push(format!("{} (denied: {reason})", self.shown(cmd)));
+                return Ok(Outcome {
+                    verdict: Some(Action::Deny),
+                    error: None,
+                    skipped: false,
+                    soft: false,
+                });
+            }
+            if self.stopping() {
+                self.release_draw(cmd);
+                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
+                return Ok(Outcome {
+                    verdict: Some(Action::Allow),
+                    error: None,
+                    skipped: true,
+                    soft: false,
+                });
+            }
+            (error, client_t) = self.execute(&sent, cmd_id, frame, false, false)?;
+        }
+        if entering && self.from_client {
+            // What a client says about keys it refused may repeat them: only its fixed words are kept.
+            error = error.map(|e| safe_key_error(&e));
         }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
             self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", cmd.as_written()));
+            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
             return Ok(Outcome {
                 verdict: Some(verdict.action),
                 error: None,
@@ -1046,13 +1500,16 @@ impl Brain {
         if verdict.action == Action::Confirm && self.dry_run {
             status.push_str(", would ask user");
         }
-        self.confirmed.push(format!("{} ({status})", cmd.as_written()));
+        let line = if error.is_none() { self.shown_ran(cmd) } else { self.shown(cmd) };
+        self.confirmed.push(self.scrub(&format!("{line} ({status})")));
         if cmd.verb == "note" && error.is_none() {
-            s.lock().tasks.note(&text, note_task);
+            // A note is kept with the task: never with text typed into a password field.
+            let note = self.scrub(&text);
+            s.lock().tasks.note(&note, note_task);
         }
         if let Some(e) = &error {
             self.release_draw(cmd); // not on screen: its kept slot is free
-            self.feedback.push(format!("{} failed: {e}", cmd.as_written()));
+            self.feedback.push(self.scrub(&format!("{} failed: {e}", self.shown(cmd))));
         }
         Ok(Outcome {
             verdict: Some(verdict.action),
@@ -1152,6 +1609,48 @@ impl Brain {
         }
     }
 
+    /// The gate's verdict on `cmd` once the client found the focus is an
+    /// ordinary field: no password mark, so the rules, the risk check and
+    /// (if it asks) a pill that shows the line, as for any line; never the
+    /// fast path.
+    fn assess_plain(&mut self, cmd: &Command, plan: &Plan, under: &str, context: &str, frame: &Frame) -> Verdict {
+        let s = self.s.clone();
+        let (platform, live, confirmations, held, reported, line) = {
+            let st = s.lock();
+            let reported: Option<Vec<String>> = match st.client_state.get("held") {
+                None => Some(vec![]),
+                Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                    Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                }
+                Some(_) => None,
+            };
+            (
+                st.resolved_platform(),
+                st.mode != "dry-run",
+                st.confirmations,
+                st.gate_held.clone(),
+                reported,
+                st.typed_line.clone(),
+            )
+        };
+        let shown_line = enters_keys(cmd).then(|| self.raw_of(cmd));
+        let mut gate = Gate::new(
+            &platform,
+            live,
+            &s.cfg.risk_check,
+            confirmations,
+            s.cfg.risk_threshold,
+            &held,
+            reported.as_deref(),
+            self.decider.as_mut(),
+        );
+        gate.timeout = Duration::from_secs_f64(s.cfg.risk_timeout_s);
+        gate.allow_fast = false;
+        gate.shown_line = shown_line;
+        let assessed = gate.assess(cmd, &plan.held, under, &plan.targets, context, &[image(frame)]);
+        gate.ordered_verdict(cmd, assessed, &line)
+    }
+
     /// Ask the user (`WireGate.ask`).
     fn ask(&self, cmd: &Command, cmd_id: &str, v: &Verdict) -> Result<bool, Cancelled> {
         let s = &self.s;
@@ -1163,12 +1662,16 @@ impl Brain {
         } else {
             String::new()
         };
+        // A line that enters a password field is asked about masked: the text is the user's secret
+        // (the app's pill is built from this summary, so it shows dots too). So is `type #N`: its
+        // element may be a password field by now, which only the client tells when it acts.
+        let line = if cmd.verb == "el_type" { crate::redact::masked_entry(cmd) } else { self.raw_of(cmd) };
         let what = if !target.is_empty() {
-            format!("{} ({target})", cmd.raw)
+            format!("{line} ({target})")
         } else if let Some(el) = command_element(cmd) {
-            format!("{} ({})", cmd.raw, element_describe(el))
+            format!("{line} ({})", element_describe(el))
         } else {
-            cmd.raw.clone()
+            line
         };
         let held = s.lock().gate_held.clone();
         let summary = if held.is_empty() {
@@ -1192,9 +1695,25 @@ impl Brain {
     /// (`WireSink.execute`). (error, the client's post time).
     /// `ax_only`: the line took the gate's fast path; the client acts on the
     /// element by accessibility only (no click or keys at its centre).
-    fn execute(&mut self, cmd: &Command, cmd_id: &str, frame: &Frame, ax_only: bool) -> Result<(Option<String>, Option<f64>), Cancelled> {
+    /// `secure_ok`: the user confirmed this line as keys into a password
+    /// field; without it the client refuses to type into one.
+    fn execute(
+        &mut self,
+        cmd: &Command,
+        cmd_id: &str,
+        frame: &Frame,
+        ax_only: bool,
+        secure_ok: bool,
+    ) -> Result<(Option<String>, Option<f64>), Cancelled> {
+        self.from_client = false;
+        self.last_typed = None;
         let s = self.s.clone();
         let mode = s.lock().mode.clone();
+        // The one place a line goes to the client: the Demo model's never
+        // do outside dry-run, whatever started the task or the client says.
+        if self.demo && !self.replaying && mode != "dry-run" {
+            return Ok((Some(crate::session::DEMO_ONLY.into()), None));
+        }
         if self.scripted && !s.lock().scripted_ok(&mode) {
             return Ok((Some("dry_run_only".into()), None));
         }
@@ -1202,7 +1721,11 @@ impl Brain {
             return Ok((Some("guide_mode: Guide never acts".into()), None));
         }
         if cmd.verb == "say" {
-            s.emit(ev::SAY, json!({"text": cmd.args.get("text").cloned().unwrap_or_default()}));
+            let said = match cmd.args.get("text") {
+                Some(Value::String(t)) => json!(self.scrub(t)),
+                other => other.cloned().unwrap_or_default(),
+            };
+            s.emit(ev::SAY, json!({"text": said}));
         }
         if cmd.verb == "task" {
             s.publish_tasks();
@@ -1219,9 +1742,15 @@ impl Brain {
                 json!({"shape": "rect", "params": Value::Object(cmd.args.clone()), "color": "#4285ff", "ttl_ms": 1200}),
             );
         }
-        let mut item = json!({"cmd_id": cmd_id, "line": cmd.raw, "seq": frame.seq, "frame_seq": frame.seq, "mode": mode});
+        // Text for a password field goes to the client as typed only once the user said yes to it
+        // (`secure_ok`, never in a dry-run): a dry-run plan the client shows and keeps holds dots.
+        let line = if mode == "dry-run" { self.raw_of(cmd) } else { cmd.raw.clone() };
+        let mut item = json!({"cmd_id": cmd_id, "line": line, "seq": frame.seq, "frame_seq": frame.seq, "mode": mode});
         if let Some(p) = target(cmd, frame) {
             item["target"] = p;
+        }
+        if secure_ok {
+            item["secure_ok"] = json!(true);
         }
         if cmd.verb == "copy" {
             // The picture is cut from the frame the model looked at, so it is
@@ -1255,12 +1784,16 @@ impl Brain {
         let reply = match reply {
             Some(r) if r.get("ok") == Some(&Value::Bool(true)) => r,
             other => {
-                let why = other
+                let said = other.as_ref().and_then(|r| r.get("error")).and_then(Value::as_str);
+                // How many characters of the line's text the client sent before it refused.
+                self.from_client = said.is_some();
+                self.last_typed = other
                     .as_ref()
-                    .and_then(|r| r.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("no acknowledgement");
-                return Ok((Some(why.to_string()), None));
+                    .and_then(|r| r.get("observed"))
+                    .and_then(|o| o.get("typed"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                return Ok((Some(said.unwrap_or("no acknowledgement").to_string()), None));
             }
         };
         if cmd.verb == "copy" && mode != "dry-run" && !self.clipboard_said {
@@ -1398,6 +1931,7 @@ impl Brain {
         let frame = frames.last().cloned().ok_or(TurnError::Model("no frame".into()))?;
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
+        self.focus_secure = false;
         {
             let mut lane = self.draw_lane.lock().unwrap_or_else(|e| e.into_inner());
             lane.budget.new_turn();
@@ -1504,9 +2038,12 @@ impl Brain {
         })();
         prose.extend(parser.prose.iter().rev().take(5).rev().cloned());
         let ttft = first_chunk_t.map(|t| (t - self.request_t) * 1000.0);
+        // The model's reply is kept as it said it, except text it typed into a password field.
+        // Every line in it that enters keys is kept masked, in every mode: it may be a password.
+        let prose: Vec<String> = prose.iter().map(|p| self.masked_model_text(p)).collect();
         self.s.log(
             "turn_done",
-            json!({"turn": turn, "commands": n, "text": text_parts, "prose": prose, "ttft_ms": ttft,
+            json!({"turn": turn, "commands": n, "text": self.masked_model_text(&text_parts), "prose": prose, "ttft_ms": ttft,
                    "input_tokens": null, "output_tokens": null, "repeated_chunks": guard_counts.0,
                    "reordered_chunks": guard_counts.1, "restarts": guard_counts.2}),
         );
@@ -1576,7 +2113,7 @@ impl Brain {
             self.feedback.push(format!(
                 "You wrote exactly the same actions as last turn: {}. They did not finish the task. Do something \
                  different, or say what is blocking you. The same actions again will be skipped.",
-                self.turn_actions.join("; ")
+                self.turn_shown.join("; ")
             ));
         }
         false
@@ -1712,7 +2249,7 @@ impl Brain {
         let start = self.s.now();
         if self.s.wait_first(self.cancel())?.is_none() {
             let mut r = RunResult::new("error");
-            r.error = "no frames captured (Screen Recording permission?)".into();
+            r.error = no_picture(&self.s.lock().resolved_platform(), false).into();
             return Ok(r);
         }
         let mut result = RunResult::new("max_turns");
@@ -1753,6 +2290,7 @@ impl Brain {
             self.refused_turn = false;
             self.turn_verbs.clear();
             self.turn_actions.clear();
+            self.turn_shown.clear();
             self.repeat_blocked.clear();
             let changes0 = self.s.lock().ring.changes;
             self.turn_commands = 0;
@@ -1876,8 +2414,9 @@ impl Brain {
         }
         self.s.log(
             "run_done",
-            json!({"status": result.status, "summary": result.summary, "turns": result.turns,
-                   "commands": result.commands, "error": if result.error.is_empty() { Value::Null } else { json!(result.error) }}),
+            json!({"status": result.status, "summary": self.scrub(&result.summary), "turns": result.turns,
+                   "commands": result.commands,
+                   "error": if result.error.is_empty() { Value::Null } else { json!(self.scrub(&result.error)) }}),
         );
     }
 
@@ -1901,6 +2440,7 @@ impl Brain {
             }
         }
         self.task = "Direct commands".into();
+        self.direct = true;
         self.table = table;
         for cmd in cmds {
             let plan = self.plan(&cmd);
@@ -1951,12 +2491,17 @@ impl Brain {
             let Some(cmd) = step.resolve(&table, &routine.request) else { return Ok(None) };
             self.table = Some(table);
             let plan = self.plan(&cmd);
+            let ran = cmd.clone();
             self.dispatch(cmd, &frame, plan)?;
             let last = self.outcomes.last().cloned();
             let verdict_ok = last.as_ref().is_some_and(|o| matches!(o.verdict, Some(Action::Allow | Action::Confirm)));
             if self.killswitch.is_some() || !verdict_ok {
                 let mut r = RunResult::new("stopped");
-                r.summary = "routine action refused".into();
+                // The stop's own words say which action and why (see `stop_why`).
+                r.summary = match self.killswitch.as_deref() {
+                    Some(k) => format!("routine action refused: {}", k.strip_prefix(&format!("{GENERIC_STOP}: ")).unwrap_or(k)),
+                    None => "routine action refused".into(),
+                };
                 return Ok(Some(r));
             }
             if let Some(error) = last.and_then(|o| o.error) {
@@ -1966,7 +2511,11 @@ impl Brain {
                     return Ok(None);
                 }
                 let mut r = RunResult::new("stopped");
-                r.summary = "routine action failed".into();
+                r.summary = format!(
+                    "routine action failed: {}: {}",
+                    clip(&self.shown(&ran), STOP_LINE_CHARS),
+                    crate::redact::error_text(&error, STOP_WHY_CHARS)
+                );
                 return Ok(Some(r));
             }
             if index < n && !self.dry_run {
@@ -2185,6 +2734,30 @@ fn last<T: Clone>(v: &[T], n: usize) -> Vec<T> {
     v[v.len().saturating_sub(n)..].to_vec()
 }
 
+/// Why no screen picture ever arrived, in words that fit the client's system
+/// (`instant`: for a command that runs without the model, not a task). Only
+/// macOS asks for a Screen Recording permission; on Windows (and anywhere else)
+/// no app is connected or the one that is could not capture the screen.
+fn no_picture(platform: &str, instant: bool) -> &'static str {
+    match (platform, instant) {
+        ("macos", false) => "no frames captured (Screen Recording permission?)",
+        ("macos", true) => "No screen frame yet: SkyNet needs Screen Recording to act.",
+        (_, false) => {
+            "no screen picture arrived: no app is connected, or the app could not capture the screen. \
+             Open SkyNet and try again."
+        }
+        (_, true) => {
+            "No screen picture yet: no app is connected, or the app could not capture the screen. \
+             Open SkyNet and try again."
+        }
+    }
+}
+
+/// `s` cut to `n` characters, ending in an ellipsis when something was cut.
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) }
+}
+
 /// What the user sees when a task ends without `done` (`failure_message`).
 pub fn failure_message(r: &RunResult) -> String {
     let reason = r.error.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2242,6 +2815,7 @@ pub fn plan_task(
     let mut b = Brain::new(s.clone(), Some(provider), decider, cancel.clone());
     b.hints = s.planner_hints();
     b.recording = recording;
+    b.title_task = Some((task_id, title.clone()));
     s.publish_tasks();
     s.label("Thinking");
     // A run that posts input holds the acting lock throughout (acting.rs).
@@ -2267,6 +2841,9 @@ pub fn plan_task(
         }
         // `draw.event` from the client reaches this brain while it plans.
         s.lock().planning = Some(b.draw_lane.clone());
+        // A routine's steps are its own; the planner that takes over after
+        // them is a new brain (below), whose lines are the provider's.
+        b.replaying = routine.is_some();
         match &routine {
             None => b.run(&title),
             Some(r) => match b.replay(r)? {
@@ -2291,7 +2868,13 @@ pub fn plan_task(
                     let decider = crate::decider::get_decider(&s.cfg.decider, &s.cfg).unwrap_or_else(|_| {
                         Box::new(crate::decider::LocalDecider)
                     });
-                    b = Brain::new(s.clone(), Some(provider), decider, cancel.clone());
+                    let mut next = Brain::new(s.clone(), Some(provider), decider, cancel.clone());
+                    // What the routine's steps typed into a password field stays masked.
+                    next.secure_lines = std::mem::take(&mut b.secure_lines);
+                    next.unsure_lines = std::mem::take(&mut b.unsure_lines);
+                    next.secrets = std::mem::take(&mut b.secrets);
+                    next.title_task = b.title_task.take();
+                    b = next;
                     b.hints = s.planner_hints();
                     b.hints.push(hint);
                     s.lock().planning = Some(b.draw_lane.clone());
@@ -2302,14 +2885,23 @@ pub fn plan_task(
     })();
     s.lock().planning = None;
     drop(lock);
-    let Ok(result) = outcome else {
+    let Ok(mut result) = outcome else {
         return; // stopped: Session::stop marks the task and says Paused
     };
+    // What is kept of the task (its notes, the history, the message that ends it) is as the
+    // model and the person said it, except text it typed into a password field.
+    result.summary = b.scrub(&result.summary);
+    result.error = b.scrub(&result.error);
+    let title = b.scrub(&title);
+    if !b.secure_lines.is_empty() {
+        // Listed under the person's words with what went into a password field masked.
+        s.lock().tasks.retitle(task_id, &title);
+    }
     let user = s.lock().user_tasks.contains(&task_id);
     if b.guide {
         s.remember_guide(&title, &b.confirmed.join("; "));
     } else {
-        let said = last(&b.said, 2).join(" ");
+        let said = b.scrub(&last(&b.said, 2).join(" "));
         let base = [result.summary.as_str(), said.as_str()]
             .into_iter()
             .find(|v| !v.is_empty())
@@ -2385,7 +2977,7 @@ pub fn run_instant(
             return Ok(());
         }
         let Some(frame) = s.wait_first(Some(&cancel))? else {
-            let msg = "No screen frame yet: SkyNet needs Screen Recording to act.";
+            let msg = no_picture(&s.lock().resolved_platform(), true);
             fail(msg);
             s.error("instant", msg);
             return Ok(());
@@ -2399,6 +2991,9 @@ pub fn run_instant(
             }
         };
         let mut b = Brain::new(s.clone(), None, decider, cancel.clone());
+        // The person's words title the task: once a line is known to enter a password field it
+        // is retitled masked at once (`mark_secure`), before anyone is asked about it.
+        b.title_task = Some((task_id, title.clone()));
         s.publish_tasks();
         let _lock = match b.acting() {
             Ok(lock) => lock,
@@ -2419,17 +3014,44 @@ pub fn run_instant(
             .iter()
             .filter(|o| o.error.is_some() || o.verdict == Some(Action::Deny))
             .collect();
-        s.lock().tasks.note(&format!("instant: {}", b.confirmed.join("; ")), Some(task_id));
+        let mut shown_title = b.scrub(&title);
+        // A line that enters keys and was not acknowledged ok may have been a password: the
+        // person's words for it (which may repeat it) give way to its masked lines.
+        let unacked: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| match parse_line(line, Some(frame.width as i64), Some(frame.height as i64), i as i64, None, cfg!(windows)) {
+                Some(Parsed::Command(c)) if enters_keys(&c) => {
+                    let ok = b.outcomes.get(i).is_some_and(|o| o.error.is_none() && !o.skipped && o.verdict != Some(Action::Deny));
+                    (!ok || b.dry_run).then(|| crate::redact::masked_entry(&c))
+                }
+                _ => None,
+            })
+            .collect();
+        if !unacked.is_empty() {
+            shown_title = unacked.join("; ");
+        }
+        if shown_title != title {
+            // The person's own words named the task before the brain knew the line went into a
+            // password field: from here on it is listed under the masked line.
+            s.lock().tasks.retitle(task_id, &shown_title);
+        }
+        s.lock().tasks.note(&b.scrub(&format!("instant: {}", b.confirmed.join("; "))), Some(task_id));
         if !failed.is_empty() || b.outcomes.len() < lines.len() {
             s.lock().stopped.insert(task_id);
             let why = match failed.first() {
                 Some(o) if o.error.is_some() => o.error.clone().unwrap_or_default(),
                 Some(_) if b.guide => "guide_mode".into(),
-                Some(_) => "blocked by the safety gate".into(),
+                // The gate's (or the user's) own words, when it gave any.
+                Some(_) => match &b.denial {
+                    Some(d) => format!("blocked by the safety gate: {}", crate::redact::error_text(d, STOP_WHY_CHARS)),
+                    None => "blocked by the safety gate".into(),
+                },
                 None => "stopped".into(),
             };
             let why = instant_reason(&why);
-            let short: String = title.chars().take(80).collect();
+            // What the user typed, but not text for a password field.
+            let short: String = shown_title.chars().take(80).collect();
             let message: String = format!("“{short}” did not run: {why}").chars().take(300).collect();
             s.error("instant", &message);
         }
@@ -2596,5 +3218,124 @@ mod tests {
         assert_eq!(instant_reason("open_not_found"), "no app or folder by that name");
         assert_eq!(instant_reason("open_invalid_url: x"), "check the link or mail address");
         assert_eq!(instant_reason("open_failed: boom"), "open_failed: boom");
+    }
+
+    /// A session of a client in `mode` bound to an app, its first frame in,
+    /// and the channel everything the brain says to that client leaves on.
+    fn client_in(mode: &str) -> (Arc<Session>, std::sync::mpsc::Receiver<crate::session::Out>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = crate::Config { drive_allowed: true, app_response_timeout_s: 0.2, ..Default::default() };
+        let s = Session::new(cfg, Arc::new(crate::session::Hub::default()), tx);
+        s.create(json!({"client": "t/0", "modes": ["dry-run", "guide", mode], "mode": mode, "target_app": "Shop",
+                        "platform": "windows", "drive_consent": mode == "drive", "capture": "app"}))
+            .unwrap();
+        let mut media = vec![1u8];
+        media.extend(0.5f64.to_be_bytes());
+        media.extend(1u32.to_be_bytes());
+        media.extend_from_slice(include_bytes!("../../../core/fixtures/frame.jpg"));
+        s.receive_binary(&media).unwrap();
+        (s, rx)
+    }
+
+    /// The lines the brain sent that client, in order.
+    fn sent_lines(rx: &std::sync::mpsc::Receiver<crate::session::Out>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|out| match out {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .filter(|m| m["type"] == "computer.commands")
+            .flat_map(|m| {
+                m["data"]["cmds"].as_array().unwrap().iter().map(|c| c["line"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn parsed(line: &str) -> Command {
+        match skynet_lines::parse_line(line, Some(1280), Some(800), 0, None, true) {
+            Some(skynet_lines::Parsed::Command(c)) => c,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    /// Keys too short to mask in place drop the gate's words only when the
+    /// words name them (quoted, or as a word of their own): a reason that
+    /// merely holds the letters is shown.
+    #[test]
+    fn a_reason_is_dropped_only_when_it_names_the_short_keys() {
+        let (s, _rx) = client_in("background");
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let b = Brain::new(s, None, decider, Arc::new(AtomicBool::new(false)));
+        let a = parsed("press a");
+        assert_eq!(b.outside(&a, "dangerous shell text"), "dangerous shell text", "holds an 'a', names no key");
+        assert_eq!(b.outside(&a, "risk 0.80 >= 0.6"), "risk 0.80 >= 0.6");
+        assert_eq!(b.outside(&a, "presses \"a\" in a password field"), REASON_NOT_SHOWN);
+        assert_eq!(b.outside(&a, "the key A closes it"), REASON_NOT_SHOWN, "a word of its own, any case");
+        let ok = parsed("type \"ok\"");
+        assert_eq!(b.outside(&ok, "looks like a booking form"), "looks like a booking form");
+        assert_eq!(b.outside(&ok, "types 'ok' into the dialog"), REASON_NOT_SHOWN);
+        // Long enough to mask in place.
+        let pw = parsed("type \"hunter2\"");
+        assert_eq!(b.outside(&pw, "types hunter2 somewhere"), "types ••••••• somewhere");
+        let bang = parsed("type \"!\"");
+        assert_eq!(b.outside(&bang, "denied!"), "denied!");
+        assert_eq!(b.outside(&bang, "types \"!\""), REASON_NOT_SHOWN);
+    }
+
+    #[test]
+    fn a_stop_says_which_line_and_why_and_a_password_is_never_in_it() {
+        let (s, _rx) = client_in("background");
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let mut b = Brain::new(s, None, decider, Arc::new(AtomicBool::new(false)));
+        let click = parsed("click 10 10");
+        assert_eq!(
+            b.stop_why(&click, "uia: the target app exited"),
+            "command failed or denied: click 10 10: uia: the target app exited"
+        );
+        b.denial = Some("dangerous shell text".into());
+        // A line that enters keys stops masked: it never ran, so it may have been a password.
+        assert_eq!(
+            b.stop_why(&parsed("type \"ls\""), ""),
+            "command failed or denied: type \"•••••••\": denied: dangerous shell text"
+        );
+        assert_eq!(b.stop_why(&click, ""), "command failed or denied: click 10 10: denied: dangerous shell text");
+        b.denial = None;
+        assert_eq!(b.stop_why(&click, ""), "command failed or denied: click 10 10", "no reason is not made up");
+        // Long lines and reasons are cut, so the whole message fits.
+        let long = parsed(&format!("type \"{}\"", "x".repeat(400)));
+        assert!(b.stop_why(&long, &"e".repeat(900)).chars().count() < 300);
+
+        // Once a line is known to enter a password field it is shown and kept masked, and so is its text.
+        let pw = parsed("type \"hunter2-secret\"");
+        b.mark_secure(&pw);
+        assert_eq!(b.written_of(&pw), "type \"•••••••\"");
+        assert_eq!(b.raw_of(&pw), "type \"•••••••\"");
+        assert_eq!(
+            b.stop_why(&pw, "input: could not type hunter2-secret"),
+            "command failed or denied: type \"•••••••\": input: could not type •••••••"
+        );
+        assert_eq!(b.scrub("typed type \"hunter2-secret\" then hunter2-secret again"), "typed type \"•••••••\" then ••••••• again");
+        // Other lines, and texts too short to tell from other words, are left as they are.
+        assert_eq!(b.written_of(&click), "click 10 10");
+        let short = parsed("type \"ab\"");
+        b.mark_secure(&short);
+        assert_eq!(b.written_of(&short), "type \"•••••••\"");
+        assert_eq!(b.scrub("a cab ab"), "a cab ab");
+    }
+
+    #[test]
+    fn the_demo_models_lines_never_reach_the_client_outside_dry_run() {
+        // Where a task starts is refused already (`start_task_with`); this is the last check,
+        // at the one place a line is sent, for a task that got past it (a mode changed
+        // after the start) or whatever else may one day start one.
+        for mode in ["background", "drive", "guide"] {
+            let (s, rx) = client_in(mode);
+            let provider = crate::provider::get_provider("fake:demo", &s.cfg).unwrap();
+            let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+            let mut b = Brain::new(s.clone(), Some(provider), decider, Arc::new(AtomicBool::new(false)));
+            let r = b.run("show me a dry run").unwrap();
+            assert_eq!(sent_lines(&rx), Vec::<String>::new(), "{mode}: nothing the Demo planned was sent");
+            assert_eq!(r.status, "stopped", "{mode}: {r:?}");
+        }
     }
 }

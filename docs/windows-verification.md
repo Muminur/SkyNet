@@ -1,7 +1,12 @@
 # Windows app verification
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
-Slint 1.15.1, software renderer, winit backend) and how.
+Slint 1.15.1, software renderer, winit backend) and how. Most rows were run on
+earlier builds of this branch and say so. The two sections dated 2026-12-19
+say what was run on the repo's own test window that day, and what the final
+code's real-desktop tests did when they were run again (they stopped at a
+locked desktop and have not run), and the last section lists what has not
+been verified on a real PC at all.
 
 ## UI
 
@@ -79,16 +84,26 @@ window (or, for Esc and Ctrl+Space, Notepad) was in front, and read back from
 the screen, `history.json`, `settings.json` and the brain's answers.
 Screenshots are in [`assets/windows/real`](../assets/windows/real).
 
+These rows were run on earlier builds, before the later changes: Live asks
+before its first use, typing into a password field asks first, the Demo model
+only shows a plan, the offline Live try-out starts in Dry-run only, the speech
+model loads on first use, and setup has a Groq tab. No repeat of a row on the
+current tree is on record, apart from what the 2026-12-19 sections below
+list. Some pictures show labels from those builds: the popover header reads
+"Listening" with Live off and a finished Dry-run task reads "Done" (the
+current build says "Ready" and "Planned"), and the model step of setup has no
+Groq tab.
+
 | Feature | How it was tested | Result | Evidence |
 |---|---|---|---|
 | Install, per user | `msiexec /i … /qn`: 9 files in `%LOCALAPPDATA%\Programs\SkyNet`, Start menu shortcut, HKCU keys; the installed brain starts with its speech DLLs | Pass | install log; file list |
 | Uninstall | `msiexec /x`: folder, shortcut and keys gone, settings kept; another copy's launch-at-login value left alone (fixed during this check) | Pass | 9641a0a |
 | Reinstall a rebuilt MSI | A second build of the same version installed beside the first (two entries). Fixed with AllowSameVersionUpgrades (1cfed3d); a rebuilt MSI now replaces the installed one: one product, new files | Pass (after fix) | — |
 | Tray icon | Left click shows and hides the popover; right click opens Open, Settings, Mode, History, Quit | Pass | — |
-| First-run setup | All five steps by keyboard: welcome, what is sent, model (found the saved Anthropic key), voice (Parakeet), launch at login; Done opens the popover; the Run value points at the installed exe | Pass | `setup-welcome.png`, `setup-model.png` |
+| First-run setup | All five steps by keyboard: welcome, what is sent, model (found the saved Anthropic key), voice (Parakeet), launch at login; Done opens the popover; the Run value points at the installed exe. The steps are now titled Welcome to SkyNet, What is sent, and to whom, Pick your model, Talk to it and All set | Pass (earlier build) | `setup-welcome.png`, `setup-model.png` |
 | Setup's Try it | A real dry run with Claude on this screen: planned `say` + `done` in about 2 s, nothing clicked | Pass | `setup-try-it.png` |
 | Window sizes at 125 % | Setup opened 872 px tall on a 768 px screen (Next hidden) and the popover reached under the taskbar | Fixed (33b619b), re-checked | `setup-welcome.png` |
-| Popover task, Dry-run | "Open the Start menu and find Notepad": `press win`, `type "notepad"`, `wait 800`, `done` in 2.2 s, nothing typed | Pass | `popover-tasks.png` |
+| Popover task, Dry-run | "Open the Start menu and find Notepad": `press win`, `type "notepad"`, `wait 800`, `done` in 2.2 s, nothing typed. The current build lists such a task as "Planned" (not "Done") with its actions as "Would press" and "Would type", and shows typed text as dots | Pass (earlier build) | `popover-tasks.png` |
 | Background in one app | Notepad picked; "type Hello from SkyNet": `click`, `type`, `done` in 3.5 s; the text landed in Notepad, the pointer did not move, Windows' yellow capture border only around Notepad | Pass | `background-notepad.png` |
 | Background guard | With Notepad mostly off screen and under the popover, the click was refused (`off_target_window`) and the task stopped. Note: this was the behaviour of that earlier build. Clicks on a covered target now reach the target app (see "Background mode on Windows 11, fixture only" below), and `off_target_window` now means a point outside the target app's windows | Pass | history |
 | Confirm pill | "Delete all the text … and save …": the pill asked before the first action and counted down 3 s; waiting it out meant no, the task stopped, no file written. After the fix it reads in plain words ("Click in Notepad — the safety …"; long reasons are shortened) | Pass | `confirm-pill.png` |
@@ -97,10 +112,10 @@ Screenshots are in [`assets/windows/real`](../assets/windows/real).
 | Guide | First run: 6 turns, nothing drawn (the Rust brain refused drawings and `point_at`). After porting drawings (brain-drawings): "In Notepad, circle the Format menu and draw an arrow to it" drew a circle exactly on Format, a labelled arrow and an answer card on the overlay in about 3 s | Pass (after fix) | `guide-drawing.png` |
 | Drive | The consent dialog opens from the mode switch; Not now keeps Dry-run. Allowing Drive is the owner's own decision, so Drive itself was not run here | Consent: pass. Drive: owner to try | `drive-consent.png` |
 | Push to talk (Ctrl+Space) | Held over Notepad: the hook swallowed the Space (Notepad unchanged) and the audio reached the brain. First run: the app then went Offline for good. After the fix (reconnect, unreadable messages skipped) it answered "No speech heard" and stayed connected. The microphone did not pick up audio played from the speakers, so a spoken request through the microphone needs a person | Pass (after fix); real voice: owner to try | — |
-| On-device speech (Parakeet) | The installed brain transcribed a spoken request ("Open the start menu and search for notepad.") correctly: 0.87 s once warm. The first request after start took 27.7 s with no preload and 8.5 s with preload alone; with the preload also running one second of silence through the model, the first request took 1.17 s | Pass | brain answers |
-| Speech model download | Settings > Voice has a picker, a status line and Download (≈ 670 MB). The first try failed with HTTP 404: the model repository's history had been rewritten upstream, so the pinned commit was gone. Re-pinned to the commit holding exactly the pinned files and SHA-256s (0cd69d3); the download then showed progress and finished in about 100 s: "Parakeet v3 is on this computer." | Pass (after fix) | `settings-voice.png` |
+| On-device speech (Parakeet) | The installed brain transcribed a spoken request ("Open the start menu and search for notepad.") correctly: 0.87 s once warm. The first request after start took 27.7 s with no preload and 8.5 s with preload alone; with the preload also running one second of silence through the model, the first request took 1.17 s. Those timings are from an earlier build that could load the model in the background. The current build never preloads: the model is loaded by the first push to talk that needs it (`local_speech.rs`, `tests/speech_on_demand.rs`), so the first request after the brain starts is the slow one, as in the 27.7 s run. The time on the current build, and the memory a loaded model takes, were not measured | Pass (earlier build); first-request time on the current build not measured | brain answers |
+| Speech model download | Settings > Voice has a picker, a status line and a Download button. The first try failed with HTTP 404: the model repository's history had been rewritten upstream, so the pinned commit was gone. Re-pinned to the commit holding exactly the pinned files and SHA-256s (0cd69d3); the download then showed progress and finished in about 100 s: "Parakeet v3 is on this computer." | Pass (after fix) | `settings-voice.png` |
 | Spoken replies | Turned on, "say: SkyNet is ready" ran with SAPI voices present (David, Zira); sound not observable remotely | Pass (no error) | history |
-| Live | With the offline `fake:fixture` model: Live on shows "Listening and watching", off again cleanly. No Gemini or OpenAI key on this PC, so real Live was not run | Pass (fake) | `live-on.png` |
+| Live | With the offline `fake:fixture` model: Live on shows "Listening and watching", off again cleanly. No Gemini or OpenAI key on this PC, so real Live was not run. The current build also asks before the first use of each company (Use or Cancel) and names who receives the microphone and screen; the question's rules and wording and the brain's refusal were tested in pieces (unit tests, a real brain against a fake model), not end to end, and never against a real Gemini or OpenAI account. The current build also starts that offline try-out in Dry-run only: in any other mode the switch stays off and the popover says to switch to Dry-run or choose a Live model (unit tests in `live.rs`; the brain's own refusal for a Demo session: `tests/demo_never_acts.rs`). That was not tried on a real PC | Pass (fake, earlier build); the Dry-run-only start, real Live and the question: not verified on a real PC | `live-on.png` |
 | History | List, search ("count"), detail with plain-words steps, Copy log (Mac format, tab and seconds), Replay in Dry-run (a new dry-run task) | Pass | `history.png`, `history-detail.png` |
 | Memory and app notes | Remembered tasks listed; running apps listed (Claude, FxSound, Notepad); a note added for Notepad and removed again, checked with `skynet-brain notes --json list` | Pass | `memory-notes-dark.png` |
 | Theme | Dark applied at once to every open window, title bars included; back to System turns everything light again, title bars too (fixed) | Pass | `settings-dark.png` |
@@ -120,11 +135,28 @@ user data (`%APPDATA%\SkyNet`, `%LOCALAPPDATA%\SkyNet`, the saved Anthropic
 key) left in place. Setup windows were captured with PrintWindow and driven
 only through their own buttons (BM_CLICK).
 
-| Build output | Size | SHA-256 (last build) |
+All of this section was run on an earlier build of this branch. No repeat of
+the install, upgrade, uninstall or offline rows on the current tree is on
+record, and the sizes and hashes in the first table are that build's. MB in
+this section is MiB, as the build script prints it.
+
+| Build output (that earlier build) | Size | SHA-256 (that build) |
 |---|---|---|
 | `SkyNet-Setup.exe` | 22,522,165 bytes (21.5 MB) | `6f0c3488c3febcfa5dc7ac3e12e5bec5125b3d2d9c01a97c23da26ea1b319d22` |
 | `SkyNet-Setup-Offline.exe` | 492,850,775 bytes (470.0 MB) | `36189fa2d25602820cd63bae38e3521df0cf3eb560c0db974ee39c6354e154d6` |
 | `SkyNet-0.2.0-x64.msi` (inside both) | 21.5 MB | — |
+
+A later preview build, made from an earlier stage of the current tree only to
+see that the packaging still builds (no check in this section was repeated on
+it), gave these sizes. They are not the release build's: the release's sizes
+and SHA-256 values are in `SHA256SUMS.txt`, which `build-setup.ps1` writes.
+
+| Build output (preview) | Size |
+|---|---|
+| `skynet.exe` | 18,670,080 bytes (about 18 MB) |
+| `skynet-brain.exe` (with on-device speech) | 28,073,472 bytes (about 27 MB) |
+| `SkyNet-Setup.exe` | 23,642,165 bytes (22.5 MB) |
+| `SkyNet-Setup-Offline.exe` | 494,170,763 bytes (471.3 MB) |
 
 Unsigned: SmartScreen shows "Windows protected your PC" until a code
 signing certificate exists (More info, then Run anyway). Build time: the
@@ -180,9 +212,14 @@ offline 469.5 MB, bdaa7d4c…; full workspace tests 606 passed, 0 failed), insta
 | Installer UI | SkyNet-Setup.exe's own page (the maintenance page, with Repair, Uninstall and "Remove my data too") | New mark and "You talk. It clicks." | `setup-exe-uninstall.png` |
 
 Every real screenshot in `assets/windows/real` that showed a SkyNet window
-was retaken from this build, in light and dark.
+was retaken from this build, in light and dark. That build is older than the
+current tree: labels changed since then (the popover's Ready and Planned
+words, a Groq tab in setup) show in their older form in those pictures.
 
 ## Background mode on Windows 11, fixture only (2026-12-19)
+
+This is the first run of the day, on an earlier stage of this branch's tree
+(the suite had 13 tests then). The password-field tests below came later.
 
 Checked on a Windows 11 Pro PC (build 26300) with an unlocked desktop and
 100 % display scaling, with a debug build made with the GNU toolchain. The
@@ -197,7 +234,7 @@ cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test 
 
 `SKYNET_BRAIN_EXE` is optional. It turns on the full-pipeline test.
 
-Result: 13 tests passed, in three consecutive runs.
+Result: 13 tests passed, in three consecutive runs (on that earlier stage).
 
 | Check | Result |
 |---|---|
@@ -223,3 +260,140 @@ Known limits found in this run:
 
 Not checked: displays scaled above 100 %, real apps such as Notepad, apps
 with embedded web views, the tray app's picker and status texts.
+
+## Password fields, unknown focus and a hung UI Automation, fixture only (2026-12-19)
+
+Later the same day, on the same PC and with the same command as above
+(Windows 11 Pro build 26300, an unlocked desktop, 100 % scaling, a debug
+build with the GNU toolchain, `--test-threads=1`, `SKYNET_BRAIN_EXE` set to a
+freshly built debug `skynet-brain.exe`), after the password-field floor
+changed. It now refuses keys where the focus is not known, or where UI
+Automation does not answer, and the brain asks you first (see
+`clients/windows/README.md`, Password fields and typed keys). Still only the
+repo's own `skynet-fixture` and `clients/windows/tests/e2e_background.rs`:
+not Notepad, not a real browser, not the tray app's UI.
+
+What ran:
+
+- An earlier stage of the current tree: **21 tests, 21 passed, 0 failed**,
+  in 54 s.
+- The final tree: 23 tests. The two new ones are
+  `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
+  and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`; the
+  unknown-focus, hung-UI-Automation, cost and real-brain password tests and
+  the `type #N` check were changed too. It was run twice: that evening
+  (2026-12-19, on a tree a little older than the final code), and again on
+  2026-12-20 at about 02:00, on the final code, built with the GNU toolchain
+  (0.13 s). Each run: **1 passed and 22 failed**, every failure at the
+  precondition "the desktop is locked; unlock it and run again". The one that
+  passed (`backends_are_made_again_on_a_new_thread`) does not use the
+  desktop. So the gated suite did **not** run on the final code: 22 of its 23
+  tests stopped at that check, before any of them started the fixture. The
+  two new tests have never run on a desktop in any form. The other 20 passed
+  only in the 21-test run above, before the later changes to the focus check
+  (the wait after UI Automation element actions, the budget of 8 s plus 200
+  ms for each later part of a typed text) and to some of those tests. They
+  need to be run again on an unlocked desktop.
+
+Results, from the 21-test run:
+
+| Check | Result |
+|---|---|
+| Keys where the focused element is unknown, in a window that holds a password field (the fixture is not in front, so its window has no focused control) | Pass. Refused as "could not check" until the line is confirmed; nothing typed into any field. A classic edit control still says for itself and takes text |
+| The same in a window with no password field | Pass. Typed without asking. Also checked on a real UI Automation: a search that finds nothing is not a failure, and a window that is not there is |
+| UI Automation does not answer (the fixture's window ignores `WM_GETOBJECT` for 20 s, as a hung app does) | Pass. The line was refused after 5.0 s, and the next line after 5.0 s. Before each search had a deadline of its own, the same test waited 140 s for one line |
+| A field that became a password field after the tree was read | Pass. `type #N` on the stale entry is refused before anything is read or written |
+| The password field clicked by its position | Pass. The click goes through; `type` and `press` after it are refused before anything is posted unless that line was confirmed, and one yes covers one line |
+| The real `skynet-brain.exe` and the real client, with a scripted model | Pass. The brain asks in the confirm pill before typing into the password field. The test answers the pill itself; the tray app's pill was not involved |
+| Cost of the unknown-focus check (5 lines each, least to most) | Measured, not bounded: about 17 to 24 ms with no other controls in the window, about 0.6 s with 500 more, about 1.8 to 1.9 s with 2,000 more. A classic edit control decides from its own style in 1 to 6 ms whatever the window holds |
+| Restoring a minimized target (three tests: minimized, minimized long after launch, maximized then minimized) | Pass. The foreground window was read every 2 ms during the restore, and only the window that was in front before ever was: restoring did not take the foreground. A maximized target came back maximized |
+| `type #N` (UI Automation SetValue) on the fixture's edit control | The known limit again. It moved the foreground from another program's window to the fixture, and the test says so. The test accepts the foreground either unchanged or the fixture's own; a move to any other window is judged by the rule below |
+
+In 16 of the 21 tests Windows did not give the test's own helper window the
+foreground (the tests print a note and go on), so the window in front was
+another program's and stayed so; the checks that no window the test started
+took the foreground were made against it.
+
+The suite's rule for the foreground (`foreground_moved` and `Watch::check` in
+`e2e_background.rs`). A foreground change to a window of another program (not
+a fixture, the brain or the test's own helper window) is reported in the
+output with a `note:` line, not failed: the person may have made it. A change
+to a window the test started fails. So does a fixture being the foreground
+window, and so does a click reaching the helper window. A pointer that moved
+is only printed too, but the real pointer going to the point a line clicked
+fails.
+
+Limits that stand after this run:
+
+- `type #N` can bring the target app to the front (see also the section
+  before this one).
+- The check and the key are two steps. After a click, a Tab or a line break
+  the check waits 100 ms for the focus to settle, which narrows the gap and
+  does not close it. Since that run the same wait also follows an action by
+  element number through UI Automation (press, focus or fill), and a typed
+  text's later parts are checked again within 8 s plus 200 ms for each later
+  part (it was 8 s for the whole line). Neither change has run on a real
+  desktop.
+- UI Automation knows only what an app reports. An app that exposes no
+  accessibility tree can look as if it had no password field. Only the
+  fixture was run against this.
+
+## Not verified on a real PC
+
+None of the following has been run on a real Windows PC with the current
+build. Where a test or an earlier build covers part of it, that is said.
+
+- **Live against a real Gemini or OpenAI account.** The question SkyNet asks
+  before the first use of each company (Use, Cancel), the restart that Use
+  causes and whether Live starts after it, the withdrawal button and the
+  Allow switches were not run with a real key. Covered: the rules and wording
+  by unit tests, and the brain's refusal by a real brain against a fake model
+  (`clients/app/src/brain_pair.rs`; those tests need this workspace's
+  `skynet-brain.exe`, built after every brain source: with none, another
+  version's or an older one they print "skipped: ..." and pass, unless
+  `SKYNET_REQUIRE_BRAIN=1` is set, which makes them fail). The offline
+  try-out's Dry-run-only start is covered by unit tests only.
+- **A Gemini key that starts with `AQ.`, against Google.** SkyNet accepts
+  that shape (and `AIza`), checked by unit tests only. No such key was tried
+  against Google's servers.
+- **Esc twice and the Ctrl+Space hotkey on the current build.** Both were
+  checked on an earlier build (Esc twice stopped a task in 0.65 s).
+- **Password fields in real apps:** real browsers, Microsoft Store (UWP)
+  apps and WPF apps. Only a classic edit control with the password style and
+  a UI Automation search over the fixture were run.
+- **Drive beyond its consent dialog.**
+- **The final tree's gated tests (`e2e_background.rs`).** Run twice, on the
+  evening of 2026-12-19 and on 2026-12-20 on the final code: both times 22 of
+  23 stopped on a locked desktop (above), so the suite has not run on the
+  final code. Never run on a desktop in any form:
+  `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
+  and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`.
+  Not run since the focus check changed (the wait after UI Automation element
+  actions, the budget of 8 s plus 200 ms for each later part of a typed
+  text): the other 20, including `type #N`, the unknown-focus and
+  hung-UI-Automation tests and the real brain's question before typing into
+  the password field. The fixture is the only target any of them ever had.
+- **The brain's 7-second wait for a focus answer.** When a client that offers
+  `focus.kind` does not answer within 7 s, the brain treats the focus as
+  unknown and asks. That path has no test.
+- **`claude mcp add` against the running tray app.** Discovery of the app's
+  brain, the confirm pill and the error for a brain that does not answer are
+  covered by process tests with a scripted app
+  (`clients/brain/server/tests/mcp_e2e.rs`), not by Claude Code with the tray
+  app. The Administrators-owner rule for an elevated brain, and the error a
+  caller that is not elevated gets for one (it cannot check whose brain it
+  is, and sends nothing to it), have unit tests only (`control.rs`); no
+  elevated process was started.
+- **The installer rows on the current tree** (install, upgrade, uninstall,
+  offline): last run on an earlier build, see above.
+- **The first push to talk after the brain starts, on the current build**
+  (the model loads then), and the memory a loaded model takes.
+- **The popover's capped message banner and the Voice step's handlers in
+  setup:** not looked at on a real screen. A long message scrolls inside the
+  banner (capped at 116 px, 72 px in a short window), and a question with
+  Use and Cancel under it is shown whole. Only offscreen pictures
+  (`skynet --shots`) were looked at: `popover-live-offer` (400 x 560) shows
+  the whole question, both buttons and the task list, and
+  `popover-live-offer-short` (400 x 420) the whole question and both buttons,
+  with the task list shrunk to a sliver.
+- **More than one monitor**, and displays scaled above 100 % for Background.

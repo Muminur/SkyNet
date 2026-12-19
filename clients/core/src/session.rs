@@ -22,7 +22,7 @@ use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "skynet-windows/0.1".
     pub client_name: String,
@@ -38,6 +38,11 @@ pub struct ClientConfig {
     pub display_rule: DisplayRule,
     /// An unchanged screen is sent again this often (s).
     pub heartbeat_s: f64,
+    /// The brain's owner token (`SKYNET_OWNER_TOKEN`, which the app that
+    /// started the brain gave it): sent once as `owner_token` in
+    /// session.create, so the brain knows the client is its owner (Drive
+    /// without `SKYNET_DRIVE_ALLOWED`). Never logged; Debug leaves it out.
+    pub owner_token: Option<String>,
 }
 
 impl ClientConfig {
@@ -51,7 +56,25 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             display_rule: DisplayRule::Fixed,
             heartbeat_s: HEARTBEAT_S,
+            owner_token: None,
         }
+    }
+}
+
+/// Every field but the owner token's value (only whether there is one).
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("client_name", &self.client_name)
+            .field("mode", &self.mode)
+            .field("scope", &self.scope)
+            .field("drive_consent", &self.drive_consent)
+            .field("confirm", &self.confirm)
+            .field("platform", &self.platform)
+            .field("display_rule", &self.display_rule)
+            .field("heartbeat_s", &self.heartbeat_s)
+            .field("owner_token", &self.owner_token.as_ref().map(|_| "<set>"))
+            .finish()
     }
 }
 
@@ -99,6 +122,9 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    /// The running line was stopped by the password-field floor after this
+    /// many characters of its text (`Input::take_typed`).
+    typed: Option<usize>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -152,6 +178,7 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            typed: None,
             stopped: false,
             monitor: None,
             confirmer: None,
@@ -216,6 +243,9 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.b.input.tells_focus_kind() {
+            capabilities.push(CAPABILITIES[2].to_string()); // focus.kind: ax.query with focus
+        }
         if self.cfg.display_rule != DisplayRule::Fixed {
             self.choose_display();
         }
@@ -242,6 +272,11 @@ impl<T: Transport> Client<T> {
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
         };
+        let mut create = serde_json::to_value(&create).map_err(|e| format!("session.create: {e}"))?;
+        if let Some(token) = &self.cfg.owner_token {
+            // Not a field of the wire type: the brain takes it out before reading the rest.
+            create["owner_token"] = json!(token);
+        }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -499,6 +534,9 @@ impl<T: Transport> Client<T> {
                 self.show_overlay(None);
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            // The brain writes a line that enters keys masked in its messages
+            // (its stop message included), so the message is kept: the
+            // parity runs read it here.
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
@@ -514,6 +552,12 @@ impl<T: Transport> Client<T> {
                         .rev()
                         .find(|(id, _)| Some(id) == r.cmd_id.as_ref())
                         .map(|(_, why)| why.clone());
+                } else if let (Some(id), Some(why)) = (&r.cmd_id, &r.reason) {
+                    // The request's own reason is the one asked (`confirm_reason`).
+                    self.confirm_reasons.push_back((id.clone(), why.clone()));
+                    while self.confirm_reasons.len() > 16 {
+                        self.confirm_reasons.pop_front();
+                    }
                 }
                 let approved = !self.stopped
                     && match self.cfg.confirm {
@@ -521,12 +565,44 @@ impl<T: Transport> Client<T> {
                         ConfirmPolicy::Approve => true,
                         ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(&r)),
                     };
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                // Never the summary: it may hold text typed into a password field.
+                self.log.push(format!(
+                    "confirm {:?}: {} ({})",
+                    approved,
+                    r.cmd_id.as_deref().unwrap_or("?"),
+                    r.reason.as_deref().unwrap_or("no reason")
+                ));
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
                         confirm_id: r.confirm_id.clone(),
                         approved,
+                    },
+                )?;
+            }
+            BrainEvent::AxQuery(q) if q.focus == Some(true) => {
+                // Only what the password-field floor would decide for the
+                // focus now (Background: inside the bound target), never
+                // an element or a value. Nothing is asked of a session that
+                // posts nothing.
+                let focus = if self.cfg.mode.posts_nothing() {
+                    FocusKind::Unknown
+                } else {
+                    let target = self.binding();
+                    self.b.input.focus_kind(self.cfg.mode, target)
+                };
+                let app = match &self.cfg.scope {
+                    CaptureScope::Private { name, .. } => Some(name.clone()),
+                    CaptureScope::FullScreen { .. } => None,
+                };
+                self.send(
+                    ev::AX_RESULT,
+                    &AxResult {
+                        query_id: q.query_id.clone(),
+                        app,
+                        elements: Vec::new(),
+                        frame: None,
+                        focus: Some(focus),
                     },
                 )?;
             }
@@ -554,6 +630,7 @@ impl<T: Transport> Client<T> {
                         app,
                         elements,
                         frame,
+                        focus: None,
                     },
                 )?;
             }
@@ -597,8 +674,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        self.typed = None;
         let outcome = self.run(c);
         let at = self.now();
+        // A line the password-field floor stopped: how much of its text went
+        // out first (never the text itself), so the brain can ask for the rest.
+        let typed = self.typed.take();
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
@@ -612,7 +693,7 @@ impl<T: Transport> Client<T> {
                 ok: false,
                 at,
                 error: Some(error),
-                observed: None,
+                observed: typed.map(|n| json!({ "typed": n })),
             },
         }
     }
@@ -668,7 +749,15 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
+        // A password field takes keys only for a line the user confirmed for it.
+        self.b.input.confirm_secure_entry(c.secure_ok == Some(true));
+        let posted = self.b.input.post(&events, self.cfg.mode, target);
+        self.b.input.confirm_secure_entry(false);
+        let typed = self.b.input.take_typed();
+        if posted.is_err() {
+            self.typed = typed;
+        }
+        match posted {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
@@ -868,6 +957,12 @@ impl<T: Transport> Client<T> {
         self.confirmer = Some(confirmer);
     }
 
+    /// The reason the brain last gave for asking about `cmd_id` (the gate's
+    /// "confirm", or the confirmation's own), among the last few.
+    pub fn confirm_reason(&self, cmd_id: &str) -> Option<&str> {
+        self.confirm_reasons.iter().rev().find(|(id, _)| id == cmd_id).map(|(_, why)| why.as_str())
+    }
+
     /// The app's Stop button: what is in flight is dropped and the brain
     /// stops the task, like user input taking over, but the session stays
     /// usable for the next request (Esc twice ends it for good).
@@ -1033,7 +1128,11 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let acted = self.b.ax.act(target, &current, &action);
+        // Pressed, focused or filled through accessibility: the focus may have moved (even part
+        // way), so the input waits for the target before it next tells the focus kind.
+        self.b.input.focus_moved();
+        let via = acted?;
         Ok(json!({ "via": via, "element": read_back }))
     }
 

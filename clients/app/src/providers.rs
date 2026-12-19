@@ -82,7 +82,8 @@ pub const KEYS: &[KeyKind] = &[
         vendor: "gemini",
         env: "GEMINI_API_KEY",
         also: &["GOOGLE_API_KEY"],
-        prefixes: &["AIza"],
+        // Google AI Studio's keys: "AIza...", and the newer "AQ.Ab8R...".
+        prefixes: &["AIza", "AQ."],
         check: Some(("https://generativelanguage.googleapis.com/v1beta/models", Auth::Google)),
         hint: "Get one at aistudio.google.com/apikey",
     },
@@ -235,6 +236,12 @@ pub const LIVE: &[Choice] = &[
 /// voice model, which Anthropic does not offer in SkyNet.
 pub const LIVE_NOTE: &str = "Live needs a Gemini or OpenAI key. Anthropic keys can't run Live.";
 
+/// The planner Settings offers for a key (`PLANNERS`): None for a key that
+/// plans nothing (speech, the safety checker, Live only).
+pub fn planner_for_key(env: &str) -> Option<&'static str> {
+    PLANNERS.iter().find(|c| key_for(c.spec).is_some_and(|k| k.env == env)).map(|c| c.spec)
+}
+
 /// Where `spec` sits in `choices`: the same spec, else the first of its
 /// vendor; `choices.len()` (the "Custom" row) when none matches.
 pub fn index_of(choices: &[Choice], spec: &str) -> usize {
@@ -334,17 +341,42 @@ pub fn row_for(spec: &str, keys: &dyn KeyStore, statuses: &Statuses) -> Row {
     row(key_for(spec), keys, statuses)
 }
 
+/// The prefixes that mark one provider's keys and no other's: a key that
+/// starts with one is refused on a row that does not list it.
+pub const FOREIGN_PREFIXES: &[&str] = &["AIza", "AQ.", "sk-ant-", "sk-or-", "sk-proj-", "gsk_"];
+
 /// A pasted key, checked for its shape only. Errors never repeat the key.
 pub fn check_format(k: &KeyKind, key: &str) -> Result<String, String> {
     let v = crate::secrets::check_key(key)?;
-    if !k.prefixes.is_empty() && !k.prefixes.iter().any(|p| v.starts_with(p)) {
+    // Another provider's own key (a Gemini key in the Deepgram row, an
+    // Anthropic one in OpenAI's "sk-" row): never kept or sent here.
+    if let Some(p) = FOREIGN_PREFIXES.iter().find(|p| v.starts_with(**p) && !k.prefixes.iter().any(|q| q.starts_with(**p))) {
+        let owner = KEYS.iter().find(|o| o.prefixes.iter().any(|q| q.starts_with(p))).map_or("another provider", |o| o.label);
+        let a = |l: &str| crate::onboarding::article(l);
         return Err(format!(
-            "{} keys start with \"{}\". Check that the whole key was pasted.",
-            k.label,
-            k.prefixes.last().copied().unwrap_or_default()
+            "That looks like {} {owner} key, not {} {} key. Paste it in the {owner} row.",
+            a(owner),
+            a(k.label),
+            k.label
         ));
     }
-    if v.len() < k.prefixes.iter().map(|p| p.len()).min().unwrap_or(0) + 16 {
+    if !k.prefixes.is_empty() && !k.prefixes.iter().any(|p| v.starts_with(p)) {
+        // Each family of keys once: "sk-" for "sk-proj-" and "sk-", both
+        // "AIza" and "AQ." for Gemini.
+        let families: Vec<String> = k
+            .prefixes
+            .iter()
+            .filter(|p| !k.prefixes.iter().any(|q| q != *p && p.starts_with(q)))
+            .map(|p| format!("\"{p}\""))
+            .collect();
+        return Err(format!(
+            "{} keys start with {}. Check that the whole key was pasted.",
+            k.label,
+            families.join(" or ")
+        ));
+    }
+    // At least 16 characters after its family's prefix.
+    if v.len() < k.prefixes.iter().filter(|p| v.starts_with(*p)).map(|p| p.len()).min().unwrap_or(0) + 16 {
         return Err("That key looks too short. Check that the whole key was pasted.".into());
     }
     Ok(v)
@@ -422,7 +454,9 @@ pub fn test(env: &str, value: &str, keys: &dyn KeyStore, probe: &dyn Probe) -> V
             _ => return no("Paste a key first.".into()),
         }
     } else {
-        match crate::secrets::check_key(value) {
+        // The same shape check as Save: a key of another provider (or a
+        // cut-off one) is never sent to this one.
+        match check_format(k, value) {
             Ok(v) => v,
             Err(e) => return no(e),
         }
@@ -617,6 +651,92 @@ mod tests {
         assert!(r.shown && !r.saved && !r.tested && r.preview.is_empty(), "the input comes back");
         assert!(keys.get("GROQ_API_KEY").unwrap().is_none());
         assert!(!row_for("fake:demo", &keys, &st).shown);
+    }
+
+    /// Google AI Studio's newer keys start "AQ." (as "AQ.Ab8R..."), the
+    /// older ones "AIza": both are Gemini keys, and no other provider's.
+    #[test]
+    fn gemini_keys_in_the_new_format() {
+        let gemini = by_env("GEMINI_API_KEY").unwrap();
+        let new = "AQ.Ab8RN6FAKEfake0123456789abcdefWXYZ";
+        assert_eq!(check_format(gemini, new).as_deref(), Ok(new));
+        assert_eq!(check_format(gemini, &format!("  {new} ")).as_deref(), Ok(new), "pasted with spaces");
+        assert!(check_format(gemini, "AIzaSyA-abcdefghijklmnopq").is_ok(), "the older format still works");
+        for bad in ["", "   ", "AQ.", "AQ.Ab8R", "AQ.Ab8RN6FAKE012", "AQ.Ab8R N6FAKE 0123456789abcdef", "aq.ab8rn6fake0123456789abcdef"] {
+            assert!(check_format(gemini, bad).is_err(), "{bad:?}");
+        }
+        let e = check_format(gemini, "abc-0123456789abcdefghijkl").unwrap_err();
+        assert_eq!(e, "Gemini keys start with \"AIza\" or \"AQ.\". Check that the whole key was pasted.");
+        assert!(!e.contains("0123"), "errors never repeat the key: {e}");
+        let e = check_format(gemini, "sk-proj-0123456789abcdefghijkl").unwrap_err();
+        assert_eq!(e, "That looks like an OpenAI key, not a Gemini key. Paste it in the OpenAI row.");
+        assert!(!e.contains("0123"), "errors never repeat the key: {e}");
+        // No other provider takes it for one of its own.
+        for k in KEYS.iter().filter(|k| k.env != gemini.env && !k.prefixes.is_empty()) {
+            assert!(check_format(k, new).is_err(), "{} takes an AQ. key", k.label);
+        }
+        // Saved and shown like the older keys: the prefix, dots, the last four.
+        assert_eq!(mask(Some(gemini), new), "AQ.••••••••WXYZ");
+        let keys = MemoryStore::default();
+        let mut st = Statuses::default();
+        save("GEMINI_API_KEY", new, &keys, &mut st).unwrap();
+        assert_eq!(row_for("gemini-live:gemini-4-live", &keys, &st).preview, "AQ.••••••••WXYZ");
+        // Test key sends it the same way.
+        let p = FakeProbe(Ok(200), RefCell::default());
+        assert!(test("GEMINI_API_KEY", new, &keys, &p).ok);
+        assert_eq!(p.1.borrow()[0].1, [("x-goog-api-key", new.to_string())]);
+        // Memory never keeps one either.
+        assert!(crate::memory::looks_secret(new));
+    }
+
+    /// A key that carries another provider's own prefix is refused on every
+    /// row that does not list it, prefix-less rows included; each row still
+    /// takes its own keys, and a bare "sk-" key still fits the rows that take
+    /// "sk-" or have no prefix.
+    #[test]
+    fn a_key_of_another_provider_is_refused_on_every_row() {
+        let body = "Ab8RN6FAKEfake0123456789abcdefWXYZ";
+        for k in KEYS {
+            for p in FOREIGN_PREFIXES {
+                let key = format!("{p}{body}");
+                let own = k.prefixes.iter().any(|q| q.starts_with(p));
+                let r = check_format(k, &key);
+                assert_eq!(r.is_ok(), own, "{} with a {p} key: {r:?}", k.label);
+                if let Err(e) = r {
+                    assert!(!e.contains("FAKE") && !e.contains("WXYZ"), "errors never repeat the key: {e}");
+                }
+            }
+            let bare = format!("sk-{body}");
+            let takes_sk = k.prefixes.is_empty() || k.prefixes.contains(&"sk-");
+            assert_eq!(check_format(k, &bare).is_ok(), takes_sk, "{} with a bare sk- key", k.label);
+            // An OpenAI project key only where "sk-proj-" is listed (not a bare "sk-" row, not a row
+            // with no prefix).
+            let project = format!("sk-proj-{body}");
+            let r = check_format(k, &project);
+            assert_eq!(r.is_ok(), k.prefixes.contains(&"sk-proj-"), "{} with an sk-proj- key: {r:?}", k.label);
+        }
+        let e = check_format(by_env("DEEPGRAM_API_KEY").unwrap(), &format!("AQ.{body}")).unwrap_err();
+        assert_eq!(e, "That looks like a Gemini key, not a Deepgram key. Paste it in the Gemini row.");
+        let e = check_format(by_env("OPENAI_API_KEY").unwrap(), &format!("sk-ant-{body}")).unwrap_err();
+        assert_eq!(e, "That looks like an Anthropic key, not an OpenAI key. Paste it in the Anthropic row.");
+    }
+
+    /// Test key applies the same shape check as Save: a key of another
+    /// provider never reaches this row's provider.
+    #[test]
+    fn test_key_checks_the_shape_before_sending() {
+        let keys = MemoryStore::default();
+        for (env, key) in [
+            ("OPENAI_API_KEY", "AIzaSyA-abcdefghijklmnopqrstuv"),
+            ("DEEPGRAM_API_KEY", "sk-ant-api03-abcdefghijklmnopqrstuv"),
+            ("GROQ_API_KEY", "sk-proj-abcdefghijklmnopqrstuv"),
+            ("OPENAI_API_KEY", "sk-short"),
+        ] {
+            let p = FakeProbe(Ok(200), RefCell::default());
+            let v = test(env, key, &keys, &p);
+            assert!(!v.ok, "{env}: {v:?}");
+            assert!(p.1.borrow().is_empty(), "{env}: the key was sent");
+        }
     }
 
     /// Records each request; answers with a fixed status.

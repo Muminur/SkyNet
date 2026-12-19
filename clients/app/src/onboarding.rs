@@ -128,6 +128,27 @@ pub const PROVIDERS: &[Provider] = &[
     },
 ];
 
+/// Where each tab of a switch starts, as fractions of its width
+/// (`labels.len() + 1` numbers, 0.0 to 1.0): a longer label gets a wider tab.
+/// Seven equal tabs in the model step were too narrow for "OpenRouter" (it
+/// showed "OpenRou…"), while "Groq" and "Demo" had room to spare.
+pub fn tab_edges(labels: &[&str]) -> Vec<f32> {
+    if labels.is_empty() {
+        return vec![];
+    }
+    // The text plus a little room on both sides, whatever its length.
+    let weight = |l: &&str| l.chars().count() as f32 + 3.0;
+    let total: f32 = labels.iter().map(weight).sum();
+    let mut edges = vec![0.0];
+    let mut so_far = 0.0;
+    for l in labels {
+        so_far += weight(l);
+        edges.push(so_far / total);
+    }
+    edges[labels.len()] = 1.0;
+    edges
+}
+
 /// The brain's scripted model: works with no key and sends nothing.
 pub const DEMO: &str = "fake:demo";
 
@@ -369,6 +390,10 @@ pub struct Flow {
     /// Agent CLIs signed in on this PC; None while they are asked.
     pub agents: Option<Vec<(Cli, Account)>>,
     pub trial: Trial,
+    /// Live is on (or comes back after a restart) as setup finishes: the
+    /// Live model then stays as it is (`Settings::pick_planner`). The app
+    /// sets it before `finish`.
+    pub live_active: bool,
 }
 
 impl Flow {
@@ -391,6 +416,7 @@ impl Flow {
             chatgpt: is_chatgpt(&s.provider),
             agents: None,
             trial: Trial::default(),
+            live_active: false,
         }
     }
 
@@ -568,7 +594,9 @@ impl Flow {
         run: &dyn RunKey,
         exe: &Path,
     ) -> Result<(), String> {
-        s.provider = self.planner(s, keys);
+        // Live follows to the same company, unless the person chose it.
+        let planner = self.planner(s, keys);
+        s.pick_planner(&planner, self.live_active);
         s.stt = VOICES[self.voice.min(NO_VOICE)].1.to_string();
         s.launch_at_login = self.at_login;
         s.disclosure = s.disclosure.max(disclosure::VERSION);
@@ -637,6 +665,42 @@ mod tests {
     }
 
     const EXE: &str = r"C:\Program Files\SkyNet\skynet.exe";
+
+    /// The model step's switch is 536px wide in the 600px window (a 3px
+    /// margin inside each end), its labels 13px semibold with 4px of room
+    /// each side: about 7.6px a letter, "OpenRouter" about 76px.
+    const SWITCH_W: f32 = 536.0 - 6.0;
+    const LETTER_W: f32 = 7.6;
+    const SIDES: f32 = 8.0;
+
+    #[test]
+    fn every_provider_tab_has_room_for_its_label() {
+        let labels: Vec<&str> = PROVIDERS.iter().map(|p| p.label).collect();
+        // Equal tabs were the defect: the longest label did not fit its share.
+        let equal = SWITCH_W / labels.len() as f32 - SIDES;
+        let longest = labels.iter().map(|l| l.chars().count()).max().unwrap() as f32;
+        assert!(equal < longest * LETTER_W, "equal tabs leave {equal}px: the test no longer shows the cut-off");
+
+        let edges = tab_edges(&labels);
+        assert_eq!(edges.len(), labels.len() + 1);
+        assert_eq!((edges[0], edges[labels.len()]), (0.0, 1.0));
+        assert!(edges.windows(2).all(|w| w[0] < w[1]), "tabs run left to right, none empty: {edges:?}");
+        for (l, w) in labels.iter().zip(edges.windows(2)) {
+            let room = (w[1] - w[0]) * SWITCH_W - SIDES;
+            assert!(room >= l.chars().count() as f32 * LETTER_W, "{l} gets {room}px");
+        }
+        // The longer the label, the wider its tab; the same length, the same tab.
+        let width = |l: &str| {
+            let i = labels.iter().position(|x| *x == l).unwrap();
+            edges[i + 1] - edges[i]
+        };
+        assert!(width("OpenRouter") > width("Anthropic") && width("Anthropic") > width("Groq"));
+        assert!((width("Groq") - width("Demo")).abs() < 1e-5);
+        assert!((width("OpenAI") - width("Gemini")).abs() < 1e-5);
+        // No labels, no edges: the switch keeps equal tabs.
+        assert!(tab_edges(&[]).is_empty());
+        assert_eq!(tab_edges(&["Only"]), vec![0.0, 1.0]);
+    }
 
     #[test]
     fn runs_until_this_version_is_finished() {
@@ -964,6 +1028,78 @@ mod tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("gsk_"), "keys never reach the settings file");
         assert_eq!(Flow::new(&back).voice, f.voice, "running again keeps the cloud voice");
         assert_eq!(Flow::new(&Settings::default()).voice, 0, "a first run offers voice on this computer");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_key_saved_in_setup_keeps_the_demo() {
+        // The Demo was chosen on the model step; the voice step's key row
+        // saves an OpenAI key for speech. The screen goes to no company the
+        // person did not pick as the model: the Demo stays, and the speech
+        // choice too.
+        let path = temp("demo-key");
+        let (mut s, keys, run) = (Settings::default(), MemoryStore::default(), FakeRun::default());
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.use_demo();
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(f.step, Step::Voice);
+        f.voice = VOICES.iter().position(|v| v.0 == "OpenAI").unwrap();
+        let mut st = crate::providers::Statuses::default();
+        crate::providers::save("OPENAI_API_KEY", "sk-proj-0123456789abcdefFAKE", &keys, &mut st).unwrap();
+        assert!(f.demo_chosen(), "a saved key never replaces the Demo");
+        f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.provider, DEMO);
+        assert_eq!(back.stt, "openai:gpt-4o-mini-transcribe");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Setup's model brings Live to the same company (Gemini or OpenAI),
+    /// unless the person chose the Live model before.
+    #[test]
+    fn setup_brings_live_along_with_the_model() {
+        let path = temp("live-follows");
+        let run = FakeRun::default();
+        let keys = MemoryStore::default();
+        keys.set("GEMINI_API_KEY", "AIzaSyA-abcdefghijklmnopq").unwrap();
+        keys.set("OPENAI_API_KEY", "sk-proj-0123456789abcdefFAKE").unwrap();
+        for (label, planner, live) in [
+            ("Gemini", "gemini:gemini-3.1-flash-lite", "gemini-live:gemini-4-live"),
+            ("OpenAI", "openai:gpt-6-luna", "openai-realtime:gpt-realtime-2.1"),
+        ] {
+            let mut s = Settings::default();
+            let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+            f.pick_provider(PROVIDERS.iter().position(|p| p.label == label).unwrap());
+            f.next(&mut s, &keys).unwrap();
+            f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+            let back = Settings::load(&path).unwrap();
+            assert_eq!((back.provider.as_str(), back.live_provider.as_str()), (planner, live), "{label}");
+            // Running setup again with the other company: Live follows again.
+            let other = if label == "Gemini" { "OpenAI" } else { "Gemini" };
+            let mut s = back;
+            let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+            f.pick_provider(PROVIDERS.iter().position(|p| p.label == other).unwrap());
+            f.next(&mut s, &keys).unwrap();
+            f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+            assert_ne!(Settings::load(&path).unwrap().live_provider, live, "{label} then {other}");
+        }
+        // OpenAI to plan, Gemini Live chosen in Settings: setup keeps the mix.
+        let mut s = Settings::default();
+        s.choose_live("gemini-live:gemini-4-live");
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.pick_provider(PROVIDERS.iter().position(|p| p.label == "OpenAI").unwrap());
+        f.next(&mut s, &keys).unwrap();
+        f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!((back.provider.as_str(), back.live_provider.as_str()), ("openai:gpt-6-luna", "gemini-live:gemini-4-live"));
+        // Setup run again while Live is on: the Live model stays where it runs.
+        let mut s = Settings::default();
+        let mut f = Flow { step: Step::Model, live_active: true, ..Flow::new(&s) };
+        f.pick_provider(PROVIDERS.iter().position(|p| p.label == "OpenAI").unwrap());
+        f.next(&mut s, &keys).unwrap();
+        f.finish(&mut s, &path, &keys, &run, Path::new(EXE)).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!((back.provider.as_str(), back.live_provider.as_str()), ("openai:gpt-6-luna", "gemini-live:gemini-4-live"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

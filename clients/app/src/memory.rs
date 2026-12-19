@@ -71,6 +71,52 @@ impl MemoryStore {
         Ok(true)
     }
 
+    /// A task recorded as `old` is known as `new` now (its words held a
+    /// password entry): the task and the preference it stated are kept under
+    /// the new words, or dropped when nothing is left to keep. True when
+    /// anything changed (and was saved).
+    pub fn retitle(&mut self, old: &str, new: &str) -> Result<bool, String> {
+        let mut changed = false;
+        let pairs = [
+            (&mut self.contents.tasks, clean(old), clean(new)),
+            (
+                &mut self.contents.preferences,
+                stated_preference(old).and_then(|p| clean(&p)),
+                stated_preference(new).and_then(|p| clean(&p)),
+            ),
+        ];
+        for (list, old, new) in pairs {
+            let Some(old) = old else { continue };
+            for e in list.iter_mut().filter(|e| e.text == old) {
+                e.text = new.clone().unwrap_or_default();
+                changed = true;
+            }
+            list.retain(|e| !e.text.is_empty());
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    /// `secret` (a password entry's text) masked in every task and
+    /// preference kept; saved when anything changed. True then.
+    pub fn scrub(&mut self, secret: &str) -> Result<bool, String> {
+        let secrets = [secret.to_string()];
+        let mut changed = false;
+        for e in self.contents.tasks.iter_mut().chain(self.contents.preferences.iter_mut()) {
+            let new = crate::session::scrubbed(&e.text, &secrets);
+            if new != e.text {
+                e.text = new;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.contents).map_err(|e| e.to_string())?;
         write_atomic(&self.path, &text)

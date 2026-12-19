@@ -10,6 +10,9 @@
 
 pub mod accounts;
 pub mod applog;
+#[cfg(test)]
+mod brain_pair;
+pub mod cli_trust;
 pub mod confirm_text;
 pub mod disclosure;
 pub mod drive;
@@ -29,6 +32,7 @@ pub mod panels;
 pub mod paths;
 pub mod pill;
 pub mod png;
+pub mod popover;
 pub mod providers;
 pub mod secrets;
 pub mod session;
@@ -36,6 +40,7 @@ pub mod settings;
 pub mod shortcut;
 pub mod speech_model;
 pub mod supervisor;
+pub mod targets;
 pub mod tray;
 pub mod ui;
 pub mod update;

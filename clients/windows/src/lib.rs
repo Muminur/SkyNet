@@ -13,6 +13,8 @@
 //!   element lines and posted window messages for raw lines in background
 //!   mode, never moving the pointer ([`background`]); SendInput tagged with
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
+//!   In both modes keys and text never reach a password field unless the
+//!   user confirmed that line for it ([`secure`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
 //! - sound: the microphone and the agent's voice (WASAPI, PCM16 24 kHz
@@ -31,6 +33,7 @@ pub mod launch;
 pub mod monitors;
 pub mod overlay_geom;
 pub mod playout;
+pub mod secure;
 pub mod uia;
 pub mod winlist;
 

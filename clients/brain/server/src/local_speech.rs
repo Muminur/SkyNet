@@ -3,11 +3,19 @@
 //! these hashes; `skynet-brain speech-model install|status|remove`.
 //!
 //! Python runs them with ONNX Runtime through the onnx-asr package. The
-//! Rust brain has no inference runtime yet (it needs new crates and the
-//! ONNX Runtime library; see README.md), so a model can be installed,
-//! checked and removed, but transcribing with it reports NO_RUNTIME.
+//! Rust brain does with the `onnx` feature (`speech_onnx.rs`); without it a
+//! model can be installed, checked and removed, but transcribing with it
+//! reports NO_RUNTIME.
+//!
+//! A model is loaded on demand: by the first transcription that needs it,
+//! when the selected speech-to-text is that model, and never before. The
+//! brain's startup, `speech-model status`, `doctor` and the Settings checks
+//! only look at files; an online speech service never loads one, nor does a
+//! failed one fall back to it. Once loaded it stays loaded for the life of
+//! the process.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use crate::sha256::Sha256;
 use crate::stt::{Stt, SttError};
@@ -159,6 +167,10 @@ pub fn model_dir(m: &LocalModel) -> PathBuf {
 
 /// Sizes only: hashes were checked when the files were written.
 pub fn installed(m: &LocalModel) -> bool {
+    engine().installed(m)
+}
+
+fn files_in_place(m: &LocalModel) -> bool {
     let d = model_dir(m);
     m.files
         .iter()
@@ -167,7 +179,84 @@ pub fn installed(m: &LocalModel) -> bool {
 
 /// Whether an inference runtime is built in (the `onnx` feature).
 pub fn runtime_available() -> bool {
-    cfg!(feature = "onnx")
+    engine().available()
+}
+
+/// A model in memory, ready to transcribe: one utterance at a time.
+pub trait Loaded: Send {
+    /// Text for 16 kHz samples. `language`: the language to transcribe
+    /// (Canary must be told; Whisper detects it when None).
+    fn transcribe(&mut self, wave: &[f32], language: Option<&str>) -> Result<String, String>;
+}
+
+/// What runs the on-device models: ONNX Runtime when the `onnx` feature is
+/// built in, nothing otherwise. A test stands in for it with [`use_engine`],
+/// to count what loads and when.
+pub trait Engine: Send + Sync {
+    /// Whether an inference runtime is built in.
+    fn available(&self) -> bool;
+
+    /// Whether `m`'s files are in place: sizes only, nothing is read.
+    fn installed(&self, m: &LocalModel) -> bool {
+        files_in_place(m)
+    }
+
+    /// Read `m` into memory: seconds, and most of a gigabyte. The one place a
+    /// model is loaded.
+    fn load(&self, m: &'static LocalModel) -> Result<Box<dyn Loaded>, String>;
+}
+
+/// ONNX Runtime (the `onnx` feature), or nothing.
+struct Builtin;
+
+impl Engine for Builtin {
+    fn available(&self) -> bool {
+        cfg!(feature = "onnx")
+    }
+
+    fn load(&self, m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+        #[cfg(feature = "onnx")]
+        {
+            let loaded = crate::speech_onnx::load(m, &model_dir(m))?;
+            Ok(Box::new(loaded))
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            let _ = m;
+            Err(NO_RUNTIME.into())
+        }
+    }
+}
+
+/// What a test installed in place of the built-in engine.
+static ENGINE: RwLock<Option<Arc<dyn Engine>>> = RwLock::new(None);
+
+/// Tests that stand in for the engine take turns.
+static STAND_IN_TURN: Mutex<()> = Mutex::new(());
+
+fn engine() -> Arc<dyn Engine> {
+    ENGINE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(Builtin))
+}
+
+/// For tests: run on-device speech on `engine` until the guard drops, with no
+/// model loaded now or after. One stand-in at a time (the others wait).
+pub fn use_engine(engine: Arc<dyn Engine>) -> StandIn {
+    let turn = STAND_IN_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    LOADED.unload();
+    *ENGINE.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    StandIn { _turn: turn }
+}
+
+/// Holds [`use_engine`]'s turn; dropping it restores the built-in engine.
+pub struct StandIn {
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        *ENGINE.write().unwrap_or_else(|e| e.into_inner()) = None;
+        LOADED.unload();
+    }
 }
 
 /// Why this model cannot run now, or None.
@@ -319,7 +408,8 @@ pub fn remove(m: &LocalModel) -> Result<(), String> {
 }
 
 /// An on-device model as speech-to-text: reports NO_RUNTIME (or the
-/// missing download) until a runtime is built in.
+/// missing download) until a runtime is built in. Making one loads nothing;
+/// its first `transcribe` of audio long enough to hold a word does.
 pub struct LocalTranscription {
     pub spec: String,
     pub language: String,
@@ -335,15 +425,7 @@ impl Stt for LocalTranscription {
         if let Some(p) = problem(m) {
             return Err(SttError::Local(p));
         }
-        #[cfg(feature = "onnx")]
-        {
-            run_onnx(m, &self.language, pcm, rate)
-        }
-        #[cfg(not(feature = "onnx"))]
-        {
-            let _ = (pcm, rate);
-            Err(SttError::Local(NO_RUNTIME.into()))
-        }
+        run(m, &self.language, pcm, rate)
     }
 }
 
@@ -397,6 +479,20 @@ impl<T> ModelSlot<T> {
     pub fn loaded(&self) -> Option<&'static str> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| *s)
     }
+
+    /// Free the loaded model, if any (waits for a load or an utterance under way).
+    pub fn unload(&self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// What a panic said, for a message.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "it panicked".into())
 }
 
 impl<T> Default for ModelSlot<T> {
@@ -405,73 +501,65 @@ impl<T> Default for ModelSlot<T> {
     }
 }
 
-/// Load `spec`'s model with `load` on a thread of its own, so the first push
-/// to talk does not wait seconds for it (Python's `local_speech.preload`).
-/// Nothing when it cannot run (not installed, no runtime) or is not local.
-pub fn preload_with<T: Send + 'static>(
-    slot: &'static ModelSlot<T>,
-    spec: &str,
-    load: impl FnOnce(&'static LocalModel) -> Result<T, String> + Send + 'static,
-) -> Option<std::thread::JoinHandle<()>> {
-    let m = model(spec)?;
-    if problem(m).is_some() {
-        return None;
-    }
-    std::thread::Builder::new()
-        .name("speech-model".into())
-        .spawn(move || {
-            if let Err(e) = slot.with(m.spec, || load(m), |_| ()) {
-                eprintln!("skynet-brain: the speech model {} did not load: {e}", m.spec);
-            }
-        })
-        .ok()
+/// The model loaded now, if any: one for the whole brain. Nothing puts a
+/// model here but a transcription that needs it ([`run`]): not startup, not
+/// `speech-model status`, not `doctor`, not a Settings check.
+static LOADED: ModelSlot<Box<dyn Loaded>> = ModelSlot::new();
+
+/// The on-device model in memory now, if any.
+pub fn loaded() -> Option<&'static str> {
+    LOADED.loaded()
 }
 
-#[cfg(feature = "onnx")]
-static LOADED: ModelSlot<crate::speech_onnx::Loaded> = ModelSlot::new();
-
-/// At startup with an on-device model set: load it in the background.
-pub fn preload(spec: &str) -> Option<std::thread::JoinHandle<()>> {
-    #[cfg(feature = "onnx")]
-    {
-        preload_with(&LOADED, spec, |m| {
-            let mut loaded = crate::speech_onnx::load(m, &model_dir(m))?;
-            // One second of silence through the model: ONNX Runtime prepares
-            // its graphs on the first run, which would otherwise land on the
-            // first push to talk (8.5 s against 0.9 s once warm on a laptop).
-            let _ = loaded.transcribe(&vec![0.0; crate::speech::RATE as usize], None);
-            Ok(loaded)
-        })
-    }
-    #[cfg(not(feature = "onnx"))]
-    {
-        let _ = spec;
-        None
-    }
+/// At startup: what to say when the selected speech-to-text is an on-device
+/// model that cannot run (not downloaded, or no runtime). Files are looked at
+/// and nothing is loaded: the model loads on the first push to talk that
+/// needs it, so a brain set to an online service, or never used by voice,
+/// holds no model in memory.
+pub fn at_startup(spec: &str) -> Option<String> {
+    model(spec).and_then(problem).map(|why| format!("note: push to talk will not work yet. {why}"))
 }
 
-#[cfg(feature = "onnx")]
-fn run_onnx(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
+/// Transcribe with `m`, loading it first when it is not the loaded model:
+/// the one place a model is loaded. A request that comes while another one
+/// loads it waits for that load (the slot's lock), so it loads once. This
+/// runs on the thread of the transcription (a session's `skynet-listen`, or
+/// an early transcription's), never on the one that reads the socket.
+fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
     let wave = crate::speech::wave_16k(pcm, rate);
     if wave.len() < (crate::speech::RATE / 10) as usize {
         return Ok(String::new());
     }
     let lang = language_for(m, hint);
+    let engine = engine();
     LOADED
-        .with(m.spec, || crate::speech_onnx::load(m, &model_dir(m)), |loaded| loaded.transcribe(&wave, lang.as_deref()))
+        .with(m.spec, || load_model(&*engine, m), |loaded| loaded.transcribe(&wave, lang.as_deref()))
         .and_then(|r| r)
         .map(|t| t.trim().to_string())
         .map_err(SttError::Local)
 }
 
+/// `engine`'s load of `m`. A load that fails, or whose loader panics, is an
+/// error for the person who asked to talk (and a line in the log), not a
+/// dead thread that never answers.
+fn load_model(engine: &dyn Engine, m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.load(m)))
+        .unwrap_or_else(|p| Err(format!("it stopped: {}", panic_text(&*p))))
+        .map_err(|e| {
+            let why = format!("The speech model {} did not load: {e}", m.spec);
+            eprintln!("skynet-brain: {why}");
+            why
+        })
+}
+
 #[cfg(test)]
-mod preload_tests {
+mod slot_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_request_during_the_load_waits_for_it_and_nothing_loads_twice() {
+    fn two_first_requests_at_once_load_once_and_another_model_replaces_it() {
         static SLOT: ModelSlot<String> = ModelSlot::new();
         static LOADS: AtomicUsize = AtomicUsize::new(0);
         let load = |spec: &'static str| {
@@ -479,37 +567,37 @@ mod preload_tests {
             std::thread::sleep(Duration::from_millis(300));
             Ok::<_, String>(format!("model {spec}"))
         };
-        // As at startup, in the background.
+        // The first request loads; the second comes meanwhile, waits for that
+        // load and uses the same model.
         let t0 = Instant::now();
-        let bg = std::thread::spawn(move || SLOT.with("parakeet:v3", || load("parakeet:v3"), |_| ()));
+        let first = std::thread::spawn(move || SLOT.with("parakeet:v3", || load("parakeet:v3"), |m| format!("{m} heard it")));
         while LOADS.load(Ordering::SeqCst) == 0 {
             std::thread::sleep(Duration::from_millis(2));
         }
-        // A push to talk meanwhile: it waits, and uses the same model.
-        let heard = SLOT.with("parakeet:v3", || load("again"), |m| format!("{m} heard it")).unwrap();
-        assert_eq!(heard, "model parakeet:v3 heard it");
+        let second = SLOT.with("parakeet:v3", || load("again"), |m| format!("{m} heard it")).unwrap();
+        assert_eq!(second, "model parakeet:v3 heard it");
         assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the load");
         assert_eq!(LOADS.load(Ordering::SeqCst), 1);
-        bg.join().unwrap().unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "model parakeet:v3 heard it");
         // Another model frees this one and loads its own.
         SLOT.with("whisper:small", || load("whisper:small"), |_| ()).unwrap();
         assert_eq!((SLOT.loaded(), LOADS.load(Ordering::SeqCst)), (Some("whisper:small"), 2));
         // A load that fails leaves nothing loaded, and says why.
         let e = SLOT.with("parakeet:v3", || Err::<String, _>("bad file".into()), |_| ()).unwrap_err();
         assert_eq!((e.as_str(), SLOT.loaded()), ("bad file", None));
+        // Unloading frees it.
+        SLOT.with("parakeet:v3", || load("parakeet:v3"), |_| ()).unwrap();
+        SLOT.unload();
+        assert_eq!(SLOT.loaded(), None);
     }
 
     #[test]
-    fn only_a_model_that_can_run_is_preloaded() {
-        static SLOT: ModelSlot<u8> = ModelSlot::new();
-        assert!(preload_with(&SLOT, "openai:gpt-4o-mini-transcribe", |_| Ok(1)).is_none(), "not on this computer");
-        assert!(preload_with(&SLOT, "nope:1", |_| Ok(1)).is_none());
-        // Without the runtime, or without the files, nothing loads.
-        let parakeet = model("parakeet:v3").unwrap();
-        if problem(parakeet).is_some() {
-            assert!(preload_with(&SLOT, "parakeet:v3", |_| Ok(1)).is_none());
+    fn startup_loads_nothing_whatever_is_selected() {
+        for spec in MODELS.iter().map(|m| m.spec).chain(["openai:gpt-4o-mini-transcribe", "whisper-local", "nope:1"]) {
+            let _ = at_startup(spec);
         }
-        assert_eq!(SLOT.loaded(), None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(loaded(), None, "only a transcription loads a model");
     }
 }
 

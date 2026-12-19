@@ -4,6 +4,10 @@ The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `skynet-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
+This is the headless developer client. The SkyNet app (`skynet.exe`, see
+`../app/README.md`) uses the same core and the same Windows backends; the
+installers ship the app and `skynet-brain.exe`, not `skynet-windows.exe`.
+
 ```
 skynet-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
@@ -41,11 +45,61 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame | `frame.rs` (crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
-| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows. A mouse point goes to the target's control under it: `WindowFromPoint` where the target is on top, else a search of the target's own windows, so clicks and scrolls work while another app covers it and never reach a window of another app. A point where another process draws inside the target (an embedded web view) is refused: use its numbered elements. Keys go to the focused control of the target window the last Background click landed in, else of its topmost window (the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then the clicked control). A minimized target is shown again without activating it and placed behind the other windows (`winlist::window_to_restore`); the session stays with the instance it bound while that still runs, and binds the new one after it was closed and reopened. The pointer never moves. Posted messages cannot carry modifier keys, so shortcuts with Ctrl, Alt, Shift or Win are refused and need drive mode; plain keys work. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
+| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element. Typed keys are checked too, before they are posted, in Background and Drive (see Password fields and typed keys, below) | `uia.rs` (`reads_value`, `plan_act`), `secure.rs`, `win/input.rs` |
+| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus` (not in Background: a focus, or a press on a text field, is refused there with `background_focus`); raw lines as messages posted to the target's own windows. A mouse point goes to the target's control under it: `WindowFromPoint` where the target is on top, else a search of the target's own windows, so clicks and scrolls work while another app covers it and never reach a window of another app. A point where another process draws inside the target (an embedded web view) is refused: use its numbered elements. Keys go to the focused control of the target window the last Background click landed in, else of its topmost window (the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then the clicked control). A minimized target is shown again without activating it and placed behind the other windows (`winlist::window_to_restore`; a trace of the foreground window during the restore, on the fixture, showed no change); the session stays with the instance it bound while that still runs, and binds the new one after it was closed and reopened. The pointer never moves. One known limit: typing by element number (`type #N`, which is `ValuePattern.SetValue`) can bring the target to the front. On a classic edit control it did in every real-desktop run of the fixture, so in Background a `type #N` may take the front from your window. Posted messages cannot carry modifier keys, so shortcuts with Ctrl, Alt, Shift or Win are refused and need drive mode; plain keys work. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause (one burst lost and repeated characters in Windows 11 Notepad, public #939), shorter for lines over 801 characters so all pauses of a line stay within 12 s (6 ms at the 2,000-character cap); before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+
+**Password fields and typed keys** (`secure.rs`, `win/input.rs`). In
+Background and Drive, keys and typed text never go to a password field, or
+to a focus that could not be checked, unless the user confirmed that line
+for it (the brain's `secure_ok`; core `safety::secure_entry`). A confirmed
+line is refused at a field known not to be one. Clicking a password field
+(giving it the focus) is allowed; what is typed next is what is checked. The
+answer is a `FocusKind` (password, plain or unknown), and the same answer
+goes to the brain when it asks before gating a line (the `focus.kind`
+capability), so the brain asks the user first, with confirmations off too.
+
+- A classic edit control (user32's `Edit`, the RichEdit classes and WinForms'
+  `WindowsForms10.EDIT.*` and `WindowsForms10.RichEdit*`, by class name, not
+  by a name that merely contains "edit") says itself whether it is a
+  password field, by its `ES_PASSWORD` style. Any other control (a browser, a
+  WPF or Store app) is asked through UI Automation (`IsPassword`), and a
+  failure there is never taken for "plain".
+- Background first asks whether the window the keys go to, or the top-level
+  window it sits in, holds any password field. None: the receiver is plain.
+  Some: the element that has the keyboard focus decides; a window that is not
+  in front usually has none, and then the focus is unknown. UI Automation
+  failing or timing out is unknown too. Drive reads the system focus only.
+  The field's value is never read.
+- Unknown counts as a password field: the line is refused, and the brain asks
+  the user, unless the user said yes. Each UI Automation search runs on a
+  thread of its own with a 5 s deadline, and at most 3 run at once (more are
+  refused at once), because UI Automation's own timeouts did not bound a
+  window whose app did not answer: one search took 140 s.
+- Cost: while the focus is unknown, each line that types costs one search of
+  the window's UI Automation tree, measured on the fixture only: about 20 ms
+  with no other controls in the window, 0.6 s with 500 more and 1.9 s with
+  2,000 more. A classic edit control decides from its style in a few
+  milliseconds.
+- Typed text is checked again before each part after a Tab or line break
+  (100 ms after it, and 8 s for the whole line plus 200 ms for each later
+  part; past that it is unknown). A refusal says how many characters went
+  out before it. The brain asks once and, on yes, sends only what was not
+  typed yet.
+- Limit: the check and the key are two steps. After a click, a Tab or a line
+  break, and after an action by element number through UI Automation (press,
+  focus or fill), the check waits 100 ms for the focus to settle, which
+  narrows the gap and does not close it: an app that moves its focus later
+  than that is not seen.
+- Limit: UI Automation knows only what an app reports. A window with no UI
+  Automation provider for its content (a remote desktop or VM console, a
+  terminal asking for a password, a custom-drawn or Java UI), or one that
+  builds its tree late (a browser before its first accessibility request),
+  can answer "no password field" for one that is there. Only the fixture
+  was run against this, not real browsers, UWP or WPF apps
+  (`docs/windows-verification.md`).
 
 Esc twice stops the session in every mode, and in Background it also releases a mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
@@ -60,7 +114,7 @@ terminal running `skynet-windows`. The client says so before the first frame.
 Drive mode needs a consent UI the headless binary does not have, so
 `skynet-windows` refuses `--mode drive` today (TODO in
 `clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
+any OS and, on a Windows desktop, by `tests/e2e_windows.rs`; none has run on
 a real desktop yet.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
@@ -93,8 +147,9 @@ make check-windows     # the real backends type-check for x86_64-pc-windows-msvc
 make test-clients      # plus the real brain: tests/brain_platform.rs checks ctrl is planned for this client
 ```
 
-`tests/e2e_windows.rs` runs on a real Windows desktop only (the
-`windows-latest` CI job sets `SKYNET_WINDOWS_E2E=1`): it starts the brain
+`tests/e2e_windows.rs` runs on a real Windows desktop only (it needs
+`SKYNET_WINDOWS_E2E=1`, and `SKYNET_PYTHON`, a Python for the test brain
+`clients/scripts/fake_brain.py`): it starts that brain
 with a scripted fake model and the fixture app (`src/bin/fixture.rs`: a Name
 field, a Password field holding a known secret, a button), binds to the
 fixture in Private mode, types into the field and presses the button through
@@ -103,13 +158,27 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
-`tests/e2e_background.rs` also runs on a real Windows desktop only. It
-checks Background mode against the fixture app: input reaches the fixture
-while another window is in front or covers it, the foreground window and
-the pointer do not change, minimized and restarted fixtures, plain keys and
-refused modifier shortcuts, double click and held buttons, radio buttons,
-and the password field. With `SKYNET_BRAIN_EXE` set it also runs the real
-brain. Run it with:
+`tests/e2e_background.rs` also runs on a real Windows desktop only
+(`SKYNET_WINDOWS_E2E=1`, on a desktop that is not locked: on the lock screen
+it stops with "the desktop is locked; unlock it and run again"). It checks
+Background mode against the fixture app: input reaches the fixture while
+another window is in front or covers it; the real pointer is not sent to a
+point a line clicked, and no window the test started takes the foreground
+(the foreground is sampled every 2 ms while a window is restored). A
+foreground change to a window of another program, which the person may have
+made, is reported in the output with a "note:" line and not failed, and so
+is a pointer that moved elsewhere; `type #N` may bring the fixture itself to
+the front, which the test accepts as the documented limit. It also checks
+minimized and restarted fixtures; plain keys and refused modifier shortcuts;
+double click and held buttons; radio buttons; and the password field: never
+read, listed or acted on by element, keys refused after a click on it unless
+the user confirmed the line, a confirmed line refused at a plain field, a Tab
+inside typed text that reaches it, a field that turned into a password field
+after the tree was read, an unknown focus (typed only where the window holds
+no password field), a window whose UI Automation never answers (refused after
+about 5 s), and what the unknown-focus check costs. With `SKYNET_BRAIN_EXE`
+set it also runs the real brain, including its question before typing into
+the password field. Run it with:
 
 ```
 $env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
@@ -119,18 +188,44 @@ cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test 
 See `docs/windows-verification.md` for what was checked and the known
 limits.
 
-## What has never run on real Windows
+## What has run on real Windows, and what has not
 
-Everything under `src/win/`, the fixture app and `tests/e2e_windows.rs` have
-only been type-checked (`make check-windows`); there was no Windows machine
-and the `windows-latest` CI job is waiting on GitHub Actions billing. The
-first run there is the real test of: capture (monitor and per-window, the
-first-frame wait, resize handling), the WIC JPEG settings, the UIA cache
-request and pattern calls, posted background messages, SendInput, the hooks,
-the fixture's element numbering, and the MSI. The OS-neutral modules listed
-above are fully tested on macOS.
+The real backends under `src/win/` run for real in the installed SkyNet app
+and in the gated tests against the fixture app. `docs/windows-verification.md`
+has the dates, builds and results; in short:
+
+- On a Windows 10 PC, with the installed app (earlier builds): capture of the
+  full screen and of one app's windows (Private mode, with Windows' yellow
+  border), JPEG frames, UI Automation reads, Background messages posted into
+  Notepad, the Esc-twice and Ctrl+Space hooks, the Guide overlay, the MSI and
+  the setup programs.
+- On a Windows 11 PC, on 2026-12-19, `tests/e2e_background.rs` against the
+  fixture: all 21 tests passed at an earlier stage of the tree. The final
+  tree has 23, and both runs of those 23 (on the evening of 2026-12-19, and
+  on 2026-12-20 on the final code) were blocked by a locked desktop: each had
+  22 stop at the "desktop is locked" check and 1, which does not need the
+  desktop, pass. So the final tests have not run on a real desktop: the two
+  new ones in no form, and the other 20 only at that earlier stage, before
+  the changes to the focus check since (the wait after element actions, the
+  longer budget for long texts) and to some of those tests.
+
+Not run on a real PC: Drive beyond its consent dialog (SendInput, takeover by
+mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
+monitors), password fields in real browsers, UWP and WPF apps, Esc twice and
+Ctrl+Space with the current build, Live against a real Gemini or OpenAI
+account, and `tests/e2e_windows.rs`, of which `docs/windows-verification.md`
+records no run. The OS-neutral modules listed above are tested with fakes on
+any OS.
 
 ## Packaging
+
+This section describes the older developer package of the headless client
+with the Python brain. It is not what users install: SkyNet itself, the tray
+app and the Rust `skynet-brain.exe`, ships as `SkyNet-Setup.exe`,
+`SkyNet-Setup-Offline.exe` and the MSI built by `clients/scripts/build-msi.ps1`
+(see the repository README and `../app/installer/README.md`). This checkout
+has no CI workflow files, so which of the checks below CI runs cannot be
+told from it.
 
 `packaging/build-msi.ps1` builds `SkyNet-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
@@ -151,8 +246,9 @@ to start it on loopback, and `skynet.cmd`, the Start menu entry.
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists SkyNet
   with links to the project and its issues, and removes it.
-- **Install check.** The `msi` CI job and the release job run
-  `packaging/check-msi.ps1` on the runner after the build. It installs the
+- **Install check.** After the build, `packaging/check-msi.ps1` is meant to
+  run on the CI runner (the workflow files are not in this checkout, so that
+  is not checked here). It installs the
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
   installed files, and that the installed brain imports. Then it uninstalls
@@ -206,8 +302,9 @@ to start it on loopback, and `skynet.cmd`, the Start menu entry.
   and the build fails if any staged file still names the checkout, the stage
   folder or the cargo home.
 
-It builds a file; it does not sign, upload or publish. The `msi` CI job runs it
-on every pull request, with Python 3.13 as the host.
+It builds a file; it does not sign, upload or publish. It is meant to run in CI
+on every pull request, with Python 3.13 as the host (the workflow files are not
+in this checkout).
 
 ```
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python

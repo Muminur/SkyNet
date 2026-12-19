@@ -14,6 +14,8 @@
 
 use skynet_client_core::lines::Button;
 use skynet_client_core::plan::{Held, PlannedEvent};
+use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
+use skynet_client_core::safety;
 
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
@@ -112,9 +114,14 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
-        _ => Err(format!("unsupported Windows key: {key}")),
+        // Never the name itself: a line that enters keys may be one typed
+        // into a password field, and its error is kept.
+        _ => Err(UNKNOWN_KEY.into()),
     }
 }
+
+/// A key name that is not a Windows key (no part of it echoed).
+pub const UNKNOWN_KEY: &str = "bad_command: that key name is not a Windows key";
 
 /// The virtual keys of [`EXTENDED`], for messages built from a code.
 pub const EXTENDED_VKS: [u16; 16] = [
@@ -194,26 +201,87 @@ pub fn type_gap_ms(chars: usize) -> u64 {
 /// clusters of several characters (ZWJ emoji, flags, combining accents) do
 /// go out over several calls.
 pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
+    let (out, gap, _) = pace_marked(events);
+    (out, gap)
+}
+
+/// [`pace_typing`], and for each paced event whether it begins a later part
+/// of typed text ([`safety::segments`]: after a Tab or line break, which
+/// may have moved the focus), with how many characters of the line's text
+/// went before it (CR LF counts two, as the line holds it).
+fn pace_marked(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>, Vec<Option<usize>>) {
     let mut out = Vec::with_capacity(events.len());
     let mut gap = Vec::with_capacity(events.len());
+    let mut marks = Vec::with_capacity(events.len());
+    let mut typed = 0;
     for e in events {
         let PlannedEvent::Unicode { text } = e else {
             out.push(e.clone());
             gap.push(false);
+            marks.push(None);
             continue;
         };
-        let text = text.replace("\r\n", "\n");
-        let ms = type_gap_ms(text.chars().count());
-        for (i, ch) in text.chars().enumerate() {
-            if i > 0 {
-                out.push(PlannedEvent::Sleep { ms });
-                gap.push(true);
+        let ms = type_gap_ms(text.replace("\r\n", "\n").chars().count());
+        let mut first = true;
+        for (k, part) in safety::segments(text).into_iter().enumerate() {
+            let mut chars = part.chars().peekable();
+            let mut at_start = true;
+            while let Some(ch) = chars.next() {
+                // CR LF is one Return, as typed() sends it.
+                let crlf = ch == '\r' && chars.next_if_eq(&'\n').is_some();
+                if !first {
+                    out.push(PlannedEvent::Sleep { ms });
+                    gap.push(true);
+                    marks.push(None);
+                }
+                out.push(PlannedEvent::Unicode { text: if crlf { "\n".into() } else { ch.to_string() } });
+                gap.push(false);
+                marks.push((k > 0 && at_start).then_some(typed));
+                typed += if crlf { 2 } else { 1 };
+                first = false;
+                at_start = false;
             }
-            out.push(PlannedEvent::Unicode { text: ch.to_string() });
-            gap.push(false);
         }
     }
-    (out, gap)
+    (out, gap, marks)
+}
+
+/// A line's events cut where its typed text is checked again
+/// ([`safety::segments`]): each part with how many characters of the
+/// line's text went before it. Events that are no text stay in the part
+/// they are in; a line without text is one part.
+pub fn typed_parts(events: &[PlannedEvent]) -> Vec<(usize, Vec<PlannedEvent>)> {
+    let mut parts: Vec<(usize, Vec<PlannedEvent>)> = Vec::new();
+    let mut current = Vec::new();
+    let (mut typed, mut before) = (0, 0);
+    for e in events {
+        let PlannedEvent::Unicode { text } = e else {
+            current.push(e.clone());
+            continue;
+        };
+        for (k, part) in safety::segments(text).into_iter().enumerate() {
+            if k > 0 {
+                parts.push((before, std::mem::take(&mut current)));
+                before = typed;
+            }
+            current.push(PlannedEvent::Unicode { text: part.into() });
+            typed += part.chars().count();
+        }
+    }
+    parts.push((before, current));
+    parts
+}
+
+/// A line that may move the keyboard focus: a click, a Tab or Return key,
+/// or typed text with a Tab or line break. The next question about the
+/// focus gives the target a moment to handle it first.
+pub fn moves_focus(events: &[PlannedEvent]) -> bool {
+    events.iter().any(|e| match e {
+        PlannedEvent::MouseDown { .. } => true,
+        PlannedEvent::KeyDown { key } => matches!(key.to_ascii_lowercase().as_str(), "tab" | "return" | "enter"),
+        PlannedEvent::Unicode { text } => text.contains(['\t', '\n', '\r']),
+        _ => false,
+    })
 }
 
 /// What drive mode checks before each typed character after the first
@@ -379,7 +447,28 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps) = pace_typing(events);
+    drive_checked(events, screen, layout, held, send, sleep, pause, &mut |_, _| Ok(()))
+}
+
+/// [`drive`], with the password-field floor checked again before each
+/// later part of typed text (after a Tab or line break, which may have
+/// moved the focus to another field: [`safety::segments`]): `check` gets
+/// how many characters of the line's text went out before that part. When
+/// it says no, nothing of the part goes out, everything held is let go and
+/// its error is returned. The first part is checked by the caller, before
+/// anything is sent.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_checked(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    check: &mut dyn FnMut(usize, &Held) -> Result<(), String>,
+) -> Result<(), String> {
+    let (paced, gaps, marks) = pace_marked(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
@@ -400,6 +489,16 @@ pub fn drive(
             }
             i += 1;
             continue;
+        }
+        if let Some(typed) = marks[i]
+            && let Err(e) = check(typed, held)
+        {
+            let release = release_records(held, screen, layout);
+            held.clear();
+            if !release.is_empty() {
+                send(&release);
+            }
+            return Err(e);
         }
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
@@ -501,15 +600,15 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
 /// shift state; -1 when the layout has no key for it) to a virtual key.
 /// Keys that need Shift, Ctrl or Alt on this layout are refused: the plan
 /// presses exactly the keys it names.
-pub fn layout_vk(c: char, scan: i16) -> Result<u16, String> {
+/// The refusals are fixed sentences ([`KEY_NOT_ON_LAYOUT`],
+/// [`KEY_NEEDS_MODIFIER`]): the key is never echoed.
+pub fn layout_vk(_c: char, scan: i16) -> Result<u16, String> {
     if scan == -1 {
-        return Err(format!("key {c:?} is not on the target's keyboard layout"));
+        return Err(KEY_NOT_ON_LAYOUT.into());
     }
     let [vk, shift] = (scan as u16).to_le_bytes();
     if shift & 0x07 != 0 {
-        return Err(format!(
-            "key {c:?} needs a modifier on the target's keyboard layout; use type \"{c}\""
-        ));
+        return Err(KEY_NEEDS_MODIFIER.into());
     }
     Ok(vk as u16)
 }
@@ -574,7 +673,7 @@ pub fn records_with(
                     Vk::Code(vk) => vk,
                     Vk::NeedsLayout(c) => match layout(c) {
                         Some(scan) => layout_vk(c, scan)?,
-                        None => return Err(format!("key {c:?} needs the target's keyboard layout")),
+                        None => return Err(KEY_NEEDS_LAYOUT.into()),
                     },
                 };
                 let mut flags = if is_extended(key) { KEYEVENTF_EXTENDEDKEY } else { 0 };
@@ -753,6 +852,139 @@ mod tests {
             }]
         );
         assert!(records_with(&[PlannedEvent::KeyDown { key: ":".into() }], screen, &us).is_err());
+    }
+
+    /// A key's refusal is a fixed sentence: the key itself (one character
+    /// of a password typed key by key, or a word) is never echoed, so no
+    /// error kept for a masked line gives it away.
+    #[test]
+    fn a_refused_key_is_never_echoed() {
+        use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
+        assert_eq!(layout_vk('§', -1), Err(KEY_NOT_ON_LAYOUT.to_string()));
+        assert_eq!(layout_vk('!', 0x0131), Err(KEY_NEEDS_MODIFIER.to_string()));
+        let screen = [0, 0, 1920, 1080];
+        let none = |_: char| None;
+        assert_eq!(
+            records_with(&[PlannedEvent::KeyDown { key: "!".into() }], screen, &none),
+            Err(KEY_NEEDS_LAYOUT.to_string())
+        );
+        // Every line that enters keys, through the Drive records (with no
+        // layout, one without the key, one where it needs Shift) and the
+        // Background messages: no error holds the key.
+        use skynet_client_core::plan::{Mapping, plan};
+        let map = Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
+        let layouts: [&dyn Fn(char) -> Option<i16>; 3] = [&|_| None, &|_| Some(-1), &|_| Some(0x0131)];
+        for secret in ["ZQXJ9", "!", "§"] {
+            for line in [format!("type \"{secret}\""), format!("press {secret}"), format!("hold {secret}")] {
+                let Ok(parsed) = skynet_client_core::lines::parse(&line) else { continue };
+                let events = plan(&parsed, &map).unwrap();
+                let mut errors = Vec::new();
+                for layout in layouts {
+                    errors.extend(records_with(&events, screen, layout).err());
+                }
+                errors.extend(crate::background::messages(&events).err());
+                for e in errors {
+                    assert!(
+                        !e.to_lowercase().contains(&secret.to_lowercase()),
+                        "{line}: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The floor checks typed text again before each part that follows a
+    /// Tab or line break (`safety::segments`), with how many characters of
+    /// the line went out before it; a refusal there stops the line, and
+    /// nothing of that part goes out.
+    #[test]
+    fn typed_text_is_checked_again_after_each_tab_or_line_break() {
+        let mut held = Held::default();
+        let calls = std::cell::Cell::new(0);
+        let mut checks = Vec::new();
+        drive_checked(
+            &[PlannedEvent::Unicode { text: "user\tpw\r\nx".into() }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                calls.set(calls.get() + 1);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+            &mut |n, _| {
+                checks.push((n, calls.get()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // "user\t" is 5 characters (5 calls), "pw\r\n" 4 (3 calls: CR LF is one Return).
+        assert_eq!(checks, [(5, 5), (9, 8)]);
+        assert_eq!(calls.get(), 9);
+
+        // Refused before the password: "user" and the Tab went out, nothing after.
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let r = drive_checked(
+            &[PlannedEvent::Unicode { text: "user\tpassword".into() }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+            &mut |n, _| Err(format!("refused after {n}")),
+        );
+        assert_eq!(r, Err("refused after 5".into()));
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[4][0], Record::Key { vk: VK_TAB, scan: 0, flags: 0 });
+        assert!(held.is_empty());
+        // Text with no Tab or line break, keys and the pointer: never checked again.
+        for events in [
+            vec![PlannedEvent::Unicode { text: "hunter2".into() }],
+            vec![PlannedEvent::Unicode { text: "a\n".into() }],
+            vec![PlannedEvent::KeyDown { key: "tab".into() }, PlannedEvent::KeyUp { key: "tab".into() }],
+        ] {
+            drive_checked(&events, SCREEN, &no_layout, &mut held, &mut |b| b.len(), &mut |_| {}, &mut |_, _| Ok(()), &mut |_, _| {
+                panic!("{events:?}: one part only")
+            })
+            .unwrap();
+        }
+    }
+
+    /// The parts of a line's text, with how many characters went before
+    /// each (`typed` of a refusal), the same in both modes.
+    #[test]
+    fn typed_parts_count_the_characters_before_them() {
+        let parts = typed_parts(&[PlannedEvent::Unicode { text: "user\tpw\r\nx".into() }]);
+        assert_eq!(
+            parts,
+            vec![
+                (0, vec![PlannedEvent::Unicode { text: "user\t".into() }]),
+                (5, vec![PlannedEvent::Unicode { text: "pw\r\n".into() }]),
+                (9, vec![PlannedEvent::Unicode { text: "x".into() }]),
+            ]
+        );
+        let keys = vec![PlannedEvent::KeyDown { key: "tab".into() }, PlannedEvent::KeyUp { key: "tab".into() }];
+        assert_eq!(typed_parts(&keys), vec![(0, keys.clone())]);
+        assert_eq!(typed_parts(&[]), vec![(0, vec![])]);
+    }
+
+    /// What may move the focus, so the next focus question waits for it.
+    #[test]
+    fn clicks_tabs_and_line_breaks_move_the_focus() {
+        let down = |k: &str| PlannedEvent::KeyDown { key: k.into() };
+        let text = |t: &str| PlannedEvent::Unicode { text: t.into() };
+        assert!(moves_focus(&[PlannedEvent::MouseDown { button: Button::Left }]));
+        for k in ["tab", "return", "enter", "TAB"] {
+            assert!(moves_focus(&[down(k)]), "{k}");
+        }
+        assert!(moves_focus(&[text("a\tb")]) && moves_focus(&[text("a\n")]) && moves_focus(&[text("\r")]));
+        assert!(!moves_focus(&[text("abc"), down("a"), PlannedEvent::KeyUp { key: "tab".into() }]));
+        assert!(!moves_focus(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }]));
     }
 
     #[test]

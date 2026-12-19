@@ -5,9 +5,13 @@
 //! `AgentAccounts.swift`:
 //!
 //! - The CLI is found in the usual per-user install folders, then absolute
-//!   PATH folders (never empty, relative or current-folder entries). It runs
-//!   with a trimmed environment (no API keys), the home folder as working
-//!   folder, no console window and no input.
+//!   PATH folders (never empty, relative or current-folder entries). Only a
+//!   native `.exe` that passes the brain's Windows trust rule
+//!   ([`crate::cli_trust`]) is started, never a `.cmd`, `.bat` or `.ps1`; an
+//!   npm shim is read and mapped to the `.exe` it starts. When the check
+//!   fails the CLI counts as missing (no card). It runs with a trimmed
+//!   environment (no API keys), the home folder as working folder, no
+//!   console window and no input.
 //! - SkyNet never reads, copies or opens another tool's credential files or
 //!   tokens; the CLI keeps its own state. The output is reduced to a category
 //!   and dropped (it can hold an email address or a masked key).
@@ -25,6 +29,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
+
+use crate::cli_trust;
 
 /// Per status command.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,7 +70,8 @@ pub enum Account {
 impl Cli {
     pub const ALL: [Cli; 3] = [Cli::Codex, Cli::Claude, Cli::Antigravity];
 
-    /// The executable's name (`.exe` or `.cmd` is found on Windows).
+    /// The executable's name (a trusted `.exe` is run on Windows; an npm
+    /// `.cmd` / `.ps1` shim is only read to find it).
     pub fn binary(self) -> &'static str {
         match self {
             Cli::Codex => "codex",
@@ -301,6 +308,16 @@ impl System {
             .collect()
     }
 
+    /// The CLI's trusted native `.exe` (the brain's rule, [`cli_trust`]):
+    /// in each folder, the usual install folders then [`System::path_dirs`],
+    /// the file PATH would run (`.exe`, then an npm `.cmd` / `.ps1` shim,
+    /// read and never run); never a `.bat`. Err(why the first one found was
+    /// refused), Err(None) when there was none.
+    pub fn locate(&self, binary: &str) -> Result<PathBuf, Option<String>> {
+        let folders: Vec<PathBuf> = self.candidate_dirs().into_iter().chain(self.path_dirs()).collect();
+        cli_trust::locate(&folders, binary)
+    }
+
     /// The trimmed environment for a CLI found at `exe`.
     pub fn child_env(&self, exe: &Path) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
@@ -312,8 +329,7 @@ impl System {
             })
             .cloned()
             .collect();
-        // Its own folder first (an npm `.cmd` needs node, usually on PATH),
-        // then the PATH folders that may be searched.
+        // Its own folder first, then the PATH folders that may be searched.
         let mut path: Vec<PathBuf> = exe.parent().map(Path::to_path_buf).into_iter().collect();
         for d in self.path_dirs() {
             if !path.contains(&d) {
@@ -334,25 +350,18 @@ impl Default for System {
 }
 
 impl Runner for System {
+    /// Only a native `.exe` that passes [`cli_trust`]; an npm shim is read
+    /// and mapped to the `.exe` it starts. Nothing found or trusted: None.
     fn find(&self, binary: &str) -> Option<PathBuf> {
-        let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-        let mut seen: Vec<PathBuf> = vec![];
-        for dir in self.candidate_dirs().into_iter().chain(self.path_dirs()) {
-            if seen.contains(&dir) {
-                continue;
-            }
-            seen.push(dir.clone());
-            for ext in exts {
-                let p = dir.join(format!("{binary}{ext}"));
-                if p.is_absolute() && p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        None
+        self.locate(binary).ok()
     }
 
     fn run(&self, exe: &Path, args: &[&str], timeout: Duration) -> Option<(i32, String)> {
+        // Never a script (a `.cmd` or `.bat` would start through cmd.exe):
+        // only an absolute native `.exe`, as `find` returns.
+        if cfg!(windows) && !(exe.is_absolute() && exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))) {
+            return None;
+        }
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .env_clear()
@@ -583,12 +592,19 @@ mod tests {
         let home = std::env::temp_dir().join(format!("skynet-app-accounts-{}", std::process::id()));
         let bin = home.join(".local").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let name = if cfg!(windows) { "agy.cmd" } else { "agy" };
+        // A native program only (checked, never run): a `.cmd` that is not an
+        // npm shim of a native program is never found.
+        std::fs::write(bin.join("agy.cmd"), "").unwrap();
+        assert_eq!(system(&[], &home).find("agy"), None, "a script is never taken");
+        let name = if cfg!(windows) { "agy.exe" } else { "agy" };
         std::fs::write(bin.join(name), "").unwrap();
         let path = std::env::join_paths([PathBuf::from(""), PathBuf::from("."), PathBuf::from("bin")]).unwrap();
         let s = system(&[("PATH", &path.to_string_lossy())], &home);
         assert!(s.path_dirs().is_empty(), "empty, relative and current-folder entries are skipped");
-        assert_eq!(s.find("agy"), Some(bin.join(name)));
+        // Only Windows can check who may change the file; elsewhere nothing is trusted.
+        let real = cli_trust::plain_path(&std::fs::canonicalize(bin.join(name)).unwrap()).ok();
+        let want = if cfg!(windows) { real } else { None };
+        assert_eq!(s.find("agy"), want);
         assert_eq!(s.find("codex"), None);
         let elsewhere = system(&[("PATH", &path.to_string_lossy())], &home.join("nobody"));
         assert_eq!(elsewhere.find("agy"), None);

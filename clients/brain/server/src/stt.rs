@@ -217,6 +217,18 @@ const GEMINI_PROMPT: &str =
     "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech.";
 
 impl GeminiTranscription {
+    /// `gemini:<model>` at `base_url`; the key goes in the x-goog-api-key header.
+    pub fn new(model: &str, key: Option<String>, base_url: &str, language: &str) -> GeminiTranscription {
+        let model = model.strip_prefix("models/").unwrap_or(model);
+        GeminiTranscription {
+            name: format!("gemini:{model}"),
+            model: model.into(),
+            key,
+            base_url: base_url.trim_end_matches('/').into(),
+            language: language.into(),
+        }
+    }
+
     pub fn prompt(&self) -> String {
         Self::prompt_for(&self.language)
     }

@@ -189,6 +189,7 @@ fn pump(ws: &mut WebSocket<TcpStream>, session: &Arc<Session>, rx: &Receiver<Out
         match result {
             Ok(()) => {}
             Err(EventError::DryRunOnly) => session.error("dry_run_only", DRY_RUN_ONLY),
+            Err(EventError::DemoOnly) => session.demo_only(),
             Err(EventError::MissingKey(message)) => session.error("missing_key", &message),
             Err(EventError::Bad(why)) => {
                 eprintln!("skynet-brain: bad event: {why}");

@@ -72,6 +72,8 @@ struct Raw {
     seq: u32,
     seen: Vec<Value>,
     binary: usize,
+    /// The payloads of the Live model's voice (media kind 3) as they came.
+    voice: Vec<Vec<u8>>,
 }
 
 impl Raw {
@@ -80,7 +82,7 @@ impl Raw {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let ws = tungstenite::client::client(format!("ws://127.0.0.1:{}/v1/session", b.port), stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let mut r = Raw { ws, seq: 0, seen: vec![], binary: 0 };
+        let mut r = Raw { ws, seq: 0, seen: vec![], binary: 0, voice: vec![] };
         r.send("session.create", json!({"client": "test/0.1", "modes": ["dry-run"], "mode": "dry-run",
             "capabilities": capabilities,
             "displays": [{"id": 1, "width_pt": 1280.0, "height_pt": 800.0, "scale": 1.0, "origin": [0.0, 0.0]}]}));
@@ -144,7 +146,13 @@ impl Raw {
                         return Some(v);
                     }
                 }
-                Ok(Message::Binary(_)) => self.binary += 1,
+                Ok(Message::Binary(b)) => {
+                    self.binary += 1;
+                    // kind, timestamp (f64), sequence (u32), payload
+                    if b.first() == Some(&3) && b.len() >= 13 {
+                        self.voice.push(b[13..].to_vec());
+                    }
+                }
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(e))
                     if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -321,9 +329,14 @@ fn gemini_live_setup_tools_resumption_and_a_repeated_call() {
         send(&mut ws, json!({"toolCall": {"functionCalls": [{"id": "c1", "name": "say", "args": {"text": "hi"}}]}}));
         let reply = read_until(&mut ws, &mut got, |v| v.get("toolResponse").is_some());
         assert_eq!(reply["toolResponse"], json!({"functionResponses": [{"id": "c1", "name": "say", "response": {"ok": true}}]}));
-        // Video and audio came in through realtimeInput.
+        // Video and audio came in through realtimeInput. Each is waited for
+        // here, on this socket: under load the frame can come after the
+        // tool reply, and once goAway is sent nothing more is read from it.
         if !got.iter().any(|v| v["realtimeInput"].get("audio").is_some()) {
             read_until(&mut ws, &mut got, |v| v["realtimeInput"].get("audio").is_some());
+        }
+        if !got.iter().any(|v| v["realtimeInput"].get("video").is_some()) {
+            read_until(&mut ws, &mut got, |v| v["realtimeInput"].get("video").is_some());
         }
         // The 10-minute socket: goAway, and the brain moves to a new one.
         send(&mut ws, json!({"goAway": {"timeLeft": "1s"}}));
@@ -428,5 +441,183 @@ fn openai_realtime_session_update_function_calls_and_transcripts() {
     assert_eq!(off["data"]["error"], "live session closed");
     assert_eq!(r.seen.iter().filter(|m| m["type"] == "say").count(), 1, "the incomplete call never ran");
     assert!(r.seen.iter().any(|m| m["type"] == "live.transcript" && m["data"] == json!({"role": "user", "text": "say yo", "final": true})));
+    assert!(r.voice.is_empty(), "Speak replies off: no voice");
     mock.join().unwrap();
+}
+
+// ---------------------------------------------------------------- Live with speech on this computer
+
+const OPENAI_LIVE: &str = "openai-realtime:gpt-realtime-2.1";
+const GEMINI_LIVE: &str = "gemini-live:gemini-4-live";
+const OPENAI_NEEDS_CONSENT: &str =
+    "Local speech blocks OpenAI Realtime until you allow it: Settings > Voice > Allow OpenAI Realtime with local push-to-talk.";
+const GEMINI_NEEDS_CONSENT: &str =
+    "Local speech blocks Gemini Live until you allow it: Settings > Voice > Allow Gemini Live with local push-to-talk.";
+
+/// A loopback address nothing listens on: a Live start that gets past the
+/// checks fails there, and never reaches a real provider.
+fn closed_url() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+/// Both keys, push to talk on this computer (the onboarding default), and
+/// every base URL at a closed port.
+fn local_speech(live: &str, consents: &[&str]) -> Vec<(&'static str, String)> {
+    let mut envs: Vec<(&'static str, String)> = vec![
+        ("SKYNET_STT", "parakeet:v3".into()),
+        ("OPENAI_API_KEY", "sk-test-realtime-0123456789".into()),
+        ("GEMINI_API_KEY", "gm-test-key-0123456789".into()),
+        ("DASHSCOPE_API_KEY", "ds-test-key-0123456789".into()),
+        ("SKYNET_OPENAI_BASE_URL", closed_url()),
+        ("SKYNET_GEMINI_BASE_URL", closed_url()),
+        ("SKYNET_DASHSCOPE_BASE_URL", closed_url()),
+        ("SKYNET_LIVE_PROVIDER", live.into()),
+    ];
+    for c in consents {
+        let name: &'static str = match *c {
+            "gemini" => "SKYNET_ALLOW_GEMINI_LIVE",
+            _ => "SKYNET_ALLOW_OPENAI_LIVE",
+        };
+        envs.push((name, "1".into()));
+    }
+    envs
+}
+
+fn start_live(envs: &[(&str, String)]) -> Value {
+    let b = brain(envs);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap()["data"].clone()
+}
+
+#[test]
+fn live_consent_with_local_speech_is_per_provider() {
+    // Each provider needs its own consent: the other company's never counts.
+    for (live, consents, error, provider) in [
+        (OPENAI_LIVE, &[][..], OPENAI_NEEDS_CONSENT, "openai"),
+        (OPENAI_LIVE, &["gemini"][..], OPENAI_NEEDS_CONSENT, "openai"),
+        (GEMINI_LIVE, &[][..], GEMINI_NEEDS_CONSENT, "gemini"),
+        (GEMINI_LIVE, &["openai"][..], GEMINI_NEEDS_CONSENT, "gemini"),
+        ("realtime:gpt-realtime-2.1", &["gemini"][..], OPENAI_NEEDS_CONSENT, "openai"),
+        ("gemini:gemini-4-live", &["openai"][..], GEMINI_NEEDS_CONSENT, "gemini"),
+    ] {
+        let s = start_live(&local_speech(live, consents));
+        assert_eq!(
+            s,
+            json!({"on": false, "provider": live, "error": error, "code": "live_needs_consent", "detail": provider}),
+            "{live} with {consents:?}"
+        );
+    }
+    // A provider with no consent of its own stays off, whatever else is allowed.
+    let s = start_live(&local_speech("qwen:qwen3.8-omni-flash-realtime", &["gemini", "openai"]));
+    assert_eq!((s["on"].clone(), s["code"].clone(), s["detail"].clone()), (json!(false), json!("live_needs_consent"), json!("qwen")));
+    assert!(s["error"].as_str().unwrap().starts_with("Local speech blocks"), "{s}");
+    // With its own consent each one gets past the check (and on to the closed port).
+    for (live, consent) in [(OPENAI_LIVE, "openai"), (GEMINI_LIVE, "gemini"), ("gemini:gemini-4-live", "gemini")] {
+        let s = start_live(&local_speech(live, &[consent]));
+        assert_eq!(s["on"], false, "{s}");
+        assert!(s.get("code").is_none_or(|c| c != "live_needs_consent"), "{live}: {s}");
+        assert!(s["error"].as_str().unwrap().starts_with("ProviderError: "), "{live}: {s}");
+    }
+}
+
+#[test]
+fn openai_live_without_its_key_names_the_variable_and_never_falls_back() {
+    let s = start_live(&[
+        ("GEMINI_API_KEY", "gm-test-key-0123456789".into()),
+        ("SKYNET_GEMINI_BASE_URL", closed_url()),
+        ("SKYNET_LIVE_PROVIDER", OPENAI_LIVE.into()),
+    ]);
+    assert_eq!(
+        s,
+        json!({"on": false, "provider": OPENAI_LIVE, "error": "ProviderError: no OpenAI API key (set OPENAI_API_KEY)",
+               "code": "missing_key", "detail": "OPENAI_API_KEY"})
+    );
+    // And Gemini's, the same way.
+    let s = start_live(&[("OPENAI_API_KEY", "sk-test-realtime-0123456789".into()), ("SKYNET_LIVE_PROVIDER", GEMINI_LIVE.into())]);
+    assert_eq!(
+        s,
+        json!({"on": false, "provider": GEMINI_LIVE, "error": "ProviderError: no Gemini API key (set GEMINI_API_KEY)",
+               "code": "missing_key", "detail": "GEMINI_API_KEY"})
+    );
+}
+
+#[test]
+fn openai_live_with_its_consent_hears_sees_speaks_and_gates_its_lines() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock: JoinHandle<(Vec<Value>, Value)> = std::thread::spawn(move || {
+        let mut got = vec![];
+        let (mut ws, uri, headers) = accept(&listener);
+        assert_eq!(uri, "/v1/realtime?model=gpt-realtime-2.1");
+        assert_eq!(header(&headers, "authorization").as_deref(), Some("Bearer sk-test-realtime-0123456789"));
+        assert_eq!(header(&headers, "openai-beta"), None, "the GA interface");
+        let update = read_json(&mut ws);
+        let s = &update["session"];
+        // Speak replies on: audio out (with its transcript), PCM16 24 kHz.
+        assert_eq!(s["output_modalities"], json!(["audio"]));
+        assert_eq!(s["audio"]["output"]["format"], json!({"type": "audio/pcm", "rate": 24000}));
+        assert_eq!(s["audio"]["input"]["format"], json!({"type": "audio/pcm", "rate": 24000}));
+        // The screen and the mic come in.
+        let is_image = |v: &Value| {
+            v["type"] == "conversation.item.create"
+                && v["item"]["content"].as_array().is_some_and(|c| c.iter().any(|p| p["type"] == "input_image"))
+        };
+        if !got.iter().any(is_image) {
+            read_until(&mut ws, &mut got, is_image);
+        }
+        if !got.iter().any(|v| v["type"] == "input_audio_buffer.append") {
+            read_until(&mut ws, &mut got, |v| v["type"] == "input_audio_buffer.append");
+        }
+        // The voice: two chunks of PCM16, and its transcript.
+        send(&mut ws, json!({"type": "response.output_audio.delta", "response_id": "r1", "item_id": "i1",
+            "output_index": 0, "content_index": 0, "delta": "AAAAAAAAAAA="}));
+        send(&mut ws, json!({"type": "response.output_audio.delta", "response_id": "r1", "item_id": "i1",
+            "output_index": 0, "content_index": 0, "delta": "AQIDBA=="}));
+        send(&mut ws, json!({"type": "response.output_audio_transcript.delta", "delta": "On it"}));
+        send(&mut ws, json!({"type": "response.output_audio.done"}));
+        // act: a line the gate allows, then one it blocks.
+        send(&mut ws, json!({"type": "response.output_item.done", "item": {"type": "function_call", "status": "completed",
+            "call_id": "c1", "name": "act", "arguments": "{\"lines\": [\"press enter\", \"type \\\"sudo ls\\\"\"]}"}}));
+        let out = read_until(&mut ws, &mut got, |v| v["item"]["type"] == "function_call_output");
+        send(&mut ws, json!({"type": "response.done", "response": {"status": "completed"}}));
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = ws.close(None);
+        let _ = ws.flush();
+        (got, out)
+    });
+    let mut envs = local_speech(OPENAI_LIVE, &["openai"]);
+    envs.retain(|(k, _)| *k != "SKYNET_OPENAI_BASE_URL");
+    envs.push(("SKYNET_OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")));
+    let b = brain(&envs);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({"speak": true}));
+    let on = r.until(|m| m["type"] == "live.state").unwrap();
+    assert_eq!(on["data"], json!({"on": true, "provider": OPENAI_LIVE, "fps": 0.5, "audio_rate": 24000}));
+    r.frame();
+    r.talk(0.3, true);
+    let off = r.until(|m| m["type"] == "live.state").unwrap();
+    assert_eq!(off["data"]["error"], "live session closed");
+    let (_, out) = mock.join().unwrap();
+    // The voice reached the client as it came, at the rate live.state told.
+    assert_eq!(r.voice, vec![vec![0u8; 8], vec![1, 2, 3, 4]]);
+    assert!(r.seen.iter().any(|m| m["type"] == "live.transcript" && m["data"] == json!({"role": "agent", "text": "On it", "final": true})));
+    // The model's lines went through the safety gate like any other.
+    let lines = r.lines();
+    assert!(lines.iter().any(|l| l.starts_with("press enter")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("sudo")), "{lines:?}");
+    let checked: Vec<&Value> = r
+        .seen
+        .iter()
+        .filter(|m| m["type"] == "computer.safety.finished" && m["data"].get("outcome").is_some())
+        .map(|m| &m["data"])
+        .collect();
+    assert_eq!(checked.len(), 2, "one check per line: {checked:?}");
+    assert!(checked.iter().any(|d| d["outcome"] != "block"), "{checked:?}");
+    assert!(checked.iter().any(|d| d["outcome"] == "block" && d["reason"] == "dangerous shell text"), "{checked:?}");
+    let result: Value = serde_json::from_str(out["item"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(result["ok"], false, "{result}");
 }

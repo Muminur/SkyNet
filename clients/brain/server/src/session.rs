@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use skynet_lines::elements::ElementStore;
 use skynet_protocol::brain::{ClientEvent, Incoming, encode_brain};
-use skynet_protocol::ev;
+use skynet_protocol::{FocusKind, ev};
 use serde_json::{Map, Value, json};
 
 use crate::clock::SessionClock;
@@ -24,7 +24,7 @@ use crate::frames::{Frame, FrameRing};
 use crate::gate::TypedLine;
 use crate::instant;
 use crate::planner;
-use crate::provider::scripted;
+use crate::provider::{is_demo, scripted};
 use crate::tasks::TaskStore;
 use crate::{BRAIN_NAME, Config, ids, jpeg, resolve_platform};
 
@@ -47,6 +47,9 @@ pub enum Out {
 pub enum EventError {
     /// A scripted planner asked to act outside dry-run (`dry_run_only`).
     DryRunOnly,
+    /// The Demo model was picked outside dry-run (`dry_run_only`): it only
+    /// shows a plan.
+    DemoOnly,
     /// The chosen model needs an API key that is not set (`missing_key`).
     MissingKey(String),
     /// Anything invalid, or the session is busy (`bad_event`).
@@ -72,12 +75,31 @@ pub const BUSY: &str = "busy: another action is running (task stop to cancel it)
 pub fn event_error_text(e: &EventError) -> String {
     match e {
         EventError::DryRunOnly => DRY_RUN_ONLY.into(),
+        EventError::DemoOnly => DEMO_ONLY.into(),
         EventError::MissingKey(m) | EventError::Bad(m) => m.clone(),
     }
 }
 
 pub const DRY_RUN_ONLY: &str = "The Demo model is scripted and runs in dry-run only. \
                                 Switch to Dry-run, or pick a real model for Background or Drive.";
+
+/// Why the Demo model does nothing in Background, Drive or Guide.
+pub const DEMO_ONLY: &str = "The Demo model only shows a plan. Pick a model in Settings to act.";
+
+/// `live.state` code: speech stays on this computer and the selected Live
+/// provider is not allowed to hear and see (detail: which one).
+pub const LIVE_NEEDS_CONSENT: &str = "live_needs_consent";
+
+/// The planning providers a key can be given for, in the order the Demo
+/// refusal names them.
+const PLAN_KEY_VENDORS: &[&str] = &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "vercel"];
+
+/// The Demo refusal's detail: the providers this brain has a key for
+/// ("openai,gemini"), their names only. None: no key at all.
+pub fn demo_detail(cfg: &Config) -> Option<String> {
+    let have: Vec<&str> = PLAN_KEY_VENDORS.iter().copied().filter(|v| cfg.api_key(v).is_some()).collect();
+    (!have.is_empty()).then(|| have.join(","))
+}
 
 /// A wait was cut short by a stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +489,15 @@ impl Session {
         self.emit(ev::ERROR, json!({"code": code, "message": message}));
     }
 
+    /// The Demo model's refusal, with the providers the user could pick instead.
+    pub fn demo_only(&self) {
+        let mut data = json!({"code": "dry_run_only", "message": DEMO_ONLY});
+        if let Some(d) = demo_detail(&self.cfg) {
+            data["detail"] = json!(d);
+        }
+        self.emit(ev::ERROR, data);
+    }
+
     /// The menu-bar label. Paused and Listening let go of every held key.
     pub fn label(&self, value: &str) {
         let mut st = self.lock();
@@ -482,6 +513,17 @@ impl Session {
     /// task.updated for each task whose state, stopped flag, origin or notes changed.
     pub fn publish_tasks(&self) {
         self.publish_tasks_with(None, None);
+    }
+
+    /// The task `id` is listed under `title` from now on, and the client is
+    /// told at once (a new title alone is not a new state to publish).
+    pub fn retitle_task(&self, id: i64, title: &str) {
+        {
+            let mut st = self.lock();
+            st.tasks.retitle(id, title);
+            st.published.remove(&id);
+        }
+        self.publish_tasks();
     }
 
     /// `publish_tasks(completed, candidate)`: a finished task's routine
@@ -951,6 +993,8 @@ impl Session {
         if routine.is_some() {
             return self.start_task_with(text, None, user, routine, None, None);
         }
+        // The Demo model's session never acts: not by its plan, not by an instant command either.
+        self.demo_acts(None)?;
         // Instant commands ("scroll down", "next tab", ...) run without a model.
         if let Some(intent) = self.instant_for(text) {
             return self.start_instant(text, intent, user, None);
@@ -992,6 +1036,7 @@ impl Session {
             std::mem::replace(&mut st.mode, m)
         };
         let started = (|| {
+            self.demo_acts(provider)?;
             // A task sent to a named provider is always planned by the model.
             if provider.is_none()
                 && let Some(intent) = self.instant_for(text)
@@ -1006,6 +1051,17 @@ impl Session {
         }
         let id = self.lock().current.ok_or("no task")?;
         self.describe(id).ok_or_else(|| "unknown task".into())
+    }
+
+    /// DemoOnly when the planner (`provider`, else the configured one) is the
+    /// Demo model and the session's mode would act: whatever would run then
+    /// (its plan, an instant command, a control `act`, an Insert) does not.
+    fn demo_acts(&self, provider: Option<&str>) -> Result<(), EventError> {
+        let mode = self.lock().mode.clone();
+        if is_demo(provider.unwrap_or(&self.cfg.provider)) && mode != "dry-run" {
+            return Err(EventError::DemoOnly);
+        }
+        Ok(())
     }
 
     /// MissingKey when `spec` needs an API key that is not set.
@@ -1148,6 +1204,11 @@ impl Session {
         self.idle(&st)?;
         let mode = st.mode.clone();
         st.validate_mode(&mode)?;
+        // The Demo model shows a plan and never acts: its lines go nowhere
+        // outside dry-run (a saved routine's own steps are not its lines).
+        if is_demo(&provider_spec) && mode != "dry-run" && routine.is_none() {
+            return Err(EventError::DemoOnly);
+        }
         // A scripted planner replays fixed clicks and keys without looking at
         // the screen: never let them reach a real app.
         if scripted(&provider_spec) && !st.scripted_ok(&mode) {
@@ -1226,6 +1287,12 @@ impl Session {
         let text = crate::prompt::insert_text(text);
         if text.is_empty() || text.chars().count() > skynet_lines::commands::MAX_TYPE_CHARS {
             return Err("invalid answer".into());
+        }
+        if self.demo_acts(None).is_err() {
+            // Say why, then close the app's Insert note as a run that did not end ok does.
+            self.demo_only();
+            self.error("insert", "Insert did not run");
+            return Ok(());
         }
         let mut st = self.lock();
         self.idle(&st)?;
@@ -1374,6 +1441,8 @@ impl Session {
         match self.start(&text, true) {
             Ok(()) => {}
             Err(EventError::MissingKey(m)) => self.error("missing_key", &m),
+            Err(EventError::DemoOnly) => self.demo_only(),
+            Err(e @ EventError::DryRunOnly) => self.error("dry_run_only", &event_error_text(&e)),
             Err(_) => self.error("audio", "Speech recognized. Task did not start."),
         }
     }
@@ -1524,6 +1593,7 @@ impl Session {
     /// Control `act`: the lines through the gate as the session's job, so a
     /// stop cancels them; the caller waits for the results.
     fn control_act(self: &Arc<Self>, lines: Vec<String>) -> Result<Vec<String>, String> {
+        self.demo_acts(None).map_err(|e| event_error_text(&e))?;
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut st = self.lock();
@@ -1590,20 +1660,51 @@ impl Session {
             }
         }
         let vendor = crate::config::split_spec(&spec).0;
-        let allowed = cfg.allow_gemini_live && spec == cfg.live_provider && vendor == "gemini-live";
-        if crate::stt::voice_stays_local(cfg) && vendor != "fake" && !allowed {
-            let reason = if vendor == "gemini-live" {
-                "Local speech is on. In Settings > Voice, allow Gemini Live to share audio and screen while Live is on."
-            } else {
-                "Local speech blocks this Live provider. Select Gemini Live and allow it in Settings > Voice."
-            };
-            self.emit(
-                ev::LIVE_STATE,
-                json!({"on": false, "provider": spec, "error": reason}),
-            );
-            return Err(reason.into());
+        // The app says which companies the user agreed to (SKYNET_LIVE_AGREED): no other one's
+        // Live starts, whoever asks (the owner too) and whatever the speech setting.
+        if let Some(agreed) = &cfg.live_agreed
+            && vendor != "fake"
+        {
+            use crate::live_backends::LiveCompany;
+            let company = LiveCompany::of(&vendor);
+            if !company.is_some_and(|c| agreed.iter().any(|a| a == c.id())) {
+                let (reason, who) = match company {
+                    Some(c) => (c.needs_agreement(), c.id().to_string()),
+                    None => {
+                        let v = redact(&cut(&vendor, 64), &[]);
+                        (crate::live_backends::no_agreement_for(&v), v)
+                    }
+                };
+                let name = redact(&cut(&spec, 256), &[]);
+                self.emit(
+                    ev::LIVE_STATE,
+                    json!({"on": false, "provider": name, "error": reason, "code": LIVE_NEEDS_CONSENT, "detail": who}),
+                );
+                return Err(reason);
+            }
         }
-        let fail = |name: &str, kind: &str, e: String| -> String {
+        // Speech stays on this computer: Live sends audio and the screen out,
+        // so each company needs its own consent (the other's never counts),
+        // and only for the provider this brain was started with.
+        if crate::stt::voice_stays_local(cfg) && vendor != "fake" {
+            use crate::live_backends::LiveCompany;
+            let company = LiveCompany::of(&vendor);
+            if !company.is_some_and(|c| c.allowed(cfg) && spec == cfg.live_provider) {
+                let (reason, who) = match company {
+                    Some(c) => (c.needs_consent(), c.id().to_string()),
+                    None => {
+                        let v = redact(&cut(&vendor, 64), &[]);
+                        (crate::live_backends::no_consent_for(&v), v)
+                    }
+                };
+                self.emit(
+                    ev::LIVE_STATE,
+                    json!({"on": false, "provider": spec, "error": reason, "code": LIVE_NEEDS_CONSENT, "detail": who}),
+                );
+                return Err(reason);
+            }
+        }
+        let fail = |name: &str, kind: &str, e: String, code: Option<(&str, String)>| -> String {
             let reason: String = redact(&format!("{kind}: {e}"), &[])
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -1612,14 +1713,24 @@ impl Session {
                 .take(300)
                 .collect();
             eprintln!("Live startup failed: {reason}");
-            self.emit(ev::LIVE_STATE, json!({"on": false, "provider": redact(name, &[]), "error": reason}));
+            let mut data = json!({"on": false, "provider": redact(name, &[]), "error": reason});
+            if let Some((code, detail)) = code {
+                data["code"] = json!(code);
+                data["detail"] = json!(detail);
+            }
+            self.emit(ev::LIVE_STATE, data);
             reason
         };
-        let backend = match crate::live_backends::make_backend(&spec, cfg, cfg.live_silence_ms) {
+        // The selected provider or none: never another company's on the
+        // brain's own initiative, not even when this one has no key.
+        let backend = match crate::live_backends::make_backend_speaking(&spec, cfg, cfg.live_silence_ms, speak) {
             Ok(b) => b,
             Err(e) => {
                 let kind = if e.starts_with("unknown live provider") { "ValueError" } else { "ProviderError" };
-                return Err(fail(&spec, kind, e));
+                let missing = crate::config::key_vendor(&spec)
+                    .filter(|k| cfg.api_key(k).is_none() && e.contains("API key"))
+                    .map(|k| ("missing_key", cfg.key_env_name(&k)));
+                return Err(fail(&spec, kind, e, missing));
             }
         };
         let started = (|| -> Result<Arc<crate::live::LiveAgent>, String> {
@@ -1649,7 +1760,7 @@ impl Session {
             Ok(a) => a,
             Err(e) => {
                 backend.close();
-                return Err(fail(&backend.name(), "ProviderError", e));
+                return Err(fail(&backend.name(), "ProviderError", e, None));
             }
         };
         {
@@ -1712,6 +1823,11 @@ impl Session {
         {
             let st = self.lock();
             st.validate_mode(&st.mode).map_err(|e| format!("ValueError: {}", event_error_text(&e)))?;
+            // The Demo never acts outside dry-run, whatever runs its lines: the offline
+            // try-out's script (no model chose them) is no exception (`demo_acts`).
+            if scripted && is_demo(&self.cfg.provider) && st.mode != "dry-run" {
+                return Ok(vec![format!("denied: {DEMO_ONLY}")]);
+            }
             if scripted && !st.scripted_ok(&st.mode) {
                 return Ok(vec![format!("denied: {DRY_RUN_ONLY}")]);
             }
@@ -1755,7 +1871,27 @@ impl Session {
         Some(reply.get("elements")?.as_array()?.iter().filter_map(|e| e.as_object().cloned()).collect())
     }
 
+    /// Whether the keyboard focus is a password field now, as the client's
+    /// own check would decide (`ax.query` with `focus: true`). None: the
+    /// client cannot tell (no `focus.kind` capability), and is not asked. No
+    /// answer within 7 s, or an answer without a kind it names, is Unknown.
+    pub fn focus_kind(&self, cancel: Option<&AtomicBool>) -> Result<Option<FocusKind>, Cancelled> {
+        if !self.lock().capabilities.contains(skynet_protocol::CAP_FOCUS_KIND) {
+            return Ok(None);
+        }
+        let key = format!("ax_{}", ids::hex128());
+        let reply = self.request(&key, ev::AX_QUERY, json!({"query_id": key, "focus": true}), FOCUS_KIND_WAIT, cancel)?;
+        let kind = reply
+            .and_then(|r| r.get("focus").cloned())
+            .and_then(|f| serde_json::from_value::<FocusKind>(f).ok())
+            .unwrap_or(FocusKind::Unknown);
+        Ok(Some(kind))
+    }
+
 }
+
+/// How long the brain waits for a client's focus kind (`Session::focus_kind`).
+pub const FOCUS_KIND_WAIT: Duration = Duration::from_secs(7);
 
 pub const HISTORY_TTL_S: f64 = 30.0 * 60.0;
 /// The longest push to talk transcribed (also DeepSeek's cap).
@@ -1814,4 +1950,98 @@ fn incoming_kind(text: &str) -> String {
         .ok()
         .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A session whose Live model is `live` and whose app agreed to `agreed`
+    /// (SKYNET_LIVE_AGREED; None: not set). No key can be found, so a start
+    /// that gets past every consent check stops at the key, before any network.
+    fn session(live: &str, agreed: Option<&[&str]>, owner: bool) -> (Arc<Session>, std::sync::mpsc::Receiver<Out>) {
+        let mut cfg = Config {
+            live_provider: live.into(),
+            live_agreed: agreed.map(|a| a.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        for vendor in ["gemini", "openai", "dashscope"] {
+            cfg.key_envs.insert(vendor.into(), vec!["SKYNET_TEST_NO_SUCH_KEY_VARIABLE".into()]);
+        }
+        let hub = Hub { owner_token: OwnerToken::new(TOKEN), ..Default::default() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Session::new(cfg, Arc::new(hub), tx);
+        let mut create = json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"});
+        if owner {
+            create["owner_token"] = json!(TOKEN);
+        }
+        s.create(create).unwrap();
+        assert_eq!(s.lock().owner, owner);
+        (s, rx)
+    }
+
+    /// The live.state events sent so far.
+    fn states(rx: &std::sync::mpsc::Receiver<Out>) -> Vec<Value> {
+        rx.try_iter()
+            .filter_map(|o| match o {
+                Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .filter(|m| m["type"] == "live.state")
+            .map(|m| m["data"].clone())
+            .collect()
+    }
+
+    /// (code, detail) of the one live.state a start that did not happen sent.
+    fn refused(s: &Arc<Session>, rx: &std::sync::mpsc::Receiver<Out>, provider: Option<&str>) -> (String, String) {
+        assert!(s.live_start(provider.map(str::to_string), false).is_err());
+        let st = states(rx);
+        assert_eq!(st.len(), 1, "{st:?}");
+        assert_eq!(st[0]["on"], false, "{st:?}");
+        (st[0]["code"].as_str().unwrap_or_default().to_string(), st[0]["detail"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn live_starts_only_with_a_company_the_app_says_was_agreed_to() {
+        // Not set (another client, an older app): as before; here it stops at the missing key.
+        let (s, rx) = session("gemini-live:x", None, false);
+        assert_eq!(refused(&s, &rx, None).0, "missing_key");
+        // Set and empty: no company was agreed to.
+        let (s, rx) = session("gemini-live:x", Some(&[]), false);
+        assert_eq!(refused(&s, &rx, None), (LIVE_NEEDS_CONSENT.to_string(), "gemini".to_string()));
+        // Agreed: past the check, to the key.
+        let (s, rx) = session("gemini-live:x", Some(&["gemini"]), false);
+        assert_eq!(refused(&s, &rx, None).0, "missing_key");
+        let (s, rx) = session("openai-realtime:x", Some(&["gemini", "openai"]), false);
+        assert_eq!(refused(&s, &rx, None).0, "missing_key");
+        // The other company's agreement never counts.
+        let (s, rx) = session("openai-realtime:x", Some(&["gemini"]), false);
+        assert_eq!(refused(&s, &rx, None), (LIVE_NEEDS_CONSENT.to_string(), "openai".to_string()));
+        // A vendor no one can agree to.
+        let (s, rx) = session("qwen:x", Some(&["gemini", "openai"]), false);
+        assert_eq!(refused(&s, &rx, None), (LIVE_NEEDS_CONSENT.to_string(), "qwen".to_string()));
+        // The owner too, for the configured provider and for one it names.
+        let (s, rx) = session("gemini-live:x", Some(&[]), true);
+        assert_eq!(refused(&s, &rx, None), (LIVE_NEEDS_CONSENT.to_string(), "gemini".to_string()));
+        let (s, rx) = session("gemini-live:x", Some(&["gemini"]), true);
+        assert_eq!(refused(&s, &rx, Some("openai-realtime:x")), (LIVE_NEEDS_CONSENT.to_string(), "openai".to_string()));
+    }
+
+    #[test]
+    fn the_scripted_live_try_out_needs_no_agreement() {
+        let (s, rx) = session("fake:x", Some(&[]), false);
+        s.live_start(None, false).unwrap();
+        let st = states(&rx);
+        assert_eq!(st.last().map(|v| v["on"].clone()), Some(json!(true)), "{st:?}");
+        s.live_stop(false, false);
+    }
+
+    #[test]
+    fn the_agreed_companies_come_from_the_environment_list() {
+        assert_eq!(crate::config::live_agreed_list(""), Vec::<String>::new());
+        assert_eq!(crate::config::live_agreed_list("gemini,openai"), ["gemini", "openai"]);
+        assert_eq!(crate::config::live_agreed_list(" Gemini , ,openai "), ["gemini", "openai"]);
+    }
 }
