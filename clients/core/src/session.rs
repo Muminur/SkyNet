@@ -81,6 +81,8 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
+    /// The last capture found no window of the bound target (`target_gone`).
+    no_target_window: bool,
     /// Unchanged frames are not sent again (`FrameGate`), except as a
     /// heartbeat. The gate starts over when the region or size changes.
     gate: FrameGate,
@@ -139,6 +141,7 @@ impl<T: Transport> Client<T> {
             seq: 0,
             frames: VecDeque::new(),
             guard,
+            no_target_window: false,
             gate: FrameGate::default(),
             gate_view: None,
             last_sent: None,
@@ -173,6 +176,17 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Private mode: the bound app instance is gone (it exited, or its pid
+    /// now belongs to another process), as the last capture found it: the
+    /// frame guard latched on it, or there was no window of it to capture
+    /// (`Refusal::NoTargetWindow`, so the guard never ran) and the process
+    /// no longer runs. A minimized or hidden target that still runs is not
+    /// gone. Capture stays off either way; a new session binds again.
+    pub fn target_gone(&self) -> bool {
+        let Some(b) = self.binding() else { return false };
+        self.guard.target_exited() || (self.no_target_window && self.b.probe.start_time(b.pid) != Some(b.start_time))
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -310,7 +324,9 @@ impl<T: Transport> Client<T> {
         }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds, &windows);
+        self.no_target_window = plan.as_ref().is_err_and(|r| *r == privacy::Refusal::NoTargetWindow);
+        let plan = match plan {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));

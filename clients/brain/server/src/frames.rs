@@ -74,10 +74,19 @@ impl FrameRing {
     /// A changed frame that shows what happened after session time `t` (or,
     /// with the client's post time, one captured after it).
     pub fn changed_after(&self, t: f64, client_t: Option<f64>) -> Option<&Frame> {
-        self.frames.iter().rev().find(|f| {
-            f.changed && (f.t > t || matches!((client_t, f.captured), (Some(c), Some(cap)) if cap > c))
-        })
+        self.frames.iter().rev().find(|f| f.changed && shows_after(f, t, client_t))
     }
+
+    /// Whether any frame, changed or not, shows the screen after `t` (the
+    /// same cut as `changed_after`): the stream is alive, so a screen that
+    /// did not change after a line really did not.
+    pub fn seen_after(&self, t: f64, client_t: Option<f64>) -> bool {
+        self.frames.iter().any(|f| shows_after(f, t, client_t))
+    }
+}
+
+fn shows_after(f: &Frame, t: f64, client_t: Option<f64>) -> bool {
+    f.t > t || matches!((client_t, f.captured), (Some(c), Some(cap)) if cap > c)
 }
 
 #[cfg(test)]
@@ -111,5 +120,25 @@ mod tests {
         assert_eq!((r.seq, r.changes), (3, 2));
         assert_eq!(r.changed_after(0.25, None).map(|f| f.seq), Some(3));
         assert!(r.changed_after(0.3, None).is_none());
+    }
+
+    #[test]
+    fn a_frame_that_changed_nothing_still_shows_the_screen_after_a_line() {
+        let mut r = FrameRing::new(4);
+        assert!(!r.seen_after(0.0, None), "no frame at all");
+        r.push(frame(1, 0.1, b"a", true));
+        r.push(frame(2, 0.2, b"a", false));
+        // A heartbeat after the line counts, though it changed nothing.
+        assert!(r.seen_after(0.15, None));
+        assert!(r.changed_after(0.15, None).is_none());
+        // Nothing arrived after it: the screen has not been seen since.
+        assert!(!r.seen_after(0.2, None));
+        // With the client's post time: a frame captured after it counts.
+        let mut late = frame(3, 0.25, b"a", false);
+        late.captured = Some(5.0);
+        r.push(late);
+        assert!(r.seen_after(9.0, Some(4.0)));
+        assert!(!r.seen_after(9.0, Some(6.0)));
+        assert!(!r.seen_after(9.0, None));
     }
 }

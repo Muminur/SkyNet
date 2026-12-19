@@ -31,7 +31,8 @@ mod app {
     use skynet_app::pill::Pill;
     use skynet_app::providers::{self, Statuses};
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
-    use skynet_app::session::{self, Cmd, Event, Parts, Target};
+    use skynet_app::session::{self, Cmd, ConnectError, Event, Parts, Target, TargetCheck};
+    use skynet_client_core::privacy::TargetBinding;
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
@@ -982,15 +983,46 @@ mod app {
     }
 
     /// Real connections: WebSocket to the brain, the Windows backends, the
-    /// Esc-twice monitor, and the Private-mode app when one is set.
-    fn connect(t: &Target) -> Result<Parts<skynet_client_core::transport::WsTransport>, String> {
+    /// Esc-twice monitor, and the Private-mode app when one is set. `bound`
+    /// records the app instance the session binds, for `check_background`
+    /// (`session::Binding::choose`: the instance bound before while it still
+    /// runs). An app that is not open is `ConnectError::Target`: the session
+    /// says so and waits, instead of reconnecting to a brain that is fine.
+    fn connect(
+        t: &Target,
+        bound: &Mutex<session::Binding>,
+    ) -> Result<Parts<skynet_client_core::transport::WsTransport>, ConnectError> {
+        let parts = connect_bound(t, bound);
+        if let Some(app) = t.app.as_deref() {
+            lock(bound).settled(app); // what was queued behind this Prepare may go
+        }
+        parts
+    }
+
+    fn connect_bound(
+        t: &Target,
+        bound: &Mutex<session::Binding>,
+    ) -> Result<Parts<skynet_client_core::transport::WsTransport>, ConnectError> {
         use skynet_windows::win;
         win::init()?;
-        let binding = t.app.as_deref().map(win::find_target).transpose()?;
-        if t.mode == skynet_client_core::protocol::Mode::Background && binding.is_none() {
+        let binding = match t.app.as_deref() {
+            Some(app) => {
+                // Not under the lock: finding the app lists the windows.
+                let rec = lock(bound).clone();
+                let chosen = rec.choose(app, target_alive, win::find_target);
+                lock(bound).record(app, &chosen);
+                Some(chosen.map_err(ConnectError::Target)?)
+            }
+            None => None,
+        };
+        let background = t.mode == skynet_client_core::protocol::Mode::Background;
+        if background && binding.is_none() {
             return Err("Choose an open app for Background.".into());
         }
-        let backends = win::backends(binding, t.mode == skynet_client_core::protocol::Mode::Background)?;
+        if background && let Some(b) = binding {
+            show_target(b);
+        }
+        let backends = win::backends(binding, background)?;
         let monitor = win::monitor::Monitor::start()?;
         let transport = skynet_client_core::transport::WsTransport::connect(&t.url, Duration::from_secs(5))?;
         // The overlay is a nicety: without it the session runs, just without drawings.
@@ -1000,6 +1032,43 @@ mod app {
         let clipboard = Some(Box::new(win::clipboard::WinClipboard) as Box<dyn skynet_client_core::clip::Clipboard>);
         let monitor = Some(Box::new(move || monitor.drain()) as skynet_client_core::session::UserMonitor);
         Ok(Parts { transport, backends, monitor, binding, overlay, clipboard })
+    }
+
+    /// The bound app instance still runs: the same pid with the same start
+    /// time (the frame guard's own test, `win::probe`).
+    fn target_alive(b: TargetBinding) -> bool {
+        skynet_windows::win::probe::start_time(b.pid) == Some(b.start_time)
+    }
+
+    /// Background bound a minimized app: its window comes back behind the
+    /// person's windows, never activated, so capture can see it
+    /// (`win::restore_target`; `win::backends` does the same in Background).
+    fn show_target(b: TargetBinding) {
+        let shown = skynet_windows::win::restore_target(b);
+        skynet_app::applog::line(&format!("background target {} shown again: {shown}", b.pid));
+    }
+
+    /// The running apps' exe names and descriptions, as `explain::target_missing` takes them.
+    fn running_names() -> Vec<String> {
+        skynet_windows::win::desktop::running_apps()
+            .into_iter()
+            .flat_map(|a| std::iter::once(a.exe).chain(a.description))
+            .collect()
+    }
+
+    /// Background's app against the instance the session bound
+    /// (`session::check_target`): go ahead, bind again first, or why not.
+    fn check_background(s: &Settings, bound: &Mutex<session::Binding>) -> TargetCheck {
+        let rec = lock(bound).clone();
+        session::check_target(&s.app, &running_names(), &rec, target_alive, skynet_windows::win::find_target)
+    }
+
+    /// What the popover says while Background's app is not there.
+    fn show_target_missing(p: &Popover, app: &str, why: &str) {
+        let note = skynet_app::explain::target_missing(app, &running_names())
+            .unwrap_or_else(|| skynet_app::explain::target_unavailable(app, why));
+        p.set_status(skynet_app::explain::target_status(app).into());
+        p.set_message(note.into());
     }
 
     /// The tray icon: the exe's icon resource at the size Windows draws tray
@@ -1086,9 +1155,9 @@ mod app {
         let settings_path = paths::settings_file();
         let mut saved = Settings::load(&settings_path)?;
         let was_background = saved.mode == "background";
-        if (was_background || !saved.app.is_empty())
-            && !saved.validate_target(|name| skynet_windows::win::find_target(name).is_ok())
-        {
+        // The chosen app is kept even when it is closed or minimized now:
+        // Background says to open it, and binds it once it is there.
+        if !saved.app.is_empty() && !saved.keep_target() {
             saved.save(&settings_path)?;
         }
         let settings = Rc::new(std::cell::RefCell::new(saved));
@@ -1107,16 +1176,6 @@ mod app {
             popover.set_mode_index(1);
             show_targets(&popover, &settings.borrow().app);
         }
-        let weak = popover.as_weak();
-        popover.on_refresh_targets(move || {
-            if let Some(p) = weak.upgrade() {
-                let current = p.get_app_name();
-                if !current.is_empty() && skynet_windows::win::find_target(&current).is_err() {
-                    p.invoke_app_changed("".into());
-                }
-                show_targets(&p, &p.get_app_name());
-            }
-        });
 
         // Sound out: the agent's voice and spoken replies.
         let out = Out {
@@ -1199,6 +1258,8 @@ mod app {
                         p.set_status("Offline".into());
                         p.set_message(m.into());
                     }
+                    // The brain is fine: Background's app is not open.
+                    Event::TargetMissing { app, why } => show_target_missing(&p, &app, &why),
                     Event::Label(l) => p.set_status(l.into()),
                     Event::Said(s) => p.set_message(s.into()),
                     Event::Error(s) => {
@@ -1247,9 +1308,13 @@ mod app {
             });
         });
         let session_pill = pill.clone();
+        // The Background app instance the session is bound to, and whether a
+        // Prepare for it is on its way.
+        let bound: Arc<Mutex<session::Binding>> = Arc::default();
+        let session_bound = bound.clone();
         let session_thread = std::thread::Builder::new()
             .name("skynet-session".into())
-            .spawn(move || session::run(rx, notify, session_pill, connect))
+            .spawn(move || session::run(rx, notify, session_pill, move |t: &Target| connect(t, &session_bound)))
             .map_err(|e| e.to_string())?;
         let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
 
@@ -1305,9 +1370,10 @@ mod app {
         // subsequent input. A slower, earlier mode can never win a race.
         let start = {
             let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), popover.as_weak());
-            let (live_switch, streaming) = (live_switch.clone(), streaming.clone());
+            let (live_switch, streaming, bound) = (live_switch.clone(), streaming.clone(), bound.clone());
             Rc::new(move |s: Settings| {
                 if s.mode_problem().is_some() {
+                    lock(&bound).prepare(None);
                     lock(&live_switch).flip(false);
                     if let Some(l) = lock(&streaming).take() {
                         l.cancel();
@@ -1321,36 +1387,86 @@ mod app {
                     return;
                 }
                 lock(&live_switch).restarting();
-                let (sup, keys) = (sup.clone(), keys.clone());
-                let _ = cmds.send(Cmd::Prepare(Box::new(move || prepare_target(&sup, &keys, &s).map(Some))));
+                // Background: requests until this Prepare's connect queue
+                // behind it (`check_target`) instead of preparing again.
+                let app = (s.mode == "background").then(|| s.app.trim().to_string()).filter(|a| !a.is_empty());
+                lock(&bound).prepare(app.as_deref());
+                let (sup, keys, bound) = (sup.clone(), keys.clone(), bound.clone());
+                let _ = cmds.send(Cmd::Prepare(Box::new(move || {
+                    let t = prepare_target(&sup, &keys, &s);
+                    if t.is_err()
+                        && let Some(app) = &app
+                    {
+                        lock(&bound).settled(app); // no connect follows
+                    }
+                    t.map(Some)
+                })));
+            })
+        };
+
+        // Before a request, a Live start or a push to talk in Background:
+        // the app must be there, and the session bound to the instance that
+        // runs now. Closed and opened again: the session is prepared again
+        // first, and what is sent next queues behind that Prepare. Some(why):
+        // nothing may be sent.
+        let bind_first = {
+            let (start, bound) = (start.clone(), bound.clone());
+            Rc::new(move |s: &Settings| -> Option<String> {
+                if let Some(why) = s.mode_problem() {
+                    return Some(why);
+                }
+                if s.mode != "background" {
+                    return None;
+                }
+                match check_background(s, &bound) {
+                    TargetCheck::Bound => None,
+                    TargetCheck::Rebind => {
+                        start(s.clone());
+                        None
+                    }
+                    TargetCheck::Missing(why) => Some(why),
+                }
             })
         };
 
         {
-            let (cmds, settings, pw) = (cmds.clone(), settings.clone(), popover.as_weak());
+            let weak = popover.as_weak();
+            let (settings, start, bound) = (settings.clone(), start.clone(), bound.clone());
+            popover.on_refresh_targets(move || {
+                let Some(p) = weak.upgrade() else { return };
+                let s = settings.borrow().clone();
+                // The choice is never dropped here: a closed app stays chosen
+                // with the "open it" note; one opened again is bound again.
+                if s.mode == "background" && !s.app.trim().is_empty() {
+                    match check_background(&s, &bound) {
+                        TargetCheck::Bound => {}
+                        TargetCheck::Rebind => {
+                            p.set_message("".into());
+                            start(s.clone());
+                        }
+                        TargetCheck::Missing(why) => {
+                            p.set_status(skynet_app::explain::target_status(&s.app).into());
+                            p.set_message(why.into());
+                        }
+                    }
+                }
+                show_targets(&p, &s.app);
+            });
+        }
+
+        {
+            let (cmds, settings, pw, bind_first) = (cmds.clone(), settings.clone(), popover.as_weak(), bind_first.clone());
             popover.on_ask(move |text| {
                 if text.trim().is_empty() {
                     return;
                 }
                 // Background aims at one app: if it is not open, say so first.
-                let s = settings.borrow();
-                if let Some(why) = s.mode_problem() {
+                let s = settings.borrow().clone();
+                if let Some(why) = bind_first(&s) {
                     if let Some(p) = pw.upgrade() {
                         p.set_message(why.into());
                     }
                     return;
-                }
-                if s.mode == "background" {
-                    let running: Vec<String> = skynet_windows::win::desktop::running_apps()
-                        .into_iter()
-                        .flat_map(|a| std::iter::once(a.exe).chain(a.description))
-                        .collect();
-                    if let Some(why) = skynet_app::explain::target_missing(&s.app, &running)
-                        && let Some(p) = pw.upgrade()
-                    {
-                        p.set_message(why.into());
-                        return;
-                    }
                 }
                 let _ = cmds.send(Cmd::Ask(text.to_string()));
             });
@@ -1422,8 +1538,8 @@ mod app {
                 match drive::choose(&s, name) {
                     drive::Choice::Switch => {
                         s.mode = name.to_string();
-                        let picking = name == "background"
-                            && !s.validate_target(|app| skynet_windows::win::find_target(app).is_ok());
+                        // A closed app stays chosen: the session says to open it.
+                        let picking = name == "background" && !s.keep_target();
                         if let Some(p) = pw.upgrade() {
                             p.set_picking_app(picking);
                             p.set_mode_index(i);
@@ -1449,7 +1565,7 @@ mod app {
             });
         }
         {
-            let (settings, start, path) = (settings.clone(), start.clone(), settings_path.clone());
+            let (settings, start, path, bound) = (settings.clone(), start.clone(), settings_path.clone(), bound.clone());
             let pw = popover.as_weak();
             popover.on_app_changed(move |name| {
                 let Some(p) = pw.upgrade() else { return };
@@ -1457,16 +1573,25 @@ mod app {
                 if p.get_mode_index() != 1 {
                     return;
                 }
-                s.mode = "background".into();
-                s.app = name.trim().to_string();
-                let valid = s.validate_target(|app| skynet_windows::win::find_target(app).is_ok());
-                p.set_picking_app(!valid);
-                if !valid {
-                    p.set_target_index(0);
+                // A pick (the same app again too) binds the instance running
+                // now, minimized or not; a refused one says why and keeps the
+                // previous choice.
+                match s.pick_target(&name, |app| skynet_windows::win::find_target(app).map(|_| ())) {
+                    Ok(()) => {
+                        p.set_picking_app(s.app.is_empty());
+                        p.set_app_name(s.app.clone().into());
+                        p.set_message("".into());
+                        let _ = s.save(&path);
+                        // A deliberate choice: not the instance bound before.
+                        lock(&bound).forget();
+                        start(s.clone());
+                    }
+                    Err(why) => {
+                        show_targets(&p, &s.app);
+                        p.set_picking_app(s.app.is_empty());
+                        p.set_message(why.into());
+                    }
                 }
-                p.set_app_name(s.app.clone().into());
-                let _ = s.save(&path);
-                start(s.clone());
             });
         }
 
@@ -1474,9 +1599,12 @@ mod app {
         {
             let (cmds, live_switch, streaming, settings, pw) =
                 (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
-            let (talking, transcript, keys) = (talking.clone(), transcript.clone(), keys.clone());
+            let (talking, transcript, keys, bind_first) = (talking.clone(), transcript.clone(), keys.clone(), bind_first.clone());
             popover.on_live_toggled(move |on| {
-                if on && let Some(why) = settings.borrow().mode_problem() {
+                // Background: its app must be there (bound again if it was
+                // reopened, before the switch counts as on).
+                let blocked = if on { bind_first(&settings.borrow().clone()) } else { None };
+                if let Some(why) = blocked {
                     lock(&live_switch).flip(false);
                     if let Some(p) = pw.upgrade() {
                         p.set_live(false);
@@ -1822,6 +1950,7 @@ mod app {
             let (cmds, talking, live_switch, replies, settings) =
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             let settings_hide = settings_win.as_weak();
+            let bind_first = bind_first.clone();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
                 while show_rx.try_recv().is_ok() {
                     if let Some(p) = pw.upgrade() {
@@ -1845,8 +1974,11 @@ mod app {
                                 continue; // Live already listens
                             }
                             // Voice off: nothing could turn the words into a request.
-                            let blocked = settings.borrow().mode_problem()
-                                .or_else(|| voice::talk_blocked(&settings.borrow().stt).map(str::to_owned));
+                            // Background: its app must be there, the session bound to it.
+                            let s = settings.borrow().clone();
+                            let blocked = s.mode_problem()
+                                .or_else(|| voice::talk_blocked(&s.stt).map(str::to_owned))
+                                .or_else(|| bind_first(&s));
                             if let Some(why) = blocked {
                                 if let Some(p) = pw.upgrade() {
                                     p.set_message(why.into());
@@ -2170,17 +2302,18 @@ mod app {
                 if f.trial.start(&s, keys.as_ref()) {
                     let mut dry = s.clone();
                     dry.mode = "dry-run".into();
-                    let (sup, keys, cmds) = (sup.clone(), keys.clone(), cmds.clone());
-                    std::thread::spawn(move || {
-                        let sent = prepare_target(&sup, &keys, &dry).and_then(|t| {
-                            cmds.send(Cmd::Connect(t)).map_err(|_| "the session has ended".to_string())?;
-                            let ask = Cmd::Ask(onboarding::TRY_TEXT.into());
-                            cmds.send(ask).map_err(|_| "the session has ended".to_string())
-                        });
-                        if let Err(e) = sent {
-                            let _ = slint::invoke_from_event_loop(move || to_try(&Event::Error(e)));
-                        }
-                    });
+                    // Through the session's queue like every mode change, so
+                    // a Background Prepare already queued cannot be overtaken
+                    // (its failure comes back as the session's Disconnected).
+                    let (sup, keys) = (sup.clone(), keys.clone());
+                    let prepare = Cmd::Prepare(Box::new(move || prepare_target(&sup, &keys, &dry).map(Some)));
+                    let sent = cmds
+                        .send(prepare)
+                        .and_then(|_| cmds.send(Cmd::Ask(onboarding::TRY_TEXT.into())))
+                        .map_err(|_| "the session has ended".to_string());
+                    if let Err(e) = sent {
+                        let _ = slint::invoke_from_event_loop(move || to_try(&Event::Error(e)));
+                    }
                 }
                 sync_trial(&w, &f);
             });

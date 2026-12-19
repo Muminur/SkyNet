@@ -98,7 +98,7 @@ impl Journal {
                 }
             }
             Event::Tasks(rows) => self.set_busy(rows.iter().any(|r| r.state == "active")),
-            Event::Connected { .. } | Event::Disconnected(_) => self.set_busy(false),
+            Event::Connected { .. } | Event::Disconnected(_) | Event::TargetMissing { .. } => self.set_busy(false),
             _ => {}
         }
         None

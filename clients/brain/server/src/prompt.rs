@@ -182,6 +182,70 @@ pub fn system_prompt(o: &PromptOptions) -> String {
 
 pub use crate::prompt_text::BACKGROUND_HINT;
 
+/// What Background on Windows is told besides the planner prompt (the macOS
+/// wording is `BACKGROUND_HINT`). Its executor posts window messages to the
+/// one app the user chose, so a key chord that holds a modifier is refused.
+/// Not in `prompt_text.rs`: Python has no Windows Background hint.
+pub const BACKGROUND_HINT_WINDOWS: &str = "Mode: background. You act inside the one app the user chose while they keep \
+working elsewhere with their own pointer and keyboard. Only that app can be acted on: do not try to switch to \
+another app. Shortcuts with ctrl, alt, shift or win are not available, so use the app's menus, buttons and numbered \
+elements (#N) instead; if a step cannot be done that way, ask the user to switch to Drive mode. Plain keys such as \
+return, tab, backspace, escape and the arrow keys work. Click inside the text area, or use type #N on a field, before \
+you type.";
+
+/// The lines of the Windows planner prompt that tell the model to press a
+/// key chord with a modifier, which Windows Background refuses, and what that
+/// task is told instead (`""`: the line goes). Each is applied once. The menus
+/// line is the one with two endings, see `windows_background`.
+const WINDOWS_BACKGROUND_EDITS: &[(&str, &str)] = &[
+    (
+        "press KEY[+KEY]           (e.g. press ctrl+l, press return, press ctrl+shift+t)\n\
+         hold KEY | release KEY    (modifiers only, release what you hold)\n",
+        "press KEY                 (e.g. press return, press tab, press down)\n",
+    ),
+    ("; paste it with press ctrl+v)", ")"),
+    (
+        "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, \
+         ctrl+n a new window or document.\n",
+        "",
+    ),
+    (
+        "- On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never \
+         in a shortcut.\n",
+        "",
+    ),
+    ("- Use ctrl+c and ctrl+v for the clipboard. press del removes", "- press del removes"),
+];
+
+/// The menus line of the Windows prompt, and its Background replacement with
+/// and without the numbered elements of the turn.
+const WINDOWS_MENUS_LINE: &str = "- Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut \
+(ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.";
+const BACKGROUND_MENUS_LINE: &str = "- Use the app's menus and buttons: click them.";
+const BACKGROUND_MENUS_LINE_ELEMENTS: &str =
+    "- Use the app's menus and buttons: click them, or press their numbered elements.";
+
+/// `prompt` (the Windows app prompt) for Background: without the shortcut
+/// advice that only works with a modifier held.
+fn windows_background(prompt: &str, elements: bool) -> String {
+    let menus = if elements { BACKGROUND_MENUS_LINE_ELEMENTS } else { BACKGROUND_MENUS_LINE };
+    let mut out = prompt.to_string();
+    for (from, to) in WINDOWS_BACKGROUND_EDITS.iter().copied().chain([(WINDOWS_MENUS_LINE, menus)]) {
+        out = out.replacen(from, to, 1);
+    }
+    out
+}
+
+/// The planner prompt for a task in `mode`: `system_prompt`, except that
+/// Background on Windows leaves out the shortcuts its executor refuses.
+pub fn mode_prompt(o: &PromptOptions, mode: &str) -> String {
+    let prompt = system_prompt(o);
+    if mode == "background" && o.platform == "windows" && o.app_client && !o.guide {
+        return windows_background(&prompt, o.elements);
+    }
+    prompt
+}
+
 fn note_markers() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -391,5 +455,110 @@ mod tests {
         assert_eq!(language_name("pt-BR"), "Portuguese");
         assert_eq!(language_name("auto"), "");
         assert_eq!(language_name("xx"), "xx");
+    }
+
+    fn windows_app() -> PromptOptions {
+        PromptOptions { platform: "windows".into(), app_client: true, ..PromptOptions::default() }
+    }
+
+    #[test]
+    fn background_on_windows_drops_the_shortcut_advice_it_cannot_follow() {
+        let plain = system_prompt(&windows_app());
+        let background = mode_prompt(&windows_app(), "background");
+        // Each kind of line a model would copy a modifier from; the ordinary
+        // Windows prompt has them all (so a change to its text shows here).
+        for gone in [
+            "ctrl+l",
+            "ctrl+t",
+            "ctrl+n",
+            "ctrl+c",
+            "ctrl+v",
+            "ctrl+o",
+            "ctrl+shift+t",
+            "ctrl is the shortcut key",
+            "press alt to reach the menu bar",
+            "Prefer keyboard shortcuts",
+            "hold KEY | release KEY",
+        ] {
+            assert!(plain.contains(gone), "{gone}: not in the ordinary Windows prompt any more");
+            assert!(!background.contains(gone), "{gone}");
+        }
+        assert!(!background.contains("ctrl"), "no line mentions ctrl in Background");
+        // What works in Background stays, and so do the safety lines.
+        for kept in [
+            "write open \"Name\"",
+            "press KEY ",
+            "press return, press tab, press down",
+            "hold mouse [left|right|middle] | release mouse",
+            "press del removes the next character, press backspace the previous one.",
+            "Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands.",
+            "Never send, delete, buy, post or submit anything the user did not clearly ask for.",
+            "- Use the app's menus and buttons: click them.\n",
+            "copy X Y W H",
+        ] {
+            assert!(background.contains(kept), "{kept}");
+        }
+        // Only those lines changed: everything else is byte for byte the same.
+        let kept: Vec<&str> = background.lines().filter(|l| plain.lines().any(|p| p == *l)).collect();
+        assert_eq!(background.lines().count() - kept.len(), 4, "the four lines written for Background");
+        assert_eq!(plain.lines().count() - kept.len(), 7, "the seven lines they replace or drop");
+    }
+
+    #[test]
+    fn every_background_edit_still_finds_its_text_in_the_windows_prompt() {
+        // The prompt text is generated from Python: if a line there is reworded
+        // this fails, rather than Background quietly keeping the shortcut advice.
+        let plain = system_prompt(&windows_app());
+        for (from, to) in WINDOWS_BACKGROUND_EDITS.iter().copied().chain([(WINDOWS_MENUS_LINE, BACKGROUND_MENUS_LINE)]) {
+            assert_eq!(plain.matches(from).count(), 1, "{from}");
+            assert_ne!(from, to);
+        }
+    }
+
+    #[test]
+    fn every_other_mode_and_platform_keeps_its_prompt() {
+        for platform in ["windows", "macos", "linux"] {
+            for (guide, app_client, draw) in [(false, true, true), (false, false, true), (true, true, true), (false, true, false)] {
+                let o = PromptOptions { platform: platform.into(), guide, app_client, draw, ..PromptOptions::default() };
+                for mode in ["drive", "dry-run", "guide", "live", ""] {
+                    assert_eq!(mode_prompt(&o, mode), system_prompt(&o), "{platform} {mode}");
+                }
+                if platform != "windows" || guide || !app_client {
+                    assert_eq!(mode_prompt(&o, "background"), system_prompt(&o), "{platform} background");
+                }
+            }
+        }
+        assert_ne!(mode_prompt(&windows_app(), "background"), system_prompt(&windows_app()));
+        // The element, pointer and language parts still follow, and the menus
+        // line points at the numbered elements only when the turn lists them.
+        let o = PromptOptions { elements: true, pointer: true, language: "es".into(), ..windows_app() };
+        let background = mode_prompt(&o, "background");
+        for part in [
+            "Element commands",
+            "Pointer lane",
+            "Language: the user speaks Spanish.",
+            "- Use the app's menus and buttons: click them, or press their numbered elements.\n",
+        ] {
+            assert!(background.contains(part), "{part}");
+        }
+        assert!(!background.contains("ctrl"), "{background}");
+    }
+
+    #[test]
+    fn the_windows_background_hint_says_what_works_and_what_does_not() {
+        let h = BACKGROUND_HINT_WINDOWS;
+        assert!(h.starts_with("Mode: background."), "{h}");
+        for part in [
+            "the one app the user chose",
+            "Only that app can be acted on",
+            "Shortcuts with ctrl, alt, shift or win are not available",
+            "the app's menus, buttons and numbered elements (#N)",
+            "ask the user to switch to Drive mode",
+            "Plain keys such as return, tab, backspace, escape and the arrow keys work.",
+            "Click inside the text area, or use type #N on a field, before you type.",
+        ] {
+            assert!(h.contains(part), "{part}: {h}");
+        }
+        assert!(!h.contains('\n') && h.chars().count() < 700, "one short paragraph: {h}");
     }
 }

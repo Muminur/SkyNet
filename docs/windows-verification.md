@@ -90,7 +90,7 @@ Screenshots are in [`assets/windows/real`](../assets/windows/real).
 | Window sizes at 125 % | Setup opened 872 px tall on a 768 px screen (Next hidden) and the popover reached under the taskbar | Fixed (33b619b), re-checked | `setup-welcome.png` |
 | Popover task, Dry-run | "Open the Start menu and find Notepad": `press win`, `type "notepad"`, `wait 800`, `done` in 2.2 s, nothing typed | Pass | `popover-tasks.png` |
 | Background in one app | Notepad picked; "type Hello from SkyNet": `click`, `type`, `done` in 3.5 s; the text landed in Notepad, the pointer did not move, Windows' yellow capture border only around Notepad | Pass | `background-notepad.png` |
-| Background guard | With Notepad mostly off screen and under the popover, the click was refused (`off_target_window`) and the task stopped | Pass | history |
+| Background guard | With Notepad mostly off screen and under the popover, the click was refused (`off_target_window`) and the task stopped. Note: this was the behaviour of that earlier build. Clicks on a covered target now reach the target app (see "Background mode on Windows 11, fixture only" below), and `off_target_window` now means a point outside the target app's windows | Pass | history |
 | Confirm pill | "Delete all the text … and save …": the pill asked before the first action and counted down 3 s; waiting it out meant no, the task stopped, no file written. After the fix it reads in plain words ("Click in Notepad — the safety …"; long reasons are shortened) | Pass | `confirm-pill.png` |
 | Stop | Stop in the popover during a 20-step task: stopped in 0.6 s | Pass | history |
 | Esc twice | Esc, Esc (Notepad in front) during a 20-step task: stopped in 0.65 s; the next request ran normally | Pass | history |
@@ -181,3 +181,45 @@ offline 469.5 MB, bdaa7d4c…; full workspace tests 606 passed, 0 failed), insta
 
 Every real screenshot in `assets/windows/real` that showed a SkyNet window
 was retaken from this build, in light and dark.
+
+## Background mode on Windows 11, fixture only (2026-12-19)
+
+Checked on a Windows 11 Pro PC (build 26300) with an unlocked desktop and
+100 % display scaling, with a debug build made with the GNU toolchain. The
+tests are gated real-desktop tests (`clients/windows/tests/e2e_background.rs`).
+They ran against the repo's own test target, `skynet-fixture`. They did not
+run against Notepad or other real apps, and not through the tray app's UI.
+
+```
+$env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
+cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test e2e_background -- --test-threads=1
+```
+
+`SKYNET_BRAIN_EXE` is optional. It turns on the full-pipeline test.
+
+Result: 13 tests passed, in three consecutive runs.
+
+| Check | Result |
+|---|---|
+| Background click, type and button press reach the fixture while another window has the foreground | Pass. The foreground window and the real pointer did not change |
+| The same with another window covering the fixture; a point outside the fixture | Pass. Input reaches the fixture. The outside point is refused with `off_target_window` |
+| A minimized fixture | Pass. It is bound and shown again without taking the foreground. One that was maximized before minimizing comes back maximized |
+| Return, Backspace and Tab in a multi-line field | Pass. They reach the field |
+| Shortcuts with modifiers (ctrl+a, shift+tab, alt+f4, hold ctrl) | Pass. Refused with "bad_command: shortcuts with modifiers need drive mode on Windows" |
+| Double click, held button | Pass. A double click arrives as down, up, double-click, up. A held button is let go on release all and on stop |
+| A radio button inside a group box | Pass. A Background click checks it, uncovered and covered |
+| The password field | Pass. Never read, listed or acted on |
+| A restarted fixture, and a second fixture in front | Pass. A restarted fixture is a new binding and the old binding is refused. Input bound to one fixture never reaches a second fixture in front of it |
+| Full pipeline with the real `skynet-brain.exe` and a scripted model | Pass. Click, type and press by coordinates on the covered fixture |
+
+Known limits found in this run:
+
+- `type #N` (UI Automation SetValue) brought the fixture's edit control to
+  the foreground in every run.
+- A newly started app keeps the right to take the foreground until it is
+  activated or the user next types or clicks. So the first Background click
+  on an app SkyNet just opened can bring it to the front. SkyNet prevents
+  this only when SkyNet itself is the foreground process.
+
+Not checked: displays scaled above 100 %, real apps such as Notepad, apps
+with embedded web views, the tray app's picker and status texts.

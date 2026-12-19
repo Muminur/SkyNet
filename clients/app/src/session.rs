@@ -66,10 +66,15 @@ impl Target {
 /// four frames a second); unchanged frames are not sent again (`FrameGate`).
 const FRAME_EVERY: Duration = Duration::from_millis(250);
 
+/// Resolves the session for the current settings (the brain's port from
+/// `Supervisor::ensure`, so a brain that died is started again). Run once per
+/// `Prepare`, and again before each reconnect.
+pub type Prepare = Box<dyn Fn() -> Result<Option<Target>, String> + Send>;
+
 pub enum Cmd {
     /// Resolve the new session in queue order, before input for the new
     /// mode. None means Background is waiting for a window.
-    Prepare(Box<dyn FnOnce() -> Result<Option<Target>, String> + Send>),
+    Prepare(Prepare),
     Connect(Target),
     Ask(String),
     /// History's "Replay in Dry-run": this request again in a dry-run
@@ -99,6 +104,11 @@ pub struct TaskRow {
 pub enum Event {
     Connected { brain: String },
     Disconnected(String),
+    /// Background's app is not there to bind (never opened, closed, or
+    /// closed under a running session): the brain is fine and nothing is
+    /// retried until the person opens the app (Refresh, a pick or a request
+    /// binds it again). `why` in the binder's words.
+    TargetMissing { app: String, why: String },
     Label(String),
     Tasks(Vec<TaskRow>),
     Said(String),
@@ -144,6 +154,150 @@ pub fn offline_note(reconnecting: bool) -> String {
         "SkyNet is not connected to its brain right now; it is reconnecting. Try again in a moment.".into()
     } else {
         "SkyNet is not connected to its brain yet.".into()
+    }
+}
+
+/// Why `connect` made no connection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectError {
+    /// The brain (or the OS side) failed: tried again with a growing wait.
+    Brain(String),
+    /// Background's app has no window to bind: not retried, see
+    /// `Event::TargetMissing`.
+    Target(String),
+}
+
+impl From<String> for ConnectError {
+    fn from(e: String) -> Self {
+        ConnectError::Brain(e)
+    }
+}
+
+impl From<&str> for ConnectError {
+    fn from(e: &str) -> Self {
+        ConnectError::Brain(e.into())
+    }
+}
+
+/// What Background does about its app before a request, a Live start, a
+/// push to talk or on Refresh.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetCheck {
+    /// The session is bound to the app's running instance (or there is no
+    /// app to check): go ahead.
+    Bound,
+    /// The app is there but the session is not bound to it (it was closed
+    /// and opened again, or it was not open when the session started):
+    /// prepare the session again first, then send.
+    Rebind,
+    /// The app is not there: what to tell the person. Nothing is sent and
+    /// the choice is kept.
+    Missing(String),
+}
+
+/// Background's binding as the app keeps it, shared by the UI (its checks
+/// before a request) and the session's `connect`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Binding {
+    /// The app and the instance the last session for it bound. Kept across
+    /// reconnects, replays and connects in progress: only a session that
+    /// binds again (or cannot) changes it.
+    pub bound: Option<(String, TargetBinding)>,
+    /// A Prepare for this app is queued or running: what is sent now
+    /// queues behind it instead of preparing once more.
+    pub preparing: Option<String>,
+}
+
+fn same_app(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+impl Binding {
+    /// The UI sent a Prepare: for Background's `app`, or for no app.
+    pub fn prepare(&mut self, app: Option<&str>) {
+        self.preparing = app.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    }
+
+    /// A Prepare or a connect for `app` ended, however it went.
+    pub fn settled(&mut self, app: &str) {
+        if self.preparing.as_deref().is_some_and(|p| same_app(p, app)) {
+            self.preparing = None;
+        }
+    }
+
+    /// The person picked the app again: the next session binds the
+    /// instance `find_target` finds, not the one bound before.
+    pub fn forget(&mut self) {
+        self.bound = None;
+    }
+
+    /// The instance a new session for `app` binds: the one bound before
+    /// while that same process still runs (`alive`: same pid and start
+    /// time), so a reconnect, a replay or a mode switch never moves to
+    /// another instance of the app; else the one `find` binds now.
+    pub fn choose(
+        &self,
+        app: &str,
+        alive: impl FnOnce(TargetBinding) -> bool,
+        find: impl FnOnce(&str) -> Result<TargetBinding, String>,
+    ) -> Result<TargetBinding, String> {
+        match self.bound_for(app) {
+            Some(b) if alive(b) => Ok(b),
+            _ => find(app.trim()),
+        }
+    }
+
+    fn bound_for(&self, app: &str) -> Option<TargetBinding> {
+        self.bound.as_ref().filter(|(a, _)| same_app(a, app)).map(|(_, b)| *b)
+    }
+
+    /// What a session for `app` bound (or why it could not).
+    pub fn record(&mut self, app: &str, r: &Result<TargetBinding, String>) {
+        match r {
+            Ok(b) => self.bound = Some((app.trim().to_string(), *b)),
+            Err(_) => {
+                if self.bound.as_ref().is_some_and(|(a, _)| same_app(a, app)) {
+                    self.bound = None;
+                }
+            }
+        }
+    }
+}
+
+/// Background's app `app` against the instance the session bound
+/// (`binding`). `running`: the running apps' exe names and descriptions;
+/// `alive`: that process still runs (same pid and start time); `find` binds
+/// the app's instance now (`win::find_target`, the topmost window of any
+/// instance).
+pub fn check_target(
+    app: &str,
+    running: &[String],
+    binding: &Binding,
+    alive: impl FnOnce(TargetBinding) -> bool,
+    find: impl FnOnce(&str) -> Result<TargetBinding, String>,
+) -> TargetCheck {
+    let app = app.trim();
+    if app.is_empty() {
+        return TargetCheck::Bound; // `Settings::mode_problem` says so first
+    }
+    // The instance the session bound still runs: stay with it, whatever
+    // other instance of the app is on top (the person may be working in it).
+    if binding.bound_for(app).is_some_and(alive) {
+        return TargetCheck::Bound;
+    }
+    // A session for this app is being prepared: what is sent now queues
+    // behind it (the session says so if the app is not there).
+    if binding.preparing.as_deref().is_some_and(|p| same_app(p, app)) {
+        return TargetCheck::Bound;
+    }
+    match find(app) {
+        Ok(_) => TargetCheck::Rebind,
+        // Not running: "open it first"; running without a window to bind
+        // (another virtual desktop, say): the binder's reason.
+        Err(why) => TargetCheck::Missing(
+            crate::explain::target_missing(app, running)
+                .unwrap_or_else(|| crate::explain::target_unavailable(app, &why)),
+        ),
     }
 }
 
@@ -198,9 +352,16 @@ pub fn run<T: Transport>(
     cmds: Receiver<Cmd>,
     notify: Notify,
     pill: Pill,
-    mut connect: impl FnMut(&Target) -> Result<Parts<T>, String>,
+    mut connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
 ) {
     let mut client: Option<Client<T>> = None;
+    // The last Prepare's resolver: a reconnect asks it again for the brain's
+    // port, so a brain that died is started again. None after a bare Connect.
+    let mut prepared: Option<Prepare> = None;
+    let mut preparing: Option<Prepare> = None;
+    // Background's app is not there: (app, why). No retries until a new
+    // Prepare or Connect.
+    let mut missing: Option<(String, String)> = None;
     let mut target: Option<Target> = None;
     let mut tasks: BTreeMap<String, TaskRow> = BTreeMap::new();
     let mut busy = false;
@@ -239,9 +400,13 @@ pub fn run<T: Transport>(
                 drop(client.take());
                 (target, restore, restore_at, retry_at) = (None, None, None, None);
                 (busy, lines, reported) = (false, BTreeMap::new(), 0);
+                (prepared, missing) = (None, None);
                 tasks.clear();
                 match prepare() {
-                    Ok(Some(t)) => Some(Cmd::Connect(t)),
+                    Ok(Some(t)) => {
+                        preparing = Some(prepare); // kept by the Connect below
+                        Some(Cmd::Connect(t))
+                    }
                     result => {
                         notify(Event::Tasks(vec![]));
                         if let Err(e) = result {
@@ -262,11 +427,13 @@ pub fn run<T: Transport>(
         if matches!(cmd, Some(Cmd::Ask(_) | Cmd::Audio(_) | Cmd::Live { on: true, .. }))
             && let Some(user) = restore.take()
         {
-            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live, &mut missing);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
             target = Some(user);
         }
+        // A capture found Background's app closed under this session.
+        let mut gone = false;
         match cmd {
             Some(Cmd::Prepare(_)) => unreachable!("resolved before dispatch"),
             Some(Cmd::Quit) => {
@@ -279,7 +446,8 @@ pub fn run<T: Transport>(
             }
             Some(Cmd::Connect(t)) => {
                 (retry_at, retry_wait) = (None, RETRY_FIRST);
-                reopen(&t, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+                (prepared, missing) = (preparing.take(), None);
+                reopen(&t, &mut client, &memory, &notify, &pill, &mut connect, &mut live, &mut missing);
                 (busy, lines, reported) = (false, BTreeMap::new(), 0);
                 tasks.clear();
                 target = Some(t);
@@ -289,7 +457,7 @@ pub fn run<T: Transport>(
                 Err(e) => notify(Event::Error(e)),
                 Ok(dry) => {
                     if let Some(dry) = dry {
-                        reopen(&dry, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+                        reopen(&dry, &mut client, &memory, &notify, &pill, &mut connect, &mut live, &mut missing);
                         (lines, reported) = (BTreeMap::new(), 0);
                         tasks.clear();
                         if let Some(user) = target.replace(dry).filter(|u| u.mode != Mode::DryRun) {
@@ -321,14 +489,16 @@ pub fn run<T: Transport>(
                 }
             },
             Some(Cmd::Ask(text)) => match client.as_mut() {
-                None => notify(Event::Error(offline_note(target.is_some()))),
+                None => notify(Event::Error(no_session(&missing, target.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
                     c.choose_display();
                     let from = c.log.len();
                     let frame = c.capture_once();
                     crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", &c.log[from..]));
-                    let sent = frame.and_then(|_| c.send_text(&text));
+                    // The app is gone: a request would run blind.
+                    gone = c.target_gone();
+                    let sent = if gone { Ok(()) } else { frame.and_then(|_| c.send_text(&text)) };
                     match sent {
                         Ok(()) => {
                             busy = true;
@@ -348,7 +518,7 @@ pub fn run<T: Transport>(
                 }
             }
             Some(Cmd::AudioEnd) => match client.as_mut() {
-                None => notify(Event::Error(offline_note(target.is_some()))),
+                None => notify(Event::Error(no_session(&missing, target.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
@@ -356,7 +526,8 @@ pub fn run<T: Transport>(
                     let from = c.log.len();
                     let frame = c.capture_once();
                     crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", &c.log[from..]));
-                    let sent = frame.and_then(|_| c.audio_end());
+                    gone = c.target_gone();
+                    let sent = if gone { Ok(()) } else { frame.and_then(|_| c.audio_end()) };
                     match sent {
                         Ok(()) => {
                             busy = true;
@@ -368,7 +539,7 @@ pub fn run<T: Transport>(
             },
             Some(Cmd::Live { on, speak }) => match client.as_mut() {
                 None if on => {
-                    let why = offline_note(target.is_some());
+                    let why = no_session(&missing, target.is_some());
                     notify(Event::Live { on: false, error: Some(why) });
                 }
                 None => {}
@@ -376,7 +547,9 @@ pub fn run<T: Transport>(
                     // The brain's own Live model (Settings > Live model).
                     let r = if on {
                         c.choose_display();
-                        c.capture_once().and_then(|_| c.live_start(None, speak))
+                        let frame = c.capture_once();
+                        gone = c.target_gone();
+                        if gone { Ok(()) } else { frame.and_then(|_| c.live_start(None, speak)) }
                     } else {
                         c.live_stop()
                     };
@@ -409,25 +582,49 @@ pub fn run<T: Transport>(
             }
             None => {}
         }
+        if gone {
+            park(&mut client, &target, &mut missing, &notify, &mut live);
+            busy = false;
+            continue;
+        }
         // A replay has run: the user's own mode again.
         if restore_at.is_some_and(|at| Instant::now() >= at)
             && let Some(user) = restore.take()
         {
-            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live);
+            reopen(&user, &mut client, &memory, &notify, &pill, &mut connect, &mut live, &mut missing);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
             target = Some(user);
         }
         // The connection was lost (or never made): try again, with a
         // growing wait, as long as there is a target. A new target resets it.
+        // Each try resolves the brain again (`Prepare`), so a brain that died
+        // is started again and its new port used. Background's app missing
+        // is not the brain's fault: nothing is tried until the person acts.
         if client.is_none()
+            && missing.is_none()
             && let Some(t) = target.clone()
         {
             let now = Instant::now();
             match retry_at {
                 None => retry_at = Some(now + retry_wait),
                 Some(at) if now >= at => {
-                    client = open(&t, &notify, &pill, &mut connect);
+                    let fresh = match prepared.as_ref().map(|p| p()) {
+                        None | Some(Ok(None)) => Ok(t),
+                        Some(Ok(Some(new))) => Ok(Target { url: new.url, ..t }),
+                        Some(Err(e)) => Err(e),
+                    };
+                    client = match fresh {
+                        Ok(t) => {
+                            let c = open(&t, &notify, &pill, &mut connect, &mut missing);
+                            target = Some(t);
+                            c
+                        }
+                        Err(e) => {
+                            notify(Event::Disconnected(e));
+                            None
+                        }
+                    };
                     if client.is_some() {
                         send_memory(&mut client, &memory, &notify);
                         (busy, lines, reported) = (false, BTreeMap::new(), 0);
@@ -546,7 +743,7 @@ pub fn run<T: Transport>(
                 (target, restore_at) = (Some(user), None);
             }
             if let Some(t) = &target {
-                client = open(t, &notify, &pill, &mut connect);
+                client = open(t, &notify, &pill, &mut connect, &mut missing);
                 send_memory(&mut client, &memory, &notify);
                 (lines, reported) = (BTreeMap::new(), 0);
             }
@@ -557,8 +754,46 @@ pub fn run<T: Transport>(
                 notify(Event::Error(e));
             }
             last_frame = Instant::now();
+            if c.target_gone() {
+                report_steps(c, &mut lines, &mut reported, &notify);
+                park(&mut client, &target, &mut missing, &notify, &mut live);
+                busy = false;
+            }
         }
     }
+}
+
+/// What a request without a session is told: why Background's app is
+/// missing, else that the brain is not connected.
+fn no_session(missing: &Option<(String, String)>, reconnecting: bool) -> String {
+    match missing {
+        Some((app, why)) => crate::explain::target_unavailable(app, why),
+        None => offline_note(reconnecting),
+    }
+}
+
+/// Background's app closed under the session (`Client::target_gone`): the
+/// session ends (it captures nothing more) and waits, without retrying, for the
+/// person to open the app again; the next Prepare binds the new instance.
+fn park<T: Transport>(
+    client: &mut Option<Client<T>>,
+    target: &Option<Target>,
+    missing: &mut Option<(String, String)>,
+    notify: &Notify,
+    live: &mut crate::live::Link,
+) {
+    if live.end() {
+        if let Some(c) = client.as_mut() {
+            let _ = c.live_stop();
+        }
+        notify(Event::Live { on: false, error: None });
+    }
+    drop(client.take());
+    let app = target.as_ref().and_then(|t| t.app.clone()).unwrap_or_default();
+    let why = "it was closed".to_string();
+    *missing = Some((app.clone(), why.clone()));
+    notify(Event::Tasks(vec![]));
+    notify(Event::TargetMissing { app, why });
 }
 
 /// A new session gets the memory first, before any request.
@@ -574,21 +809,23 @@ fn send_memory<T: Transport>(client: &mut Option<Client<T>>, memory: &str, notif
 /// A new session on `t` in place of the old one, which ends first (and
 /// Live with it); the popover's tasks clear and the memory goes out before
 /// any request.
+#[allow(clippy::too_many_arguments)]
 fn reopen<T: Transport>(
     t: &Target,
     client: &mut Option<Client<T>>,
     memory: &str,
     notify: &Notify,
     pill: &Pill,
-    connect: &mut impl FnMut(&Target) -> Result<Parts<T>, String>,
+    connect: &mut impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
     live: &mut crate::live::Link,
+    missing: &mut Option<(String, String)>,
 ) {
     if live.end() {
         notify(Event::Live { on: false, error: None }); // a new session starts without it
     }
     drop(client.take());
     notify(Event::Tasks(vec![]));
-    *client = open(t, notify, pill, connect);
+    *client = open(t, notify, pill, connect, missing);
     send_memory(client, memory, notify);
 }
 
@@ -622,15 +859,23 @@ fn open<T: Transport>(
     t: &Target,
     notify: &Notify,
     pill: &Pill,
-    connect: &mut impl FnMut(&Target) -> Result<Parts<T>, String>,
+    connect: &mut impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
+    missing: &mut Option<(String, String)>,
 ) -> Option<Client<T>> {
     let parts = match connect(t) {
         Ok(p) => p,
-        Err(e) => {
+        Err(ConnectError::Brain(e)) => {
             notify(Event::Disconnected(e));
             return None;
         }
+        Err(ConnectError::Target(why)) => {
+            let app = t.app.clone().unwrap_or_default();
+            *missing = Some((app.clone(), why.clone()));
+            notify(Event::TargetMissing { app, why });
+            return None;
+        }
     };
+    *missing = None;
     let mut cfg = ClientConfig::new(CLIENT_NAME);
     cfg.platform = Some(if cfg!(windows) { "windows" } else { "linux" }.into());
     cfg.mode = t.mode;
@@ -1555,7 +1800,7 @@ mod tests {
                 let mut tries = t2.lock().unwrap();
                 tries.push(Instant::now());
                 if tries.len() < 3 {
-                    return Err("cannot reach the brain: refused".to_string());
+                    return Err("cannot reach the brain: refused".to_string().into());
                 }
                 let t = transport.take().ok_or("one connection in this test")?;
                 Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
@@ -1591,5 +1836,246 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen[1], Event::Disconnected("no brain".into()));
         assert!(matches!(&seen[2], Event::Error(m) if m.contains("not connected")));
+    }
+
+    fn notepad() -> Target {
+        Target { mode: Mode::Background, app: Some("Notepad".into()), ..target() }
+    }
+
+    #[test]
+    fn background_checks_its_app_before_sending() {
+        let (a, b) = (TargetBinding { pid: 42, start_time: 1 }, TargetBinding { pid: 43, start_time: 2 });
+        let running = vec!["notepad".to_string(), "Notepad".to_string()];
+        let found = |t: TargetBinding| move |_: &str| Ok::<_, String>(t);
+        let bound_to = |t: TargetBinding| Binding { bound: Some(("Notepad".into(), t)), preparing: None };
+        let (live, dead) = (|_: TargetBinding| true, |_: TargetBinding| false);
+        assert_eq!(check_target("Notepad", &running, &bound_to(a), live, found(a)), TargetCheck::Bound);
+        // Another instance is on top (the person works in it) while the
+        // bound one still runs, minimized say: the session stays with its own.
+        assert_eq!(check_target("Notepad", &running, &bound_to(a), live, found(b)), TargetCheck::Bound);
+        // The bound one was closed and the app opened again: bind again first.
+        assert_eq!(check_target("Notepad", &running, &bound_to(a), dead, found(b)), TargetCheck::Rebind);
+        // Not bound yet (it was closed when the session started): bind now.
+        assert_eq!(check_target("Notepad", &running, &Binding::default(), live, found(a)), TargetCheck::Rebind);
+        // Bound to another app: this one binds now.
+        let paint = Binding { bound: Some(("Paint".into(), a)), preparing: None };
+        assert_eq!(check_target("Notepad", &running, &paint, live, found(a)), TargetCheck::Rebind);
+        // Not running: the "open it" guidance, and nothing is bound.
+        let closed = check_target("Notepad", &[], &bound_to(a), dead, |_| Err("no open window".into()));
+        assert!(matches!(&closed, TargetCheck::Missing(m) if m.starts_with("Notepad isn't open")), "{closed:?}");
+        // Running without a window to bind (another desktop): the binder says why.
+        let hidden = check_target("Notepad", &running, &bound_to(a), dead, |_| Err("on another virtual desktop".into()));
+        assert!(matches!(&hidden, TargetCheck::Missing(m) if m.contains("another virtual desktop")), "{hidden:?}");
+        let none = check_target("", &[], &Binding::default(), |_| panic!("no app"), |_| panic!("no app"));
+        assert_eq!(none, TargetCheck::Bound, "mode_problem says it");
+    }
+
+    #[test]
+    fn a_prepare_in_progress_is_not_bound_again() {
+        let (a, b) = (TargetBinding { pid: 42, start_time: 1 }, TargetBinding { pid: 43, start_time: 2 });
+        let running = vec!["notepad".to_string()];
+        let dead = |_: TargetBinding| false;
+        let mut rec = Binding::default();
+        // Reopened: the first request prepares again ...
+        rec.prepare(Some("Notepad"));
+        // ... and one sent while that connect runs queues behind it.
+        assert_eq!(check_target("Notepad", &running, &rec, dead, |_| Ok(b)), TargetCheck::Bound);
+        // Not for another app.
+        assert_eq!(check_target("Paint", &running, &rec, dead, |_| Ok(b)), TargetCheck::Rebind);
+        // The connect bound it: the record holds it and nothing is pending.
+        let r = rec.choose("Notepad", dead, |_| Ok(b));
+        rec.record("Notepad", &r);
+        rec.settled("Notepad");
+        assert_eq!(rec, Binding { bound: Some(("Notepad".into(), b)), preparing: None });
+        assert_eq!(check_target("Notepad", &running, &rec, |t| t == b, |_| Ok(b)), TargetCheck::Bound);
+        // A Prepare that failed (no brain) does not leave requests queued forever.
+        rec.prepare(Some("Notepad"));
+        rec.settled("Notepad");
+        assert_eq!(check_target("Notepad", &running, &rec, dead, |_| Ok(a)), TargetCheck::Rebind);
+        // A session that could not bind it forgets the dead instance.
+        rec.record("Notepad", &Err("no open window".into()));
+        assert_eq!(rec.bound, None);
+        // Another mode's Prepare clears what Background was waiting for.
+        rec.prepare(Some("Notepad"));
+        rec.prepare(None);
+        assert_eq!(rec.preparing, None);
+    }
+
+    #[test]
+    fn reconnects_and_replays_keep_the_bound_instance() {
+        let (a, b) = (TargetBinding { pid: 42, start_time: 1 }, TargetBinding { pid: 43, start_time: 2 });
+        let mut rec = Binding::default();
+        let r = rec.choose("Notepad", |_| true, |_| Ok(a));
+        rec.record("Notepad", &r);
+        assert_eq!(r, Ok(a));
+        // A replay's dry run (or a reconnect) while `b` is on top: still `a`,
+        // and the record is the same afterwards.
+        let alive_a = |t: TargetBinding| t == a;
+        let r = rec.choose("Notepad", alive_a, |_| Ok(b));
+        assert_eq!(r, Ok(a));
+        rec.record("Notepad", &r);
+        assert_eq!(rec.bound, Some(("Notepad".into(), a)));
+        assert_eq!(check_target("Notepad", &[], &rec, alive_a, |_| Ok(b)), TargetCheck::Bound, "no Prepare after the replay");
+        // `a` was closed: the instance there now.
+        assert_eq!(rec.choose("Notepad", |_| false, |_| Ok(b)), Ok(b));
+        // Another app: never the old binding.
+        assert_eq!(rec.choose("Paint", |_| true, |_| Ok(b)), Ok(b));
+        // The person picked the app again: what `find_target` finds.
+        rec.forget();
+        assert_eq!(rec.choose("Notepad", |_| true, |_| Ok(b)), Ok(b));
+    }
+
+    #[test]
+    fn a_closed_background_app_is_not_a_lost_brain() {
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let tries = Arc::new(Mutex::new(0));
+        let t2 = tries.clone();
+        let session = std::thread::spawn(move || {
+            run::<MemTransport>(rx, notify, Pill::default(), move |_t| {
+                *t2.lock().unwrap() += 1;
+                Err(ConnectError::Target("no open window of an app named \"Notepad\"; start it first".into()))
+            })
+        });
+        let t = notepad();
+        tx.send(Cmd::Prepare(Box::new(move || Ok(Some(t.clone()))))).unwrap();
+        let missing = Event::TargetMissing {
+            app: "Notepad".into(),
+            why: "no open window of an app named \"Notepad\"; start it first".into(),
+        };
+        assert!(told(&seen, &missing));
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        // Well past the first retries: none against the brain for a closed app.
+        std::thread::sleep(RETRY_FIRST * 3);
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(*tries.lock().unwrap(), 1, "no reconnect loop");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|e| matches!(e, Event::Disconnected(_))), "not Offline: {seen:?}");
+        let asked = seen.iter().find_map(|e| if let Event::Error(m) = e { Some(m.clone()) } else { None }).unwrap();
+        assert!(asked.starts_with("Notepad isn't available") && !asked.contains("brain"), "{asked}");
+        assert!(seen.contains(&Event::Live { on: false, error: Some(asked) }));
+    }
+
+    #[test]
+    fn a_reconnect_starts_a_dead_brain_again() {
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..2).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for (i, b) in brains.iter_mut().enumerate() {
+            let created = json!({"session": format!("s_{}", i + 1), "brain": "skynet/0.2"});
+            b.send_text(encode(ev::SESSION_CREATED, Some(&format!("s_{}", i + 1)), 0.0, 1, &created)).unwrap();
+        }
+        let (tx, rx) = channel();
+        let urls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let u2 = urls.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, Arc::new(|_| {}), Pill::default(), move |t| {
+                u2.lock().unwrap().push(t.url.clone());
+                let t = transports.pop().ok_or("no more connections in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        // `Supervisor::ensure` stands in: each call, a brain on a new port.
+        let ensured = Arc::new(Mutex::new(0));
+        let e2 = ensured.clone();
+        tx.send(Cmd::Prepare(Box::new(move || {
+            let mut n = e2.lock().unwrap();
+            *n += 1;
+            Ok(Some(Target { url: format!("ws://127.0.0.1:{}/v1/session", 9000 + *n), ..target() }))
+        })))
+        .unwrap();
+        recv(&mut brains[0], "session.create");
+        drop(brains.remove(0)); // the brain process died
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(*urls.lock().unwrap(), ["ws://127.0.0.1:9001/v1/session", "ws://127.0.0.1:9002/v1/session"]);
+        assert_eq!(*ensured.lock().unwrap(), 2, "the reconnect asked for the brain again");
+    }
+
+    #[test]
+    fn an_app_closed_under_the_session_waits_and_binds_its_new_instance() {
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..2).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for (i, b) in brains.iter_mut().enumerate() {
+            let created = json!({"session": format!("s_{}", i + 1), "brain": "skynet/0.2"});
+            b.send_text(encode(ev::SESSION_CREATED, Some(&format!("s_{}", i + 1)), 0.0, 1, &created)).unwrap();
+        }
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let bound: Arc<Mutex<Vec<TargetBinding>>> = Arc::default();
+        let b2 = bound.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let mut bound = b2.lock().unwrap();
+                let binding = TargetBinding { pid: 40 + bound.len() as u32, start_time: 1 };
+                let (mut backends, handles) = fakes::backends(Some(binding));
+                if bound.is_empty() {
+                    // The first instance exits under the session, and its
+                    // windows go with it.
+                    handles.alive.borrow_mut().clear();
+                    backends.capture = Box::new(fakes::FakeCapture { owner: Some(binding), ..Default::default() });
+                }
+                bound.push(binding);
+                let transport = transports.pop().ok_or("no more connections in this test")?;
+                Ok(Parts { transport, backends, monitor: None, binding: Some(binding), overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert!(told(&seen, &Event::TargetMissing { app: "Notepad".into(), why: "it was closed".into() }));
+        // Nothing went out blind on the dead binding, and nothing reconnects.
+        let mut sent = vec![];
+        while let Ok(Some(skynet_client_core::transport::Incoming::Text(t))) = brains[0].recv(Duration::from_millis(100)) {
+            sent.push(serde_json::from_str::<Value>(&t).unwrap()["type"].as_str().unwrap_or_default().to_string());
+        }
+        assert!(!sent.iter().any(|k| k == "input.text.append"), "{sent:?}");
+        std::thread::sleep(RETRY_FIRST * 2);
+        assert_eq!(bound.lock().unwrap().len(), 1, "no retries against a closed app");
+        // Opened again: the app prepares again and the queued request follows.
+        tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        recv(&mut brains[1], "session.create");
+        assert_eq!(recv(&mut brains[1], "input.text.append")["data"]["text"], "save it");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let bound = bound.lock().unwrap();
+        assert_eq!(bound.iter().map(|b| b.pid).collect::<Vec<_>>(), [40, 41], "the new instance");
+        assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::Disconnected(_))));
+    }
+
+    #[test]
+    fn a_hidden_app_that_still_runs_is_not_closed() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let binding = TargetBinding { pid: 40, start_time: 1 };
+                let (mut backends, _) = fakes::backends(Some(binding));
+                // Minimized or on another desktop: no window, the same process.
+                backends.capture = Box::new(fakes::FakeCapture { owner: Some(binding), ..Default::default() });
+                let transport = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport, backends, monitor: None, binding: Some(binding), overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert_eq!(recv(&mut brain, "input.text.append")["data"]["text"], "save it");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::TargetMissing { .. })));
     }
 }

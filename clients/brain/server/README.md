@@ -287,12 +287,13 @@ All offline; every URL is http://127.0.0.1.
 - `image.rs` and `privacy.rs` unit tests: the encoder round trip through
   the decoder, zoom sizes as Pillow computes them, lit-outside shares and
   the frame guard's hold, pass and trip.
+- `tests/background_windows.rs`: Background on Windows over the wire. A line the client refuses (a shortcut with a modifier, a point outside the window, an element that takes no text, an app error) comes back as a hint and the model replans, up to two times in a row; a failed `uia: act:` or `input: post:` line is worded as maybe taken effect, not as not run. Safety denials, stops and secure fields still end the task. The model is told Background on Windows has no modifier shortcuts, instant commands with modifiers go to the model, and only typing is judged by the screen.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
 ## What differs from the Python brain
 
-- Not here: background global-shortcut refusal, letting go of a held mouse button where it went down; the CLI's
+- Not here: letting go of a held mouse button where it went down (the Background shortcut refusal is covered by `tests/background_windows.rs`); the CLI's
   own capture and input (`run` uses the client), `bench capture`, `bench
   live`, `update`, and doctor's macOS permission and agent-CLI
   checks.

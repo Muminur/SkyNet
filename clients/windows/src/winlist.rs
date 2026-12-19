@@ -122,10 +122,170 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
-/// The first non-null window of `candidates` (focus, caret, active), else
-/// `fallback` (the target's topmost window). Background keys go there.
-pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
-    candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
+/// The target's top-level window that background keys go to: the one the
+/// last background click landed in while it is still on screen, else the
+/// topmost (the one painted last, so the one the frame shows on top).
+/// `order` is [`paint_order`]; `clicked` is the clicked window's top-level.
+pub fn key_top(order: &[(isize, [f64; 4])], clicked: Option<isize>) -> Option<isize> {
+    clicked
+        .filter(|c| order.iter().any(|(h, _)| h == c))
+        .or_else(|| order.last().map(|(h, _)| *h))
+}
+
+/// The control that takes background keys inside the top-level window `top`.
+/// `candidates` are the window thread's focus, caret and active windows,
+/// each with its own top-level window (0 when Windows reports none). The
+/// first that sits inside `top` wins: a process can draw several windows on
+/// one thread, and the focus may be in another of them. Then the control
+/// the last click landed in (`clicked`, already known to be inside `top`),
+/// then `fallback` (the window itself).
+pub fn key_window(candidates: &[(isize, isize)], top: isize, clicked: Option<isize>, fallback: isize) -> isize {
+    candidates
+        .iter()
+        .find(|(h, root)| *h != 0 && *root == top)
+        .map(|(h, _)| *h)
+        .or(clicked)
+        .unwrap_or(fallback)
+}
+
+/// Whether the focus `candidates` (as for [`key_window`]) have settled
+/// after a click on `clicked` inside the top-level window `top`. The
+/// target's thread handles a posted click on its own time: until then it
+/// reports no focus, and while it activates its window the focus sits on
+/// the bare top-level window for a moment before the clicked control takes
+/// it. Keys sent to either are lost (seen on a real desktop: `click` then
+/// `type` at once typed nothing). Settled: the focus is on a window other
+/// than `top`, or the click landed on `top` itself, or there was no click.
+pub fn focus_settled(candidates: &[(isize, isize)], top: isize, clicked: Option<isize>) -> bool {
+    let focus = candidates.first().map_or(0, |(h, _)| *h);
+    match clicked {
+        Some(c) if c != top => focus != 0 && focus != top,
+        _ => true,
+    }
+}
+
+/// The target's top-level window under a point (global physical pixels):
+/// the topmost of its on-screen windows whose rect holds the point, passing
+/// over its click-through ones (`click_through`: WS_EX_TRANSPARENT, such as
+/// tooltips and edge glows). Other apps' windows are passed over too: in
+/// Background they may cover the target, while the frame shows the target's
+/// own windows uncovered.
+pub fn target_window_at(
+    windows: &[(isize, WindowInfo)],
+    binding: TargetBinding,
+    (x, y): (f64, f64),
+    click_through: &dyn Fn(isize) -> bool,
+) -> Option<isize> {
+    windows
+        .iter()
+        .filter(|(_, w)| w.owner == binding && w.on_screen)
+        .filter(|(_, w)| {
+            let [l, t, width, height] = w.rect;
+            x >= l && y >= t && x < l + width && y < t + height
+        })
+        .find(|(h, _)| !click_through(*h))
+        .map(|(h, _)| *h)
+}
+
+const WS_EX_TRANSPARENT: u32 = 0x20;
+const BS_TYPEMASK: u32 = 0xF;
+const BS_GROUPBOX: u32 = 7;
+
+/// A window a real click passes through to what lies below it: one with
+/// WS_EX_TRANSPARENT, or a group box (a BUTTON with BS_GROUPBOX, which
+/// answers HTTRANSPARENT and sits above the controls drawn inside it).
+/// `style` and `ex_style` are GWL_STYLE and GWL_EXSTYLE, `class` its class.
+pub fn click_through(class: &str, style: u32, ex_style: u32) -> bool {
+    ex_style & WS_EX_TRANSPARENT != 0 || (class.eq_ignore_ascii_case("Button") && style & BS_TYPEMASK == BS_GROUPBOX)
+}
+
+/// The child a real click reaches among a window's children under the
+/// point (topmost first, each with whether it is [`click_through`]): the
+/// first solid one, else the first click-through one (nothing below it).
+pub fn hit_child(children: &[(isize, bool)]) -> Option<isize> {
+    children
+        .iter()
+        .find(|(_, through)| !through)
+        .or(children.first())
+        .map(|(h, _)| *h)
+}
+
+/// When the chain WindowFromPoint gives (the top-level window first) ends on
+/// a click-through child (a group box), the parent to look again from with
+/// [`descend`], as a real click does. WindowFromPoint does not ask another
+/// process's windows WM_NCHITTEST, so it stops at a group box drawn above
+/// the radio buttons inside it (seen on a real desktop); a real click goes
+/// through to them. None when the deepest window is solid or top-level.
+pub fn look_through(chain: &[isize], click_through: &dyn Fn(isize) -> bool) -> Option<isize> {
+    match chain {
+        [.., parent, last] if click_through(*last) => Some(*parent),
+        _ => None,
+    }
+}
+
+/// How deep [`descend`] goes at most (Windows nests far less).
+pub const MAX_DEPTH: usize = 32;
+
+/// From a top-level window down to the deepest child under the point.
+/// `children_at` answers a window's direct children under the point,
+/// topmost first (visible and enabled ones only), each with whether it is
+/// click-through; [`hit_child`] picks one at each level. Returns the chain,
+/// the window first.
+pub fn descend(top: isize, children_at: &dyn Fn(isize) -> Vec<(isize, bool)>) -> Vec<isize> {
+    let mut chain = vec![top];
+    while chain.len() < MAX_DEPTH {
+        let here = chain[chain.len() - 1];
+        match hit_child(&children_at(here)) {
+            Some(next) if next != 0 && next != here => chain.push(next),
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// Where a point lands, from the chain of windows down to it (the
+/// top-level window first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The target's own window: messages go there.
+    Window(isize),
+    /// The deepest window is another process's, drawn inside the target
+    /// (WebView2, an embedded viewer): posting to the target's window
+    /// around it would do nothing, so nothing is posted.
+    Foreign,
+    /// No window of the chain is the target's.
+    Off,
+}
+
+/// The window a message goes to: the deepest of `chain` when it belongs to
+/// the target, never another process's window and never its parent.
+pub fn hit_window(chain: &[isize], owned: &dyn Fn(isize) -> bool) -> Hit {
+    match chain.last() {
+        Some(&h) if owned(h) => Hit::Window(h),
+        _ if chain.iter().any(|h| owned(*h)) => Hit::Foreign,
+        _ => Hit::Off,
+    }
+}
+
+/// The target's minimized window to show again for Background: none while
+/// one of its windows is on screen; else its topmost minimized window that
+/// is visible and not cloaked (on this virtual desktop).
+pub fn window_to_restore(
+    raws: &[RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<isize> {
+    let mine = |w: &&RawWindow| {
+        let (pid, _) = owner(w);
+        pid == binding.pid && start_time(pid) == Some(binding.start_time)
+    };
+    if raws.iter().filter(|w| w.on_screen()).any(|w| mine(&w)) {
+        return None;
+    }
+    raws.iter()
+        .filter(|w| w.visible && w.iconic && !w.cloaked)
+        .find(mine)
+        .map(|w| w.hwnd)
 }
 
 /// `--private NAME`: the executable's file stem, case-insensitive
@@ -145,19 +305,40 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
-/// of a pid (QueryFullProcessImageNameW).
+/// on-screen window whose executable matches, else of its topmost minimized
+/// window (Background shows it again, see [`window_to_restore`]). A window
+/// only on another virtual desktop is not taken, and the error says so.
+/// `start_time` answers a pid's start time (a process whose start time
+/// cannot be read never binds); `image` its image path
+/// (QueryFullProcessImageNameW).
 pub fn find_target(
-    windows: &[(isize, WindowInfo)],
+    raws: &[RawWindow],
     name: &str,
+    start_time: &dyn Fn(u32) -> Option<u64>,
     image: &dyn Fn(u32) -> Option<String>,
 ) -> Result<TargetBinding, String> {
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| format!("no visible window of an app named {name:?}; start it first"))
+    let named = |w: &&RawWindow| image(owner(w).0).is_some_and(|p| exe_matches(&p, name));
+    let bind = |w: &RawWindow| {
+        let (pid, _) = owner(w);
+        start_time(pid).map(|start_time| TargetBinding { pid, start_time })
+    };
+    let on_screen = raws.iter().filter(|w| w.on_screen()).filter(named).find_map(bind);
+    let minimized = || {
+        raws.iter()
+            .filter(|w| w.visible && w.iconic && !w.cloaked)
+            .filter(named)
+            .find_map(bind)
+    };
+    if let Some(t) = on_screen.or_else(minimized) {
+        return Ok(t);
+    }
+    if raws.iter().filter(|w| w.visible && w.cloaked).any(|w| named(&w)) {
+        return Err(format!(
+            "the window of {name:?} is on another virtual desktop (or Windows has hidden it); \
+             switch to that desktop or move the window to this one, then choose it again"
+        ));
+    }
+    Err(format!("no open window of an app named {name:?}; start it first"))
 }
 
 #[cfg(test)]
@@ -307,15 +488,170 @@ mod tests {
     }
 
     #[test]
-    fn keys_go_to_the_focus_then_caret_then_active_window() {
-        assert_eq!(first_window(&[7, 8, 9], 1), 7);
+    fn keys_go_to_the_focus_then_caret_then_active_window_of_one_window() {
+        // (window, its top-level window) for focus, caret, active.
+        assert_eq!(key_window(&[(7, 1), (8, 1), (9, 1)], 1, None, 1), 7);
         assert_eq!(
-            first_window(&[0, 8, 9], 1),
+            key_window(&[(0, 0), (8, 1), (9, 1)], 1, None, 1),
             8,
             "no focus (app in the background): the caret's window"
         );
-        assert_eq!(first_window(&[0, 0, 9], 1), 9);
-        assert_eq!(first_window(&[0, 0, 0], 1), 1, "the topmost window last");
+        assert_eq!(key_window(&[(0, 0), (0, 0), (9, 1)], 1, None, 1), 9);
+        assert_eq!(
+            key_window(&[(0, 0), (0, 0), (0, 0)], 1, None, 1),
+            1,
+            "the window itself last"
+        );
+        // One process, one thread, two windows: the focus is in the other
+        // document. Keys stay in the window the brain is looking at.
+        assert_eq!(
+            key_window(&[(7, 2), (8, 2), (2, 2)], 1, Some(5), 1),
+            5,
+            "the control the last click landed in"
+        );
+        assert_eq!(key_window(&[(7, 2), (0, 0), (2, 2)], 1, None, 1), 1);
+    }
+
+    #[test]
+    fn keys_wait_for_the_focus_to_leave_the_bare_window_after_a_click() {
+        // A click on control 5 of window 1, not handled yet: no focus.
+        assert!(!focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, Some(5)));
+        // Activating: the focus is on the window itself for a moment.
+        assert!(!focus_settled(&[(1, 1), (0, 0), (1, 1)], 1, Some(5)));
+        // The control (or any other one) took it.
+        assert!(focus_settled(&[(5, 1), (5, 1), (1, 1)], 1, Some(5)));
+        assert!(focus_settled(&[(6, 1), (0, 0), (1, 1)], 1, Some(5)));
+        // A click on the bare window, or no click: nothing to wait for.
+        assert!(focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, Some(1)));
+        assert!(focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, None));
+        assert!(focus_settled(&[], 1, None));
+    }
+
+    #[test]
+    fn keys_follow_the_window_of_the_last_click_else_the_topmost() {
+        let order = vec![(4, [0.0, 0.0, 10.0, 10.0]), (1, [20.0, 0.0, 10.0, 10.0])];
+        assert_eq!(key_top(&order, None), Some(1), "the topmost (painted last)");
+        assert_eq!(key_top(&order, Some(4)), Some(4), "the window the last click landed in");
+        assert_eq!(key_top(&order, Some(9)), Some(1), "that window is gone or minimized");
+        assert_eq!(key_top(&[], Some(4)), None);
+    }
+
+    #[test]
+    fn a_point_hits_the_target_window_even_when_another_app_covers_it() {
+        let me = TargetBinding { pid: 10, start_time: 1 };
+        let other = TargetBinding { pid: 11, start_time: 1 };
+        let reused = TargetBinding { pid: 10, start_time: 2 };
+        let w = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
+        // Topmost first: the user's own app on top of everything.
+        let list = vec![
+            (9, w(other, [0.0, 0.0, 1000.0, 1000.0], true)),
+            (8, w(reused, [0.0, 0.0, 1000.0, 1000.0], true)),
+            (7, w(me, [0.0, 0.0, 1000.0, 1000.0], false)),
+            (4, w(me, [100.0, 100.0, 200.0, 100.0], true)),
+            (1, w(me, [0.0, 0.0, 400.0, 300.0], true)),
+        ];
+        let solid = |_: isize| false;
+        assert_eq!(
+            target_window_at(&list, me, (150.0, 150.0), &solid),
+            Some(4),
+            "the upper of its two windows"
+        );
+        assert_eq!(target_window_at(&list, me, (50.0, 50.0), &solid), Some(1));
+        assert_eq!(target_window_at(&list, me, (399.5, 299.5), &solid), Some(1));
+        assert_eq!(
+            target_window_at(&list, me, (400.0, 50.0), &solid),
+            None,
+            "the right edge is outside"
+        );
+        assert_eq!(
+            target_window_at(&list, me, (900.0, 900.0), &solid),
+            None,
+            "outside every target window"
+        );
+        assert_eq!(target_window_at(&list, other, (900.0, 900.0), &solid), Some(9));
+    }
+
+    #[test]
+    fn a_click_through_top_level_window_of_the_target_is_passed_over() {
+        let me = TargetBinding { pid: 10, start_time: 1 };
+        let w = |rect| WindowInfo {
+            owner: me,
+            rect,
+            on_screen: true,
+        };
+        // Topmost first: the target's tooltip (WS_EX_TRANSPARENT) over its window.
+        let list = vec![(5, w([100.0, 100.0, 50.0, 20.0])), (1, w([0.0, 0.0, 400.0, 300.0]))];
+        assert_eq!(
+            target_window_at(&list, me, (110.0, 110.0), &|h| h == 5),
+            Some(1),
+            "the window under the tooltip"
+        );
+        assert_eq!(target_window_at(&list, me, (110.0, 110.0), &|_| false), Some(5));
+        assert!(click_through("tooltips_class32", 0, 0x20), "WS_EX_TRANSPARENT");
+        assert!(!click_through("Notepad", 0x10CF_0000, 0x100));
+    }
+
+    #[test]
+    fn a_click_in_a_group_box_reaches_the_radio_button_inside_it() {
+        const BS_GROUPBOX: u32 = 7;
+        const BS_AUTORADIOBUTTON: u32 = 9;
+        assert!(click_through("Button", 0x5000_0000 | BS_GROUPBOX, 0));
+        assert!(click_through("BUTTON", BS_GROUPBOX, 0), "any case");
+        assert!(!click_through("Button", 0x5000_0000 | BS_AUTORADIOBUTTON, 0));
+        assert!(!click_through("Static", BS_GROUPBOX, 0), "only a button's style bits");
+        // The dialog's children under the point, topmost first: the group
+        // box (created later, so above), then the radio button inside it.
+        assert_eq!(hit_child(&[(20, true), (21, false)]), Some(21));
+        assert_eq!(hit_child(&[(20, true)]), Some(20), "nothing under it: the group box");
+        assert_eq!(hit_child(&[]), None);
+        let children = |h: isize| match h {
+            1 => vec![(20, true), (21, false)],
+            _ => vec![],
+        };
+        assert_eq!(descend(1, &children), vec![1, 21]);
+        // WindowFromPoint stopped at the group box: look again from the dialog.
+        let through = |h: isize| h == 20;
+        assert_eq!(look_through(&[1, 20], &through), Some(1));
+        assert_eq!(look_through(&[1, 21], &through), None, "a solid control");
+        assert_eq!(look_through(&[20], &through), None, "a top-level window");
+        assert_eq!(look_through(&[], &through), None);
+    }
+
+    #[test]
+    fn the_point_goes_to_the_deepest_child_of_the_target() {
+        // Notepad: the window, NotepadTextBox, then RichEditD2DPT (the only
+        // one that takes a posted click).
+        let tree = |h: isize| match h {
+            1 => vec![(2, false)],
+            2 => vec![(3, false)],
+            _ => vec![],
+        };
+        assert_eq!(descend(1, &tree), vec![1, 2, 3]);
+        assert_eq!(descend(1, &|_| vec![]), vec![1], "no child there: the window itself");
+        assert_eq!(
+            descend(1, &|h| vec![(if h == 1 { 2 } else { 1 }, false)]).len(),
+            MAX_DEPTH,
+            "a loop ends"
+        );
+        let mine = |h: isize| h != 3 && h != 6;
+        assert_eq!(
+            hit_window(&[1, 2, 3], &mine),
+            Hit::Foreign,
+            "another process draws there (WebView2): never its parent"
+        );
+        assert_eq!(hit_window(&[1, 2, 5], &mine), Hit::Window(5));
+        // A Store frame: the frame host's frame, the app's CoreWindow.
+        assert_eq!(hit_window(&[6, 5], &mine), Hit::Window(5));
+        assert_eq!(
+            hit_window(&[6, 3], &mine),
+            Hit::Off,
+            "the frame's title bar is not the app's"
+        );
+        assert_eq!(hit_window(&[], &mine), Hit::Off);
+    }
+
+    fn named(hwnd: isize, pid: u32) -> RawWindow {
+        raw(hwnd, pid, [0, 0, 100, 100])
     }
 
     #[test]
@@ -324,14 +660,10 @@ mod tests {
         assert!(exe_matches(r"C:\x\skynet-fixture.exe", "skynet-fixture.exe"));
         assert!(!exe_matches(r"C:\x\notepad++.exe", "notepad"));
         assert!(!exe_matches(r"C:\x\a.exe", ""));
-        let a = TargetBinding { pid: 1, start_time: 5 };
-        let b = TargetBinding { pid: 2, start_time: 6 };
-        let w = |owner, on_screen| WindowInfo {
-            owner,
-            rect: [0.0, 0.0, 1.0, 1.0],
-            on_screen,
-        };
-        let list = vec![(1, w(a, false)), (2, w(b, true)), (3, w(a, true))];
+        let a = TargetBinding { pid: 1, start_time: 1 };
+        let mut off = named(1, 1);
+        off.visible = false;
+        let raws = vec![off, named(2, 2), named(3, 1)];
         let image = |pid: u32| {
             Some(if pid == 1 {
                 r"C:\a\notepad.exe".to_string()
@@ -339,7 +671,39 @@ mod tests {
                 r"C:\b\calc.exe".to_string()
             })
         };
-        assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
-        assert!(find_target(&list, "word", &image).is_err());
+        let start = |pid: u32| Some(pid as u64);
+        assert_eq!(find_target(&raws, "notepad", &start, &image).unwrap(), a);
+        assert!(find_target(&raws, "word", &start, &image).is_err());
+        assert!(
+            find_target(&raws, "notepad", &|_| None, &image).is_err(),
+            "a process whose start time cannot be read never binds"
+        );
+    }
+
+    #[test]
+    fn a_minimized_app_is_a_target_and_is_restored_without_focus() {
+        let notepad = TargetBinding { pid: 1, start_time: 1 };
+        let image = |pid: u32| Some(if pid == 1 { "notepad.exe" } else { "calc.exe" }.to_string());
+        let start = |pid: u32| Some(pid as u64);
+        let mut minimized = named(3, 1);
+        minimized.iconic = true;
+        let raws = vec![named(2, 2), minimized.clone()];
+        assert_eq!(find_target(&raws, "notepad", &start, &image).unwrap(), notepad);
+        assert_eq!(window_to_restore(&raws, notepad, &start), Some(3));
+        // One of its windows is on screen already: nothing is restored.
+        let raws = vec![named(2, 2), minimized, named(4, 1)];
+        assert_eq!(window_to_restore(&raws, notepad, &start), None);
+        assert_eq!(window_to_restore(&raws, notepad, &|_| Some(9)), None, "pid reused");
+    }
+
+    #[test]
+    fn a_window_on_another_desktop_says_so() {
+        let image = |_: u32| Some("notepad.exe".to_string());
+        let mut away = named(3, 1);
+        away.cloaked = true;
+        let e = find_target(&[away], "notepad", &|pid| Some(pid as u64), &image).unwrap_err();
+        assert!(e.contains("another virtual desktop"), "{e}");
+        let e = find_target(&[], "notepad", &|pid| Some(pid as u64), &image).unwrap_err();
+        assert!(e.contains("start it first"), "{e}");
     }
 }

@@ -421,10 +421,20 @@ slint::slint! {
         in property <string> label;
         // The user picked row `i` (a click or an arrow key).
         callback changed(int);
+        // A click on the row already chosen counts as a pick too (Background:
+        // choosing the same app again binds it again).
+        in property <bool> repick;
         function pick(i: int) {
             if (i >= 0 && i < root.items.length && i != root.current) {
                 root.current = i;
                 root.changed(i);
+            }
+        }
+        function click(i: int) {
+            if (root.repick && i >= 0 && i < root.items.length && i == root.current) {
+                root.changed(i);
+            } else {
+                root.pick(i);
             }
         }
         height: 38px;
@@ -509,7 +519,7 @@ slint::slint! {
                         background: row.pressed ? Theme.pressed : row.has-hover ? Theme.hover : i == root.current ? Theme.canopy-soft : transparent;
                         row := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.pick(i); }
+                            clicked => { root.click(i); }
                         }
                         Text {
                             x: 10px;
@@ -917,6 +927,7 @@ slint::slint! {
                     Picker {
                         horizontal-stretch: 1;
                         label: "Background app";
+                        repick: true;
                         items: root.target-apps;
                         current <=> root.target-index;
                         changed(i) => { root.app-changed(i > 0 ? root.target-apps[i] : ""); }
