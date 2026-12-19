@@ -67,6 +67,9 @@ impl Target {
 const FRAME_EVERY: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
+    /// Resolve the new session in queue order, before input for the new
+    /// mode. None means Background is waiting for a window.
+    Prepare(Box<dyn FnOnce() -> Result<Option<Target>, String> + Send>),
     Connect(Target),
     Ask(String),
     /// History's "Replay in Dry-run": this request again in a dry-run
@@ -222,6 +225,36 @@ pub fn run<T: Transport>(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // Mode changes must retire the previous connection, including a
+        // pending replay or retry, before a new Live request can reach it.
+        let cmd = match cmd {
+            Some(Cmd::Prepare(prepare)) => {
+                pill.dismiss();
+                if live.end() {
+                    if let Some(c) = client.as_mut() {
+                        let _ = c.live_stop();
+                    }
+                    notify(Event::Live { on: false, error: None });
+                }
+                drop(client.take());
+                (target, restore, restore_at, retry_at) = (None, None, None, None);
+                (busy, lines, reported) = (false, BTreeMap::new(), 0);
+                tasks.clear();
+                match prepare() {
+                    Ok(Some(t)) => Some(Cmd::Connect(t)),
+                    result => {
+                        notify(Event::Tasks(vec![]));
+                        if let Err(e) = result {
+                            notify(Event::Disconnected(e));
+                        } else {
+                            notify(Event::Label("Choose app".into()));
+                        }
+                        continue;
+                    }
+                }
+            }
+            other => other,
+        };
         // More microphone audio is probably queued: take it before waiting.
         let audio = matches!(cmd, Some(Cmd::Audio(_)));
         // Asked, talked or Live during a replay: that is for the user's own
@@ -235,6 +268,7 @@ pub fn run<T: Transport>(
             target = Some(user);
         }
         match cmd {
+            Some(Cmd::Prepare(_)) => unreachable!("resolved before dispatch"),
             Some(Cmd::Quit) => {
                 if live.end()
                     && let Some(c) = client.as_mut()
@@ -993,6 +1027,53 @@ mod tests {
 
     fn lives(seen: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
         seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Live { .. })).cloned().collect()
+    }
+
+    #[test]
+    fn choosing_background_retires_dry_run_before_live() {
+        let (tx, seen, mut dry, session) = connected();
+        tx.send(Cmd::Prepare(Box::new(|| Ok(None)))).unwrap();
+        tx.send(Cmd::Live { on: true, speak: true }).unwrap();
+        assert!(told(&seen, &Event::Label("Choose app".into())));
+        assert!(told(&seen, &Event::Live { on: false, error: Some(offline_note(false)) }));
+        assert!(matches!(
+            dry.recv(Duration::from_millis(500)),
+            Ok(Some(skynet_client_core::transport::Incoming::Closed))
+        ));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn background_live_uses_the_bound_window_even_when_queued_immediately() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let session = std::thread::spawn(move || {
+            run(rx, Arc::new(|_| {}), Pill::default(), move |t| {
+                assert_eq!(t.mode, Mode::Background);
+                let binding = Some(TargetBinding { pid: 42, start_time: 1 });
+                Ok(Parts {
+                    transport: transport.take().ok_or("unexpected reconnect")?,
+                    backends: fakes::backends(binding).0,
+                    monitor: None, binding, overlay: None, clipboard: None,
+                })
+            })
+        });
+        let s = crate::Settings { mode: "background".into(), app: "Notepad".into(), ..Default::default() };
+        tx.send(Cmd::Prepare(Box::new(move || Ok(Some(Target::for_settings(&s, "mem".into())))))).unwrap();
+        tx.send(Cmd::Live { on: true, speak: true }).unwrap();
+        let create = recv(&mut brain, "session.create");
+        assert_eq!(create["data"]["mode"], "background");
+        assert_eq!(create["data"]["target_app"], "Notepad");
+        assert_ne!(create["data"]["input_backend"], "dry-run");
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        recv(&mut brain, "live.start");
+        tx.send(Cmd::Prepare(Box::new(|| Ok(None)))).unwrap();
+        recv(&mut brain, "live.stop");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 
     #[test]

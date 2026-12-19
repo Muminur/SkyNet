@@ -171,8 +171,8 @@ impl Settings {
         MODES.iter().position(|m| *m == self.mode).unwrap_or(0)
     }
 
-    /// Only a visible executable can become a Background target. Keep the
-    /// session in Dry-run while choosing a replacement, even after restart.
+    /// A missing window clears only the target. Background waits for a
+    /// replacement instead of silently changing the user's execution mode.
     pub fn validate_target(&mut self, visible: impl FnOnce(&str) -> bool) -> bool {
         let name = self.app.trim();
         if !name.is_empty() && !name.contains(['/', '\\', ':']) && visible(name) {
@@ -180,16 +180,13 @@ impl Settings {
             return true;
         }
         self.app.clear();
-        if self.mode == "background" {
-            self.mode = "dry-run".into();
-        }
         false
     }
 
     /// Why the current mode cannot start, if it cannot.
     pub fn mode_problem(&self) -> Option<String> {
         (self.mode == "background" && self.app.trim().is_empty())
-            .then(|| "Background acts in one app: pick the app first.".to_string())
+            .then(|| "Choose an open app before starting Live or sending a Background command.".to_string())
     }
 }
 
@@ -205,7 +202,8 @@ mod tests {
             s.app = name.into();
             assert!(!s.validate_target(|n| n.ends_with("Notepad")));
             assert!(s.app.is_empty());
-            assert_eq!(s.mode, "dry-run");
+            assert_eq!(s.mode, "background");
+            assert!(s.mode_problem().is_some());
         }
         s.mode = "background".into();
         s.app = " Notepad ".into();
@@ -213,7 +211,7 @@ mod tests {
         assert_eq!(s.app, "Notepad");
         assert_eq!(s.mode, "background");
         assert!(!s.validate_target(|_| false));
-        assert_eq!(s.mode, "dry-run");
+        assert_eq!(s.mode, "background");
         assert!(s.app.is_empty());
     }
 

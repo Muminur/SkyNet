@@ -924,7 +924,7 @@ slint::slint! {
                     Button { text: "Refresh"; clicked => { root.refresh-targets(); } }
                 }
                 if root.mode-index == 1: Hint {
-                    text: root.picking-app ? "Choose an open app to start Background. Dry-run stays on until then."
+                    text: root.picking-app ? "Choose an open app for Background commands and Live."
                         : "Background targets " + root.app-name + ". Your pointer stays put.";
                 }
                 Toggle {

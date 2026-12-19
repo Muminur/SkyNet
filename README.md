@@ -77,8 +77,9 @@
 
 - Type commands in **Ask SkyNet**. For **Background**, first open the target
   app, then pick it from **Choose an open app** under the Background tab.
-  Click **Refresh** if you just opened it. Dry-run stays active until you choose.
-  If SkyNet cannot find a visible window, it clears the target and uses **Dry-run**.
+  Click **Refresh** if you just opened it. Background waits for a visible target
+  before accepting commands or starting Live. If the saved window is unavailable
+  at startup, SkyNet clears the target and stays in Background.
 - To use **Gemini Live** with local push-to-talk, open **Settings > Voice**,
   select Gemini Live, save your Gemini key, and enable **Allow Gemini Live
   with local push-to-talk**. Save settings, then turn **Live** on in the main

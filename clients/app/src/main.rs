@@ -974,12 +974,11 @@ mod app {
     }
 
     /// The brain for the current settings and keys, then a session on it.
-    fn reconnect(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings, cmds: &Sender<Cmd>) -> Result<(), String> {
+    fn prepare_target(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings) -> Result<Target, String> {
         let env = skynet_app::brain_env(s, keys.as_ref())?;
         let cfg = BrainConfig { exe: brain_exe(), env, log: paths::logs_dir().join("brain.log") };
         let port = sup.lock().unwrap_or_else(|e| e.into_inner()).ensure(&cfg)?;
-        let target = Target::for_settings(s, format!("ws://127.0.0.1:{port}/v1/session"));
-        cmds.send(Cmd::Connect(target)).map_err(|_| "the session has ended".to_string())
+        Ok(Target::for_settings(s, format!("ws://127.0.0.1:{port}/v1/session")))
     }
 
     /// Real connections: WebSocket to the brain, the Windows backends, the
@@ -988,6 +987,9 @@ mod app {
         use skynet_windows::win;
         win::init()?;
         let binding = t.app.as_deref().map(win::find_target).transpose()?;
+        if t.mode == skynet_client_core::protocol::Mode::Background && binding.is_none() {
+            return Err("Choose an open app for Background.".into());
+        }
         let backends = win::backends(binding, t.mode == skynet_client_core::protocol::Mode::Background)?;
         let monitor = win::monitor::Monitor::start()?;
         let transport = skynet_client_core::transport::WsTransport::connect(&t.url, Duration::from_secs(5))?;
@@ -1299,29 +1301,28 @@ mod app {
             settings_win.on_open_memory(move || p.show_memory());
         }
 
-        // Start (or restart) the brain off the UI thread: it can take seconds.
+        // The session worker prepares the connection before processing
+        // subsequent input. A slower, earlier mode can never win a race.
         let start = {
             let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), popover.as_weak());
-            let live_switch = live_switch.clone();
+            let (live_switch, streaming) = (live_switch.clone(), streaming.clone());
             Rc::new(move |s: Settings| {
-                lock(&live_switch).restarting();
-                let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), weak.clone());
-                if let Some(problem) = s.mode_problem()
-                    && let Some(p) = weak.upgrade()
-                {
-                    p.set_message(problem.into());
+                if s.mode_problem().is_some() {
+                    lock(&live_switch).flip(false);
+                    if let Some(l) = lock(&streaming).take() {
+                        l.cancel();
+                    }
+                    if let Some(p) = weak.upgrade() {
+                        p.set_live(false);
+                        p.set_message("".into());
+                        p.set_status("Choose app".into());
+                    }
+                    let _ = cmds.send(Cmd::Prepare(Box::new(|| Ok(None))));
                     return;
                 }
-                std::thread::spawn(move || {
-                    if let Err(e) = reconnect(&sup, &keys, &s, &cmds) {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(p) = weak.upgrade() {
-                                p.set_status("Offline".into());
-                                p.set_message(e.into());
-                            }
-                        });
-                    }
-                });
+                lock(&live_switch).restarting();
+                let (sup, keys) = (sup.clone(), keys.clone());
+                let _ = cmds.send(Cmd::Prepare(Box::new(move || prepare_target(&sup, &keys, &s).map(Some))));
             })
         };
 
@@ -1333,6 +1334,12 @@ mod app {
                 }
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow();
+                if let Some(why) = s.mode_problem() {
+                    if let Some(p) = pw.upgrade() {
+                        p.set_message(why.into());
+                    }
+                    return;
+                }
                 if s.mode == "background" {
                     let running: Vec<String> = skynet_windows::win::desktop::running_apps()
                         .into_iter()
@@ -1469,6 +1476,14 @@ mod app {
                 (cmds.clone(), live_switch.clone(), streaming.clone(), settings.clone(), popover.as_weak());
             let (talking, transcript, keys) = (talking.clone(), transcript.clone(), keys.clone());
             popover.on_live_toggled(move |on| {
+                if on && let Some(why) = settings.borrow().mode_problem() {
+                    lock(&live_switch).flip(false);
+                    if let Some(p) = pw.upgrade() {
+                        p.set_live(false);
+                        p.set_message(why.into());
+                    }
+                    return;
+                }
                 if !lock(&live_switch).flip(on) {
                     return;
                 }
@@ -1830,7 +1845,9 @@ mod app {
                                 continue; // Live already listens
                             }
                             // Voice off: nothing could turn the words into a request.
-                            if let Some(why) = voice::talk_blocked(&settings.borrow().stt) {
+                            let blocked = settings.borrow().mode_problem()
+                                .or_else(|| voice::talk_blocked(&settings.borrow().stt).map(str::to_owned));
+                            if let Some(why) = blocked {
                                 if let Some(p) = pw.upgrade() {
                                     p.set_message(why.into());
                                     if system::on_screen(POPOVER_TITLE) != Some(true) {
@@ -2155,7 +2172,8 @@ mod app {
                     dry.mode = "dry-run".into();
                     let (sup, keys, cmds) = (sup.clone(), keys.clone(), cmds.clone());
                     std::thread::spawn(move || {
-                        let sent = reconnect(&sup, &keys, &dry, &cmds).and_then(|_| {
+                        let sent = prepare_target(&sup, &keys, &dry).and_then(|t| {
+                            cmds.send(Cmd::Connect(t)).map_err(|_| "the session has ended".to_string())?;
                             let ask = Cmd::Ask(onboarding::TRY_TEXT.into());
                             cmds.send(ask).map_err(|_| "the session has ended".to_string())
                         });
