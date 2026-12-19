@@ -159,7 +159,14 @@ impl Switch {
                 self.resume = false; // a stop means off, restart or not
                 std::mem::take(&mut self.on)
             }
-            Event::Live { on: false, .. } | Event::Disconnected(_) => std::mem::take(&mut self.on),
+            // A restart that ended without a session (or with Live refused)
+            // forgets the resume: Live never switches itself on at some later
+            // connect the person did not ask it for.
+            Event::Disconnected(_) | Event::TargetMissing { .. } | Event::Live { on: false, error: Some(_) } => {
+                self.resume = false;
+                std::mem::take(&mut self.on)
+            }
+            Event::Live { on: false, .. } => std::mem::take(&mut self.on),
             _ => false,
         }
     }
@@ -355,6 +362,34 @@ mod tests {
         s.restarting();
         s.on_event(&Event::Stopped);
         assert!(!s.resumes(&connected), "Stop during the restart wins");
+    }
+
+    /// Privacy: Live streams the microphone and the screen. A restart that
+    /// failed must not leave it armed for some later, unrelated session.
+    #[test]
+    fn a_failed_restart_never_turns_live_on_later() {
+        let connected = Event::Connected { brain: "skynet/0.2".into() };
+        let ends = [
+            Event::Disconnected("cannot reach the brain".into()),
+            Event::Live { on: false, error: Some("not connected".into()) },
+            Event::TargetMissing { app: "Notepad".into(), why: "it was closed".into() },
+        ];
+        for end in ends {
+            let mut s = Switch::default();
+            s.flip(true);
+            s.restarting();
+            s.on_event(&Event::Live { on: false, error: None }); // the old session ends it
+            s.on_event(&end);
+            assert!(!s.resumes(&connected), "after {end:?}: a later connect leaves Live off");
+            assert!(!s.on());
+        }
+        // A restart that worked still brings it back.
+        let mut s = Switch::default();
+        s.flip(true);
+        s.restarting();
+        s.on_event(&Event::Live { on: false, error: None });
+        s.on_event(&Event::Tasks(vec![]));
+        assert!(s.resumes(&connected));
     }
 
     #[test]

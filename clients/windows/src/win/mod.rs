@@ -17,6 +17,9 @@ use skynet_client_core::backend::Backends;
 use skynet_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BOTTOM, IsIconic, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+};
 
 use crate::winlist;
 
@@ -35,15 +38,56 @@ pub fn init() -> Result<(), String> {
     Ok(())
 }
 
-/// The app instance for `--private NAME`: the process of the topmost visible
-/// window whose executable is NAME.exe.
+/// The app instance for `--private NAME`: the process of the topmost
+/// on-screen window whose executable is NAME.exe, else of its minimized
+/// window (see [`restore_target`]).
 pub fn find_target(name: &str) -> Result<TargetBinding, String> {
-    winlist::find_target(&probe::windows(), name, &probe::image_path)
+    winlist::find_target(
+        &probe::raw_windows(),
+        name,
+        &probe::memo_start_time(),
+        &probe::image_path,
+    )
+}
+
+/// Background: when none of the target's windows is on screen, shows its
+/// minimized window again so it can be captured and clicked, never
+/// activated: ShowWindow(SW_SHOWNOACTIVATE), as `open` does in Background,
+/// then SetWindowPos(HWND_BOTTOM, SWP_NOACTIVATE) so it sits behind the
+/// user's windows instead of on top of them (just above the desktop). A
+/// window maximized before it was minimized comes back maximized
+/// (SW_SHOWNOACTIVATE follows WPF_RESTORETOMAXIMIZED), still not activated.
+/// True when a window was restored. [`backends`] calls it in Background; a
+/// caller that binds without it can call it itself.
+pub fn restore_target(target: TargetBinding) -> bool {
+    let Some(h) = winlist::window_to_restore(&probe::raw_windows(), target, &probe::memo_start_time()) else {
+        return false;
+    };
+    let h = probe::hwnd(h);
+    // SAFETY: a window of the target, just checked; ShowWindow and
+    // SetWindowPos only show it and change its place in the z-order.
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        !IsIconic(h).as_bool()
+    }
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the
-/// bound instance in Private mode; None for full screen.
+/// bound instance in Private mode; None for full screen. In Background a
+/// minimized target is shown again first ([`restore_target`]).
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    if background && let Some(t) = target {
+        restore_target(t);
+    }
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),

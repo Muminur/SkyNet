@@ -334,6 +334,58 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
 }
 
 #[test]
+fn an_exited_target_is_gone_and_a_hidden_one_is_not() {
+    let start = |windows: bool| {
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, h) = fakes::backends(Some(APP));
+        if !windows {
+            backends.capture = Box::new(fakes::FakeCapture {
+                owner: Some(APP),
+                ..Default::default()
+            });
+        }
+        let mut cfg = ClientConfig::new("skynet-test/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        (c, brain, h)
+    };
+    // Minimized or on another desktop: no window to capture, the same process.
+    let (mut c, _brain, h) = start(false);
+    assert!(!c.capture_once().unwrap());
+    assert!(!c.target_gone(), "{:?}", c.log);
+    // It exits and its windows go with it: no frame is planned, so the
+    // guard never sees one, and the app is gone all the same.
+    h.alive.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    assert!(c.target_gone(), "{:?}", c.log);
+    assert_eq!(*h.grabs.borrow(), 0, "nothing was captured");
+
+    // It exits while a window of it is still listed: the guard latches.
+    let (mut c, _brain, h) = start(true);
+    assert!(c.capture_once().unwrap());
+    assert!(!c.target_gone());
+    h.alive.borrow_mut().insert(APP.pid, 999); // its pid reused by another process
+    assert!(!c.capture_once().unwrap());
+    assert!(c.target_gone(), "{:?}", c.log);
+    h.alive.borrow_mut().insert(APP.pid, APP.start_time);
+    assert!(!c.capture_once().unwrap(), "still latched");
+    assert!(c.target_gone(), "the latch is not undone");
+
+    // Full screen has no target to lose.
+    let (mut c, _brain, _h) = session(Mode::DryRun, false);
+    c.capture_once().unwrap();
+    assert!(!c.target_gone());
+}
+
+#[test]
 fn escape_twice_nacks_and_stops_every_later_command() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();

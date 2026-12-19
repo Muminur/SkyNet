@@ -1,0 +1,538 @@
+//! Background mode on Windows, end to end over the wire: what the model is
+//! told, what happens when the client refuses a line (the Windows Background
+//! executor refuses shortcuts with modifiers, points outside the app and
+//! elements that take no text), instant commands that press a modifier, and
+//! typing that changes nothing on screen. The model is a local mock
+//! (`ollama:`) and the client is a scripted socket; every URL is loopback.
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use common::{Mock, Reply, serve, sse};
+use serde_json::{Value, json};
+use skynet_brain::Config;
+use skynet_brain::session::{Hub, Session};
+use tungstenite::{Message, WebSocket};
+
+const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
+/// The model's step_done: under the 0.8 that ends a task without another turn,
+/// over the 0.5 that accepts its `done`.
+const ANSWERS: &str = r#"{"needs_replan": 0.1, "step_done": 0.6}"#;
+
+struct Brain {
+    child: Child,
+    port: String,
+    home: PathBuf,
+}
+
+impl Drop for Brain {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn home() -> PathBuf {
+    // A counter, not the clock: parallel tests can read the same instant.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let d = std::env::temp_dir().join(format!("skynet-bgwin-{}-{t}-{n}", std::process::id()));
+    std::fs::create_dir_all(d.join(".skynet")).unwrap();
+    d
+}
+
+fn brain(m: &Mock) -> Brain {
+    let home = home();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
+    cmd.args(["--port", "0", "--print-port", "--provider", "ollama:test", "--decider", "fake"]);
+    cmd.env("USERPROFILE", &home).env("HOME", &home).env_remove("SKYNET_DATA_DIR");
+    cmd.env("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base));
+    cmd.env("SKYNET_FAKE_ANSWERS", ANSWERS).env("SKYNET_DRIVE_ALLOWED", "1");
+    // The screen is given half a second to react, not a second and a half.
+    cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", "0.5");
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
+    Brain { child, port, home }
+}
+
+/// The client: a socket that answers every line `ok`, except the ones it is
+/// told to refuse, the way the Windows executor does.
+struct Raw {
+    ws: WebSocket<TcpStream>,
+    seq: u32,
+    /// Every brain event so far, in order.
+    seen: Vec<Value>,
+    /// A line that starts with the first is answered with the second as its error.
+    refuse: Vec<(&'static str, &'static str)>,
+    /// After a `type` line ran, send this frame (captured after it).
+    after_type: Option<Frame>,
+}
+
+#[derive(Clone, Copy)]
+enum Frame {
+    /// The same picture again, as the client's heartbeat sends it.
+    Same,
+    /// A different picture, as when the typed text appeared.
+    Other,
+}
+
+impl Raw {
+    fn connect(b: &Brain) -> Raw {
+        let stream = TcpStream::connect(format!("127.0.0.1:{}", b.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
+        let ws = tungstenite::client::client(url, stream).unwrap().0;
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None }
+    }
+
+    fn send(&mut self, kind: &str, data: Value) {
+        let env = json!({"type": kind, "id": "evt_1", "session": null, "ts": 0.0, "data": data});
+        self.ws.send(Message::text(env.to_string())).unwrap();
+    }
+
+    /// A frame of the fixture picture, `extra` bytes after it for another one.
+    fn send_frame(&mut self, ts: f64, extra: &[u8], meta: Value) {
+        self.seq += 1;
+        let mut jpeg = include_bytes!("../../../core/fixtures/frame.jpg").to_vec();
+        jpeg.extend(extra);
+        let mut bin = vec![1u8];
+        bin.extend(ts.to_be_bytes());
+        bin.extend(self.seq.to_be_bytes());
+        bin.extend(jpeg);
+        self.ws.send(Message::binary(bin)).unwrap();
+        let mut m = json!({"seq": self.seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0});
+        for (k, v) in meta.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        self.send("media.frame.meta", m);
+    }
+
+    /// The first frame, with the element table of a bound target.
+    fn frame(&mut self) {
+        self.send_frame(self.seq as f64 * 0.1 + 0.1, b"", json!({}));
+        let mut t = table();
+        t["frame_seq"] = json!(self.seq);
+        self.send("ax.elements", t);
+    }
+
+    /// A frame the client captured at 5.0 on its own clock, after the 1.0 it
+    /// acknowledged every line at.
+    fn later_frame(&mut self, which: Frame) {
+        match which {
+            Frame::Same => self.send_frame(5.0, b"", json!({"captured": 5.0, "changed_rect": []})),
+            Frame::Other => self.send_frame(5.0, b"changed", json!({"captured": 5.0, "changed_rect": [100, 100, 800, 500]})),
+        }
+    }
+
+    /// Answer the brain like an approving client until `until` holds for an
+    /// event (or ten seconds pass).
+    fn run(&mut self, until: impl Fn(&Value) -> bool) -> Option<Value> {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            let msg = match self.ws.read() {
+                Ok(Message::Text(t)) => serde_json::from_str::<Value>(t.as_str()).unwrap(),
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            self.seen.push(msg.clone());
+            match msg["type"].as_str().unwrap() {
+                "computer.commands" => {
+                    let cmds = msg["data"]["cmds"].as_array().unwrap();
+                    let results: Vec<Value> = cmds
+                        .iter()
+                        .map(|c| {
+                            let line = c["line"].as_str().unwrap_or_default();
+                            match self.refuse.iter().find(|(prefix, _)| line.starts_with(prefix)) {
+                                Some((_, error)) => json!({"cmd_id": c["cmd_id"], "ok": false, "at": 1.0, "error": error}),
+                                None => json!({"cmd_id": c["cmd_id"], "ok": true, "at": 1.0, "observed": {"via": "test"}}),
+                            }
+                        })
+                        .collect();
+                    let typed = cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("type")));
+                    self.send("computer.command.results", json!({"results": results}));
+                    if let (true, Some(which)) = (typed, self.after_type) {
+                        self.later_frame(which);
+                    }
+                }
+                "confirm.request" => {
+                    self.send("confirm.reply", json!({"confirm_id": msg["data"]["confirm_id"], "approved": true}));
+                }
+                _ => {}
+            }
+            if until(&msg) {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    /// The lines the brain sent that acted on the app: not `say`, `done` and the like.
+    fn acted(&self) -> Vec<String> {
+        self.seen
+            .iter()
+            .filter(|m| m["type"] == "computer.commands")
+            .flat_map(|m| m["data"]["cmds"].as_array().unwrap().iter().map(|c| c["line"].as_str().unwrap().to_string()))
+            .filter(|l| !["say", "done", "note", "task", "answer"].contains(&l.split(' ').next().unwrap_or_default()))
+            .collect()
+    }
+}
+
+fn ended(m: &Value) -> bool {
+    m["type"] == "task.updated" && (m["data"]["state"] == "done" || m["data"]["state"] == "stopped")
+}
+
+fn table() -> Value {
+    json!({"table": "t1", "frame_seq": 1, "frame": [1280, 800], "elements": [
+        {"n": 1, "role": "AXSearchField", "title": "Search", "x": 10, "y": 10, "w": 200, "h": 30},
+        {"n": 2, "role": "AXButton", "title": "Go", "x": 220, "y": 10, "w": 40, "h": 30}]})
+}
+
+fn chat(text: &str) -> Reply {
+    sse(&[json!({"choices": [{"delta": {"content": text}}]})], true)
+}
+
+fn session_data(mode: &str, platform: &str) -> Value {
+    json!({"client": "test/0.1", "modes": ["dry-run", mode], "mode": mode, "target_app": "Shop", "platform": platform,
+           "drive_consent": mode == "drive", "capture": "app", "capabilities": ["ax.query", "ax.elements"],
+           "displays": [{"id": 1, "width_pt": 1280.0, "height_pt": 800.0, "scale": 1.0, "origin": [0.0, 0.0]}]})
+}
+
+/// A brain on a mock model with the replies given, and a client of `platform`
+/// connected to it in `mode`, its first frame sent.
+fn start(replies: Vec<Reply>, mode: &str, platform: &str) -> (Mock, Brain, Raw) {
+    start_with(replies, session_data(mode, platform))
+}
+
+/// `start` for a client that sends `data` in session.create.
+fn start_with(replies: Vec<Reply>, data: Value) -> (Mock, Brain, Raw) {
+    let m = serve(replies);
+    let b = brain(&m);
+    let mut raw = Raw::connect(&b);
+    raw.send("session.create", data);
+    raw.run(|m| m["type"] == "session.created").expect("session.created");
+    raw.frame();
+    (m, b, raw)
+}
+
+fn ask(raw: &mut Raw, text: &str) -> Value {
+    raw.send("input.text.append", json!({"text": text}));
+    raw.run(ended).unwrap_or_else(|| panic!("the task never ended: {:?}", raw.seen))
+}
+
+fn requests(m: &Mock) -> usize {
+    m.requests.lock().unwrap().len()
+}
+
+fn system_prompt(m: &Mock, i: usize) -> String {
+    m.requests.lock().unwrap()[i].json()["messages"][0]["content"].as_str().unwrap().to_string()
+}
+
+/// What the model was told that turn besides the system prompt.
+fn context(m: &Mock, i: usize) -> String {
+    let body = m.requests.lock().unwrap()[i].json();
+    let user = body["messages"].as_array().unwrap().last().unwrap().clone();
+    match &user["content"] {
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        other => other.as_str().unwrap_or_default().to_string(),
+    }
+}
+
+#[test]
+fn a_line_the_windows_executor_refuses_is_fed_back_and_the_task_goes_on() {
+    for (line, error, code, hint) in [
+        (
+            "press control+z",
+            NO_MODIFIERS,
+            "bad_command",
+            "Background cannot press shortcuts with ctrl/alt/shift/win on Windows",
+        ),
+        ("click 500 500", "off_target_window", "off_target_window", "that point is outside the target app's window"),
+        ("type #1 \"x\"", "bad_command: element takes no text", "bad_command", "that element takes no typed text"),
+    ] {
+        let (m, _b, mut raw) = start(
+            vec![chat(&format!("{line}\n")), chat("say \"I need Drive mode for that.\"\ndone \"told the user\"\n")],
+            "background",
+            "windows",
+        );
+        raw.refuse = vec![(line.split(' ').next().unwrap(), error)];
+        let end = ask(&mut raw, "undo the last change");
+        assert_eq!(end["data"]["state"], "done", "{line}: {:?}", raw.seen);
+        assert_eq!(raw.acted(), [line], "the refused line went out once and nothing else did");
+        assert_eq!(requests(&m), 2, "{line}: the model was asked again");
+        let ctx = context(&m, 1);
+        assert!(ctx.contains(&format!("{line} did not run ({code}): {hint}")), "{line}: {ctx}");
+    }
+}
+
+#[test]
+fn an_app_that_refuses_an_element_or_a_click_is_fed_back_too() {
+    let (m, _b, mut raw) = start(
+        vec![chat("press #2\n"), chat("click 100 100\n"), chat("say \"The app will not take it.\"\ndone \"blocked\"\n")],
+        "background",
+        "windows",
+    );
+    raw.refuse = vec![("press #2", "uia: act: The element is not available."), ("click", "input: post: Access is denied.")];
+    let end = ask(&mut raw, "press go");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 3);
+    let first = context(&m, 1);
+    // The call may have acted before it failed: the model looks first, and never presses twice.
+    assert!(first.contains("press #2 did not run (uia): the app reported an error for that element action"), "{first}");
+    assert!(first.contains("but the action may already have taken effect"), "{first}");
+    assert!(first.contains("Look at the new screenshot first. Only if it shows the step did not happen"), "{first}");
+    assert!(
+        first.contains("Never repeat a step that sends, deletes or pays unless the screenshot shows it failed"),
+        "{first}"
+    );
+    assert!(!first.contains("the app refused that element action"), "{first}");
+    let second = context(&m, 2);
+    assert!(second.contains("click 100 100 did not run (input): the app did not accept the click or keys"), "{second}");
+    assert!(second.contains("part of the line may have reached it"), "{second}");
+}
+
+#[test]
+fn the_third_refusal_in_a_row_still_stops_the_task() {
+    let (m, _b, mut raw) = start(
+        vec![chat("press control+z\n"), chat("press control+y\n"), chat("press control+a\n"), chat("done \"never\"\n")],
+        "background",
+        "windows",
+    );
+    raw.refuse = vec![("press", NO_MODIFIERS)];
+    let end = ask(&mut raw, "undo the last change");
+    assert_eq!(end["data"]["state"], "stopped", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 3, "two recoveries, then the task stops");
+    assert_eq!(raw.acted(), ["press control+z", "press control+y", "press control+a"]);
+    assert!(context(&m, 2).contains("press control+y did not run (bad_command)"));
+}
+
+#[test]
+fn errors_that_must_stop_the_task_still_do() {
+    for error in [
+        "bad_command: stopped by the user",
+        "bad_command: secure text fields are never read or typed by element",
+        "uia: the target app exited",
+        "input: Windows blocked releasing ctrl",
+        "no acknowledgement",
+    ] {
+        let (m, _b, mut raw) = start(vec![chat("click 10 10\n"), chat("done \"never\"\n")], "background", "windows");
+        raw.refuse = vec![("click", error)];
+        let end = ask(&mut raw, "click the button");
+        assert_eq!(end["data"]["state"], "stopped", "{error}: {:?}", raw.seen);
+        assert_eq!(requests(&m), 1, "{error}: the model was not asked again");
+    }
+}
+
+#[test]
+fn a_routine_step_that_may_have_reached_the_app_is_not_handed_to_the_planner() {
+    // A routine hands what is left to the planner, which finishes the request "without
+    // repeating successful actions". A step whose call failed after it had acted (a Send,
+    // a Delete) does not count as successful, so the planner would do it again: only a
+    // refusal that posted nothing hands off.
+    for (error, handed_off) in [
+        ("uia: act: The element is not available.", false),
+        ("input: post: Access is denied.", false),
+        ("element_disabled", true),
+    ] {
+        let mut data = session_data("background", "windows");
+        data["capabilities"] = json!(["ax.query", "ax.elements", "routines"]);
+        let (m, _b, mut raw) = start_with(vec![chat("say \"I could not finish it.\"\ndone \"told the user\"\n")], data);
+        let step = json!({"action": "press", "role": "AXButton", "label": "Go"});
+        let plan = json!({"request": "find shoes", "target": "Shop", "steps": [step]});
+        raw.send("routines.set", json!({"routines": [{"name": "Shoes", "plan": plan}]}));
+        raw.refuse = vec![("press", error)];
+        let end = ask(&mut raw, "run shoes");
+        assert_eq!(raw.acted(), ["press #2"], "{error}: the routine's step went out once and nothing else did");
+        if handed_off {
+            assert_eq!(end["data"]["state"], "done", "{error}: {:?}", raw.seen);
+            assert_eq!(requests(&m), 1, "{error}: the planner took over");
+            let ctx = context(&m, 0);
+            assert!(ctx.contains("Saved routine: 0 of 1 actions already completed"), "{error}: {ctx}");
+        } else {
+            assert_eq!(end["data"]["state"], "stopped", "{error}: {:?}", raw.seen);
+            assert_eq!(requests(&m), 0, "{error}: the planner was not asked to finish it");
+        }
+    }
+}
+
+#[test]
+fn windows_background_plans_without_the_shortcuts_it_cannot_press() {
+    let reply = || vec![chat("done \"looked\"\n")];
+    let (m, _b, mut raw) = start(reply(), "background", "windows");
+    assert_eq!(ask(&mut raw, "look at the page")["data"]["state"], "done");
+    let system = system_prompt(&m, 0);
+    for gone in ["ctrl", "hold KEY | release KEY", "Prefer keyboard shortcuts", "press alt to reach the menu bar"] {
+        assert!(!system.contains(gone), "{gone}: {system}");
+    }
+    assert!(system.contains("write open \"Name\"") && system.contains("press return, press tab, press down"), "{system}");
+    let ctx = context(&m, 0);
+    assert!(ctx.contains("Mode: background. You act inside the one app the user chose"), "{ctx}");
+    assert!(ctx.contains("Shortcuts with ctrl, alt, shift or win are not available"), "{ctx}");
+    assert!(!ctx.contains("system-wide shortcuts (Spotlight"), "the macOS wording is not sent: {ctx}");
+
+    // Dry-run on the same platform plans as before: shortcuts and no mode hint.
+    let (m, _b, mut raw) = start(reply(), "dry-run", "windows");
+    ask(&mut raw, "look at the page");
+    let system = system_prompt(&m, 0);
+    assert!(system.contains("press ctrl+l, press return, press ctrl+shift+t"), "{system}");
+    assert!(system.contains("Prefer keyboard shortcuts inside an app: ctrl+l"), "{system}");
+    assert!(!context(&m, 0).contains("Mode: background"), "{}", context(&m, 0));
+
+    // Background on macOS keeps its own prompt and its own hint.
+    let (m, _b, mut raw) = start(reply(), "background", "macos");
+    ask(&mut raw, "look at the page");
+    assert!(system_prompt(&m, 0).contains("Prefer keyboard shortcuts inside an app: cmd+l"));
+    let ctx = context(&m, 0);
+    assert!(ctx.contains("Mode: background. You act inside app windows while the user keeps their own pointer"), "{ctx}");
+    assert!(!ctx.contains("the one app the user chose"), "{ctx}");
+}
+
+fn hints_for(mode: &str, platform: &str) -> Vec<String> {
+    let (tx, rx) = channel();
+    let cfg = Config { drive_allowed: true, ..Default::default() };
+    let s: Arc<Session> = Session::new(cfg, Arc::new(Hub::default()), tx);
+    let mut d = session_data(mode, platform);
+    d["modes"] = json!(["dry-run", "guide", "background", "drive"]);
+    d["drive_consent"] = json!(true);
+    s.create(d).unwrap();
+    std::mem::forget(rx);
+    s.planner_hints()
+}
+
+#[test]
+fn the_windows_background_hint_goes_to_windows_background_and_nothing_else() {
+    let windows = skynet_brain::prompt::BACKGROUND_HINT_WINDOWS;
+    let mac = skynet_brain::prompt::BACKGROUND_HINT;
+    assert_ne!(windows, mac);
+    assert!(windows.starts_with("Mode: background.") && windows.contains("numbered elements (#N)"), "{windows}");
+    assert_eq!(hints_for("background", "windows"), [windows]);
+    assert_eq!(hints_for("background", "macos"), [mac]);
+    for (mode, platform) in [("dry-run", "windows"), ("guide", "windows"), ("drive", "windows"), ("background", "linux"), ("drive", "macos")] {
+        let hints = hints_for(mode, platform);
+        assert!(!hints.iter().any(|h| h == windows || h == mac), "{mode} {platform}: {hints:?}");
+    }
+}
+
+#[test]
+fn a_chord_with_a_modifier_goes_to_the_model_in_windows_background() {
+    // The executor refuses `press control+z` there, so the user's "undo" is a
+    // task to plan, not an instant command to send.
+    let (m, _b, mut raw) = start(
+        vec![chat("say \"Undo needs a shortcut, which Background cannot press.\"\ndone \"told the user\"\n")],
+        "background",
+        "windows",
+    );
+    let end = ask(&mut raw, "undo");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1, "the model planned it");
+    assert!(raw.acted().is_empty(), "no chord was sent: {:?}", raw.acted());
+    assert!(context(&m, 0).contains("undo"), "{}", context(&m, 0));
+}
+
+#[test]
+fn instant_commands_that_need_no_modifier_stay_instant() {
+    for (platform, text, line) in [
+        // A plain key and scrolling in Windows Background.
+        ("windows", "press enter", "press return"),
+        ("windows", "scroll down", "scroll "),
+        // The chord is still instant where the executor can press it.
+        ("macos", "undo", "press cmd+z"),
+    ] {
+        let (m, _b, mut raw) = start(vec![chat("done \"never asked\"\n")], "background", platform);
+        let end = ask(&mut raw, text);
+        assert_eq!(end["data"]["state"], "done", "{text}: {:?}", raw.seen);
+        let acted = raw.acted();
+        assert!(acted.len() == 1 && acted[0].starts_with(line), "{platform} {text}: {acted:?}");
+        assert_eq!(requests(&m), 0, "{platform} {text}: no model call");
+    }
+}
+
+#[test]
+fn typing_that_changes_nothing_is_not_taken_as_done() {
+    let (m, _b, mut raw) = start(
+        vec![chat("type \"hello\"\ndone \"typed it\"\n"), chat("done \"typed it\"\n")],
+        "background",
+        "windows",
+    );
+    // The client keeps sending the same picture: it is alive, and nothing changed.
+    raw.after_type = Some(Frame::Same);
+    let end = ask(&mut raw, "type hello into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 2, "the first done was not taken");
+    let ctx = context(&m, 1);
+    assert!(ctx.contains("No visible screen change after typing."), "{ctx}");
+    assert!(ctx.contains("click inside the text area (or use type #N on a field) and type it again"), "{ctx}");
+    let feedback = ctx.lines().find(|l| l.starts_with("Feedback:")).unwrap_or_default();
+    assert!(!feedback.contains("hello"), "the feedback does not repeat what was typed: {feedback}");
+}
+
+#[test]
+fn typing_that_shows_on_screen_is_done() {
+    let (m, _b, mut raw) = start(vec![chat("type \"hello\"\ndone \"typed it\"\n")], "background", "windows");
+    raw.after_type = Some(Frame::Other);
+    let end = ask(&mut raw, "type hello into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1, "{}", context(&m, 0));
+}
+
+#[test]
+fn only_typing_in_background_is_judged_by_the_screen() {
+    // Drive types real keys into the front app and is read as it always was.
+    let (m, _b, mut raw) = start(vec![chat("type \"hello\"\ndone \"typed it\"\n")], "drive", "windows");
+    raw.after_type = Some(Frame::Same);
+    let end = ask(&mut raw, "type hello into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1, "{}", context(&m, 0));
+    // Typing into a numbered element is not judged by the screen: the executor
+    // answers with an error when the field takes no text.
+    let (m, _b, mut raw) = start(vec![chat("type #1 \"hello\"\ndone \"typed it\"\n")], "background", "windows");
+    raw.after_type = Some(Frame::Same);
+    let end = ask(&mut raw, "type hello into the search field");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1, "{}", context(&m, 0));
+}
+
+#[test]
+fn typing_is_not_judged_before_any_frame_came_after_it() {
+    // No frame follows the line (a stalled stream), so nothing says it failed.
+    let (m, _b, mut raw) = start(vec![chat("type \"hello\"\ndone \"typed it\"\n")], "background", "windows");
+    let end = ask(&mut raw, "type hello into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1);
+}
+
+#[test]
+fn typing_in_macos_background_is_not_judged_by_the_screen() {
+    // Only the Windows executor posts characters to whatever control has
+    // focus. Background on macOS acts as it always did: a screen that does not
+    // change after typing says nothing there, and the model's first done is taken.
+    let (m, _b, mut raw) = start(
+        vec![chat("type \"hello\"\ndone \"typed it\"\n"), chat("done \"typed it\"\n")],
+        "background",
+        "macos",
+    );
+    // The client is alive and sends the same picture again: the case that is a failure on Windows.
+    raw.after_type = Some(Frame::Same);
+    let end = ask(&mut raw, "type hello into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    let told: Vec<String> = (0..requests(&m)).map(|i| context(&m, i)).collect();
+    assert!(told.iter().all(|c| !c.contains("No visible screen change")), "{told:?}");
+    assert_eq!(requests(&m), 1, "the first done was not taken: {told:?}");
+}

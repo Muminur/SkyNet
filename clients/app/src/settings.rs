@@ -171,16 +171,38 @@ impl Settings {
         MODES.iter().position(|m| *m == self.mode).unwrap_or(0)
     }
 
-    /// A missing window clears only the target. Background waits for a
-    /// replacement instead of silently changing the user's execution mode.
-    pub fn validate_target(&mut self, visible: impl FnOnce(&str) -> bool) -> bool {
+    /// The saved target at start, on a mode switch and on Refresh: only a
+    /// name that cannot be an app's (empty, a path) is cleared. An app that is
+    /// closed or minimized right now stays chosen: the session says to open
+    /// it, and binds it once it is there. True when a target remains.
+    pub fn keep_target(&mut self) -> bool {
         let name = self.app.trim();
-        if !name.is_empty() && !name.contains(['/', '\\', ':']) && visible(name) {
+        if is_app_name(name) {
             self.app = name.to_owned();
             return true;
         }
         self.app.clear();
         false
+    }
+
+    /// The person picked `name` in the Background picker ("" is "Choose an
+    /// open app…"). `find` binds the running app (Err says why it cannot).
+    /// Taken: the target is `name` and Background is on. Refused: nothing
+    /// changes (the previous choice stays) and the reason names the app.
+    pub fn pick_target(&mut self, name: &str, find: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            self.mode = "background".into();
+            self.app.clear();
+            return Ok(());
+        }
+        if !is_app_name(name) {
+            return Err(format!("{name} isn't an app name. Choose an open app from the list."));
+        }
+        find(name).map_err(|why| crate::explain::cannot_pick(name, &why))?;
+        self.mode = "background".into();
+        self.app = name.to_owned();
+        Ok(())
     }
 
     /// Why the current mode cannot start, if it cannot.
@@ -190,29 +212,49 @@ impl Settings {
     }
 }
 
+/// An executable's name as the picker lists it, not a path.
+fn is_app_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\', ':'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn background_requires_a_visible_executable() {
-        let mut s = Settings { mode: "background".into(), ..Settings::default() };
-        for name in ["", "open skynet new installer", "open /Notepad", "ClosedApp"] {
-            s.mode = "background".into();
-            s.app = name.into();
-            assert!(!s.validate_target(|n| n.ends_with("Notepad")));
+    fn a_saved_target_is_kept_while_the_app_is_closed_or_minimized() {
+        let mut s = Settings { mode: "background".into(), app: " Notepad ".into(), ..Settings::default() };
+        assert!(s.keep_target(), "visibility is not asked: closed or minimized, it stays chosen");
+        assert_eq!((s.mode.as_str(), s.app.as_str()), ("background", "Notepad"));
+        assert!(s.mode_problem().is_none());
+        for bad in ["", "  ", "open /Notepad", "C:\\Windows\\notepad.exe"] {
+            s.app = bad.into();
+            assert!(!s.keep_target(), "{bad:?} is no app name");
             assert!(s.app.is_empty());
-            assert_eq!(s.mode, "background");
+            assert_eq!(s.mode, "background", "the mode is never changed for the person");
             assert!(s.mode_problem().is_some());
         }
-        s.mode = "background".into();
-        s.app = " Notepad ".into();
-        assert!(s.validate_target(|n| n == "Notepad"));
-        assert_eq!(s.app, "Notepad");
-        assert_eq!(s.mode, "background");
-        assert!(!s.validate_target(|_| false));
-        assert_eq!(s.mode, "background");
-        assert!(s.app.is_empty());
+    }
+
+    #[test]
+    fn a_pick_is_bound_or_refused_with_the_reason() {
+        let mut s = Settings { mode: "background".into(), app: "Notepad".into(), ..Settings::default() };
+        // A minimized app binds like any other (find_target takes it).
+        assert_eq!(s.pick_target(" Calc ", |n| if n == "Calc" { Ok(()) } else { Err("no".into()) }), Ok(()));
+        assert_eq!(s.app, "Calc");
+        // Refused: the previous choice stays, and the person is told why.
+        let why = s.pick_target("Paint", |_| Err("no open window of an app named \"Paint\"; start it first".into()));
+        let why = why.unwrap_err();
+        assert!(why.starts_with("SkyNet can't work in Paint"), "{why}");
+        assert!(why.contains("start it first"), "{why}");
+        assert_eq!(s.app, "Calc");
+        let why = s.pick_target("open /x", |_| Ok(())).unwrap_err();
+        assert!(why.contains("isn't an app name"), "{why}");
+        assert_eq!(s.app, "Calc");
+        // The first row clears the choice: Background waits for one.
+        assert_eq!(s.pick_target("", |_| panic!("nothing to bind")), Ok(()));
+        assert!(s.app.is_empty() && s.mode == "background");
+        assert!(s.mode_problem().is_some());
     }
 
     #[test]

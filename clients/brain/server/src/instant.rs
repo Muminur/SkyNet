@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use skynet_lines::commands::{MAX_OPEN_CHARS as MAX_LINK_CHARS, MAX_TYPE_CHARS, quote};
-use skynet_lines::keys::parse_combo;
+use skynet_lines::keys::{is_modifier, normalize_key, parse_combo};
 use skynet_lines::links::link_error;
 use skynet_pycompat::text::{is_printable, len, lower, strip};
 use regex::Regex;
@@ -177,6 +177,24 @@ impl Intent {
             Intent::Repeat { .. } => "repeat",
         }
     }
+
+    /// Whether running this presses a key chord that holds a modifier (the
+    /// grammar writes `alt` and `control` as well as the canonical names).
+    pub fn uses_modifier(&self) -> bool {
+        match self {
+            Intent::Press(keys) => keys.iter().any(|k| normalize_key(k, true).is_some_and(|k| is_modifier(&k))),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `intent` must be planned by the model rather than run at once.
+/// The Windows Background executor only posts window messages, which cannot
+/// carry a modifier: it refuses every chord that holds one, so an instant
+/// command that presses one ("undo", "go back", "next tab") would only fail.
+/// The model can reach the same end through the app's menus and buttons.
+pub fn needs_planner(intent: &Intent, mode: &str, platform: &str) -> bool {
+    mode == "background" && platform == "windows" && intent.uses_modifier()
 }
 
 /// A matched command that cannot run here; the message is for the user.
@@ -519,6 +537,51 @@ mod tests {
             Some(Intent::Repeat { dx: 0, dy: 360, scale: 0.5 })
         );
         assert_eq!(match_text("again", Some((1.0, 0, 360)), 30.0, "windows", None), None);
+    }
+
+    #[test]
+    fn chords_with_a_modifier_are_told_apart_from_plain_keys() {
+        // Every instant command that sends a chord, as the grammar plans it on Windows.
+        for text in ["undo", "next tab", "previous tab", "zoom in", "zoom out", "press ctrl+s", "press alt", "press win", "press shift+tab"] {
+            let i = m(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(i.uses_modifier(), "{text}: {i:?}");
+        }
+        for (platform, app) in [("windows", "Google Chrome"), ("macos", "Safari")] {
+            for text in ["find", "go back", "go forward", "reload", "new tab"] {
+                let i = match_text(text, None, 0.0, platform, Some(app)).unwrap_or_else(|| panic!("{text}"));
+                assert!(i.uses_modifier(), "{platform} {text}: {i:?}");
+            }
+        }
+        // alt+left is written with `alt` here, not the grammar's `option`.
+        assert_eq!(match_text("go back", None, 0.0, "windows", Some("msedge")), keys(&["alt", "left"]));
+        for text in ["press enter", "press return", "press tab", "press escape", "press backspace", "press down", "press space"] {
+            let i = m(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(!i.uses_modifier(), "{text}: {i:?}");
+        }
+        for i in [
+            Intent::Scroll { dy: 120, pages: 0.0 },
+            Intent::Repeat { dx: 0, dy: 120, scale: 1.0 },
+            Intent::Click { count: 1, right: false },
+            Intent::Type("ctrl+s".into()),
+            Intent::Open("Notes".into()),
+        ] {
+            assert!(!i.uses_modifier(), "{i:?}");
+        }
+    }
+
+    #[test]
+    fn background_on_windows_leaves_modifier_chords_to_the_planner() {
+        let undo = m("undo").unwrap();
+        assert!(needs_planner(&undo, "background", "windows"));
+        // Nowhere else: the other modes and platforms can press the chord.
+        for (mode, platform) in [("drive", "windows"), ("dry-run", "windows"), ("guide", "windows"), ("background", "macos"), ("background", "linux")] {
+            assert!(!needs_planner(&undo, mode, platform), "{mode} {platform}");
+        }
+        // Plain keys, scrolling, typing and opening stay instant in Background.
+        for text in ["press enter", "scroll down", "page down", "type \"hi\"", "open Notes"] {
+            let i = m(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(!needs_planner(&i, "background", "windows"), "{text}");
+        }
     }
 
     #[test]

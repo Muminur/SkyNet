@@ -952,15 +952,23 @@ impl Session {
             return self.start_task_with(text, None, user, routine, None, None);
         }
         // Instant commands ("scroll down", "next tab", ...) run without a model.
-        let (platform, app, last_scroll) = {
-            let st = self.lock();
-            let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
-            (st.resolved_platform(), st.target_app.clone().or(front), st.last_scroll)
-        };
-        if let Some(intent) = instant::match_text(text, last_scroll, self.now(), &platform, app.as_deref()) {
+        if let Some(intent) = self.instant_for(text) {
             return self.start_instant(text, intent, user, None);
         }
         self.start_task(text, None, user)
+    }
+
+    /// The instant command `text` asks for, unless this mode on this client
+    /// cannot run it as it stands and the model must plan it
+    /// (`instant::needs_planner`).
+    fn instant_for(&self, text: &str) -> Option<instant::Intent> {
+        let (mode, platform, app, last_scroll) = {
+            let st = self.lock();
+            let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
+            (st.mode.clone(), st.resolved_platform(), st.target_app.clone().or(front), st.last_scroll)
+        };
+        instant::match_text(text, last_scroll, self.now(), &platform, app.as_deref())
+            .filter(|intent| !instant::needs_planner(intent, &mode, &platform))
     }
 
     /// `run_task` from a control client (MCP): in `mode` when given (kept
@@ -985,15 +993,10 @@ impl Session {
         };
         let started = (|| {
             // A task sent to a named provider is always planned by the model.
-            if provider.is_none() {
-                let (platform, app, last_scroll) = {
-                    let st = self.lock();
-                    let front = st.client_state.get("frontmost_app").and_then(Value::as_str).map(str::to_string);
-                    (st.resolved_platform(), st.target_app.clone().or(front), st.last_scroll)
-                };
-                if let Some(intent) = instant::match_text(text, last_scroll, self.now(), &platform, app.as_deref()) {
-                    return self.start_instant(text, intent, false, decider);
-                }
+            if provider.is_none()
+                && let Some(intent) = self.instant_for(text)
+            {
+                return self.start_instant(text, intent, false, decider);
             }
             self.start_task_with(text, None, false, None, provider, decider)
         })();
@@ -1024,8 +1027,12 @@ impl Session {
     pub fn planner_hints(&self) -> Vec<String> {
         let mut st = self.lock();
         let mut hints = vec![];
-        if st.mode == "background" && st.resolved_platform() == "macos" {
-            hints.push(crate::prompt::BACKGROUND_HINT.to_string());
+        if st.mode == "background" {
+            match st.resolved_platform().as_str() {
+                "macos" => hints.push(crate::prompt::BACKGROUND_HINT.to_string()),
+                "windows" => hints.push(crate::prompt::BACKGROUND_HINT_WINDOWS.to_string()),
+                _ => {}
+            }
         }
         hints.append(&mut st.draw_notes);
         let mut state = st.client_state_py.clone();

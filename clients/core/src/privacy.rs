@@ -157,6 +157,8 @@ pub trait ProcessProbe {
 pub struct FrameGuard {
     binding: Option<TargetBinding>,
     tripped: Option<String>,
+    /// It latched because the bound process is gone (exited or pid reused).
+    exited: bool,
 }
 
 impl FrameGuard {
@@ -164,10 +166,16 @@ impl FrameGuard {
         FrameGuard {
             binding: scope.binding(),
             tripped: None,
+            exited: false,
         }
     }
     pub fn tripped(&self) -> Option<&str> {
         self.tripped.as_deref()
+    }
+    /// The guard latched because the bound process exited or its pid was
+    /// reused (not because of a frame from another process).
+    pub fn target_exited(&self) -> bool {
+        self.exited
     }
     /// `owner` is the process the capture backend says the frame came from.
     pub fn allow(&mut self, owner: Option<TargetBinding>, probe: &dyn ProcessProbe) -> bool {
@@ -178,6 +186,7 @@ impl FrameGuard {
         let why = if owner != Some(binding) {
             Some("frame not from the bound target")
         } else if probe.start_time(binding.pid) != Some(binding.start_time) {
+            self.exited = true;
             Some("target exited or its pid was reused")
         } else {
             None
@@ -379,8 +388,10 @@ mod tests {
         assert!(g.allow(Some(APP), &alive));
         assert!(!g.allow(Some(OTHER), &alive));
         assert!(!g.allow(Some(APP), &alive), "stays stopped for good");
+        assert!(!g.target_exited(), "a foreign frame: the target still runs");
         let mut g = FrameGuard::new(&private());
         assert!(!g.allow(Some(APP), &Probe(Some(2000))), "pid reused");
+        assert!(g.target_exited());
         let mut g = FrameGuard::new(&private());
         assert!(!g.allow(None, &alive), "unknown owner");
         let mut g = FrameGuard::new(&CaptureScope::FullScreen { display: 1 });

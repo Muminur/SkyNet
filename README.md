@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Muminur/SkyNet/releases/latest"><img src="https://img.shields.io/github/v/release/Muminur/SkyNet?include_prereleases&label=download&style=for-the-badge&color=f97316" alt="Latest release"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/-build%20from%20source-f97316?style=for-the-badge" alt="Build from source"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/100%25-Rust-B7410E?style=for-the-badge&logo=rust" alt="100% Rust">
 </p>
@@ -65,7 +65,9 @@
 
 ### Install (Windows 10 or 11, x64)
 
-1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If no release is available, follow the source build instructions below and open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
+No installer has been published yet. For now, SkyNet is built from source: see [Build from source](#build-from-source). The steps below are for when a release exists.
+
+1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
    - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 650 MB).
    - **`SkyNet-Setup-Offline.exe`** includes the model and works without internet.
 2. Setup is unsigned. In PowerShell, open the installer folder and run `Get-FileHash .\SkyNet-Setup-Offline.exe -Algorithm SHA256` (substitute your chosen filename). Compare the hash with the matching entry in a trusted `SHA256SUMS.txt`. Stop if it differs or you cannot verify the source.
@@ -77,9 +79,20 @@
 
 - Type commands in **Ask SkyNet**. For **Background**, first open the target
   app, then pick it from **Choose an open app** under the Background tab.
-  Click **Refresh** if you just opened it. Background waits for a visible target
-  before accepting commands or starting Live. If the saved window is unavailable
-  at startup, SkyNet clears the target and stays in Background.
+  Click **Refresh** if you just opened it. A minimized app works too: SkyNet
+  shows its window again, without giving it focus, and places it behind your
+  other windows.
+- SkyNet remembers the app you chose. If it is closed or minimized at startup,
+  on a mode switch or on Refresh, Background stays selected and the status
+  shows **Open** and the app name. Nothing is sent until the app is open. After
+  you close and reopen the app, SkyNet binds to the new copy on your next
+  request, on Refresh, or when you choose the same app in the list again. While
+  the copy it is using is still running, it stays with that copy, even if
+  another copy of the same app is open in front.
+- Background cannot press shortcuts with Ctrl, Alt, Shift or Win on Windows.
+  SkyNet uses the app's menus, buttons and numbered elements instead, and tells
+  you when a step needs Drive mode. Plain keys such as Enter, Tab, Backspace,
+  Escape and the arrows work.
 - To use **Gemini Live** with local push-to-talk, open **Settings > Voice**,
   select Gemini Live, save your Gemini key, and enable **Allow Gemini Live
   with local push-to-talk**. Save settings, then turn **Live** on in the main
@@ -102,6 +115,8 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
 ### Build from source
 
 Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 and `wix extension add -g WixToolset.Bal.wixext/5.0.2`).
+
+The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`) and a MinGW-w64 GCC, when you do not need on-device speech. Use the same command with `cargo +stable-x86_64-pc-windows-gnu build --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain`. This was verified on Windows 11.
 
 ```powershell
 git clone https://github.com/Muminur/SkyNet; cd SkyNet
@@ -196,7 +211,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC.
 | Mode | What it does | Your pointer |
 |---|---|---|
 | 🧪 **Dry-run** (default) | Plans on your real screen and shows every step. Clicks and types nothing. | untouched |
-| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. You keep working elsewhere. | never moves |
+| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. It remembers the app and can bring back a minimized one behind your windows. No Ctrl, Alt, Shift or Win shortcuts. You keep working elsewhere. | never moves |
 | 🧑‍🏫 **Guide** | Explains and points: boxes, arrows, step badges and labels on a click-through overlay. Never clicks or types. | never moves |
 | 🚗 **Drive** | Uses the real mouse and keyboard (`SendInput`), behind a one-time consent dialog. Move the mouse, click or press a key and you take over at once. | moves |
 
@@ -307,11 +322,13 @@ Both connect to a brain over the same loopback protocol.
 |---|---|---|
 | Open source | **Yes, MIT** | No |
 | Models | **Any**: Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, local | OpenAI only |
-| Windows | **Yes**, native Rust app, per-user MSI | No, Mac only (macOS 26+) |
-| Cost | **Free**; you pay only your own model usage | ChatGPT Pro or Business Premium; extra use billed in credits |
+| Local models | **Yes**: Ollama, LM Studio, vLLM | No, OpenAI models |
+| Windows | **Yes**, native Rust app | Yes, in the ChatGPT desktop app for Mac and Windows (macOS 26 or later on a Mac) |
+| Availability | **Anywhere** you can run it | Pro plans do not include it in the EEA, UK or Switzerland; a Business Premium seat includes it anywhere ChatGPT is available |
+| Cost | **Free**; you pay only your own model usage | Included in Pro 100, Pro 200, Pro 500 and Business Premium; extra use is charged in credits by the second (50 credits per minute at Default speed) |
 | MCP server for other agents | **Yes** | Not documented |
 
-<sub>OpenAI Skydive details as of December 2026, from OpenAI's help page [Using Skydive](https://help.openai.com/en/articles/20001745-using-skydive). SkyNet is an independent project and is not affiliated with OpenAI.</sub>
+<sub>OpenAI Skydive details as of December 2026, from OpenAI's help page [Using Skydive](https://help.openai.com/en/articles/20001745-using-skydive) and announcement [Meet Skydive](https://openai.com/index/meet-skydive/). SkyNet is an independent project and is not affiliated with OpenAI.</sub>
 
 ## 🗺️ Roadmap
 

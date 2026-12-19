@@ -30,7 +30,7 @@ use crate::frames::Frame;
 use crate::gate::{AX_FOCUS_FAILED, Gate, Verdict, command_element, element_describe};
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
-use crate::prompt::{Context, PromptOptions, build_context, system_prompt};
+use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
 use crate::provider::{Image, Message, Provider, Request, unreadable_reply};
 use crate::session::{Cancelled, Session};
 
@@ -86,7 +86,45 @@ const RECOVERY_HINTS: &[(&str, &str)] = &[
          position, or type into it with type #N; if it really needs focus, say so with say and ask the user to \
          switch to Drive mode.",
     ),
+    (
+        "off_target_window",
+        "that point is outside the target app's window. Click and scroll only inside the app's window shown in the \
+         screenshot.",
+    ),
 ];
+
+/// Windows Background refusals and failures known by how the whole message
+/// starts: their code (`bad_command`, `uia`, `input`) is shared with errors
+/// that must stop the task, so `RECOVERY_HINTS` cannot tell them apart.
+const RECOVERY_MESSAGES: &[(&str, &str)] = &[
+    (
+        "bad_command: shortcuts with modifiers",
+        "Background cannot press shortcuts with ctrl/alt/shift/win on Windows, and a lone alt or win is refused too. \
+         Use the app's menus, buttons or numbered elements instead, or tell the user with say that this step needs \
+         Drive mode.",
+    ),
+    (
+        "bad_command: element takes no text",
+        "that element takes no typed text. Click the text field by its position, then write type \"...\" without #N.",
+    ),
+    (
+        "uia: act:",
+        "the app reported an error for that element action, but the action may already have taken effect (its \
+         dialog may have closed, or the call timed out). Look at the new screenshot first. Only if it shows the \
+         step did not happen, click the element by its position or use another element. Never repeat a step that \
+         sends, deletes or pays unless the screenshot shows it failed; if you are unsure, say what is blocking you.",
+    ),
+    (
+        "input: post:",
+        "the app did not accept the click or keys sent to it, and part of the line may have reached it. Look at the \
+         new screenshot before you act again, then try another way, or say what is blocking you.",
+    ),
+];
+
+/// The failures above that are raised by a call that was already under way,
+/// so the line may have partly reached the app. The others are refused before
+/// anything is posted.
+const MAY_HAVE_POSTED: &[&str] = &["uia: act:", "input: post:"];
 
 fn is(verb: &str, set: &[&str]) -> bool {
     set.contains(&verb)
@@ -97,7 +135,23 @@ fn recoverable(error: &str, mode: &str) -> Option<&'static str> {
         return None;
     }
     let code = error.split(':').next().unwrap_or_default().trim();
-    RECOVERY_HINTS.iter().find(|(c, _)| *c == code).map(|(_, h)| *h)
+    let by_code = RECOVERY_HINTS.iter().find(|(c, _)| *c == code).map(|(_, h)| *h);
+    by_code.or_else(|| {
+        let error = error.trim_start();
+        RECOVERY_MESSAGES.iter().find(|(start, _)| error.starts_with(start)).map(|(_, h)| *h)
+    })
+}
+
+fn may_have_posted(error: &str) -> bool {
+    let error = error.trim_start();
+    MAY_HAVE_POSTED.iter().any(|start| error.starts_with(start))
+}
+
+/// Whether a routine step that failed with `error` hands the rest to the
+/// planner: only a refusal that is explicit and happened before anything was
+/// posted. A line that may have reached the app is never played again.
+fn hands_off(error: &str, mode: &str) -> bool {
+    error == "stale_target" || (recoverable(error, mode).is_some() && !may_have_posted(error))
 }
 
 /// A line after which keyboard focus may be somewhere else.
@@ -1254,7 +1308,7 @@ impl Brain {
 
     fn prompt(&self, frames: &[Frame], turn: u32) -> Request {
         let frame = frames.last().expect("a turn has a frame");
-        let (tasks_summary, notes, held) = {
+        let (tasks_summary, notes, held, mode) = {
             let st = self.s.lock();
             let notes = st
                 .tasks
@@ -1266,7 +1320,7 @@ impl Brain {
                 Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                 _ => vec![],
             };
-            (st.tasks.summary(), notes, held)
+            (st.tasks.summary(), notes, held, st.mode.clone())
         };
         let ctx = Context {
             task: self.task.clone(),
@@ -1298,7 +1352,7 @@ impl Brain {
             ..self.prompt.clone()
         };
         Request {
-            messages: vec![Message::new("system", &system_prompt(&opts)), Message::new("user", &build_context(&ctx))],
+            messages: vec![Message::new("system", &mode_prompt(&opts, &mode)), Message::new("user", &build_context(&ctx))],
             images: frames.iter().map(image).collect(),
             max_tokens: self.s.cfg.max_tokens,
             timeout: None,
@@ -1526,7 +1580,9 @@ impl Brain {
     }
 
     /// Wait (bounded) for the screen to react to the last line. True when a
-    /// click or a Return changed nothing on screen.
+    /// click or a Return changed nothing on screen, or, in Background on
+    /// Windows, typing did (it posts characters to whatever control has
+    /// focus, and a control that does not take them says nothing).
     fn settle(&mut self) -> Result<bool, Cancelled> {
         let mut no_change = false;
         if !self.dry_run
@@ -1555,6 +1611,21 @@ impl Brain {
                         "No visible screen change after {}. Verify the target position or try a different control.",
                         cmd.as_written()
                     ));
+                } else if cmd.verb == "type"
+                    && self.background_on_windows()
+                    && self.s.lock().ring.seen_after(t, client_t)
+                {
+                    // Windows Background only: macOS Background is not judged
+                    // this way. And only once a frame has arrived since the
+                    // line: a stream that is slow or stalled says nothing
+                    // about the typing.
+                    no_change = true;
+                    self.feedback.push(
+                        "No visible screen change after typing. The text may have gone nowhere: check the new \
+                         screenshot, and if it is not there, click inside the text area (or use type #N on a field) \
+                         and type it again before you write done."
+                            .into(),
+                    );
                 }
             }
             self.last_mutating = None;
@@ -1593,6 +1664,14 @@ impl Brain {
 
     fn mode_is(&self, mode: &str) -> bool {
         self.s.lock().mode == mode
+    }
+
+    /// Background on Windows: its executor posts characters to whatever
+    /// control has focus. The platform is the one the Windows Background hint
+    /// is chosen by (`Session::planner_hints`).
+    fn background_on_windows(&self) -> bool {
+        let st = self.s.lock();
+        st.mode == "background" && st.resolved_platform() == "windows"
     }
 
     /// The decider's step_done probability on the newest frame, or None.
@@ -1880,7 +1959,7 @@ impl Brain {
             if let Some(error) = last.and_then(|o| o.error) {
                 let mode = self.s.lock().mode.clone();
                 // Only explicit, unposted refusals hand off to the planner.
-                if error == "stale_target" || recoverable(&error, &mode).is_some() {
+                if hands_off(&error, &mode) {
                     return Ok(None);
                 }
                 let mut r = RunResult::new("stopped");
@@ -2402,6 +2481,106 @@ mod tests {
         assert_eq!(failure_note(&r, "m"), "Not verified: did it");
         assert_eq!(recoverable("off_target_app: x", "background").is_some(), true);
         assert_eq!(recoverable("off_target_app", "drive"), None);
+    }
+
+    const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
+
+    #[test]
+    fn windows_background_refusals_get_a_hint_to_work_around_them() {
+        let hint = |e: &str| recoverable(e, "background");
+        assert!(hint("off_target_window").unwrap().contains("target app's window"));
+        assert!(hint("off_target_window: the target app is not in front").is_some(), "a detail after the code");
+        let modifiers = hint(NO_MODIFIERS).unwrap();
+        assert!(modifiers.contains("shortcuts with ctrl/alt/shift/win") && modifiers.contains("Drive mode"), "{modifiers}");
+        assert!(modifiers.contains("menus, buttons or numbered elements"), "{modifiers}");
+        let no_text = hint("bad_command: element takes no text").unwrap();
+        assert!(no_text.contains("Click the text field") && no_text.contains("type \"...\" without #N"), "{no_text}");
+        // A UI Automation call often fails after it acted (its dialog closed, or it timed out
+        // behind a modal): the hint does not say the app refused, sends the model to the new
+        // screenshot first, and forbids repeating a step that sends, deletes or pays.
+        let act = hint("uia: act: The element is not available.").unwrap();
+        assert!(act.contains("may already have taken effect") && !act.contains("refused"), "{act}");
+        assert!(act.contains("Look at the new screenshot first."), "{act}");
+        assert!(act.contains("Only if it shows the step did not happen, click the element by its position"), "{act}");
+        assert!(
+            act.contains("Never repeat a step that sends, deletes or pays unless the screenshot shows it failed"),
+            "{act}"
+        );
+        assert!(act.contains("say what is blocking you"), "{act}");
+        assert!(hint("input: post: Access is denied.").unwrap().contains("part of the line may have reached it"));
+        // Dry-run plans like Background; Drive and Guide refuse and stop as before.
+        for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "uia: act: x", "input: post: x"] {
+            assert_eq!(recoverable(e, "dry-run"), recoverable(e, "background"), "{e}");
+            for mode in ["drive", "guide", ""] {
+                assert_eq!(recoverable(e, mode), None, "{e} in {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn errors_that_must_stop_the_task_are_never_recoverable() {
+        for e in [
+            "",
+            "denied: the safety gate said no",
+            "bad_command: stopped by the user",
+            "bad_command: interrupted by the user",
+            "bad_command: drive needs consent",
+            "bad_command: guide mode never acts",
+            "bad_command: secure text fields are never read or typed by element",
+            "bad_command: shortcuts",
+            "bad_command",
+            "uia: the target app exited",
+            "uia",
+            "input: Windows blocked releasing ctrl",
+            "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released",
+            "guide_mode: Guide never acts",
+            "dry_run_only",
+            "stale_target",
+            "no acknowledgement",
+            "off_target_windows",
+        ] {
+            assert_eq!(recoverable(e, "background"), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_call_may_have_reached_the_app_but_a_refusal_never_did() {
+        for e in ["uia: act: The element is not available.", "input: post: Access is denied."] {
+            assert!(may_have_posted(e), "{e}");
+        }
+        for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
+            assert!(!may_have_posted(e), "{e}");
+        }
+        // Every message that is matched by its start and may have posted has a hint.
+        for p in ["uia: act:", "input: post:"] {
+            assert!(recoverable(&format!("{p} x"), "background").is_some(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_routine_hands_off_only_after_a_refusal_that_posted_nothing() {
+        for e in [
+            "stale_target",
+            "off_target_window",
+            NO_MODIFIERS,
+            "bad_command: element takes no text",
+            "no_target_app",
+            "off_target_app: Background acts only in Notepad.",
+        ] {
+            assert!(hands_off(e, "background"), "{e}");
+        }
+        for e in [
+            "uia: act: The element is not available.",
+            "input: post: Access is denied.",
+            "bad_command: stopped by the user",
+            "uia: the target app exited",
+            "",
+        ] {
+            assert!(!hands_off(e, "background"), "{e:?}");
+        }
+        // A stale target is the same in every mode; the hints are Background's and Dry-run's.
+        assert!(hands_off("stale_target", "drive"));
+        assert!(!hands_off(NO_MODIFIERS, "drive"));
     }
 
     #[test]
