@@ -103,6 +103,22 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
+`tests/e2e_background.rs` also runs on a real Windows desktop only. It
+checks Background mode against the fixture app: input reaches the fixture
+while another window is in front or covers it, the foreground window and
+the pointer do not change, minimized and restarted fixtures, plain keys and
+refused modifier shortcuts, double click and held buttons, radio buttons,
+and the password field. With `SKYNET_BRAIN_EXE` set it also runs the real
+brain. Run it with:
+
+```
+$env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
+cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test e2e_background -- --test-threads=1
+```
+
+See `docs/windows-verification.md` for what was checked and the known
+limits.
+
 ## What has never run on real Windows
 
 Everything under `src/win/`, the fixture app and `tests/e2e_windows.rs` have

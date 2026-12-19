@@ -295,7 +295,7 @@ fn an_app_that_refuses_an_element_or_a_click_is_fed_back_too() {
     assert_eq!(requests(&m), 3);
     let first = context(&m, 1);
     // The call may have acted before it failed: the model looks first, and never presses twice.
-    assert!(first.contains("press #2 did not run (uia): the app reported an error for that element action"), "{first}");
+    assert!(first.contains("press #2 reported an error (uia) and may or may not have taken effect: the app reported an error for that element action"), "{first}");
     assert!(first.contains("but the action may already have taken effect"), "{first}");
     assert!(first.contains("Look at the new screenshot first. Only if it shows the step did not happen"), "{first}");
     assert!(
@@ -303,9 +303,11 @@ fn an_app_that_refuses_an_element_or_a_click_is_fed_back_too() {
         "{first}"
     );
     assert!(!first.contains("the app refused that element action"), "{first}");
+    assert!(!first.contains("did not run"), "a line that may have acted is not said to have not run: {first}");
     let second = context(&m, 2);
-    assert!(second.contains("click 100 100 did not run (input): the app did not accept the click or keys"), "{second}");
+    assert!(second.contains("click 100 100 reported an error (input) and may or may not have taken effect: the app did not accept the click or keys"), "{second}");
     assert!(second.contains("part of the line may have reached it"), "{second}");
+    assert!(!second.contains("did not run"), "{second}");
 }
 
 #[test]

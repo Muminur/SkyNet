@@ -148,6 +148,22 @@ pub fn key_window(candidates: &[(isize, isize)], top: isize, clicked: Option<isi
         .unwrap_or(fallback)
 }
 
+/// Whether the focus `candidates` (as for [`key_window`]) have settled
+/// after a click on `clicked` inside the top-level window `top`. The
+/// target's thread handles a posted click on its own time: until then it
+/// reports no focus, and while it activates its window the focus sits on
+/// the bare top-level window for a moment before the clicked control takes
+/// it. Keys sent to either are lost (seen on a real desktop: `click` then
+/// `type` at once typed nothing). Settled: the focus is on a window other
+/// than `top`, or the click landed on `top` itself, or there was no click.
+pub fn focus_settled(candidates: &[(isize, isize)], top: isize, clicked: Option<isize>) -> bool {
+    let focus = candidates.first().map_or(0, |(h, _)| *h);
+    match clicked {
+        Some(c) if c != top => focus != 0 && focus != top,
+        _ => true,
+    }
+}
+
 /// The target's top-level window under a point (global physical pixels):
 /// the topmost of its on-screen windows whose rect holds the point, passing
 /// over its click-through ones (`click_through`: WS_EX_TRANSPARENT, such as
@@ -192,6 +208,19 @@ pub fn hit_child(children: &[(isize, bool)]) -> Option<isize> {
         .find(|(_, through)| !through)
         .or(children.first())
         .map(|(h, _)| *h)
+}
+
+/// When the chain WindowFromPoint gives (the top-level window first) ends on
+/// a click-through child (a group box), the parent to look again from with
+/// [`descend`], as a real click does. WindowFromPoint does not ask another
+/// process's windows WM_NCHITTEST, so it stops at a group box drawn above
+/// the radio buttons inside it (seen on a real desktop); a real click goes
+/// through to them. None when the deepest window is solid or top-level.
+pub fn look_through(chain: &[isize], click_through: &dyn Fn(isize) -> bool) -> Option<isize> {
+    match chain {
+        [.., parent, last] if click_through(*last) => Some(*parent),
+        _ => None,
+    }
 }
 
 /// How deep [`descend`] goes at most (Windows nests far less).
@@ -484,6 +513,21 @@ mod tests {
     }
 
     #[test]
+    fn keys_wait_for_the_focus_to_leave_the_bare_window_after_a_click() {
+        // A click on control 5 of window 1, not handled yet: no focus.
+        assert!(!focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, Some(5)));
+        // Activating: the focus is on the window itself for a moment.
+        assert!(!focus_settled(&[(1, 1), (0, 0), (1, 1)], 1, Some(5)));
+        // The control (or any other one) took it.
+        assert!(focus_settled(&[(5, 1), (5, 1), (1, 1)], 1, Some(5)));
+        assert!(focus_settled(&[(6, 1), (0, 0), (1, 1)], 1, Some(5)));
+        // A click on the bare window, or no click: nothing to wait for.
+        assert!(focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, Some(1)));
+        assert!(focus_settled(&[(0, 0), (0, 0), (0, 0)], 1, None));
+        assert!(focus_settled(&[], 1, None));
+    }
+
+    #[test]
     fn keys_follow_the_window_of_the_last_click_else_the_topmost() {
         let order = vec![(4, [0.0, 0.0, 10.0, 10.0]), (1, [20.0, 0.0, 10.0, 10.0])];
         assert_eq!(key_top(&order, None), Some(1), "the topmost (painted last)");
@@ -565,6 +609,12 @@ mod tests {
             _ => vec![],
         };
         assert_eq!(descend(1, &children), vec![1, 21]);
+        // WindowFromPoint stopped at the group box: look again from the dialog.
+        let through = |h: isize| h == 20;
+        assert_eq!(look_through(&[1, 20], &through), Some(1));
+        assert_eq!(look_through(&[1, 21], &through), None, "a solid control");
+        assert_eq!(look_through(&[20], &through), None, "a top-level window");
+        assert_eq!(look_through(&[], &through), None);
     }
 
     #[test]

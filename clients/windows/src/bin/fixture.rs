@@ -3,6 +3,28 @@
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, and exits by itself after two minutes.
+//!
+//! Flags for the Background end-to-end test (e2e_background.rs); without
+//! them the fixture is exactly as above:
+//! - `--report`: also prints `changed name=TEXT` (\r \n \t escaped) when the
+//!   Name field changes, `changed password` (never its text) when the
+//!   Password field does, `clicked radio=a|b`, and the mouse messages its
+//!   own window gets as `mouse down|up|dblclk|drag X Y` (client pixels; its
+//!   class takes double clicks).
+//! - `--multiline`: the Name field is a multi-line edit (Return and Tab type
+//!   a line break and a tab).
+//! - `--group`: a group box with two radio buttons inside it, the group box
+//!   above them in the z-order (as a dialog lists it first).
+//! - `--maximized`: shown maximized (so minimizing it later keeps
+//!   "restore to maximized", as a person's maximized window does).
+//! - `--topmost`: above the person's windows, so a test that cannot take
+//!   the foreground still has it uncovered.
+//! - `--inactive`: the foreground is given back to the window that had it
+//!   as soon as the fixture is shown, as when a person starts an app and
+//!   goes back to their own window. (Shown without activating, a new
+//!   process keeps its right to take the foreground until the person's next
+//!   input, and the first click SkyNet posts to it would use that right:
+//!   not what a real app that was shown active at launch can do.)
 
 #[cfg(not(windows))]
 fn main() {
@@ -21,21 +43,34 @@ fn main() {
 #[cfg(windows)]
 mod app {
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
+        DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
+        GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+        PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
+        TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+        WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_GROUP, WS_MAXIMIZE, WS_POPUP, WS_TABSTOP,
+        WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
     pub const NAME_ID: i32 = 1;
     pub const PASSWORD_ID: i32 = 2;
     pub const BUTTON_ID: i32 = 3;
+    pub const GROUP_ID: i32 = 4;
+    pub const RADIO_A_ID: i32 = 5;
+    pub const RADIO_B_ID: i32 = 6;
+    /// EN_CHANGE (CommCtrl.h): an edit control's text changed.
+    const EN_CHANGE: u32 = 0x0300;
+    const MK_LBUTTON: usize = 0x0001;
+    /// `--report`: say what changed and which mouse messages arrived.
+    static REPORT: AtomicBool = AtomicBool::new(false);
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
@@ -52,13 +87,51 @@ mod app {
         }
     }
 
+    fn say(line: &str) {
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    }
+
+    /// One line per message: control characters written out.
+    fn escaped(s: &str) -> String {
+        s.replace('\\', "\\\\")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+    }
+
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let (id, code) = ((wparam.0 & 0xFFFF) as i32, ((wparam.0 >> 16) & 0xFFFF) as u32);
+        let report = REPORT.load(Ordering::Relaxed);
+        let (x, y) = ((lparam.0 & 0xFFFF) as u16 as i16, ((lparam.0 >> 16) & 0xFFFF) as u16 as i16);
         match msg {
-            WM_COMMAND
-                if (wparam.0 & 0xFFFF) as i32 == BUTTON_ID && ((wparam.0 >> 16) & 0xFFFF) as u32 == BN_CLICKED =>
-            {
-                println!("pressed name={}", text(hwnd, NAME_ID));
-                let _ = std::io::stdout().flush();
+            WM_COMMAND if id == BUTTON_ID && code == BN_CLICKED => {
+                say(&format!("pressed name={}", text(hwnd, NAME_ID)));
+                LRESULT(0)
+            }
+            WM_COMMAND if report && id == NAME_ID && code == EN_CHANGE => {
+                say(&format!("changed name={}", escaped(&text(hwnd, NAME_ID))));
+                LRESULT(0)
+            }
+            WM_COMMAND if report && id == PASSWORD_ID && code == EN_CHANGE => {
+                say("changed password");
+                LRESULT(0)
+            }
+            WM_COMMAND if report && (id == RADIO_A_ID || id == RADIO_B_ID) && code == BN_CLICKED => {
+                say(&format!("clicked radio={}", if id == RADIO_A_ID { "a" } else { "b" }));
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK if report => {
+                let what = match msg {
+                    WM_LBUTTONDOWN => "down",
+                    WM_LBUTTONUP => "up",
+                    _ => "dblclk",
+                };
+                say(&format!("mouse {what} {x} {y}"));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if report && wparam.0 & MK_LBUTTON != 0 => {
+                say(&format!("mouse drag {x} {y}"));
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -107,11 +180,21 @@ mod app {
     }
 
     pub fn run() -> windows::core::Result<()> {
+        let flag = |f: &str| std::env::args().skip(1).any(|a| a == f);
+        let report = flag("--report");
+        let multiline = if flag("--multiline") {
+            (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32
+        } else {
+            0
+        };
+        let inactive = flag("--inactive");
+        let maximized = if flag("--maximized") { WS_MAXIMIZE } else { WINDOW_STYLE(0) };
         // SAFETY: a plain Win32 window on this thread with its message loop.
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = w!("SkyNetFixture");
             let wc = WNDCLASSW {
+                style: if report { CS_DBLCLKS } else { WNDCLASS_STYLES(0) },
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
                 lpszClassName: class,
@@ -121,10 +204,10 @@ mod app {
             };
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                if flag("--topmost") { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) },
                 class,
                 w!("SkyNet Fixture"),
-                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                WS_POPUP | WS_BORDER | if inactive { WINDOW_STYLE(0) } else { WS_VISIBLE } | maximized,
                 120,
                 120,
                 440,
@@ -139,7 +222,7 @@ mod app {
                 hwnd,
                 w!("EDIT"),
                 w!(""),
-                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32,
+                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32 | multiline,
                 NAME_ID,
                 [100, 12, 300, 26],
             )?;
@@ -161,7 +244,37 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if flag("--group") {
+                // Created first, so it sits above the radio buttons in the
+                // z-order, as a dialog that lists it first has it.
+                child(hwnd, w!("BUTTON"), w!("Choice"), BS_GROUPBOX as u32, GROUP_ID, [252, 92, 180, 100])?;
+                child(
+                    hwnd,
+                    w!("BUTTON"),
+                    w!("Option A"),
+                    (WS_GROUP | WS_TABSTOP).0 | BS_AUTORADIOBUTTON as u32,
+                    RADIO_A_ID,
+                    [266, 116, 150, 24],
+                )?;
+                child(
+                    hwnd,
+                    w!("BUTTON"),
+                    w!("Option B"),
+                    BS_AUTORADIOBUTTON as u32,
+                    RADIO_B_ID,
+                    [266, 150, 150, 24],
+                )?;
+            }
+            // From here on (the fields' initial text is no change to report).
+            REPORT.store(report, Ordering::Relaxed);
+            let front = GetForegroundWindow();
+            let shown = if maximized.0 != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW };
+            let _ = ShowWindow(hwnd, shown);
+            if inactive && GetForegroundWindow() == hwnd && !front.0.is_null() {
+                // Shown active, which uses up the right to take the
+                // foreground a new process has; given back at once.
+                let _ = SetForegroundWindow(front);
+            }
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();

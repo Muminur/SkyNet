@@ -792,7 +792,10 @@ impl Brain {
             } else if let Some(hint) = recoverable(&e, &mode).filter(|_| self.recoveries < MAX_RECOVERIES) {
                 self.recoveries += 1;
                 let code = e.split(':').next().unwrap_or_default();
-                self.feedback.push(format!("{} did not run ({code}): {hint}", cmd.raw));
+                // A call that was already under way may have acted before it failed.
+                let said = if may_have_posted(&e) { "reported an error" } else { "did not run" };
+                let maybe = if may_have_posted(&e) { " and may or may not have taken effect" } else { "" };
+                self.feedback.push(format!("{} {said} ({code}){maybe}: {hint}", cmd.raw));
             } else {
                 self.trigger("command failed or denied");
             }

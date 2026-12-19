@@ -10,7 +10,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Input;
 use skynet_client_core::plan::{Held, PlannedEvent};
@@ -30,7 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, GA_PARENT, GA_ROOT, GCL_STYLE, GUITHREADINFO, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK,
+    LockSetForegroundWindow, PostMessageW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
@@ -49,12 +50,52 @@ pub struct WinInput {
     pointer: background::Pointer,
     grab: background::Grab,
     clicked: Option<isize>,
+    /// When that click went out (keys right after it wait for the focus).
+    pressed: Option<Instant>,
     /// The target the last Background line went to (a stop lets go there).
     bound: Option<TargetBinding>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
+}
+
+/// How long keys after a click wait at most for the target to move its
+/// focus ([`focus_window`]), and how recent a click must be to wait at all.
+const FOCUS_SETTLE: Duration = Duration::from_millis(250);
+const JUST_CLICKED: Duration = Duration::from_secs(2);
+
+/// The least a click line keeps the foreground locked ([`ForegroundLock`]).
+const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
+
+/// No other process may take the foreground while a Background click is
+/// handled (LockSetForegroundWindow), when this process may lock it: it has
+/// the foreground, or Windows would give it to it. A posted click makes a
+/// control call SetFocus, which activates the target's window; a target
+/// that still holds the right to take the foreground (started from the
+/// foreground app's process tree and never shown active, as SkyNet or the
+/// person's terminal may start one) takes it from the person's window
+/// (seen on a real desktop). Without that right the target cannot take it,
+/// and when this process cannot lock it holds nothing. Let go when
+/// dropped; the person's own Alt or click lets go of it too.
+struct ForegroundLock(bool);
+
+impl ForegroundLock {
+    fn take() -> ForegroundLock {
+        // SAFETY: no arguments beyond the flag; fails when this process may not.
+        ForegroundLock(unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok())
+    }
+}
+
+impl Drop for ForegroundLock {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: undoes the lock taken above.
+            unsafe {
+                let _ = LockSetForegroundWindow(LSFW_UNLOCK);
+            }
+        }
+    }
 }
 
 /// The window is the bound instance's (same pid, same start time).
@@ -78,7 +119,10 @@ fn root_of(h: HWND) -> isize {
 /// caret's window, then the active window, then the clicked control, then
 /// the window itself. A candidate in another top-level window of the same
 /// thread is passed over. The result must belong to the target.
-fn focus_window(target: TargetBinding, clicked: Option<isize>) -> Result<HWND, String> {
+/// `just_clicked`: a click went out moments ago, so the thread may still be
+/// moving its focus; up to [`FOCUS_SETTLE`] is given for it to settle
+/// ([`winlist::focus_settled`]) before the candidates are read.
+fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: bool) -> Result<HWND, String> {
     let windows = probe::windows();
     let order = winlist::paint_order(&windows, target);
     let clicked_top = clicked.map(|c| root_of(probe::hwnd(c)));
@@ -89,15 +133,23 @@ fn focus_window(target: TargetBinding, clicked: Option<isize>) -> Result<HWND, S
     // SAFETY: plain queries on a window of the target.
     unsafe {
         let thread = GetWindowThreadProcessId(window, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
+        let read = || {
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(thread, &mut gui).is_ok() {
+                [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| (h.0 as isize, root_of(h)))
+            } else {
+                [(0, 0); 3]
+            }
         };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| (h.0 as isize, root_of(h)))
-        } else {
-            [(0, 0); 3]
-        };
+        let mut candidates = read();
+        let deadline = Instant::now() + FOCUS_SETTLE;
+        while just_clicked && !winlist::focus_settled(&candidates, top, clicked) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            candidates = read();
+        }
         let h = probe::hwnd(winlist::key_window(&candidates, top, clicked, window.0 as isize));
         if !owned_by(h, target) {
             return Err("off_target_window".into());
@@ -158,9 +210,10 @@ fn children_at(parent: isize, screen: POINT) -> Vec<(isize, bool)> {
 }
 
 /// The target's control under a screen point. Where the target is on top
-/// there, the window WindowFromPoint answers (it asks each window
-/// WM_NCHITTEST, so group boxes and other HTTRANSPARENT areas pass the
-/// click on, as a real click does). Where another app covers the target
+/// there, the window WindowFromPoint answers; when that is a group box
+/// (WindowFromPoint does not ask another process's windows WM_NCHITTEST,
+/// so it stops there), the control under it, as a real click reaches
+/// ([`winlist::look_through`]). Where another app covers the target
 /// (Background: the frame shows the target uncovered), the target's own
 /// windows are searched: its topmost non-transparent top-level window
 /// there, then down the children a click would reach (group boxes passed
@@ -171,7 +224,13 @@ fn window_at(screen: POINT, target: TargetBinding) -> Result<HWND, String> {
     let owned = |h: isize| owned_by(probe::hwnd(h), target);
     // SAFETY: a plain query; the result is checked before use.
     let front = unsafe { WindowFromPoint(screen) };
-    let hit = match winlist::hit_window(&ancestry(front), &owned) {
+    let mut chain = ancestry(front);
+    if let Some(parent) = winlist::look_through(&chain, &|h| is_click_through(probe::hwnd(h))) {
+        // A group box of another process: on to the control under it.
+        chain.truncate(chain.len() - 2);
+        chain.extend(winlist::descend(parent, &|h| children_at(h, screen)));
+    }
+    let hit = match winlist::hit_window(&chain, &owned) {
         winlist::Hit::Off => {
             let windows = probe::windows();
             let point = (screen.x as f64, screen.y as f64);
@@ -258,6 +317,11 @@ fn screen_point(x: f64, y: f64) -> POINT {
 }
 
 impl WinInput {
+    /// A Background click went out moments ago ([`JUST_CLICKED`]).
+    fn just_clicked(&self) -> bool {
+        self.pressed.is_some_and(|t| t.elapsed() < JUST_CLICKED)
+    }
+
     /// Posts a line's messages. The pointer and the grab follow each message
     /// as it is posted, never ahead of it: a line refused part way leaves
     /// them as the target saw them (a press that went out stays held, so
@@ -270,6 +334,8 @@ impl WinInput {
             self.bound = Some(target);
         }
         let msgs = background::messages_with(events, &self.pointer)?;
+        let clicks = msgs.iter().any(|m| matches!(*m, Msg::Mouse { msg, .. } if is_press(msg)));
+        let lock = if clicks { ForegroundLock::take() } else { ForegroundLock(false) };
         let mut focus: Option<HWND> = None;
         for m in msgs {
             match m {
@@ -299,6 +365,7 @@ impl WinInput {
                     if is_press(posted) {
                         // Keys typed next go to the window clicked.
                         self.clicked = Some(h.0 as isize);
+                        self.pressed = Some(Instant::now());
                         focus = None;
                     }
                 }
@@ -310,7 +377,7 @@ impl WinInput {
                 Msg::Key { msg, vk } => {
                     let h = match focus {
                         Some(h) => h,
-                        None => *focus.insert(focus_window(target, self.clicked)?),
+                        None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
                     };
                     // SAFETY: a pure mapping call.
                     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
@@ -320,13 +387,21 @@ impl WinInput {
                 Msg::Char { unit } => {
                     let h = match focus {
                         Some(h) => h,
-                        None => *focus.insert(focus_window(target, self.clicked)?),
+                        None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
                     };
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
                 Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
+        if lock.0 {
+            // Kept until the target has handled the click: its focus has
+            // settled (a control's SetFocus activates its window first).
+            let start = Instant::now();
+            let _ = focus_window(target, self.clicked, true);
+            std::thread::sleep(LOCK_AT_LEAST.saturating_sub(start.elapsed()));
+        }
+        drop(lock);
         Ok("pid-events")
     }
 }

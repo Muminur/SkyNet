@@ -15,7 +15,7 @@ pub mod probe;
 
 use skynet_client_core::backend::Backends;
 use skynet_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BOTTOM, IsIconic, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
@@ -23,9 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::winlist;
 
-/// Once per process, on the thread that runs the session: per-monitor DPI
-/// awareness (every coordinate is a physical pixel) and a COM apartment.
+/// On each thread that runs a session: per-monitor DPI awareness (every
+/// coordinate is a physical pixel) and a COM apartment (the multithreaded
+/// one). The multithreaded apartment is then kept for the life of the
+/// process (CoIncrementMTAUsage, once): the WinRT factories `windows` caches
+/// for the process (Windows.Graphics.Capture's) live in it, and when the
+/// last thread in it ended, the next session's thread crashed on them.
 pub fn init() -> Result<(), String> {
+    static KEEP_MTA: std::sync::Once = std::sync::Once::new();
     // SAFETY: process-wide settings, called before any window or COM object.
     unsafe {
         // Fails when already set (by a manifest): fine either way.
@@ -34,6 +39,10 @@ pub fn init() -> Result<(), String> {
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
+        // The cookie is never given back: the apartment stays until exit.
+        KEEP_MTA.call_once(|| {
+            let _ = CoIncrementMTAUsage();
+        });
     }
     Ok(())
 }
