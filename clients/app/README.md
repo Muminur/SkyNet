@@ -104,7 +104,9 @@ over WinHTTP (8 s timeout, the key in its header only); the row shows the
 answer in plain words and app.log gets the provider and "accepted" or "not
 accepted", never the key. Test key and Save both check the key's shape first
 (Gemini keys start with `AIza` or the newer `AQ.`, with at least 16 more
-characters; another provider's key on the wrong row is refused), and Save
+characters; another provider's key on the wrong row is refused, except that
+the OpenAI-compatible server's row also takes an OpenAI project key,
+`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save
 stores the key in Credential Manager. Once saved, the field goes away: the
 provider, a masked preview (a known prefix, dots and the last four
 characters, such as `gsk_••••••••3XHH` or `AQ.••••••••WXYZ`; only dots under
@@ -161,13 +163,18 @@ masked line is kept as the client's fixed words only. A text is learned as a
 password, and taken out of History, Memory and task titles from then on
 (three characters or more, `retitle`), only when it is known to be one: the
 client refused the line for a password field, or you said yes to "enters
-text into a password field". A yes to "could not check" teaches nothing:
-the line stays masked and no other text is rewritten for it, and if the
-client then finds an ordinary field it refuses the confirmed line, the brain
-runs it through the gate again as an ordinary line, and it is shown as
-written once it ran (`session.rs`, `secure_entry`). Limit: the client can
-only ask an app what it exposes to UI Automation (see
-`../windows/README.md`).
+text into a password field". A yes to "could not check" keeps the line
+masked, and once the client typed it, its text (three characters or more)
+is masked in this session's own records from then on and the running
+task's title is told again masked (`learn_unsure`), with no other record
+rewritten and nothing learned as a password. If the client then finds an
+ordinary field it refuses the confirmed line, the brain runs it through
+the gate again as an ordinary line (the whole typed line, with the held
+keys as they were before it first ran), nothing is learned, and it is
+shown as written once it ran (`session.rs`, `secure_entry`). When SkyNet
+cannot check the field, you approve text you cannot read, and only the
+hard deny rules have run on it. Limit: the client can only ask an app what
+it exposes to UI Automation (see `../windows/README.md`).
 
 **Drawings and the companion.** The session offers the `draw` capability:
 the model's boxes, circles, arrows, step badges, labels, cards, pen and
@@ -202,15 +209,18 @@ nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
 **Live.** The Live switch in the popover starts a spoken conversation:
 the microphone streams to the Live model (Settings > Voice > Live model:
 Gemini Live by default, OpenAI Realtime, or the offline try-out
-`fake:fixture`, which needs no key and contacts no provider), which watches
-the screen and acts through the same safety gate and modes. Gemini Live
-needs a Gemini API key from Google AI Studio (a Google AI Pro or Ultra
-subscription can't be signed in here); OpenAI Realtime needs an OpenAI key.
-The offline try-out runs in Dry-run only: its fixed script of clicks and
-typing never acts in your apps, so in any other mode the switch stays off
-and the popover says to switch to Dry-run or choose a Live model in
+`fake:fixture`), which watches the screen and acts through the same safety
+gate and modes. Gemini Live needs a Gemini API key from Google AI Studio (a
+Google AI Pro or Ultra subscription can't be signed in here); OpenAI
+Realtime needs an OpenAI key. The offline try-out needs no key and no Live
+provider is contacted (a cloud safety-checker model you chose still sees the
+screen while it runs). It runs in Dry-run only: its fixed script of clicks
+and typing never acts in your apps, so in any other mode the switch stays
+off and the popover says to switch to Dry-run or choose a Live model in
 Settings > Voice (`live::start`, `Start::DryRunOnly`). A Live model typed in
-by hand must start with `gemini-live:`, `openai-realtime:` or `fake:`, or
+by hand must start with `gemini-live:`, `openai-realtime:` or `fake:`
+(`gemini:` is read as `gemini-live:`, and `openai:` and `realtime:` as
+`openai-realtime:`, for the key and for the company's permission), or
 nothing is saved; a settings.json that names a model the app cannot run is
 read with the default in its place, which is not recorded as your choice,
 and the popover says so once (`Settings::load_noting`). Gemini Live and
@@ -345,7 +355,7 @@ the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
 `SkyNet-Setup.exe` (about 22.5 MB) chains that MSI with the optional
-Parakeet v3 speech model (about 650 MB, downloaded and checked file by
+Parakeet v3 speech model (about 670 MB, downloaded and checked file by
 file), and `SkyNet-Setup-Offline.exe` (about 471 MB) carries the model
 inside (`packaging/windows/bundle.wxs`). Neither the setup programs nor
 the MSI are code-signed yet, so Windows SmartScreen may warn the first time;
@@ -409,11 +419,19 @@ Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
 
-Not run on a real PC with this build: Live against a real Gemini or OpenAI
-account (the ask-first question's Use and Cancel buttons, and Live starting
-again after the restart that agreeing causes, are tested in pieces only),
-a Gemini `AQ.` key against Google, Esc twice, the Ctrl+Space hotkey,
-password fields in real browsers, UWP and WPF apps, and the real-desktop
-tests for Background and password fields on the final code (they stopped at
-a locked desktop). What was and was not run is listed in
-`../../docs/windows-verification.md`.
+No check on a real Windows PC has been made with this build: every real-PC
+result is from an earlier build (the installed app, on Windows 10) or from
+the repo's own test window on an earlier stage of the code (Windows 11). Not
+run on a real PC with this build: the installed app as a whole, the password
+question in the app's own pill (the tests answer it themselves), the Demo's
+refusal outside Dry-run and the offline try-out's Dry-run-only start (unit
+tests, and tests with a real brain for the refusal), Live against a real
+Gemini or OpenAI account (the ask-first question's Use and Cancel buttons,
+and Live starting again after the restart that agreeing causes, are tested
+in pieces only), a Gemini `AQ.` key against Google, Esc twice, the Ctrl+Space
+hotkey, a spoken request through a real microphone, password fields in real
+browsers, UWP and WPF apps, the error for a brain run as administrator (unit
+tests only), **Remove my data too** in the uninstaller, and the real-desktop
+tests for Background and password fields on the final code (started 12
+times, and each time 22 of the 23 stopped at a locked desktop). What was and
+was not run is listed in `../../docs/windows-verification.md`.

@@ -29,8 +29,8 @@ use crate::decider::Decider;
 use crate::frames::Frame;
 use crate::gate::{AX_FOCUS_FAILED, Gate, SECURE_ENTRY, Verdict, command_element, element_describe, secure_reason};
 use skynet_protocol::{
-    CONFIRM_SECURE_UNCHECKED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, safe_key_error,
-    secure_refusal,
+    CONFIRM_SECURE_UNCHECKED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, password_refusal,
+    safe_key_error, secure_refusal,
 };
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
@@ -326,8 +326,9 @@ pub struct Brain {
     /// text is no secret, and they are shown as written again once the
     /// client finds an ordinary field.
     unsure_lines: BTreeSet<String>,
-    /// The text typed into fields known to be password fields in this task:
-    /// scrubbed from the model's own words in what is logged.
+    /// The text typed into fields known to be password fields in this task,
+    /// or typed with a yes to "could not check": scrubbed from the model's
+    /// own words in what is logged.
     secrets: BTreeSet<String>,
     /// The task this brain plans and the person's words for it: retitled
     /// (secrets masked) as soon as a line is known to enter a password field.
@@ -608,7 +609,7 @@ impl Brain {
     /// not check the field. The line itself is masked wherever it is shown,
     /// logged or told (until the client finds an ordinary field,
     /// `unmark_unsure`), but its text is not learned as a secret: nothing
-    /// else is rewritten.
+    /// else is rewritten (until it is typed there, see `gate_and_run`).
     fn mark_unsure(&mut self, cmd: &Command) {
         for key in [cmd.raw.clone(), cmd.as_written().to_string()] {
             if !self.secure_lines.contains_key(&key) {
@@ -1419,7 +1420,7 @@ impl Brain {
             // lets it. Once only: sent unflagged, the client never answers this again.
             self.unmark_unsure(cmd);
             self.unmark_unsure(&sent);
-            let mut again = self.assess_plain(&sent, &plan, &under, &context, frame);
+            let mut again = self.assess_plain(&sent, &plan, &under, &context, frame, &held, &line);
             let outcome = match again.action {
                 Action::Deny => "block",
                 a => a.as_str(),
@@ -1461,6 +1462,26 @@ impl Brain {
                 });
             }
             (error, client_t) = self.execute(&sent, cmd_id, frame, false, false)?;
+            if self.from_client && error.as_deref().is_some_and(password_refusal) {
+                // The focus moved to a password field meanwhile: a password entry after all.
+                self.mark_secure(&sent);
+                self.mark_secure(cmd);
+            } else if self.from_client && error.as_deref().is_some_and(|e| e.starts_with(SECURE_FIELD_UNCHECKED)) {
+                self.mark_unsure(&sent);
+                self.mark_unsure(cmd);
+            }
+        } else if pill_unchecked && secure_ok && error.is_none() && !self.dry_run {
+            // Said yes to "could not check" and it was typed: the field may be a password
+            // field. Its text is masked for the rest of this task (the person's words that
+            // named it, notes, what the model says), never told to anything outside it.
+            let text = sent.args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+            self.learn_secret(&text);
+            if let Some((id, title)) = self.title_task.clone() {
+                let shown = self.scrub(&title);
+                if shown != title {
+                    self.s.retitle_task(id, &shown);
+                }
+            }
         }
         if entering && self.from_client {
             // What a client says about keys it refused may repeat them: only its fixed words are kept.
@@ -1613,9 +1634,22 @@ impl Brain {
     /// ordinary field: no password mark, so the rules, the risk check and
     /// (if it asks) a pill that shows the line, as for any line; never the
     /// fast path.
-    fn assess_plain(&mut self, cmd: &Command, plan: &Plan, under: &str, context: &str, frame: &Frame) -> Verdict {
+    /// `held` and `line`: the keys held and the typed line as they were
+    /// before the line first ran, so it is judged as on its first pass (the
+    /// whole typed line on a Return, the keys it holds not yet counted).
+    #[allow(clippy::too_many_arguments)]
+    fn assess_plain(
+        &mut self,
+        cmd: &Command,
+        plan: &Plan,
+        under: &str,
+        context: &str,
+        frame: &Frame,
+        held: &BTreeSet<String>,
+        line: &crate::gate::TypedLine,
+    ) -> Verdict {
         let s = self.s.clone();
-        let (platform, live, confirmations, held, reported, line) = {
+        let (platform, live, confirmations, reported) = {
             let st = s.lock();
             let reported: Option<Vec<String>> = match st.client_state.get("held") {
                 None => Some(vec![]),
@@ -1624,14 +1658,7 @@ impl Brain {
                 }
                 Some(_) => None,
             };
-            (
-                st.resolved_platform(),
-                st.mode != "dry-run",
-                st.confirmations,
-                st.gate_held.clone(),
-                reported,
-                st.typed_line.clone(),
-            )
+            (st.resolved_platform(), st.mode != "dry-run", st.confirmations, reported)
         };
         let shown_line = enters_keys(cmd).then(|| self.raw_of(cmd));
         let mut gate = Gate::new(
@@ -1640,7 +1667,7 @@ impl Brain {
             &s.cfg.risk_check,
             confirmations,
             s.cfg.risk_threshold,
-            &held,
+            held,
             reported.as_deref(),
             self.decider.as_mut(),
         );
@@ -1648,7 +1675,7 @@ impl Brain {
         gate.allow_fast = false;
         gate.shown_line = shown_line;
         let assessed = gate.assess(cmd, &plan.held, under, &plan.targets, context, &[image(frame)]);
-        gate.ordered_verdict(cmd, assessed, &line)
+        gate.ordered_verdict(cmd, assessed, line)
     }
 
     /// Ask the user (`WireGate.ask`).

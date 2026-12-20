@@ -1,12 +1,14 @@
 # Windows app verification
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
-Slint 1.15.1, software renderer, winit backend) and how. Most rows were run on
-earlier builds of this branch and say so. The two sections dated 2026-12-19
-say what was run on the repo's own test window that day, and what the final
-code's real-desktop tests did when they were run again (they stopped at a
-locked desktop and have not run), and the last section lists what has not
-been verified on a real PC at all.
+Slint 1.15.1, software renderer, winit backend) and how. No check on a real
+Windows PC has been made with the current build. Most rows were run on
+earlier builds of this branch (the installed app, on Windows 10) and say so.
+The two sections dated 2026-12-19 say what was run on the repo's own test
+window that day (Windows 11, an earlier stage of the code), and what the
+real-desktop tests of the final code did when they were started again (every
+start stopped at a locked desktop, so they have not run), and the last
+section lists what has not been verified on a real PC at all.
 
 ## UI
 
@@ -281,19 +283,22 @@ What ran:
   `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
   and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`; the
   unknown-focus, hung-UI-Automation, cost and real-brain password tests and
-  the `type #N` check were changed too. It was run twice: that evening
-  (2026-12-19, on a tree a little older than the final code), and again on
-  2026-12-20 at about 02:00, on the final code, built with the GNU toolchain
-  (0.13 s). Each run: **1 passed and 22 failed**, every failure at the
-  precondition "the desktop is locked; unlock it and run again". The one that
-  passed (`backends_are_made_again_on_a_new_thread`) does not use the
-  desktop. So the gated suite did **not** run on the final code: 22 of its 23
-  tests stopped at that check, before any of them started the fixture. The
-  two new tests have never run on a desktop in any form. The other 20 passed
-  only in the 21-test run above, before the later changes to the focus check
-  (the wait after UI Automation element actions, the budget of 8 s plus 200
-  ms for each later part of a typed text) and to some of those tests. They
-  need to be run again on an unlocked desktop.
+  the `type #N` check were changed too. Twelve starts of the 23 are on record,
+  all built with the GNU toolchain: twice on the evening of 2026-12-19 (on a
+  tree a little older than the final code), once on 2026-12-20 at about 02:00
+  (on the tree as it was then, before the last changes to the code), and nine
+  times on 2026-12-20, from 06:15 to 06:55 at five-minute intervals, on the
+  final code. Each start took about 0.1 s and ended the same way: **1 passed
+  and 22 failed**, every failure at the precondition "the desktop is locked;
+  unlock it and run again". The one that passed
+  (`backends_are_made_again_on_a_new_thread`) does not use the desktop. So the
+  gated suite did **not** run on the final code: 22 of its 23 tests stopped at
+  that check, before any of them started the fixture. The two new tests have
+  never run on a desktop in any form. The other 20 passed only in the 21-test
+  run above, before the later changes to the focus check (the wait after UI
+  Automation element actions, the budget of 8 s plus 200 ms for each later
+  part of a typed text, at most 20 s) and to some of those tests. They need to
+  be run again on an unlocked desktop.
 
 Results, from the 21-test run:
 
@@ -332,8 +337,10 @@ Limits that stand after this run:
   does not close it. Since that run the same wait also follows an action by
   element number through UI Automation (press, focus or fill), and a typed
   text's later parts are checked again within 8 s plus 200 ms for each later
-  part (it was 8 s for the whole line). Neither change has run on a real
-  desktop.
+  part, at most 20 s for all the checks of a line (the brain waits 30 s for a
+  line's result): a text with very many parts stops part way as unchecked and
+  says how many characters it typed (it was 8 s for the whole line). Neither
+  change has run on a real desktop.
 - UI Automation knows only what an app reports. An app that exposes no
   accessibility tree can look as if it had no password field. Only the
   fixture was run against this.
@@ -343,6 +350,23 @@ Limits that stand after this run:
 None of the following has been run on a real Windows PC with the current
 build. Where a test or an earlier build covers part of it, that is said.
 
+- **The installed app, as a whole, with the current build.** The rows of
+  "Features on a real PC" and of the single-file installer were run on an
+  earlier build, on Windows 10 Home 19045, and the task rows with one model
+  (`anthropic:claude-haiku-5-5`): no run of another provider is on record.
+  The logo section was checked on a build that is older than the current
+  tree too. On Windows 11 only the repo's own test window
+  (`skynet-fixture`) was used, never the installed app.
+- **The password question in the tray app's own pill.** The tests that cover
+  it answer the question themselves: the tray app's pill window was not
+  involved (see the table above, "The real `skynet-brain.exe` and the real
+  client").
+- **The Demo model's refusal, and the offline try-out's Dry-run-only start,
+  in the app.** The refusal is covered by unit tests and by tests with a real
+  brain and a scripted client
+  (`clients/brain/server/tests/demo_never_acts.rs`,
+  `clients/app/src/brain_pair.rs`), the Dry-run-only start by unit tests only
+  (`live.rs`). Neither was tried on a real PC.
 - **Live against a real Gemini or OpenAI account.** The question SkyNet asks
   before the first use of each company (Use, Cancel), the restart that Use
   causes and whether Live starts after it, the withdrawal button and the
@@ -362,17 +386,19 @@ build. Where a test or an earlier build covers part of it, that is said.
   apps and WPF apps. Only a classic edit control with the password style and
   a UI Automation search over the fixture were run.
 - **Drive beyond its consent dialog.**
-- **The final tree's gated tests (`e2e_background.rs`).** Run twice, on the
-  evening of 2026-12-19 and on 2026-12-20 on the final code: both times 22 of
-  23 stopped on a locked desktop (above), so the suite has not run on the
-  final code. Never run on a desktop in any form:
+- **The final tree's gated tests (`e2e_background.rs`).** Started 12 times
+  (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
+  nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on
+  a locked desktop (above), so the suite has not run on the final code. Never
+  run on a desktop in any form:
   `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
   and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`.
   Not run since the focus check changed (the wait after UI Automation element
   actions, the budget of 8 s plus 200 ms for each later part of a typed
-  text): the other 20, including `type #N`, the unknown-focus and
-  hung-UI-Automation tests and the real brain's question before typing into
-  the password field. The fixture is the only target any of them ever had.
+  text, at most 20 s): the other 20, including `type #N`, the unknown-focus
+  and hung-UI-Automation tests and the real brain's question before typing
+  into the password field. The fixture is the only target any of them ever
+  had.
 - **The brain's 7-second wait for a focus answer.** When a client that offers
   `focus.kind` does not answer within 7 s, the brain treats the focus as
   unknown and asks. That path has no test.
@@ -382,12 +408,19 @@ build. Where a test or an earlier build covers part of it, that is said.
   (`clients/brain/server/tests/mcp_e2e.rs`), not by Claude Code with the tray
   app. The Administrators-owner rule for an elevated brain, and the error a
   caller that is not elevated gets for one (it cannot check whose brain it
-  is, and sends nothing to it), have unit tests only (`control.rs`); no
+  is, and sends nothing to it, whether it picks the brain by discovery or
+  from the file `SKYNET_PORT` names), have unit tests only (`control.rs`); no
   elevated process was started.
 - **The installer rows on the current tree** (install, upgrade, uninstall,
   offline): last run on an earlier build, see above.
-- **The first push to talk after the brain starts, on the current build**
-  (the model loads then), and the memory a loaded model takes.
+- **Remove my data too** (`skynet.exe --remove-user-data`, the uninstall
+  page's checkbox): not run on a real PC, see the single-file installer table.
+  Its folder removal and its conditions are unit-tested.
+- **A spoken request through a real microphone, and the first push to talk
+  after the brain starts, on the current build** (the model loads then), and
+  the memory a loaded model takes. On the earlier build the microphone did
+  not pick up audio played from the speakers, so a person speaking was never
+  tried ("real voice: owner to try" in the table above).
 - **The popover's capped message banner and the Voice step's handlers in
   setup:** not looked at on a real screen. A long message scrolls inside the
   banner (capped at 116 px, 72 px in a short window), and a question with

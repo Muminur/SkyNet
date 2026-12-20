@@ -70,7 +70,9 @@ computer, that company's Live may still hear and see; each covers its own
 company only), `SKYNET_LIVE_AGREED` (the Live companies the person agreed
 to: comma-separated `gemini`, `openai`; see Live mode below),
 `SKYNET_GROUNDER` (Live's pixel grounder,
-default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
+default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
+vendor is not in the Rust brain yet, so by default Live resolves by
+accessibility only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
@@ -197,7 +199,13 @@ confirm pill.
   administrator and this program does not, so it cannot check that the brain
   is yours; nothing was sent to it. Run both as administrator, or neither".
   A silent or elevated brain that ranks no higher than one that proved itself
-  is passed over for it (`control.rs`, `decide`).
+  is passed over for it (`control.rs`, `decide`). With `SKYNET_PORT` set, the
+  same error is given when the control file for that port is the
+  Administrators group's and the process it names is still running (and the
+  caller is not elevated): nothing is sent to it, and no local session
+  answers in its place. A file for that port that is someone else's, or that
+  names a process that has ended, is still passed over, and a local session
+  answers (next bullet).
 - With no brain at all, or a brain with no app session connected, a local
   session answers in dry-run without screen frames (this brain does not
   capture). A task there ends with "no screen picture arrived: no app is
@@ -244,12 +252,12 @@ sees frames (at most its fps while the user talks or a tool runs, one per
 `act` (command lines; `@"target"` and find refs become coordinates, a raw
 coordinate is refused unless it lies within 16 px of something `find`
 returned), `find` (AX tree via `ax.query`, then a choice question to the
-decider, then the grounder), `check` (a yes/no to the decider on a frame
-taken after the last action), `say`, `draw` and `task`
-(delegate/add/status/stop). A batch holds the one acting turn and goes
-through the gate, the mode and the acting lock like an Insert; a stop
-cancels every running tool. A call the provider delivers again after a
-reconnect is answered from memory, never run twice.
+decider, then the grounder if there is one, see `SKYNET_GROUNDER`), `check`
+(a yes/no to the decider on a frame taken after the last action), `say`,
+`draw` and `task` (delegate/add/status/stop). A batch holds the one acting
+turn and goes through the gate, the mode and the acting lock like an
+Insert; a stop cancels every running tool. A call the provider delivers
+again after a reconnect is answered from memory, never run twice.
 
 Backends: `gemini-live:` (setup, tool calls, session resumption across
 `goAway` and drops), `openai-realtime:` (server VAD, `input_image` items,
@@ -323,7 +331,10 @@ after a yes to "could not check" and nothing was typed, the line is no
 password entry, and neither its text was shown nor its risk checked: the
 brain runs it through the gate again, once, as an ordinary line (the risk
 check, and a question that shows the text if it asks) and sends it, without
-`secure_ok`, only if the gate allows it; a No there is a deny. After a yes
+`secure_ok`, only if the gate allows it; a No there is a deny. That pass
+judges the line as the first one did: with the text typed since the last
+Return, and the keys held, as they were before the line first ran (so a
+Return is judged on the whole typed line; `assess_plain`). After a yes
 to "enters text into a password field" the refusal stands, and so it does
 when some characters were typed already: the planner is told the focus is
 no password field any more. When a client refuses part way through a line (the focus changed to a
@@ -347,10 +358,16 @@ confirmed for, a password field stays masked, and the text typed there
 (three characters or more) is scrubbed from everything shown, logged or told
 to the model afterwards (`shown`, `shown_ran`, `mark_secure`, `learn_secret`
 and `scrub` in `planner.rs`). A line confirmed only for "could not check"
-stays masked too, but its text is not learned and nothing else is rewritten
-for it (`mark_unsure`); it is shown as written again if the client finds an
-ordinary field (`unmark_unsure`). A client's refusal of a key line keeps only
-its fixed words (`safe_key_error`).
+stays masked too (`mark_unsure`); once the client typed it, its text (three
+characters or more) is scrubbed for the rest of that task (its title, notes,
+what the model says and the outcome kept of it), as nothing could tell it is
+not a password. It is shown as written again, and nothing is learned, if
+the client finds an ordinary field (`unmark_unsure`); if the line sent
+again there is then refused for a password field, it is a password entry
+after all (`mark_secure`), and if it is refused because the focus cannot
+be checked, it is masked again as "could not check" (`mark_unsure`). A
+client's refusal of a key line keeps only its fixed words
+(`safe_key_error`).
 
 This is only as good as the client's answer. The Windows client says
 `unknown` for a window with a password field whose focus it cannot read, or

@@ -397,6 +397,7 @@ fn owner_ok(owner: &str, me: &str, admin_member: bool) -> bool {
 /// Whether this user owns `path` (Windows: the file's owner SID is this
 /// process's user, or Administrators for a member of that group, see
 /// [`owner_ok`]). Elsewhere the folder's permissions decide.
+#[cfg(test)]
 fn owned_by_me(path: &Path) -> bool {
     ownership(path) == Owned::Mine
 }
@@ -549,13 +550,24 @@ fn elevated_error(ep: &Endpoint) -> String {
 /// `path`, checked as discovery checks a file: this user's, and naming a
 /// process that still runs when it names one. None: no brain to ask (no
 /// such file, or not one to trust, nothing listening, or what listens does
-/// not prove it holds the file's token). See [`request_to`].
+/// not prove it holds the file's token). A brain run as administrator while
+/// this caller is not is an error that says so. See [`request_to`].
 pub fn request(path: &Path, op: &str, args: &Map<String, Value>) -> Option<Value> {
     let endpoint = read_endpoint(path)?;
-    if !owned_by_me(path) || !names_a_live_process(&endpoint) {
-        return None;
+    let alive = names_a_live_process(&endpoint);
+    request_as(&endpoint, ownership(path), alive, op, args)
+}
+
+/// [`request`] for an endpoint already read: whose its file is (`owned`)
+/// and whether the process it names still runs (`alive`). A live brain run
+/// as administrator, asked by a caller that is not, is said as discovery
+/// says it ([`elevated_error`]), not passed over.
+fn request_as(endpoint: &Endpoint, owned: Owned, alive: bool, op: &str, args: &Map<String, Value>) -> Option<Value> {
+    match (owned, alive) {
+        (_, false) | (Owned::Other, _) => None,
+        (Owned::Elevated, true) => Some(json!({"error": elevated_error(endpoint)})),
+        (Owned::Mine, true) => request_to(endpoint, op, args),
     }
-    request_to(&endpoint, op, args)
 }
 
 /// The most a call waits for the brain's answer, by operation. The brain
@@ -1188,6 +1200,20 @@ mod tests {
             "the SkyNet brain at 127.0.0.1:8765 runs as administrator and this program does not, so it cannot check \
              that the brain is yours; nothing was sent to it. Run both as administrator, or neither"
         );
+    }
+
+    /// The file SKYNET_PORT names belongs to a brain run as administrator
+    /// while this caller is not: said, as discovery says it, rather than
+    /// passed over for a local session the person did not mean.
+    #[test]
+    fn the_file_skynet_port_names_of_an_elevated_brain_is_said() {
+        let e = ep(false, 1, 8765);
+        let answer = request_as(&e, Owned::Elevated, true, "run_task", &Map::new());
+        assert_eq!(error_of(&answer), elevated_error(&e), "{answer:?}");
+        // Its process has ended, or the file is someone else's: no brain there, as before.
+        assert_eq!(request_as(&e, Owned::Elevated, false, "run_task", &Map::new()), None);
+        assert_eq!(request_as(&e, Owned::Other, true, "run_task", &Map::new()), None);
+        assert_eq!(request_as(&e, Owned::Mine, false, "run_task", &Map::new()), None);
     }
 
     #[test]

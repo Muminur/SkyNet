@@ -85,9 +85,9 @@ capability), so the brain asks the user first, with confirmations off too.
   milliseconds.
 - Typed text is checked again before each part after a Tab or line break
   (100 ms after it, and 8 s for the whole line plus 200 ms for each later
-  part; past that it is unknown). A refusal says how many characters went
-  out before it. The brain asks once and, on yes, sends only what was not
-  typed yet.
+  part, at most 20 s; the brain waits 30 s for a line's result. Past that it
+  is unknown). A refusal says how many characters went out before it. The
+  brain asks once and, on yes, sends only what was not typed yet.
 - Limit: the check and the key are two steps. After a click, a Tab or a line
   break, and after an action by element number through UI Automation (press,
   focus or fill), the check waits 100 ms for the focus to settle, which
@@ -201,13 +201,17 @@ has the dates, builds and results; in short:
   the setup programs.
 - On a Windows 11 PC, on 2026-12-19, `tests/e2e_background.rs` against the
   fixture: all 21 tests passed at an earlier stage of the tree. The final
-  tree has 23, and both runs of those 23 (on the evening of 2026-12-19, and
-  on 2026-12-20 on the final code) were blocked by a locked desktop: each had
-  22 stop at the "desktop is locked" check and 1, which does not need the
-  desktop, pass. So the final tests have not run on a real desktop: the two
-  new ones in no form, and the other 20 only at that earlier stage, before
-  the changes to the focus check since (the wait after element actions, the
-  longer budget for long texts) and to some of those tests.
+  tree has 23, and every one of the 12 starts of those 23 on record was
+  blocked by a locked desktop (twice on the evening of 2026-12-19 and once on
+  2026-12-20, on slightly older code, and nine times on 2026-12-20, on the
+  final code): each had 22 stop at the "desktop is locked" check and 1, which
+  does not need the desktop, pass. So the final tests have not run on a real
+  desktop: the two new ones in no form, and the other 20 only at that
+  earlier stage, before the changes to the focus check since (the wait after
+  element actions, the longer budget for long texts, at most 20 s) and to
+  some of those tests.
+- Nothing of the installed app has been run on a real PC with the current
+  build: its checks (above) are from earlier builds, on Windows 10.
 
 Not run on a real PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several

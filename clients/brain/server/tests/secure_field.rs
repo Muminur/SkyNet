@@ -596,7 +596,7 @@ fn a_denied_typing_line_leaves_its_text_nowhere() {
 
 #[test]
 fn keys_into_a_focus_the_client_could_not_check_ask_first_and_no_model_hears_of_them() {
-    let m = serve(vec![chat("type \"hunter2x\"\n"), chat("done \"signed in\"\n")]);
+    let m = serve(vec![chat("type \"hunter2x\"\n"), chat("done \"signed in with hunter2x\"\n")]);
     let b = brain(&m);
     let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
     c.send("input.text.append", json!({"text": "sign in with hunter2x"}));
@@ -608,9 +608,33 @@ fn keys_into_a_focus_the_client_could_not_check_ask_first_and_no_model_hears_of_
     // Asked before any risk call: the gate's verdict carries no score.
     let verdicts: Vec<&Value> = c.seen.iter().filter(|e| e["type"] == "computer.safety.finished").collect();
     assert!(verdicts.iter().all(|v| v["data"].get("risk").is_none()), "{verdicts:?}");
-    // "Could not check" is not "a password field": the line stays masked in what is kept of
-    // it, but nothing else is rewritten, the person's words that named the task among them.
-    assert_eq!(end["data"]["title"], "sign in with hunter2x", "{end}");
+    // Typed with the yes, into a field nobody could check: for this task the text may be a
+    // password, so the person's words that named the task, and the model's own words after
+    // it, are masked from then on.
+    assert_eq!(end["data"]["title"], "sign in with •••••••", "{end}");
+    let typed_at = c
+        .seen
+        .iter()
+        .position(|e| e["type"] == "computer.commands" && e.to_string().contains("type \\\"hunter2x\\\""))
+        .unwrap();
+    for e in c.seen[typed_at..].iter().filter(|e| e["type"] != "computer.commands") {
+        assert!(!e.to_string().contains("hunter2x"), "{e}");
+    }
+}
+
+/// Typed with a yes to "could not check": what is learned holds for this
+/// task only. The next task in the same session is told as it came.
+#[test]
+fn text_typed_after_could_not_check_is_masked_for_its_own_task_only() {
+    let m = serve(vec![chat("type \"hunter2x\"\n"), chat("done \"signed in\"\n"), chat("done \"noted\"\n"), chat("done \"noted\"\n")]);
+    let b = brain(&m);
+    let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
+    c.send("input.text.append", json!({"text": "sign in with hunter2x"}));
+    let end = c.run(ended).unwrap_or_else(|| panic!("{:?}", c.seen));
+    assert_eq!(end["data"]["title"], "sign in with •••••••", "{end}");
+    c.send("input.text.append", json!({"text": "write down hunter2x was the old one"}));
+    let next = c.run(|e| ended(e) && e["data"]["task_id"] != end["data"]["task_id"]).unwrap_or_else(|| panic!("{:?}", c.seen));
+    assert_eq!(next["data"]["title"], "write down hunter2x was the old one", "{next}");
 }
 
 #[test]
@@ -803,12 +827,14 @@ fn a_focus_that_is_no_password_field_after_all_is_typed_once_more_only_after_cou
     let b = brain(&m);
     let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
     c.once = vec![("type \"hunter2x\"", true, NOT_SECURE_FIELD, 0)];
-    c.send("input.text.append", json!({"text": "type the code"}));
+    c.send("input.text.append", json!({"text": "please enter hunter2x for me"}));
     let end = c.run(ended).unwrap_or_else(|| panic!("{:?}", c.seen));
     assert_eq!(end["data"]["state"], "done", "{:?}", c.seen);
     let sent: Vec<(String, bool)> = c.lines.iter().filter(|(l, _, _)| l.starts_with("type ")).map(|(l, ok, _)| (l.clone(), *ok)).collect();
     assert_eq!(sent, [("type \"hunter2x\"".to_string(), true), ("type \"hunter2x\"".to_string(), false)]);
     assert_eq!(c.asked().len(), 1, "{:?}", c.asked());
+    // It went into an ordinary field: nothing is learned, the person's words stay as written.
+    assert_eq!(end["data"]["title"], "please enter hunter2x for me", "{end}");
 
     // Said yes to "a password field": never typed again; the model is told to look first.
     let m = serve(vec![chat("type \"hunter2x\"\n"), chat("done \"stopped\"\n")]);
@@ -837,4 +863,49 @@ fn a_dry_run_keeps_typing_lines_masked_in_what_it_writes_down_and_tells_the_mode
     assert!(written.contains(MASKED.replace('"', "\\\"").as_str()), "{written}");
     assert!(!request(&m, 1).contains("hunter2x"), "{}", request(&m, 1));
     assert!(!told(&c).contains("hunter2x"), "{}", told(&c));
+}
+
+/// A Return the person said yes to as "could not check", which the client
+/// then finds going into an ordinary field: it is judged as it would have
+/// been before it ran, the whole line typed in pieces before it included.
+#[test]
+fn a_return_gated_again_on_a_plain_field_checks_the_whole_typed_line() {
+    // Into the Name field (clicked): a Return there is no unknown focus to the risk check.
+    let m = serve(vec![chat("click 260 30\ntype \"skynet run --text hi\"\npress return\n"), chat("done \"ran\"\n")]);
+    let b = brain(&m);
+    let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
+    c.once = vec![("press return", true, NOT_SECURE_FIELD, 0)];
+    // Yes to "could not check" for the text and for the Return; no to anything after.
+    c.answers = vec![true, true, false];
+    c.send("input.text.append", json!({"text": "start it"}));
+    c.run(ended).unwrap_or_else(|| panic!("{:?}", c.seen));
+    let reasons: Vec<String> = c
+        .seen
+        .iter()
+        .filter(|e| e["type"] == "computer.safety.finished" && e["data"]["outcome"] == "confirm")
+        .map(|e| e["data"]["reason"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons[2].starts_with("starts another SkyNet agent"), "{reasons:?}");
+    let returns: Vec<&(String, bool, bool)> = c.lines.iter().filter(|(l, _, _)| l == "press return").collect();
+    assert_eq!(returns.len(), 1, "never sent again after the no: {:?}", c.lines);
+}
+
+/// After a yes to "could not check" the client found an ordinary field, and
+/// the line sent again plain was then refused for a password field (the
+/// focus moved meanwhile): the line is a password entry after all, so its
+/// text is masked in the task's title and the stop that names it.
+#[test]
+fn a_password_refusal_of_the_line_sent_again_masks_it_as_a_password() {
+    let m = serve(vec![chat("type \"hunter2x\"\n"), chat("done \"never\"\n")]);
+    let b = brain(&m);
+    let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
+    c.once = vec![("type \"hunter2x\"", true, NOT_SECURE_FIELD, 0), ("type \"hunter2x\"", false, SECURE_FIELD_KEYS, 0)];
+    c.send("input.text.append", json!({"text": "sign in with hunter2x"}));
+    let end = c.run(ended).unwrap_or_else(|| panic!("{:?}", c.seen));
+    assert_eq!(end["data"]["state"], "stopped", "{:?}", c.seen);
+    assert_eq!(end["data"]["title"], "sign in with •••••••", "{end}");
+    let stop = c.seen.iter().find(|e| e["type"] == "error").expect("said why it stopped");
+    assert!(!stop.to_string().contains("hunter2x"), "{stop}");
+    assert!(stop["data"]["message"].as_str().unwrap_or_default().contains(MASKED), "{stop}");
 }

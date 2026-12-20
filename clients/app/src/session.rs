@@ -16,8 +16,8 @@ use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
 use skynet_client_core::lines::Line;
 use skynet_client_core::protocol::{
-    BrainEvent, CONFIRM_SECURE_ENTRY, ClockReport, CommandResult, MIN_SECRET_CHARS, Mode, NOT_SECURE_FIELD, SAFE_BAD_COMMANDS,
-    password_refusal, replace_token, safe_key_error,
+    BrainEvent, CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED, ClockReport, CommandResult, MIN_SECRET_CHARS, Mode,
+    NOT_SECURE_FIELD, SAFE_BAD_COMMANDS, password_refusal, replace_token, safe_key_error,
 };
 use skynet_client_core::safety::{ConfirmPolicy, line_enters_keys};
 use skynet_client_core::session::UserMonitor;
@@ -946,10 +946,14 @@ type Lines = BTreeMap<String, (String, Option<bool>)>;
 /// brain's stop may name them, so its message and notes are masked too.
 /// Only in memory, only the last few, and only for the session it learned
 /// them in (`follow`); History and Memory are rewritten once (`Event::Secret`).
+/// Also the texts typed with a yes to "could not check" (`unsure`): not
+/// known to be passwords, so masked in what this session shows and keeps
+/// from then on, but no other record is rewritten for them.
 #[derive(Default)]
 struct Secrets {
     session: Option<String>,
     texts: Vec<String>,
+    unsure: Vec<String>,
     held: Vec<String>,
 }
 
@@ -982,6 +986,20 @@ impl Secrets {
         new
     }
 
+    /// Learn the text `line` typed with a yes to "could not check"
+    /// (`reason`), when the client reports it typed (ok, not a dry run): the
+    /// field may have been a password field. Whether it is new.
+    fn learn_unsure(&mut self, line: &str, secure_ok: Option<bool>, result: Option<&CommandResult>, reason: Option<&str>) -> bool {
+        let typed = result.is_some_and(|r| r.ok && !planned_only(r));
+        let asked = secure_ok == Some(true) && reason.is_some_and(|r| r.starts_with(CONFIRM_SECURE_UNCHECKED));
+        let Some(t) = typed_text(line).filter(|_| typed && asked) else { return false };
+        if t.chars().count() < MIN_SECRET_CHARS || self.texts.contains(&t) || self.unsure.contains(&t) {
+            return false;
+        }
+        keep(&mut self.unsure, t);
+        true
+    }
+
     /// A key line that failed without running: its text is not known to be
     /// a password, but nothing may repeat it.
     fn hold(&mut self, line: &str) {
@@ -999,7 +1017,17 @@ impl Secrets {
 
     /// `text` with what was learned masked (titles, replies, step lines).
     fn scrub(&self, text: &str) -> String {
+        scrubbed(text, &self.learned())
+    }
+
+    /// `text` with only the texts known to be passwords masked.
+    fn scrub_known(&self, text: &str) -> String {
         scrubbed(text, &self.texts)
+    }
+
+    /// Every text learned: known passwords, and those typed after "could not check".
+    fn learned(&self) -> Vec<String> {
+        self.texts.iter().chain(&self.unsure).cloned().collect()
     }
 
     /// `text` with what was learned, what was held and the text of every key
@@ -1013,7 +1041,7 @@ impl Secrets {
         let waiting = pending.values().filter(|(l, _)| line_enters_keys(l)).filter_map(|(l, _)| typed_text(l));
         let maybe: Vec<String> = self.held.iter().cloned().chain(waiting).collect();
         let (short, long): (Vec<String>, Vec<String>) = maybe.into_iter().partition(|t| t.chars().count() < SHORT_HELD);
-        let all: Vec<String> = self.texts.iter().cloned().chain(long).collect();
+        let all: Vec<String> = self.learned().into_iter().chain(long).collect();
         let mut out = scrubbed(text, &all);
         for t in short.iter().filter(|t| t.chars().count() >= MIN_SECRET_CHARS) {
             out = replace_token(&out, t, PASSWORD_MASK);
@@ -1077,7 +1105,7 @@ fn report_steps<T: Transport>(
     let session = c.session.clone().unwrap_or_default();
     secrets.follow(c.session.as_deref());
     let dry = mode == Mode::DryRun.as_str();
-    let mut learned = false;
+    let (mut learned, mut unsure) = (false, false);
     for r in c.results.iter().skip(*reported) {
         // History keeps the line and its error as they may be shown.
         let (raw, secure_ok) = lines.remove(&r.cmd_id).unwrap_or_default();
@@ -1085,6 +1113,8 @@ fn report_steps<T: Transport>(
             learned = true;
             notify(Event::Secret(SecretText(text)));
         }
+        // Typed with a yes to "could not check": this session's own records only, never `Event::Secret`.
+        unsure |= secrets.learn_unsure(&raw, secure_ok, Some(r), c.confirm_reason(&r.cmd_id));
         let hide = masked(&raw, secure_ok, Some(r), dry);
         if hide && !r.ok {
             secrets.hold(&raw);
@@ -1103,17 +1133,28 @@ fn report_steps<T: Transport>(
     }
     *reported = c.results.len();
     if learned {
-        retitle(tasks, secrets, &session, mode, notify);
+        retitle(tasks, |t: &str| secrets.scrub_known(t), |_| true, &session, mode, notify);
+    }
+    if unsure {
+        // Only the task the line ran for (the active one): no other record is rewritten.
+        retitle(tasks, |t: &str| secrets.scrub(t), |row| row.state == "active", &session, mode, notify);
     }
 }
 
-/// The session's tasks whose title holds a password entry's text, told
-/// again with it masked: History and history.json, Memory, and the popover
-/// take the new title in place of the old one.
-fn retitle(tasks: &mut BTreeMap<String, TaskRow>, secrets: &Secrets, session: &str, mode: &str, notify: &Notify) {
+/// The session's tasks (those `which` takes) whose title holds a text
+/// `scrub` masks, told again with it masked: History and history.json,
+/// Memory, and the popover take the new title in place of the old one.
+fn retitle(
+    tasks: &mut BTreeMap<String, TaskRow>,
+    scrub: impl Fn(&str) -> String,
+    which: impl Fn(&TaskRow) -> bool,
+    session: &str,
+    mode: &str,
+    notify: &Notify,
+) {
     let mut changed = false;
-    for row in tasks.values_mut() {
-        let title = secrets.scrub(&row.title);
+    for row in tasks.values_mut().filter(|r| which(r)) {
+        let title = scrub(&row.title);
         if title == row.title {
             continue;
         }
@@ -2851,6 +2892,19 @@ mod tests {
         assert!(s.learn("type \"maybe1\"", None, Some(&unchecked), None).is_empty());
         assert!(s.learn("type \"maybe1\"", Some(true), Some(&plain), Some(ENTRY)).is_empty());
         assert!(s.learn("type \"maybe1\"", Some(true), Some(&typed), None).is_empty());
+        // A yes to "could not check" that the client typed: held for this session's own
+        // records (`learn_unsure`), not a known password. Not when it went to an ordinary
+        // field, nor in a dry run.
+        let mut u = Secrets::default();
+        let dry_typed = CommandResult { observed: Some(json!({"via": "dry-run"})), ..typed.clone() };
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&plain), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&dry_typed), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(ENTRY)));
+        assert!(!u.learn_unsure("type \"maybe1\"", None, Some(&typed), None));
+        assert!(u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(CONFIRM_SECURE_UNCHECKED)), "once");
+        assert_eq!(u.scrub("sign in with maybe1"), format!("sign in with {PASSWORD_MASK}"));
+        assert_eq!(u.scrub_known("sign in with maybe1"), "sign in with maybe1");
         let element = result("c1", Some(skynet_client_core::protocol::SECURE_FIELD_ELEMENT));
         assert_eq!(s.learn("type #3 \"elem1\"", None, Some(&element), None), ["elem1"], "a password element");
         assert!(s.learn("type \"hello\"", None, Some(&typed), None).is_empty(), "ordinary text is no secret");
@@ -3319,13 +3373,30 @@ mod tests {
             let secret = format!("h2u{plain}{}", crate::history::now_ms() % 1_000_000);
             let case = format!("plain {plain}");
             let o = Opts { gate: true, earlier: true, plain, ..Opts::default() };
-            let left = password_run_with(&secret, "sign me in", Answer::Yes, o);
+            let title = format!("sign in with {secret}");
+            let left = password_run_with(&secret, &title, Answer::Yes, o);
             assert!(!left.seen.iter().any(|e| matches!(e, Event::Secret(_))), "{case}: learned as a password: {:?}", left.seen);
             let (history, memory) = (&left.files[left.files.len() - 2], &left.files[left.files.len() - 1]);
             assert!(history.contains(&format!("log in with {secret} please")), "{case}: an earlier record was rewritten: {history}");
             assert!(history.contains(&format!("used {secret}")), "{case}: {history}");
             assert!(memory.contains(&format!("log in with {secret} please")), "{case}: Memory was rewritten: {memory}");
             assert_eq!(left.typed, [secret.clone()], "{case}");
+            // Typed with the yes, into a field nobody could check: this task's own title is
+            // masked from then on. Typed into an ordinary field: nothing is learned.
+            let masked_title = format!("sign in with {m}");
+            let last_title = left.seen.iter().rev().find_map(|e| if let Event::Task(t) = e { Some(t.title.clone()) } else { None });
+            if plain {
+                assert_eq!(last_title.as_deref(), Some(title.as_str()), "{case}");
+                assert!(history.contains(&title), "{case}: {history}");
+            } else {
+                assert_eq!(last_title.as_deref(), Some(masked_title.as_str()), "{case}");
+                assert!(!history.contains(&title), "{case}: this task's record keeps it: {history}");
+                assert!(history.contains(&masked_title), "{case}: {history}");
+                let typed_at = left.seen.iter().position(|e| matches!(e, Event::Step { step, .. } if step.ok)).unwrap();
+                for e in &left.seen[typed_at..] {
+                    assert!(!format!("{e:?}").contains(&title), "{case}: told after it was typed: {e:?}");
+                }
+            }
             let steps = steps_of(&left);
             if plain {
                 // The confirmed line, refused: masked. The line typed into the ordinary field: as it came.

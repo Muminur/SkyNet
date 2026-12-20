@@ -446,11 +446,18 @@ const RECHECK_BUDGET: Duration = Duration::from_secs(8);
 /// What each later part of a typed line adds to [`RECHECK_BUDGET`]: its wait and a quick check.
 const RECHECK_PER_PART: Duration = Duration::from_millis(200);
 
+/// The most one line's checks again may take, however many parts it has:
+/// well inside the brain's 30 s wait for the line's result, so a very long
+/// text stops part way as unchecked (and says how much it typed) rather
+/// than run on after the brain gave up on it.
+const RECHECK_BUDGET_CAP: Duration = Duration::from_secs(20);
+
 /// The budget of one line's checks again: [`RECHECK_BUDGET`], and more for
 /// each later part (`later_parts`), so a long text with many line breaks
-/// still has each part checked rather than called unchecked part way.
+/// still has each part checked rather than called unchecked part way, up to
+/// [`RECHECK_BUDGET_CAP`].
 fn recheck_budget(parts: usize) -> Duration {
-    RECHECK_BUDGET + RECHECK_PER_PART * u32::try_from(parts).unwrap_or(u32::MAX)
+    (RECHECK_BUDGET + RECHECK_PER_PART * u32::try_from(parts).unwrap_or(u32::MAX)).min(RECHECK_BUDGET_CAP)
 }
 
 /// The parts of the line's typed text after the first (after each Tab or
@@ -1218,6 +1225,13 @@ mod tests {
             });
             assert_eq!(kind, FocusKind::Plain, "part {i}");
         }
+        // Never past the cap, well inside the brain's 30 s wait for the result: a text of
+        // very many parts stops part way as unchecked rather than outlast that wait.
+        assert_eq!(recheck_budget(60), RECHECK_BUDGET + RECHECK_PER_PART * 60);
+        assert_eq!(recheck_budget(60), RECHECK_BUDGET_CAP);
+        assert_eq!(recheck_budget(300), RECHECK_BUDGET_CAP);
+        assert_eq!(recheck_budget(usize::MAX), RECHECK_BUDGET_CAP);
+        const { assert!(RECHECK_BUDGET_CAP.as_secs() == 20) };
     }
 
     /// A focus that cannot be told about is never "plain": a null window,

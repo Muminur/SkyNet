@@ -14,7 +14,7 @@ prompt, no UAC):
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | about 22.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 650 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup.exe` | about 22.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
 | `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:
@@ -28,14 +28,14 @@ What a setup installs:
    `%USERPROFILE%\.skynet\models\parakeet-tdt-0.6b-v3-int8`, where the
    app and the brain look for them, with the names, sizes and SHA-256s of
    `parakeet:v3` in `clients/brain/server/src/local_speech.rs`. It is
-   optional: **Options > On-device speech (about 650 MB)**, ticked by
+   optional (about 670 MB): **Options > On-device speech**, ticked by
    default (`InstallSpeechModel=0` on the command line leaves it out). It is
    not vital: if the download fails, SkyNet is still installed and
    **Settings > Voice > Download** gets the model later.
 
 <p>
   <img src="../../../assets/windows/real/setup-exe-welcome.png" alt="SkyNet Setup: Install SkyNet for you, with on-device speech, the MIT license link, Options, Install and Cancel." width="49%">
-  <img src="../../../assets/windows/real/setup-exe-options.png" alt="SkyNet Setup Options: the On-device speech (about 650 MB) checkbox, ticked." width="49%">
+  <img src="../../../assets/windows/real/setup-exe-options.png" alt="SkyNet Setup Options: the On-device speech checkbox, ticked." width="49%">
 </p>
 
 Apps & features shows one entry, **SkyNet** (the bundle); both MSIs are
@@ -71,7 +71,7 @@ removes it on uninstall too.
 
 The download goes through `%LOCALAPPDATA%\Package Cache` (Burn's cache)
 and is deleted there once the model is installed: about 1.3 GB on the
-system drive while it installs, 650 MB after. Burn keeps only the setup's
+system drive while it installs, 670 MB after. Burn keeps only the setup's
 engine (about 1.4 MB, also for the offline setup) and the SkyNet MSI
 (about 21.5 MB) in that cache, for the uninstall.
 

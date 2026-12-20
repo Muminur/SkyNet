@@ -59,8 +59,8 @@
     },
     "user": "One Esc clears every drawing (draw.event cleared); Esc twice still stops everything. A click on a drawing's outline, label or close button dismisses it; its context menu erases it or every drawing in its window. Drawings on a window or element follow it when it moves (draw.event moved).",
     "x-todo": {
-      "windows": "TODO: not implemented; the Windows client does not send draw, so it only gets point and the v1 lines (which it acknowledges as no input).",
-      "linux": "TODO: not implemented; same as Windows."
+      "windows": "The Windows app (skynet.exe) sends the draw capability when its overlay started, and draw.event cleared (by user) when one Esc clears the drawings. TODO: it does not send dismissed, moved, paused or resumed. The headless skynet-windows client sets no overlay, so it does not send draw and only gets point and the v1 lines (which it acknowledges as no input).",
+      "linux": "TODO: not implemented; the Linux client sets no overlay, so it does not send draw and only gets point and the v1 lines (which it acknowledges as no input)."
     }
   },
   "$ref": "#/$defs/Envelope",
@@ -227,7 +227,7 @@
     },
     "DrawEvent": {
       "x-events": ["draw.event"], "x-direction": "client-to-brain", "x-swift": "DrawEvent",
-      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. TODO: Windows and Linux.",
+      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. The macOS client sends all of it; the Windows app (skynet.exe) sends only cleared, by user, on one Esc. TODO: the Linux client and the headless skynet-windows client do not send it.",
       "type": "object", "required": ["kind"], "additionalProperties": false,
       "properties": {
         "kind": {"enum": ["cleared", "dismissed", "moved", "paused", "resumed"]},

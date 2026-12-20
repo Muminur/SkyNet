@@ -19,8 +19,7 @@ validates against the schema; binary frames carry media with a 13-byte header
   limits and user controls. The macOS client implements it, and so does the
   Windows app (`skynet.exe`: it sends the `draw` capability when its overlay
   started, and `draw.event` `cleared` on one Esc). The Linux client and the
-  headless `skynet-windows` do not send `draw`. The schema's own `x-todo` and
-  `DrawEvent` notes still say that Windows does not; they are out of date.
+  headless `skynet-windows` do not send `draw`.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests. The one field sent outside the

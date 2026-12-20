@@ -349,8 +349,13 @@ pub const FOREIGN_PREFIXES: &[&str] = &["AIza", "AQ.", "sk-ant-", "sk-or-", "sk-
 pub fn check_format(k: &KeyKind, key: &str) -> Result<String, String> {
     let v = crate::secrets::check_key(key)?;
     // Another provider's own key (a Gemini key in the Deepgram row, an
-    // Anthropic one in OpenAI's "sk-" row): never kept or sent here.
-    if let Some(p) = FOREIGN_PREFIXES.iter().find(|p| v.starts_with(**p) && !k.prefixes.iter().any(|q| q.starts_with(**p))) {
+    // Anthropic one in OpenAI's "sk-" row): never kept or sent here. An
+    // OpenAI project key is taken in the OpenAI-compatible server's row: a
+    // gateway that passes requests on to OpenAI may take one.
+    let passes_on = |p: &str| k.env == "OPENAI_COMPATIBLE_API_KEY" && p == "sk-proj-";
+    if let Some(p) =
+        FOREIGN_PREFIXES.iter().find(|p| v.starts_with(**p) && !k.prefixes.iter().any(|q| q.starts_with(**p)) && !passes_on(p))
+    {
         let owner = KEYS.iter().find(|o| o.prefixes.iter().any(|q| q.starts_with(p))).map_or("another provider", |o| o.label);
         let a = |l: &str| crate::onboarding::article(l);
         return Err(format!(
@@ -699,7 +704,7 @@ mod tests {
         for k in KEYS {
             for p in FOREIGN_PREFIXES {
                 let key = format!("{p}{body}");
-                let own = k.prefixes.iter().any(|q| q.starts_with(p));
+                let own = k.prefixes.iter().any(|q| q.starts_with(p)) || (k.env == "OPENAI_COMPATIBLE_API_KEY" && *p == "sk-proj-");
                 let r = check_format(k, &key);
                 assert_eq!(r.is_ok(), own, "{} with a {p} key: {r:?}", k.label);
                 if let Err(e) = r {
@@ -710,10 +715,17 @@ mod tests {
             let takes_sk = k.prefixes.is_empty() || k.prefixes.contains(&"sk-");
             assert_eq!(check_format(k, &bare).is_ok(), takes_sk, "{} with a bare sk- key", k.label);
             // An OpenAI project key only where "sk-proj-" is listed (not a bare "sk-" row, not a row
-            // with no prefix).
+            // with no prefix), and in the OpenAI-compatible server's row: a gateway that passes
+            // requests on to OpenAI may take one.
             let project = format!("sk-proj-{body}");
             let r = check_format(k, &project);
-            assert_eq!(r.is_ok(), k.prefixes.contains(&"sk-proj-"), "{} with an sk-proj- key: {r:?}", k.label);
+            let takes_project = k.prefixes.contains(&"sk-proj-") || k.env == "OPENAI_COMPATIBLE_API_KEY";
+            assert_eq!(r.is_ok(), takes_project, "{} with an sk-proj- key: {r:?}", k.label);
+        }
+        // That row still refuses every other provider's own key.
+        let compatible = by_env("OPENAI_COMPATIBLE_API_KEY").unwrap();
+        for p in FOREIGN_PREFIXES.iter().filter(|p| **p != "sk-proj-") {
+            assert!(check_format(compatible, &format!("{p}{body}")).is_err(), "OpenAI-compatible with a {p} key");
         }
         let e = check_format(by_env("DEEPGRAM_API_KEY").unwrap(), &format!("AQ.{body}")).unwrap_err();
         assert_eq!(e, "That looks like a Gemini key, not a Deepgram key. Paste it in the Gemini row.");
