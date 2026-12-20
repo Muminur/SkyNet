@@ -210,6 +210,40 @@ fn gemini_stream_and_the_thinking_retry() {
     assert_eq!(reqs[1].json()["systemInstruction"], json!({"parts": [{"text": "SYS"}]}));
 }
 
+/// Gemini keys of both shapes (classic "AIza", and AI Studio's newer auth
+/// keys, "AQ."): sent in the x-goog-api-key header, never in the URL, and
+/// never in an error.
+#[test]
+fn gemini_keys_of_both_shapes_go_in_the_header_never_the_url() {
+    for key in ["AIzaSyA1234567890abcdefghijklmnopqrstu", "AQ.Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6Xe0Ua2Io9Kl3By7Tw1Zv5Rs"] {
+        let bad_key = error(400, &format!(r#"{{"error": {{"code": 400, "message": "API key not valid: {key}", "status": "INVALID_ARGUMENT"}}}}"#));
+        let m = serve(vec![
+            sse(&[json!({"candidates": [{"content": {"parts": [{"text": "done\n"}]}}]})], false),
+            // A 400 is tried once more without the thinking setting.
+            bad_key.clone(),
+            bad_key,
+            error(200, r#"{"candidates": [{"content": {"parts": [{"text": "open the menu"}]}}]}"#),
+        ]);
+        let base = format!("{}/v1beta", m.base);
+        let mut p = Gemini::new("gemini-3.1-flash-lite", Some(key.into()), &base);
+        assert_eq!(run(&mut p).unwrap(), "done\n");
+        let e = run(&mut p).unwrap_err();
+        assert!(e.contains("API key not valid: [redacted]") && !e.contains(&key[3..20]), "{e}");
+        // Speech to text through Gemini.
+        let stt = skynet_brain::stt::GeminiTranscription::new("gemini-3.5-flash-lite", Some(key.into()), &base, "");
+        let pcm: Vec<u8> = (0..4800i16).flat_map(|i| (i % 300 * 30).to_le_bytes()).collect();
+        assert_eq!(skynet_brain::stt::Stt::transcribe(&stt, &pcm, 24_000).unwrap(), "open the menu");
+        let reqs = m.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[3].path, "/v1beta/models/gemini-3.5-flash-lite:generateContent");
+        for r in &reqs {
+            assert_eq!(r.header("x-goog-api-key"), Some(key), "{}", r.path);
+            assert!(!r.path.contains(&key[3..20]) && !r.path.contains("key="), "the key is in the URL: {}", r.path);
+            assert!(r.header("authorization").is_none());
+        }
+    }
+}
+
 #[test]
 fn structured_decisions_from_any_provider() {
     let answer = |text: &str| sse(&[json!({"choices": [{"delta": {"content": text}}]})], true);

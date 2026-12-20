@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -24,8 +24,12 @@ fn home() -> PathBuf {
 
 fn cmd(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
+    // `doctor` reads the SkyNet app's saved settings (%APPDATA%\SkyNet): the
+    // temporary home's, never the real user's.
     c.env("USERPROFILE", home)
         .env("HOME", home)
+        .env("APPDATA", home.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData").join("Local"))
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("SKYNET_MCP_TOKEN");
@@ -44,7 +48,18 @@ impl Drop for Proc {
 
 /// A brain on a free port, and its port.
 fn brain(home: &Path) -> (Proc, u16) {
-    let mut child = cmd(home)
+    brain_with(home, false)
+}
+
+/// A brain as the SkyNet app starts it (`app`: SKYNET_APP_BRAIN=1), once
+/// its control file is written.
+fn brain_with(home: &Path, app: bool) -> (Proc, u16) {
+    let mut c = cmd(home);
+    c.env_remove("SKYNET_APP_BRAIN");
+    if app {
+        c.env("SKYNET_APP_BRAIN", "1");
+    }
+    let mut child = c
         .args(["--port", "0", "--print-port"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -54,7 +69,45 @@ fn brain(home: &Path) -> (Proc, u16) {
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let port = line.trim().strip_prefix("PORT ").unwrap().parse().unwrap();
+    let endpoint = control_file(home, port);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !endpoint.is_file() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     (Proc(child), port)
+}
+
+fn control_file(home: &Path, port: u16) -> PathBuf {
+    home.join(".skynet").join(format!("control-{port}.json"))
+}
+
+/// The pid of a process that has exited.
+fn dead_pid() -> u32 {
+    let mut c = Command::new("cmd").args(["/c", "exit 0"]).spawn().unwrap();
+    let pid = c.id();
+    c.wait().unwrap();
+    pid
+}
+
+/// A control file left by a brain that is gone (or a planted one), and
+/// files beside it that are not control files.
+fn plant_stale(home: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let dir = home.join(".skynet");
+    std::fs::create_dir_all(&dir).unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let stale = dir.join("control-1.json");
+    let body = json!({"port": port, "token": "ab".repeat(32), "pid": dead_pid(), "started": 1u64, "ws_port": 1, "app": true});
+    std::fs::write(&stale, body.to_string()).unwrap();
+    let others: Vec<PathBuf> = ["control-notes.txt", "control-1.json.bak", "control-2.json.0123.tmp", "notes.json"]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+    for o in &others {
+        std::fs::write(o, body.to_string()).unwrap();
+    }
+    (stale, others)
 }
 
 /// A scripted app: session.create, one frame, then it acknowledges every
@@ -103,15 +156,25 @@ fn app(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<String>>
 struct Mcp {
     _p: Proc,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// What the process prints, a line at a time (read on a thread, so a reply that never comes fails
+    /// a test instead of holding up the run).
+    lines: std::sync::mpsc::Receiver<String>,
     id: u64,
 }
 
 impl Mcp {
     fn start(home: &Path, port: u16) -> Mcp {
-        let mut child = cmd(home)
-            .arg("mcp")
-            .env("SKYNET_PORT", port.to_string())
+        Mcp::start_with(home, Some(port))
+    }
+
+    /// `skynet-brain mcp`, with SKYNET_PORT only when `port` is given.
+    fn start_with(home: &Path, port: Option<u16>) -> Mcp {
+        let mut c = cmd(home);
+        c.arg("mcp").env_remove("SKYNET_PORT");
+        if let Some(port) = port {
+            c.env("SKYNET_PORT", port.to_string());
+        }
+        let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -119,7 +182,15 @@ impl Mcp {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut m = Mcp { _p: Proc(child), stdin, stdout, id: 0 };
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut m = Mcp { _p: Proc(child), stdin, lines, id: 0 };
         let init = m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "test", "version": "0"}}));
         assert_eq!(init["result"]["serverInfo"]["name"], "skynet");
@@ -131,8 +202,7 @@ impl Mcp {
         self.id += 1;
         writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})).unwrap();
         self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
+        let line = self.lines.recv_timeout(Duration::from_secs(90)).expect("no reply from skynet-brain mcp in 90 s");
         let v: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["id"], self.id);
         v
@@ -213,6 +283,210 @@ fn mcp_tools_reach_the_running_brain_and_its_app() {
     stop.store(true, Ordering::SeqCst);
     let lines = client.join().unwrap();
     assert!(lines.iter().any(|l| l.starts_with("click 10 10")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Poll a task until it is no longer active (or `secs` pass).
+fn settle(m: &mut Mcp, id: i64, secs: u64) -> Value {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let s = m.tool("skynet_task_status", json!({"id": id}))["structuredContent"].clone();
+        if s["state"] != "active" || Instant::now() > end {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn run_task_with_no_brain_and_no_app_ends_with_a_message() {
+    let home = home();
+    let mut m = Mcp::start_with(&home, None);
+    for args in [json!({"text": "summarize the settings window"}), json!({"text": "open notepad"})] {
+        let started = m.tool("skynet_run_task", args.clone());
+        assert_eq!(started["isError"], false, "{started}");
+        let id = started["structuredContent"]["task_id"].as_i64().unwrap();
+        let status = settle(&mut m, id, 30);
+        assert_eq!(status["state"], "stopped", "{args}: {status}");
+        // The reason, in the words of this computer's system (`planner::no_picture`).
+        let reason = if cfg!(windows) { "no app is connected" } else { "no frames captured" };
+        assert!(status["notes"].to_string().contains(reason), "{args}: a reason: {status}");
+    }
+    drop(m);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Whether `skynet_observe` sees the scripted app's frame (attached to the
+/// brain it is connected to) or not (another brain, or the local session).
+fn sees_the_app(m: &mut Mcp) -> bool {
+    let observed = m.tool("skynet_observe", json!({}));
+    observed["isError"] == false && observed["content"][1]["type"] == "image"
+}
+
+#[test]
+fn mcp_finds_the_apps_brain_without_skynet_port() {
+    let home = home();
+    let (stale, others) = plant_stale(&home);
+    // The app's brain first, then a standalone one: the newer one is not
+    // the app's, and the app's still wins.
+    let (_app_brain, app_port) = brain_with(&home, true);
+    std::thread::sleep(Duration::from_millis(50));
+    let (_other, other_port) = brain_with(&home, false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = app(app_port, stop.clone());
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut m = Mcp::start_with(&home, None);
+    assert!(sees_the_app(&mut m), "no SKYNET_PORT: the app's brain");
+    let acted = m.tool("skynet_act", json!({"lines": ["click 12 12"]}));
+    assert_eq!(acted["isError"], false, "{acted}");
+    assert!(!stale.exists(), "a file whose process is gone is removed");
+    for o in &others {
+        assert!(o.exists(), "{} is not a control file: kept", o.display());
+    }
+    assert!(control_file(&home, app_port).exists() && control_file(&home, other_port).exists());
+    drop(m);
+
+    // An explicit SKYNET_PORT still wins: the other brain has no app.
+    let mut m = Mcp::start_with(&home, Some(other_port));
+    assert!(!sees_the_app(&mut m), "SKYNET_PORT names the other brain");
+    drop(m);
+
+    // Streamable HTTP finds it the same way.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = free.local_addr().unwrap().port();
+    drop(free);
+    let token = "t0ken-for-tests-0123456789abcdef0123456789";
+    let _server = Proc(
+        cmd(&home)
+            .args(["mcp", "--http", &format!("127.0.0.1:{http_port}")])
+            .env_remove("SKYNET_PORT")
+            .env("SKYNET_MCP_TOKEN", token)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", http_port)).is_err() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "skynet_observe", "arguments": {}}});
+    let (status, body) = http(http_port, "POST", Some(&format!("Bearer {token}")), &call.to_string());
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["content"][1]["type"], "image", "{v}");
+
+    stop.store(true, Ordering::SeqCst);
+    let lines = client.join().unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("click 12 12")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn mcp_refuses_a_control_file_with_the_wrong_token() {
+    let home = home();
+    let (_b, port) = brain_with(&home, true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = app(port, stop.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    // Same process, same ports, another token: not the brain that wrote it.
+    let path = control_file(&home, port);
+    let mut ep: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(ep["pid"].as_u64().is_some() && ep["app"] == true, "{ep}");
+    ep["token"] = json!("cd".repeat(32));
+    std::fs::write(&path, ep.to_string()).unwrap();
+
+    let mut m = Mcp::start_with(&home, None);
+    assert!(!sees_the_app(&mut m), "a file the brain cannot prove is refused");
+    assert!(path.exists(), "its process is alive: the file is not removed");
+    drop(m);
+    stop.store(true, Ordering::SeqCst);
+    client.join().unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A port that accepts connections and never says a word (a stuck brain's), what reached it, and its number.
+fn silent_port() -> (u16, Arc<std::sync::Mutex<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let got = Arc::new(std::sync::Mutex::new(String::new()));
+    let kept = got.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = kept.clone();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                kept.lock().unwrap().push_str(&line);
+                std::thread::sleep(Duration::from_secs(60)); // the connection stays open, unanswered
+            });
+        }
+    });
+    (port, got)
+}
+
+#[test]
+fn mcp_says_so_when_the_brain_it_is_pointed_at_does_not_answer() {
+    let home = home();
+    let (port, got) = silent_port();
+    let (ws, token) = (46_001u16, "ab".repeat(32));
+    let dir = home.join(".skynet");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A live process (this test's stands in for the stuck brain's): a file naming a gone one is
+    // not a brain at all, and the call is not sent there.
+    let (pid, started) = (std::process::id(), skynet_brain::control::process::own_start().unwrap());
+    let file = json!({"port": port, "token": token, "pid": pid, "started": started, "ws_port": ws, "app": false});
+    std::fs::write(dir.join(format!("control-{ws}.json")), file.to_string()).unwrap();
+
+    let mut m = Mcp::start_with(&home, Some(ws));
+    let started = Instant::now();
+    let result = m.tool("skynet_tasks", json!({}));
+    // An error the caller can read, in seconds: not a wait for ever, and not a quiet dry-run session instead.
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(text(&result).contains("did not answer"), "{}", text(&result));
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    // What it was sent is the proof's question; the token is not in it.
+    let sent = got.lock().unwrap().clone();
+    assert!(sent.contains("hello") && !sent.contains(&token), "{sent}");
+    drop(m);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_brain_sweeps_stale_control_files_and_removes_its_own_on_exit() {
+    let home = home();
+    let (stale, others) = plant_stale(&home);
+    let (mut b, port) = brain_with(&home, false);
+    let own = control_file(&home, port);
+    assert!(own.exists());
+    assert!(!stale.exists(), "swept at start");
+    for o in &others {
+        assert!(o.exists(), "{} kept", o.display());
+    }
+    // A clean exit: stdin closes (how the app stops it).
+    drop(b.0.stdin.take());
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = b.0.try_wait().unwrap() {
+            break Some(s);
+        }
+        if Instant::now() > end {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.and_then(|s| s.code()), Some(0));
+    assert!(!own.exists(), "its control file goes with it");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn doctor_reports_the_apps_brain() {
+    let home = home();
+    let (_b, port) = brain_with(&home, true);
+    let out = cmd(&home).arg("doctor").env_remove("SKYNET_PORT").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&format!("Brain on 127.0.0.1:{port}: running (the SkyNet app's brain)")), "{text}");
     let _ = std::fs::remove_dir_all(home);
 }
 

@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "focus.kind"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -59,8 +59,8 @@
     },
     "user": "One Esc clears every drawing (draw.event cleared); Esc twice still stops everything. A click on a drawing's outline, label or close button dismisses it; its context menu erases it or every drawing in its window. Drawings on a window or element follow it when it moves (draw.event moved).",
     "x-todo": {
-      "windows": "TODO: not implemented; the Windows client does not send draw, so it only gets point and the v1 lines (which it acknowledges as no input).",
-      "linux": "TODO: not implemented; same as Windows."
+      "windows": "The Windows app (skynet.exe) sends the draw capability when its overlay started, and draw.event cleared (by user) when one Esc clears the drawings. TODO: it does not send dismissed, moved, paused or resumed. The headless skynet-windows client sets no overlay, so it does not send draw and only gets point and the v1 lines (which it acknowledges as no input).",
+      "linux": "TODO: not implemented; the Linux client sets no overlay, so it does not send draw and only gets point and the v1 lines (which it acknowledges as no input)."
     }
   },
   "$ref": "#/$defs/Envelope",
@@ -227,7 +227,7 @@
     },
     "DrawEvent": {
       "x-events": ["draw.event"], "x-direction": "client-to-brain", "x-swift": "DrawEvent",
-      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. TODO: Windows and Linux.",
+      "description": "Something happened to the model's drawings that it did not do: the user cleared them (Esc, menu) or dismissed one, a drawing moved with its window or element (look again before clicking), or the user paused or resumed drawing. The brain turns it into one feedback line for the planner. ids are the drawings' @ids, when they had one. Only from clients with the draw capability. The macOS client sends all of it; the Windows app (skynet.exe) sends only cleared, by user, on one Esc. TODO: the Linux client and the headless skynet-windows client do not send it.",
       "type": "object", "required": ["kind"], "additionalProperties": false,
       "properties": {
         "kind": {"enum": ["cleared", "dismissed", "moved", "paused", "resumed"]},
@@ -250,7 +250,7 @@
         "ok": {"type": "boolean"},
         "at": {"type": "number", "description": "Client clock (the session ts clock) when the OS event was posted."},
         "error": {"type": "string"},
-        "observed": {"type": "object"}
+        "observed": {"type": "object", "description": "What the client saw. With an error of the secure-field family or `bad_command: not a password field: ...` on a line that types: `typed`, the number of characters of the line's text, as the client parsed it, that were already sent (focus-moving keys included; 0 when nothing was sent). The text is never echoed."}
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
     },
@@ -346,7 +346,8 @@
         "app": {"type": ["string", "null"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
-        "frame": {"$ref": "#/$defs/Size"}
+        "frame": {"$ref": "#/$defs/Size"},
+        "focus": {"enum": ["password", "plain", "unknown"], "description": "Only in the answer to an ax.query with focus true (capability focus.kind): what the client's password-field check decides for the focus now. password: a password field; plain: not one; unknown: it could not check."}
       },
       "examples": [{"query_id": "ax_1", "app": "FixtureApp", "elements": [{"role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}], "frame": [1280, 800]}]
     },
@@ -412,6 +413,8 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
+        "secure_ok": {"description": "Only after the user confirmed this line in the confirm pill as keys typed into a password field. Without it the client never posts keys or text to a password field (the focused control of the target, or in Drive the focused control): it refuses the line with `bad_command: secure text fields are never typed into without the user's confirmation`, or with `bad_command: secure text fields are never typed into unchecked: SkyNet could not check whether this is a password field` when it could not check, having posted nothing more (CommandResult.observed.typed counts what was already sent), and the brain asks the user and sends the line, or its remainder, again with this flag. The check runs before the first key and again after each key that moves the focus (Tab, Return). With this flag the client still checks: when the focus is known not to be a password field it refuses with `bad_command: not a password field: the line was confirmed for a password field and the focus is not one now`. A password field is never typed into by element: `bad_command: secure text fields are never read or typed by element`, whatever this flag. Implemented by the Windows client; the macOS client does not read this field yet.",
+                      "type": "boolean"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
@@ -494,8 +497,9 @@
     "Error": {
       "x-events": ["error"], "x-direction": "brain-to-client", "x-swift": "ErrorEvent",
       "type": "object", "required": ["code", "message"], "additionalProperties": false,
-      "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
-      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"}]
+      "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "detail": {"type": "string"}},
+      "examples": [{"code": "dry_run_only", "message": "a scripted model plans in dry-run only"},
+                   {"code": "dry_run_only", "message": "The Demo model only shows a plan. Pick a model in Settings to act.", "detail": "openai,gemini"}]
     },
     "LiveState": {
       "x-events": ["live.state"], "x-direction": "brain-to-client", "x-swift": "LiveState",
@@ -505,9 +509,13 @@
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
-        "error": {"type": "string"}
+        "error": {"type": "string"},
+        "code": {"type": "string"},
+        "detail": {"type": "string"}
       },
-      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}]
+      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000},
+                   {"on": false, "provider": "openai-realtime:gpt-realtime-2.1", "code": "live_needs_consent", "detail": "openai",
+                    "error": "Local speech blocks OpenAI Realtime until you allow it: Settings > Voice > Allow OpenAI Realtime with local push-to-talk."}]
     },
     "LiveTranscript": {
       "x-events": ["live.transcript"], "x-direction": "brain-to-client", "x-swift": "LiveTranscript",
@@ -525,8 +533,9 @@
       "x-events": ["ax.query"], "x-direction": "brain-to-client", "x-swift": "AXQuery",
       "description": "Only sent to clients whose session.create capabilities include ax.query. The answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
       "type": "object", "required": ["query_id"], "additionalProperties": false,
-      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
-      "examples": [{"query_id": "ax_1"}]
+      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]},
+                     "focus": {"type": "boolean", "description": "Only to clients with the focus.kind capability, just before the brain gates a line that types into the focus: answer with no elements and AXResult.focus."}},
+      "examples": [{"query_id": "ax_1"}, {"query_id": "ax_2", "focus": true}]
     }
   }
 }

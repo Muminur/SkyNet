@@ -390,6 +390,24 @@ pub mod win {
         sid_string(user.User.Sid)
     }
 
+    /// Whether this process's token holds BUILTIN\Administrators, enabled
+    /// (an elevated process; a filtered token has it for deny only: false).
+    /// Any failure is false.
+    pub fn in_administrators() -> bool {
+        use windows::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid};
+        // SECURITY_MAX_SID_SIZE is 68 bytes; u64s keep the SID aligned.
+        let mut buf = [0u64; 12];
+        let mut len = (buf.len() * 8) as u32;
+        let sid = PSID(buf.as_mut_ptr().cast());
+        // SAFETY: buf holds len bytes for the SID.
+        if unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut len) }.is_err() {
+            return false;
+        }
+        let mut member = windows::core::BOOL::default();
+        // SAFETY: None checks the calling thread's (or process's) token; sid is valid above.
+        unsafe { CheckTokenMembership(None, sid, &mut member) }.is_ok() && member.as_bool()
+    }
+
     /// The owner and DACL of `path` (a file or folder). A NULL DACL comes
     /// back as `dacl: None`; anything unreadable is an error.
     pub fn read_descriptor(path: &Path) -> Result<Descriptor, String> {

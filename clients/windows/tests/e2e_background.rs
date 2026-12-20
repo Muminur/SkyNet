@@ -21,8 +21,9 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{AxAction, Backends};
@@ -35,8 +36,9 @@ use skynet_windows::winlist;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GW_CHILD, GW_HWNDNEXT, GetAncestor,
-    GetCursorPos, GetDlgItem, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowRect, HWND_TOP, IsIconic,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GUITHREADINFO, GW_CHILD, GW_HWNDNEXT,
+    GetAncestor, GetCursorPos, GetDlgItem, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow,
+    GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic,
     IsZoomed, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_SHOWMINNOACTIVE, SWP_NOMOVE,
     SWP_NOSIZE, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_GETTEXT,
@@ -46,11 +48,17 @@ use windows::core::w;
 
 const SECRET: &str = "fixture-secret-7f3a";
 const NAME_ID: i32 = 1;
+const PASSWORD_ID: i32 = 2;
 const BUTTON_ID: i32 = 3;
 const GROUP_ID: i32 = 4;
 const RADIO_A_ID: i32 = 5;
 const RADIO_B_ID: i32 = 6;
+/// The "Name" label next to the Name field (a STATIC: it takes no focus).
+const LABEL_ID: i32 = 100;
+const ES_PASSWORD: u32 = 0x0020;
 const EM_GETSEL: u32 = 0x00B0;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const BM_GETCHECK: u32 = 0x00F0;
 const MODIFIERS_REFUSED: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
 
@@ -77,11 +85,35 @@ fn desktop() {
 /// A process this test started: killed when dropped, also on a panic.
 struct Proc(Child);
 
+/// The processes this test has started and not stopped, by pid ("a fixture",
+/// "the brain"). A window of one of them in front of the person's is
+/// SkyNet's doing; a window of any other program is the person's.
+static STARTED: Mutex<Vec<(u32, &'static str)>> = Mutex::new(Vec::new());
+
+impl Proc {
+    fn new(child: Child, what: &'static str) -> Proc {
+        STARTED.lock().unwrap_or_else(|e| e.into_inner()).push((child.id(), what));
+        Proc(child)
+    }
+}
+
 impl Drop for Proc {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        let pid = self.0.id();
+        STARTED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| *p != pid);
     }
+}
+
+/// What this test is, when `pid` is a process of its own: the helper windows
+/// (this process), a fixture, the brain. None for any other program's.
+fn started_by_test(pid: u32) -> Option<&'static str> {
+    if pid == std::process::id() {
+        return Some("this test's own helper window");
+    }
+    let started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    started.iter().find(|(p, _)| *p == pid).map(|(_, what)| *what)
 }
 
 /// Runs this thread's messages (the helper window's) for `ms`.
@@ -138,7 +170,7 @@ impl Fixture {
             .spawn()
             .expect("start the fixture");
         let stdout = child.stdout.take().unwrap();
-        let proc = Proc(child);
+        let proc = Proc::new(child, "a fixture");
         let (tx, out) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -301,14 +333,99 @@ impl Drop for Helper {
     }
 }
 
-/// A window's class and process id, for messages (no title: it may be the person's).
+/// A window's class, process id and program (the executable's file name),
+/// for messages (no title: it may be the person's).
 fn describe(h: HWND) -> String {
-    format!("{:?} ({} of pid {})", h.0, probe::class_name(h), probe::pid_of(h))
+    let pid = probe::pid_of(h);
+    let program = probe::image_path(pid)
+        .and_then(|path| path.rsplit(['\\', '/']).next().map(str::to_string))
+        .unwrap_or_else(|| "?".into());
+    format!("{:?} (class {}, pid {pid}, {program})", h.0, probe::class_name(h))
+}
+
+/// The foreground window is not `expected` any more. If it is a window of
+/// something this test started (a fixture, the brain, its own helper window),
+/// SkyNet took the focus: a product bug, and the panic names the window. If
+/// it is any other program's (the person clicked their browser meanwhile) it
+/// is only recorded in the output: not a window SkyNet could have made it.
+fn foreground_moved(what: &str, expected: HWND, now: HWND) {
+    let pid = probe::pid_of(now);
+    match started_by_test(pid) {
+        Some(owner) => panic!(
+            "{what}: the foreground window changed from {} to {}: {owner} took the focus (SkyNet's doing)",
+            describe(expected),
+            describe(now)
+        ),
+        None => eprintln!(
+            "note: {what}: the foreground window changed from {} to {}: not a window this test started (the \
+             person's own change), so not counted as SkyNet taking the focus",
+            describe(expected),
+            describe(now)
+        ),
+    }
 }
 
 fn foreground() -> HWND {
     // SAFETY: a plain read.
     unsafe { GetForegroundWindow() }
+}
+
+/// The foreground window, read every 2 ms on a thread of its own while a
+/// call runs: the windows that were in front in turn (as raw handles, with
+/// when each came to the front). A window that is in front for a moment
+/// during the call shows here, as it would not in one look afterwards.
+struct FrontTrace {
+    stop: Arc<AtomicBool>,
+    reader: std::thread::JoinHandle<Vec<(Duration, isize)>>,
+}
+
+impl FrontTrace {
+    fn start() -> FrontTrace {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let begun = Instant::now();
+            let mut seen: Vec<(Duration, isize)> = Vec::new();
+            loop {
+                let now = foreground().0 as isize;
+                if seen.last().map(|(_, h)| *h) != Some(now) {
+                    seen.push((begun.elapsed(), now));
+                }
+                if flag.load(Ordering::SeqCst) {
+                    return seen;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        FrontTrace { stop, reader }
+    }
+
+    /// Stops reading; the windows that were in front, in order.
+    fn finish(self) -> Vec<(Duration, isize)> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.reader.join().expect("the foreground reader")
+    }
+}
+
+/// `what` ran between the person's foreground window `expected` and the
+/// windows `seen` ([`FrontTrace`]): says which were in front, and fails if a
+/// window this test started was ever one of them ([`foreground_moved`]).
+fn check_trace(what: &str, expected: HWND, seen: &[(Duration, isize)]) {
+    let list: Vec<String> = seen
+        .iter()
+        .map(|(at, h)| {
+            let h = probe::hwnd(*h);
+            let who = if h == expected { "the one before".to_string() } else { describe(h) };
+            format!("{:?} {who}", at.as_millis())
+        })
+        .collect();
+    eprintln!("{what}: the foreground window, by ms from the start: {list:?}");
+    for (_, h) in seen {
+        let h = probe::hwnd(*h);
+        if h != expected {
+            foreground_moved(what, expected, h);
+        }
+    }
 }
 
 fn cursor() -> POINT {
@@ -352,7 +469,7 @@ fn root(h: HWND) -> HWND {
 
 fn send(h: HWND, msg: u32, wparam: usize, lparam: isize) -> usize {
     let mut result = 0usize;
-    // SAFETY: a read-only message to the fixture's own control; times out if it hangs.
+    // SAFETY: a message to the fixture's own control (this test started it); times out if it hangs.
     unsafe {
         SendMessageTimeoutW(
             h,
@@ -503,19 +620,23 @@ impl Watch {
     }
 
     /// Nothing the person sees moved: the same foreground window (never one
-    /// of the fixtures), no click on the helper. The pointer is reported
-    /// when it moved (the person's hand, or a bug: [`Bg::run`] tells which).
+    /// of the fixtures), no click on the helper. A foreground window that
+    /// changed fails only when the new one is something this test started
+    /// ([`foreground_moved`]); another program's is only reported, as the
+    /// pointer is when it moved (the person's hand, or a bug: [`Bg::run`]
+    /// tells which).
     fn check(&self, fixtures: &[&Fixture], what: &str) {
         let front = foreground();
-        assert_eq!(
-            front,
-            self.front,
-            "{what}: the foreground window changed from {} to {}",
-            describe(self.front),
-            describe(front)
-        );
+        if front != self.front {
+            foreground_moved(what, self.front, front);
+        }
         for fx in fixtures {
-            assert_ne!(probe::pid_of(front), fx.pid, "{what}: the fixture is the foreground window");
+            assert_ne!(
+                probe::pid_of(front),
+                fx.pid,
+                "{what}: the fixture is the foreground window: {}",
+                describe(front)
+            );
         }
         let now = cursor();
         if (now.x, now.y) != (self.cursor.x, self.cursor.y) {
@@ -630,8 +751,13 @@ fn minimized_round(mut fx: Fixture, helper: &Helper, maximized: bool, text: &str
     minimize(&fx);
     assert_eq!(bind(fx.pid).unwrap(), fx.target, "a minimized app is still found");
     let watch = Watch::now(&[&fx]);
+    // The foreground window is read every 2 ms through the restore and the
+    // half second after it: no window of this test's (the fixture, the
+    // helper) may be in front, not even for a moment.
+    let trace = FrontTrace::start();
     assert!(win::restore_target(fx.target), "restore_target shows the window");
     pump(500);
+    check_trace("restore_target", watch.front, &trace.finish());
     // SAFETY: plain queries.
     let (iconic, zoomed) = unsafe { (IsIconic(fx.hwnd).as_bool(), IsZoomed(fx.hwnd).as_bool()) };
     assert!(!iconic, "restored");
@@ -687,8 +813,10 @@ fn a_fixture_minimized_long_after_launch_is_restored_without_focus() {
     let fx = Fixture::start(&["--report"]);
     let held_front = helper.front();
     pump(3000);
-    if held_front {
-        assert_eq!(foreground(), helper.hwnd, "the helper kept the foreground");
+    if held_front && foreground() != helper.hwnd {
+        // Not an assertion: the person may have gone to another window
+        // meanwhile. Fails only when it is a window this test started.
+        foreground_moved("the 3 s wait after launch", helper.hwnd, foreground());
     }
     minimized_round(fx, &helper, false, "later");
 }
@@ -727,6 +855,38 @@ fn plain_keys_reach_the_field_and_modifier_chords_are_refused() {
     assert_eq!(text_of(field), "ab\r\nx\t", "nothing selected or replaced");
     assert!(bg.b.input.held().is_empty());
     watch.check(&[&fx], "keys");
+}
+
+/// 4b. Alt's messages (WM_SYSKEYDOWN, WM_SYSCHAR) are Alt accelerators, not
+/// text: neither puts a character in an edit control, the password field
+/// included. Background never posts them (it refuses Alt), and
+/// `secure::enters` counts them as typing all the same.
+#[test]
+fn alt_messages_put_no_text_in_a_field() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_SYSCHAR: u32 = 0x0106;
+    /// lParam of a message with Alt held: the context code (bit 29), repeat 1.
+    const ALT: isize = 0x2000_0001;
+    let (name, password) = (fx.item(NAME_ID), fx.item(PASSWORD_ID));
+    for field in [name, password] {
+        for (msg, wparam) in [
+            (WM_SYSKEYDOWN, 'X' as usize),
+            (WM_SYSCHAR, 'x' as usize),
+            (WM_SYSCHAR, 'é' as usize),
+            (WM_SYSKEYUP, 'X' as usize),
+        ] {
+            send(field, msg, wparam, ALT);
+        }
+    }
+    let late = fx.drain(400);
+    assert!(!late.iter().any(|l| l.starts_with("changed ")), "an Alt message changed a field: {late:?}");
+    assert_eq!(text_of(name), "", "the Name field took a character from an Alt message");
 }
 
 /// 5. A double click is a double click; a held button is let go of.
@@ -920,20 +1080,23 @@ fn the_password_field_is_never_read_listed_or_acted_on() {
     assert!(late.is_empty(), "the refused actions reached the fixture: {late:?}");
     watch.check(&[&fx], "password");
     // The Name field, by its number, still takes text (the path is live).
-    // UI Automation's ValuePattern.SetValue on a Win32 edit may activate
-    // the target (plan_act lets it run in Background on purpose), so the
-    // foreground is reported here, not asserted.
+    // A documented limit of Background (uia.rs `plan_act`, the READMEs):
+    // UI Automation's ValuePattern.SetValue on a Win32 edit may bring the
+    // target to the front. Asserted as documented: afterwards the
+    // foreground is the person's window as before, or the fixture's own,
+    // never any other window this test started.
     assert_eq!(
         bg.b.ax.act(fx.target, fields[0], &AxAction::Insert("by element".into())).unwrap(),
         "ax-value"
     );
     fx.wait("the Name field's text", |l| l == "changed name=by element");
-    if foreground() != watch.front {
-        eprintln!(
-            "note: type #N (UIA SetValue) moved the foreground from {} to {}",
-            describe(watch.front),
-            describe(foreground())
-        );
+    let now = foreground();
+    if now == watch.front {
+        eprintln!("type #N (UIA SetValue) left the foreground as it was");
+    } else if probe::pid_of(now) == fx.pid {
+        eprintln!("type #N (UIA SetValue) brought the fixture to the front (the documented limit): {}", describe(now));
+    } else {
+        foreground_moved("type #N", watch.front, now);
     }
     fx.drain(300);
     assert!(
@@ -941,6 +1104,400 @@ fn the_password_field_is_never_read_listed_or_acted_on() {
         "the password field changed: {:?}",
         fx.seen
     );
+}
+
+/// 7b. The password field clicked by its position (it has no number): the
+/// click goes through, but keys and text after it are refused before
+/// anything is posted, with the secure-field error, unless the user
+/// confirmed that line for it. The Name field still takes typing.
+#[test]
+fn keys_into_the_password_field_clicked_by_position_need_the_users_yes() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    let pw = center(fx.item(PASSWORD_ID));
+    // Clicking (focusing) it stays allowed.
+    bg.ok(&format!("click {}", px(pw)));
+    for line in ["type \"pw-test\"", "press a", "press delete", "press return"] {
+        assert_eq!(
+            bg.run(line),
+            Err(skynet_client_core::safety::SECURE_FIELD_KEYS.to_string()),
+            "{line}"
+        );
+    }
+    let late = fx.drain(400);
+    assert!(
+        !fx.seen.iter().any(|l| l == "changed password"),
+        "keys reached the password field: {late:?}"
+    );
+    watch.check(&[&fx], "password by position");
+
+    // The Name field, clicked by its position, still types (no confirmation).
+    fill_and_press(&mut bg, &mut fx, "after the password");
+    assert!(!fx.seen.iter().any(|l| l == "changed password"), "{:?}", fx.seen);
+
+    // A line the user confirmed for it (the brain's `secure_ok`) goes through.
+    bg.ok(&format!("click {}", px(pw)));
+    bg.b.input.confirm_secure_entry(true);
+    let typed = bg.run("type \"pw\"");
+    bg.b.input.confirm_secure_entry(false);
+    assert_eq!(typed, Ok("pid-events"));
+    fx.wait("the password field's change", |l| l == "changed password");
+    // And the next line is not confirmed again by that yes.
+    assert_eq!(
+        bg.run("type \"more\""),
+        Err(skynet_client_core::safety::SECURE_FIELD_KEYS.to_string())
+    );
+    watch.check(&[&fx], "password confirmed");
+}
+
+/// 7h. One typed line whose Tab moves the focus to the password field, as
+/// in a login form (`type "user\tpassword"`): the user name goes in, and
+/// the floor, checked again after the Tab, stops the line before the
+/// password with how much went out (5: "user" and the Tab). The rest, sent
+/// again as its own line and confirmed, lands in the password field.
+#[test]
+fn a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost", "--dialog-keys"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    bg.ok(&format!("click {}", px(center(fx.item(NAME_ID)))));
+    assert_eq!(bg.run("type \"user\\tpassword\""), secure_refusal());
+    assert_eq!(bg.b.input.take_typed(), Some(5), "\"user\" and the Tab went out first");
+    fx.wait("the user name", |l| l == "changed name=user");
+    fx.drain(300);
+    assert_eq!(text_of(fx.item(NAME_ID)), "user", "nothing after the Tab went to the Name field");
+    assert!(!fx.seen.iter().any(|l| l == "changed password"), "the password went out: {:?}", fx.seen);
+    // What the brain is told about the focus now: a password field.
+    assert_eq!(
+        bg.b.input.focus_kind(Mode::Background, Some(fx.target)),
+        skynet_client_core::protocol::FocusKind::Password
+    );
+    // The remainder, confirmed for the password field.
+    bg.b.input.confirm_secure_entry(true);
+    let typed = bg.run("type \"password\"");
+    bg.b.input.confirm_secure_entry(false);
+    assert_eq!(typed, Ok("pid-events"));
+    assert_eq!(bg.b.input.take_typed(), None);
+    fx.wait("the password field's change", |l| l == "changed password");
+    assert_eq!(text_of(fx.item(NAME_ID)), "user");
+    watch.check(&[&fx], "tab into the password field");
+}
+
+/// 7i. A line confirmed for a password field is never typed where the focus
+/// is now a plain field (it moved during the pill): refused, nothing posted.
+#[test]
+fn a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    bg.ok(&format!("click {}", px(center(fx.item(NAME_ID)))));
+    assert_eq!(
+        bg.b.input.focus_kind(Mode::Background, Some(fx.target)),
+        skynet_client_core::protocol::FocusKind::Plain
+    );
+    bg.b.input.confirm_secure_entry(true);
+    let typed = bg.run("type \"pw-test\"");
+    bg.b.input.confirm_secure_entry(false);
+    assert_eq!(typed, Err(skynet_client_core::safety::NOT_SECURE_FIELD.to_string()));
+    assert_eq!(bg.b.input.take_typed(), Some(0));
+    let late = fx.drain(400);
+    assert!(!late.iter().any(|l| l.starts_with("changed ")), "a field changed: {late:?}");
+    assert_eq!(text_of(fx.item(NAME_ID)), "");
+    // Unconfirmed, the same line types there as ever.
+    fill_and_press(&mut bg, &mut fx, "plain");
+    watch.check(&[&fx], "confirmed line at a plain field");
+}
+
+/// The error a line gets for keys into a password field nobody confirmed.
+fn secure_refusal() -> Result<&'static str, String> {
+    Err(skynet_client_core::safety::SECURE_FIELD_KEYS.to_string())
+}
+
+/// The error a line gets for keys where it could not be checked whether
+/// they reach a password field (and nobody confirmed the line).
+fn unchecked() -> Result<&'static str, String> {
+    Err(skynet_client_core::safety::SECURE_FIELD_UNCHECKED.to_string())
+}
+
+/// The fixture's thread focus, caret and active windows now (plain reads of
+/// its input state): a window that is not in front has none of them, so which
+/// control keys would reach is not told by the window system.
+fn thread_focus(fx: &Fixture) -> [HWND; 3] {
+    // SAFETY: plain reads of the state of the fixture's own thread.
+    unsafe {
+        let thread = GetWindowThreadProcessId(fx.hwnd, None);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetGUIThreadInfo(thread, &mut gui);
+        [gui.hwndFocus, gui.hwndCaret, gui.hwndActive]
+    }
+}
+
+/// The premise of the unknown-focus tests: no control of the fixture has the
+/// focus (the window itself, or nothing, may be reported).
+fn assert_no_control_has_the_focus(fx: &Fixture) {
+    let focus = thread_focus(fx);
+    let named: Vec<(isize, String)> = focus.iter().map(|h| (h.0 as isize, probe::class_name(*h))).collect();
+    eprintln!("the fixture's focus, caret and active windows: {named:?}");
+    assert!(
+        focus.iter().all(|h| h.0.is_null() || *h == fx.hwnd),
+        "a control of the fixture has the focus: {named:?}"
+    );
+}
+
+/// 7c. The focused element is not known (nothing was clicked in the fixture,
+/// which is not in front, so its window has no focused control) and the
+/// window holds a password field: keys and text are refused, with the
+/// "could not check" error of the same family, until the user confirms the
+/// line; a classic edit still says for itself.
+#[test]
+fn keys_where_the_focused_element_is_unknown_are_refused_in_a_window_with_a_password_field() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    assert_no_control_has_the_focus(&fx);
+    // Every line that types, to the window (a non-edit receiver).
+    for line in ["type \"pw-test\"", "type \"é\"", "press a", "hold a", "press delete", "press return"] {
+        assert_eq!(bg.run(line), unchecked(), "{line}");
+        assert_eq!(bg.b.input.take_typed(), Some(0), "{line}: nothing went out");
+    }
+    // The same answer the brain gets when it asks before such a line.
+    assert_eq!(
+        bg.b.input.focus_kind(Mode::Background, Some(fx.target)),
+        skynet_client_core::protocol::FocusKind::Unknown
+    );
+    assert!(bg.b.input.held().is_empty());
+    assert!(fx.drain(400).is_empty(), "keys reached the fixture: {:?}", fx.seen);
+    watch.check(&[&fx], "unknown focus, refused");
+
+    // A click on a label (it takes no focus): the keys would go to the label,
+    // a child of the window that holds the password field. Refused as well.
+    bg.ok(&format!("click {}", px(center(fx.item(LABEL_ID)))));
+    assert_no_control_has_the_focus(&fx);
+    assert_eq!(bg.run("type \"pw-test\""), unchecked(), "after a click on a label");
+
+    // The user's yes, for that line only (what it types goes nowhere: the
+    // label takes no text).
+    bg.b.input.confirm_secure_entry(true);
+    let typed = bg.run("type \"yes\"");
+    bg.b.input.confirm_secure_entry(false);
+    assert_eq!(typed, Ok("pid-events"));
+    assert_eq!(bg.run("type \"again\""), unchecked(), "that yes was for one line");
+    let late = fx.drain(300);
+    assert!(
+        !late.iter().any(|l| l.starts_with("changed ")),
+        "a field changed: {late:?}"
+    );
+
+    // A classic edit says for itself: the Name field takes text as before.
+    fill_and_press(&mut bg, &mut fx, "after the password field");
+    assert!(!fx.seen.iter().any(|l| l == "changed password"), "{:?}", fx.seen);
+    watch.check(&[&fx], "unknown focus");
+}
+
+/// 7d. The same with no password field in the window at all: not asked.
+/// (Also: how the bindings answer a search that found nothing, and a search
+/// that failed, on a real UI Automation: what `secure` relies on.)
+#[test]
+fn keys_where_the_focused_element_is_unknown_are_typed_in_a_window_without_a_password_field() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost", "--no-password"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    assert_no_control_has_the_focus(&fx);
+    for line in ["type \"hello\"", "press a", "press return"] {
+        assert_eq!(bg.run(line), Ok("pid-events"), "{line}: the window has no password field");
+    }
+    bg.ok(&format!("click {}", px(center(fx.item(LABEL_ID)))));
+    assert_no_control_has_the_focus(&fx);
+    assert_eq!(bg.run("type \"hello\""), Ok("pid-events"), "after a click on a label");
+    // Nothing of that was a field's: it went to the window and the label.
+    assert!(fx.drain(300).is_empty(), "{:?}", fx.seen);
+    fill_and_press(&mut bg, &mut fx, "typed as ever");
+    watch.check(&[&fx], "no password field");
+
+    // A search under the fixture's window that matches nothing: an error
+    // whose code is a success code (what the bindings make of a null
+    // result); a search that cannot be made: a failure code.
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_NamePropertyId};
+    // SAFETY: COM is initialized (`desktop`); read-only queries on the fixture's own window.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+        let window = uia.ElementFromHandle(fx.hwnd).unwrap();
+        let nothing = uia
+            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("no element is called this"))
+            .unwrap();
+        let e = window.FindFirst(TreeScope_Descendants, &nothing).unwrap_err();
+        assert!(e.code().is_ok(), "nothing found is not a failure code: {e:?}");
+        let e = uia.ElementFromHandle(HWND(0x7FFF_FFF0 as *mut _)).unwrap_err();
+        assert!(!e.code().is_ok(), "a window that is not there is a failure code: {e:?}");
+    }
+}
+
+/// 7e. UI Automation does not answer (the fixture's window does not take
+/// WM_GETOBJECT for 20 s, as a hung app): it cannot be told what the keys
+/// would reach, so the line is refused as unchecked (not as a password
+/// field: the pill must not claim one), and soon. (UI Automation's own
+/// timeouts do not end that: a search held for 140 s, seen here before the
+/// backend gave the questions a deadline of their own.)
+#[test]
+fn keys_are_refused_where_ui_automation_does_not_answer() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let fx = Fixture::start(&["--report", "--topmost", "--no-password", "--hang-uia"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    assert_no_control_has_the_focus(&fx);
+    // No password field in it: only the failure to ask can refuse this line.
+    let begun = Instant::now();
+    let refused = bg.run("type \"hello\"");
+    let took = begun.elapsed();
+    eprintln!("UI Automation did not answer: the line was refused after {took:?}");
+    assert_eq!(refused, unchecked());
+    assert!(took < Duration::from_secs(8), "refused only after {took:?}");
+    // The next lines are refused as soon, or sooner: no search piles up.
+    let begun = Instant::now();
+    assert_eq!(bg.run("press a"), unchecked());
+    eprintln!("and the next line, after {:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+    watch.check(&[&fx], "ui automation hangs");
+    drop(fx);
+}
+
+/// 7f. A field that turns into a password field after the tree was read: `type #N`
+/// on its (now stale) entry is refused before anything is read or written.
+#[test]
+fn an_element_that_became_a_password_field_since_the_tree_was_read_is_never_typed_into() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let m = mapping();
+    let tree = bg.b.ax.tree(fx.target, m.region, m.frame).expect("tree");
+    let (table, _) = privacy::element_table(&tree, fx.target, m.frame);
+    let name = table
+        .iter()
+        .find(|e| e.role == "field")
+        .expect("the Name field is listed")
+        .clone();
+
+    // It becomes a password field: a "show password" toggle turned off, say.
+    let field = fx.item(NAME_ID);
+    assert!(!password_style(field), "the Name field is a plain field");
+    send(field, EM_SETPASSWORDCHAR, '*' as usize, 0);
+    assert_eq!(send(field, EM_GETPASSWORDCHAR, 0, 0), '*' as usize, "the Name field is a password field now");
+    // The style bit follows (what a classic edit's check reads).
+    assert!(password_style(field), "EM_SETPASSWORDCHAR sets ES_PASSWORD");
+    // UI Automation says so too (read through backends of their own: this
+    // one's table must stay as it was).
+    let mut other = Bg::new(fx.target);
+    let again = other.b.ax.tree(fx.target, m.region, m.frame).expect("tree");
+    let mut all = Vec::new();
+    walk(&again, &mut all);
+    assert_eq!(all.iter().filter(|n| n.secure).count(), 2, "both fields are password fields: {again:#?}");
+
+    let e = bg.b.ax.act(fx.target, &name, &AxAction::Insert("typed".into())).unwrap_err();
+    assert_eq!(e, "bad_command: secure text fields are never read or typed by element");
+    let late = fx.drain(400);
+    assert!(late.is_empty(), "the refused action reached the fixture: {late:?}");
+    assert_eq!(text_of(field), "", "nothing was written");
+
+    // (That an entry still types while its field is a plain one is the
+    // Name field's `type #N` in the password test above: the same live
+    // check runs there. A user32 edit does not turn back into a plain field
+    // by EM_SETPASSWORDCHAR 0: its password char stays.)
+}
+
+/// The edit's ES_PASSWORD style, which user32 sets with EM_SETPASSWORDCHAR.
+fn password_style(h: HWND) -> bool {
+    // SAFETY: a plain read of a window style.
+    unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 & ES_PASSWORD != 0 }
+}
+
+/// 7g. What the unknown-focus check costs: one search of the window's UI
+/// Automation tree per line that types, against a classic edit's style bit.
+/// Printed (least, mean, most of 5 lines), for a window with 0, 500 and
+/// 2000 more controls in it; only the plain fixture has a bound.
+#[test]
+fn the_unknown_focus_check_costs_one_search_of_the_window() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    for extra in [0usize, 500, 2000] {
+        let flag = format!("--controls={extra}");
+        let fx = Fixture::start(&["--report", "--topmost", &flag]);
+        helper.front();
+        let mut bg = Bg::new(fx.target);
+        assert_no_control_has_the_focus(&fx);
+        // Unknown focus, a password field in the window: refused after the search.
+        let unknown = timings(&mut bg, "type \"x\"", 5);
+        assert_eq!(bg.run("type \"x\""), unchecked());
+        // The Name field clicked: a classic edit, the style bit alone.
+        bg.ok(&format!("click {}", px(center(fx.item(NAME_ID)))));
+        let classic = timings(&mut bg, "type \"x\"", 5);
+        eprintln!(
+            "{extra:>5} more controls: unknown focus {unknown:?} (least, mean, most); classic edit {classic:?}"
+        );
+        if extra == 0 {
+            assert!(unknown.1 < Duration::from_secs(2), "the check is slow: {unknown:?}");
+        }
+    }
+}
+
+/// How long `n` runs of a line take: (least, mean, most).
+fn timings(bg: &mut Bg, line: &str, n: u32) -> (Duration, Duration, Duration) {
+    let mut all = Vec::new();
+    for _ in 0..n {
+        let begun = Instant::now();
+        let _ = bg.run(line);
+        all.push(begun.elapsed());
+    }
+    let total: Duration = all.iter().sum();
+    (*all.iter().min().unwrap(), total / n, *all.iter().max().unwrap())
 }
 
 /// 8a. A restarted app is a new binding; the old one is dead.
@@ -1073,7 +1630,7 @@ fn brain(script: &std::path::Path, dir: std::path::PathBuf) -> Brain {
         .unwrap_or_else(|| panic!("skynet-brain said {line:?}"))
         .to_string();
     Brain {
-        proc: Proc(child),
+        proc: Proc::new(child, "the brain"),
         url: format!("ws://127.0.0.1:{port}/v1/session"),
         dir,
     }
@@ -1159,12 +1716,21 @@ fn a_background_session_with_the_real_brain_types_and_presses_by_coordinates() {
         name: "skynet-fixture".into(),
     };
     let t = WsTransport::connect(&brain.url, Duration::from_secs(5)).unwrap();
-    // The brain may ask before typing where the focused element is unknown
-    // (the target is not the foreground window): the person's answer, yes,
-    // to exactly that line only.
+    // The brain may ask before typing: its own gate where the focused
+    // element is unknown (the target is not the foreground window), or the
+    // pill for a focus the client could not check. The person's answer, yes,
+    // to exactly that line only (its summary shown, or masked), and never to
+    // a pill that says it is a password field: the Name field is not one.
     cfg.confirm = skynet_client_core::safety::ConfirmPolicy::Ask;
     let mut c = Client::new(cfg, t, b);
-    c.set_confirmer(Box::new(|r| r.summary.starts_with("type \"via the brain\"")));
+    let masked = format!("type \"{}\"", skynet_client_core::protocol::PASSWORD_MASK);
+    c.set_confirmer(Box::new(move |r| {
+        let entry = r
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.starts_with(skynet_client_core::protocol::CONFIRM_SECURE_ENTRY));
+        !entry && (r.summary.starts_with("type \"via the brain\"") || r.summary.starts_with(&masked))
+    }));
     c.start(Duration::from_secs(10)).unwrap();
     assert!(c.capture_once().unwrap(), "first frame: {:?}", c.log);
     let (w, h, area) = *sizes.borrow().last().unwrap();
@@ -1217,4 +1783,123 @@ fn a_background_session_with_the_real_brain_types_and_presses_by_coordinates() {
     }
     fx.wait("the press", |l| l == "pressed name=via the brain");
     watch.check(&[&fx], "the real brain");
+}
+
+/// The whole pipeline for the password field: the real brain plans a click
+/// on it by position and `type "pw-test"` (no space, low risk: the gate did
+/// not ask). The real client refuses the keys before posting them, the brain
+/// asks the person in the confirm pill: no types nothing and stops the
+/// task; yes types it. Also needs SKYNET_BRAIN_EXE.
+#[test]
+fn the_real_brain_asks_before_typing_into_the_password_field() {
+    if !enabled() {
+        return;
+    }
+    if std::env::var_os("SKYNET_BRAIN_EXE").is_none() {
+        eprintln!("skipped: set SKYNET_BRAIN_EXE to the skynet-brain binary");
+        return;
+    }
+    use skynet_client_core::privacy::CaptureScope;
+    use skynet_client_core::protocol::BrainEvent;
+    use skynet_client_core::transport::WsTransport;
+    use skynet_client_core::{Client, ClientConfig};
+
+    desktop();
+    let dir = std::env::temp_dir().join(format!("skynet-e2e-password-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.txt");
+    std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
+    let brain = brain(&script, dir);
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost"]);
+    helper.front();
+    let mut b = win::backends(Some(fx.target), true).unwrap();
+    let sizes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    b.capture = Box::new(FrameSizes {
+        inner: b.capture,
+        sizes: sizes.clone(),
+    });
+    let mut cfg = ClientConfig::new(skynet_windows::CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: fx.target,
+        name: "skynet-fixture".into(),
+    };
+    cfg.confirm = skynet_client_core::safety::ConfirmPolicy::Ask;
+    let t = WsTransport::connect(&brain.url, Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, b);
+    // The person's answer to each pill, and what each pill said.
+    let yes = std::rc::Rc::new(std::cell::Cell::new(false));
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Option<String>)>::new()));
+    let (y, a) = (yes.clone(), asked.clone());
+    c.set_confirmer(Box::new(move |r| {
+        a.borrow_mut().push((r.summary.clone(), r.reason.clone()));
+        y.get()
+    }));
+    c.start(Duration::from_secs(10)).unwrap();
+    assert!(c.capture_once().unwrap(), "first frame: {:?}", c.log);
+    let (w, h, area) = *sizes.borrow().last().unwrap();
+    let frame_px = |p: POINT| {
+        let x = ((p.x as f64 - area[0]) * w as f64 / area[2]).floor() as i64;
+        let y = ((p.y as f64 - area[1]) * h as f64 / area[3]).floor() as i64;
+        format!("{x} {y}")
+    };
+    std::fs::write(
+        &script,
+        format!("click {}\ntype \"pw-test\"\ndone \"signed in\"\n", frame_px(center(fx.item(PASSWORD_ID)))),
+    )
+    .unwrap();
+    let watch = Watch::now(&[&fx]);
+    let run = |c: &mut Client<WsTransport>, answer: bool| -> String {
+        yes.set(answer);
+        asked.borrow_mut().clear();
+        c.results.clear();
+        c.send_text("sign in to the fixture").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut last = Instant::now();
+        loop {
+            assert!(Instant::now() < deadline, "task did not finish: {:?} {:?}", c.results, c.log);
+            if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+                && (t.state == "done" || t.state == "stopped")
+            {
+                return t.state.clone();
+            }
+            pump(0);
+            if last.elapsed() > Duration::from_millis(500) {
+                c.capture_once().unwrap();
+                last = Instant::now();
+            }
+        }
+    };
+
+    // No: nothing reaches the field, the task stops.
+    let state = run(&mut c, false);
+    assert_eq!(state, "stopped", "{:?} {:?}", c.results, c.log);
+    let pills = asked.borrow().clone();
+    // The pill shows the line masked (seven dots, whatever was typed), and
+    // what was typed is in no part of any pill: not the summary, not the reason.
+    let masked = format!("type \"{}\"", "\u{2022}".repeat(7));
+    assert!(!pills.is_empty() && pills.iter().all(|(s, _)| s.starts_with(&masked)), "{pills:?}");
+    assert!(
+        pills.iter().all(|(s, why)| !s.contains("pw-test") && !why.as_deref().unwrap_or("").contains("pw-test")),
+        "the secret text is in a pill: {pills:?}"
+    );
+    assert_eq!(pills[0].1.as_deref(), Some("enters text into a password field"), "{pills:?}");
+    let refused: Vec<_> = c.results.iter().filter(|r| !r.ok).collect();
+    assert!(
+        refused
+            .iter()
+            .all(|r| r.error.as_deref() == Some(skynet_client_core::safety::SECURE_FIELD_KEYS)),
+        "{refused:?}"
+    );
+    fx.drain(400);
+    assert!(!fx.seen.iter().any(|l| l == "changed password"), "the field changed: {:?}", fx.seen);
+
+    // Yes: typed into it, once confirmed.
+    let state = run(&mut c, true);
+    assert_eq!(state, "done", "{:?} {:?}", c.results, c.log);
+    assert!(!asked.borrow().is_empty(), "the pill asked again");
+    fx.wait("the password field's change", |l| l == "changed password");
+    watch.check(&[&fx], "the real brain and the password field");
 }

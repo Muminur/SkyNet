@@ -1133,6 +1133,13 @@ pub fn scripted(spec: &str) -> bool {
     split_spec(spec).0 == "fake"
 }
 
+/// The Demo model (`fake:demo`, "Demo (no key, never acts)"): a fixed plan
+/// for a first run with no key. It plans in dry-run and acts nowhere else.
+pub fn is_demo(spec: &str) -> bool {
+    let (vendor, model) = split_spec(spec);
+    vendor == "fake" && model == "demo"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

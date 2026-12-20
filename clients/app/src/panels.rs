@@ -97,7 +97,8 @@ pub fn history_model(
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let words = if s.line.trim().is_empty() { "Action".to_string() } else { history::words(&s.line) };
+                let words =
+                    if s.line.trim().is_empty() { "Action".to_string() } else { history::words_for(&s.line, &t.mode) };
                 let line = match &s.error {
                     Some(e) if !s.ok => format!("{} · {e}", s.line),
                     _ => s.line.clone(),
@@ -634,6 +635,28 @@ mod tests {
         let none = history_model(&h, "zzz", 0, Some(&running), T, 0);
         assert_eq!((none.rows.len(), none.detail, none.empty_text.as_str()), (0, None, "No tasks match your search"));
         assert_eq!(none.page_label, "0 tasks");
+    }
+
+    #[test]
+    fn a_dry_run_tasks_actions_are_plans_in_history() {
+        let mut h = History::default();
+        let line = |id: &str, line: &str| Step { cmd_id: id.into(), line: line.into(), ok: true, error: None, ms: None };
+        let dry = |state: &str| TaskUpdate { mode: "dry-run".into(), ..up("1", state, "save it") };
+        h.update(&dry("active"), T);
+        h.record("s", line("c1", "click 3 4"));
+        h.record("s", line("c2", "type \"Q4\""));
+        h.record("s", line("c5", "done \"Saved the file\""));
+        h.update(&dry("done"), T + 1_000);
+        h.update(&up("2", "active", "save it"), T + 2_000); // Background
+        h.record("s", line("c3", "click 3 4"));
+        h.record("s", line("c4", "done \"Saved the file\""));
+        h.update(&up("2", "done", "save it"), T + 3_000);
+        let words = |id: &str| -> Vec<String> {
+            history_model(&h, "", 0, Some(id), T + 9_000, 0).detail.unwrap().steps.into_iter().map(|s| s.1).collect()
+        };
+        // The end of a plan is planned too: nothing was saved.
+        assert_eq!(words(&h.tasks[1].id), ["Would click", "Would type \"Q4\"", "Planned: Saved the file"]);
+        assert_eq!(words(&h.tasks[0].id), ["Clicked", "Saved the file"], "a Background task really clicked");
     }
 
     #[test]

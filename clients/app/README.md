@@ -18,8 +18,10 @@ and the theme.
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
+| Agent CLI check | `cli_trust.rs` | Decides which command-line tool a "signed in on this PC" card may start: only a native `.exe` that no one but this user, SYSTEM, Administrators or TrustedInstaller can change |
 | Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
+| Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned; the Use and Cancel buttons under Live's question |
 
 | Light | Dark |
 |---|---|
@@ -46,32 +48,50 @@ scroll inside. `skynet --shots DIR` renders every window in both themes as
 opaque PNGs (how the pictures above were made); nothing is started or sent.
 
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
-`ui.rs` draws): Welcome; what leaves your computer (the disclosure, word
-for word; agreeing records its version); the model; voice (on-device Parakeet
-by default; Groq, OpenAI or Gemini in the cloud, with their key; or none.
-Hold Ctrl+Space to talk; the microphone and spoken replies are in
-Settings > Voice); then launch at login,
-Try it and Done, which opens the popover. Back and Next move between steps;
-Esc or the close box asks before leaving, and leaving before agreeing quits
-with nothing shared. Finishing stores `onboarding` (a version) in settings, so
-a later onboarding with new steps runs again; Settings > Run setup again
-starts it over. `skynet --shots DIR` includes each step.
+`ui.rs` draws) in five steps: Welcome to SkyNet (Get started); What is sent,
+and to whom (the disclosure, word for word; I understand records its
+version); Pick your model; Talk to it (speech to text: On this PC with
+Parakeet v3, selected on a first run, or Groq, OpenAI or Gemini in the
+cloud with their key, or No voice. Hold Ctrl+Space to talk; the microphone
+and spoken replies are in Settings > Voice); and All set (Start SkyNet when
+I sign in to Windows, Try it, and Done, which opens the popover). Back goes
+to the step before; Esc or the close box asks "Leave setup?" (Keep going or
+Leave), and leaving before agreeing quits with nothing shared. Finishing
+stores `onboarding` (a version) in settings, so a later onboarding with new
+steps runs again; Settings > Run setup again starts it over. `skynet --shots
+DIR` includes each step.
 
 The model step shows agents already **signed in on this PC** first
 (`accounts.rs`, the same rules as the brain's `accounts.py` and the Mac
 app): each CLI's own status command runs once, all at once, off the UI
 thread with a 5 s deadline each (`codex login status`, `claude auth status`,
-`agy login --status`), found only in the usual per-user install folders and
-absolute PATH folders, with a trimmed environment (no API keys), no console
-window and the home folder as working folder. A CLI that is not installed is
-simply not found. Only a category is kept; SkyNet never opens another tool's
-credential files. A ChatGPT sign-in in Codex offers the ChatGPT plan
-(`chatgpt:`, no key); a signed-in Claude Code leads to an Anthropic API key
-(other apps may not use a Claude plan); Antigravity to a Gemini key. Then the
-provider (OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq) and its key
-row, or Skip, I'll add it in Settings, or
-**No key yet? Use the Demo model**: the brain's scripted model (`fake:demo`),
-no key and no network; it plans and never acts.
+`agy login --status`), with a trimmed environment (no API keys), no console
+window and the home folder as working folder. A CLI is looked for only in the
+usual per-user install folders and then the absolute PATH folders (never an
+empty, relative or current-folder entry), and only a vetted native program is
+started (`cli_trust.rs`, a port of the brain's rule for the Codex CLI): a
+`.exe` whose file and every folder up to the drive root can be changed only
+by this user, SYSTEM, Administrators or TrustedInstaller. A deny entry never
+makes a path trusted, and a network or device path, an owner or access list
+that cannot be read, or a missing (NULL) access list, which lets everyone do
+anything, all refuse. A `.cmd`, `.bat` or `.ps1` is never run: an npm shim
+is only read (at most 64 KiB) and mapped to the native `.exe` it starts (for
+`@openai/codex`, the `codex.exe` under its `vendor` folder), which is then
+checked the same way. A CLI that is not installed, or that fails the check,
+is simply not found: it gets no card. Only a category is kept; SkyNet never
+opens another tool's credential files. A ChatGPT sign-in in Codex offers the
+ChatGPT plan (`chatgpt:`, no key); a signed-in Claude Code leads to an
+Anthropic API key (other apps may not use a Claude plan); Antigravity to a
+Gemini key. The Check again button repeats the look. Then the provider tabs
+(OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq) and the key row, or
+Skip, I'll add it in Settings, or **No key yet? Use the Demo model**: the
+brain's scripted model (`fake:demo`), no key and no network. The Demo only
+shows a plan: outside Dry-run the brain refuses with `dry_run_only` ("The
+Demo model only shows a plan. Pick a model in Settings to act."), and when a
+key is saved the app words it as "You have an OpenAI key saved. Choose
+OpenAI in Settings > Models." Continue on this step needs a pasted key or
+one already saved (else "Paste your ... key, or skip and add it later in
+Settings.").
 
 **Key rows.** Wherever a provider is picked (Settings > Models: the planner
 and the safety checker; Settings > Voice: speech to text and the Live model;
@@ -82,12 +102,20 @@ names the brain reads). With no key saved: a masked field with Show, Paste,
 **Test key** and Save. Test key is one GET of the provider's models list
 over WinHTTP (8 s timeout, the key in its header only); the row shows the
 answer in plain words and app.log gets the provider and "accepted" or "not
-accepted", never the key. Save checks the key's shape and stores it in
-Credential Manager. Once saved, the field goes away: the provider, a masked
-preview (a known prefix, dots and the last four characters, such as
-`gsk_••••••••3XHH`; only dots under 12 characters), Saved ✓ (Tested ✓ after
-a test that worked), Replace, and Remove, which asks once more inline. A
-saved or removed key restarts the brain. Settings > Models also lists every
+accepted", never the key. Test key and Save both check the key's shape first
+(Gemini keys start with `AIza` or the newer `AQ.`, with at least 16 more
+characters; another provider's key on the wrong row is refused, except that
+the OpenAI-compatible server's row also takes an OpenAI project key,
+`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save
+stores the key in Credential Manager. Once saved, the field goes away: the
+provider, a masked preview (a known prefix, dots and the last four
+characters, such as `gsk_••••••••3XHH` or `AQ.••••••••WXYZ`; only dots under
+12 characters), Saved ✓ (Tested ✓ after a test that worked), Replace, and
+Remove, which asks once more inline. A saved or removed key restarts the
+brain. In Settings > Models, while the Demo is both the saved and the shown
+planner, saving a provider's key also picks that provider's model ("Saved.
+... is now the planner."); a key saved on the Voice pane changes no planner.
+Settings > Models also lists every
 key the brain reads (Vercel AI Gateway, TypeSafe, Deepgram, DashScope, an
 OpenAI-compatible server's) under All API keys. Live runs only on Gemini Live
 or OpenAI Realtime, so its row says an Anthropic key can't run Live.
@@ -118,6 +146,36 @@ times a second; a frame is sent only when something changed (a 256 x 160
 luma grid, as on the Mac, `core/src/frame_gate.rs`) or once a second as a
 heartbeat, and its `changed_rect` says where.
 
+**Password fields.** Before a line types or presses a key in Background or
+Drive, the brain asks the client where the keys would go (`focus.kind`:
+password, plain or unknown; the client's rule is in `../windows/README.md`).
+A password field, or a focus the client could not check, makes the brain
+ask you first in the confirm pill, with confirmations off too; running out
+of time means no. The app shows such a line as seven dots wherever it shows
+or keeps text (the pill, the popover, setup's Try it, History and
+`history.json`; `session.rs`, `masked`). A line that types or presses keys
+stays masked until the client's result says it went into an ordinary
+field. A Dry-run session checks no field, so there such a line is always
+masked: its typed text and its character keys are stored as dots (named
+keys and shortcuts such as Enter or Ctrl+S stay as written), while your own
+request and the model's sentences are stored as written. A step error on a
+masked line is kept as the client's fixed words only. A text is learned as a
+password, and taken out of History, Memory and task titles from then on
+(three characters or more, `retitle`), only when it is known to be one: the
+client refused the line for a password field, or you said yes to "enters
+text into a password field". A yes to "could not check" keeps the line
+masked, and once the client typed it, its text (three characters or more)
+is masked in this session's own records from then on and the running
+task's title is told again masked (`learn_unsure`), with no other record
+rewritten and nothing learned as a password. If the client then finds an
+ordinary field it refuses the confirmed line, the brain runs it through
+the gate again as an ordinary line (the whole typed line, with the held
+keys as they were before it first ran), nothing is learned, and it is
+shown as written once it ran (`session.rs`, `secure_entry`). When SkyNet
+cannot check the field, you approve text you cannot read, and only the
+hard deny rules have run on it. Limit: the client can only ask an app what
+it exposes to UI Automation (see `../windows/README.md`).
+
 **Drawings and the companion.** The session offers the `draw` capability:
 the model's boxes, circles, arrows, step badges, labels, cards, pen and
 highlighter ink and answer cards are drawn on a click-through layer over
@@ -129,8 +187,10 @@ seconds.
 ![Drawings on the overlay](../../assets/windows/overlay-drawings.png)
 
 **Voice.** Hold Ctrl+Space anywhere to talk (the Mac's ⌃Space); let go
-to send. The popover shows Listening while the keys are down, and a tap
-shorter than a quarter of a second sends nothing. The microphone (WASAPI,
+to send. The popover's header says Listening while the keys are down, or
+while Live is on and SkyNet is idle; otherwise it shows the current status
+(Ready when nothing is running). A tap shorter than a quarter of a second
+sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
 held, or while Live is on; Settings > Voice picks it, and one that is
 unplugged falls back to the Windows default. With speech to text off
@@ -148,21 +208,77 @@ nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
 
 **Live.** The Live switch in the popover starts a spoken conversation:
 the microphone streams to the Live model (Settings > Voice > Live model:
-Gemini Live by default, OpenAI Realtime, or `fake:fixture` offline), which
-watches the screen and acts through the same safety gate and modes. It
-answers in its own voice when Speak replies is on. The popover shows the
-last six turns (You / SkyNet): words in progress are grey and replaced as
-they firm up, and a reply cut short by you talking over it ends in a dash.
-Talking over SkyNet stops its voice at once (the brain's `live.activity`
-with `interrupted`). Live ends with the switch, Stop, Esc twice, Quit, a
-brain restart (new settings) or a lost connection, and the microphone
-closes with it; a refusal (no key, voice kept on this PC) shows why and
+Gemini Live by default, OpenAI Realtime, or the offline try-out
+`fake:fixture`), which watches the screen and acts through the same safety
+gate and modes. Gemini Live needs a Gemini API key from Google AI Studio (a
+Google AI Pro or Ultra subscription can't be signed in here); OpenAI
+Realtime needs an OpenAI key. The offline try-out needs no key and no Live
+provider is contacted (a cloud safety-checker model you chose still sees the
+screen while it runs). It runs in Dry-run only: its fixed script of clicks
+and typing never acts in your apps, so in any other mode the switch stays
+off and the popover says to switch to Dry-run or choose a Live model in
+Settings > Voice (`live::start`, `Start::DryRunOnly`). A Live model typed in
+by hand must start with `gemini-live:`, `openai-realtime:` or `fake:`
+(`gemini:` is read as `gemini-live:`, and `openai:` and `realtime:` as
+`openai-realtime:`, for the key and for the company's permission), or
+nothing is saved; a settings.json that names a model the app cannot run is
+read with the default in its place, which is not recorded as your choice,
+and the popover says so once (`Settings::load_noting`). Gemini Live and
+OpenAI Realtime answer in their own voice when Speak replies is on; the
+try-out has no voice. The popover shows the last six turns (You /
+SkyNet): words in progress are grey and replaced as they firm up, and a
+reply cut short by you talking over it ends in a dash. Talking over SkyNet
+stops its voice at once (the brain's `live.activity` with `interrupted`).
+Live ends with the switch, Stop, Esc twice, Quit, a brain restart (new
+settings) or a lost connection, and the microphone closes with it; a
+refusal (no key, a company not agreed to or not allowed) shows why and
 turns the switch back off. Push to talk waits while Live is on, and turning
 Live on ends a push to talk.
 
+*Asking first.* Live sends the microphone and the screen to a company
+(Google for Gemini Live, OpenAI for OpenAI Realtime), so the first time for
+each company the popover asks "Use Gemini Live for Live?" (or OpenAI
+Realtime), names who receives them, and says that the planner and
+safety-checker models you chose also see the screen while Live acts; with
+speech to text on this PC it adds that Use also allows that company with
+local push-to-talk. Nothing is streamed before **Use**; **Cancel** changes
+nothing. Use stores that company's agreement (`live_agreed` in
+settings.json), makes it the Live model if it was not, turns on that
+company's "Allow ... with local push-to-talk" switch when speech to text
+runs on this PC, restarts the brain with the new settings and turns Live
+on. If the settings cannot be saved, nothing is agreed, the Live model stays
+as it was, Live stays off and the popover says why (`live::use_answer`).
+Live starting right after the restart that agreeing causes is tested
+only in pieces, not end to end. Each company is asked about separately:
+agreeing to one never counts for the other. A settings file written before
+agreements existed counts a company whose Allow switch was on as agreed.
+
+*Never by itself.* SkyNet never switches the company Live uses by itself.
+With a key for only the other company it asks "Use ... for Live?" before
+using that one; with no key for either it says which keys work (Settings >
+Models) and stays off. While Live is on, its model never moves. With Live
+off, the Live model follows the planner's company until you choose the Live
+model yourself, and following agrees to nothing: turning Live on with a
+company you have not agreed to asks first. After a brain restart Live comes
+back only for the same agreed company (or the offline try-out); otherwise it
+stays off and says "Live is off: the Live model is now Gemini Live. Turn
+Live on to use it." The brain checks it too: it gets the agreed companies in
+`SKYNET_LIVE_AGREED` and refuses a start for any other
+(`live_needs_consent`), and refuses a company that is not allowed while
+speech to text stays on this PC; the popover then says "... is off until you
+agree to it: turn Live on and choose Use when SkyNet asks", or names
+Settings > Voice > Allow ... with local push-to-talk.
+
+*Withdrawing.* Settings > Voice > **Ask again before using Live** forgets
+every agreement, stops Live if it is on and restarts the brain; the next
+start asks again. Turning one company's Allow switch from on to off and
+saving forgets that company's agreement only. (With speech to text in the
+cloud, Use does not turn the Allow switch on, so the button is the way to
+withdraw there.)
+
 | Part | File | What it does |
 |---|---|---|
-| Live | `live.rs` | The brain's `live.state` against what was asked (its echoes never flip the switch), the switch, the transcript (partial to final, six turns of up to 400 characters) and the Live models the app starts |
+| Live | `live.rs` | The brain's `live.state` against what was asked (its echoes never flip the switch), the switch, the ask-first question, agreements and what a restart brings back, the transcript (partial to final, six turns of up to 400 characters) and the Live models the app starts |
 
 The real microphone is checked by an ignored test:
 `cargo test -p skynet-windows --test audio_check -- --ignored --nocapture`.
@@ -174,6 +290,10 @@ The real microphone is checked by an ignored test:
   words, the line, ok or not). Kept only on this PC in
   `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
   this session's unfinished ones, at most 300 actions each (`history.rs`).
+  A Dry-run task that ran to its end is *Planned*, not Done, and its
+  actions read as plans ("Would click", "Would type"), because nothing was
+  clicked or typed; lines that type or press keys are masked as described
+  under Password fields.
   *Replay in Dry-run* sends the task's request again, marked as a replay
   (the brain starts it as a model task, so it is never remembered), in a
   dry-run session with the same app scope: nothing is clicked or typed.
@@ -234,6 +354,13 @@ MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
 the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
+`SkyNet-Setup.exe` (about 22.5 MB) chains that MSI with the optional
+Parakeet v3 speech model (about 670 MB, downloaded and checked file by
+file), and `SkyNet-Setup-Offline.exe` (about 471 MB) carries the model
+inside (`packaging/windows/bundle.wxs`). Neither the setup programs nor
+the MSI are code-signed yet, so Windows SmartScreen may warn the first time;
+compare each file's SHA-256 with `SHA256SUMS.txt` from the same release.
+
 Build it with WiX v4 or later (the MSI is not signed yet):
 
 ```
@@ -250,6 +377,21 @@ Everything that decides something is tested with fakes on any OS:
 ```
 cargo test --manifest-path clients/Cargo.toml -p skynet-app --locked
 ```
+
+`brain_pair.rs` runs this app's session against the real `skynet-brain.exe`
+(with a scripted `fake:` model, a temporary home and no keys; nothing on
+the PC is clicked or typed into). Its checks include masking after a No, a
+timeout and a Yes, Drive opening only with the owner token, the Demo and
+MCP lines acting in neither Background nor Drive, and a cloud-speech Live
+start refused until agreed. The brain is `SKYNET_BRAIN_EXE`, else the
+`skynet-brain.exe` in the same target folder (`target/<profile>`, above the
+test programs' `deps`). It must be this workspace's build: its `--version`
+says `skynet-brain` and the app's version, and the
+file is newer than every source of the brain (`brain/server`, `brain/gate`,
+`brain/lines`, `brain/pycompat` and `protocol`). With none, or with another
+or an older build, these tests print "skipped: ..." and pass, unless
+`SKYNET_REQUIRE_BRAIN=1` is set: then they fail. So build `skynet-brain` in
+the same run: `cargo test -p skynet-app -p skynet-brain`.
 
 **Drive mode** posts real mouse and keyboard input (SendInput, tagged so
 the input monitor knows it from yours). Choosing Drive in the mode switch or
@@ -276,3 +418,20 @@ command.
 Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
+
+No check on a real Windows PC has been made with this build: every real-PC
+result is from an earlier build (the installed app, on Windows 10) or from
+the repo's own test window on an earlier stage of the code (Windows 11). Not
+run on a real PC with this build: the installed app as a whole, the password
+question in the app's own pill (the tests answer it themselves), the Demo's
+refusal outside Dry-run and the offline try-out's Dry-run-only start (unit
+tests, and tests with a real brain for the refusal), Live against a real
+Gemini or OpenAI account (the ask-first question's Use and Cancel buttons,
+and Live starting again after the restart that agreeing causes, are tested
+in pieces only), a Gemini `AQ.` key against Google, Esc twice, the Ctrl+Space
+hotkey, a spoken request through a real microphone, password fields in real
+browsers, UWP and WPF apps, the error for a brain run as administrator (unit
+tests only), **Remove my data too** in the uninstaller, and the real-desktop
+tests for Background and password fields on the final code (started 12
+times, and each time 22 of the 23 stopped at a locked desktop). What was and
+was not run is listed in `../../docs/windows-verification.md`.

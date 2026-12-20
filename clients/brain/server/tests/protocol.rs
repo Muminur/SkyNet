@@ -253,7 +253,12 @@ fn a_click_on_send_asks_and_runs_once_approved() {
     let script = "click 640 315\ntype \"ok\"\ndone \"sent\"\n";
     let (c, state) = transcript(script, Mode::Background, ConfirmPolicy::Approve, "send it");
     assert_eq!(state, "done", "{:?}", c.log);
-    assert!(c.log.iter().any(|l| l.starts_with("confirm true: click 640 315 (button \"Send\")")), "{:?}", c.log);
+    // The client logs the command id and the gate's reason, never the summary (it may hold a password).
+    assert!(
+        c.log.iter().any(|l| l.starts_with("confirm true: c_") && l.ends_with("(target is button \"Send\")")),
+        "{:?}",
+        c.log
+    );
     assert_eq!(c.results.len(), 3, "{:?}", c.results);
     assert_eq!(c.results[0].observed.as_ref().unwrap()["via"], "pid-events");
 }

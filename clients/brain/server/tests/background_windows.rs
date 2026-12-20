@@ -255,6 +255,52 @@ fn context(m: &Mock, i: usize) -> String {
     }
 }
 
+/// What a client of `platform` is told when it asks for `text` and never sends a
+/// screen picture (no app connected that can capture one).
+fn told_with_no_picture(platform: &str, text: &str) -> String {
+    let m = serve(vec![chat("done \"never\"\n")]);
+    let b = brain(&m);
+    let mut raw = Raw::connect(&b);
+    raw.send("session.create", session_data("background", platform));
+    raw.run(|m| m["type"] == "session.created").expect("session.created");
+    raw.send("input.text.append", json!({"text": text}));
+    // The brain waits five seconds for a first frame.
+    let err = raw.run(|m| m["type"] == "error").unwrap_or_else(|| panic!("no error: {:?}", raw.seen));
+    assert_eq!(requests(&m), 0, "the model was never asked");
+    err["data"]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_windows_client_with_no_screen_picture_is_not_sent_to_a_macos_permission() {
+    let failed = told_with_no_picture("windows", "look at the page");
+    assert_eq!(
+        failed,
+        "Task failed: no screen picture arrived: no app is connected, or the app could not capture the screen. \
+         Open SkyNet and try again."
+    );
+    let instant = told_with_no_picture("windows", "scroll down");
+    assert_eq!(
+        instant,
+        "No screen picture yet: no app is connected, or the app could not capture the screen. \
+         Open SkyNet and try again."
+    );
+    for said in [&failed, &instant] {
+        assert!(!said.contains("Screen Recording") && !said.contains("frame"), "{said}");
+    }
+}
+
+#[test]
+fn a_macos_client_with_no_screen_picture_is_still_told_about_screen_recording() {
+    assert_eq!(
+        told_with_no_picture("macos", "look at the page"),
+        "Task failed: no frames captured (Screen Recording permission?)"
+    );
+    assert_eq!(
+        told_with_no_picture("macos", "scroll down"),
+        "No screen frame yet: SkyNet needs Screen Recording to act."
+    );
+}
+
 #[test]
 fn a_line_the_windows_executor_refuses_is_fed_back_and_the_task_goes_on() {
     for (line, error, code, hint) in [
@@ -278,7 +324,9 @@ fn a_line_the_windows_executor_refuses_is_fed_back_and_the_task_goes_on() {
         assert_eq!(raw.acted(), [line], "the refused line went out once and nothing else did");
         assert_eq!(requests(&m), 2, "{line}: the model was asked again");
         let ctx = context(&m, 1);
-        assert!(ctx.contains(&format!("{line} did not run ({code}): {hint}")), "{line}: {ctx}");
+        // A line that types is told back masked: it was not acknowledged, so it may have been a password.
+        let told = if line.starts_with("type #1") { "type #1 \"•••••••\"" } else { line };
+        assert!(ctx.contains(&format!("{told} did not run ({code}): {hint}")), "{line}: {ctx}");
     }
 }
 

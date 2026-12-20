@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 use skynet_client_core::backend::Backends;
 use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
-use skynet_client_core::protocol::{BrainEvent, ClockReport, Mode};
-use skynet_client_core::safety::ConfirmPolicy;
+use skynet_client_core::lines::Line;
+use skynet_client_core::protocol::{
+    BrainEvent, CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED, ClockReport, CommandResult, MIN_SECRET_CHARS, Mode,
+    NOT_SECURE_FIELD, SAFE_BAD_COMMANDS, password_refusal, replace_token, safe_key_error,
+};
+use skynet_client_core::safety::{ConfirmPolicy, line_enters_keys};
 use skynet_client_core::session::UserMonitor;
 use skynet_client_core::transport::Transport;
 use skynet_client_core::{Client, ClientConfig};
@@ -100,6 +104,13 @@ pub struct TaskRow {
     pub state: String,
 }
 
+impl TaskRow {
+    /// Done or stopped: it will not change any more.
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "stopped")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Connected { brain: String },
@@ -110,6 +121,11 @@ pub enum Event {
     /// binds it again). `why` in the binder's words.
     TargetMissing { app: String, why: String },
     Label(String),
+    /// What the brain says it is doing, as a label's second line ("Typing in
+    /// Search": `LabelUpdated.detail`), in its words. Sent right after the
+    /// `Label` it belongs to, and only when it said something: the next
+    /// `Label` replaces it.
+    Detail(String),
     Tasks(Vec<TaskRow>),
     Said(String),
     Error(String),
@@ -122,6 +138,9 @@ pub enum Event {
     Voice(Vec<u8>),
     /// Live mode turned on or off (with why, when it failed).
     Live { on: bool, error: Option<String> },
+    /// The message just told (a Live refusal, the Demo's) is fixed in this
+    /// part of Settings: the popover offers a button to it.
+    Fix(crate::live::Fix),
     /// What was heard (`user`) or said (`agent`) in Live mode.
     Transcript { role: String, text: String, last: bool },
     /// Live mode: the person (`user`) or SkyNet (`agent`) started or stopped
@@ -135,6 +154,10 @@ pub enum Event {
     Step { session: String, step: Step },
     /// A command's clocks added up, in ms (for History's log).
     Clock { session: String, cmd_id: String, ms: f64 },
+    /// A password entry's text just became known (the client refused it for
+    /// a password field, or the person confirmed it for one): History and
+    /// Memory mask it in every record, earlier sessions' too, and save.
+    Secret(SecretText),
 }
 
 /// A lost connection is tried again after this long, then twice as long
@@ -249,6 +272,13 @@ impl Binding {
 
     fn bound_for(&self, app: &str) -> Option<TargetBinding> {
         self.bound.as_ref().filter(|(a, _)| same_app(a, app)).map(|(_, b)| *b)
+    }
+
+    /// The instance bound for `app` when it no longer runs (`alive`): the
+    /// app was closed under the session. None: it still runs, or none is
+    /// bound (unknown, so not gone).
+    pub fn closed(&self, app: &str, alive: impl FnOnce(TargetBinding) -> bool) -> Option<TargetBinding> {
+        self.bound_for(app).filter(|b| !alive(*b))
     }
 
     /// What a session for `app` bound (or why it could not).
@@ -368,9 +398,12 @@ pub fn run<T: Transport>(
     let mut live = crate::live::Link::default();
     let mut last_frame = Instant::now();
     let mut memory = String::new();
-    // Command lines by id, and how many of the client's results were reported.
-    let mut lines: BTreeMap<String, String> = BTreeMap::new();
+    // Command lines by id (with the brain's `secure_ok`), and how many of
+    // the client's results were reported.
+    let mut lines: Lines = BTreeMap::new();
     let mut reported = 0usize;
+    // The texts of this session's password entries (`Secrets`).
+    let mut secrets = Secrets::default();
     // During a History replay: the user's own target, and when to go back.
     let mut restore: Option<Target> = None;
     let mut restore_at: Option<Instant> = None;
@@ -378,6 +411,15 @@ pub fn run<T: Transport>(
     // wait after that one.
     let mut retry_at: Option<Instant> = None;
     let mut retry_wait = RETRY_FIRST;
+    // Why the safety gate refused the last step (the brain stops the task
+    // without saying), until the next request; the person's own no is the
+    // pill's (`Pill::take_refusal`).
+    let mut blocked: Option<String> = None;
+    // The session and error of the step that failed last, in its client's
+    // words, until a step works again or the next request: the brain stops the
+    // task on it without saying which (and the words may repeat what was
+    // typed, so they are only used when the brain's own show no password entry).
+    let mut failed: Option<(String, String)> = None;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -431,6 +473,11 @@ pub fn run<T: Transport>(
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
             target = Some(user);
+        }
+        // A new request: what stopped the last one is not why this one stops.
+        if matches!(cmd, Some(Cmd::Ask(_) | Cmd::AudioEnd | Cmd::Live { on: true, .. })) {
+            pill.take_refusal();
+            (blocked, failed) = (None, None);
         }
         // A capture found Background's app closed under this session.
         let mut gone = false;
@@ -640,6 +687,8 @@ pub fn run<T: Transport>(
             }
         }
         let Some(c) = client.as_mut() else { continue };
+        // What a password entry taught holds for its own session only.
+        secrets.follow(c.session.as_deref());
         // Live streams the microphone: never sit on its chunks for long.
         let wait = if audio { Duration::ZERO } else if live.on() { Duration::from_millis(20) } else { Duration::from_millis(100) };
         let step = (|| -> Result<Option<BrainEvent>, String> {
@@ -648,30 +697,75 @@ pub fn run<T: Transport>(
         })();
         match step {
             Ok(Some(ev)) => match ev {
-                BrainEvent::Label(l) => notify(Event::Label(l.label)),
-                BrainEvent::Say(s) => notify(Event::Said(s.text)),
-                BrainEvent::Error(e) => {
+                BrainEvent::Label(l) => {
+                    notify(Event::Label(l.label));
+                    // What it is doing, when it says (the next label replaces it).
+                    if let Some(detail) = l.detail.filter(|d| !d.trim().is_empty()) {
+                        notify(Event::Detail(detail));
+                    }
+                }
+                BrainEvent::Say(s) => notify(Event::Said(secrets.scrub(&s.text))),
+                BrainEvent::Error(mut e) => {
+                    // The brain's stop may name a line that never ran, or a
+                    // password this session learned: not in the log, not shown.
+                    e.message = secrets.scrub_out(&e.message, &lines);
                     crate::applog::line(&format!("brain error {}: {}", e.code, e.message));
                     // Nothing heard, nothing to do: frames stop with the request.
                     busy = tasks.values().any(|r| r.state == "active");
-                    notify(Event::Error(e.message))
+                    // The brain stops a task whose step was refused or failed
+                    // with only "command failed or denied": say which, and why.
+                    let declined = pill.take_refusal();
+                    let why = blocked.take();
+                    // This session's: another one's failure is not why this stopped.
+                    let step_error = failed.take().filter(|(s, _)| c.session.as_deref() == Some(s.as_str())).map(|(_, e)| e);
+                    let seen = crate::explain::Seen {
+                        declined: declined.as_deref(),
+                        blocked: why.as_deref(),
+                        failed: step_error.as_deref(),
+                        app: target.as_ref().and_then(|t| t.app.as_deref()).unwrap_or_default(),
+                    };
+                    if e.code == "dry_run_only" {
+                        // The Demo refused to act: name a key that is saved,
+                        // and offer Settings > Models.
+                        notify(Event::Error(crate::explain::demo_only(e.detail.as_deref(), &e.message)));
+                        notify(Event::Fix(crate::live::Fix::Models));
+                    } else {
+                        notify(Event::Error(crate::explain::brain_error(&e.code, &e.message, seen)))
+                    }
                 }
                 BrainEvent::Commands(batch) => {
-                    notify(Event::Planned(batch.cmds.iter().map(|c| c.line.clone()).collect()));
-                    lines.extend(batch.cmds.into_iter().map(|w| (w.cmd_id, w.line)));
+                    // The client ran the batch as it arrived, up to a `wait`:
+                    // those lines' results are known (not reported yet). A
+                    // line that types is shown only once it ran (`masked`):
+                    // a password field refuses it before anything is typed.
+                    let fresh = c.results.get(reported..).unwrap_or_default();
+                    let result = |id: &str| fresh.iter().rev().find(|r| r.cmd_id == id);
+                    let dry = target.as_ref().is_some_and(|t| t.mode == Mode::DryRun);
+                    let shown = batch.cmds.iter().map(|w| {
+                        let hide = masked(&w.line, w.secure_ok, result(&w.cmd_id), dry);
+                        if hide { shown_line(&w.line, true) } else { secrets.scrub(&w.line) }
+                    });
+                    notify(Event::Planned(shown.collect()));
+                    lines.extend(batch.cmds.into_iter().map(|w| (w.cmd_id, (w.line, w.secure_ok))));
                 }
                 BrainEvent::TaskUpdated(t) => {
                     let id = match &t.task_id {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
+                    // The person's words may hold a password this session
+                    // entered; the notes (the brain's stop among them) may
+                    // also name a line that never ran.
+                    let mut t = t;
+                    t.title = secrets.scrub(&t.title);
+                    let notes = task_notes(t.notes.as_ref()).map(|n| n.iter().map(|n| secrets.scrub_out(n, &lines)).collect());
                     notify(Event::Task(TaskUpdate {
                         session: c.session.clone().unwrap_or_default(),
                         task_id: id.clone(),
                         title: t.title.clone(),
                         state: t.state.clone(),
                         origin: t.origin.clone(),
-                        notes: task_notes(t.notes.as_ref()),
+                        notes,
                         mode: target.as_ref().map(|t| t.mode.as_str().to_string()).unwrap_or_default(),
                     }));
                     tasks.insert(id.clone(), TaskRow { id, title: t.title, state: t.state });
@@ -690,7 +784,7 @@ pub fn run<T: Transport>(
             },
             Ok(None) => {}
             Err(e) => {
-                report_steps(c, &mut lines, &mut reported, &notify);
+                report_steps(c, &mut lines, &mut reported, &mut failed, &mut secrets, &mut tasks, &target_mode(&target), &notify);
                 client = None;
                 busy = false;
                 if live.end() {
@@ -703,16 +797,21 @@ pub fn run<T: Transport>(
                 continue;
             }
         }
-        report_steps(c, &mut lines, &mut reported, &notify);
+        report_steps(c, &mut lines, &mut reported, &mut failed, &mut secrets, &mut tasks, &target_mode(&target), &notify);
         while let Some(pcm) = c.voice.pop_front() {
             notify(Event::Voice(pcm));
         }
         while let Some((kind, data)) = c.events.pop_front() {
             match kind.as_str() {
                 "live.state" => {
-                    let error = data["error"].as_str().map(str::to_string);
+                    // A refusal with a code says what to do (`live::refused`).
+                    let said = data["error"].as_str().map(|e| crate::live::refused(data["code"].as_str(), data["detail"].as_str(), e));
+                    let (error, fix) = said.map_or((None, None), |(t, f)| (Some(t), f));
                     if let Some((on, error)) = live.state(data["on"].as_bool().unwrap_or(false), error) {
                         notify(Event::Live { on, error });
+                        if let (false, Some(fix)) = (on, fix) {
+                            notify(Event::Fix(fix));
+                        }
                     }
                 }
                 "live.transcript" => notify(Event::Transcript {
@@ -725,6 +824,9 @@ pub fn run<T: Transport>(
                     active: data["active"].as_bool().unwrap_or(false),
                     interrupted: data["interrupted"].as_bool().unwrap_or(false),
                 }),
+                skynet_client_core::protocol::ev::SAFETY_FINISHED if data["outcome"] == "block" => {
+                    blocked = data["reason"].as_str().map(str::to_string);
+                }
                 _ => {}
             }
         }
@@ -755,12 +857,17 @@ pub fn run<T: Transport>(
             }
             last_frame = Instant::now();
             if c.target_gone() {
-                report_steps(c, &mut lines, &mut reported, &notify);
+                report_steps(c, &mut lines, &mut reported, &mut failed, &mut secrets, &mut tasks, &target_mode(&target), &notify);
                 park(&mut client, &target, &mut missing, &notify, &mut live);
                 busy = false;
             }
         }
     }
+}
+
+/// The session's mode as History keeps it ("" without a target).
+fn target_mode(target: &Option<Target>) -> String {
+    target.as_ref().map(|t| t.mode.as_str().to_string()).unwrap_or_default()
 }
 
 /// What a request without a session is told: why Background's app is
@@ -829,20 +936,346 @@ fn reopen<T: Transport>(
     send_memory(client, memory, notify);
 }
 
-/// The client's results not reported yet, as History steps.
+/// The batch's command lines by id, as the brain sent them, with its `secure_ok`.
+type Lines = BTreeMap<String, (String, Option<bool>)>;
+
+/// What this session learned of password entries: their texts (each at
+/// least `MIN_SECRET_CHARS`), so whatever this app shows or keeps that holds
+/// one (a task title in the person's own words, a note, a reply) is masked.
+/// Also the texts of key lines that failed before they ran (`held`): the
+/// brain's stop may name them, so its message and notes are masked too.
+/// Only in memory, only the last few, and only for the session it learned
+/// them in (`follow`); History and Memory are rewritten once (`Event::Secret`).
+/// Also the texts typed with a yes to "could not check" (`unsure`): not
+/// known to be passwords, so masked in what this session shows and keeps
+/// from then on, but no other record is rewritten for them.
+#[derive(Default)]
+struct Secrets {
+    session: Option<String>,
+    texts: Vec<String>,
+    unsure: Vec<String>,
+    held: Vec<String>,
+}
+
+impl Secrets {
+    const KEEP: usize = 16;
+
+    /// A new session starts with nothing learned.
+    fn follow(&mut self, session: Option<&str>) {
+        if self.session.as_deref() != session {
+            *self = Secrets { session: session.map(str::to_string), ..Secrets::default() };
+        }
+    }
+
+    /// Learn the text `line` types, when it is known to be a password entry
+    /// (`secure_entry`; `reason`: what the brain asked about the line), and
+    /// the part of it the client did not type yet (`observed.typed`). The
+    /// texts that are new.
+    fn learn(&mut self, line: &str, secure_ok: Option<bool>, result: Option<&CommandResult>, reason: Option<&str>) -> Vec<String> {
+        let Some(text) = typed_text(line).filter(|_| secure_entry(secure_ok, result, reason)) else { return vec![] };
+        let rest = typed_count(result).filter(|n| *n > 0).map(|n| text.chars().skip(n).collect::<String>());
+        let mut new: Vec<String> = vec![];
+        for t in std::iter::once(text).chain(rest) {
+            if t.chars().count() >= MIN_SECRET_CHARS && !self.texts.contains(&t) && !new.contains(&t) {
+                new.push(t);
+            }
+        }
+        for t in &new {
+            keep(&mut self.texts, t.clone());
+        }
+        new
+    }
+
+    /// Learn the text `line` typed with a yes to "could not check"
+    /// (`reason`), when the client reports it typed (ok, not a dry run): the
+    /// field may have been a password field. Whether it is new.
+    fn learn_unsure(&mut self, line: &str, secure_ok: Option<bool>, result: Option<&CommandResult>, reason: Option<&str>) -> bool {
+        let typed = result.is_some_and(|r| r.ok && !planned_only(r));
+        let asked = secure_ok == Some(true) && reason.is_some_and(|r| r.starts_with(CONFIRM_SECURE_UNCHECKED));
+        let Some(t) = typed_text(line).filter(|_| typed && asked) else { return false };
+        if t.chars().count() < MIN_SECRET_CHARS || self.texts.contains(&t) || self.unsure.contains(&t) {
+            return false;
+        }
+        keep(&mut self.unsure, t);
+        true
+    }
+
+    /// A key line that failed without running: its text is not known to be
+    /// a password, but nothing may repeat it.
+    fn hold(&mut self, line: &str) {
+        if let Some(t) = typed_text(line).filter(|t| t.chars().count() >= MIN_SECRET_CHARS && !self.held.contains(t)) {
+            keep(&mut self.held, t);
+        }
+    }
+
+    /// A key line that ran into an ordinary field: its text is no longer held.
+    fn release(&mut self, line: &str) {
+        if let Some(t) = typed_text(line) {
+            self.held.retain(|h| *h != t);
+        }
+    }
+
+    /// `text` with what was learned masked (titles, replies, step lines).
+    fn scrub(&self, text: &str) -> String {
+        scrubbed(text, &self.learned())
+    }
+
+    /// `text` with only the texts known to be passwords masked.
+    fn scrub_known(&self, text: &str) -> String {
+        scrubbed(text, &self.texts)
+    }
+
+    /// Every text learned: known passwords, and those typed after "could not check".
+    fn learned(&self) -> Vec<String> {
+        self.texts.iter().chain(&self.unsure).cloned().collect()
+    }
+
+    /// `text` with what was learned, what was held and the text of every key
+    /// line still waiting for its result (`pending`) masked: the brain's
+    /// error and notes may name a line that never ran.
+    /// A held or waiting text shorter than `SHORT_HELD` (not known to be a
+    /// password) is masked only where the words name it, a word of its own
+    /// or quoted (`protocol::replace_token`), so the brain's own words around
+    /// it stay whole.
+    fn scrub_out(&self, text: &str, pending: &Lines) -> String {
+        let waiting = pending.values().filter(|(l, _)| line_enters_keys(l)).filter_map(|(l, _)| typed_text(l));
+        let maybe: Vec<String> = self.held.iter().cloned().chain(waiting).collect();
+        let (short, long): (Vec<String>, Vec<String>) = maybe.into_iter().partition(|t| t.chars().count() < SHORT_HELD);
+        let all: Vec<String> = self.learned().into_iter().chain(long).collect();
+        let mut out = scrubbed(text, &all);
+        for t in short.iter().filter(|t| t.chars().count() >= MIN_SECRET_CHARS) {
+            out = replace_token(&out, t, PASSWORD_MASK);
+        }
+        out
+    }
+}
+
+/// Held texts shorter than this are masked in the brain's words only where
+/// the words name them (`Secrets::scrub_out`).
+const SHORT_HELD: usize = 6;
+
+/// `t` at the end of `list`, the oldest dropped past `Secrets::KEEP`.
+fn keep(list: &mut Vec<String>, t: String) {
+    list.push(t);
+    if list.len() > Secrets::KEEP {
+        list.remove(0);
+    }
+}
+
+/// How many characters of its text the client typed before it stopped a
+/// line (`observed.typed`).
+fn typed_count(result: Option<&CommandResult>) -> Option<usize> {
+    result?.observed.as_ref()?.get("typed")?.as_u64().map(|n| n as usize)
+}
+
+/// A text that learned something is a password: the History and Memory of
+/// every session are rewritten without it (`Journal`). Its debug output
+/// never shows it.
+#[derive(Clone, PartialEq)]
+pub struct SecretText(String);
+
+impl SecretText {
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretText({PASSWORD_MASK})")
+    }
+}
+
+/// The client's results not reported yet, as History steps, each line and
+/// error as `masked` allows. `failed`: the session and error of the step
+/// that failed last, None once one worked. A password entry's text is
+/// learned (`secrets`, and History told with `Event::Secret`), and the
+/// session's task titles that hold it are told again, masked (`retitle`).
+#[allow(clippy::too_many_arguments)]
 fn report_steps<T: Transport>(
     c: &Client<T>,
-    lines: &mut BTreeMap<String, String>,
+    lines: &mut Lines,
     reported: &mut usize,
+    failed: &mut Option<(String, String)>,
+    secrets: &mut Secrets,
+    tasks: &mut BTreeMap<String, TaskRow>,
+    mode: &str,
     notify: &Notify,
 ) {
     let session = c.session.clone().unwrap_or_default();
+    secrets.follow(c.session.as_deref());
+    let dry = mode == Mode::DryRun.as_str();
+    let (mut learned, mut unsure) = (false, false);
     for r in c.results.iter().skip(*reported) {
-        let line = lines.remove(&r.cmd_id).unwrap_or_default();
-        let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error: r.error.clone(), ms: None };
+        // History keeps the line and its error as they may be shown.
+        let (raw, secure_ok) = lines.remove(&r.cmd_id).unwrap_or_default();
+        for text in secrets.learn(&raw, secure_ok, Some(r), c.confirm_reason(&r.cmd_id)) {
+            learned = true;
+            notify(Event::Secret(SecretText(text)));
+        }
+        // Typed with a yes to "could not check": this session's own records only, never `Event::Secret`.
+        unsure |= secrets.learn_unsure(&raw, secure_ok, Some(r), c.confirm_reason(&r.cmd_id));
+        let hide = masked(&raw, secure_ok, Some(r), dry);
+        if hide && !r.ok {
+            secrets.hold(&raw);
+        } else if !hide && r.ok {
+            // Typed into an ordinary field: no longer held back.
+            secrets.release(&raw);
+        }
+        // The client's fixed words stay whole; anything else is scrubbed.
+        let error = r.error.as_deref().map(|e| shown_error(e, hide)).map(|e| {
+            if SAFE_BAD_COMMANDS.contains(&e.as_str()) { e } else { secrets.scrub_out(&e, lines) }
+        });
+        *failed = error.clone().filter(|_| !r.ok).map(|e| (session.clone(), e));
+        let line = if hide { shown_line(&raw, true) } else { secrets.scrub(&raw) };
+        let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error, ms: None };
         notify(Event::Step { session: session.clone(), step });
     }
     *reported = c.results.len();
+    if learned {
+        retitle(tasks, |t: &str| secrets.scrub_known(t), |_| true, &session, mode, notify);
+    }
+    if unsure {
+        // Only the task the line ran for (the active one): no other record is rewritten.
+        retitle(tasks, |t: &str| secrets.scrub(t), |row| row.state == "active", &session, mode, notify);
+    }
+}
+
+/// The session's tasks (those `which` takes) whose title holds a text
+/// `scrub` masks, told again with it masked: History and history.json,
+/// Memory, and the popover take the new title in place of the old one.
+fn retitle(
+    tasks: &mut BTreeMap<String, TaskRow>,
+    scrub: impl Fn(&str) -> String,
+    which: impl Fn(&TaskRow) -> bool,
+    session: &str,
+    mode: &str,
+    notify: &Notify,
+) {
+    let mut changed = false;
+    for row in tasks.values_mut().filter(|r| which(r)) {
+        let title = scrub(&row.title);
+        if title == row.title {
+            continue;
+        }
+        row.title = title.clone();
+        changed = true;
+        notify(Event::Task(TaskUpdate {
+            session: session.to_string(),
+            task_id: row.id.clone(),
+            title,
+            state: row.state.clone(),
+            origin: None,
+            notes: None,
+            mode: mode.to_string(),
+        }));
+    }
+    if changed {
+        notify(Event::Tasks(tasks.values().rev().take(20).cloned().collect()));
+    }
+}
+
+/// How the brain shows text typed into a password field
+/// (`protocol::PASSWORD_MASK`): seven dots.
+pub const PASSWORD_MASK: &str = skynet_client_core::protocol::PASSWORD_MASK;
+
+/// Whether a command line is masked wherever this app shows or keeps it
+/// (the popover, setup's Try it, History, history.json), from what is known
+/// of it: `result`, once the client ran it, and whether the session is a
+/// Dry-run (`dry`). A line the person confirmed for a password field
+/// (`secure_ok`) always is. A line that sends keys or text to whatever has
+/// the focus (`safety::line_enters_keys`: `type`, `type #N`, `press`,
+/// `hold`, chords) may be going into a password field the planner did not
+/// know of; the client tells before it types anything (it refuses with
+/// `SECURE_FIELD_KEYS`), so such a line is shown as it came only once it
+/// ran: until its result, and when it failed for any reason, it is masked.
+/// A dry run checks no field, so its "ok" proves nothing: in a Dry-run
+/// session, or with a result the client planned only (`observed.via` is
+/// "dry-run"), such a line stays masked. Every other line, and a key line
+/// that ran into an ordinary field, is kept as it came.
+pub fn masked(line: &str, secure_ok: Option<bool>, result: Option<&CommandResult>, dry: bool) -> bool {
+    secure_ok == Some(true) || (line_enters_keys(line) && (dry || !result.is_some_and(|r| r.ok && !planned_only(r))))
+}
+
+/// The client only planned this line (a dry run): nothing was posted.
+fn planned_only(r: &CommandResult) -> bool {
+    r.observed.as_ref().and_then(|o| o.get("via")).and_then(serde_json::Value::as_str) == Some("dry-run")
+}
+
+/// The text a line types, when it is a `type` line (`type "..."`, `type #N "..."`).
+pub fn typed_text(line: &str) -> Option<String> {
+    match skynet_client_core::lines::parse(line) {
+        Ok(Line::Type { text }) | Ok(Line::TypeElement { text, .. }) => Some(text).filter(|t| !t.is_empty()),
+        _ => None,
+    }
+}
+
+/// This line's text is known to be a password: the client refused it for a
+/// password field (`protocol::password_refusal`), or the person confirmed it
+/// (`secure_ok`) when the brain asked "a password field" (`reason`). Not a
+/// yes to "could not check", nor a line the client found going into an
+/// ordinary field (`NOT_SECURE_FIELD`): masked in its own records only.
+fn secure_entry(secure_ok: Option<bool>, result: Option<&CommandResult>, reason: Option<&str>) -> bool {
+    let error = result.and_then(|r| r.error.as_deref());
+    if error.is_some_and(|e| e.starts_with(NOT_SECURE_FIELD)) {
+        return false;
+    }
+    error.is_some_and(password_refusal) || (secure_ok == Some(true) && reason.is_some_and(|r| r.starts_with(CONFIRM_SECURE_ENTRY)))
+}
+
+/// `text` as this app may show and keep it: each of `secrets` (a password
+/// entry's text, at least `MIN_SECRET_CHARS` long) replaced by the mask,
+/// the longest first, so one inside another never leaves part of it.
+pub fn scrubbed(text: &str, secrets: &[String]) -> String {
+    let mut all: Vec<&String> = secrets.iter().filter(|s| s.chars().count() >= MIN_SECRET_CHARS).collect();
+    all.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
+    all.into_iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), PASSWORD_MASK))
+}
+
+/// A command line as this app may show or keep it: masked (`masked`) the
+/// way the brain masks it, `type "•••••••"`, `type #N "•••••••"`, each
+/// character key pressed or held `•`; a named key or a shortcut stays. Read
+/// as the client reads it (`lines::parse`), so no key it would press stays
+/// visible; a line it cannot read shows only its verb. The executor alone
+/// gets the line itself. Otherwise the line as it came.
+pub fn shown_line(line: &str, masked: bool) -> String {
+    if !masked {
+        return line.to_string();
+    }
+    const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
+    const DOT: &str = "\u{2022}";
+    let text_key = |k: &str| k.chars().count() == 1;
+    match skynet_client_core::lines::parse(line) {
+        Ok(Line::Type { .. }) => format!("type \"{PASSWORD_MASK}\""),
+        // `type #N "..."`: the element's number stays.
+        Ok(Line::TypeElement { n, .. }) => format!("type #{n} \"{PASSWORD_MASK}\""),
+        // One character is text; a named key or a shortcut is not.
+        Ok(Line::Press { keys }) => {
+            let shortcut = keys.iter().any(|k| SHORTCUT_KEYS.contains(&k.as_str()));
+            let shown: Vec<&str> = keys.iter().map(|k| if !shortcut && text_key(k) { DOT } else { k.as_str() }).collect();
+            format!("press {}", shown.join("+"))
+        }
+        Ok(Line::Hold { key }) => format!("hold {}", if text_key(&key) { DOT } else { key.as_str() }),
+        Ok(_) => line.to_string(),
+        Err(_) => {
+            // Not a line the client runs: its verb only.
+            let raw = line.trim();
+            let end = raw.find(|c: char| !(c.is_ascii_alphabetic() || c == '_')).unwrap_or(raw.len());
+            match raw[..end].to_ascii_lowercase().as_str() {
+                "type" | "write" => format!("type \"{PASSWORD_MASK}\""),
+                "press" | "key" | "hotkey" | "keypress" => format!("press {DOT}"),
+                "hold" => format!("hold {DOT}"),
+                _ => PASSWORD_MASK.to_string(),
+            }
+        }
+    }
+}
+
+/// A masked line's step error as this app may keep it: the client's fixed
+/// words or its error code only (`protocol::safe_key_error`), never with
+/// anything substituted into it.
+pub fn shown_error(error: &str, masked: bool) -> String {
+    if masked { safe_key_error(error) } else { error.to_string() }
 }
 
 /// A task's notes: a list, or one string from older brains.
@@ -881,6 +1314,9 @@ fn open<T: Transport>(
     cfg.mode = t.mode;
     cfg.drive_consent = t.mode == Mode::Drive && t.drive_consent;
     cfg.confirm = ConfirmPolicy::Ask;
+    // Every session goes to the brain this app started with its token
+    // (`supervisor::owner_token`): it is the owner, so Drive may open.
+    cfg.owner_token = Some(crate::supervisor::owner_token().to_string()).filter(|t| !t.is_empty());
     // Display 1 (the primary) until `start` applies the rule.
     cfg.display_rule = t.display.clone();
     if let (Some(name), Some(binding)) = (&t.app, parts.binding) {
@@ -1049,12 +1485,253 @@ mod tests {
         session.join().unwrap();
     }
 
+    /// The brain stops a task whose step was refused with only "command
+    /// failed or denied" (the Demo in Background ended every request that
+    /// way): the popover says what was refused.
+    #[test]
+    fn a_stop_after_a_refused_step_says_what_was_refused() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let pill = Pill::default();
+        let p2 = pill.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, p2, move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(Target { mode: Mode::Background, app: Some("Notepad".into()), ..target() })).unwrap();
+        recv(&mut brain, "session.create");
+        let errors = |n: usize| -> Vec<String> {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all: Vec<String> =
+                    seen.lock().unwrap().iter().filter_map(|e| if let Event::Error(m) = e { Some(m.clone()) } else { None }).collect();
+                if all.len() >= n || Instant::now() >= end {
+                    return all;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let stopped = json!({"code": "stopped", "message": "Task stopped: command failed or denied"});
+
+        // The gate asked about the typed line and the countdown ran out (a no).
+        let req = json!({"confirm_id": "k_1", "cmd_id": "c_7", "summary": "type \"hello from SkyNet\"", "countdown_s": 60.0});
+        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 2, &req)).unwrap();
+        let shown = loop {
+            if let Some(s) = pill.shown() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pill.answer(shown.id, false);
+        assert_eq!(recv(&mut brain, "confirm.reply")["data"]["approved"], json!(false));
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 2.0, 3, &stopped)).unwrap();
+        let said = errors(1).remove(0);
+        assert!(
+            said.starts_with("Stopped:") && said.contains("you said no") && said.contains("Type “hello from SkyNet” in Notepad"),
+            "{said}"
+        );
+
+        // The gate refused a step: its reason, then the same generic stop.
+        let verdict = json!({"cmd_id": "c_8", "outcome": "block", "reason": "enters a password"});
+        brain.send_text(encode(ev::SAFETY_FINISHED, Some("s_1"), 3.0, 4, &verdict)).unwrap();
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 4.0, 5, &stopped)).unwrap();
+        let said = errors(2).remove(1);
+        assert!(said.starts_with("Stopped:") && said.contains("safety check") && said.contains("enters a password"), "{said}");
+
+        // Nothing was refused (a failed step has its own error), or the
+        // brain gave a reason of its own: its words as they are.
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 5.0, 6, &stopped)).unwrap();
+        let own = json!({"code": "stopped", "message": "Task stopped: the file is read-only"});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 6.0, 7, &own)).unwrap();
+        let all = errors(4);
+        assert_eq!(all[2], "Task stopped: command failed or denied", "told once, not again");
+        assert_eq!(all[3], "Task stopped: the file is read-only");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// A session on one in-memory connection (the brain's side is `brain`),
+    /// and what it told the popover.
+    struct Harness {
+        tx: std::sync::mpsc::Sender<Cmd>,
+        brain: MemTransport,
+        seen: Arc<Mutex<Vec<Event>>>,
+        session: std::thread::JoinHandle<()>,
+        seq: u64,
+    }
+
+    impl Harness {
+        fn start(target: Target) -> Harness {
+            let (transport, mut brain) = mem_pair();
+            let mut transport = Some(transport);
+            let (tx, rx) = channel();
+            let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+            let s2 = seen.clone();
+            let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+            let session = std::thread::spawn(move || {
+                run(rx, notify, Pill::default(), move |_t| {
+                    let t = transport.take().ok_or("one connection in this test")?;
+                    Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+                })
+            });
+            let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+            brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+            tx.send(Cmd::Connect(target)).unwrap();
+            recv(&mut brain, "session.create");
+            Harness { tx, brain, seen, session, seq: 1 }
+        }
+
+        /// The brain sends `data` as `kind`.
+        fn send(&mut self, kind: &str, data: Value) {
+            self.seq += 1;
+            self.brain.send_text(encode(kind, Some("s_1"), self.seq as f64, self.seq, &data)).unwrap();
+        }
+
+        /// What the popover was told, once `done` holds (five seconds at most).
+        fn seen_until(&self, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all = self.seen.lock().unwrap().clone();
+                if done(&all) || Instant::now() >= end {
+                    return all;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The `Event::Error`s told so far, once there are `n` of them.
+        fn errors(&self, n: usize) -> Vec<String> {
+            let errors = |all: &[Event]| -> Vec<String> {
+                all.iter().filter_map(|e| if let Event::Error(m) = e { Some(m.clone()) } else { None }).collect()
+            };
+            errors(&self.seen_until(|all| errors(all).len() >= n))
+        }
+
+        fn quit(self) {
+            self.tx.send(Cmd::Quit).unwrap();
+            self.session.join().unwrap();
+        }
+    }
+
+    const GENERIC_STOP: &str = "Task stopped: command failed or denied";
+
+    /// The brain's `LabelUpdated.detail` ("Typing in Search") reaches the
+    /// popover, in the brain's words, right after its label; a label without
+    /// one (or with a blank one) says nothing more, and so takes it away.
+    #[test]
+    fn a_labels_detail_comes_after_the_label() {
+        let mask = "\u{2022}".repeat(7);
+        let masked = format!("Typing type \"{mask}\" in Sign in");
+        let mut h = Harness::start(target());
+        h.send(ev::LABEL_UPDATED, json!({"label": "Working", "detail": "Typing in Search"}));
+        h.send(ev::LABEL_UPDATED, json!({"label": "Thinking"}));
+        h.send(ev::LABEL_UPDATED, json!({"label": "Working", "detail": "  "}));
+        h.send(ev::LABEL_UPDATED, json!({"label": "Listening", "detail": null}));
+        h.send(ev::LABEL_UPDATED, json!({"label": "Working", "detail": masked}));
+        h.send(ev::LABEL_UPDATED, json!({"label": "Listening"}));
+        let told = |all: &[Event]| -> Vec<String> {
+            all.iter()
+                .filter_map(|e| match e {
+                    Event::Label(l) => Some(format!("label {l}")),
+                    Event::Detail(d) => Some(format!("detail {d}")),
+                    _ => None,
+                })
+                .collect()
+        };
+        let all = h.seen_until(|all| told(all).len() >= 8);
+        assert_eq!(
+            told(&all),
+            [
+                "label Working",
+                "detail Typing in Search",
+                "label Thinking",
+                "label Working",
+                "label Listening",
+                "label Working",
+                &format!("detail {masked}"),
+                "label Listening",
+            ],
+            "a masked password entry is passed on as the brain masked it"
+        );
+        h.quit();
+    }
+
+    /// The brain stops a task on a step that failed with only "command failed
+    /// or denied": this app saw the step's own error, and says it. A step
+    /// that worked since is not why it stopped.
+    #[test]
+    fn a_stop_on_a_step_that_failed_says_why() {
+        let mut h = Harness::start(Target { mode: Mode::Background, app: Some("Notepad".into()), ..target() });
+        h.send(ev::TASK_UPDATED, json!({"task_id": 1, "state": "active", "title": "do it"}));
+        h.send(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_1", "line": "frobnicate 1 2"}]}));
+        let results = recv(&mut h.brain, ev::COMMAND_RESULTS);
+        assert_eq!(results["data"]["results"][0]["ok"], json!(false), "{results}");
+        h.send(ev::ERROR, json!({"code": "stopped", "message": GENERIC_STOP}));
+        assert_eq!(h.errors(1)[0], "Stopped: unknown verb frobnicate");
+
+        // Another step failed, a later one worked, and then the brain stopped: not that one's error.
+        h.send(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_2", "line": "frobnicate 3 4"}]}));
+        recv(&mut h.brain, ev::COMMAND_RESULTS);
+        h.send(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_3", "line": "wait 10"}]}));
+        let results = recv(&mut h.brain, ev::COMMAND_RESULTS);
+        assert_eq!(results["data"]["results"].as_array().unwrap().last().unwrap()["ok"], json!(true), "{results}");
+        h.send(ev::ERROR, json!({"code": "stopped", "message": GENERIC_STOP}));
+        assert_eq!(h.errors(2)[1], GENERIC_STOP, "its own words, nothing to add");
+
+        // Only a stop is explained: another code keeps the brain's words.
+        h.send(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_4", "line": "frobnicate 5 6"}]}));
+        recv(&mut h.brain, ev::COMMAND_RESULTS);
+        let words = format!("Task failed: the answer said {}", GENERIC_STOP.to_lowercase());
+        h.send(ev::ERROR, json!({"code": "error", "message": words}));
+        assert_eq!(h.errors(3)[2], words);
+        h.quit();
+    }
+
+    /// Text typed into a password field is never shown. The brain masks it in
+    /// what it says (`type "•••••••"`); the failed step's own error comes
+    /// from the client, and can repeat the text. The stop shows the brain's
+    /// words as they came.
+    #[test]
+    fn a_stop_on_a_password_entry_is_shown_as_the_brain_masked_it() {
+        let mask = "\u{2022}".repeat(7);
+        let mut h = Harness::start(Target { mode: Mode::Background, app: Some("Notepad".into()), ..target() });
+        h.send(ev::TASK_UPDATED, json!({"task_id": 1, "state": "active", "title": "log in"}));
+        // The client's error repeats the text it was given.
+        h.send(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_1", "line": "click 1 2 hunter2-secret"}]}));
+        let results = recv(&mut h.brain, ev::COMMAND_RESULTS);
+        let error = results["data"]["results"][0]["error"].as_str().unwrap().to_string();
+        assert!(error.contains("hunter2-secret"), "the client's error has the text: {error}");
+        let masked = format!("{GENERIC_STOP}: type \"{mask}\": bad_command: unknown click option {mask}");
+        h.send(ev::ERROR, json!({"code": "stopped", "message": masked}));
+        let said = h.errors(1).remove(0);
+        assert_eq!(said, masked);
+        let all = h.seen_until(|_| true);
+        for e in &all {
+            let shown = match e {
+                Event::Error(m) | Event::Label(m) | Event::Detail(m) | Event::Said(m) => m.as_str(),
+                _ => continue,
+            };
+            assert!(!shown.contains("hunter2"), "{e:?}");
+        }
+        h.quit();
+    }
+
     /// A recording input backend the test thread can read (the core's
     /// fakes are single-threaded). Posts nothing anywhere.
     #[derive(Clone, Default)]
     struct SharedInput {
         posted: Arc<Mutex<Vec<String>>>,
         held: Arc<Mutex<Held>>,
+        /// The text of each Unicode event (`posted` says only its length).
+        typed: Arc<Mutex<Vec<String>>>,
     }
 
     impl Input for SharedInput {
@@ -1064,6 +1741,9 @@ mod tests {
         fn post(&mut self, events: &[PlannedEvent], mode: Mode, _t: Option<TargetBinding>) -> Result<&'static str, String> {
             assert_eq!(mode, Mode::Drive, "only drive reaches the input backend in these tests");
             for e in events {
+                if let PlannedEvent::Unicode { text } = e {
+                    self.typed.lock().unwrap().push(text.clone());
+                }
                 self.posted.lock().unwrap().push(e.to_string());
                 self.held.lock().unwrap().apply(e);
             }
@@ -1140,6 +1820,9 @@ mod tests {
         let (tx, mut brain, session) = drive_run(drive_target(true), input.clone(), user.clone());
         let create = recv(&mut brain, "session.create");
         assert_eq!((create["data"]["mode"].clone(), create["data"]["drive_consent"].clone()), (json!("drive"), json!(true)));
+        // The brain this app started knows it by its token: Drive opens
+        // without SKYNET_DRIVE_ALLOWED (the brain's owner rule).
+        assert_eq!(create["data"]["owner_token"], json!(crate::supervisor::owner_token()), "{create}");
         tx.send(Cmd::Ask("type in the editor".into())).unwrap();
         recv(&mut brain, "input.text.append"); // a frame went out first
         let r = drive_cmd(&mut brain, 2, "c1", "hold control");
@@ -1272,6 +1955,40 @@ mod tests {
 
     fn lives(seen: &Arc<Mutex<Vec<Event>>>) -> Vec<Event> {
         seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Live { .. })).cloned().collect()
+    }
+
+    /// The brain's refusal codes reach the popover as what to do, with the
+    /// part of Settings that fixes it; an unknown one as the brain said it.
+    #[test]
+    fn live_refusals_say_what_to_do_and_where() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        let consent = json!({"on": false, "provider": "openai-realtime:gpt-realtime-2.1", "error": "Local speech blocks OpenAI Realtime until you allow it: Settings > Voice > Allow OpenAI Realtime with local push-to-talk.", "code": "live_needs_consent", "detail": "openai"});
+        live_state(&mut brain, consent.clone());
+        let (text, _) = crate::live::refused(Some("live_needs_consent"), Some("openai"), consent["error"].as_str().unwrap());
+        assert!(told(&seen, &Event::Live { on: false, error: Some(text) }));
+        assert!(told(&seen, &Event::Fix(crate::live::Fix::Voice)));
+        tx.send(Cmd::Live { on: true, speak: false }).unwrap();
+        recv(&mut brain, "live.start");
+        let key = json!({"on": false, "provider": "gemini-live:gemini-4-live", "error": "ProviderError: no Gemini API key", "code": "missing_key", "detail": "GEMINI_API_KEY"});
+        live_state(&mut brain, key);
+        let gemini = "Live needs a Gemini API key from Google AI Studio. Add it in Settings > Models, then turn Live on again.";
+        assert!(told(&seen, &Event::Live { on: false, error: Some(gemini.into()) }));
+        assert!(told(&seen, &Event::Fix(crate::live::Fix::Models)));
+        // The Demo's refusal names a saved key.
+        let demo = json!({"code": "dry_run_only", "message": "The Demo model only shows a plan. Pick a model in Settings to act.", "detail": "openai,gemini"});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 20, &demo)).unwrap();
+        assert!(told(&seen, &Event::Error("You have an OpenAI key saved. Choose OpenAI in Settings > Models.".into())));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        let fixes = seen.iter().filter(|e| matches!(e, Event::Fix(_))).count();
+        assert_eq!(fixes, 3, "one per refusal: {seen:?}");
+        // Each Fix comes right after the message it belongs to.
+        for (i, e) in seen.iter().enumerate().filter(|(_, e)| matches!(e, Event::Fix(_))) {
+            assert!(matches!(seen[i - 1], Event::Live { on: false, error: Some(_) } | Event::Error(_)), "{e:?} after {:?}", seen[i - 1]);
+        }
     }
 
     #[test]
@@ -1870,6 +2587,18 @@ mod tests {
         assert_eq!(none, TargetCheck::Bound, "mode_problem says it");
     }
 
+    /// An idle session asks nothing of the app, so the popover finds out that
+    /// the bound instance is gone from the binding and the process's start time.
+    #[test]
+    fn a_closed_instance_is_known_from_the_binding() {
+        let a = TargetBinding { pid: 42, start_time: 1 };
+        let rec = Binding { bound: Some(("Notepad".into(), a)), preparing: None };
+        assert_eq!(rec.closed(" notepad ", |_| false), Some(a), "bound, and not running any more");
+        assert_eq!(rec.closed("Notepad", |t| t == a), None, "still running");
+        assert_eq!(rec.closed("Paint", |_| false), None, "bound to another app");
+        assert_eq!(Binding::default().closed("Notepad", |_| false), None, "nothing bound: unknown, not gone");
+    }
+
     #[test]
     fn a_prepare_in_progress_is_not_bound_again() {
         let (a, b) = (TargetBinding { pid: 42, start_time: 1 }, TargetBinding { pid: 43, start_time: 2 });
@@ -2030,6 +2759,9 @@ mod tests {
         recv(&mut brains[0], "session.create");
         tx.send(Cmd::Ask("save it".into())).unwrap();
         assert!(told(&seen, &Event::TargetMissing { app: "Notepad".into(), why: "it was closed".into() }));
+        // The popover's header follows at once: Open Notepad, no Refresh needed.
+        let status = seen.lock().unwrap().iter().filter_map(crate::popover::status_after).next_back();
+        assert_eq!(status.as_deref(), Some("Open Notepad"));
         // Nothing went out blind on the dead binding, and nothing reconnects.
         let mut sent = vec![];
         while let Ok(Some(skynet_client_core::transport::Incoming::Text(t))) = brains[0].recv(Duration::from_millis(100)) {
@@ -2077,5 +2809,792 @@ mod tests {
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::TargetMissing { .. })));
+    }
+
+    #[test]
+    fn a_confirmed_password_entry_is_masked_as_the_brain_masks_it() {
+        let m = PASSWORD_MASK;
+        assert_eq!(shown_line("type \"hunter2\"", true), format!("type \"{m}\""));
+        assert_eq!(shown_line("  type \"a \\\"quoted\\\" one\"", true), format!("type \"{m}\""));
+        assert_eq!(shown_line("type: \"hunter2\"", true), format!("type \"{m}\""));
+        assert_eq!(shown_line("write \"hunter2\"", true), format!("type \"{m}\""));
+        assert_eq!(shown_line("type #12 \"hunter2\"", true), format!("type #12 \"{m}\""));
+        assert_eq!(shown_line("press h", true), "press \u{2022}");
+        assert_eq!(shown_line("key h", true), "press \u{2022}");
+        assert_eq!(shown_line("press shift+h", true), "press shift+\u{2022}");
+        assert_eq!(shown_line("hold 7", true), "hold \u{2022}");
+        assert_eq!(shown_line("press return", true), "press return", "a named key is not text");
+        assert_eq!(shown_line("press ctrl+v", true), "press ctrl+v", "a shortcut is not text");
+        assert_eq!(shown_line("click 10 20", true), "click 10 20");
+        assert_eq!(shown_line("type \"hello\"", false), "type \"hello\"");
+        // As the client reads the line (`lines::parse`), not split on '+':
+        // every character key it would press is masked.
+        assert_eq!(shown_line("press a,", true), "press \u{2022}");
+        assert_eq!(shown_line("press a b", true), "press \u{2022}");
+        assert_eq!(shown_line("hold 7 now", true), "hold \u{2022}");
+        assert_eq!(shown_line("press shift++", true), "press shift+\u{2022}");
+        assert_eq!(shown_line("press ctrl++", true), "press ctrl++", "a shortcut is not text");
+        assert_eq!(shown_line("type #12 'it''s'", true), format!("type #12 \"{m}\""));
+        // A masked line the client cannot read: nothing of it.
+        for odd in ["press +", "type \"unterminated", "press"] {
+            let shown = shown_line(odd, true);
+            assert!(!shown.contains('+') && !shown.contains("unterminated"), "{odd}: {shown}");
+        }
+        // A masked line's error: the client's fixed words or its code only,
+        // never substituted into (`protocol::safe_key_error`).
+        use skynet_client_core::protocol::{KEY_NEEDS_MODIFIER, SECURE_FIELD_KEYS};
+        for e in [SECURE_FIELD_KEYS, KEY_NEEDS_MODIFIER, "off_target_app: the click is outside the app", "input: SendInput failed"] {
+            assert_eq!(shown_error(e, true), e, "kept as it is");
+        }
+        assert_eq!(shown_error("key '!' needs a modifier; use type \"!\"", true), "failed");
+        assert_eq!(shown_error("bad_command: cannot type hunter2", true), "bad_command");
+        assert_eq!(shown_error("input: could not type hunter2", false), "input: could not type hunter2");
+    }
+
+    fn result(id: &str, error: Option<&str>) -> CommandResult {
+        CommandResult { cmd_id: id.into(), ok: error.is_none(), at: 1.0, error: error.map(String::from), observed: None }
+    }
+
+    /// Which lines are masked: a line that types is shown only once it ran,
+    /// since only then is it known not to have gone into a password field.
+    #[test]
+    fn a_line_that_types_is_masked_until_it_ran() {
+        let refused = result("c1", Some(skynet_client_core::safety::SECURE_FIELD_KEYS));
+        let typed = result("c1", None);
+        let stopped = result("c1", Some("bad_command: stopped by the user"));
+        let dry_ok = CommandResult { observed: Some(json!({"via": "dry-run", "planned": []})), ..typed.clone() };
+        for line in ["type \"hunter2\"", "type #3 \"hunter2\"", "press h", "hold 7", "press ctrl+v"] {
+            assert!(masked(line, None, None, false), "{line}: not run yet");
+            assert!(masked(line, None, Some(&refused), false), "{line}: refused for a password field");
+            assert!(masked(line, None, Some(&stopped), false), "{line}: it never ran, its field is unknown");
+            assert!(masked(line, Some(true), Some(&typed), false), "{line}: confirmed for a password field");
+            assert!(!masked(line, None, Some(&typed), false), "{line}: typed into an ordinary field");
+            assert!(!masked(line, Some(false), Some(&typed), false), "{line}: typed into an ordinary field");
+            // A dry run checks no field: its ok says nothing about where it would go.
+            assert!(masked(line, None, Some(&typed), true), "{line}: a Dry-run session");
+            assert!(masked(line, None, Some(&dry_ok), false), "{line}: a dry run's result");
+        }
+        // Lines that type nothing are shown as they came, run or not.
+        for line in ["click 10 20", "release shift", "wait 100", "press #4", "open \"notepad\"", "say \"hi\""] {
+            assert!(!masked(line, None, None, false), "{line}");
+            assert!(!masked(line, None, Some(&refused), false), "{line}");
+            assert!(!masked(line, None, Some(&dry_ok), true), "{line}");
+        }
+        // What is learned for task titles: only a password entry's text.
+        use skynet_client_core::protocol::{CONFIRM_SECURE_ENTRY as ENTRY, CONFIRM_SECURE_UNCHECKED, SECURE_FIELD_UNCHECKED};
+        let mut s = Secrets::default();
+        // Not known to be one: a yes to "could not check", a refusal that
+        // could not check, a confirmed line the client found going into an
+        // ordinary field, a yes with no reason known.
+        let unchecked = result("c1", Some(SECURE_FIELD_UNCHECKED));
+        let plain = result("c1", Some(NOT_SECURE_FIELD));
+        assert!(s.learn("type \"maybe1\"", Some(true), Some(&typed), Some(CONFIRM_SECURE_UNCHECKED)).is_empty());
+        assert!(s.learn("type \"maybe1\"", None, Some(&unchecked), None).is_empty());
+        assert!(s.learn("type \"maybe1\"", Some(true), Some(&plain), Some(ENTRY)).is_empty());
+        assert!(s.learn("type \"maybe1\"", Some(true), Some(&typed), None).is_empty());
+        // A yes to "could not check" that the client typed: held for this session's own
+        // records (`learn_unsure`), not a known password. Not when it went to an ordinary
+        // field, nor in a dry run.
+        let mut u = Secrets::default();
+        let dry_typed = CommandResult { observed: Some(json!({"via": "dry-run"})), ..typed.clone() };
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&plain), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&dry_typed), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(ENTRY)));
+        assert!(!u.learn_unsure("type \"maybe1\"", None, Some(&typed), None));
+        assert!(u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(CONFIRM_SECURE_UNCHECKED)));
+        assert!(!u.learn_unsure("type \"maybe1\"", Some(true), Some(&typed), Some(CONFIRM_SECURE_UNCHECKED)), "once");
+        assert_eq!(u.scrub("sign in with maybe1"), format!("sign in with {PASSWORD_MASK}"));
+        assert_eq!(u.scrub_known("sign in with maybe1"), "sign in with maybe1");
+        let element = result("c1", Some(skynet_client_core::protocol::SECURE_FIELD_ELEMENT));
+        assert_eq!(s.learn("type #3 \"elem1\"", None, Some(&element), None), ["elem1"], "a password element");
+        assert!(s.learn("type \"hello\"", None, Some(&typed), None).is_empty(), "ordinary text is no secret");
+        assert!(s.learn("type \"hello\"", None, Some(&stopped), None).is_empty(), "nor text that never ran");
+        assert_eq!(s.learn("type \"hunter2\"", None, Some(&refused), None), ["hunter2"]);
+        assert!(s.learn("type \"hunter2\"", None, Some(&refused), None).is_empty(), "once");
+        assert_eq!(s.learn("type #3 \"pa ss\"", Some(true), Some(&typed), Some(ENTRY)), ["pa ss"]);
+        assert!(s.learn("press h", Some(true), Some(&typed), Some(ENTRY)).is_empty(), "a key is not text");
+        assert_eq!(s.scrub("log in with hunter2 and pa ss"), format!("log in with {PASSWORD_MASK} and {PASSWORD_MASK}"));
+        assert_eq!(s.scrub("open the report"), "open the report");
+        // Under MIN_SECRET_CHARS: never learned (it would blank ordinary words).
+        assert!(s.learn("type \"7\"", Some(true), Some(&typed), Some(ENTRY)).is_empty());
+        assert!(s.learn("type \"ab\"", None, Some(&refused), None).is_empty());
+        assert_eq!(s.scrub("open invoice 2037 and the tab"), "open invoice 2037 and the tab");
+        // Longest first: a secret inside another never leaves part of the longer one.
+        let mut s = Secrets::default();
+        s.learn("type \"1234\"", Some(true), Some(&typed), Some(ENTRY));
+        s.learn("type \"abc1234xyz\"", Some(true), Some(&typed), Some(ENTRY));
+        assert_eq!(s.scrub("pin abc1234xyz"), format!("pin {PASSWORD_MASK}"));
+        // The part the client did not type yet (`observed.typed`): its own secret too.
+        let mut s = Secrets::default();
+        let partial = CommandResult { observed: Some(json!({"typed": 5})), ..refused.clone() };
+        assert_eq!(s.learn("type \"user\\tpassword\"", None, Some(&partial), None), ["user\tpassword", "password"]);
+        assert_eq!(s.scrub("signed in with password"), format!("signed in with {PASSWORD_MASK}"));
+        // A new session starts with none.
+        s.follow(Some("s_2"));
+        s.follow(Some("s_3"));
+        assert_eq!(s.scrub("signed in with password"), "signed in with password");
+        // A short text held back (not known to be a password) is masked in the brain's words
+        // only where they name it: a word of their own, or quoted. Other words stay whole.
+        s.hold("type \"she\"");
+        assert_eq!(s.scrub_out("denied: dangerous shell text, she said", &Lines::new()), format!("denied: dangerous shell text, {PASSWORD_MASK} said"));
+        assert_eq!(s.scrub_out("type \"she\" failed", &Lines::new()), format!("type \"{PASSWORD_MASK}\" failed"));
+        // A longer one goes wherever it is.
+        s.hold("type \"hunter2-x\"");
+        assert_eq!(s.scrub_out("url?pw=hunter2-x&a", &Lines::new()), format!("url?pw={PASSWORD_MASK}&a"));
+    }
+
+    /// How the session test's brain answers a password entry the client
+    /// refused: as the real brain does (`planner.rs`), it asks, and on yes
+    /// sends the line again, marked as confirmed for the field.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Answer {
+        No,
+        Timeout,
+        Yes,
+        /// The app exits between the plan and the result.
+        Never,
+    }
+
+    /// A recording input whose focus is a password field: keys and text are
+    /// refused unless the line was confirmed for it, as the Windows backend
+    /// does (`safety::secure_entry`).
+    #[derive(Clone, Default)]
+    struct PasswordField {
+        typed: Arc<Mutex<Vec<String>>>,
+        confirmed: bool,
+        /// Fails with this before its password-field check (as Drive's
+        /// modifier guard does), when set.
+        fails_first: Option<&'static str>,
+        /// The focus is an ordinary field, not a password field.
+        plain: bool,
+    }
+
+    impl Input for PasswordField {
+        fn name(&self) -> &'static str {
+            "password-field"
+        }
+        fn confirm_secure_entry(&mut self, confirmed: bool) {
+            self.confirmed = confirmed;
+        }
+        fn post(&mut self, events: &[PlannedEvent], _mode: Mode, _t: Option<TargetBinding>) -> Result<&'static str, String> {
+            if let Some(e) = self.fails_first {
+                return Err(e.to_string());
+            }
+            if skynet_client_core::safety::enters_keys(events) {
+                use skynet_client_core::protocol::FocusKind;
+                let kind = if self.plain { FocusKind::Plain } else { FocusKind::Password };
+                skynet_client_core::safety::secure_entry(kind, self.confirmed)?;
+            }
+            for e in events {
+                if let PlannedEvent::Unicode { text } = e {
+                    self.typed.lock().unwrap().push(text.clone());
+                }
+            }
+            Ok("hid-events")
+        }
+    }
+
+    /// What one run of the password case left: every event told, the bytes
+    /// of history.json and memory.json after each of them, and what was typed.
+    struct Left {
+        seen: Vec<Event>,
+        files: Vec<String>,
+        typed: Vec<String>,
+    }
+
+    /// The planner sends `type "<secret>"` without `secure_ok` (the Windows
+    /// client never tells it the focus is a password field); the client
+    /// refuses it; the brain asks; the person answers `answer`. History is
+    /// fed live, as the app feeds it, and its files read after every event.
+    fn password_run(secret: &str, title: &str, answer: Answer) -> Left {
+        password_run_with(secret, title, answer, Opts::default())
+    }
+
+    /// How a `password_run_with` differs from the plain case.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Opts {
+        /// A Dry-run session: the client types nothing and checks no field.
+        dry: bool,
+        /// history.json and memory.json already hold an earlier session's
+        /// task with the text (its title, notes, a step and its error).
+        earlier: bool,
+        /// The brain's stop message and the task's note name the line as it
+        /// came (a brain that does not mask it), not masked as it should.
+        raw_stop: bool,
+        /// The brain's gate stops the line before it reaches the client: it
+        /// asks with "could not check" first.
+        gate: bool,
+        /// The client fails the line with this before its password-field check.
+        fails_first: Option<&'static str>,
+        /// With `gate`: the brain asks with "a password field" (it knows),
+        /// not "could not check".
+        known: bool,
+        /// With `gate`: the focus is an ordinary field. The client refuses
+        /// the confirmed line (`NOT_SECURE_FIELD`) and the brain sends it
+        /// again as an ordinary one.
+        plain: bool,
+    }
+
+    /// What the brain says when it stops the task on the password line, and
+    /// the note it keeps: as it does (masked), or as the line came.
+    fn stop_words(secret: &str, raw: bool, why: &str) -> String {
+        let shown = if raw { secret.to_string() } else { PASSWORD_MASK.to_string() };
+        format!("{GENERIC_STOP}: type \"{shown}\": {why}")
+    }
+
+    fn password_run_with(secret: &str, title: &str, answer: Answer, o: Opts) -> Left {
+        let dir = std::env::temp_dir().join(format!("skynet-app-password-{}-{answer:?}-{}", std::process::id(), crate::history::now_ms()));
+        if o.earlier {
+            // Another session, before this one: a Dry-run of the same request.
+            let mut j = crate::journal::Journal::new(
+                Some(dir.join("history.json")),
+                crate::memory::MemoryStore::open(&dir.join("memory.json")),
+                true,
+            );
+            let up = |state: &str, notes: Option<Vec<String>>| TaskUpdate {
+                session: "s_0".into(),
+                task_id: "1".into(),
+                title: format!("log in with {secret} please"),
+                state: state.into(),
+                origin: Some("user".into()),
+                notes,
+                mode: "dry-run".into(),
+            };
+            j.on_event(&Event::Task(up("active", None)), 1);
+            let step = Step { cmd_id: "c1".into(), line: format!("say \"I would type {secret}\""), ok: false, error: Some(format!("failed on {secret}")), ms: None };
+            j.on_event(&Event::Step { session: "s_0".into(), step }, 2);
+            j.on_event(&Event::Task(up("done", Some(vec![format!("used {secret}")]))), 3);
+            let kept = std::fs::read_to_string(dir.join("history.json")).unwrap();
+            assert!(kept.contains(secret), "the earlier record holds it: {kept}");
+        }
+        let journal = Arc::new(Mutex::new(crate::journal::Journal::new(
+            Some(dir.join("history.json")),
+            crate::memory::MemoryStore::open(&dir.join("memory.json")),
+            true,
+        )));
+        let input = PasswordField { fails_first: o.fails_first, plain: o.plain, ..PasswordField::default() };
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let files: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (s2, f2, j2, d2) = (seen.clone(), files.clone(), journal.clone(), dir.clone());
+        let notify: Notify = Arc::new(move |e| {
+            j2.lock().unwrap().on_event(&e, crate::history::now_ms());
+            for f in ["history.json", "memory.json"] {
+                f2.lock().unwrap().push(std::fs::read_to_string(d2.join(f)).unwrap_or_default());
+            }
+            s2.lock().unwrap().push(e);
+        });
+        let pill = Pill::default();
+        let (p2, rec) = (pill.clone(), input.clone());
+        let session = std::thread::spawn(move || {
+            run(rx, notify, p2, move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let (mut backends, _) = fakes::backends(None);
+                backends.input = Box::new(rec.clone());
+                Ok(Parts { transport: t, backends, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        let target = if o.dry { Target { countdown_s: 1.0, ..target() } } else { Target { countdown_s: 1.0, ..drive_target(true) } };
+        let mode = target.mode.as_str();
+        tx.send(Cmd::Connect(target.clone())).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Ask(title.into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let send = |brain: &mut MemTransport, n: u64, kind: &str, data: Value| {
+            brain.send_text(encode(kind, Some("s_1"), n as f64, n, &data)).unwrap();
+        };
+        send(&mut brain, 2, ev::TASK_UPDATED, json!({"task_id": 1, "state": "active", "title": title, "origin": "user"}));
+        let line = format!("type \"{secret}\"");
+        let entry = |secure_ok: Option<bool>| {
+            let mut c = json!({"cmd_id": "c2", "line": line, "frame_seq": 1, "mode": mode});
+            if let Some(ok) = secure_ok {
+                c["secure_ok"] = json!(ok);
+            }
+            c
+        };
+        let wait_until = |done: &dyn Fn(&[Event]) -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && !done(&seen.lock().unwrap()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The brain stops the task on the line: its error and the note it keeps.
+        let stop = |brain: &mut MemTransport, n: u64, why: &str| {
+            let words = stop_words(secret, o.raw_stop, why);
+            send(brain, n, ev::ERROR, json!({"code": "stopped", "message": format!("Task stopped: {words}")}));
+            let task = json!({"task_id": 1, "state": "stopped", "title": title, "origin": "user", "notes": [words]});
+            send(brain, n + 1, ev::TASK_UPDATED, task);
+        };
+        if answer == Answer::Never {
+            // The entry waits behind a `wait`; the app quits (or dies) first.
+            let wait = json!({"cmd_id": "c1", "line": "wait 10000", "frame_seq": 1, "mode": mode});
+            send(&mut brain, 3, ev::COMMANDS, json!({"cmds": [wait, entry(None)]}));
+            wait_until(&|all| all.iter().any(|e| matches!(e, Event::Planned(_))));
+        } else if o.dry {
+            // A dry run: nothing is typed, no field is checked, and it is ok.
+            send(&mut brain, 3, ev::COMMANDS, json!({"cmds": [entry(None)]}));
+            let r = recv(&mut brain, ev::COMMAND_RESULTS)["data"]["results"][0].clone();
+            assert_eq!((r["ok"].clone(), r["observed"]["via"].clone()), (json!(true), json!("dry-run")), "{r}");
+            send(&mut brain, 4, ev::TASK_UPDATED, json!({"task_id": 1, "state": "done", "title": title, "origin": "user"}));
+            wait_until(&|all| all.iter().any(|e| matches!(e, Event::Task(t) if t.state == "done")));
+        } else if let Some(fails) = o.fails_first {
+            // The client fails it before its check; Drive stops on it.
+            send(&mut brain, 3, ev::COMMANDS, json!({"cmds": [entry(None)]}));
+            let r = recv(&mut brain, ev::COMMAND_RESULTS)["data"]["results"][0].clone();
+            assert_eq!(r["error"], json!(fails), "{r}");
+            stop(&mut brain, 4, fails);
+            wait_until(&|all| all.iter().any(|e| matches!(e, Event::Task(t) if t.state == "stopped")));
+        } else {
+            let reason = if o.gate && o.known {
+                // The brain learned the focus is a password field: it asks before sending anything.
+                skynet_client_core::protocol::CONFIRM_SECURE_ENTRY
+            } else if o.gate {
+                // The brain could not learn the focus: it asks before sending anything.
+                skynet_client_core::protocol::CONFIRM_SECURE_UNCHECKED
+            } else {
+                send(&mut brain, 3, ev::COMMANDS, json!({"cmds": [entry(None)]}));
+                let r = recv(&mut brain, ev::COMMAND_RESULTS)["data"]["results"][0].clone();
+                assert_eq!(r["error"], json!(skynet_client_core::safety::SECURE_FIELD_KEYS), "{r}");
+                skynet_client_core::protocol::CONFIRM_SECURE_ENTRY
+            };
+            // The brain asks, the line masked as it now knows it.
+            let verdict = json!({"cmd_id": "c2", "outcome": "confirm", "reason": reason});
+            send(&mut brain, 4, ev::SAFETY_FINISHED, verdict);
+            let masked_line = format!("type \"{PASSWORD_MASK}\"");
+            let req = json!({"confirm_id": "k_1", "cmd_id": "c2", "summary": masked_line, "countdown_s": 30.0});
+            send(&mut brain, 5, ev::CONFIRM_REQUEST, req);
+            let shown = loop {
+                if let Some(s) = pill.shown() {
+                    break s;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            match answer {
+                Answer::No => pill.answer(shown.id, false),
+                Answer::Yes => pill.answer(shown.id, true),
+                _ => {} // the countdown runs out
+            }
+            let approved = recv(&mut brain, "confirm.reply")["data"]["approved"].clone();
+            assert_eq!(approved, json!(answer == Answer::Yes));
+            if answer == Answer::Yes {
+                send(&mut brain, 6, ev::COMMANDS, json!({"cmds": [entry(Some(true))]}));
+                let r = recv(&mut brain, ev::COMMAND_RESULTS)["data"]["results"][0].clone();
+                if o.plain {
+                    // The client finds an ordinary field: the brain sends the line again, unflagged.
+                    assert_eq!(r["error"], json!(skynet_client_core::protocol::NOT_SECURE_FIELD), "{r}");
+                    send(&mut brain, 7, ev::COMMANDS, json!({"cmds": [entry(None)]}));
+                    let r = recv(&mut brain, ev::COMMAND_RESULTS)["data"]["results"][0].clone();
+                    assert_eq!(r["ok"], json!(true), "{r}");
+                } else {
+                    assert_eq!(r["ok"], json!(true), "{r}");
+                }
+                send(&mut brain, 8, ev::TASK_UPDATED, json!({"task_id": 1, "state": "done", "title": title, "origin": "user"}));
+            } else {
+                stop(&mut brain, 6, &format!("denied: {reason} (not confirmed)"));
+            }
+            let end = if answer == Answer::Yes { "done" } else { "stopped" };
+            wait_until(&|all| all.iter().any(|e| matches!(e, Event::Task(t) if t.state == end)));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let left = Left {
+            seen: seen.lock().unwrap().clone(),
+            files: files.lock().unwrap().clone(),
+            typed: input.typed.lock().unwrap().clone(),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        left
+    }
+
+    /// This crate's unit tests log to their own app.log (`applog::log_path`).
+    fn test_log() -> String {
+        std::fs::read_to_string(std::env::temp_dir().join("skynet-app-unit-tests").join("app.log")).unwrap_or_default()
+    }
+
+    /// The planner did not know the focus was a
+    /// password field and sent the text without `secure_ok`. Refused then no,
+    /// refused then the countdown, refused then yes, and the app gone before
+    /// any result: the text is never told to the popover, History, setup or
+    /// the log, and never reaches history.json, memory.json or app.log at any
+    /// moment. Only a yes types it, and only into the executor.
+    #[test]
+    fn a_password_the_planner_did_not_know_of_is_never_shown_or_kept() {
+        let m = PASSWORD_MASK;
+        for answer in [Answer::No, Answer::Timeout, Answer::Yes, Answer::Never] {
+            let secret = format!("hunter2-{}-{answer:?}-{}", std::process::id(), crate::history::now_ms());
+            let left = password_run(&secret, "sign me in", answer);
+            for e in &left.seen {
+                assert!(!format!("{e:?}").contains(&secret), "{answer:?}: told {e:?}");
+            }
+            for (i, f) in left.files.iter().enumerate() {
+                assert!(!f.contains(&secret), "{answer:?}: on disk after event {i}: {f}");
+            }
+            assert!(!test_log().contains(&secret), "{answer:?}: app.log holds it");
+            let planned: Vec<&Vec<String>> = left.seen.iter().filter_map(|e| if let Event::Planned(p) = e { Some(p) } else { None }).collect();
+            assert!(planned.iter().all(|p| p.contains(&format!("type \"{m}\""))), "{answer:?}: {planned:?}");
+            let steps: Vec<&Step> = left.seen.iter().filter_map(|e| if let Event::Step { step, .. } = e { Some(step) } else { None }).collect();
+            match answer {
+                Answer::Never => assert!(steps.is_empty(), "no result, no step: {steps:?}"),
+                _ => {
+                    assert!(!steps.is_empty());
+                    assert!(steps.iter().all(|s| s.line == format!("type \"{m}\"")), "{answer:?}: {steps:?}");
+                }
+            }
+            if answer == Answer::Yes {
+                assert_eq!(left.typed, [secret.clone()], "the executor gets the text itself");
+                assert!(steps.last().is_some_and(|s| s.ok), "the confirmed entry replaced the refused step");
+            } else {
+                assert!(left.typed.is_empty(), "{answer:?}: nothing typed");
+            }
+        }
+    }
+
+    /// The person's own request held the password ("sign in with <it>"):
+    /// the brain titles the task with it before anyone knows it is one. Once
+    /// the client refuses it for a password field, the title is told again
+    /// masked, History, history.json, Memory and the popover take it in
+    /// place of the old one, and every later title from the brain is masked.
+    #[test]
+    fn a_title_that_holds_a_password_entry_is_masked_once_it_is_known() {
+        let m = PASSWORD_MASK;
+        for answer in [Answer::No, Answer::Timeout, Answer::Yes] {
+            // Short enough for Memory to keep (`memory::looks_secret` drops long key-like words).
+            let secret = format!("h2{answer:?}{}", crate::history::now_ms() % 1_000_000);
+            let title = format!("sign in with {secret}");
+            let left = password_run(&secret, &title, answer);
+            let refused = left.seen.iter().position(|e| matches!(e, Event::Step { .. })).unwrap();
+            for e in &left.seen[refused..] {
+                assert!(!format!("{e:?}").contains(&secret), "{answer:?}: told after the refusal: {e:?}");
+            }
+            let retitled = format!("sign in with {m}");
+            assert!(
+                left.seen[refused..].iter().any(|e| matches!(e, Event::Task(t) if t.title == retitled)),
+                "{answer:?}: History is told the masked title"
+            );
+            assert!(
+                left.seen[refused..].iter().any(|e| matches!(e, Event::Tasks(r) if r.iter().all(|r| r.title == retitled))),
+                "{answer:?}: so is the popover"
+            );
+            let last = left.files.last().unwrap();
+            assert!(!last.contains(&secret), "{answer:?}: history.json and memory.json keep it: {last}");
+            let files_end = &left.files[left.files.len() - 2..];
+            assert!(files_end[0].contains("sign in with \u{2022}"), "{answer:?}: History lists it masked: {}", files_end[0]);
+            assert!(files_end[1].contains("sign in with \u{2022}"), "{answer:?}: Memory keeps it masked: {}", files_end[1]);
+            assert!(!test_log().contains(&secret), "{answer:?}: app.log holds it");
+        }
+    }
+
+    /// Nothing the run told or kept holds `secret`: every event, history.json
+    /// and memory.json after each of them (only at the end when `earlier`
+    /// put it there first), and app.log.
+    fn assert_never_kept(left: &Left, secret: &str, case: &str, earlier: bool) {
+        for e in &left.seen {
+            assert!(!format!("{e:?}").contains(secret), "{case}: told {e:?}");
+        }
+        let files = if earlier { &left.files[left.files.len() - 2..] } else { &left.files[..] };
+        for (i, f) in files.iter().enumerate() {
+            assert!(!f.contains(secret), "{case}: on disk after event {i}: {f}");
+        }
+        assert!(!test_log().contains(secret), "{case}: app.log holds it");
+    }
+
+    fn steps_of(left: &Left) -> Vec<Step> {
+        left.seen.iter().filter_map(|e| if let Event::Step { step, .. } = e { Some(step.clone()) } else { None }).collect()
+    }
+
+    /// The brain stops the task on the refused line: its stop message and
+    /// the note it keeps name the line masked (as it sends them), or as it
+    /// came (a brain that does not mask). Neither reaches the popover,
+    /// History, history.json or app.log, and the note is kept, masked.
+    #[test]
+    fn the_brains_stop_message_and_notes_never_keep_the_password() {
+        let m = PASSWORD_MASK;
+        for raw_stop in [false, true] {
+            for answer in [Answer::No, Answer::Timeout] {
+                let secret = format!("h2s{raw_stop}{answer:?}{}", crate::history::now_ms() % 1_000_000);
+                let left = password_run_with(&secret, "sign me in", answer, Opts { raw_stop, ..Opts::default() });
+                let case = format!("{answer:?} raw {raw_stop}");
+                assert_never_kept(&left, &secret, &case, false);
+                let history = &left.files[left.files.len() - 2];
+                assert!(history.contains(&format!("command failed or denied: type \\\"{m}\\\"")), "{case}: the note is kept: {history}");
+                let errors: Vec<String> = left.seen.iter().filter_map(|e| if let Event::Error(e) = e { Some(e.clone()) } else { None }).collect();
+                assert!(errors.iter().any(|e| e.contains(m)), "{case}: the popover is told, masked: {errors:?}");
+            }
+        }
+    }
+
+    /// The client fails the line before its password-field check (Drive's
+    /// modifier guard): nothing tells the app it was a password, and the
+    /// brain stops naming the line. The line was held back, so its text is
+    /// masked wherever the stop is told or kept.
+    #[test]
+    fn a_line_the_client_failed_before_its_check_is_never_kept() {
+        const GUARD: &str = "bad_command: release Shift, Ctrl, Alt and Win before SkyNet types";
+        for raw_stop in [false, true] {
+            let secret = format!("h2g{raw_stop}{}", crate::history::now_ms() % 1_000_000);
+            let left = password_run_with(&secret, "sign me in", Answer::No, Opts { raw_stop, fails_first: Some(GUARD), ..Opts::default() });
+            assert_never_kept(&left, &secret, &format!("raw {raw_stop}"), false);
+            let steps = steps_of(&left);
+            assert_eq!(steps.len(), 1, "{steps:?}");
+            assert_eq!(steps[0].error.as_deref(), Some(GUARD), "the client's fixed words, whole");
+            assert!(left.typed.is_empty());
+        }
+    }
+
+    /// The brain's gate asks first ("could not check"), before the line
+    /// reaches the client: no, the countdown, or yes. The pill, the stop
+    /// and History never hold the text; only a yes types it.
+    #[test]
+    fn a_line_the_gate_asks_about_first_is_never_kept() {
+        for answer in [Answer::No, Answer::Timeout, Answer::Yes] {
+            let secret = format!("h2a{answer:?}{}", crate::history::now_ms() % 1_000_000);
+            let left = password_run_with(&secret, "sign me in", answer, Opts { gate: true, ..Opts::default() });
+            assert_never_kept(&left, &secret, &format!("{answer:?}"), false);
+            let typed: Vec<String> = if answer == Answer::Yes { vec![secret.clone()] } else { vec![] };
+            assert_eq!(left.typed, typed);
+        }
+    }
+
+    /// "Could not check" is not "a password field". A yes to it, whether the
+    /// field then turns out to be a password field or an ordinary one, keeps
+    /// the line masked in its own records only: nothing is learned as a
+    /// secret, and no other record (an earlier session's, Memory) is
+    /// rewritten. Once the client finds an ordinary field, the line it types
+    /// there is kept as ordinary typed text is. Only a field known to be a
+    /// password field ("a password field" asked, or a refusal) rewrites them.
+    #[test]
+    fn a_yes_to_could_not_check_rewrites_no_other_record() {
+        let m = PASSWORD_MASK;
+        for plain in [false, true] {
+            let secret = format!("h2u{plain}{}", crate::history::now_ms() % 1_000_000);
+            let case = format!("plain {plain}");
+            let o = Opts { gate: true, earlier: true, plain, ..Opts::default() };
+            let title = format!("sign in with {secret}");
+            let left = password_run_with(&secret, &title, Answer::Yes, o);
+            assert!(!left.seen.iter().any(|e| matches!(e, Event::Secret(_))), "{case}: learned as a password: {:?}", left.seen);
+            let (history, memory) = (&left.files[left.files.len() - 2], &left.files[left.files.len() - 1]);
+            assert!(history.contains(&format!("log in with {secret} please")), "{case}: an earlier record was rewritten: {history}");
+            assert!(history.contains(&format!("used {secret}")), "{case}: {history}");
+            assert!(memory.contains(&format!("log in with {secret} please")), "{case}: Memory was rewritten: {memory}");
+            assert_eq!(left.typed, [secret.clone()], "{case}");
+            // Typed with the yes, into a field nobody could check: this task's own title is
+            // masked from then on. Typed into an ordinary field: nothing is learned.
+            let masked_title = format!("sign in with {m}");
+            let last_title = left.seen.iter().rev().find_map(|e| if let Event::Task(t) = e { Some(t.title.clone()) } else { None });
+            if plain {
+                assert_eq!(last_title.as_deref(), Some(title.as_str()), "{case}");
+                assert!(history.contains(&title), "{case}: {history}");
+            } else {
+                assert_eq!(last_title.as_deref(), Some(masked_title.as_str()), "{case}");
+                assert!(!history.contains(&title), "{case}: this task's record keeps it: {history}");
+                assert!(history.contains(&masked_title), "{case}: {history}");
+                let typed_at = left.seen.iter().position(|e| matches!(e, Event::Step { step, .. } if step.ok)).unwrap();
+                for e in &left.seen[typed_at..] {
+                    assert!(!format!("{e:?}").contains(&title), "{case}: told after it was typed: {e:?}");
+                }
+            }
+            let steps = steps_of(&left);
+            if plain {
+                // The confirmed line, refused: masked. The line typed into the ordinary field: as it came.
+                assert_eq!(steps.len(), 2, "{case}: {steps:?}");
+                assert_eq!(steps[0].line, format!("type \"{m}\""), "{case}");
+                assert_eq!(steps[0].error.as_deref(), Some(skynet_client_core::protocol::NOT_SECURE_FIELD), "{case}");
+                assert_eq!((steps[1].line.clone(), steps[1].ok), (format!("type \"{secret}\""), true), "{case}");
+            } else {
+                assert!(steps.iter().all(|s| s.line == format!("type \"{m}\"")), "{case}: {steps:?}");
+            }
+        }
+        // Asked as "a password field": known, so learned and rewritten everywhere.
+        let secret = format!("h2k{}", crate::history::now_ms() % 1_000_000);
+        let o = Opts { gate: true, known: true, earlier: true, ..Opts::default() };
+        let left = password_run_with(&secret, "sign me in", Answer::Yes, o);
+        assert!(left.seen.iter().any(|e| matches!(e, Event::Secret(_))), "known: learned");
+        assert_never_kept(&left, &secret, "known", true);
+        let history = &left.files[left.files.len() - 2];
+        assert!(history.contains(&format!("log in with {m} please")), "known: {history}");
+    }
+
+    /// Dry-run checks no field: its "ok" never means the text went into an
+    /// ordinary one. The line is masked in the plan, the step and
+    /// history.json.
+    #[test]
+    fn a_dry_run_never_shows_or_keeps_typed_text() {
+        let m = PASSWORD_MASK;
+        let secret = format!("h2d{}", crate::history::now_ms() % 1_000_000);
+        let left = password_run_with(&secret, "sign me in", Answer::No, Opts { dry: true, ..Opts::default() });
+        assert_never_kept(&left, &secret, "dry-run", false);
+        let steps = steps_of(&left);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].ok && steps[0].line == format!("type \"{m}\""), "{steps:?}");
+        assert!(left.typed.is_empty());
+    }
+
+    /// The same request ran in an earlier session (a Dry-run before the
+    /// person switched to Drive): its record names the password in its
+    /// title, notes, a step and its error. Once this session learns it is a
+    /// password, that record is rewritten on disk too, and Memory with it.
+    #[test]
+    fn an_earlier_sessions_record_is_rewritten_once_the_password_is_known() {
+        let m = PASSWORD_MASK;
+        for answer in [Answer::No, Answer::Yes] {
+            let secret = format!("h2e{answer:?}{}", crate::history::now_ms() % 1_000_000);
+            let left = password_run_with(&secret, "sign me in", answer, Opts { earlier: true, ..Opts::default() });
+            assert_never_kept(&left, &secret, &format!("{answer:?}"), true);
+            let (history, memory) = (&left.files[left.files.len() - 2], &left.files[left.files.len() - 1]);
+            for kept in [format!("log in with {m} please"), format!("used {m}"), format!("I would type {m}"), format!("failed on {m}")] {
+                assert!(history.contains(&kept), "{answer:?}: {kept} in {history}");
+            }
+            assert!(memory.contains(&format!("log in with {m} please")), "{answer:?}: {memory}");
+        }
+    }
+
+    /// A password that is a word of the client's fixed refusal: the refusal
+    /// is kept word for word (never substituted into), the person's title is
+    /// masked.
+    #[test]
+    fn a_fixed_refusal_is_kept_word_for_word() {
+        let m = PASSWORD_MASK;
+        let left = password_run("secure", "use the secure login", Answer::No);
+        let steps = steps_of(&left);
+        assert_eq!(steps[0].error.as_deref(), Some(skynet_client_core::safety::SECURE_FIELD_KEYS), "{steps:?}");
+        assert_eq!(steps[0].line, format!("type \"{m}\""));
+        let history = &left.files[left.files.len() - 2];
+        assert!(history.contains(&format!("use the {m} login")), "{history}");
+    }
+
+    /// Ordinary text typed into an ordinary field is shown and kept as
+    /// before. A line that waits behind a `wait` is masked in the plan until
+    /// it ran, then kept as it came.
+    #[test]
+    fn ordinary_typed_text_is_shown_and_kept() {
+        let input = SharedInput::default();
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let rec = input.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let (mut backends, _) = fakes::backends(None);
+                backends.input = Box::new(rec.clone());
+                Ok(Parts { transport: t, backends, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(drive_target(true))).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Ask("write the greeting".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let task = json!({"task_id": 1, "state": "active", "title": "write the greeting", "origin": "user"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let cmds = json!({"cmds": [
+            {"cmd_id": "c1", "line": "type \"hello world\"", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "c2", "line": "press h", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "c3", "line": "wait 50", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "c4", "line": "type \"after the wait\"", "frame_seq": 1, "mode": "drive"},
+        ]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &cmds)).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Step { .. })).count() < 4 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let m = PASSWORD_MASK;
+        let planned = seen.iter().find_map(|e| if let Event::Planned(p) = e { Some(p.clone()) } else { None }).unwrap();
+        assert_eq!(planned, ["type \"hello world\"", "press h", "wait 50", &format!("type \"{m}\"")], "not run yet: masked");
+        let steps: Vec<String> = seen.iter().filter_map(|e| if let Event::Step { step, .. } = e { Some(step.line.clone()) } else { None }).collect();
+        assert_eq!(steps, ["type \"hello world\"", "press h", "wait 50", "type \"after the wait\""]);
+        let dir = std::env::temp_dir().join(format!("skynet-app-ordinary-history-{}", std::process::id()));
+        let file = dir.join("history.json");
+        let mut journal = crate::journal::Journal::new(Some(file.clone()), crate::memory::MemoryStore::open(&dir.join("memory.json")), false);
+        for e in &seen {
+            journal.on_event(e, crate::history::now_ms());
+        }
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(kept.contains("hello world") && kept.contains("after the wait"), "{kept}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The person confirmed text for a password field: the executor types
+    /// it, but the popover, History, history.json and app.log never hold it.
+    #[test]
+    fn the_executor_gets_a_confirmed_password_and_nothing_else_keeps_it() {
+        let secret = format!("hunter2-{}-{}", std::process::id(), crate::history::now_ms());
+        let input = SharedInput::default();
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let rec = input.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let (mut backends, _) = fakes::backends(None);
+                backends.input = Box::new(rec.clone());
+                Ok(Parts { transport: t, backends, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(drive_target(true))).unwrap();
+        recv(&mut brain, "session.create");
+        tx.send(Cmd::Ask("sign me in".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let task = json!({"task_id": 1, "state": "active", "title": "sign me in", "origin": "user"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let cmds = json!({"cmds": [
+            {"cmd_id": "c1", "line": format!("type \"{secret}\""), "frame_seq": 1, "mode": "drive", "secure_ok": true},
+            {"cmd_id": "c2", "line": "press q", "frame_seq": 1, "mode": "drive", "secure_ok": true},
+            {"cmd_id": "c3", "line": "type \"hello\"", "frame_seq": 1, "mode": "drive"},
+        ]});
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &cmds)).unwrap();
+        let results = recv(&mut brain, "computer.command.results");
+        assert!(results["data"]["results"].as_array().unwrap().iter().all(|r| r["ok"] == json!(true)), "{results}");
+        let done = json!({"task_id": 1, "state": "done", "title": "sign me in", "origin": "user"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 4, &done)).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Step { .. })).count() < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+
+        // The executor got the text itself.
+        assert_eq!(*input.typed.lock().unwrap(), [secret.clone(), "hello".to_string()]);
+        assert!(input.posted.lock().unwrap().iter().any(|e| e == "key_down q"), "the confirmed key itself");
+        // What the app shows and keeps has the brain's mask.
+        let seen = seen.lock().unwrap().clone();
+        let m = PASSWORD_MASK;
+        assert!(seen.contains(&Event::Planned(vec![format!("type \"{m}\""), "press \u{2022}".into(), "type \"hello\"".into()])), "{seen:?}");
+        let steps: Vec<String> =
+            seen.iter().filter_map(|e| if let Event::Step { step, .. } = e { Some(step.line.clone()) } else { None }).collect();
+        assert_eq!(steps, [format!("type \"{m}\""), "press \u{2022}".into(), "type \"hello\"".into()]);
+        assert!(!format!("{seen:?}").contains(&secret), "no event holds it");
+        // History, written to its file, and shown in the History window.
+        let dir = std::env::temp_dir().join(format!("skynet-app-secure-history-{}", std::process::id()));
+        let file = dir.join("history.json");
+        let mut journal = crate::journal::Journal::new(Some(file.clone()), crate::memory::MemoryStore::open(&dir.join("memory.json")), false);
+        for e in &seen {
+            journal.on_event(e, crate::history::now_ms());
+        }
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(kept.contains("type \\\"\u{2022}") || kept.contains(&format!("type \\\"{m}")), "the step is kept: {kept}");
+        assert!(!kept.contains(&secret), "history.json holds the password");
+        // This crate's unit tests log to their own app.log (`applog::log_path`).
+        let log = std::fs::read_to_string(std::env::temp_dir().join("skynet-app-unit-tests").join("app.log")).unwrap_or_default();
+        assert!(!log.contains(&secret), "app.log holds the password");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

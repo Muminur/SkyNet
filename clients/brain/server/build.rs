@@ -1,15 +1,16 @@
 //! Puts the SkyNet icon (`assets/brand/skynet.ico`, built by
-//! `packaging/brand/build-brand.ps1`) into skynet.exe as icon resource 1:
-//! Explorer, the Start menu and the taskbar show it, and the tray loads it at
-//! the size Windows draws tray icons at (`icon::RESOURCE_ID`).
+//! `packaging/brand/build-brand.ps1`) into skynet-brain.exe as icon resource
+//! 1, and beside it the version resource (product, publisher and version,
+//! from the package's own `CARGO_PKG_VERSION`): Explorer's Details tab and
+//! Task Manager read it.
 //!
 //! Windows targets only. The resource compiler is the toolchain's own:
 //! windres for the GNU toolchain (`WINDRES`, else
 //! `x86_64-w64-mingw32-windres` or `windres` on PATH), rc.exe for MSVC
 //! (`RC`, else on PATH, else the newest Windows SDK's). Without one the
-//! build warns and goes on without the icon, unless `SKYNET_REQUIRE_ICON`
-//! is set (`clients/scripts/build-msi.ps1` sets it): then it fails.
-//! The brain's `build.rs` is the same file.
+//! build warns and goes on without the icon and the version, unless
+//! `SKYNET_REQUIRE_ICON` is set (`clients/scripts/build-msi.ps1` sets it):
+//! then it fails. The app's `build.rs` is the same file for skynet.exe.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,12 +30,59 @@ fn main() {
     if let Some(ico) = &ico {
         println!("cargo:rerun-if-changed={}", ico.display());
     }
-    if let Err(e) = embed(ico.as_deref()) {
+    let embedded = embed(ico.as_deref());
+    // For the tests that read the built program's resources (`tests/version_info.rs`).
+    println!("cargo:rustc-env=SKYNET_RESOURCES={}", if embedded.is_ok() { "embedded" } else { "missing" });
+    if let Err(e) = embedded {
         if env::var_os("SKYNET_REQUIRE_ICON").is_some() {
-            panic!("the SkyNet icon could not be embedded: {e}");
+            panic!("the SkyNet icon and version could not be embedded: {e}");
         }
-        println!("cargo:warning=building without the SkyNet icon: {e}");
+        println!("cargo:warning=building without the SkyNet icon and version: {e}");
     }
+}
+
+/// The version resource of skynet-brain.exe. `FILEVERSION` takes the
+/// package's `major.minor.patch` (a pre-release suffix is flagged, not
+/// numbered); the text values carry the whole version string. The constants
+/// of winver.h are written out, so no include path is needed and both
+/// resource compilers read it as it is.
+fn version_info(version: &str) -> String {
+    let mut n = version.split(['.', '-', '+']).map(|p| p.parse::<u16>().unwrap_or(0));
+    let numbers = format!("{},{},{},0", n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
+    let pre_release = if version.contains('-') { "0x2L" } else { "0x0L" };
+    // Quoted for an .rc string: a backslash and a quote are doubled.
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\"\""));
+    let (version, company, product, description) =
+        (q(version), q("SkyNet contributors"), q("SkyNet"), q("SkyNet brain"));
+    format!(
+        "1 VERSIONINFO\n\
+         FILEVERSION {numbers}\n\
+         PRODUCTVERSION {numbers}\n\
+         FILEFLAGSMASK 0x3fL\n\
+         FILEFLAGS {pre_release}\n\
+         FILEOS 0x40004L\n\
+         FILETYPE 0x1L\n\
+         FILESUBTYPE 0x0L\n\
+         BEGIN\n\
+         BLOCK \"StringFileInfo\"\n\
+         BEGIN\n\
+         BLOCK \"040904b0\"\n\
+         BEGIN\n\
+         VALUE \"CompanyName\", {company}\n\
+         VALUE \"FileDescription\", {description}\n\
+         VALUE \"FileVersion\", {version}\n\
+         VALUE \"InternalName\", \"skynet-brain\"\n\
+         VALUE \"OriginalFilename\", \"skynet-brain.exe\"\n\
+         VALUE \"ProductName\", {product}\n\
+         VALUE \"ProductVersion\", {version}\n\
+         END\n\
+         END\n\
+         BLOCK \"VarFileInfo\"\n\
+         BEGIN\n\
+         VALUE \"Translation\", 0x409, 1200\n\
+         END\n\
+         END\n"
+    )
 }
 
 fn embed(ico: Option<&Path>) -> Result<(), String> {
@@ -43,7 +91,8 @@ fn embed(ico: Option<&Path>) -> Result<(), String> {
     let rc = out.join("skynet-icon.rc");
     // Forward slashes: both compilers take them, and nothing needs escaping.
     let ico = ico.to_string_lossy().replace('\\', "/");
-    fs::write(&rc, format!("1 ICON \"{ico}\"\n")).map_err(|e| e.to_string())?;
+    let version = env::var("CARGO_PKG_VERSION").map_err(|e| e.to_string())?;
+    fs::write(&rc, format!("1 ICON \"{ico}\"\n{}", version_info(&version))).map_err(|e| e.to_string())?;
     match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("gnu") => {
             let obj = out.join("skynet-icon.o");

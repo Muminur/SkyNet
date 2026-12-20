@@ -11,6 +11,9 @@ use fancy_regex::{Captures, Regex};
 use crate::config::DEFAULT_KEY_ENVS;
 
 pub const MARK: &str = "[redacted]";
+/// What text typed into a password field is shown and kept as: seven dots
+/// whatever the text, since its length is private too.
+pub const PASSWORD_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 const SECRET_SUFFIXES: &[&str] = &["_API_KEY", "_KEY", "_TOKEN", "_SECRET"];
 const MIN_SECRET_LEN: usize = 8;
 pub const MAX_SCAN: usize = 64 * 1024;
@@ -143,6 +146,12 @@ fn patterns() -> &'static Patterns {
                 (re(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), None),
                 (re(r"\bvck_[A-Za-z0-9_\-]{16,}"), None),
                 (re(r"\bAIza[0-9A-Za-z_\-]{30,}"), None),
+                // Gemini auth keys (AI Studio's keys since May 2026): "AQ." and a
+                // long URL-safe run. Their length and alphabet are not documented,
+                // so the whole token goes: 20+ characters after "AQ." (URL-safe,
+                // and dots between them, a short part after a dot included), never
+                // the period that ends a sentence, never "FAQ." (the `\b`).
+                (re(r"\bAQ\.[0-9A-Za-z_\-](?:[0-9A-Za-z_\-]|\.(?=[0-9A-Za-z_\-])){19,}"), None),
                 (re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), None),
             ],
             token: re(r"\S+"),
@@ -166,6 +175,68 @@ fn cut(text: &str, n: usize) -> &str {
 
 fn sub(re: &Regex, text: &str, f: impl Fn(&Captures<'_, str>) -> String) -> String {
     re.replace_all(text, |c: &Captures<'_, str>| f(c)).into_owned()
+}
+
+/// A line that sends text or keys into a password field, as it may be shown,
+/// logged, told to a model or returned to an MCP client: `type "•••••••"`,
+/// `press •`; never the text. Named keys and shortcuts (`press return`,
+/// `press ctrl+v`) are not text and stay as they are. The client alone gets
+/// the line itself, once the user has confirmed it. Any other line comes back
+/// as the model wrote it. Keys are read from the parsed line (`press plus`
+/// is `press •`, `press shift++` is `press shift+•`), never split from it.
+pub fn masked_entry(cmd: &skynet_lines::Command) -> String {
+    match cmd.verb.as_str() {
+        "type" => format!("type \"{PASSWORD_MASK}\""),
+        "el_type" => format!("type #{} \"{PASSWORD_MASK}\"", cmd.int("el")),
+        "press" | "hold" => {
+            let keys = entry_keys(cmd);
+            let shortcut = keys.iter().any(|k| is_shortcut_key(k));
+            if !keys.is_empty() && (shortcut || keys.iter().all(|k| k.chars().count() > 1)) {
+                // Nothing of it is text: as written.
+                return cmd.as_written().to_string();
+            }
+            let shown: Vec<&str> =
+                keys.iter().map(|k| if !shortcut && k.chars().count() == 1 { "\u{2022}" } else { k.as_str() }).collect();
+            if shown.is_empty() {
+                // Not a parsed key line: nothing of it is shown.
+                return format!("{} \u{2022}", cmd.verb);
+            }
+            format!("{} {}", cmd.verb, shown.join("+"))
+        }
+        _ => cmd.as_written().to_string(),
+    }
+}
+
+const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
+
+fn is_shortcut_key(k: &str) -> bool {
+    SHORTCUT_KEYS.contains(&k.to_ascii_lowercase().as_str())
+}
+
+/// The keys of a parsed `press` (`keys`) or `hold` (`key`) line.
+fn entry_keys(cmd: &skynet_lines::Command) -> Vec<String> {
+    match (cmd.args.get("keys"), cmd.args.get("key")) {
+        (Some(serde_json::Value::Array(a)), _) => a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+        (_, Some(serde_json::Value::String(k))) => vec![k.clone()],
+        _ => vec![],
+    }
+}
+
+/// What of a key-entering line is text a password may be in: the text of a
+/// `type` line, the single-character keys of a `press` or `hold` that is
+/// not a shortcut. Empty for any other line.
+pub fn entered_text(cmd: &skynet_lines::Command) -> Vec<String> {
+    match cmd.verb.as_str() {
+        "type" | "el_type" => cmd.args.get("text").and_then(serde_json::Value::as_str).map(str::to_string).into_iter().collect(),
+        "press" | "hold" => {
+            let keys = entry_keys(cmd);
+            if keys.iter().any(|k| is_shortcut_key(k)) {
+                return vec![];
+            }
+            keys.into_iter().filter(|k| k.chars().count() == 1).collect()
+        }
+        _ => vec![],
+    }
 }
 
 /// `text` with configured key values, proxy passwords, `extra` values, URL
@@ -380,6 +451,113 @@ pub fn error_text(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(line: &str) -> skynet_lines::Command {
+        match skynet_lines::parse_line(line, Some(1280), Some(800), 0, None, true) {
+            Some(skynet_lines::Parsed::Command(c)) => c,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_entered_into_a_password_field_is_seven_dots_whatever_it_was() {
+        for text in ["a", "pw-test", "correct horse battery staple, with a very long tail"] {
+            let m = masked_entry(&parsed(&format!("type \"{text}\"")));
+            assert_eq!(m, "type \"•••••••\"", "{text}");
+            assert_eq!(m.matches('\u{2022}').count(), 7, "the length of the text is not told");
+        }
+        // Keys that are one character of text are masked; named keys and shortcuts are not text.
+        assert_eq!(masked_entry(&parsed("press a")), "press •");
+        assert_eq!(masked_entry(&parsed("press shift+a")), "press shift+•");
+        assert_eq!(masked_entry(&parsed("hold x")), "hold •");
+        for line in ["press return", "press tab", "press ctrl+v", "hold shift"] {
+            assert_eq!(masked_entry(&parsed(line)), line);
+        }
+        // Another line is told as written.
+        assert_eq!(masked_entry(&parsed("click 10 20")), "click 10 20");
+    }
+
+    #[test]
+    fn a_masked_key_is_read_from_the_parsed_keys_not_the_line() {
+        // '+' is a key of its own here, and "plus" names it: the line split on '+' would show it.
+        assert_eq!(masked_entry(&parsed("press plus")), "press •");
+        assert_eq!(masked_entry(&parsed("press shift++")), "press shift+•");
+        assert_eq!(masked_entry(&parsed("hold plus")), "hold •");
+        for line in ["press ctrl++", "press ctrl+a"] {
+            let m = masked_entry(&parsed(line));
+            assert!(!m.contains('•'), "a shortcut is not text: {line} -> {m}");
+        }
+    }
+
+    /// Fake Gemini keys: the classic shape, and the newer one that starts
+    /// with "AQ." (AI Studio's auth keys).
+    const CLASSIC: &str = "AIzaSyA1234567890abcdefghijklmnopqrstu";
+    const AUTH_KEY: &str = "AQ.Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6Xe0Ua2Io9Kl3By7Tw1Zv5Rs";
+
+    #[test]
+    fn gemini_keys_of_both_shapes_are_scrubbed_wherever_they_are() {
+        for key in [CLASSIC, AUTH_KEY] {
+            for text in [
+                format!("key {key} end"),
+                key.to_string(),
+                format!("GET https://generativelanguage.googleapis.com/v1beta/models?key={key}&pageSize=5 failed"),
+                format!("wss://generativelanguage.googleapis.com/ws/x.BidiGenerateContent?key={key}"),
+                format!(r#"{{"error": {{"code": 400, "message": "API key not valid: {key}", "status": "INVALID_ARGUMENT"}}}}"#),
+                format!("Gemini Live WebSocket closed (code=1008, reason=bad key {key}.)"),
+            ] {
+                let out = redact(&text, &[]);
+                assert!(!out.contains(&key[3..20]), "{text} -> {out}");
+                assert!(out.contains(MARK), "{text} -> {out}");
+            }
+            let body = format!(
+                r#"{{"error": {{"code": 400, "message": "API key not valid. Please pass a valid API key: {key}", "status": "INVALID_ARGUMENT"}}}}"#
+            );
+            let shown = safe_error_text(body.as_bytes(), 300);
+            assert!(!shown.contains(&key[3..20]), "{shown}");
+            assert!(shown.starts_with("API key not valid. Please pass a valid API key: [redacted]"), "{shown}");
+            assert!(!error_text(&format!("failed: {key}"), 300).contains(&key[3..20]));
+        }
+        // The end of a sentence after the key stays.
+        assert_eq!(redact(&format!("bad key {AUTH_KEY}. Try again."), &[]), "bad key [redacted]. Try again.");
+        // The whole key goes, not its head: 20 characters after "AQ." are enough (their length is not
+        // documented), and every dot-joined part is the key's, a short one too.
+        let long = "Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X";
+        for key in [
+            "AQ.Ab8RN6Lr0x2bWq9TzYk3".to_string(),
+            "AQ.Ab8RN6Lr0x2bWq9TzYk3Hs7Vd".to_string(),
+            "AQ.Ab8RN6Lr0x.2bWq9TzYk3".to_string(),
+            format!("AQ.{long}.e0"),
+            format!("AQ.{long}.e0Ua2Io9Kl3.By"),
+            format!("AQ.{long}.x.y.z"),
+            format!("AQ.{long}.e0Ua2Io9Kl3By7Tw1Zv5Rs.Qm"),
+        ] {
+            assert_eq!(redact(&key, &[]), MARK, "{key}");
+            assert_eq!(redact(&format!("bad key {key}. Try again."), &[]), format!("bad key {MARK}. Try again."), "{key}");
+            assert_eq!(redact(&format!("it was {key}."), &[]), format!("it was {MARK}."), "{key}");
+            assert_eq!(redact(&format!("(\"{key}\", next)"), &[]), format!("(\"{MARK}\", next)"), "{key}");
+            assert_eq!(redact(&format!("a=AQ.{long}&b={key}"), &[]), format!("a={MARK}&b={MARK}"), "{key}");
+        }
+        // Ordinary text near the shape is left alone.
+        for text in [
+            "AQ. Ab8R is how the new keys start",
+            "see AQ.",
+            "AQ.short-run",
+            "AQ.Ab8R",
+            "FAQ.Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X",
+            "The AQ.Ab8R prefix, then letters",
+            "AQI.Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X",
+            "It is in AQ. Then Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X follows",
+            "AQ.\nAb8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X",
+            "AQ..Ab8RN6Lr0x2bWq9TzYk3Hs7Vd1Fg5Jm8Pn4Qc6X",
+            // One short of a key: 19 characters after "AQ." (a dot inside counts as one; one at the end is
+            // the sentence's own, and does not count).
+            "AQ.Ab8RN6Lr0x2bWq9TzYk",
+            "AQ.Ab8RN6Lr0x.2bWq9TzY",
+            "AQ.Ab8RN6Lr0x2bWq9TzYk.",
+        ] {
+            assert_eq!(redact(text, &[]), text);
+        }
+    }
 
     #[test]
     fn urls_are_cut_to_their_origin() {

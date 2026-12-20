@@ -69,6 +69,52 @@ fn local_server(cfg: &Config, vendor: &str) -> String {
     }
 }
 
+/// `models <local vendor> [--json]`: the models the server on this computer
+/// says it serves. 0 listed (even none), 1 no list (not running, or not that
+/// kind of server), 2 an address that cannot be used.
+pub fn models_local(cfg: &Config, vendor: &str, json_out: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let name = crate::catalog::server_name(vendor);
+    match crate::catalog::local(vendor, cfg) {
+        Ok(list) => {
+            if json_out {
+                let models: Vec<Value> =
+                    list.models.iter().map(|m| json!({"id": m.id, "name": m.id, "detail": m.detail})).collect();
+                let _ = writeln!(out, "{}", json!({"vendor": vendor, "running": true, "url": list.address, "models": models}));
+            } else if list.models.is_empty() {
+                let (has, then) = if vendor == "ollama" {
+                    ("has no models yet", "Pull one (ollama pull <model>)")
+                } else {
+                    ("serves no models yet", "Load one")
+                };
+                let _ = writeln!(out, "{name} is running at {} but {has}. {then}, then run this again.", list.address);
+            } else {
+                let count = if vendor == "ollama" { "installed" } else { "served" };
+                let _ = writeln!(out, "{vendor} models (running at {}, {} {count})", list.address, list.models.len());
+                for m in &list.models {
+                    let _ = writeln!(out, "{vendor}:{}{}", m.id, if m.detail.is_empty() { String::new() } else { format!("  {}", m.detail) });
+                }
+            }
+            0
+        }
+        Err(e @ crate::catalog::LocalError::Address(_)) => {
+            let _ = writeln!(err, "{e}");
+            2
+        }
+        Err(e) => {
+            if json_out {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    json!({"vendor": vendor, "running": e.running(), "url": e.address(), "error": e.to_string(), "models": []})
+                );
+            } else {
+                let _ = writeln!(err, "{e}");
+            }
+            1
+        }
+    }
+}
+
 /// A tiny text request through a provider: (ok, the line doctor prints).
 pub fn ping(spec: &str, cfg: &Config) -> (bool, String) {
     let run = || -> Result<(String, f64, f64), String> {
@@ -120,9 +166,9 @@ pub fn voice_check(cfg: &Config) -> (String, Option<String>) {
         return (format!("{} (scripted, no audio is sent anywhere){lang}", cfg.stt), None);
     }
     if let Some(m) = crate::local_speech::model(&cfg.stt) {
+        // Files and the runtime's presence only: checking never loads the model.
         let issue = crate::local_speech::problem(m);
-        let ready = if cfg!(feature = "onnx") && issue.is_none() { "ready" } else { "not ready" };
-        let issue = issue.or_else(|| (!cfg!(feature = "onnx")).then(|| crate::local_speech::NO_RUNTIME.to_string()));
+        let ready = if issue.is_none() { "ready" } else { "not ready" };
         return (format!("{}, audio stays on this device: {ready}{lang}", cfg.stt), issue);
     }
     if vendor != crate::stt::LOCAL_VENDOR {
@@ -132,10 +178,12 @@ pub fn voice_check(cfg: &Config) -> (String, Option<String>) {
         let fix = missing.then(|| {
             let k = key_vendor(&cfg.stt).unwrap_or_default();
             format!(
-                "Voice uses {}, which needs {}. Set it, or keep the voice on this computer with a local Whisper \
-                 server: SKYNET_STT=whisper-local.",
+                "Voice uses {}, which needs {}. Set it, or keep the voice on this computer: {ON_DEVICE_INSTALL}, then \
+                 choose On this computer (Parakeet) in the SkyNet app (Settings > Speech to text) or set \
+                 SKYNET_STT={}.",
                 cfg.stt,
-                key_env(cfg, &k)
+                key_env(cfg, &k),
+                crate::local_speech::DEFAULT
             )
         });
         return (line, fix);
@@ -156,7 +204,92 @@ pub fn voice_check(cfg: &Config) -> (String, Option<String>) {
             )),
         );
     }
-    (line, Some(format!("Voice is set to stay on this computer, but no local Whisper server answers at {base}.")))
+    (
+        line,
+        Some(format!(
+            "Voice is set to stay on this computer, but no local Whisper server answers at {base}. Start one, or use \
+             the on-device model instead: {ON_DEVICE_INSTALL}, then SKYNET_STT={}.",
+            crate::local_speech::DEFAULT
+        )),
+    )
+}
+
+/// How to get the on-device speech model the installer brings (the app's
+/// "On this computer (Parakeet)").
+const ON_DEVICE_INSTALL: &str = "skynet-brain speech-model install parakeet:v3";
+
+/// The speech-to-text choice the SkyNet app saved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppVoice {
+    /// The app has no settings file here: nothing to say about it.
+    NoSettings,
+    /// What the app saved (empty: it has no voice).
+    Saved(String),
+    /// A settings file is there but doctor cannot tell what the app uses.
+    Unknown { path: PathBuf, why: String },
+}
+
+/// The app's settings file: `%APPDATA%\SkyNet\settings.json`, or
+/// `~/.skynet/app/settings.json` where there is no APPDATA (the app's own rule).
+pub fn app_settings_path() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("SkyNet").join("settings.json"),
+        _ => crate::config::home().join(".skynet").join("app").join("settings.json"),
+    }
+}
+
+/// Read (only) the voice the app saved in `path`.
+pub fn app_voice(path: &Path) -> AppVoice {
+    let unknown = |why: String| AppVoice::Unknown { path: path.to_path_buf(), why };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppVoice::NoSettings,
+        Err(e) => return unknown(format!("cannot be read: {e}")),
+    };
+    // Windows tools may start the file with a byte order mark.
+    let Ok(settings) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return unknown("is not valid JSON".into());
+    };
+    match settings.get("stt") {
+        Some(Value::String(s)) => AppVoice::Saved(s.trim().to_string()),
+        _ => unknown("does not say which voice the app uses".into()),
+    }
+}
+
+/// doctor's Live mode lines: the selected provider, its key (the variable it
+/// came from, or the one to set), and with speech on this computer whether
+/// that provider's own consent is given.
+pub fn live_check(cfg: &Config, voice_local: bool) -> Vec<String> {
+    use crate::live_backends::LiveCompany;
+    let spec = if cfg.live_provider.trim().is_empty() { crate::live_backends::DEFAULT_LIVE } else { &cfg.live_provider };
+    let (vendor, _) = split_spec(spec);
+    if vendor == "fake" {
+        return vec![format!("Live mode: {spec} (scripted, no Live provider is contacted)")];
+    }
+    let company = LiveCompany::of(&vendor);
+    let name = company.map(|c| c.label().to_string()).unwrap_or_else(|| vendor.clone());
+    let key = match key_vendor(spec) {
+        None => "no key needed".to_string(),
+        Some(k) => match key_source(cfg, &k) {
+            Some(src) => format!("key found in ${src}"),
+            None => format!("key missing ({}), Live will not start", key_env(cfg, &k)),
+        },
+    };
+    let mut out = vec![format!("Live mode: {spec} ({name}): {key}")];
+    if voice_local {
+        let line = match company {
+            Some(c) if c.allowed(cfg) => format!("{} is allowed ({}=1)", c.label(), c.consent_env()),
+            Some(c) => format!(
+                "{l} is not allowed, so Live will not start. Allow it in Settings > Voice > Allow {l} with local \
+                 push-to-talk ({}=1).",
+                c.consent_env(),
+                l = c.label()
+            ),
+            None => format!("{name} cannot be allowed, so Live will not start. Choose Gemini Live or OpenAI Realtime."),
+        };
+        out.push(format!("  With speech on this computer: {line}"));
+    }
+    out
 }
 
 fn port_open(port: u16) -> bool {
@@ -184,13 +317,37 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     for (v, status) in &local {
         p(format!("  {v:<18} {status}"));
     }
-    p(format!("\nConfigured: provider={} decider={} stt={}", cfg.provider, cfg.decider, cfg.stt));
-    let up = port_open(crate::DEFAULT_PORT);
-    p(format!(
-        "Brain on 127.0.0.1:{}: {}",
-        crate::DEFAULT_PORT,
-        if up { "running" } else { "not running (start with skynet-brain)" }
-    ));
+    // The voice the SkyNet app saved is the one it starts its brain with, so
+    // that is the one checked when there is one; the brain's own setting is
+    // checked when the app has none to read (and doctor says so).
+    let app_voice = app_voice(&app_settings_path());
+    let mut voice_cfg = cfg.clone();
+    let stt_in_force = match &app_voice {
+        AppVoice::Saved(s) if s.is_empty() => "off".to_string(),
+        AppVoice::Saved(s) => {
+            voice_cfg.stt = s.clone();
+            s.clone()
+        }
+        _ => cfg.stt.clone(),
+    };
+    p(format!("\nConfigured: provider={} decider={} stt={stt_in_force}", cfg.provider, cfg.decider));
+    // The brain `skynet-brain mcp` would drive (the SkyNet app's first, on
+    // its own port), else the default port.
+    match crate::control::discover() {
+        Some(b) => p(format!(
+            "Brain on 127.0.0.1:{}: running{}",
+            b.ws_port,
+            if b.app { " (the SkyNet app's brain)" } else { "" }
+        )),
+        None => {
+            let up = port_open(crate::DEFAULT_PORT);
+            p(format!(
+                "Brain on 127.0.0.1:{}: {}",
+                crate::DEFAULT_PORT,
+                if up { "running" } else { "not running (start with skynet-brain)" }
+            ));
+        }
+    }
     let mut fixes: Vec<String> = vec![];
     if ping_on {
         p("\nPing (tiny text requests, provider charges may apply):".into());
@@ -210,8 +367,24 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
             ));
         }
     }
-    let (voice_line, voice_fix) = voice_check(cfg);
+    let (voice_line, voice_fix) = match &app_voice {
+        AppVoice::Saved(s) if s.is_empty() => {
+            ("off: the SkyNet app is set to None (Settings > Speech to text)".to_string(), None)
+        }
+        AppVoice::Saved(_) => {
+            let (line, fix) = voice_check(&voice_cfg);
+            (format!("{line} (as saved in the SkyNet app)"), fix)
+        }
+        _ => voice_check(cfg),
+    };
     p(format!("Voice (speech-to-text): {voice_line}"));
+    if let AppVoice::Unknown { path, why } = &app_voice {
+        p(format!(
+            "  The SkyNet app's voice is not known: {} {why}. This is the brain's own setting; the app may use \
+             another.",
+            path.display()
+        ));
+    }
     let (point_line, point_fix) = crate::point::pointer_check(cfg);
     p(format!("Pointer lane: {point_line}"));
     if let Some(f) = point_fix {
@@ -221,12 +394,10 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     p(format!("ChatGPT plan: {plan_line}"));
     // The user's ChatGPT plan is a usable model with no key.
     let plan_up = plan_line.contains("signed in with ChatGPT");
-    let live_key = has_key(cfg, &cfg.live_provider);
-    p(format!(
-        "Live mode: {}{}",
-        cfg.live_provider,
-        if live_key { "" } else { " (key missing: Live will not start)" }
-    ));
+    let voice_local = stt_in_force != "off" && crate::stt::voice_stays_local(&voice_cfg);
+    for line in live_check(cfg, voice_local) {
+        p(line);
+    }
     let keys: Vec<&str> = DEFAULT_PING_MODELS.iter().map(|(v, _)| *v).filter(|v| cfg.api_key(v).is_some()).collect();
     let local_up: Vec<&str> = local
         .iter()
@@ -580,6 +751,13 @@ pub fn find_client(given: Option<&str>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// What `run` says with no client to start. The client is the developer one
+/// (`clients/windows`), which a copy of SkyNet installed with the installer
+/// does not have: the SkyNet app is what gives it tasks there.
+pub const NO_CLIENT: &str = "no client found: `skynet-brain run` needs the developer client skynet-windows.exe \
+    (built from clients/windows; the installer does not include it). To give SkyNet a task, use the SkyNet app. To use \
+    a client of your own, pass --client PATH (or set SKYNET_CLIENT).";
+
 pub struct RunArgs {
     pub text: String,
     pub live: bool,
@@ -621,7 +799,7 @@ pub fn run(mut cfg: Config, a: RunArgs, input: &mut dyn BufRead, out: &mut dyn W
         return 2;
     }
     let Some(client) = find_client(a.client.as_deref()) else {
-        let _ = writeln!(out, "no client found: build clients/windows (skynet-windows.exe) or pass --client PATH");
+        let _ = writeln!(out, "{NO_CLIENT}");
         return 2;
     };
     if a.live && !a.yes_live {
@@ -681,6 +859,36 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines[0], "    #  command                               obs    net    inf   line   disp    app     fb  total");
         assert_eq!(lines[2], "1.2    click 10 20                           100      -    400    100     50      -      -    650");
+    }
+
+    #[test]
+    fn the_apps_saved_voice_is_read_and_never_guessed() {
+        let dir = std::env::temp_dir().join(format!("skynet-appvoice-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(dir.join("a-folder")).unwrap();
+        let path = dir.join("settings.json");
+        assert_eq!(app_voice(&path), AppVoice::NoSettings);
+        for (text, want) in [
+            ("{\"stt\": \" parakeet:v3 \"}", AppVoice::Saved("parakeet:v3".into())),
+            ("\u{feff}{\"mode\": \"dry-run\", \"stt\": \"\"}", AppVoice::Saved(String::new())),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(app_voice(&path), want, "{text:?}");
+        }
+        for (text, why) in [
+            ("", "is not valid JSON"),
+            ("nonsense", "is not valid JSON"),
+            ("[]", "does not say which voice the app uses"),
+            ("{}", "does not say which voice the app uses"),
+            ("{\"stt\": null}", "does not say which voice the app uses"),
+            ("{\"stt\": [\"x\"]}", "does not say which voice the app uses"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(app_voice(&path), AppVoice::Unknown { path: path.clone(), why: why.into() }, "{text:?}");
+        }
+        // Something there that is not a file to read.
+        let folder = dir.join("a-folder");
+        assert!(matches!(app_voice(&folder), AppVoice::Unknown { why, .. } if why.starts_with("cannot be read: ")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

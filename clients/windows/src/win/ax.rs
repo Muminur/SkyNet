@@ -210,6 +210,15 @@ impl Accessibility for WinAx {
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
         e.patterns = Self::patterns(&live);
+        if matches!(action, AxAction::Insert(_)) {
+            // Typing by element: the field's IsPassword as it is now, not as
+            // the tree said when it was read (a field can turn into a
+            // password field since), read before anything else is. What
+            // cannot be read counts as a password field.
+            // SAFETY: a property read on a live element of the target.
+            let now = unsafe { live.CurrentIsPassword() }.map(|b| b.as_bool()).ok();
+            e.is_password = uia::password_now(e.is_password, now);
+        }
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
         let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {

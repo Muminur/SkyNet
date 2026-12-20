@@ -3,7 +3,7 @@
 //! events come in; the `memory.set` text to send goes out whenever memory
 //! changes. Plain data, shared between the session thread and the windows.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::history::{History, Step, TaskUpdate};
@@ -15,8 +15,9 @@ pub struct Journal {
     pub memory: MemoryStore,
     pub memory_on: bool,
     history_path: Option<PathBuf>,
-    /// Runs already remembered ("<session>/<task>"; ids restart per session).
-    remembered: HashSet<String>,
+    /// Runs already remembered ("<session>/<task>"; ids restart per
+    /// session), with the title they were remembered under.
+    remembered: HashMap<String, String>,
     /// Bumped on every change, so an open window knows to redraw.
     pub serial: u64,
     /// The last save that failed, for the window to show.
@@ -35,7 +36,7 @@ impl Journal {
             memory,
             memory_on,
             history_path,
-            remembered: HashSet::new(),
+            remembered: HashMap::new(),
             serial: 0,
             problem: None,
             busy: false,
@@ -48,11 +49,24 @@ impl Journal {
     }
 
     /// A task update. Returns the new `memory.set` text when memory changed.
+    /// A remembered task told again under other words (its title held a
+    /// password entry, `session::retitle`) is remembered under those instead.
     pub fn task(&mut self, t: &TaskUpdate, now_ms: u64) -> Option<String> {
         self.history.update(t, now_ms);
         self.save_history();
         let run = crate::history::run_key(&t.session, &t.task_id);
-        if memory::remembers(t.origin.as_deref(), &t.state, self.memory_on) && self.remembered.insert(run) {
+        if let Some(old) = self.remembered.get(&run).filter(|old| **old != t.title).cloned() {
+            self.remembered.insert(run, t.title.clone());
+            self.serial += 1;
+            match self.memory.retitle(&old, &t.title) {
+                Ok(true) => return Some(self.context()),
+                Ok(false) => {}
+                Err(e) => self.problem = Some(e),
+            }
+            return None;
+        }
+        if memory::remembers(t.origin.as_deref(), &t.state, self.memory_on) && !self.remembered.contains_key(&run) {
+            self.remembered.insert(run, t.title.clone());
             match self.memory.record(&t.title, now_ms) {
                 Ok(true) => return Some(self.context()),
                 Ok(false) => {}
@@ -97,9 +111,32 @@ impl Journal {
                     self.save_history();
                 }
             }
+            Event::Secret(s) => return self.forget_secret(s.text()),
             Event::Tasks(rows) => self.set_busy(rows.iter().any(|r| r.state == "active")),
             Event::Connected { .. } | Event::Disconnected(_) | Event::TargetMissing { .. } => self.set_busy(false),
             _ => {}
+        }
+        None
+    }
+
+    /// A password entry's text became known: masked in every History record
+    /// (earlier sessions' too) and in Memory, both saved. Returns the new
+    /// `memory.set` text when memory changed.
+    pub fn forget_secret(&mut self, secret: &str) -> Option<String> {
+        if self.history.scrub(secret) {
+            self.save_history();
+        }
+        let secrets = [secret.to_string()];
+        for title in self.remembered.values_mut() {
+            *title = crate::session::scrubbed(title, &secrets);
+        }
+        match self.memory.scrub(secret) {
+            Ok(true) => {
+                self.serial += 1;
+                return Some(self.context());
+            }
+            Ok(false) => {}
+            Err(e) => self.problem = Some(e),
         }
         None
     }

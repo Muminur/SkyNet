@@ -9,8 +9,9 @@
 
 <p align="center">
   Ask in plain words, by voice or text. SkyNet looks at your screen, plans with the model <b>you</b> pick<br>
-  (Claude, OpenAI, Gemini, OpenRouter, DeepSeek, a local model, or the offline Demo)<br>
-  and clicks, types and points for you, with a safety gate on every single step.
+  (Claude, OpenAI, Gemini, OpenRouter, DeepSeek or a local model)<br>
+  and clicks, types and points for you, with a safety gate on every single step.<br>
+  The offline Demo needs no key and only shows a plan.
 </p>
 
 <p align="center">
@@ -25,6 +26,8 @@
   <img src="https://img.shields.io/badge/no%20Python-no%20admin-0ea5e9?style=flat-square" alt="No Python, no admin rights">
   <a href="https://github.com/sponsors/Muminur"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white" alt="Sponsor SkyNet"></a>
 </p>
+
+<p align="center"><a href="assets/demo/SkyNet-promo.mp4"><img src="assets/demo/SkyNet-promo.gif" alt="SkyNet in a minute: you talk, it clicks; Dry-run is the default; four modes; open source" width="820"></a><br><a href="assets/demo/SkyNet-promo.mp4">Watch the one-minute video (with sound)</a></p>
 
 <p align="center">
   <b>⭐ If SkyNet saves you a click, give it a star. It helps others find it.</b>
@@ -43,7 +46,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/windows/popover-dark.png">
-    <img src="assets/windows/real/popover-tasks.png" alt="The SkyNet popover on Windows: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, a Live switch, and finished tasks with Done chips." width="360">
+    <img src="assets/windows/real/popover-tasks.png" alt="The SkyNet popover on Windows: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, a Live switch, and a list of finished tasks." width="360">
   </picture>
   &nbsp;&nbsp;
   <img src="assets/windows/real/background-notepad.png" alt="Notepad on a real Windows 10 PC with the text Hello from SkyNet, typed by SkyNet in Background mode while the mouse pointer stayed where it was. Windows draws a yellow border around the shared window." width="440">
@@ -55,10 +58,10 @@
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (11.3 MB) and `skynet-brain.exe` (27.9 MB with on-device speech). One 21.5 MB setup (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you.
-- **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working.
-- **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in **1.2 s** the first time after start and **0.9 s** after that, on a 4-core laptop.
-- **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task in about **0.6 s**.
+- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 22.5 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you (or take `SkyNet-Setup-Offline.exe`, about 471 MB, which holds the model).
+- **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
+- **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model is loaded into memory by the first push to talk that needs it, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
+- **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
 - **🧠 Any model, your key, your PC.** Claude, OpenAI, Gemini, OpenRouter, DeepSeek, Ollama / LM Studio / vLLM, or your ChatGPT plan through the Codex CLI. Keys live in Windows Credential Manager. Other agents (Claude Code, Codex, Cursor) can drive it through MCP.
 
 ## 🚀 Quick start
@@ -68,14 +71,14 @@
 No installer has been published yet. For now, SkyNet is built from source: see [Build from source](#build-from-source). The steps below are for when a release exists.
 
 1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
-   - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 650 MB).
+   - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 670 MB).
    - **`SkyNet-Setup-Offline.exe`** includes the model and works without internet.
 2. Setup is unsigned. In PowerShell, open the installer folder and run `Get-FileHash .\SkyNet-Setup-Offline.exe -Algorithm SHA256` (substitute your chosen filename). Compare the hash with the matching entry in a trusted `SHA256SUMS.txt`. Stop if it differs or you cannot verify the source.
 3. For a clean reinstall, quit SkyNet from the system tray, then open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10). Select **SkyNet > Uninstall**. Leave **Remove my data too** unchecked to keep settings, history and API keys. Checking it permanently deletes those data.
 4. Double-click the verified `.exe`. Choose **Options** to skip on-device speech if desired, then **Install**. Setup installs for your Windows account without administrator rights or Python.
 5. Click **Launch SkyNet** or open **SkyNet** from Start. Look for its icon in the system tray near the clock. If the model download failed, open **Settings > Voice > Download** in SkyNet.
 
-### Background and Gemini Live
+### Background and Live
 
 - Type commands in **Ask SkyNet**. For **Background**, first open the target
   app, then pick it from **Choose an open app** under the Background tab.
@@ -93,22 +96,64 @@ No installer has been published yet. For now, SkyNet is built from source: see [
   SkyNet uses the app's menus, buttons and numbered elements instead, and tells
   you when a step needs Drive mode. Plain keys such as Enter, Tab, Backspace,
   Escape and the arrows work.
-- To use **Gemini Live** with local push-to-talk, open **Settings > Voice**,
-  select Gemini Live, save your Gemini key, and enable **Allow Gemini Live
-  with local push-to-talk**. Save settings, then turn **Live** on in the main
-  window. While Live is on, Gemini receives microphone audio and screen frames.
-  Provider charges may apply. Turn Live off to stop streaming. Ordinary
-  push-to-talk still uses your selected local speech model.
+- Typing into a **password field** always asks first. Before SkyNet types or
+  presses a key, it checks where the keys would go: a classic Windows text
+  box says for itself whether it is a password field, and any other control
+  (a browser, a WPF or Store app) is asked through UI Automation. If the focus
+  is in a password field, or SkyNet cannot tell (the window holds a password
+  field and the focused element is unknown, or UI Automation fails or times
+  out), it counts as a password field and asks you, even with confirmations
+  turned off. Waiting out the countdown means no. When SkyNet cannot check the
+  field, you approve text you cannot read, and only the hard deny rules have
+  run on it. What you type is shown as dots in the pill, in History and in the
+  logs, unless SkyNet has checked that the keys go into an ordinary field. A
+  Dry-run checks no field, so there the lines that type text or press
+  character keys are stored as dots, while your own request and the model's
+  sentences are stored as written. If SkyNet could not check and you say yes,
+  the line stays dots, and once it is typed its text (three characters or
+  more) is shown as dots in that task's title and in what SkyNet shows and
+  keeps until it is closed; no earlier record is rewritten. If SkyNet then finds an ordinary field, that yes does not count:
+  the line is checked again like any other line (and you are asked again if
+  that check asks), nothing is learned from it, and it is shown as written
+  once it ran. Only text meant for a field known to be a password field is
+  also taken out of the rest of History, Memory and task titles. SkyNet can
+  only see what an app reports to UI Automation: an app that exposes no
+  accessibility tree (a remote desktop or virtual machine window, a terminal
+  asking for a password, a custom-drawn or Java window) can look as if it had
+  no password field when it has one.
+- To use **Live** (Gemini Live or OpenAI Realtime), save that company's key
+  (a Gemini API key from Google AI Studio, or an OpenAI key), pick the Live
+  model in **Settings > Voice** and turn **Live** on in the popover. The first
+  time for each company, SkyNet asks "Use Gemini Live for Live?" (or OpenAI
+  Realtime) and names who receives what: Live sends your microphone and screen
+  to Google (Gemini Live) or OpenAI (OpenAI Realtime) while it is on, and the
+  planner and safety-checker models you chose also see the screen while Live
+  acts. Nothing is streamed until you choose **Use**; **Cancel** leaves Live
+  off. With on-device speech to text, **Use** also switches on **Allow Gemini
+  Live with local push-to-talk** (or **Allow OpenAI Realtime with local
+  push-to-talk**) in Settings > Voice, for that company only. SkyNet never
+  switches the company Live uses by itself: a running Live stays with its
+  company, and with only the other company's key saved it asks before using
+  that one.
+- To withdraw your agreement, press **Ask again before using Live** in
+  Settings > Voice: it forgets every agreement and stops Live if it is on.
+  Turning a company's **Allow ... with local push-to-talk** switch from on to
+  off and saving also forgets that company's agreement. SkyNet then asks
+  again before the next start.
+- A Gemini subscription cannot be signed in: Gemini Live needs a Gemini API
+  key, and a Google AI Pro or Ultra subscription does not replace it. Provider
+  charges may apply. Turn Live off to stop streaming. Ordinary push-to-talk
+  still uses your selected speech to text.
 
 ### First run: five short steps
 
 | Step | What happens |
 |---|---|
-| 1. Welcome | What SkyNet is, in one screen. |
-| 2. What leaves your computer | The disclosure, in plain words. Nothing is shared until you agree. |
-| 3. Pick your model | OpenRouter, OpenAI, Anthropic, Gemini or DeepSeek. Paste a key (stored in Credential Manager), use an agent already signed in on this PC (a ChatGPT sign-in in Codex offers your ChatGPT plan), or pick **Demo**: no key, no network. |
-| 4. Voice | On-device speech (Parakeet) or none. Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> to talk. |
-| 5. All set | Start with Windows if you like, then **Try it**: a real dry run on your screen that plans and clicks nothing. **Done** opens the popover. |
+| 1. Welcome to SkyNet | What SkyNet is, in one screen. **Get started**. |
+| 2. What is sent, and to whom | The disclosure, in plain words. Nothing is shared until you choose **I understand**. |
+| 3. Pick your model | OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq or Demo. Paste a key (stored in Credential Manager; Gemini keys start with `AIza` or `AQ.`), use an agent already signed in on this PC (a ChatGPT sign-in in Codex offers your ChatGPT plan), skip the key and add it later in Settings, or pick **Demo**: no key, no network. The Demo only shows a plan and never acts. |
+| 4. Talk to it | Speech to text: On this PC (Parakeet), Groq, OpenAI or Gemini in the cloud (with that provider's key), or No voice. Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> to talk. |
+| 5. All set | Start SkyNet when you sign in to Windows if you like, then **Try it**: a real dry run on your screen that plans and clicks nothing. **Done** opens the popover. |
 
 Then type a request and press Enter. Dry-run is the default, so the first thing you see is the plan, not a click.
 
@@ -149,7 +194,7 @@ The app starts the brain on a free loopback port inside a Windows Job Object, so
 
 ## 📸 See it on a real PC
 
-Every picture here is a real screenshot of the installed MSI on a Windows 10 PC. What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+Every picture here is a real screenshot of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example the popover's Ready and Planned words, and Groq in the model list). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
 
 <table>
 <tr>
@@ -162,7 +207,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC.
   <sub><b>Pick your model.</b> The key goes to Credential Manager. No key? Use the Demo.</sub>
 </td>
 <td width="33%" align="center" valign="top">
-  <img src="assets/windows/real/setup-try-it.png" alt="SkyNet setup, step 5 of 5: All set, with Try it showing Planned 2 steps. Nothing was clicked." width="100%"><br>
+  <img src="assets/windows/real/setup-try-it.png" alt="SkyNet setup, step 5 of 5: All set, with Try it showing Planned 3 steps. Nothing was clicked." width="100%"><br>
   <sub><b>Try it:</b> a real dry run with Claude on this screen. Nothing clicked.</sub>
 </td>
 </tr>
@@ -211,7 +256,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC.
 | Mode | What it does | Your pointer |
 |---|---|---|
 | 🧪 **Dry-run** (default) | Plans on your real screen and shows every step. Clicks and types nothing. | untouched |
-| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. It remembers the app and can bring back a minimized one behind your windows. No Ctrl, Alt, Shift or Win shortcuts. You keep working elsewhere. | never moves |
+| 🫥 **Background** | Acts inside the one app you pick, through UI Automation and messages posted to that app's windows. It remembers the app and can bring back a minimized one behind your windows. No Ctrl, Alt, Shift or Win shortcuts. You keep working elsewhere, with one known limit: typing by element number (`type #N`) can bring that app to the front. Typing into a password field always asks first. | never moves |
 | 🧑‍🏫 **Guide** | Explains and points: boxes, arrows, step badges and labels on a click-through overlay. Never clicks or types. | never moves |
 | 🚗 **Drive** | Uses the real mouse and keyboard (`SendInput`), behind a one-time consent dialog. Move the mouse, click or press a key and you take over at once. | moves |
 
@@ -230,10 +275,10 @@ Confirmations and **Esc twice** work the same in every mode.
 
 And the rest:
 
-- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live or OpenAI Realtime) while it is on.
-- **Passwords stay out.** Password field values are never read, and a password field is never acted on by element.
+- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use.
+- **Passwords stay out.** Password field values are never read, and a password field is never acted on by element. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it.
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
-- **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC: about 0.6 s.
+- **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s.
 - **Your input wins in Drive.** Moving the mouse, a click or a key press takes over.
 - **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). History, memory and run logs stay on your PC. A local model keeps everything on your machine.
 - **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token.
@@ -242,7 +287,7 @@ Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 
 ## 🧠 Use any model
 
-The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek** and the **Demo**. Settings > Models takes any of these provider strings:
+The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq** and the **Demo**. Settings > Models takes any of these provider strings:
 
 | Provider string | Uses |
 |---|---|
@@ -251,17 +296,18 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed |
 | `vercel:<model>` | Vercel AI Gateway |
 | `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines |
-| `fake:demo` | the scripted Demo: no key, no network, never acts |
+| `fake:demo` | the scripted Demo: no key, no network. It only shows a plan; outside Dry-run it says so and does nothing |
 
-**Live models:** `gemini-live:` (default) and `openai-realtime:` (needs that provider's key). **Decision models** for the quick yes/no questions: `local` (offline), `structured:<provider>`, `openai`, `jev`, `nemotron`. **Speech to text:** on-device Parakeet or Whisper, or a cloud model.
+**Live models:** `gemini-live:` (default) and `openai-realtime:` (each needs that provider's API key, and SkyNet asks before the first use of each; a Gemini subscription cannot be signed in), and the **Offline try-out** (`fake:fixture`), a fixed script of clicks and typing that never acts in your apps, with no key and no Live provider contacted (a cloud safety-checker model you chose still sees the screen while it runs); it starts in Dry-run only. **Decision models** for the quick yes/no questions: `local` (offline), `structured:<provider>`, `openai`, `jev`, `nemotron`. **Speech to text:** on-device Parakeet or Whisper, or a cloud model.
 
 <details>
 <summary><b>🔌 Use it from other agents (MCP)</b></summary>
 
-`skynet-brain mcp` serves MCP over stdio, and over HTTP with a bearer token. With the SkyNet app running, MCP clients drive the same brain and the same safety gate. With no app connected, it answers in dry-run.
+`skynet-brain mcp` serves MCP over stdio, and over HTTP with a bearer token. It finds the running SkyNet app by itself: the app's brain writes `control-<port>.json` in `%USERPROFILE%\.skynet`, and `skynet-brain mcp` uses the brain whose port proves it holds that file's token (the app's own brain first). So the setup below reaches the app you have open, with the same brain and the same safety gate: a line that types into a password field asks you in the app, like any other risky step. With the app not running (or no app connected), it answers in dry-run with no screen: a task ends with a message that no app is connected, and nothing is clicked. A brain that is running but does not answer is reported as an error; it never falls back to a local dry-run. So is a brain run as administrator when `skynet-brain mcp` is not, if it is the one that would be used: it cannot be checked as yours, nothing is sent to it, and the error says to run both as administrator, or neither.
 
 Claude Code:
 
@@ -292,13 +338,17 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 `skynet-brain.exe` sits next to `skynet.exe` in `%LOCALAPPDATA%\Programs\SkyNet`.
 
 ```powershell
-skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live; pings each keyed vendor
-skynet-brain models openrouter                              # list a provider's models
+skynet-brain --version                                      # the version (--help lists every command)
+skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live (and whether its company is allowed); pings each keyed vendor
+skynet-brain models openrouter                              # list a provider's models (also vercel)
+skynet-brain models ollama                                  # what a local server serves (also lmstudio, vllm, openai-compatible; --json)
 skynet-brain notes list                                     # per-app notes (also: add APP TEXT, remove APP, clear)
 skynet-brain speech-model install parakeet:v3               # download an on-device speech model (status, remove)
 skynet-brain replay runs/                                   # timing table of a run log (--runs-dir DIR writes them)
 skynet-brain bench --provider anthropic:<model>             # time a provider
 ```
+
+`models ollama` (and `lmstudio`, `vllm`, `openai-compatible`) asks the server at its configured address which models it serves, and says so when nothing answers there; plain `http://` is accepted only for this computer. `skynet-brain run --text "..."` is a developer command: it needs the developer client `skynet-windows.exe` (built from `clients/windows`; the installer does not include it), so to give SkyNet a task use the SkyNet app.
 
 Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...). Every option: [`clients/brain/server/README.md`](clients/brain/server/README.md).
 
@@ -337,19 +387,20 @@ Both connect to a brain over the same loopback protocol.
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user MSI: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC
-- [x] Esc twice and Stop, checked on a real PC
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. Nothing has been checked on a real PC with this build: the final code's real-desktop tests were started nine times on 2026-12-20 and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog
-- [x] Live mode with Gemini Live and OpenAI Realtime
+- [x] Live mode with Gemini Live and OpenAI Realtime, asking before the first use of each (not yet run against a real account)
 - [x] MCP server and command line
 - [x] Guide drawings on a real desktop (circle, arrow, answer card)
-- [x] Speech model download from Settings > Voice, preloaded in the background
+- [x] Speech model download from Settings > Voice; the model loads on the first push to talk
 - [x] The app reconnects to its brain by itself
 
 **Next**
 
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
+- [ ] The installed app as a whole with this build, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed MSI and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
 

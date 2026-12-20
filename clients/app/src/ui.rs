@@ -84,7 +84,10 @@ slint::slint! {
         }
     }
 
-    export struct Row { title: string, state: string }
+    // A listed task: its state ("active", "done", "stopped", "queued": what
+    // colours it), the chip's word for it (`popover::Shown`), and the second
+    // line the brain gave the running one.
+    export struct Row { title: string, state: string, word: string, detail: string }
 
     // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
     export struct LiveTurn { who: string, text: string, done: bool }
@@ -332,8 +335,19 @@ slint::slint! {
         in property <[string]> items;
         in-out property <int> current;
         in property <string> label;
+        // For labels of different lengths: where each item's tab starts, as
+        // fractions of the width (items.length + 1 numbers, 0 to 1). Without
+        // them, or with the wrong count, the tabs are equal.
+        in property <[float]> edges;
         callback changed(int);
         property <length> seg: (self.width - 6px) / max(1, root.items.length);
+        property <bool> sized: root.edges.length == root.items.length + 1;
+        pure function left(i: int) -> length {
+            return 3px + (root.sized ? (root.width - 6px) * root.edges[i] : i * root.seg);
+        }
+        pure function span(i: int) -> length {
+            return root.sized ? (root.width - 6px) * (root.edges[i + 1] - root.edges[i]) : root.seg;
+        }
         height: 36px;
         border-radius: 10px;
         background: Theme.sunken;
@@ -351,9 +365,9 @@ slint::slint! {
         }
         Rectangle {
             visible: root.current >= 0;
-            x: 3px + root.current * root.seg;
+            x: root.left(root.current);
             y: 3px;
-            width: root.seg;
+            width: root.span(root.current);
             height: parent.height - 6px;
             border-radius: 8px;
             background: Theme.raised;
@@ -361,11 +375,12 @@ slint::slint! {
             drop-shadow-offset-y: 1px;
             drop-shadow-color: Theme.shadow;
             animate x { duration: 220ms; easing: ease-out; }
+            animate width { duration: 220ms; easing: ease-out; }
         }
         for item[i] in root.items: TouchArea {
-            x: 3px + i * root.seg;
+            x: root.left(i);
             y: 3px;
-            width: root.seg;
+            width: root.span(i);
             height: parent.height - 6px;
             mouse-cursor: pointer;
             clicked => { root.pick(i); }
@@ -705,6 +720,10 @@ slint::slint! {
     component TaskCard inherits Card {
         in property <string> title;
         in property <string> state;
+        // The chip's word: "Done", or "Planned" for a Dry-run task that finished.
+        in property <string> word;
+        // What the running task is doing right now, in the brain's words.
+        in property <string> detail;
         callback stop();
         property <color> tint: root.state == "active" ? Theme.canopy
             : root.state == "done" ? Theme.landed
@@ -714,10 +733,6 @@ slint::slint! {
             : root.state == "done" ? Theme.landed-ink
             : root.state == "stopped" ? Theme.ink3
             : Theme.sky-ink;
-        property <string> word: root.state == "active" ? "Working"
-            : root.state == "done" ? "Done"
-            : root.state == "stopped" ? "Stopped"
-            : root.state == "queued" ? "Queued" : root.state;
         min-height: 52px;
         HorizontalLayout {
             padding: 12px;
@@ -731,7 +746,7 @@ slint::slint! {
                     background: root.tint;
                 }
             }
-            Text {
+            if root.detail == "": Text {
                 text: root.title;
                 font-family: Theme.font;
                 font-size: 13px;
@@ -740,6 +755,28 @@ slint::slint! {
                 overflow: elide;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+            }
+            // With a second line from the brain ("Typing in Search"): the
+            // title and it, as the brain sent it, one above the other.
+            if root.detail != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                Text {
+                    text: root.title;
+                    font-family: Theme.font;
+                    font-size: 13px;
+                    font-weight: root.state == "active" ? 650 : 500;
+                    color: root.state == "stopped" ? Theme.ink2 : Theme.ink;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.detail;
+                    font-family: Theme.font;
+                    font-size: 11px;
+                    color: Theme.ink3;
+                    overflow: elide;
+                }
             }
             VerticalLayout {
                 alignment: center;
@@ -774,7 +811,14 @@ slint::slint! {
     export component Popover inherits Window {
         title: "SkyNet";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
-        width: 400px;
+        // A panel by the tray, never a document window: 400px wide and at most
+        // 900px high, with no maximize box (system::no_maximize). The window
+        // itself is never given a fixed size, so whatever size Windows makes it
+        // all of it is painted; the content stays 400px wide at its top left.
+        min-width: 400px;
+        preferred-width: 400px;
+        max-width: 400px;
+        max-height: 900px;
         preferred-height: 560px;
         min-height: 420px;
         no-frame: true;
@@ -784,12 +828,25 @@ slint::slint! {
         forward-focus: ask-field;
         in property <string> status: "Starting";
         in property <string> message;
+        // Buttons under the message for what it asks (open Settings > Voice,
+        // Use or Cancel), shown only with the message they came with.
+        in property <string> offer-for;
+        in property <string> offer;
+        in property <string> offer-alt;
+        callback offer-taken(bool);
+        property <bool> offering: root.offer != "" && root.offer-for == root.message && root.message != "";
         in property <[Row]> tasks;
         in-out property <int> mode-index: 0;
         in-out property <string> app-name;
         in-out property <bool> picking-app;
+        // The Background picker: what each row says, and the executable stem
+        // behind it (what is stored and bound), the chosen row.
         in property <[string]> target-apps;
+        in property <[string]> target-keys;
         in-out property <int> target-index;
+        // The chosen app as the picker names it ("Task Manager"), else the stored one.
+        property <string> chosen-app: root.target-index > 0 && root.target-index < root.target-apps.length
+            ? root.target-apps[root.target-index] : root.app-name;
         callback refresh-targets();
         in-out property <bool> live;
         in property <bool> talking;
@@ -811,11 +868,54 @@ slint::slint! {
             : (root.status == "Thinking" || root.status == "Working" || root.status == "Acting") ? Theme.canopy
             : (root.status == "Paused" || root.status == "Stopped" || root.status == "Starting") ? Theme.ink3
             : Theme.landed;
+        // The window's height, for the rule below. A rule that shapes the
+        // layout cannot read `root.height` (the window's size follows the
+        // layout's limits, so that is a binding loop): this copy is set when
+        // the size changes. The window opens 560px high, less on a short
+        // screen, 420px at the least.
+        property <length> room: 560px;
+        changed height => {
+            root.room = root.height;
+            root.resized();
+        }
+        changed width => { root.resized(); }
+        // Its size changed: a panel made full screen (Win+Up, Snap, a double
+        // click) is put back, and the whole window is drawn again.
+        callback resized();
+        // How tall the content is at its least, rows 12px apart with their
+        // hints: the paddings, each row that shows with the gap above it (the
+        // first has none), the transcript, banner and task list at the least
+        // they keep, and 24px for what is not measured to the pixel. Rows
+        // measured on the shots; constants and what shows only, never the
+        // layout's own sizes (they depend on this: a loop).
+        property <length> need: 16px + 60px - 12px + 24px
+            + 30px + 12px
+            + 46px + 12px
+            + (root.talking ? 40px + 12px : 0px)
+            + 36px + 12px
+            + (root.mode-index == 1 ? 38px + 12px + 16px + 12px : 0px)
+            + 30px + 12px
+            + (root.live && root.live-detail != "" ? 16px + 12px : 0px)
+            + (root.transcript.length > 0 ? 48px + 12px : 0px)
+            + (root.mode-index != 1 ? 16px + 12px : 0px)
+            + (root.message != "" ? (root.offering ? 116px : 44px) + 12px : 0px)
+            + (root.offering ? 32px + 12px : 0px)
+            + 1px + 12px + 13px + 12px
+            + (root.tasks.length > 0 ? 52px + 12px : 32px + 12px + 12px);
+        // Too short for all of that. The window then gives up what can be
+        // done without (hints, the rule, the section title, the push-to-talk
+        // banner, the gaps) and the transcript and banner scroll in less, so
+        // that the task list keeps a row and the buttons below stay.
+        property <bool> tight: root.need > root.room;
         Rectangle {
             border-width: 1px;
             border-color: Theme.hairline-strong;
         }
         FocusScope {
+            x: 0;
+            y: 0;
+            width: min(root.width, 400px);
+            height: root.height;
             key-pressed(e) => {
                 if (e.text == Key.Escape) {
                     root.hide-me();
@@ -825,7 +925,12 @@ slint::slint! {
             }
             VerticalLayout {
                 padding: 16px;
-                spacing: 12px;
+                padding-top: root.tight ? 10px : 16px;
+                // The footer (below) is not part of this flow: its row, the
+                // 12px gap above it and the margin under it. (Its box starts
+                // 62px up, so a short window keeps the last row clear of it.)
+                padding-bottom: root.tight ? 62px : 60px;
+                spacing: root.tight ? 6px : 12px;
                 // Header: the mark, the name, the state, Settings.
                 HorizontalLayout {
                     spacing: 10px;
@@ -838,24 +943,36 @@ slint::slint! {
                         vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
-                                background: root.talking ? Theme.canopy : root.status-tint;
-                                animate background { duration: 200ms; }
+                    // The state's own backing: when its words change length the
+                    // dot moves, and what the dot was drawn over is painted again.
+                    Rectangle {
+                        background: Theme.surface;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: root.talking ? Theme.canopy : root.status-tint;
+                                    animate background { duration: 200ms; }
+                                }
                             }
-                        }
-                        Text {
-                            text: root.talking ? "Listening" : root.status;
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: Theme.ink2;
-                            vertical-alignment: center;
+                            Text {
+                                // "Listening" only while a microphone is open: push to
+                                // talk held, or Live on. Otherwise an idle SkyNet is Ready.
+                                text: root.talking || (root.live && root.status == "Ready") ? "Listening" : root.status;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.ink2;
+                                vertical-alignment: center;
+                                // A long app name ("Open Microsoft Visual Studio
+                                // Code Insiders") is cut short: the state never
+                                // pushes the buttons out of the window.
+                                max-width: 170px;
+                                overflow: elide;
+                            }
                         }
                     }
                     VerticalLayout {
@@ -886,7 +1003,8 @@ slint::slint! {
                         self.text = "";
                     }
                 }
-                if root.talking: Rectangle {
+                // (The ask field says it too, so a short window leaves it out.)
+                if root.talking && !root.tight: Rectangle {
                     height: 40px;
                     border-radius: 8px;
                     background: Theme.canopy-soft;
@@ -930,31 +1048,37 @@ slint::slint! {
                         repick: true;
                         items: root.target-apps;
                         current <=> root.target-index;
-                        changed(i) => { root.app-changed(i > 0 ? root.target-apps[i] : ""); }
+                        changed(i) => { root.app-changed(i > 0 ? root.target-keys[i] : ""); }
                     }
                     Button { text: "Refresh"; clicked => { root.refresh-targets(); } }
                 }
-                if root.mode-index == 1: Hint {
+                // (Where to choose the app stays said, in a short window too.)
+                if root.mode-index == 1 && (!root.tight || root.picking-app): Hint {
                     text: root.picking-app ? "Choose an open app for Background commands and Live."
-                        : "Background targets " + root.app-name + ". Your pointer stays put.";
+                        : "Background targets " + root.chosen-app + ". Your pointer stays put.";
                 }
                 Toggle {
                     text: "Live: talk and SkyNet acts while you speak";
                     on <=> root.live;
                     toggled(v) => { root.live-toggled(v); }
                 }
-                if root.live && root.live-detail != "": Hint {
+                if root.live && root.live-detail != "" && !root.tight: Hint {
                     text: root.live-detail;
                 }
                 if root.transcript.length > 0: Card {
-                    height: lines.height;
+                    // As tall as the turns, up to 150px. In a short window up to
+                    // 100px, and down to its newest line, with the banner below
+                    // giving up height as much as this does.
+                    vertical-stretch: 0;
+                    min-height: root.tight ? 28px : 48px;
+                    preferred-height: min(turns.preferred-height, root.tight ? 100px : 150px);
                     lines := Flickable {
-                        height: min(turns.preferred-height, 150px);
+                        height: parent.height;
                         viewport-height: turns.preferred-height;
                         // The newest turn in view.
                         viewport-y: min(0px, self.height - turns.preferred-height);
                         turns := VerticalLayout {
-                            padding: 10px;
+                            padding: root.tight ? 6px : 10px;
                             spacing: 4px;
                             for t in root.transcript: HorizontalLayout {
                                 spacing: 8px;
@@ -976,30 +1100,51 @@ slint::slint! {
                         }
                     }
                 }
-                if root.mode-index != 1: Hint {
+                // (Drive's warning stays in a short window: the others go.)
+                if root.mode-index != 1 && (!root.tight || root.mode-index == 3): Hint {
                     text: root.mode-index == 0 ? "Plans and shows each step. Nothing is clicked or typed."
                         : root.mode-index == 2 ? "Points and explains. You do the clicking."
                         : "Uses your real mouse and keyboard. Move the mouse to take over.";
                 }
+                // A long message scrolls inside its banner, and a short window
+                // takes height from the banner (and the transcript): the task
+                // list keeps a row and the footer stays in view.
                 if root.message != "": Rectangle {
+                    // Its own height, no more (the task list takes what is left):
+                    // up to 116px, 72px in a short window, and two lines at
+                    // the least (the transcript gives way before it does). A
+                    // question with buttons under it is shown whole, in a short
+                    // window too: Use or Cancel answers all of it.
+                    vertical-stretch: 0;
+                    min-height: root.offering ? note.preferred-height + (root.tight ? 12px : 20px) : 44px;
+                    preferred-height: root.offering ? note.preferred-height + (root.tight ? 12px : 20px)
+                        : min(note.preferred-height + (root.tight ? 12px : 20px), root.tight ? 72px : 116px);
                     border-radius: 8px;
                     background: Theme.hold.with-alpha(0.12);
                     border-width: 1px;
                     border-color: Theme.hold.with-alpha(0.35);
-                    HorizontalLayout {
-                        padding: 10px;
-                        Text {
-                            text: root.message;
-                            font-size: 12px;
-                            color: Theme.ink;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
+                    Scroller {
+                        VerticalLayout {
+                            padding: root.tight ? 6px : 10px;
+                            note := Text {
+                                text: root.message;
+                                font-size: 12px;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
-                Rectangle { height: 1px; background: Theme.hairline; }
-                SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
-                if root.tasks.length == 0: Text {
+                if root.offering: HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    if root.offer-alt != "": Button { text: root.offer-alt; clicked => { root.offer-taken(false); } }
+                    Button { text: root.offer; primary: true; clicked => { root.offer-taken(true); } }
+                }
+                if !root.tight: Rectangle { height: 1px; background: Theme.hairline; }
+                if !root.tight || root.tasks.length == 0: SectionTitle { text: root.tasks.length == 0 ? "NOTHING YET" : "TASKS"; }
+                if root.tasks.length == 0 && !root.tight: Text {
                     // The second sentence follows the mode.
                     text: "Type a request above and press Enter. " + (
                         root.mode-index == 0 ? "Dry-run is on, so nothing is clicked."
@@ -1012,8 +1157,11 @@ slint::slint! {
                     wrap: word-wrap;
                 }
                 Scroller {
+                    // The list gives way first when the window is short, but
+                    // never below one row (the transcript and the banner give
+                    // way after it, down to theirs).
                     vertical-stretch: 1;
-                    min-height: 96px;
+                    min-height: root.tasks.length > 0 ? 52px : 0px;
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
@@ -1021,11 +1169,30 @@ slint::slint! {
                         for t in root.tasks: TaskCard {
                             title: t.title;
                             state: t.state;
+                            word: t.word;
+                            detail: t.detail;
                             stop => { root.stop(); }
                         }
                     }
                 }
+            }
+            // The footer sits under the content, not in its flow: a window too
+            // short for everything above cuts that off, never these buttons.
+            Rectangle {
+                // Inside the window's 1px frame; the row itself is 32px high,
+                // 16px from the sides and the bottom.
+                x: 1px;
+                y: parent.height - self.height - 1px;
+                width: parent.width - 2px;
+                height: 61px;
+                background: Theme.surface;
+                // Nothing cut off behind it can be clicked through it.
+                TouchArea { }
                 HorizontalLayout {
+                    padding-left: 15px;
+                    padding-right: 15px;
+                    padding-top: 14px;
+                    padding-bottom: 15px;
                     spacing: 6px;
                     Text {
                         text: "Hold";
@@ -1190,6 +1357,7 @@ slint::slint! {
     export component Disclosure inherits Window {
         title: "Welcome to SkyNet";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
+        // A dialog: fixed width, as tall as its content, no maximize box.
         width: 560px;
         background: Theme.surface;
         default-font-family: Theme.font;
@@ -1549,6 +1717,15 @@ slint::slint! {
         in-out property <int> mic-index: 0;
         in-out property <string> live-provider;
         in-out property <bool> allow-gemini-live;
+        in-out property <bool> allow-openai-live;
+        // The chosen Live model's company ("gemini", "openai", "") and what
+        // Voice says about it (`live::voice_texts`).
+        in property <string> live-company;
+        in property <string> live-allow;
+        in property <string> live-allow-note;
+        in property <string> live-help;
+        // Takes back every Live agreement: the next start asks first.
+        callback ask-live-again();
         // What the last Save did, next to the button.
         in property <string> save-status;
         callback save();
@@ -1803,12 +1980,13 @@ slint::slint! {
                                         padding: 12px;
                                         spacing: 6px;
                                         Label { text: "Live model"; }
-                                        Toggle { text: "Allow Gemini Live with local push-to-talk"; on <=> root.allow-gemini-live; }
                                         Picker { label: "Live model"; items: root.live-names; current <=> root.live-index; changed(i) => { root.live-picked(i); } }
                                         Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
-                                        Hint {
-                                            text: "Live streams your voice and the screen to this model and answers in its own voice when Speak replies is on. Gemini Live, OpenAI Realtime, or the offline try-out.";
-                                        }
+                                        // One permission, the chosen company's own (`live::voice_texts`).
+                                        if root.live-company == "gemini": Toggle { text: root.live-allow; on <=> root.allow-gemini-live; }
+                                        if root.live-company == "openai": Toggle { text: root.live-allow; on <=> root.allow-openai-live; }
+                                        if root.live-company != "": Hint { text: root.live-allow-note; }
+                                        Hint { text: root.live-help; }
                                         if root.live-key.shown: KeyRow {
                                             data: root.live-key;
                                             test(e, v) => { root.test-key(e, v); }
@@ -1816,6 +1994,10 @@ slint::slint! {
                                             remove(e) => { root.remove-key(e); }
                                         }
                                         if !root.live-key.shown: Hint { text: root.live-note; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            Button { text: "Ask again before using Live"; clicked => { root.ask-live-again(); } }
+                                        }
                                     }
                                 }
                             }
@@ -1974,7 +2156,12 @@ slint::slint! {
     export component Onboarding inherits Window {
         title: "Set up SkyNet";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
-        width: 600px;
+        // Its steps are laid out for this width: fixed, and a bounded height
+        // (no maximize box), so it is never stretched or left half painted.
+        min-width: 600px;
+        preferred-width: 600px;
+        max-width: 600px;
+        max-height: 1000px;
         preferred-height: 660px;
         min-height: 420px;
         background: Theme.surface;
@@ -1988,6 +2175,8 @@ slint::slint! {
         in property <bool> can-back;
         in property <[string]> points;
         in property <[string]> providers;
+        // Where each provider's tab starts (`onboarding::tab_edges`).
+        in property <[float]> provider-edges;
         in-out property <int> provider-index;
         in property <bool> needs-key;
         in property <bool> can-skip;
@@ -2189,6 +2378,7 @@ slint::slint! {
                             Segmented {
                                 label: "Model provider";
                                 items: root.providers;
+                                edges: root.provider-edges;
                                 current <=> root.provider-index;
                                 changed(i) => { root.provider-picked(i); }
                             }
@@ -2348,6 +2538,7 @@ slint::slint! {
     export component DriveConsent inherits Window {
         title: "SkyNet Drive mode";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
+        // A dialog: fixed width, as tall as its content, no maximize box.
         width: 480px;
         background: Theme.surface;
         default-font-family: Theme.font;

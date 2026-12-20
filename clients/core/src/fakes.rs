@@ -10,7 +10,7 @@ use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, L
 use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, FocusKind, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -103,18 +103,108 @@ impl Accessibility for FakeAccessibility {
 /// Records what would be posted and what the agent would hold. `fail_after`
 /// makes the next post stop after that many events, like a SendInput call
 /// that Windows cuts short; the fake then releases, as a real backend must.
-#[derive(Default)]
 pub struct FakeInput {
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// What the control keys would reach is (a password field, not one, or
+    /// it cannot be checked): the floor (`safety::secure_entry`) decides on
+    /// it as the Windows backend does. Plain by default.
+    pub focus_kind: Rc<RefCell<FocusKind>>,
+    /// What the focus is after the first Tab or line break of typed text
+    /// (the text moved it to another field); None: the same as `focus_kind`.
+    pub focus_after_tab: Rc<RefCell<Option<FocusKind>>>,
+    /// The backend says it can tell the focus kind (`Input::tells_focus_kind`).
+    pub tells_focus_kind: Rc<RefCell<bool>>,
+    /// Every `Input::focus_kind` question, with its mode and target.
+    pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
+    /// How often it was told an element action may have moved the focus (Input::focus_moved).
+    pub focus_moved: Rc<RefCell<u32>>,
+    confirmed: bool,
+    typed: Option<usize>,
+}
+
+impl Default for FakeInput {
+    fn default() -> Self {
+        FakeInput {
+            posted: Rc::default(),
+            held: Rc::default(),
+            released: Rc::default(),
+            fail_after: Rc::default(),
+            focus_kind: Rc::new(RefCell::new(FocusKind::Plain)),
+            focus_after_tab: Rc::default(),
+            tells_focus_kind: Rc::default(),
+            focus_asked: Rc::default(),
+            focus_moved: Rc::default(),
+            confirmed: false,
+            typed: None,
+        }
+    }
+}
+
+impl FakeInput {
+    /// The floor over a line, as the Windows backend applies it: before the
+    /// first key, then before each part of typed text after a Tab or line
+    /// break (`safety::segments`). Ok: all of it may go. Err: the events that
+    /// go out before the refusal (typed text cut where it stops), the
+    /// refusal, and the characters of the text sent before it.
+    fn floor(&self, events: &[PlannedEvent]) -> Result<(), (Vec<PlannedEvent>, String, usize)> {
+        if !crate::safety::enters_keys(events) {
+            return Ok(());
+        }
+        let first = *self.focus_kind.borrow();
+        crate::safety::secure_entry(first, self.confirmed).map_err(|e| (Vec::new(), e, 0))?;
+        let later = self.focus_after_tab.borrow().unwrap_or(first);
+        // A Tab or line break that went out moved the focus: from then on it is `later`.
+        let moved = || {
+            *self.focus_kind.borrow_mut() = later;
+            self.focus_after_tab.borrow_mut().take();
+        };
+        let mut sent = Vec::new();
+        let mut typed = 0;
+        for e in events {
+            if let PlannedEvent::Unicode { text } = e {
+                for (i, part) in crate::safety::segments(text).into_iter().enumerate() {
+                    if i > 0 {
+                        moved();
+                    }
+                    if i > 0
+                        && let Err(why) = crate::safety::secure_entry(later, self.confirmed)
+                    {
+                        let done: String = text.chars().take(typed).collect();
+                        sent.push(PlannedEvent::Unicode { text: done });
+                        return Err((sent, why, typed));
+                    }
+                    typed += part.chars().count();
+                }
+            }
+            sent.push(e.clone());
+        }
+        Ok(())
+    }
 }
 
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn confirm_secure_entry(&mut self, confirmed: bool) {
+        self.confirmed = confirmed;
+    }
+    fn tells_focus_kind(&self) -> bool {
+        *self.tells_focus_kind.borrow()
+    }
+    fn focus_kind(&mut self, mode: Mode, target: Option<TargetBinding>) -> FocusKind {
+        self.focus_asked.borrow_mut().push((mode, target));
+        *self.focus_kind.borrow()
+    }
+    fn take_typed(&mut self) -> Option<usize> {
+        self.typed.take()
+    }
+    fn focus_moved(&mut self) {
+        *self.focus_moved.borrow_mut() += 1;
     }
     fn post(
         &mut self,
@@ -126,6 +216,15 @@ impl Input for FakeInput {
             !mode.posts_nothing(),
             "dry-run and guide must never reach an input backend"
         );
+        self.typed = None;
+        if let Err((sent, why, typed)) = self.floor(events) {
+            for e in &sent {
+                self.posted.borrow_mut().push((mode, e.clone()));
+                self.held.borrow_mut().apply(e);
+            }
+            self.typed = Some(typed);
+            return Err(why);
+        }
         let cut = self.fail_after.borrow_mut().take();
         for e in events.iter().take(cut.unwrap_or(usize::MAX)) {
             self.posted.borrow_mut().push((mode, e.clone()));
@@ -288,6 +387,14 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// What the focus keys would reach is (`FakeInput::focus_kind`).
+    pub focus_kind: Rc<RefCell<FocusKind>>,
+    /// What it is after a Tab or line break in typed text (`FakeInput::focus_after_tab`).
+    pub focus_after_tab: Rc<RefCell<Option<FocusKind>>>,
+    /// The fake input offers `focus.kind` (`FakeInput::tells_focus_kind`).
+    pub tells_focus_kind: Rc<RefCell<bool>>,
+    pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
+    pub focus_moved: Rc<RefCell<u32>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub launcher: Rc<RefCell<LauncherState>>,
 }
@@ -318,6 +425,11 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        focus_kind: input.focus_kind.clone(),
+        focus_after_tab: input.focus_after_tab.clone(),
+        tells_focus_kind: input.tells_focus_kind.clone(),
+        focus_asked: input.focus_asked.clone(),
+        focus_moved: input.focus_moved.clone(),
         alive: probe.alive.clone(),
         launcher: launcher.state.clone(),
     };

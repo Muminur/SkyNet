@@ -36,6 +36,13 @@ impl TaskStore {
         t
     }
 
+    /// A task listed under other words from now on (its next update says so).
+    pub fn retitle(&mut self, id: i64, title: &str) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.title = title.into();
+        }
+    }
+
     fn touch(&mut self, id: i64) {
         self.touched += 1;
         self.order.retain(|(k, _)| *k != id);

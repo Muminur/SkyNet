@@ -20,6 +20,10 @@ use crate::keys::{self, Vk};
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+/// Never posted here (a modifier is refused, so Alt is): named so that
+/// [`crate::secure::enters`] can count them as typing all the same.
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSCHAR: u32 = 0x0106;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;

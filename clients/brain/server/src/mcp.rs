@@ -3,10 +3,15 @@
 //! line) or Streamable HTTP on 127.0.0.1 (stateless, POST /mcp, JSON
 //! replies) behind a bearer token from SKYNET_MCP_TOKEN.
 //!
-//! Each tool is one control request to the running brain (`control.rs`);
-//! with no brain, or no app connected to it, a local session answers
-//! (dry-run, and no screen frames: this brain does not capture the screen
-//! itself).
+//! Each tool is one control request to the running brain (`control.rs`):
+//! the one SKYNET_PORT names, else the one `control::discover` finds (the
+//! SkyNet app's brain first). With no brain, or no app connected to it, a
+//! local session answers (dry-run, and no screen frames: this brain does
+//! not capture the screen itself, so a task there stops with "no frames
+//! captured" after the first-frame wait). A brain that is there but does not
+//! answer (within a few seconds to prove itself, or the operation's ceiling
+//! after that) is an error to the caller, never a reason to run the call
+//! in a local session instead.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,22 +28,46 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05
 pub const MCP_PATH: &str = "/mcp";
 const MODES: [&str; 4] = ["dry-run", "background", "drive", "guide"];
 
+/// Which brain the tool calls go to.
+enum Target {
+    /// SKYNET_PORT: that brain's control file, as named.
+    Port(u16),
+    /// No SKYNET_PORT: the brain `control::discover` finds at each call
+    /// (the SkyNet app's first; the app may restart its brain).
+    Discover,
+    /// Only the local session (tests).
+    #[cfg(test)]
+    Local,
+}
+
 /// Forwards tool calls to the brain, else to a local session.
 pub struct Bridge {
     cfg: Config,
-    port: u16,
+    target: Target,
     local: Mutex<Option<Arc<Session>>>,
 }
 
 impl Bridge {
     pub fn new(cfg: Config) -> Bridge {
-        let port = std::env::var("SKYNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::DEFAULT_PORT);
-        Bridge { cfg, port, local: Mutex::new(None) }
+        let target = match std::env::var("SKYNET_PORT").ok().and_then(|p| p.trim().parse().ok()) {
+            Some(port) => Target::Port(port),
+            None => Target::Discover,
+        };
+        Bridge { cfg, target, local: Mutex::new(None) }
+    }
+
+    fn brain(&self, op: &str, args: &Map<String, Value>) -> Option<Value> {
+        match self.target {
+            Target::Port(port) => crate::control::request(&crate::control::endpoint_path(port), op, args),
+            // A brain that is there but silent is an error, never the local session.
+            Target::Discover => crate::control::ask(&crate::control::discover_brain(), op, args),
+            #[cfg(test)]
+            Target::Local => None,
+        }
     }
 
     pub fn call(&self, op: &str, args: Map<String, Value>) -> Result<Value, String> {
-        let path = crate::control::endpoint_path(self.port);
-        if let Some(Value::Object(mut r)) = crate::control::request(&path, op, &args) {
+        if let Some(Value::Object(mut r)) = self.brain(op, &args) {
             // An endpoint file from an older run answers "unauthorized": use the local session.
             if r.get("error").and_then(Value::as_str) != Some("unauthorized") {
                 if let Some(e) = r.remove("error") {
@@ -375,8 +404,8 @@ mod tests {
     use super::*;
 
     fn bridge() -> Bridge {
-        // A port no brain uses: every call goes to the local session.
-        Bridge { cfg: Config::default(), port: 1, local: Mutex::new(None) }
+        // No brain: every call goes to the local session.
+        Bridge { cfg: Config::default(), target: Target::Local, local: Mutex::new(None) }
     }
 
     #[test]
@@ -405,6 +434,31 @@ mod tests {
         assert!(missing["content"][0]["text"].as_str().unwrap().contains("missing argument lines"));
         assert_eq!(handle_text(&b, "{nope").unwrap()["error"]["code"], -32700);
         assert_eq!(handle(&b, &json!({"jsonrpc": "2.0", "id": 3, "method": "x"})).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn run_task_with_no_app_ends_with_a_message() {
+        // No brain, no app, no frame: the task must not stay active forever.
+        for args in [json!({"text": "summarize the settings window"}), json!({"text": "open notepad"}),
+                     json!({"text": "summarize the settings window", "mode": "dry-run"})] {
+            let b = bridge();
+            let started = call_tool(&b, "skynet_run_task", args.as_object().unwrap());
+            assert_eq!(started["isError"], false, "{started}");
+            let id = started["structuredContent"]["task_id"].as_i64().unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let mut status = Value::Null;
+            while std::time::Instant::now() < end {
+                status = call_tool(&b, "skynet_task_status", json!({"id": id}).as_object().unwrap())["structuredContent"].clone();
+                if status["state"] != "active" {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_ne!(status["state"], "active", "{status}");
+            // The reason, in the words of this computer's system (`planner::no_picture`).
+            let reason = if cfg!(windows) { "no app is connected" } else { "no frames captured" };
+            assert!(status["notes"].to_string().contains(reason), "a reason: {status}");
+        }
     }
 
     #[test]

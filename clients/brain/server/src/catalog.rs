@@ -2,7 +2,9 @@
 //! and Vercel AI Gateway, filtered to models that can drive the agent (they
 //! take images and call tools). A plain GET with no key, cookie, prompt or
 //! screen; cached in `<data dir>/catalog/<vendor>.json` for 24 hours, and the
-//! stale cache is used (with its date) when the network fails.
+//! stale cache is used (with its date) when the network fails. Servers on this
+//! computer (Ollama, LM Studio, vLLM, an OpenAI-compatible one) have no public
+//! catalog: `local` asks the running server itself.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -159,9 +161,198 @@ pub fn tested_ids(vendor: &str) -> Vec<String> {
 
 pub fn catalog_url(vendor: &str, cfg: &Config) -> Result<String, String> {
     if !CATALOG_VENDORS.contains(&vendor) {
-        return Err(format!("no public catalog for {vendor:?}; pick one of: {}", CATALOG_VENDORS.join(", ")));
+        return Err(format!(
+            "no model list for {vendor:?}; pick one of: {}, {}",
+            CATALOG_VENDORS.join(", "),
+            LOCAL_VENDORS.join(", ")
+        ));
     }
     Ok(format!("{}/models", cfg.base_url(vendor)?))
+}
+
+// ---------------------------------------------------------------- local servers
+
+/// Vendors that run on this computer (or at an address the user chose) and
+/// say themselves which models they serve: `models <vendor>` asks the server,
+/// there is no public catalog to read.
+pub const LOCAL_VENDORS: &[&str] = &["ollama", "lmstudio", "vllm", "openai-compatible"];
+
+/// The most a local server is given to answer.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn is_local(vendor: &str) -> bool {
+    LOCAL_VENDORS.contains(&vendor)
+}
+
+/// How a local server is called, and what to do when it is not running.
+fn server_words(vendor: &str) -> (&'static str, &'static str) {
+    match vendor {
+        "ollama" => ("Ollama", "Start it (ollama serve) and load a model, then run this again."),
+        "lmstudio" => ("LM Studio", "Start its server in LM Studio and load a model, then run this again."),
+        "vllm" => ("vLLM", "Start it (vllm serve <model>), then run this again."),
+        _ => (
+            "The OpenAI-compatible server",
+            "Start it, or check its address (SKYNET_OPENAI_COMPATIBLE_BASE_URL), then run this again.",
+        ),
+    }
+}
+
+/// "Ollama", "LM Studio", "vLLM" or "The OpenAI-compatible server".
+pub fn server_name(vendor: &str) -> &'static str {
+    server_words(vendor).0
+}
+
+/// A model a local server says it serves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Served {
+    pub id: String,
+    /// Parameters, quantization and size when the server says (Ollama does).
+    pub detail: String,
+}
+
+/// What a local server answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalList {
+    pub vendor: String,
+    /// Where the server is: its base URL, and for Ollama its root (no `/v1`).
+    pub address: String,
+    pub models: Vec<Served>,
+}
+
+/// Why there is no list to show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalError {
+    /// The configured address cannot be used (cleartext to another computer, credentials in it, none set).
+    Address(String),
+    /// Nothing answers there.
+    NotRunning { vendor: String, address: String },
+    /// Something answers, but not with a model list.
+    Unlike { address: String, what: String },
+}
+
+impl LocalError {
+    /// Whether a server is there at all (for programs reading `--json`).
+    pub fn running(&self) -> bool {
+        matches!(self, LocalError::Unlike { .. })
+    }
+
+    pub fn address(&self) -> &str {
+        match self {
+            LocalError::Address(_) => "",
+            LocalError::NotRunning { address, .. } | LocalError::Unlike { address, .. } => address,
+        }
+    }
+}
+
+impl std::fmt::Display for LocalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LocalError::Address(e) => f.write_str(e),
+            LocalError::NotRunning { vendor, address } => {
+                let (name, how) = server_words(vendor);
+                write!(f, "{name} is not running: nothing answers at {address}. {how}")
+            }
+            LocalError::Unlike { what, .. } => f.write_str(what),
+        }
+    }
+}
+
+/// `12345678` as `12 MB`; decimal units, as Ollama's own list gives them.
+fn human_bytes(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        n if n >= 1_000_000_000 => format!("{:.1} GB", n as f64 / 1e9),
+        n if n >= 1_000_000 => format!("{:.0} MB", n as f64 / 1e6),
+        n => format!("{:.0} KB", (n as f64 / 1e3).max(1.0)),
+    }
+}
+
+/// The models in an Ollama `/api/tags` answer, or None when it is not one.
+fn parse_ollama(body: &Value) -> Option<Vec<Served>> {
+    let rows = body.get("models")?.as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|m| {
+                let id = m.get("name").or_else(|| m.get("model"))?.as_str()?.to_string();
+                let d = m.get("details");
+                let text = |k: &str| d.and_then(|d| d.get(k)).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                let tuning = [text("parameter_size"), text("quantization_level")]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let size = human_bytes(m.get("size").and_then(Value::as_u64).unwrap_or(0));
+                let detail = [tuning, size].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+                Some(Served { id, detail })
+            })
+            .collect(),
+    )
+}
+
+/// The models in an OpenAI-style `/models` answer, or None when it is not one.
+fn parse_openai(body: &Value) -> Option<Vec<Served>> {
+    let rows = body.get("data")?.as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|m| m.get("id")?.as_str())
+            .map(|id| Served { id: id.to_string(), detail: String::new() })
+            .collect(),
+    )
+}
+
+/// Ask the local server of `vendor` which models it serves: Ollama at
+/// `/api/tags` (its own list, beside its OpenAI-compatible `/v1`), the others
+/// at `<base URL>/models`. The address is the configured base URL, held to the
+/// same rule as every call to it: plain http only to this computer.
+pub fn local(vendor: &str, cfg: &Config) -> Result<LocalList, LocalError> {
+    let base = cfg.base_url(vendor).map_err(LocalError::Address)?;
+    if base.is_empty() {
+        return Err(LocalError::Address(format!("no address is set for {vendor} (SKYNET_{}_BASE_URL)", vendor.to_ascii_uppercase().replace('-', "_"))));
+    }
+    let ollama = vendor == "ollama";
+    let (address, url) = if ollama {
+        let root = base.strip_suffix("/v1").unwrap_or(&base).to_string();
+        let url = format!("{root}/api/tags");
+        (root, url)
+    } else {
+        let url = format!("{base}/models");
+        (base, url)
+    };
+    let mut headers = vec![("accept", "application/json".to_string())];
+    if vendor == "openai-compatible"
+        && let Some(key) = cfg.api_key("openai-compatible")
+    {
+        headers.push(("authorization", format!("Bearer {key}")));
+    }
+    let resp = match http::get(&url, &headers, Some(LOCAL_TIMEOUT)) {
+        Ok(r) => r,
+        Err(e) if e.starts_with("no server answered") || e.starts_with("cannot resolve") => {
+            return Err(LocalError::NotRunning { vendor: vendor.into(), address });
+        }
+        Err(e) => {
+            let what = format!("The server at {address} could not be asked: {e}");
+            return Err(LocalError::Unlike { address, what });
+        }
+    };
+    let path = &url[address.len()..];
+    if resp.status != 200 {
+        let key = if vendor == "openai-compatible" && matches!(resp.status, 401 | 403) {
+            " It may want a key: set OPENAI_COMPATIBLE_API_KEY."
+        } else {
+            ""
+        };
+        let what = format!("The server at {address} answered HTTP {} to {path}, so there is no model list to show.{key}", resp.status);
+        return Err(LocalError::Unlike { address, what });
+    }
+    let body: Option<Value> = resp.bytes(MAX_BYTES).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let models = body.as_ref().and_then(|b| if ollama { parse_ollama(b) } else { parse_openai(b) });
+    match models {
+        Some(models) => Ok(LocalList { vendor: vendor.into(), address, models }),
+        None => {
+            let what = format!("The server at {address} did not answer with a model list at {path}.");
+            Err(LocalError::Unlike { address, what })
+        }
+    }
 }
 
 pub fn fetch(url: &str) -> Result<Value, String> {
@@ -326,5 +517,23 @@ mod tests {
         assert!(parse("vercel", &json!({})).is_err());
         assert_eq!(date(0.0), "1970-01-01 00:00 UTC");
         assert_eq!(date(1_797_513_600.0), "2026-12-17 13:20 UTC");
+    }
+
+    #[test]
+    fn a_local_servers_list_is_read_as_it_gives_it() {
+        assert_eq!(
+            [human_bytes(0), human_bytes(900), human_bytes(274_000_000), human_bytes(2_019_393_189)],
+            ["", "1 KB", "274 MB", "2.0 GB"]
+        );
+        let tags = json!({"models": [
+            {"name": "a:1", "size": 5_000_000_000u64, "details": {"parameter_size": "7B", "quantization_level": "Q4_0"}},
+            {"model": "b:2"}, {"size": 1}, "junk"]});
+        let served = |id: &str, detail: &str| Served { id: id.into(), detail: detail.into() };
+        assert_eq!(parse_ollama(&tags), Some(vec![served("a:1", "7B Q4_0, 5.0 GB"), served("b:2", "")]));
+        assert_eq!(parse_ollama(&json!({"data": []})), None, "not an Ollama list");
+        let v1 = json!({"object": "list", "data": [{"id": "m1"}, {"object": "model"}, {"id": "m2", "owned_by": "x"}]});
+        assert_eq!(parse_openai(&v1), Some(vec![served("m1", ""), served("m2", "")]));
+        assert_eq!(parse_openai(&json!({"models": []})), None, "not an OpenAI list");
+        assert!(is_local("ollama") && is_local("openai-compatible") && !is_local("openrouter") && !is_local("openai"));
     }
 }

@@ -16,11 +16,14 @@ validates against the schema; binary frames carry media with a 13-byte header
 - `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
   `x-client-errors` and `x-observed-via`: the enumerations clients share.
 - `x-draw`: drawing on screen (shapes, ink, the answer card): the lines, options,
-  limits and user controls. The macOS client implements it; Windows and Linux
-  are marked TODO there and do not send the `draw` capability yet.
+  limits and user controls. The macOS client implements it, and so does the
+  Windows app (`skynet.exe`: it sends the `draw` capability when its overlay
+  started, and `draw.event` `cleared` on one Esc). The Linux client and the
+  headless `skynet-windows` do not send `draw`.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
-on one side and not here fails the tests.
+on one side and not here fails the tests. The one field sent outside the
+schema is `owner_token` (see below).
 
 ## Who checks it
 
@@ -60,6 +63,85 @@ on one side and not here fails the tests.
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
+
+## Password fields
+
+A client that can tell whether the keyboard focus is a password field offers
+the `focus.kind` capability in `session.create`. Before the brain gates a line
+that types into the focus (Background and Drive only) it sends that client
+`ax.query` with `focus: true`, and the client answers `ax.result` with no
+elements and `focus`: `password`, `plain`, or `unknown` when it could not
+check. The brain waits 7 s; no answer, no `focus` or a value it does not know
+counts as `unknown`. A client without the capability is never asked.
+
+`password` and `unknown` make the brain ask the user in the confirm pill
+before any risk check, with confirmations off too (the reasons are `enters
+text into a password field` and `SkyNet could not check whether this is a
+password field`). The yes goes to the client as `secure_ok: true` on the
+`computer.commands` line, and only then. Without it a client never posts keys
+or text to a password field or to a focus it could not check: it refuses the
+line with a fixed `bad_command: secure text fields are never ...` sentence,
+and `observed.typed` on that result says how many characters of the line's
+text it had sent already (0 when none; the text is never echoed). The brain
+then asks and sends the line, or what is left of it, again with `secure_ok`.
+With `secure_ok` the client still checks: at a focus it knows is not a
+password field it refuses with `bad_command: not a password field: ...`. When
+the question had only been "could not check" and nothing was typed, the brain
+then runs the line through its gate again as an ordinary line. An element
+action (`type #N`, `press #N`) on an element that is a password field is
+refused whatever `secure_ok` says (`bad_command: secure text fields are never
+read or typed by element`) and is never confirmed. The sentences are fixed
+(`SECURE_FIELD_KEYS`, `SECURE_FIELD_UNCHECKED`, `SECURE_FIELD_ELEMENT` and
+`NOT_SECURE_FIELD` in `clients/protocol/src/lib.rs`), and for a line that
+types or presses keys a client's error is shown and kept only if it is such a
+fixed sentence or a known code, else as `bad_command` or `failed`
+(`safe_key_error`). The Windows app and `skynet-windows` implement this; the
+Linux client does not offer `focus.kind`.
+
+## Other optional fields
+
+All optional, so v1 stays v1:
+
+- `error.detail`: more for a client to act on. With the Demo model's refusal
+  (`code: dry_run_only`) it lists the providers whose key the brain has,
+  comma separated (`openai,gemini`), never a key; with no key at all it is
+  left out.
+- `live.state.code` and `live.state.detail`, with `error` when Live is
+  refused: a stable reason a client can match. `live_needs_consent` (this
+  company is not in the list of those the user agreed to that the app gives
+  the brain when it starts it, or speech stays on this computer and this
+  provider was not allowed; `detail` is the company, `gemini` or `openai`, or
+  the vendor's name for any other) or `missing_key` (`detail` is the
+  environment variable the key is read from).
+- `ax.query.focus`, `ax.result.focus`, `secure_ok` on a `computer.commands`
+  line and `typed` in a result's `observed`, as above.
+
+## The owner token (not in the schema)
+
+`session.create` may carry `owner_token`, but the schema does not define it:
+`SessionCreate` there has `additionalProperties: false`, so a `session.create`
+that carries it does not validate against `skynet-protocol.v1.json`, and it is
+not a field of the Rust `SessionCreate` type either. The Rust client core and
+the macOS app add it to the JSON, and the brain removes it before it decodes
+anything else of the event. The app that starts the brain gives it a fresh
+random token (32 characters or more, in `SKYNET_OWNER_TOKEN`, read once and
+removed from the environment) and presents the same token. A session that
+presents it, compared in constant time, is the owner: its `drive_consent:
+true` grants Drive (any other client gets Drive only when the brain's own
+config allows it), its `confirmations: false` turns confirmations off (any
+client may turn them on), and it may name any Live provider (any other client
+only one the config allows, or a local one).
+
+## The macOS client and these fields
+
+The macOS client (`app/Sources/SkyNetCore/Protocol.swift`) does not implement
+the optional fields above yet: it has no `secure_ok`, no `focus` on `ax.query`
+or `ax.result`, no `focus.kind` capability, no `detail` on an error and no
+`code` or `detail` on `live.state`. It does send `owner_token`. The brain asks
+a client without `focus.kind` no focus question, so the password-field check
+above does not apply to it. `tests/test_protocol_spec.py` requires every
+Swift field to be in the schema and every required schema field to be in
+Swift, but not every optional schema field, so these gaps pass it.
 
 ## Saved routines
 

@@ -191,9 +191,18 @@ fn table() -> Value {
         {"n": 2, "role": "AXButton", "title": "Go", "x": 220, "y": 10, "w": 40, "h": 30}]})
 }
 
+/// A brain whose planner is the scripted model with `script` (one reply per
+/// turn): unlike the Demo, it acts in Background.
+fn scripted_brain(script: &str) -> Brain {
+    let h = home();
+    let file = h.join("script.txt");
+    std::fs::write(&file, script).unwrap();
+    brain(&["--provider", "fake:scripted"], &[("SKYNET_FAKE_SCRIPT_FILE", file.display().to_string())], h)
+}
+
 #[test]
 fn a_saved_routine_replays_through_the_gate_and_hands_off_to_the_planner() {
-    let b = brain(&[], &[], home());
+    let b = scripted_brain("say \"Searching.\"\ndone \"searched\"\n");
     let mut raw = Raw::connect(&b);
     shop_session(&mut raw, "background", json!({}));
     raw.frame(Some(&table()));
@@ -213,8 +222,8 @@ fn a_saved_routine_replays_through_the_gate_and_hands_off_to_the_planner() {
     let end = raw.run(ended).expect("the routine ended");
     let lines = raw.lines();
     assert_eq!(&lines[..2], ["type #1 \"shoes\"", "press #2"], "{lines:?}");
-    // The `plan` step handed the rest to the planner (here the scripted demo).
-    assert!(lines.len() > 2, "{lines:?}");
+    // The `plan` step handed the rest to the planner (here a scripted one).
+    assert_eq!(&lines[2..], ["say \"Searching.\"", "done \"searched\""], "{lines:?}");
     assert_eq!(end["data"]["title"], "run shoes");
     // A name that is not saved is refused with routine_only.
     raw.send("input.text.append", json!({"text": "run boots", "routine_only": true}));
@@ -224,13 +233,12 @@ fn a_saved_routine_replays_through_the_gate_and_hands_off_to_the_planner() {
 
 #[test]
 fn a_second_acting_agent_is_refused() {
-    let h = home();
-    let lock = skynet_brain::acting::acquire_at(&h.join(".skynet").join("acting.lock")).unwrap();
-    let b = brain(&[], &[], h);
+    let b = scripted_brain("click 10 10\ndone \"clicked\"\n");
+    let lock = skynet_brain::acting::acquire_at(&b.home.join(".skynet").join("acting.lock")).unwrap();
     let mut raw = Raw::connect(&b);
     shop_session(&mut raw, "background", json!({}));
     raw.frame(Some(&table()));
-    raw.send("input.text.append", json!({"text": "show me a dry run"}));
+    raw.send("input.text.append", json!({"text": "click the button"}));
     let err = raw.run(|m| m["type"] == "error").expect("refused");
     assert_eq!(err["data"]["code"], "agent_acting");
     assert!(raw.run(ended).unwrap()["data"]["state"] == "stopped");
@@ -240,7 +248,7 @@ fn a_second_acting_agent_is_refused() {
     let mut raw = Raw::connect(&b);
     shop_session(&mut raw, "dry-run", json!({}));
     raw.frame(Some(&table()));
-    raw.send("input.text.append", json!({"text": "show me a dry run"}));
+    raw.send("input.text.append", json!({"text": "click the button"}));
     assert_eq!(raw.run(ended).unwrap()["data"]["state"], "done");
 }
 

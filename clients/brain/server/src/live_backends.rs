@@ -494,6 +494,9 @@ fn int(v: Option<&Value>) -> u64 {
 
 pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const GEMINI_AUDIO_RATE: u32 = 16_000;
+/// The Live voice the client plays (media kind 3): PCM16 mono at this rate,
+/// as Gemini Live sends it and as OpenAI Realtime is asked for it.
+pub const LIVE_VOICE_RATE: u32 = crate::session::TALK_RATE;
 pub const MAX_VIDEO_FPS: f64 = 1.0;
 pub const RESUMPTION_HANDLE_TTL_S: f64 = 2.0 * 60.0 * 60.0;
 pub const RECV_TIMEOUT_S: f64 = 60.0;
@@ -1073,8 +1076,12 @@ impl RealtimeBackend {
         base_url: &str,
         silence_ms: u32,
     ) -> Result<RealtimeBackend, String> {
-        let name = if vendor == RealtimeVendor::Qwen { "qwen" } else { "openai" };
-        let key = key.filter(|k| !k.is_empty()).ok_or(format!("no {name} API key"))?;
+        let missing = if vendor == RealtimeVendor::Qwen {
+            "no Qwen API key (set DASHSCOPE_API_KEY)"
+        } else {
+            "no OpenAI API key (set OPENAI_API_KEY)"
+        };
+        let key = key.filter(|k| !k.is_empty()).ok_or(missing)?;
         let default_model = if vendor == RealtimeVendor::Qwen { "qwen3.8-omni-flash-realtime" } else { "gpt-realtime-2.1" };
         Ok(RealtimeBackend {
             vendor,
@@ -1088,6 +1095,14 @@ impl RealtimeBackend {
             images: Mutex::new(Images { ids: VecDeque::new(), crops_since_full: 0, seq: 0, prefers_crops: true }),
             frames: AtomicU64::new(0),
         })
+    }
+
+    /// Speak replies (OpenAI only; the Qwen variant stays text, untested
+    /// against its live API): the session asks for audio out, PCM16 24 kHz,
+    /// the rate the client plays the Live voice at (`live.state` audio_rate).
+    pub fn speaking(mut self, speak: bool) -> RealtimeBackend {
+        self.speak = speak && self.vendor == RealtimeVendor::OpenAi;
+        self
     }
 
     fn audio_rate(&self) -> u32 {
@@ -1136,11 +1151,17 @@ impl RealtimeBackend {
         if let Some(t) = &self.transcribe {
             audio_in["transcription"] = json!({"model": t});
         }
+        // One output modality: "audio" comes with its transcript
+        // (response.output_audio_transcript.delta), "text" is text only.
+        let mut audio = json!({"input": audio_in});
+        if self.speak {
+            audio["output"] = json!({"format": {"type": "audio/pcm", "rate": LIVE_VOICE_RATE}});
+        }
         json!({"type": "session.update", "session": {
             "type": "realtime",
             "instructions": system,
             "output_modalities": if self.speak { json!(["audio"]) } else { json!(["text"]) },
-            "audio": {"input": audio_in},
+            "audio": audio,
             "tools": functions,
             "tool_choice": "auto",
         }})
@@ -1250,8 +1271,95 @@ impl LiveBackend for RealtimeBackend {
 
 pub const DEFAULT_LIVE: &str = "gemini-live:gemini-4-live";
 
+/// The company behind a Live vendor name, as `make_backend` reads it: each
+/// has its own consent to Live while speech stays on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCompany {
+    Gemini,
+    OpenAi,
+}
+
+impl LiveCompany {
+    /// `gemini-live` and `gemini` are Gemini; `openai-realtime`, `realtime`
+    /// and `openai` are OpenAI; anything else has no consent of its own.
+    pub fn of(vendor: &str) -> Option<LiveCompany> {
+        match vendor.trim().to_ascii_lowercase().as_str() {
+            "gemini-live" | "gemini" => Some(LiveCompany::Gemini),
+            "openai-realtime" | "realtime" | "openai" => Some(LiveCompany::OpenAi),
+            _ => None,
+        }
+    }
+
+    /// The short name clients match (`live.state` detail).
+    pub fn id(self) -> &'static str {
+        match self {
+            LiveCompany::Gemini => "gemini",
+            LiveCompany::OpenAi => "openai",
+        }
+    }
+
+    /// What the user sees it called (Settings > Voice).
+    pub fn label(self) -> &'static str {
+        match self {
+            LiveCompany::Gemini => "Gemini Live",
+            LiveCompany::OpenAi => "OpenAI Realtime",
+        }
+    }
+
+    /// The variable that carries the consent.
+    pub fn consent_env(self) -> &'static str {
+        match self {
+            LiveCompany::Gemini => "SKYNET_ALLOW_GEMINI_LIVE",
+            LiveCompany::OpenAi => "SKYNET_ALLOW_OPENAI_LIVE",
+        }
+    }
+
+    /// This company's own consent; the other's never counts.
+    pub fn allowed(self, cfg: &Config) -> bool {
+        match self {
+            LiveCompany::Gemini => cfg.allow_gemini_live,
+            LiveCompany::OpenAi => cfg.allow_openai_live,
+        }
+    }
+
+    /// Why Live does not start while speech stays on this computer.
+    pub fn needs_consent(self) -> String {
+        let l = self.label();
+        format!("Local speech blocks {l} until you allow it: Settings > Voice > Allow {l} with local push-to-talk.")
+    }
+
+    /// Why Live does not start when the app says the user has not agreed
+    /// to this company (SKYNET_LIVE_AGREED).
+    pub fn needs_agreement(self) -> String {
+        let l = self.label();
+        format!("{l} needs your agreement first: start Live in SkyNet and answer its question about {l}.")
+    }
+}
+
+/// Why a Live vendor that cannot be agreed to in the app does not start
+/// when the app lists the agreed companies (SKYNET_LIVE_AGREED).
+pub fn no_agreement_for(vendor: &str) -> String {
+    format!("This Live provider ({vendor}) cannot be agreed to in SkyNet: only Gemini Live and OpenAI Realtime can.")
+}
+
+/// Why a Live vendor with no consent of its own does not start while
+/// speech stays on this computer.
+pub fn no_consent_for(vendor: &str) -> String {
+    format!(
+        "Local speech blocks this Live provider ({vendor}): only Gemini Live and OpenAI Realtime can be allowed \
+         with local push-to-talk, in Settings > Voice."
+    )
+}
+
 /// `make_backend`: the vendor names Live mode knows.
 pub fn make_backend(spec: &str, cfg: &Config, silence_ms: u32) -> Result<Arc<dyn LiveBackend>, String> {
+    make_backend_speaking(spec, cfg, silence_ms, false)
+}
+
+/// `make_backend` with Speak replies: a backend that can answer in text or
+/// voice is asked for voice when `speak` (Gemini Live always answers in
+/// voice; the agent plays it only when `speak`).
+pub fn make_backend_speaking(spec: &str, cfg: &Config, silence_ms: u32, speak: bool) -> Result<Arc<dyn LiveBackend>, String> {
     let spec = if spec.trim().is_empty() { DEFAULT_LIVE } else { spec };
     let (vendor, model) = crate::config::split_spec(spec);
     let base = |v: &str, default: &str| -> Result<String, String> {
@@ -1262,13 +1370,16 @@ pub fn make_backend(spec: &str, cfg: &Config, silence_ms: u32) -> Result<Arc<dyn
         "gemini-live" | "gemini" => {
             Arc::new(GeminiBackend::new(&model, cfg.api_key("gemini"), &base("gemini", GEMINI_BASE_URL)?, silence_ms)?)
         }
-        "openai-realtime" | "realtime" | "openai" => Arc::new(RealtimeBackend::new(
-            RealtimeVendor::OpenAi,
-            &model,
-            cfg.api_key("openai"),
-            &base("openai", "https://api.openai.com/v1")?,
-            silence_ms,
-        )?),
+        "openai-realtime" | "realtime" | "openai" => Arc::new(
+            RealtimeBackend::new(
+                RealtimeVendor::OpenAi,
+                &model,
+                cfg.api_key("openai"),
+                &base("openai", "https://api.openai.com/v1")?,
+                silence_ms,
+            )?
+            .speaking(speak),
+        ),
         "qwen" | "qwen-omni" | "dashscope" => Arc::new(RealtimeBackend::new(
             RealtimeVendor::Qwen,
             &model,

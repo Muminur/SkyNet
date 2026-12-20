@@ -6,7 +6,20 @@ The SkyNet brain in Rust: a loopback-only WebSocket server at
 decision backends, instant commands, memory, app notes and routines (B3),
 voice (B4), Live mode (B5), and the MCP server and command line (B6). The
 default planner is the scripted `fake:demo` (as in
-`clients/scripts/fake_brain.py`), so it runs with no key and no network.
+`clients/scripts/fake_brain.py`), so it runs with no key and no network. The
+Demo only shows a plan: outside Dry-run the brain refuses with the error code
+`dry_run_only` ("The Demo model only shows a plan. Pick a model in Settings to
+act."; its `detail` names the providers that have a key, such as
+`openai,gemini`), for an instant command, a picked task, an Insert, an MCP
+`skynet_act`, and every line the planner would send to a client (the one
+place a line goes out: `planner.rs`, `execute`). A Live `act` of the offline
+try-out (`fake:fixture`) is refused the same way while the session's model
+is the Demo (`live_act`: the tool's answer is `denied: The Demo model only
+shows a plan. Pick a model in Settings to act.`, not an error event). The
+one thing that is not a Demo line is a saved routine's recorded steps, which
+need a client that sends the `routines` capability; neither the Windows app
+nor the shared Rust client has any routine code, so for the Windows app the
+Demo never acts outside Dry-run.
 
 ```
 cargo run --manifest-path clients/Cargo.toml -p skynet-brain            # ws://127.0.0.1:8765/v1/session
@@ -21,7 +34,12 @@ characters) in `SKYNET_OWNER_TOKEN`: it is read once and removed from the
 environment, and a session that presents it as `owner_token` in
 session.create may turn confirmations off, grant Drive and pick any Live
 provider; every other client can only make settings stricter than the
-config (`drive_allowed`, `allowed_providers`).
+config (`drive_allowed`, `allowed_providers`). `owner_token` is not a field
+of the schema (see `protocol/README.md`): the brain takes it out of the
+data before anything else reads it. The app also sets
+`SKYNET_APP_BRAIN=1` (read once and removed too), which marks the brain's
+control file `app: true` so that `skynet-brain mcp` finds the app's own
+brain first (see below).
 
 `--host` must be loopback (127.0.0.1, ::1 or localhost); anything else is
 refused. `--port 0 --print-port` prints `PORT <n>` and exits when stdin
@@ -46,8 +64,15 @@ catalog cache, default `~/.skynet`), `SKYNET_APP_NOTES`, `SKYNET_FAKE_UNRELIABLE
 (a seed: the fake planner's chunks repeated and reordered), `SKYNET_STT`
 (speech to text, default `openai:gpt-4o-mini-transcribe`), `SKYNET_STT_EARLY`,
 `SKYNET_PARTIAL_EVERY_S`, `SKYNET_LIVE_PROVIDER` (default
-`gemini-live:gemini-4-live`), `SKYNET_GROUNDER` (Live's pixel grounder,
-default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only),
+`gemini-live:gemini-4-live`), `SKYNET_ALLOW_GEMINI_LIVE` and
+`SKYNET_ALLOW_OPENAI_LIVE` (1, true, yes or on: with speech to text on this
+computer, that company's Live may still hear and see; each covers its own
+company only), `SKYNET_LIVE_AGREED` (the Live companies the person agreed
+to: comma-separated `gemini`, `openai`; see Live mode below),
+`SKYNET_GROUNDER` (Live's pixel grounder,
+default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
+vendor is not in the Rust brain yet, so by default Live resolves by
+accessibility only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
@@ -59,7 +84,9 @@ Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
 `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
 `OPENAI_COMPATIBLE_API_KEY`,
-`DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev).
+`DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev). A Gemini key may
+start with `AIza` or with the newer `AQ.`; both shapes are scrubbed from
+error text and logs (`redact.rs`).
 `SKYNET_FAKE_SCRIPT_FILE` scripts `fake:` (one reply per turn, separated by
 a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
@@ -103,35 +130,106 @@ Windows text-to-speech: Parakeet v3, the default on-device model, 2.6 s
 once loaded (10.6 s with the first load); Whisper small 14 s, word for word.
 Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
 model and WAV of your choice. Parity with onnx-asr is not checked (it is
-not installed here). The app should load the model in the background when
-on-device voice is on (Windows app Phase 3).
+not installed here).
+
+A model is loaded on demand: by the first transcription that needs it, when
+the selected speech to text is that model, and never before. The brain's
+startup, `speech-model status`, `doctor` and the app's Settings only look at
+the files (at startup the brain prints a note when the selected model cannot
+run: not downloaded, or no runtime); an online speech service never loads
+one. Once loaded it stays loaded for the life of the process, so the first
+push to talk after the brain starts is the slow one (27.7 s, in an earlier
+measurement on a 4-core laptop with no preload; not measured again on this
+build), the next ones are much faster (0.87 s for a short spoken request in
+that measurement, `docs/windows-verification.md`; a longer clip takes
+longer, as above), and a brain set to an online service, or never used by
+voice, holds no model in memory. How much memory a loaded model takes was
+not measured. `tests/speech_on_demand.rs` checks the
+on-demand rule.
 
 ### MCP and the command line
 
 ```
+skynet-brain --version                    # prints "skynet-brain <version>" (-V); --help or <command> --help prints the usage (-h)
 skynet-brain mcp                          # stdio
 SKYNET_MCP_TOKEN=<32+ chars> skynet-brain mcp --http 127.0.0.1:8766   # POST /mcp, Bearer token
+skynet-brain models openrouter|vercel [--refresh] [--all] [--json]    # a public model catalog
+skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]   # what a local server serves
+skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 skynet-brain doctor [--ping] [--ping-spec SPEC]...
 skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]
 skynet-brain replay [RUN.jsonl | runs/]
 skynet-brain bench [--provider SPEC] [--provider-n N]
-skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH]
+skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH]   # needs the developer client skynet-windows.exe
 ```
 
-A serving brain writes `~/.skynet/control-<port>.json` (a loopback port
-and a random token) and answers one JSON line per request for the app
-session connected to it (`control.rs`). `skynet-brain mcp` is its client
-and offers `skynet_observe`, `skynet_run_task`, `skynet_task_status`,
-`skynet_tasks`, `skynet_act`, `skynet_point`, `skynet_decide`,
-`skynet_stop` and `skynet_set_mode` with Python's semantics (a caller's
-provider or decider only within the config, `egress.rs`). With no brain or
-no app, a local session answers in dry-run without screen frames (this
-brain does not capture). HTTP is stateless Streamable HTTP on 127.0.0.1
-only; every request needs exactly `Authorization: Bearer <token>`, and
-`SKYNET_PORT` names the brain's port (8765).
+A serving brain writes `~/.skynet/control-<port>.json` (a loopback port, a
+random token, the brain's process id and start time, its WebSocket port, and
+`app: true` when the SkyNet app started it) and answers one JSON line per
+request for the app session connected to it (`control.rs`). `skynet-brain
+mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
+`skynet_task_status`, `skynet_tasks`, `skynet_act`, `skynet_point`,
+`skynet_decide`, `skynet_stop` and `skynet_set_mode` with Python's semantics
+(a caller's provider or decider only within the config, `egress.rs`).
+
+Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
+Without it (the `claude mcp add` setup in the repository README) it
+discovers the running brain: of the control files in `~/.skynet`, those
+owned by this user (or by the Administrators group, when the caller's token
+holds that group too, as an elevated brain's file is) whose process is alive
+and whose port proves it holds the file's token (a `hello` challenge; the
+token is sent only after that). The app's brain wins, then the newest. A
+file owned by Administrators, found by a caller that is not elevated, is not
+contacted at all: that caller cannot tell whose brain it is. So that setup
+reaches the SkyNet app you have open, through the same gate and the same
+confirm pill.
+
+- A brain that is there but does not answer is an error to the caller, never
+  a reason to run a local session instead: one that does not prove itself
+  within 3 s ("the brain at 127.0.0.1:<port> did not answer within 3 s
+  (stuck, or busy); nothing was sent to it"), or does not answer a call
+  within its limit (30 s for observe, tasks, task_status and set_mode; 120 s
+  run_task; 180 s stop; 300 s decide; 60 s plus 240 s a line for act, at
+  most an hour: "the brain did not answer <op> within <n> s; it may still be
+  running it").
+- The brain that discovery ranks first (the app's, then the newest) is the
+  one the call is made to. If it does not answer, or it runs as administrator
+  while the caller does not, that is the error, and the call does not go to
+  another brain in its place: "the SkyNet brain at 127.0.0.1:<port> runs as
+  administrator and this program does not, so it cannot check that the brain
+  is yours; nothing was sent to it. Run both as administrator, or neither".
+  A silent or elevated brain that ranks no higher than one that proved itself
+  is passed over for it (`control.rs`, `decide`). With `SKYNET_PORT` set, the
+  same error is given when the control file for that port is the
+  Administrators group's and the process it names is still running (and the
+  caller is not elevated): nothing is sent to it, and no local session
+  answers in its place. A file for that port that is someone else's, or that
+  names a process that has ended, is still passed over, and a local session
+  answers (next bullet).
+- With no brain at all, or a brain with no app session connected, a local
+  session answers in dry-run without screen frames (this brain does not
+  capture). A task there ends with "no screen picture arrived: no app is
+  connected, or the app could not capture the screen. Open SkyNet and try
+  again.", and `skynet_observe` fails with "no screen frame". When two app
+  sessions are connected to one brain, the call is refused ("connect only
+  one app for MCP control").
+- HTTP is stateless Streamable HTTP on 127.0.0.1 only; every request needs
+  exactly `Authorization: Bearer <token>`. `SKYNET_PORT` names the brain's
+  port (8765).
+
+`models ollama|lmstudio|vllm|openai-compatible` asks the local server which
+models it serves: Ollama at `/api/tags`, the others at `<base URL>/models`
+(5 s timeout), at the address from `SKYNET_<VENDOR>_BASE_URL` or the config.
+Plain http is accepted only for this computer (`SKYNET_ALLOW_CLEARTEXT_BASE_URL=1`
+allows another host), and a Bearer key is sent only to `openai-compatible`
+(`OPENAI_COMPATIBLE_API_KEY`). Exit 0: it listed (even no models); 1: nothing
+answers there, or it is not that kind of server; 2: the address cannot be
+used. `--json` prints `{"vendor", "running", "url", "models": [...]}`.
 
 `doctor` checks keys (names only), local model servers, the brain's port,
-voice and Live; `--ping` sends a tiny request per keyed vendor. `replay`
+voice and Live (for the selected Live provider: its key, and with speech on
+this computer whether that company's own switch is on); `--ping` sends a
+tiny request per keyed vendor. `replay`
 reads a JSONL run log: this brain writes one per app session with
 `--runs-dir DIR` (or `log_sessions = true` and `runs_dir`, also
 `SKYNET_LOG_SESSIONS`, `SKYNET_RUNS_DIR`): task_start, turn, turn_done,
@@ -154,21 +252,137 @@ sees frames (at most its fps while the user talks or a tool runs, one per
 `act` (command lines; `@"target"` and find refs become coordinates, a raw
 coordinate is refused unless it lies within 16 px of something `find`
 returned), `find` (AX tree via `ax.query`, then a choice question to the
-decider, then the grounder), `check` (a yes/no to the decider on a frame
-taken after the last action), `say`, `draw` and `task`
-(delegate/add/status/stop). A batch holds the one acting turn and goes
-through the gate, the mode and the acting lock like an Insert; a stop
-cancels every running tool. A call the provider delivers again after a
-reconnect is answered from memory, never run twice.
+decider, then the grounder if there is one, see `SKYNET_GROUNDER`), `check`
+(a yes/no to the decider on a frame taken after the last action), `say`,
+`draw` and `task` (delegate/add/status/stop). A batch holds the one acting
+turn and goes through the gate, the mode and the acting lock like an
+Insert; a stop cancels every running tool. A call the provider delivers
+again after a reconnect is answered from memory, never run twice.
 
 Backends: `gemini-live:` (setup, tool calls, session resumption across
 `goAway` and drops), `openai-realtime:` (server VAD, `input_image` items,
 the two newest kept), `qwen:` (experimental, never run against the live
 API, as in Python) and `fake:fixture` (energy VAD and the FixtureApp
-script: search for Jev, then open the second result). A client may pick
+script: search for Jev, then open the second result). The try-out's script is
+a scripted planner, so its lines act only where one may: in Dry-run and
+Guide, or in Background bound to one app (`scripted_ok`), and never outside
+Dry-run while the session's model is the Demo (`live_act`: `denied: The Demo
+model only shows a plan. Pick a model in Settings to act.`). Anywhere else
+the answer is `denied: The Demo model is scripted and runs in dry-run only.
+Switch to Dry-run, or pick a real model for Background or Drive.` The
+SkyNet app starts the try-out in Dry-run only. A client may pick
 only the configured `live_provider`, one in `allowed_providers` or a local
-one (`safety/egress.py`); Live stays off while voice stays on this
-computer (`stt = whisper-local` or an on-device model).
+one (`safety/egress.py`).
+
+Live sends the microphone and the screen to a company (Google for Gemini
+Live, OpenAI for OpenAI Realtime), so two checks come before any connection,
+both in `live.start`:
+
+- Agreement. When `SKYNET_LIVE_AGREED` is set (the SkyNet app sets it from
+  what the person answered when it asked), only the companies listed in it
+  can start, whoever asks, the app that started the brain too, and whatever
+  the speech setting. Unset, Live starts as before. `fake` (the offline
+  try-out) needs no agreement. An empty list means none.
+- Local speech. While speech to text stays on this computer
+  (`stt = whisper-local` or an on-device model), each company also needs its
+  own switch: `SKYNET_ALLOW_GEMINI_LIVE` or `SKYNET_ALLOW_OPENAI_LIVE`
+  (1, true, yes or on). One company's switch never counts for the other, and
+  it counts only for the Live provider this brain was started with.
+
+A refusal is a `live.state` with `on: false`, `error` (the sentence below),
+`code: "live_needs_consent"` and `detail: "gemini"` or `"openai"` (the
+company). Without agreement: "<Gemini Live or OpenAI Realtime> needs your
+agreement first: start Live in SkyNet and answer its question about <the
+same name>." With local speech and no switch: "Local speech blocks <name>
+until you allow it: Settings > Voice > Allow <name> with local
+push-to-talk." A Live provider that is neither company gets a sentence of
+its own ("cannot be agreed to in SkyNet" / "Local speech blocks this Live
+provider"). With no key the refusal is `code: "missing_key"`. The brain never
+picks another company's Live when the chosen one fails, and `doctor` prints
+the selected provider, where its key was found, and (with speech on this
+computer) whether that company's switch is on. A Gemini subscription cannot
+be signed in: Live needs an API key.
+
+### Password fields
+
+The brain cannot see the screen's fields itself, so for keys it asks the
+client. In Background and Drive, before a line that sends keys or text to the
+keyboard focus (`type "..."`, `press KEYS`, `hold KEY`; not a click, and not
+`type #N`, which acts on its own element: the client refuses it for a
+password field, and it is never confirmed), the brain asks a client that
+offers the `focus.kind` capability what the focus is (`ax.query` with
+`focus: true`; the answer is `password`, `plain` or `unknown`; no answer
+within 7 s, or an answer that names no kind, counts as `unknown`). A client
+without the capability is not asked, and this check does not apply to it (the
+macOS client in `app/` and the Linux client do not offer `focus.kind`; the
+Windows app and `skynet-windows` do, through the Windows input backend).
+
+- `password`: the line asks first, "this enters text into a password field".
+- `unknown`: the line asks first, "SkyNet could not check whether this is a
+  password field".
+
+Both ask in the confirm pill (60 s, no answer is no) before any risk call or
+model sees the line, and neither confirmations off, the fast path nor a low
+risk score changes that. The yes is passed to the client with the line
+(`secure_ok`); without it the client posts no key into a password field or
+an unchecked focus, and with it the client still refuses to type into a
+focus it finds is a plain field (`NOT_SECURE_FIELD`). When that happens
+after a yes to "could not check" and nothing was typed, the line is no
+password entry, and neither its text was shown nor its risk checked: the
+brain runs it through the gate again, once, as an ordinary line (the risk
+check, and a question that shows the text if it asks) and sends it, without
+`secure_ok`, only if the gate allows it; a No there is a deny. That pass
+judges the line as the first one did: with the text typed since the last
+Return, and the keys held, as they were before the line first ran (so a
+Return is judged on the whole typed line; `assess_plain`). After a yes
+to "enters text into a password field" the refusal stands, and so it does
+when some characters were typed already: the planner is told the focus is
+no password field any more. When a client refuses part way through a line (the focus changed to a
+password field after a Tab), it reports how many characters were typed
+(`observed.typed`), and the brain asks once and sends only the rest. An
+element that is a password field is never typed into by its number: the
+client refuses it, the brain never asks to confirm it, the planner is told
+to click the field and write `type "..."` without `#N`, and the person is
+asked then.
+
+What is shown and kept. A line that enters keys (`type`, `type #N`, `press`,
+`hold`) is shown and logged masked, as seven dots (`PASSWORD_MASK`), until
+the client reports that it went into a field that is not a password field;
+in Dry-run it stays masked, because no field was checked (the typed text and
+the character keys: named keys and shortcuts stay as written, and so do the
+person's request and the model's sentences). `type #N` is asked about masked
+too, in the confirm pill and in the risk question (`type #N "•••••••"` and
+the element's description): its element may be a password field by now,
+which only the client tells when it acts. A line that entered, or was
+confirmed for, a password field stays masked, and the text typed there
+(three characters or more) is scrubbed from everything shown, logged or told
+to the model afterwards (`shown`, `shown_ran`, `mark_secure`, `learn_secret`
+and `scrub` in `planner.rs`). A line confirmed only for "could not check"
+stays masked too (`mark_unsure`); once the client typed it, its text (three
+characters or more) is scrubbed for the rest of that task (its title, notes,
+what the model says and the outcome kept of it), as nothing could tell it is
+not a password. It is shown as written again, and nothing is learned, if
+the client finds an ordinary field (`unmark_unsure`); if the line sent
+again there is then refused for a password field, it is a password entry
+after all (`mark_secure`), and if it is refused because the focus cannot
+be checked, it is masked again as "could not check" (`mark_unsure`). A
+client's refusal of a key line keeps only its fixed words
+(`safe_key_error`).
+
+This is only as good as the client's answer. The Windows client says
+`unknown` for a window with a password field whose focus it cannot read, or
+when UI Automation fails or times out, and so the brain asks; an app that
+exposes no accessibility tree can look like "no password field" when there
+is one (see `clients/windows/README.md`). Tests: `src/gate.rs` (the
+reasons), `tests/secure_field.rs` (over the wire against a scripted client:
+the refusal, the pill on every path that runs lines, yes sends the line again
+with `secure_ok`, the text kept nowhere, a "could not check" line that turns
+out to be at a plain field going through the gate again, a `type #N` pill
+that never shows the text, and a Dry-run that keeps typed lines masked),
+`tests/client_pair.rs` (this brain
+against the real Rust client, with fake input), and the Windows client's
+`tests/e2e_background.rs`, which has not run in its final form on a real
+desktop (see `docs/windows-verification.md`).
 
 ## Layout
 
@@ -267,10 +481,31 @@ All offline; every URL is http://127.0.0.1.
   against the protocol types.
 - B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
   scripted app: observe, act, run_task, task_status, decide, set_mode,
-  stop, an egress refusal; HTTP auth; doctor; run's refusals) and unit
+  stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
+  control file with the wrong token refused; a brain that does not answer
+  reported as an error; stale control files swept; HTTP auth; doctor; run's
+  refusals) and unit
   tests for the JSON-RPC handling, replay, notes and the timing table; a session's run log replayed (`tests/protocol.rs`).
 - `tests/owner_token.rs`: only the owner token turns confirmations off
   and grants Drive; it never shows in debug output.
+- `tests/secure_field.rs` and `tests/client_pair.rs`: keys into a password
+  field, over the wire with a scripted client and with the real Rust client
+  (see Password fields above).
+- `tests/speech_on_demand.rs`: the on-device speech model is loaded by the
+  first transcription that needs it, once, never at startup, for status or
+  doctor, or for an online service (a counting stand-in replaces the ONNX
+  runtime, so it needs no model files).
+- `tests/demo_never_acts.rs` and `tests/demo_keys.rs`: the Demo model shows a
+  plan and never acts outside Dry-run (instant commands, picked tasks, MCP
+  calls, the planner's lines, the offline Live try-out's script), the refusal
+  says why, and its `detail` names the providers that have a key and never a
+  key.
+- `tests/cli_basics.rs`: `--version` and `--help`, `doctor` (the voice the
+  app saved, the Live lines), `run` without a client, and `models` for a
+  server on this computer (a loopback mock or a port nothing listens on).
+- `tests/notes_lock.rs`: the lock file of the per-app notes: one writer at a
+  time, none left behind. `tests/version_info.rs`: `skynet-brain.exe` carries
+  a version resource.
 - `tests/pointer.rs` (`test_pointer.py`): a fake dexter-server on ws://:
   the masked capture and view, steps to lines, dry-run stopping after the
   first press, a denied line, the press limit, the guard box, an
@@ -351,7 +586,10 @@ All offline; every URL is http://127.0.0.1.
   mask is what keeps Private mode private.
 - Live: frames go whole (no changed-region crops for OpenAI Realtime) and
   the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
-  models install and check but do not transcribe yet (no ONNX runtime).
+  models install and check on every build, and transcribe in a build with
+  the `onnx` feature (MSVC toolchain), which is how the installers' brain is
+  built (`clients/scripts/build-msi.ps1`); a build without it reports
+  NO_RUNTIME. The model loads on the first transcription, not at startup.
 - Config: no HTTP proxy support; TOML dates and arrays of tables are
   refused; Python-only settings (capture) are read and ignored. Defaults are `fake:demo` and the `fake` decider.
 - Gate: the fast path (`press #N` / `type #N` of one plain line on an
