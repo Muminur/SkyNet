@@ -118,9 +118,10 @@ pub fn render_rgba(scene: &Scene, now: f64, x: i32, y: i32, w: i32, h: i32) -> R
             ..Default::default()
         };
         let mut info = info;
-        SelectObject(layer.dc, layer.old);
-        let lines = windows::Win32::Graphics::Gdi::GetDIBits(layer.dc, layer.bitmap, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
-        layer.old = SelectObject(layer.dc, layer.bitmap.into());
+        let canvas = &mut layer.canvas;
+        SelectObject(canvas.dc, canvas.old);
+        let lines = windows::Win32::Graphics::Gdi::GetDIBits(canvas.dc, canvas.bitmap, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        canvas.old = SelectObject(canvas.dc, canvas.bitmap.into());
         if lines == 0 {
             return Err("no pixels".into());
         }
@@ -132,13 +133,59 @@ pub fn render_rgba(scene: &Scene, now: f64, x: i32, y: i32, w: i32, h: i32) -> R
     }
 }
 
-/// A layered window with its own bitmap and Direct2D target.
-struct Layer {
+/// A window and what it is painted from, released when dropped, half made too.
+#[derive(Default)]
+struct Canvas {
     hwnd: HWND,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: releasing what `Layer::new` made; what it did not is null.
+        unsafe {
+            if !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap.into());
+            }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+            }
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// A Direct2D target that draws into `dc`, whose bitmap is `w` x `h`.
+fn target_for(factory: &ID2D1Factory, dc: HDC, w: i32, h: i32) -> WinResult<ID2D1DCRenderTarget> {
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    // SAFETY: a valid factory, DC and rectangle.
+    unsafe {
+        let rt = factory.CreateDCRenderTarget(&props)?;
+        rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+        Ok(rt)
+    }
+}
+
+/// A layered window with its own bitmap and Direct2D target.
+struct Layer {
+    /// Dropped before the canvas it draws into.
     rt: ID2D1DCRenderTarget,
+    canvas: Canvas,
+    factory: ID2D1Factory,
     w: i32,
     h: i32,
     x: i32,
@@ -148,7 +195,8 @@ struct Layer {
 
 impl Layer {
     fn new(factory: &ID2D1Factory, x: i32, y: i32, w: i32, h: i32) -> WinResult<Layer> {
-        // SAFETY: creating our own window, DC and bitmap; all released in Drop.
+        // SAFETY: creating our own window, DC and bitmap; all released when
+        // the canvas is dropped, on an error here too.
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = w!("SkyNetOverlay");
@@ -168,8 +216,9 @@ impl Layer {
                 Some(instance.into()),
                 None,
             )?;
+            let mut canvas = Canvas { hwnd, ..Default::default() };
             let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
+            canvas.dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -184,31 +233,38 @@ impl Layer {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let old = SelectObject(dc, bitmap.into());
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let rt = factory.CreateDCRenderTarget(&props)?;
-            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
-            Ok(Layer { hwnd, dc, bitmap, old, rt, w, h, x, y, shown: false })
+            canvas.bitmap = CreateDIBSection(Some(canvas.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            canvas.old = SelectObject(canvas.dc, canvas.bitmap.into());
+            let rt = target_for(factory, canvas.dc, w, h)?;
+            Ok(Layer { rt, canvas, factory: factory.clone(), w, h, x, y, shown: false })
         }
     }
 
-    /// Paint with `f`, then put the bitmap on screen at (x, y).
-    fn paint(&mut self, x: i32, y: i32, f: impl FnOnce(&ID2D1RenderTarget)) {
+    /// Paint with `f`, then put the bitmap on screen at (x, y). After a GPU
+    /// reset Direct2D draws nothing with the old target (EndDraw says so): a
+    /// new one is made and `f` painted again. False when that failed too: the
+    /// screen keeps what it shows, and the caller tries again.
+    fn paint(&mut self, x: i32, y: i32, f: impl Fn(&ID2D1RenderTarget)) -> bool {
+        let draw = |rt: &ID2D1RenderTarget| {
+            // SAFETY: drawing with a target bound to our own DC.
+            unsafe {
+                rt.BeginDraw();
+                rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                f(rt);
+                rt.EndDraw(None, None).is_ok()
+            }
+        };
+        if !draw(&self.rt) {
+            match target_for(&self.factory, self.canvas.dc, self.w, self.h) {
+                Ok(rt) => self.rt = rt,
+                Err(_) => return false,
+            }
+            if !draw(&self.rt) {
+                return false;
+            }
+        }
         // SAFETY: our own DC and window.
         unsafe {
-            let rt: &ID2D1RenderTarget = &self.rt;
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            f(rt);
-            let _ = rt.EndDraw(None, None);
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -219,44 +275,33 @@ impl Layer {
             let size = SIZE { cx: self.w, cy: self.h };
             let src = POINT { x: 0, y: 0 };
             let _ = UpdateLayeredWindow(
-                self.hwnd,
+                self.canvas.hwnd,
                 None,
                 Some(&pos),
                 Some(&size),
-                Some(self.dc),
+                Some(self.canvas.dc),
                 Some(&src),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             );
             if !self.shown {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(self.canvas.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
             }
             self.x = x;
             self.y = y;
         }
+        true
     }
 
     fn hide(&mut self) {
         if self.shown {
             // SAFETY: our own window.
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.canvas.hwnd, SW_HIDE);
             }
             self.shown = false;
-        }
-    }
-}
-
-impl Drop for Layer {
-    fn drop(&mut self) {
-        // SAFETY: releasing what `new` made.
-        unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-            let _ = DestroyWindow(self.hwnd);
         }
     }
 }
@@ -371,17 +416,17 @@ impl Painter {
                 || scene.items.iter().any(|p| matches!(p.drawing.shape, Shape::Pen { .. }) && now - p.born < 10.0);
             if dirty || animating {
                 scene.prune(now);
-                self.paint_drawings(&scene, now);
-                dirty = false;
+                dirty = !self.paint_drawings(&scene, now);
             }
             self.paint_buddy(companion, &mut flight, clock());
         }
     }
 
-    fn paint_drawings(&mut self, scene: &Scene, now: f64) {
+    /// Whether the screen shows `scene` now ([`Layer::paint`]).
+    fn paint_drawings(&mut self, scene: &Scene, now: f64) -> bool {
         if scene.items.is_empty() {
             self.drawings.hide();
-            return;
+            return true;
         }
         // A monitor came, went or moved: the layer follows the virtual
         // desktop, so drawings on any monitor (negative origins too) show.
@@ -398,7 +443,7 @@ impl Painter {
             for p in &scene.items {
                 draw_one(rt, factory, dwrite, text, bold, round, p, now, ox, oy);
             }
-        });
+        })
     }
 
     fn paint_buddy(&mut self, companion: Companion, flight: &mut Flight, now: f64) {
