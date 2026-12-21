@@ -188,7 +188,7 @@ fn doctor_suggests_the_on_device_model_the_installer_brings() {
         assert!(fix.contains("OPENAI_API_KEY"), "{fix}");
         assert!(fix.contains("skynet-brain speech-model install parakeet:v3"), "{fix}");
         assert!(fix.contains("SKYNET_STT=parakeet:v3"), "{fix}");
-        assert!(fix.contains("On this computer (Parakeet)"), "the app's own name for it: {fix}");
+        assert!(fix.contains("On this PC (Parakeet)"), "the app's own name for it: {fix}");
         assert!(!fix.contains("whisper-local") && !fix.contains("Whisper server"), "{fix}");
     }
     // Someone who chose a Whisper server of their own and has none running is offered the model too.
