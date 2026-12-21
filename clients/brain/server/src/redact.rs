@@ -60,8 +60,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            // None past the end or inside a character ("%aé"): not an escape.
+            && let Some(Ok(v)) = s.get(i + 1..i + 3).map(|h| u8::from_str_radix(h, 16))
         {
             out.push(v);
             i += 3;
@@ -457,6 +457,14 @@ mod tests {
             Some(skynet_lines::Parsed::Command(c)) => c,
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn percent_escapes_beside_letters_of_more_than_one_byte() {
+        assert_eq!(percent_decode("p%40ss"), "p@ss");
+        assert_eq!(percent_decode("p%aé"), "p%aé", "no escape, and no panic");
+        assert_eq!(percent_decode("p%é%4"), "p%é%4");
+        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]

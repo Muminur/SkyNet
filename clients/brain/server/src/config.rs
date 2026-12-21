@@ -111,6 +111,9 @@ pub struct Config {
     pub grounder: String,
     /// End-of-speech silence before the Live model answers.
     pub live_silence_ms: u32,
+    /// Live turns itself off after this long with nobody talking and nothing
+    /// done (SKYNET_LIVE_IDLE_S); 0: never.
+    pub live_idle_s: f64,
     /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
     pub allowed_providers: Vec<String>,
     pub allowed_deciders: Vec<String>,
@@ -175,6 +178,7 @@ impl Default for Config {
             live_agreed: None,
             grounder: "gemini-computer-use:gemini-3.5-flash-lite".into(),
             live_silence_ms: 300,
+            live_idle_s: 600.0,
             allowed_providers: vec![],
             allowed_deciders: vec![],
             pointer: String::new(),
@@ -360,6 +364,9 @@ impl Config {
         }
         if let Some(v) = int("SKYNET_LIVE_SILENCE_MS")? {
             c.live_silence_ms = v.clamp(0, 60_000) as u32;
+        }
+        if let Some(v) = num("SKYNET_LIVE_IDLE_S")? {
+            c.live_idle_s = v.max(0.0);
         }
         // Lists from the environment: comma-separated, like Python's _coerce.
         let list = |raw: String| raw.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();

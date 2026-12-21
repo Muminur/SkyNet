@@ -1949,7 +1949,13 @@ impl Brain {
             planned: self.table.clone(),
             decider,
         };
-        std::thread::Builder::new().name("skynet-replan".into()).spawn(move || job.run()).ok()
+        std::thread::Builder::new()
+            .name("skynet-replan".into())
+            .spawn(move || {
+                let _scope = crate::cancel::scope(job.cancel.clone());
+                job.run()
+            })
+            .ok()
     }
 
     /// One planner turn: (#commands, stopped early).
@@ -2084,6 +2090,7 @@ impl Brain {
         if let Some(r) = &self.replan {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = false;
         }
+        self.check()?; // a stop is no model error
         result?;
         if n == 0 {
             self.feedback
@@ -2915,6 +2922,9 @@ pub fn plan_task(
     let Ok(mut result) = outcome else {
         return; // stopped: Session::stop marks the task and says Paused
     };
+    if cancel.load(Ordering::SeqCst) {
+        return; // the same: what ended it early was the stop
+    }
     // What is kept of the task (its notes, the history, the message that ends it) is as the
     // model and the person said it, except text it typed into a password field.
     result.summary = b.scrub(&result.summary);
@@ -3030,12 +3040,13 @@ pub fn run_instant(
                 return Ok(());
             }
         };
-        if let Err(e) = b.raw(&lines) {
+        let ran = b.raw(&lines);
+        b.check()?;
+        if let Err(e) = ran {
             fail(&format!("Task failed: {e}"));
             s.error("task", &format!("Task failed: {e}"));
             return Ok(());
         }
-        b.check()?;
         let failed: Vec<&Outcome> = b
             .outcomes
             .iter()

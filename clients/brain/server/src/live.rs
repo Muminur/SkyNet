@@ -35,6 +35,10 @@ use crate::provider::Image;
 use crate::session::Session;
 
 pub const RAW_TOLERANCE_PX: i64 = 16;
+/// `live.state` when the provider closed Live, before the provider's reason.
+const CLOSED: &str = "live session closed";
+/// How long `close` waits for Live's threads.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Outcome words that mean a line did not run.
 const ACT_FAIL: &[&str] = &["denied", "error", "skipped", "busy", "refused"];
 use crate::session::BUSY;
@@ -150,6 +154,10 @@ struct Inner {
     last_voice_t: f64,
     last_tool_t: f64,
     last_act_t: Option<f64>,
+    /// When somebody last talked or the model last did something.
+    last_used_t: f64,
+    /// The provider's last error: why Live ended, when it did.
+    last_error: Option<String>,
     refs: Vec<(String, Found)>,
     runs: HashMap<u64, ToolRun>,
     next_run: u64,
@@ -177,6 +185,9 @@ pub struct LiveAgent {
     inner: Mutex<Inner>,
     act_lock: Mutex<()>,
     closed: AtomicBool,
+    /// The session has told the client that Live is on (`told_on`): only
+    /// then may an end of it be told.
+    on: AtomicBool,
     /// Set by close: the pumps end.
     stop: Arc<AtomicBool>,
     audio_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
@@ -197,6 +208,7 @@ impl LiveAgent {
             inner: Mutex::new(Inner { last_voice_t: -1e9, last_tool_t: -1e9, ..Inner::default() }),
             act_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
+            on: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             audio_tx: Mutex::new(None),
             loops: Mutex::new(vec![]),
@@ -211,7 +223,12 @@ impl LiveAgent {
 
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         self.backend.connect(live_prompt(), &tools())?;
-        self.inner().metrics.started_t = self.s.now();
+        {
+            let now = self.s.now();
+            let mut inner = self.inner();
+            inner.metrics.started_t = now;
+            inner.last_used_t = now;
+        }
         let (tx, rx) = sync_channel::<Vec<u8>>(500);
         *lock(&self.audio_tx) = Some(tx);
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
@@ -228,22 +245,28 @@ impl LiveAgent {
         Ok(())
     }
 
-    /// Stop everything: the tools, the pumps, the backend. Never joins the
-    /// calling thread (a disconnect ends the session from the event loop).
+    /// The session told the client that Live is on.
+    pub fn told_on(&self) {
+        self.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop everything: the tools, the pumps, the backend. The microphone and
+    /// the screen stop first. Never joins the calling thread (a disconnect
+    /// ends the session from the event loop), and never waits long for one
+    /// that does not end (`CLOSE_WAIT`).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
-        for h in self.cancel_tools() {
-            let _ = h.join();
-        }
-        lock(&self.audio_tx).take();
-        self.s.notify();
-        let me = std::thread::current().id();
-        let loops: Vec<JoinHandle<()>> = lock(&self.loops).drain(..).collect();
         self.backend.close();
-        for h in loops {
+        lock(&self.audio_tx).take();
+        let mut threads = self.cancel_tools();
+        self.s.notify();
+        threads.extend(lock(&self.loops).drain(..));
+        let me = std::thread::current().id();
+        let end = Instant::now() + CLOSE_WAIT;
+        for h in threads {
             if h.thread().id() != me {
-                let _ = h.join();
+                crate::cancel::join_within(h, end.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -357,16 +380,51 @@ impl LiveAgent {
 
     fn events_loop(self: Arc<Self>) {
         while !self.stop.load(Ordering::SeqCst) {
-            let Some(ev) = self.backend.next_event(Duration::from_millis(100)) else { continue };
+            let Some(ev) = self.backend.next_event(Duration::from_millis(100)) else {
+                if let Some(why) = self.idle_too_long() {
+                    return self.end(&why);
+                }
+                continue;
+            };
             let closed = ev == LiveEvent::Closed;
             self.on_event(ev);
             if closed {
-                if self.s.live_is(&self) {
-                    self.s.live_stop(true, true);
-                }
-                return;
+                let why = self.inner().last_error.clone();
+                return self.end(&why.map_or(CLOSED.into(), |e| cut(&format!("{CLOSED}: {e}"), 300)));
             }
         }
+    }
+
+    /// Live ends by itself, with the reason. A provider can close it before
+    /// the session has even told the client that it is on: that comes first.
+    fn end(self: &Arc<Self>, why: &str) {
+        while !self.on.load(Ordering::SeqCst) {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.s.live_ended(self, why);
+    }
+
+    /// Nobody has talked to Live for `Config::live_idle_s`, and nothing runs:
+    /// why it turns off (a forgotten Live streams a room and a screen).
+    fn idle_too_long(&self) -> Option<String> {
+        let limit = self.s.cfg.live_idle_s;
+        if limit <= 0.0 || self.s.now() - self.inner().last_used_t < limit {
+            return None;
+        }
+        if self.s.lock().job_running() || !self.inner().runs.is_empty() {
+            self.used(); // the wait starts over when the task ends
+            return None;
+        }
+        let time = if limit < 90.0 { format!("{limit:.0} seconds") } else { format!("{:.0} minutes", limit / 60.0) };
+        Some(format!("nobody talked to it for {time}, so it turned itself off. Your microphone and screen are no longer shared."))
+    }
+
+    fn used(&self) {
+        let now = self.s.now();
+        self.inner().last_used_t = now;
     }
 
     fn trace(&self, v: Value) {
@@ -376,6 +434,9 @@ impl LiveAgent {
     fn on_event(self: &Arc<Self>, ev: LiveEvent) {
         let s = &self.s;
         let t = (s.now() * 1000.0).round() / 1000.0;
+        if !matches!(ev, LiveEvent::Usage(_) | LiveEvent::Error(_) | LiveEvent::Closed | LiveEvent::ToolCancel(_)) {
+            self.used();
+        }
         match ev {
             LiveEvent::ToolCall { call_id, name, args } => {
                 let mut inner = self.inner();
@@ -402,7 +463,10 @@ impl LiveAgent {
                 // Registered before it starts, so a stop always sees it.
                 let spawned = std::thread::Builder::new()
                     .name("skynet-live-tool".into())
-                    .spawn(move || me.tool(id, &cid, &nm, args, c2));
+                    .spawn(move || {
+                        let _scope = crate::cancel::scope(c2.clone());
+                        me.tool(id, &cid, &nm, args, c2)
+                    });
                 if let Ok(h) = spawned {
                     let thread = h.thread().id();
                     inner.runs.insert(id, ToolRun { call_id, cancel, thread, handle: Some(h) });
@@ -470,7 +534,11 @@ impl LiveAgent {
                 }
             }
             LiveEvent::Usage(u) => self.inner().metrics.usage.add(&u),
-            LiveEvent::Error(e) => self.inner().metrics.errors.push(cut(&e, 200)),
+            LiveEvent::Error(e) => {
+                let mut inner = self.inner();
+                inner.metrics.errors.push(cut(&e, 200));
+                inner.last_error = Some(e);
+            }
             LiveEvent::Closed => {}
         }
     }
