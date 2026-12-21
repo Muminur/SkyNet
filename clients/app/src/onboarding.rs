@@ -607,6 +607,19 @@ impl Flow {
         saved.and(login)
     }
 
+    /// What closing setup now means, asked before it closes.
+    pub fn leave_note(&self, s: &Settings) -> &'static str {
+        if disclosure::needed(s.disclosure) {
+            "Nothing has been shared. SkyNet quits, and setup comes back next time."
+        } else if s.onboarding < VERSION {
+            "SkyNet starts with what you chose so far. Setup comes back next time."
+        } else if self.trial.state != TrialState::Idle {
+            "Your choices are saved, and setup is finished." // Try it saved them
+        } else {
+            "Your settings stay as they were."
+        }
+    }
+
     /// Esc or the close box, after the user confirmed.
     pub fn leave(&mut self, s: &Settings) -> Leave {
         self.key.clear();
@@ -735,6 +748,24 @@ mod tests {
         assert_eq!(f.step, Step::Finish, "the last step ends only through finish");
         assert_eq!(Step::ALL.iter().map(|s| s.primary()).collect::<Vec<_>>()[..2], ["Get started", "I understand"]);
         assert_eq!(Step::Finish.primary(), "Done", "Try it is its own button on the last step");
+    }
+
+    /// Try it finishes setup: leaving after it must not say that setup
+    /// comes back, nor that nothing changed.
+    #[test]
+    fn leaving_says_what_happens_next() {
+        let (mut s, keys) = (Settings::default(), MemoryStore::default());
+        let mut f = Flow::new(&s);
+        assert!(f.leave_note(&s).contains("quits"));
+        s.disclosure = disclosure::VERSION;
+        assert!(f.leave_note(&s).contains("comes back"));
+        f.use_demo();
+        let path = temp("leave-note");
+        f.finish(&mut s, &path, &keys, &FakeRun::default(), Path::new(EXE)).unwrap();
+        assert!(f.trial.start(&s, &keys));
+        assert!(!f.leave_note(&s).contains("comes back") && f.leave_note(&s).contains("saved"));
+        assert_eq!(Flow::new(&s).leave_note(&s), "Your settings stay as they were.", "run again, nothing done yet");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
