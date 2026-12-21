@@ -427,6 +427,51 @@ pub fn require_on_target(
     Ok(())
 }
 
+/// The refusal of keys while one of SkyNet's own windows is in front, and of
+/// a press on one. `off_target_window` is the code the brain knows.
+pub const OWN_WINDOW_IN_FRONT: &str = "off_target_window: SkyNet's own window is in front";
+pub const OWN_WINDOW_THERE: &str = "off_target_window: SkyNet's own window covers that point";
+
+/// Drive mode never acts on SkyNet itself (its popover, Settings, the
+/// confirm pill): no key goes out while one of its windows is in front
+/// (`own_front`), and no button is pressed, held or scrolled over one
+/// (`own_at`), unless the line first clicks another window, which brings that
+/// one forward. Checked for the whole batch before anything is sent.
+/// Letting go, and moving with no button down, are always allowed. `cursor`
+/// is where the pointer is now, `held` whether a button is down already.
+pub fn refuse_own_windows(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    held: bool,
+    own_at: &dyn Fn(f64, f64) -> bool,
+    own_front: bool,
+) -> Result<(), String> {
+    let (mut at, mut held, mut front) = (cursor, held, own_front);
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                if held && own_at(*x, *y) {
+                    return Err(OWN_WINDOW_THERE.into());
+                }
+            }
+            PlannedEvent::MouseDown { .. } => {
+                if own_at(at.0, at.1) {
+                    return Err(OWN_WINDOW_THERE.into());
+                }
+                (held, front) = (true, false);
+            }
+            PlannedEvent::MouseUp { .. } => held = false,
+            PlannedEvent::Scroll { .. } if own_at(at.0, at.1) => return Err(OWN_WINDOW_THERE.into()),
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if front => {
+                return Err(OWN_WINDOW_IN_FRONT.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -1381,6 +1426,31 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn drive_never_acts_on_skynets_own_windows() {
+        let own = |x: f64, _y: f64| x >= 500.0; // the popover covers x >= 500
+        let button = Button::Left;
+        let (down, up) = (PlannedEvent::MouseDown { button }, PlannedEvent::MouseUp { button });
+        let to = |x| PlannedEvent::MouseMove { x, y: 10.0 };
+        let text = PlannedEvent::Unicode { text: "hi".into() };
+        let key = PlannedEvent::KeyDown { key: "return".into() };
+        let check = |events: &[PlannedEvent], held, front| refuse_own_windows(events, (900.0, 0.0), held, &own, front);
+        for e in [&text, &key] {
+            assert_eq!(check(std::slice::from_ref(e), false, true), Err(OWN_WINDOW_IN_FRONT.into()));
+            assert!(check(std::slice::from_ref(e), false, false).is_ok());
+        }
+        assert_eq!(check(&[to(800.0), down.clone(), up.clone()], false, false), Err(OWN_WINDOW_THERE.into()));
+        assert_eq!(check(std::slice::from_ref(&down), false, false), Err(OWN_WINDOW_THERE.into()), "where the pointer already is");
+        assert_eq!(check(&[PlannedEvent::Scroll { dx: 0, dy: 3 }], false, false), Err(OWN_WINDOW_THERE.into()));
+        // A click elsewhere is fine, and brings its window forward for the keys after it.
+        assert!(check(&[to(100.0), down.clone(), up.clone(), text], false, true).is_ok());
+        // A drag dropped on SkyNet, in one line or with a button held before.
+        assert!(check(&[to(100.0), down, to(800.0), up.clone()], false, false).is_err());
+        assert!(check(&[to(800.0)], true, false).is_err());
+        assert!(check(&[to(800.0)], false, false).is_ok(), "only moving");
+        assert!(check(&[up, PlannedEvent::KeyUp { key: "shift".into() }], true, true).is_ok(), "letting go");
     }
 
     #[test]

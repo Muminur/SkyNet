@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{front, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::secure;
@@ -896,33 +896,36 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
-        if let Some(target) = target {
+        let mut cursor = POINT::default();
+        // SAFETY: plain reads; results are checked before use.
+        let (cursor, in_front) = unsafe {
+            let _ = GetCursorPos(&mut cursor);
+            ((cursor.x as f64, cursor.y as f64), GetForegroundWindow())
+        };
+        // SAFETY: a plain query; the window is checked by the callers.
+        let window_there = |x: f64, y: f64| unsafe {
+            WindowFromPoint(POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            })
+        };
+        match target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
-            let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
-            };
-            let on_target = |x: f64, y: f64| {
-                // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
-                    },
-                    target,
-                )
-            };
-            keys::require_on_target(
+            Some(target) => keys::require_on_target(
                 events,
-                (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                owned_by(front, target),
-            )?;
+                cursor,
+                &|x, y| owned_by(window_there(x, y), target),
+                owned_by(in_front, target),
+            )?,
+            // Full screen: any window but SkyNet's own.
+            None => keys::refuse_own_windows(
+                events,
+                cursor,
+                self.held.release_events().iter().any(|e| matches!(e, PlannedEvent::MouseUp { .. })),
+                &|x, y| front::is_own(window_there(x, y)),
+                front::is_own(in_front),
+            )?,
         }
         if safety::enters_keys(events)
             && let Err(e) = safety::secure_entry(drive_focus_kind(SEARCH_DEADLINE), self.secure_ok)
@@ -942,9 +945,13 @@ impl WinInput {
         let modifiers =
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
-        let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
-        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let front_now = || unsafe { GetForegroundWindow() }.0 as isize;
+        let on_target = |w: isize| {
+            let w = HWND(w as *mut _);
+            target.map_or_else(|| !front::is_own(w), |t| owned_by(w, t))
+        };
+        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front_now, &on_target);
+        let stop = self.stop.clone();
         // Typed text is checked again before each part after a Tab or line
         // break: it may have moved the system's focus to a password field.
         let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
@@ -959,6 +966,9 @@ impl WinInput {
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
+                if stop.raised() {
+                    return Err(safety::STOPPED_BY_USER.into());
+                }
                 watch.check(held)
             },
             &mut |before, _| {

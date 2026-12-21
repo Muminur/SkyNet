@@ -288,6 +288,35 @@ pub fn window_to_restore(
         .map(|w| w.hwnd)
 }
 
+/// Windows' own surfaces: the taskbar, the tray's overflow, Start, the
+/// desktop. Never "the window the person worked in".
+const SHELL_CLASSES: [&str; 8] = [
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "XamlExplorerHostIslandWindow",
+    CORE_WINDOW_CLASS,
+    "Progman",
+    "WorkerW",
+];
+
+pub fn is_shell(class: &str) -> bool {
+    SHELL_CLASSES.contains(&class)
+}
+
+/// The window that gets the front back when one of this process's own
+/// windows (the popover, the confirm pill) has it: the last window of
+/// another program that had it (`last`), while it is still there, else the
+/// topmost ordinary window of another program. `raws` is topmost first.
+pub fn front_again(raws: &[RawWindow], own_pid: u32, last: Option<isize>) -> Option<isize> {
+    let ordinary = |w: &&RawWindow| {
+        w.pid != own_pid && w.on_screen() && !w.iconic && !w.tool && !is_shell(&w.class)
+    };
+    let mut there = raws.iter().filter(ordinary);
+    last.and_then(|h| there.clone().find(|w| w.hwnd == h)).or_else(|| there.next()).map(|w| w.hwnd)
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
 /// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
@@ -353,6 +382,24 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_front_goes_back_to_the_window_the_person_worked_in() {
+        let class = |h, pid, c: &str| RawWindow { class: c.into(), ..raw(h, pid, [0, 0, 100, 100]) };
+        let (ours, tray) = (class(1, 7, "Window Class"), class(2, 20, "Shell_TrayWnd"));
+        let mut floating = raw(3, 21, [0, 0, 100, 100]);
+        floating.tool = true;
+        let mut minimized = raw(4, 22, [0, 0, 100, 100]);
+        minimized.iconic = true;
+        let (player, editor) = (raw(5, 23, [0, 0, 100, 100]), raw(6, 24, [0, 0, 100, 100]));
+        let all = [ours.clone(), tray.clone(), floating, minimized, player, editor, class(9, 20, "Progman")];
+        assert_eq!(front_again(&all, 7, Some(6)), Some(6), "the last one, even under another");
+        assert_eq!(front_again(&all, 7, None), Some(5), "unknown: the topmost ordinary one");
+        assert_eq!(front_again(&all, 7, Some(4)), Some(5), "it was minimized since");
+        assert_eq!(front_again(&all, 7, Some(1)), Some(5), "never one of ours");
+        assert_eq!(front_again(&all, 7, Some(2)), Some(5), "nor the taskbar (the tray icon was clicked)");
+        assert_eq!(front_again(&[ours, tray], 7, None), None);
     }
 
     #[test]
