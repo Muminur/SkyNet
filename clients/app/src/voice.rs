@@ -140,6 +140,68 @@ impl Drop for Listening {
     }
 }
 
+/// The waits before each try to open a microphone again.
+const REOPEN: [Duration; 4] =
+    [Duration::ZERO, Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+/// A microphone that worked this long was a good one: the tries start over.
+const GOOD: Duration = Duration::from_secs(10);
+
+/// Live's microphone: one that goes away (unplugged, disabled) is opened
+/// again (`open` falls back to the default one), and when none opens `lost`
+/// is told once, so Live never stays on without hearing anybody.
+pub struct Steady<S, O, L> {
+    source: Option<S>,
+    open: O,
+    lost: Option<L>,
+    since: Instant,
+    tries: usize,
+    last_error: String,
+}
+
+impl<S, O, L> Steady<S, O, L> {
+    pub fn new(source: S, open: O, lost: L) -> Self {
+        Steady { source: Some(source), open, lost: Some(lost), since: Instant::now(), tries: 0, last_error: String::new() }
+    }
+}
+
+impl<S, O, L> Chunks for Steady<S, O, L>
+where
+    S: Chunks,
+    O: FnMut() -> Result<S, String> + Send + 'static,
+    L: FnOnce(String) + Send + 'static,
+{
+    fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+        if let Some(s) = &mut self.source {
+            let r = s.recv(wait);
+            if r != Err(RecvTimeoutError::Disconnected) {
+                return r;
+            }
+            if self.since.elapsed() >= GOOD {
+                self.tries = 0;
+            }
+            (self.source, self.since) = (None, Instant::now());
+        }
+        let Some(pause) = REOPEN.get(self.tries) else {
+            if let Some(lost) = self.lost.take() {
+                lost(std::mem::take(&mut self.last_error));
+            }
+            return Err(RecvTimeoutError::Disconnected);
+        };
+        if self.since.elapsed() < *pause {
+            std::thread::sleep(wait);
+            return Err(RecvTimeoutError::Timeout);
+        }
+        self.tries += 1;
+        match (self.open)() {
+            Ok(s) => self.source = Some(s),
+            Err(e) => self.last_error = e,
+        }
+        self.since = Instant::now();
+        // One look at a time: a Live turned off meanwhile ends between two.
+        Err(RecvTimeoutError::Timeout)
+    }
+}
+
 /// The microphone picker: "System default" first, then each microphone
 /// plugged in (`(id, name)`), and a saved one that is not plugged in kept
 /// as "Not connected (system default)" so the choice is not lost. Returns
@@ -325,6 +387,43 @@ mod tests {
         mic.send(vec![7, 0]).unwrap();
         assert!(l.finish());
         assert_eq!(drain(&cmds), ["audio 7"], "even a short one; Live has no end of request");
+    }
+
+    #[test]
+    fn live_goes_on_with_the_next_microphone() {
+        let (mic, first) = channel();
+        let (mic2, second) = channel();
+        let (out, cmds) = channel();
+        let (lost, told) = channel();
+        let mut next = Some(second);
+        let open = move || next.take().ok_or("Microphone unavailable: none".to_string());
+        let l = Listening::start(Steady::new(first, open, move |e| lost.send(e).unwrap()), out, false).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        drop(mic); // unplugged
+        mic2.send(vec![2, 0]).unwrap(); // the default one
+        for want in [1, 2] {
+            match cmds.recv_timeout(Duration::from_secs(5)) {
+                Ok(Cmd::Audio(pcm)) => assert_eq!(pcm[0], want),
+                _ => panic!("chunk {want} never came"),
+            }
+        }
+        assert!(told.try_recv().is_err(), "nothing was lost");
+        drop(mic2); // and now there is none
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)).unwrap(), "Microphone unavailable: none");
+        l.cancel();
+    }
+
+    #[test]
+    fn a_live_turned_off_hears_of_no_lost_microphone() {
+        let (mic, first) = channel::<Vec<u8>>();
+        let (out, _cmds) = channel();
+        let (lost, told) = channel();
+        let open = || Err::<Receiver<Vec<u8>>, _>("none".to_string());
+        let l = Listening::start(Steady::new(first, open, move |e| lost.send(e).unwrap()), out, false).unwrap();
+        drop(mic);
+        std::thread::sleep(100 * MS);
+        l.cancel();
+        assert_eq!(told.recv_timeout(Duration::from_secs(6)), Err(RecvTimeoutError::Disconnected));
     }
 
     #[test]

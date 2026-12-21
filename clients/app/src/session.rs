@@ -804,6 +804,11 @@ pub fn run<T: Transport>(
         while let Some((kind, data)) = c.events.pop_front() {
             match kind.as_str() {
                 "live.state" => {
+                    // On at the brain though nobody wants it any more (an
+                    // earlier start's refusal turned it off here): off.
+                    if data["on"] == true && !live.on() {
+                        let _ = c.live_stop();
+                    }
                     // A refusal with a code says what to do (`live::refused`).
                     let said = data["error"].as_str().map(|e| crate::live::refused(data["code"].as_str(), data["detail"].as_str(), e));
                     let (error, fix) = said.map_or((None, None), |(t, f)| (Some(t), f));
@@ -2106,6 +2111,25 @@ mod tests {
         session.join().unwrap();
         assert!(got.contains(&"input.text.append".to_string()), "{got:?}");
         assert!(!got.iter().any(|k| k == "AudioIn"), "it never becomes a push to talk: {got:?}");
+    }
+
+    /// Off and on again quickly while the first start is refused: the
+    /// refusal turns Live off here, so the second start must not stay on.
+    #[test]
+    fn a_live_nobody_wants_any_more_is_stopped() {
+        let (tx, seen, mut brain, session) = connected();
+        for on in [true, false, true] {
+            tx.send(Cmd::Live { on, speak: false }).unwrap();
+        }
+        for kind in ["live.start", "live.stop", "live.start"] {
+            recv(&mut brain, kind);
+        }
+        live_state(&mut brain, json!({"on": false, "error": "refused"}));
+        live_state(&mut brain, json!({"on": true, "provider": "fake-live"}));
+        recv(&mut brain, "live.stop");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        assert_eq!(lives(&seen), [Event::Live { on: false, error: Some("refused".into()) }]);
     }
 
     #[test]
