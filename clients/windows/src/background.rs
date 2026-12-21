@@ -58,6 +58,18 @@ pub enum Msg {
     Sleep { ms: u64 },
 }
 
+/// A message that finishes what the one before it began (a key coming up,
+/// the second half of a character): it goes out even when the person stops
+/// the line, so no key stays down in the target. (`release_all` lets go of a
+/// held button.)
+pub fn completes(m: &Msg) -> bool {
+    match *m {
+        Msg::Key { msg, .. } => msg == WM_KEYUP,
+        Msg::Char { unit } => (0xDC00..0xE000).contains(&unit),
+        _ => false,
+    }
+}
+
 /// Down, up and double-click messages and the wParam bit of a button.
 fn button_msgs(b: Button) -> (u32, u32, u32, usize) {
     match b {
@@ -374,6 +386,17 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_line_leaves_no_key_down_and_no_half_character() {
+        let events = [
+            PlannedEvent::KeyDown { key: "return".into() },
+            PlannedEvent::KeyUp { key: "return".into() },
+            PlannedEvent::Unicode { text: "a😀".into() },
+        ];
+        let done: Vec<bool> = messages(&events).unwrap().iter().map(completes).collect();
+        assert_eq!(done, [false, true, false, false, true], "return down, up, a, and the two halves");
+    }
 
     fn mouse(msg: u32, x: f64, y: f64, wparam: usize) -> Msg {
         Msg::Mouse { msg, x, y, wparam }

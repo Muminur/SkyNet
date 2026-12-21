@@ -1724,7 +1724,7 @@ fn a_background_session_with_the_real_brain_types_and_presses_by_coordinates() {
     cfg.confirm = skynet_client_core::safety::ConfirmPolicy::Ask;
     let mut c = Client::new(cfg, t, b);
     let masked = format!("type \"{}\"", skynet_client_core::protocol::PASSWORD_MASK);
-    c.set_confirmer(Box::new(move |r| {
+    c.set_confirmer(Box::new(move |r, _| {
         let entry = r
             .reason
             .as_deref()
@@ -1833,7 +1833,7 @@ fn the_real_brain_asks_before_typing_into_the_password_field() {
     let yes = std::rc::Rc::new(std::cell::Cell::new(false));
     let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Option<String>)>::new()));
     let (y, a) = (yes.clone(), asked.clone());
-    c.set_confirmer(Box::new(move |r| {
+    c.set_confirmer(Box::new(move |r, _| {
         a.borrow_mut().push((r.summary.clone(), r.reason.clone()));
         y.get()
     }));

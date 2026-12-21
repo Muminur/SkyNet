@@ -6,6 +6,7 @@ use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, FocusKind, Mode};
+use crate::safety::StopFlag;
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -109,6 +110,10 @@ pub trait Input {
     /// accessibility backend) just ran: it may have moved the focus, so the
     /// next `focus_kind` waits for the target first, as after a click.
     fn focus_moved(&mut self) {}
+    /// The person's Stop (`Client::set_stop_flag`). A backend whose post can
+    /// take long looks at it as it goes, and once it is raised lets go of
+    /// what it holds and fails with `safety::STOPPED_BY_USER`.
+    fn watch_stop(&mut self, _stop: StopFlag) {}
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

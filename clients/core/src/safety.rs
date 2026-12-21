@@ -126,6 +126,65 @@ impl InputArbiter {
     }
 }
 
+/// The person's Stop, raised by the UI at once and looked at between the
+/// lines of a batch and inside a line that takes long (the input backends'
+/// typing loops), so Stop does not wait for the line in progress. The
+/// session clears it when it handles the stop (`Client::cancel`).
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl StopFlag {
+    pub fn raise(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn clear(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn raised(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The error of a line the person's Stop ended, or that never ran for it.
+pub const STOPPED_BY_USER: &str = "bad_command: stopped by the user";
+
+/// Tells a key press of Esc from the repeats of an Esc that is held down
+/// (the system sends more key-downs until it comes up): holding Esc is one
+/// press, not "Esc twice".
+#[derive(Debug, Clone, Default)]
+pub struct EscHold {
+    /// When the last key-down of an Esc that has not come up was seen.
+    down: Option<f64>,
+}
+
+impl EscHold {
+    /// The longest wait before a held key repeats (Windows' slowest
+    /// setting is about 1 s). A key-down later than this after the last one
+    /// is a new press even with no key-up seen: the key came up while another
+    /// desktop (the lock screen, UAC) had the keyboard.
+    const REPEAT_S: f64 = 1.2;
+
+
+    /// `e` as the arbiter should see it. A repeat of a held Esc becomes an
+    /// ordinary key press: it still counts as the user's input, but never
+    /// toward Esc twice. `escape`: `e` is the Esc key, down or up.
+    pub fn filter(&mut self, mut e: UserEvent, escape: bool) -> UserEvent {
+        if !escape || e.tag == EVENT_TAG {
+            return e;
+        }
+        match e.kind {
+            UserEventKind::KeyDown { .. } => {
+                if self.down.replace(e.t).is_some_and(|last| (0.0..=Self::REPEAT_S).contains(&(e.t - last))) {
+                    e.kind = UserEventKind::KeyDown { escape: false };
+                }
+            }
+            UserEventKind::KeyUp => self.down = None,
+            _ => {}
+        }
+        e
+    }
+}
+
 /// What a client answers to `confirm.request`: a client without UI denies
 /// (or, by choice, approves); an app asks the user (`Client::set_confirmer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,6 +320,32 @@ mod tests {
         assert_eq!(a.observe(key(true, 1.5), false), Decision::Ignore); // too slow: starts again
         assert_eq!(a.observe(key(true, 2.2), true), Decision::KillAll);
         assert!(a.kill.stopped());
+    }
+
+    #[test]
+    fn holding_escape_is_one_press() {
+        let up = |t| UserEvent { kind: UserEventKind::KeyUp, tag: 0, t };
+        let (mut hold, mut a) = (EscHold::default(), InputArbiter::new());
+        let mut down = |hold: &mut EscHold, t: f64| a.observe(hold.filter(key(true, t), true), true);
+        assert_eq!(down(&mut hold, 0.0), Decision::Interrupt);
+        for i in 0..60 {
+            let d = down(&mut hold, 0.5 + f64::from(i) * 0.033);
+            assert_eq!(d, Decision::Interrupt, "a repeat takes over like any key, and never kills");
+        }
+        hold.filter(up(2.5), true);
+        assert_eq!(down(&mut hold, 2.6), Decision::Interrupt, "a new press: the first of two");
+        hold.filter(up(2.7), true);
+        assert_eq!(down(&mut hold, 2.9), Decision::KillAll, "pressed twice");
+
+        // The key-up never came (it went to the lock screen): the next press is one.
+        let mut hold = EscHold::default();
+        assert_eq!(hold.filter(key(true, 0.0), true).kind, UserEventKind::KeyDown { escape: true });
+        assert_eq!(hold.filter(key(true, 30.0), true).kind, UserEventKind::KeyDown { escape: true });
+        // The agent's own Esc and other keys change nothing.
+        let ours = UserEvent { tag: EVENT_TAG, ..key(true, 30.1) };
+        assert_eq!(hold.filter(ours, true), ours);
+        assert_eq!(hold.filter(up(30.2), false), up(30.2));
+        assert_eq!(hold.filter(key(true, 30.3), true).kind, UserEventKind::KeyDown { escape: false }, "still held");
     }
 
     #[test]

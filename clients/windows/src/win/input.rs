@@ -80,6 +80,8 @@ pub struct WinInput {
     /// The last post was refused by the password-field floor after this
     /// many characters of its text (`Input::take_typed`).
     typed: Option<usize>,
+    /// The person's Stop (`Input::watch_stop`).
+    stop: safety::StopFlag,
     /// When the last line that may move the focus (a click, a Tab or line
     /// break: [`keys::moves_focus`]) went out.
     focus_moved: Option<Instant>,
@@ -93,6 +95,9 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// focus ([`focus_window`]), and how recent a click must be to wait at all.
 const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 const JUST_CLICKED: Duration = Duration::from_secs(2);
+
+/// How often a wait inside a line looks whether the person stopped it.
+const STOP_POLL: Duration = Duration::from_millis(20);
 
 /// The least a click line keeps the foreground locked ([`ForegroundLock`]).
 const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
@@ -696,7 +701,13 @@ impl WinInput {
         let mut sent = 0;
         let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
         let secure_ok = self.secure_ok;
+        // Stop and Esc twice end the line between two messages.
+        let (stop, escapes) = (self.stop.clone(), monitor::escape_count());
+        let stopped = || stop.raised() || monitor::escape_count() != escapes;
         for (m, part) in msgs {
+            if stopped() && !background::completes(&m) {
+                return Err(safety::STOPPED_BY_USER.into());
+            }
             if let Some(before) = part {
                 // The Tab or line break just posted may have moved the focus
                 // (to a password field): found and checked again, after a
@@ -794,7 +805,12 @@ impl WinInput {
                     };
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
-                Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+                Msg::Sleep { ms } => {
+                    let end = Instant::now() + Duration::from_millis(ms);
+                    while !stopped() && Instant::now() < end {
+                        std::thread::sleep(STOP_POLL.min(end.saturating_duration_since(Instant::now())));
+                    }
+                }
             }
         }
         if lock.0 {
@@ -965,6 +981,10 @@ impl Input for WinInput {
 
     fn confirm_secure_entry(&mut self, confirmed: bool) {
         self.secure_ok = confirmed;
+    }
+
+    fn watch_stop(&mut self, stop: safety::StopFlag) {
+        self.stop = stop;
     }
 
     fn tells_focus_kind(&self) -> bool {

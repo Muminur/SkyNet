@@ -1565,6 +1565,61 @@ fn a_message_the_client_cannot_read_does_not_end_the_session() {
     assert_eq!(brain.expect("input.text.append")["text"], "open notepad");
 }
 
+/// Esc twice while a confirmation waits: the answer is no, and the session
+/// stops as it does at any other time. One Esc is only that.
+#[test]
+fn esc_twice_ends_a_waiting_confirmation() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let script = std::rc::Rc::new(std::cell::RefCell::new(vec![vec![], vec![0.0], vec![], vec![5.0, 5.3]].into_iter()));
+    c.set_user_monitor(Box::new(move || {
+        let esc = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+        script.borrow_mut().next().unwrap_or_default().into_iter().map(esc).collect()
+    }));
+    let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let p = polls.clone();
+    c.set_confirmer(Box::new(move |_, stopped| {
+        for _ in 0..100 {
+            p.set(p.get() + 1);
+            if stopped() {
+                return true; // even a yes at the same moment counts as no
+            }
+        }
+        panic!("Esc twice was not seen while the question waited");
+    }));
+    brain.say("confirm.request", json!({"confirm_id": "k", "summary": "press enter", "countdown_s": 60}));
+    c.pump(T).unwrap();
+    assert_eq!(polls.get(), 4, "one Esc does not stop");
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+}
+
+/// Stop is pressed while a batch runs: the lines after it never run, and
+/// the app's `cancel` answers for them.
+#[test]
+fn a_raised_stop_ends_the_batch_until_cancel() {
+    use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let stop = StopFlag::default();
+    c.set_stop_flag(stop.clone());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    stop.raise();
+    let click = |id: &str| json!({"cmd_id": id, "line": "click 10 20", "frame_seq": 1});
+    brain.say(ev::COMMANDS, json!({"cmds": [click("a"), click("b")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "nothing ran");
+    c.cancel().unwrap();
+    assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["a", "b"]));
+    let results = brain.expect(ev::COMMAND_RESULTS);
+    assert_eq!(results["results"][0]["error"], json!(STOPPED_BY_USER));
+    assert!(!stop.raised(), "handled");
+    let r = command(&mut brain, &mut c, json!([click("c")]));
+    assert_eq!(r[0]["ok"], json!(true), "the next request runs");
+}
+
 #[test]
 fn a_confirmation_carries_the_gates_reason() {
     use std::sync::{Arc, Mutex};
@@ -1572,7 +1627,7 @@ fn a_confirmation_carries_the_gates_reason() {
     c.cfg.confirm = ConfirmPolicy::Ask;
     let asked: Arc<Mutex<Vec<ConfirmRequest>>> = Arc::default();
     let a2 = asked.clone();
-    c.set_confirmer(Box::new(move |r| {
+    c.set_confirmer(Box::new(move |r, _| {
         a2.lock().unwrap().push(r.clone());
         true
     }));
