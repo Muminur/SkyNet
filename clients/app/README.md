@@ -11,6 +11,7 @@ and the theme.
 | Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
 | Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
+| Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Private mode |
@@ -19,9 +20,9 @@ and the theme.
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
 | Agent CLI check | `cli_trust.rs` | Decides which command-line tool a "signed in on this PC" card may start: only a native `.exe` that no one but this user, SYSTEM, Administrators or TrustedInstaller can change |
-| Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; Settings shows what Windows does, a turning off in Task Manager > Startup apps included |
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
-| Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned; the Use and Cancel buttons under Live's question |
+| Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned, with what it would do listed under the newest one; the Use and Cancel buttons under Live's question |
 
 | Light | Dark |
 |---|---|
@@ -46,6 +47,19 @@ controls and pickers, Enter is a dialog's default button and Esc closes it
 768 px high screen at 150 %: they open no taller than the work area and
 scroll inside. `skynet --shots DIR` renders every window in both themes as
 opaque PNGs (how the pictures above were made); nothing is started or sent.
+
+**Changes while a task runs.** A session starts again only when something
+it uses changed (the theme, for one, changes nothing in it), and never ends
+a running task without a word (`changes.rs`). A changed model, a new key, a
+more powerful mode or another Background app waits until the task ends, and
+the popover says so; until then a new request, push to talk or Live is not
+sent. Stop ends the task, and the change applies then, even if the brain
+does not answer. What takes something away from SkyNet applies at once and
+ends the task, and the popover says that too: a less powerful mode (Drive,
+Background, Guide, Dry-run, in that order), Background without an app,
+confirmations turned on, a key in use removed, and Live's permission taken
+back while Live is on. Until the disclosure is accepted, any of these opens
+setup and connects nothing.
 
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
 `ui.rs` draws) in five steps: Welcome to SkyNet (Get started); What is sent,
@@ -112,7 +126,7 @@ provider, a masked preview (a known prefix, dots and the last four
 characters, such as `gsk_••••••••3XHH` or `AQ.••••••••WXYZ`; only dots under
 12 characters), Saved ✓ (Tested ✓ after a test that worked), Replace, and
 Remove, which asks once more inline. A saved or removed key restarts the
-brain. In Settings > Models, while the Demo is both the saved and the shown
+brain (after a running task, unless the removed key is in use). In Settings > Models, while the Demo is both the saved and the shown
 planner, saving a provider's key also picks that provider's model ("Saved.
 ... is now the planner."); a key saved on the Voice pane changes no planner.
 Settings > Models also lists every
@@ -290,6 +304,8 @@ The real microphone is checked by an ignored test:
   words, the line, ok or not). Kept only on this PC in
   `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
   this session's unfinished ones, at most 300 actions each (`history.rs`).
+  A task whose session ended under it (a new session, a lost brain, SkyNet
+  closed) is *Stopped*.
   A Dry-run task that ran to its end is *Planned*, not Done, and its
   actions read as plans ("Would click", "Would type"), because nothing was
   clicked or typed; lines that type or press keys are masked as described

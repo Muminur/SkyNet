@@ -26,7 +26,7 @@ mod app {
     use std::rc::Rc;
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use skynet_app::pill::Pill;
     use skynet_app::providers::{self, Statuses};
@@ -36,6 +36,7 @@ mod app {
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
+    use skynet_app::changes::{self, Changes, Why};
     use skynet_app::{Settings, disclosure, drive, live, login, paths, popover, speech_model, targets, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, KeyRowData, LiveTurn, Onboarding, Popover, Row, SettingsWindow,
@@ -119,14 +120,29 @@ mod app {
             }
         }
 
-        /// Bring this app's window titled `title` to the front. Windows
-        /// allows it right after a click on our tray icon.
+        /// Bring this app's window titled `title` to the front, out of the
+        /// taskbar when it is minimized. Windows allows it right after a
+        /// click on our tray icon.
         pub fn to_front(title: &str) {
             use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
             if let Some(h) = ours(title) {
+                unminimize(title);
                 // SAFETY: activates our own window.
                 unsafe {
                     let _ = SetForegroundWindow(h);
+                }
+            }
+        }
+
+        /// This app's window `title` out of the taskbar, if it is minimized.
+        pub fn unminimize(title: &str) {
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, ShowWindow};
+            if let Some(h) = ours(title) {
+                // SAFETY: changes the show state of our own window.
+                unsafe {
+                    if IsIconic(h).as_bool() {
+                        let _ = ShowWindow(h, SW_RESTORE);
+                    }
                 }
             }
         }
@@ -187,11 +203,12 @@ mod app {
             None
         }
 
-        /// Whether Windows shows this app's window `title` (None: not found).
+        /// Whether Windows shows this app's window `title`, minimized not
+        /// counting (None: not found).
         pub fn on_screen(title: &str) -> Option<bool> {
-            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-            // SAFETY: reads a flag of our own window.
-            ours(title).map(|h| unsafe { IsWindowVisible(h).as_bool() })
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+            // SAFETY: reads two flags of our own window.
+            ours(title).map(|h| unsafe { skynet_app::tray::on_screen(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool()) })
         }
 
         /// Show (and bring forward) or hide this app's window `title` with
@@ -312,18 +329,43 @@ mod app {
             }
         }
 
-        /// The screen's scale (1.25 at 120 dpi). A window that was only just
-        /// shown can still report 1.0 for its own, so sizes use the larger.
+        /// The primary monitor's scale now (1.25 at 120 dpi). (The screen
+        /// DC's dpi is the one Windows had at sign-in.)
         pub fn screen_scale() -> f32 {
-            use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC};
-            // SAFETY: reads the screen DC's dpi and releases it.
-            let dpi = unsafe {
-                let dc = GetDC(None);
-                let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
-                ReleaseDC(None, dc);
-                dpi
-            };
-            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+            // SAFETY: looks a monitor up; the primary one has the origin.
+            scale_of(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+        }
+
+        /// `m`'s scale now.
+        fn scale_of(m: windows::Win32::Graphics::Gdi::HMONITOR) -> f32 {
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let (mut x, mut y) = (0u32, 0u32);
+            // SAFETY: fills both numbers.
+            let r = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+            if r.is_ok() && x > 0 { x as f32 / 96.0 } else { 1.0 }
+        }
+
+        /// The monitor under the pointer, where the person is: its work area
+        /// in physical pixels and its scale. The primary one if it is unknown.
+        pub fn pointer_monitor() -> ((i32, i32, i32, i32), f32) {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+            use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut at = POINT::default();
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            // SAFETY: fills `at`, then `info`, whose size is set.
+            unsafe {
+                if GetCursorPos(&mut at).is_ok() {
+                    let m = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+                    if GetMonitorInfoW(m, &mut info).as_bool() {
+                        let r = info.rcWork;
+                        return ((r.left, r.top, r.right, r.bottom), scale_of(m));
+                    }
+                }
+            }
+            (work_area(), screen_scale())
         }
 
         /// The primary screen without the taskbar, in physical pixels.
@@ -345,10 +387,17 @@ mod app {
     /// The titled windows, for their title bars.
     const TITLES: [&str; 5] = ["SkyNet Settings", "Set up SkyNet", "SkyNet Drive mode", panels::HISTORY_TITLE, panels::MEMORY_TITLE];
 
+    /// What a logical pixel of `w` is on a monitor of scale `monitor`: that,
+    /// or the scale the toolkit was told to draw at. (The window's own can be
+    /// that of the monitor it was on before, or 1.0 just after it is shown.)
+    fn scale(w: &slint::Window, monitor: f32) -> f32 {
+        if std::env::var_os("SLINT_SCALE_FACTOR").is_some() { w.scale_factor() } else { monitor }
+    }
+
     /// The space a window may take on the primary screen, in logical pixels:
     /// the work area less a margin and a title bar.
     fn room(w: &slint::Window, framed: bool) -> (f32, f32) {
-        let sf = w.scale_factor().max(system::screen_scale());
+        let sf = scale(w, system::screen_scale());
         let (left, top, right, bottom) = system::work_area();
         let title = if framed { 32.0 } else { 0.0 };
         ((right - left) as f32 / sf - 24.0, (bottom - top) as f32 / sf - 24.0 - title)
@@ -362,7 +411,7 @@ mod app {
         let (lw, lh) = (width.min(rw), height.min(rh));
         w.set_size(slint::LogicalSize::new(lw, lh));
         // From the size asked for: the window's own may not have caught up.
-        let sf = w.scale_factor().max(system::screen_scale());
+        let sf = scale(w, system::screen_scale());
         let (pw, ph) = ((lw * sf) as i32, (lh * sf) as i32);
         let (left, top, right, bottom) = system::work_area();
         let caption = (32.0 * sf) as i32;
@@ -425,12 +474,13 @@ mod app {
             let _ = p.hide();
         }
         let _ = p.show();
+        system::unminimize(POPOVER_TITLE); // before it is sized
         system::no_maximize(POPOVER_TITLE);
         let (_, rh) = room(p.window(), false);
         let (w, h) = (400.0f32, 560.0f32.min(rh).max(420.0));
         p.window().set_size(slint::LogicalSize::new(w, h));
         // From the size asked for: the window's own may not have caught up.
-        let sf = p.window().scale_factor().max(system::screen_scale());
+        let sf = scale(p.window(), system::screen_scale());
         let margin = (12.0 * sf) as i32;
         let (_, top, right, bottom) = system::work_area();
         p.window().set_position(slint::PhysicalPosition::new(
@@ -445,15 +495,25 @@ mod app {
         trace("shown", p);
     }
 
-    /// The confirm pill at the bottom centre, above the taskbar.
+    /// `text` in the popover, shown if it is hidden: the person did something
+    /// (a push to talk) that got no answer elsewhere.
+    fn say(p: &Popover, text: &str, dark: bool) {
+        p.set_message(text.into());
+        if system::on_screen(POPOVER_TITLE) != Some(true) {
+            show_popover(p, dark);
+        }
+    }
+
+    /// The confirm pill at the bottom centre of the monitor the pointer is
+    /// on, above the taskbar.
     fn show_pill(w: &ConfirmPill, dark: bool) {
         w.global::<Theme>().set_dark(dark);
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
         let _ = w.show();
         w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
-        let sf = w.window().scale_factor().max(system::screen_scale());
+        let ((left, _, right, bottom), monitor) = system::pointer_monitor();
+        let sf = scale(w.window(), monitor);
         let (pw, ph) = ((460.0 * sf) as i32, (56.0 * sf) as i32);
-        let (left, _, right, bottom) = system::work_area();
         let margin = (24.0 * sf) as i32;
         w.window().set_position(slint::PhysicalPosition::new(left + (right - left - pw) / 2, bottom - ph - margin));
     }
@@ -592,16 +652,7 @@ mod app {
         w.set_voice_index(f.voice as i32);
         sync_setup_keys(w, f, keys, st);
         w.set_at_login(f.at_login);
-        w.set_leave_note(
-            if disclosure::needed(s.disclosure) {
-                "Nothing has been shared. SkyNet quits, and setup comes back next time."
-            } else if s.onboarding < onboarding::VERSION {
-                "SkyNet starts with what you chose so far. Setup comes back next time."
-            } else {
-                "Your settings stay as they were."
-            }
-            .into(),
-        );
+        w.set_leave_note(f.leave_note(s).into());
     }
 
     /// Onboarding's Try it as it stands: the line and the planned steps.
@@ -675,7 +726,16 @@ mod app {
     fn task_rows(shown: Vec<popover::Shown>) -> ModelRc<Row> {
         let rows: Vec<Row> = shown
             .into_iter()
-            .map(|t| Row { title: t.title.into(), state: t.state.into(), word: t.word.into(), detail: t.detail.into() })
+            .map(|t| {
+                let plan: Vec<SharedString> = t.plan.into_iter().map(SharedString::from).collect();
+                Row {
+                    title: t.title.into(),
+                    state: t.state.into(),
+                    word: t.word.into(),
+                    detail: t.detail.into(),
+                    plan: ModelRc::new(VecModel::from(plan)),
+                }
+            })
             .collect();
         ModelRc::new(VecModel::from(rows))
     }
@@ -727,12 +787,17 @@ mod app {
             state: state.into(),
             word: history::state_word_for(state, mode).into(),
             detail: detail.into(),
+            plan: vec![],
         };
+        let planned = ["Would press win", "Would type \"•••••••\"", "Would wait 800 ms", "Would press enter"];
         let rows = match sample {
             Sample::Closed => vec![],
             Sample::Planned => vec![
                 task("Search for Jev in the directory", "active", "dry-run", "Typing in Search"),
-                task("Open the Downloads folder", "done", "dry-run", ""),
+                popover::Shown {
+                    plan: planned.map(String::from).to_vec(),
+                    ..task("Open the Downloads folder", "done", "dry-run", "")
+                },
                 task("Rename the report to Q4 final", "done", "background", ""),
                 task("Open the Settings app", "stopped", "dry-run", ""),
             ],
@@ -1515,12 +1580,17 @@ mod app {
         let rp = replies.clone();
         let (ls, st, tr) = (live_switch.clone(), streaming.clone(), transcript.clone());
         let downloading = speech.downloads.clone();
-        if let Some(note) = &load_note {
-            popover.set_message(note.clone().into());
+        // What went wrong at start (and why a task was stopped): said until
+        // the connection that follows, and with it.
+        let kept: Arc<Mutex<popover::Kept>> = Arc::default();
+        if let Some(note) = load_note {
+            popover.set_message(lock(&kept).add(note).into());
         }
-        let load_note: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(load_note));
+        // When changed settings reach the session.
+        let changes: Arc<Mutex<Changes>> = Arc::default();
         // The popover's tasks: this session's, and the finished ones before it.
         let task_list: Arc<Mutex<popover::TaskList>> = Arc::default();
+        let (kept_ui, changes_ui) = (kept.clone(), changes.clone());
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
                 let _ = memory_cmds.send(Cmd::Memory(text));
@@ -1532,8 +1602,9 @@ mod app {
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
             let task_list = task_list.clone();
             let downloading = downloading.clone();
-            let load_note = load_note.clone();
+            let (kept, changes) = (kept_ui.clone(), changes_ui.clone());
             let _ = slint::invoke_from_event_loop(move || {
+                lock(&changes).on_event(&e, Instant::now());
                 to_try(&e);
                 let Some(p) = weak.upgrade() else { return };
                 // Live ended (refused, closed, Stop, Esc twice, the brain
@@ -1571,11 +1642,13 @@ mod app {
                     Event::Connected { .. } => {
                         // A speech model still downloading stays said.
                         let working = lock(&downloading).working.and_then(speech_model::model);
-                        // The unsupported Live model in settings.json, said until the first connection.
-                        let note = off_note
-                            .or_else(|| lock(&load_note).take())
-                            .or(working.map(speech_model::started_note))
-                            .unwrap_or_default();
+                        if let Some(why) = off_note {
+                            lock(&kept).add(why);
+                        }
+                        let mut note = lock(&kept).connected();
+                        if note.is_empty() {
+                            note = working.map(speech_model::started_note).unwrap_or_default();
+                        }
                         p.set_message(note.into());
                     }
                     Event::Disconnected(m) => p.set_message(m.into()),
@@ -1588,6 +1661,7 @@ mod app {
                     Event::Confirm
                     | Event::Voice(_)
                     | Event::Stopped
+                    // (Under its task, in a Dry-run: `popover::TaskList`.)
                     | Event::Planned(_)
                     | Event::Task(_)
                     | Event::Step { .. }
@@ -1673,12 +1747,42 @@ mod app {
             settings_win.on_open_memory(move || p.show_memory());
         }
 
-        // The session worker prepares the connection before processing
-        // subsequent input. A slower, earlier mode can never win a race.
-        let start = {
+        // Setup (with the disclosure), once its window is there. It opens
+        // from the event loop: who asks for it may be using the settings.
+        let setup_window: Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>> = Rc::default();
+        let open_setup: Rc<dyn Fn()> = {
+            let setup_window = setup_window.clone();
+            Rc::new(move || {
+                let setup_window = setup_window.clone();
+                slint::Timer::single_shot(Duration::from_millis(0), move || {
+                    let open = setup_window.borrow().clone();
+                    if let Some(open) = open {
+                        open();
+                    }
+                });
+            })
+        };
+
+        // A new session in place of the one that runs, whatever that does:
+        // `start` below decides whether and when. The session worker prepares
+        // the connection before processing subsequent input. A slower,
+        // earlier mode can never win a race.
+        let restart = {
             let (sup, keys, cmds, weak) = (sup.clone(), keys.clone(), cmds.clone(), popover.as_weak());
             let (live_switch, streaming, bound) = (live_switch.clone(), streaming.clone(), bound.clone());
+            let (changes, pill, open_setup) = (changes.clone(), pill.clone(), open_setup.clone());
             Rc::new(move |s: Settings| {
+                if disclosure::needed(s.disclosure) {
+                    open_setup(); // nothing connects before it is accepted
+                    return;
+                }
+                // What the old session asks to have confirmed is a no, now:
+                // its thread takes no command while it waits for the answer.
+                pill.dismiss();
+                let picked = lock(&changes).started(&s);
+                if picked {
+                    lock(&bound).forget(); // a deliberate choice: not the instance bound before
+                }
                 if s.mode_problem().is_some() {
                     lock(&bound).prepare(None);
                     lock(&live_switch).flip(false);
@@ -1711,14 +1815,74 @@ mod app {
             })
         };
 
-        // Before a request, a Live start or a push to talk in Background:
-        // the app must be there, and the session bound to the instance that
-        // runs now. Closed and opened again: the session is prepared again
-        // first, and what is sent next queues behind that Prepare. Some(why):
-        // nothing may be sent.
+        // The settings are `s` now: `changes` says whether the session starts
+        // again with them, now or when the running task has ended, and the
+        // popover says so. `trouble`: what went wrong with the change itself
+        // (it could not be saved), said too.
+        let start = {
+            let (restart, changes, live_switch, kept, pw) =
+                (restart.clone(), changes.clone(), live_switch.clone(), kept.clone(), popover.as_weak());
+            Rc::new(move |s: Settings, why: Why, trouble: Option<String>| -> changes::Step {
+                let live = lock(&live_switch).on();
+                let step = lock(&changes).change(&s, why, live, Instant::now());
+                let mut notes: Vec<String> = trouble.into_iter().collect();
+                match &step {
+                    changes::Step::Now { stopped } => {
+                        notes.extend(stopped.clone());
+                        if s.mode_problem().is_none() {
+                            for n in &notes {
+                                lock(&kept).add(n.clone()); // the new session would wipe it
+                            }
+                        }
+                        restart(s);
+                    }
+                    changes::Step::Setup => restart(s), // opens setup
+                    changes::Step::Wait(note) => notes.push(note.clone()),
+                    changes::Step::Keep => {}
+                }
+                if !notes.is_empty()
+                    && let Some(p) = pw.upgrade()
+                {
+                    p.set_message(notes.join("\n").into());
+                }
+                step
+            })
+        };
+
+        // The change that waited for the running task, once that is over.
+        // `at_once`: a request comes, which must run under it.
+        let apply_waiting = {
+            let (restart, changes, kept, pw) = (restart.clone(), changes.clone(), kept.clone(), popover.as_weak());
+            Rc::new(move |at_once: bool| {
+                let due = lock(&changes).due(Instant::now(), at_once);
+                let Some(s) = due else { return };
+                // How the task ended stays said: the new session would wipe it.
+                if let Some(p) = pw.upgrade() {
+                    let said = lock(&changes).after_wait(&p.get_message());
+                    lock(&kept).add(said);
+                }
+                restart(s);
+            })
+        };
+
+        // Before a request, a Live start or a push to talk: the disclosure
+        // must be accepted, and a change that waited for the running task
+        // comes first. In Background the app must be there, and the session
+        // bound to the instance that runs now. Closed and opened again: the
+        // session is prepared again first, and what is sent next queues
+        // behind that Prepare. Some(why): nothing may be sent.
         let bind_first = {
-            let (start, bound, pw) = (start.clone(), bound.clone(), popover.as_weak());
+            let (restart, bound, pw) = (restart.clone(), bound.clone(), popover.as_weak());
+            let (changes, apply_waiting, open_setup) = (changes.clone(), apply_waiting.clone(), open_setup.clone());
             Rc::new(move |s: &Settings| -> Option<String> {
+                let blocked = lock(&changes).blocked(s, Instant::now());
+                if let Some(why) = blocked {
+                    if disclosure::needed(s.disclosure) {
+                        open_setup();
+                    }
+                    return Some(why.into());
+                }
+                apply_waiting(true);
                 if let Some(why) = s.mode_problem() {
                     return Some(why);
                 }
@@ -1728,7 +1892,7 @@ mod app {
                 match check_background(s, &bound) {
                     TargetCheck::Bound => None,
                     TargetCheck::Rebind => {
-                        start(s.clone());
+                        restart(s.clone());
                         None
                     }
                     TargetCheck::Missing(why) => {
@@ -1744,7 +1908,7 @@ mod app {
 
         {
             let weak = popover.as_weak();
-            let (settings, start, bound) = (settings.clone(), start.clone(), bound.clone());
+            let (settings, restart, bound, changes) = (settings.clone(), restart.clone(), bound.clone(), changes.clone());
             popover.on_refresh_targets(move || {
                 let Some(p) = weak.upgrade() else { return };
                 let s = settings.borrow().clone();
@@ -1752,12 +1916,15 @@ mod app {
                 show_targets(&p, &s.app);
                 // The choice is never dropped here: a closed app stays chosen
                 // with the "open it" note; one opened again is bound again.
-                if s.mode == "background" && !s.app.trim().is_empty() {
+                // (Not while the session finishes a task under the settings
+                // before these: the app is bound when these apply.)
+                let waits = lock(&changes).blocked(&s, Instant::now()).is_some();
+                if s.mode == "background" && !s.app.trim().is_empty() && !waits {
                     match check_background(&s, &bound) {
                         TargetCheck::Bound => {}
                         TargetCheck::Rebind => {
                             p.set_message("".into());
-                            start(s.clone());
+                            restart(s.clone());
                         }
                         TargetCheck::Missing(why) => {
                             p.set_status(skynet_app::explain::target_status(&s.app).into());
@@ -1770,19 +1937,27 @@ mod app {
 
         {
             let (cmds, settings, pw, bind_first) = (cmds.clone(), settings.clone(), popover.as_weak(), bind_first.clone());
+            let changes = changes.clone();
+            // True: sent, and the field is emptied. A refused request stays
+            // in the field, to send again.
             popover.on_ask(move |text| {
                 if text.trim().is_empty() {
-                    return;
+                    return true;
                 }
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow().clone();
-                if let Some(why) = bind_first(&s) {
-                    if let Some(p) = pw.upgrade() {
-                        p.set_message(why.into());
-                    }
-                    return;
+                let offline = || lock(&changes).offline().then(|| changes::NOT_SENT.to_string());
+                let refused = bind_first(&s).or_else(offline);
+                let sent = refused.is_none();
+                if sent {
+                    lock(&changes).asked(Instant::now());
+                    let _ = cmds.send(Cmd::Ask(text.to_string()));
                 }
-                let _ = cmds.send(Cmd::Ask(text.to_string()));
+                // (Sent: what an earlier request was told is not about this one.)
+                if let Some(p) = pw.upgrade() {
+                    p.set_message(refused.unwrap_or_default().into());
+                }
+                sent
             });
         }
         // Push to talk while Ctrl+Space is held (None: not talking).
@@ -1819,7 +1994,7 @@ mod app {
             consent_win.on_allow(move || {
                 let mut s = store.borrow_mut();
                 s.allow_drive(switch.get());
-                let _ = s.save(&path);
+                let trouble = s.save(&path).err().map(|e| popover::not_saved(&e));
                 if let Some(w) = sw.upgrade() {
                     w.set_drive_allowed(true);
                 }
@@ -1827,7 +2002,9 @@ mod app {
                     if let Some(p) = pw.upgrade() {
                         p.set_mode_index(s.mode_index() as i32);
                     }
-                    start(s.clone());
+                    start(s.clone(), Why::Saved, trouble);
+                } else if let (Some(e), Some(w)) = (trouble, sw.upgrade()) {
+                    w.set_save_status(e.into());
                 }
                 if let Some(c) = cw.upgrade() {
                     let _ = c.hide();
@@ -1862,8 +2039,8 @@ mod app {
                                 show_targets(&p, &s.app);
                             }
                         }
-                        let _ = s.save(&path);
-                        start(s.clone());
+                        let trouble = s.save(&path).err().map(|e| popover::not_saved(&e));
+                        start(s.clone(), Why::Saved, trouble);
                     }
                     drive::Choice::AskConsent => {
                         // The switch stays where it was until Drive is allowed.
@@ -1879,7 +2056,7 @@ mod app {
             });
         }
         {
-            let (settings, start, path, bound) = (settings.clone(), start.clone(), settings_path.clone(), bound.clone());
+            let (settings, start, path) = (settings.clone(), start.clone(), settings_path.clone());
             let pw = popover.as_weak();
             popover.on_app_changed(move |name| {
                 let Some(p) = pw.upgrade() else { return };
@@ -1895,10 +2072,8 @@ mod app {
                         p.set_picking_app(s.app.is_empty());
                         p.set_app_name(s.app.clone().into());
                         p.set_message("".into());
-                        let _ = s.save(&path);
-                        // A deliberate choice: not the instance bound before.
-                        lock(&bound).forget();
-                        start(s.clone());
+                        let trouble = s.save(&path).err().map(|e| popover::not_saved(&e));
+                        start(s.clone(), Why::AppPicked, trouble);
                     }
                     Err(why) => {
                         show_targets(&p, &s.app);
@@ -1978,23 +2153,25 @@ mod app {
         // Push to talk: hold Ctrl+Space.
         let (talk_tx, talk_rx) = channel();
         if let Err(e) = skynet_app::hotkey::start(talk_tx) {
-            popover.set_message(format!("The talk shortcut is unavailable: {e}").into());
+            popover.set_message(lock(&kept).add(format!("The talk shortcut is unavailable: {e}")).into());
         }
         // Show or hide SkyNet from anywhere (Settings > General).
         let (show_tx, show_rx) = channel::<()>();
         {
             let text = settings.borrow().show_hotkey.clone();
+            let trouble = |why: String| popover.set_message(lock(&kept).add(why).into());
             match skynet_app::shortcut::parse(&text) {
                 Ok(c) => {
                     if let Some(why) = skynet_app::shortcut::clashes(c) {
-                        popover.set_message(format!("The show/hide shortcut {text} is not used: {why}.").into());
+                        trouble(format!("The show/hide shortcut {text} is not used: {why}."));
                     } else if let Err(e) = skynet_app::shortcut::start(c, show_tx) {
-                        popover.set_message(format!("The show/hide shortcut {text} is unavailable: {e}.").into());
+                        trouble(format!("The show/hide shortcut {text} is unavailable: {e}."));
                     } else {
+                        // Named (here and in the tray menu) only when it works.
                         popover.set_hide_shortcut(text.into());
                     }
                 }
-                Err(e) => popover.set_message(format!("The show/hide shortcut {text} is not valid: {e}.").into()),
+                Err(e) => trouble(format!("The show/hide shortcut {text} is not valid: {e}.")),
             }
         }
 
@@ -2024,7 +2201,9 @@ mod app {
                 w.set_decider(s.decider.clone().into());
                 w.set_countdown(s.countdown_s as i32);
                 w.set_confirmations(s.confirmations);
-                w.set_at_login(s.launch_at_login);
+                // What Windows does, not what was saved: it can be turned off
+                // in Task Manager too.
+                w.set_at_login(login::enabled(&login::Registry).unwrap_or(s.launch_at_login));
                 w.set_stt(s.stt.clone().into());
                 let (rows, i) = speech_model::stt_rows(&s.stt);
                 let rows: Vec<SharedString> = rows.into_iter().map(SharedString::from).collect();
@@ -2057,11 +2236,13 @@ mod app {
         {
             let (sw, fill, settings) = (settings_win.as_weak(), fill_settings.clone(), settings.clone());
             popover.on_open_settings(move || {
-                fill();
                 if let Some(w) = sw.upgrade() {
+                    let shown = w.window().is_visible();
+                    if !shown {
+                        fill(); // open already: what was typed there stays
+                    }
                     let dark = dark_now(&settings.borrow());
                     w.global::<Theme>().set_dark(dark);
-                    let shown = w.window().is_visible();
                     let _ = w.show();
                     if !shown {
                         fit(w.window(), 760.0, 560.0);
@@ -2112,7 +2293,7 @@ mod app {
                         }
                         // The brain restarts with the new Live model and the
                         // agreement (SKYNET_LIVE_AGREED); Live then starts on it.
-                        start(s);
+                        start(s, Why::Saved, None);
                         p.set_live(true);
                         p.invoke_live_toggled(true);
                     }
@@ -2207,12 +2388,19 @@ mod app {
                 // Live may have followed the planner: the picker shows it.
                 w.set_live_provider(s.live_provider.clone().into());
                 let exe = std::env::current_exe().unwrap_or_default();
-                let note = match (s.save(&path), login::apply(&login::Registry, s.launch_at_login, &exe)) {
-                    (Err(e), _) | (_, Err(e)) => e,
+                let (saved, login) = (s.save(&path), login::apply(&login::Registry, s.launch_at_login, &exe));
+                if login.is_err()
+                    && let Ok(on) = login::enabled(&login::Registry)
+                {
+                    w.set_at_login(on); // as Windows has it
+                }
+                let step = start(s.clone(), Why::Saved, None);
+                let note = match (saved, login, step.note()) {
+                    (Err(e), ..) | (_, Err(e), _) => e,
+                    (_, _, Some(n)) => format!("Saved. {n}"),
                     _ => s.saved_note(&before).into(),
                 };
                 w.set_save_status(note.into());
-                start(s.clone());
             });
         }
         {
@@ -2239,8 +2427,8 @@ mod app {
                     Ok(()) => "Live asks again before it uses Gemini Live or OpenAI Realtime.".to_string(),
                     Err(e) => e,
                 };
-                w.set_save_status(note.into());
-                start(s);
+                let step = start(s, Why::Saved, None);
+                w.set_save_status(step.note().map_or(note.clone(), |n| format!("{note} {n}")).into());
             });
         }
         // The key rows: under each picker (Settings > Models and Voice), and
@@ -2284,6 +2472,7 @@ mod app {
                     // pane wants to use it, so its model is picked (and saved)
                     // now; the Live model stays while Live is on. A key saved
                     // for speech or Live (the Voice pane) changes no planner.
+                    let mut said = "The key is saved.".to_string();
                     if let Some(w) = sw.upgrade()
                         && Some(w.get_pane()) == popover::Offer::Settings(live::Fix::Models).pane()
                     {
@@ -2295,18 +2484,29 @@ mod app {
                                 Ok(()) => format!("Saved. {} is now the planner.", s.provider),
                                 Err(e) => e,
                             };
-                            w.set_save_status(note.into());
+                            w.set_save_status(note.clone().into());
+                            said = note;
                         }
                     }
-                    start2(settings2.borrow().clone()); // a new key restarts the brain
+                    // A new key restarts the brain (after a running task).
+                    let s = settings2.borrow().clone();
+                    let step = start2(s, Why::KeySaved, None);
+                    if let (Some(n), Some(w)) = (step.note(), sw.upgrade()) {
+                        w.set_save_status(format!("{said} {n}").into());
+                    }
                 }
                 redraw_keys();
                 ok
             });
             let (keys2, settings2, start2) = (keys.clone(), settings.clone(), start.clone());
+            let sw = settings_win.as_weak();
             settings_win.on_remove_key(move |env| {
                 if providers::remove(&env, keys2.as_ref(), &mut lock(statuses())).is_ok() {
-                    start2(settings2.borrow().clone());
+                    let s = settings2.borrow().clone();
+                    let step = start2(s, Why::KeyRemoved(&env), None);
+                    if let (Some(n), Some(w)) = (step.note(), sw.upgrade()) {
+                        w.set_save_status(format!("The key is removed. {n}").into());
+                    }
                 }
                 redraw_keys();
             });
@@ -2353,8 +2553,10 @@ mod app {
         let mode_refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
             mode_items.iter().map(|m| m as &dyn tray_icon::menu::IsMenuItem).collect();
         let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &mode_refs).map_err(|e| e.to_string())?;
+        let shortcut = popover.get_hide_shortcut();
+        let open = if shortcut.is_empty() { "Open SkyNet".to_string() } else { format!("Open SkyNet\t{shortcut}") };
         let menu = Menu::with_items(&[
-            &MenuItem::with_id("open", format!("Open SkyNet	{}", settings.borrow().show_hotkey), true, None),
+            &MenuItem::with_id("open", open, true, None),
             &MenuItem::with_id("settings", "Settings…", true, None),
             &MenuItem::with_id("history", "History…", true, None),
             &PredefinedMenuItem::separator(),
@@ -2395,20 +2597,21 @@ mod app {
             let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
             let (cmds, talking, live_switch, replies, settings) =
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
-            let settings_hide = settings_win.as_weak();
-            let bind_first = bind_first.clone();
+            let (bind_first, apply_waiting, changes) = (bind_first.clone(), apply_waiting.clone(), changes.clone());
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                apply_waiting(false);
+                // By what Windows shows, not only what the toolkit believes;
+                // the popover only: Settings may hold unsaved edits.
+                let toggle_popover = |p: &Popover, by: &str| {
+                    if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE)) == Toggle::Hide {
+                        hide_popover(p, by);
+                    } else {
+                        show_popover(p, dark_now(&settings.borrow()));
+                    }
+                };
                 while show_rx.try_recv().is_ok() {
                     if let Some(p) = pw.upgrade() {
-                        if p.window().is_visible() {
-                            trace("hidden (shortcut)", &p);
-                            let _ = p.hide();
-                            if let Some(w) = settings_hide.upgrade() {
-                                let _ = w.hide();
-                            }
-                        } else {
-                            show_popover(&p, dark_now(&settings.borrow()));
-                        }
+                        toggle_popover(&p, "shortcut");
                     }
                 }
                 while let Ok(t) = talk_rx.try_recv() {
@@ -2427,10 +2630,7 @@ mod app {
                                 .or_else(|| bind_first(&s));
                             if let Some(why) = blocked {
                                 if let Some(p) = pw.upgrade() {
-                                    p.set_message(why.into());
-                                    if system::on_screen(POPOVER_TITLE) != Some(true) {
-                                        show_popover(&p, dark_now(&settings.borrow()));
-                                    }
+                                    say(&p, &why, dark_now(&s));
                                 }
                                 continue;
                             }
@@ -2438,12 +2638,13 @@ mod app {
                                 Ok(l) => {
                                     *talking.borrow_mut() = Some(l);
                                     if let Some(p) = pw.upgrade() {
+                                        p.set_message("".into()); // about an earlier request
                                         p.set_talking(true);
                                     }
                                 }
                                 Err(e) => {
                                     if let Some(p) = pw.upgrade() {
-                                        p.set_message(e.into());
+                                        say(&p, &e, dark_now(&s));
                                     }
                                 }
                             }
@@ -2454,15 +2655,19 @@ mod app {
                             }
                             let Some(l) = talking.borrow_mut().take() else { continue };
                             // Off the UI thread: the microphone takes a moment to close.
-                            let pw = pw.clone();
+                            let (pw, changes, dark) = (pw.clone(), changes.clone(), dark_now(&settings.borrow()));
+                            // (As running from here: it is on its way.)
+                            lock(&changes).asked(Instant::now());
                             std::thread::spawn(move || {
-                                if !l.finish() {
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(p) = pw.upgrade() {
-                                            p.set_message("Hold Ctrl+Space while you talk, then let go.".into());
-                                        }
-                                    });
+                                if l.finish() {
+                                    return;
                                 }
+                                lock(&changes).not_asked();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(p) = pw.upgrade() {
+                                        say(&p, "Hold Ctrl+Space while you talk, then let go.", dark);
+                                    }
+                                });
                             });
                         }
                     }
@@ -2470,14 +2675,8 @@ mod app {
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
                     match id.as_str() {
-                        // By what Windows shows, not only what the toolkit believes.
-                        "toggle"
-                            if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE))
-                                == Toggle::Hide =>
-                        {
-                            hide_popover(&p, "tray");
-                        }
-                        "toggle" | "open" => show_popover(&p, dark_now(&settings.borrow())),
+                        "toggle" => toggle_popover(&p, "tray"),
+                        "open" => show_popover(&p, dark_now(&settings.borrow())),
                         "settings" => p.invoke_open_settings(),
                         "history" => panels.show_history(),
                         "quit" => {
@@ -2526,7 +2725,10 @@ mod app {
             Rc::new(move || {
                 let Some(w) = w.upgrade() else { return };
                 let s = settings.borrow();
-                *flow.borrow_mut() = Flow::new(&s);
+                let mut f = Flow::new(&s);
+                // What Windows does now, as in Settings.
+                f.at_login = login::enabled(&login::Registry).unwrap_or(f.at_login);
+                *flow.borrow_mut() = f;
                 w.set_key_value("".into());
                 w.set_error("".into());
                 w.set_confirm_leave(false);
@@ -2544,6 +2746,18 @@ mod app {
                 system::to_front("Set up SkyNet");
             })
         };
+        {
+            // Asked for by a start before the disclosure is accepted: setup
+            // as it stands when it is open already.
+            let (w, open) = (onboard.as_weak(), open_onboarding.clone());
+            *setup_window.borrow_mut() = Some(Rc::new(move || {
+                if w.upgrade().is_some_and(|w| w.window().is_visible()) {
+                    system::to_front("Set up SkyNet");
+                } else {
+                    open();
+                }
+            }));
+        }
         {
             let (sw, ow, flow2, keys2) = (settings_win.as_weak(), onboard.as_weak(), flow.clone(), keys.clone());
             KEY_REDRAW.with(|h| {
@@ -2567,15 +2781,26 @@ mod app {
             onboard.on_test_key(move |env, value| test_key(env.to_string(), value.to_string(), keys2.clone()));
             // A key saved in setup changes no choice: the Demo, once chosen,
             // stays the model (the popover names the saved key it could be).
-            let keys2 = keys.clone();
+            // The session gets it when setup closes.
+            let (keys2, changes2) = (keys.clone(), changes.clone());
             onboard.on_save_key(move |env, value| {
                 let ok = providers::save(&env, &value, keys2.as_ref(), &mut lock(statuses())).is_ok();
+                if ok {
+                    lock(&changes2).key_changed();
+                }
                 redraw_keys();
                 ok
             });
-            let keys2 = keys.clone();
+            // Setup run again: a removed key leaves the running session too.
+            let (keys2, changes2) = (keys.clone(), changes.clone());
+            let (settings2, start2) = (settings.clone(), start.clone());
             onboard.on_remove_key(move |env| {
-                let _ = providers::remove(&env, keys2.as_ref(), &mut lock(statuses()));
+                let removed = providers::remove(&env, keys2.as_ref(), &mut lock(statuses())).is_ok();
+                let runs = lock(&changes2).has_session();
+                if removed && runs {
+                    let s = settings2.borrow().clone();
+                    start2(s, Why::KeyRemoved(&env), None);
+                }
                 redraw_keys();
             });
         }
@@ -2587,7 +2812,7 @@ mod app {
         {
             let (w, flow, settings, keys, start, path) =
                 (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone(), start.clone(), settings_path.clone());
-            let (pw, sp, live) = (popover.as_weak(), speech.clone(), live_switch.clone());
+            let (pw, sp, live, changes) = (popover.as_weak(), speech.clone(), live_switch.clone(), changes.clone());
             onboard.on_next(move || {
                 let Some(w) = w.upgrade() else { return };
                 let mut f = flow.borrow_mut();
@@ -2599,7 +2824,7 @@ mod app {
                     f.live_active = lock(&live).active();
                     let done = f.finish(&mut s, &path, keys.as_ref(), &login::Registry, &exe);
                     let _ = w.hide();
-                    start(s.clone());
+                    start(s.clone(), Why::Saved, done.err());
                     if let Some(p) = pw.upgrade() {
                         show_popover(&p, dark_now(&s));
                     }
@@ -2607,14 +2832,15 @@ mod app {
                     if let Some(m) = speech_model::after_setup(&s.stt, &speech_model::models_root_now()) {
                         sp.download(m.spec, true);
                     }
-                    if let (Err(e), Some(p)) = (done, pw.upgrade()) {
-                        p.set_message(e.into());
-                    }
                     return;
                 }
                 f.key = w.get_key_value().to_string();
+                let pasted = !f.key.trim().is_empty();
                 match f.next(&mut s, keys.as_ref()) {
                     Ok(()) => {
+                        if pasted {
+                            lock(&changes).key_changed();
+                        }
                         w.set_key_value("".into());
                         if let Err(e) = s.save(&path) {
                             w.set_error(e.into());
@@ -2675,7 +2901,7 @@ mod app {
                     Leave::Close => {
                         let _ = w.hide();
                         let dark = dark_now(&s);
-                        start(s); // a no-op when the brain already runs these settings
+                        start(s, Why::Saved, None); // a no-op when the session already runs these settings
                         if let Some(p) = pw.upgrade() {
                             show_popover(&p, dark);
                         }
@@ -2737,11 +2963,16 @@ mod app {
         {
             let (w, flow, settings, keys, path) =
                 (onboard.as_weak(), flow.clone(), settings.clone(), keys.clone(), settings_path.clone());
-            let (sup, cmds, live) = (sup.clone(), cmds.clone(), live_switch.clone());
+            let (sup, cmds, live, changes) = (sup.clone(), cmds.clone(), live_switch.clone(), changes.clone());
             onboard.on_try_it(move || {
                 let Some(w) = w.upgrade() else { return };
                 let mut f = flow.borrow_mut();
                 if f.trial.running() {
+                    return;
+                }
+                // It takes the session: never from under a running task.
+                if lock(&changes).working(Instant::now()) {
+                    w.set_error(changes::TRY_LATER.into());
                     return;
                 }
                 read_back(&w, &mut f);
@@ -2755,6 +2986,7 @@ mod app {
                 if f.trial.start(&s, keys.as_ref()) {
                     let mut dry = s.clone();
                     dry.mode = "dry-run".into();
+                    lock(&changes).started(&dry);
                     // Through the session's queue like every mode change, so
                     // a Background Prepare already queued cannot be overtaken
                     // (its failure comes back as the session's Disconnected).
@@ -2768,11 +3000,12 @@ mod app {
                         let _ = slint::invoke_from_event_loop(move || to_try(&Event::Error(e)));
                     }
                 }
-                sync_trial(&w, &f);
+                // All of it: setup is finished now, and closing it says so.
+                sync_onboarding(&w, &f, keys.as_ref(), &s, &lock(statuses()));
             });
         }
         {
-            let (w, flow, settings, start) = (onboard.as_weak(), flow.clone(), settings.clone(), start.clone());
+            let (w, flow, settings, restart) = (onboard.as_weak(), flow.clone(), settings.clone(), restart.clone());
             TRY_EVENTS.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move |e: &Event| {
                     let Some(w) = w.upgrade() else { return };
@@ -2780,7 +3013,7 @@ mod app {
                     if f.trial.on_event(e)
                         && let Ok(s) = settings.try_borrow()
                     {
-                        start(s.clone()); // back to the mode the user picked
+                        restart(s.clone()); // back to the mode the user picked
                     }
                     sync_trial(&w, &f);
                 }));
@@ -2893,7 +3126,7 @@ mod app {
         if onboarding::needed(&settings.borrow()) {
             open_onboarding();
         } else {
-            start(settings.borrow().clone());
+            start(settings.borrow().clone(), Why::Saved, None);
             if !tray_only {
                 // Once the event loop runs: shown before it, Windows counted
                 // the popover as visible but nothing was drawn until a click.

@@ -26,6 +26,12 @@ pub fn toggle(toolkit: bool, os: Option<bool>) -> Toggle {
     }
 }
 
+/// Whether the person can see a window Windows calls `visible`: a minimized
+/// one counts as visible to Windows, but a toggle must bring it back.
+pub fn on_screen(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
+}
+
 /// After a show: Windows still has it hidden, so show it ourselves.
 pub fn needs_force(os_after_show: Option<bool>) -> bool {
     os_after_show == Some(false)
@@ -34,6 +40,13 @@ pub fn needs_force(os_after_show: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minimized_window_is_shown_not_hidden() {
+        assert!(on_screen(true, false));
+        assert!(!on_screen(true, true) && !on_screen(false, false));
+        assert_eq!(toggle(true, Some(on_screen(true, true))), Toggle::Reshow);
+    }
 
     #[test]
     fn the_toggle_follows_what_is_on_screen() {

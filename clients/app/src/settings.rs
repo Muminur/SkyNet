@@ -320,10 +320,11 @@ impl Settings {
     }
 
     /// What Settings says after a save, `before` being the settings it
-    /// replaced. Every save starts a new session (a running task ends), but
-    /// the brain's process is restarted only when what it reads at start
-    /// changed (`brain_env`): `Supervisor::ensure` keeps a running brain whose
-    /// environment is the same.
+    /// replaced. A session starts again only when something it uses changed,
+    /// and after a running task (`changes.rs`); the brain's process is
+    /// restarted only when what it reads at start changed (`brain_env`):
+    /// `Supervisor::ensure` keeps a running brain whose environment is the
+    /// same.
     pub fn saved_note(&self, before: &Settings) -> &'static str {
         if self.brain_env() == before.brain_env() {
             "Saved. These settings apply without restarting the brain."
@@ -792,7 +793,7 @@ mod tests {
         assert_eq!((s.provider.as_str(), s.live_provider.as_str()), (OPENAI_PLANNER, GEMINI_LIVE));
     }
 
-    /// Save always starts a new session, but the brain's process restarts only
+    /// Save may start a new session, but the brain's process restarts only
     /// when its environment changed (`Supervisor::ensure`): the note must not
     /// promise a restart that does not happen.
     #[test]
