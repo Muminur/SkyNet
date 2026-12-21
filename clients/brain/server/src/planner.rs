@@ -366,7 +366,7 @@ pub struct Brain {
     talk_streak: u32,
     /// The step_done check on its way, with the decider it borrowed
     /// (`start_early_done`), and what it said when that ends the task.
-    early: Option<std::sync::mpsc::Receiver<(Box<dyn Decider>, Option<f64>)>>,
+    early: Option<std::sync::mpsc::Receiver<EarlyDone>>,
     early_done: Option<f64>,
     /// Turns in a row whose `done` was not accepted.
     done_streak: u32,
@@ -2950,6 +2950,9 @@ fn no_picture(platform: &str, instant: bool) -> &'static str {
         }
     }
 }
+
+/// A decider lent to a check on another thread, and what it answered.
+type EarlyDone = (Box<dyn Decider>, Option<f64>);
 
 /// The step_done probability `decider` gives for `text` on `frame`, or None.
 fn step_done_of(decider: &mut dyn Decider, text: &str, frame: &Frame, timeout: Duration) -> Option<f64> {
