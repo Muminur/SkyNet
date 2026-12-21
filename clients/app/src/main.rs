@@ -2023,9 +2023,11 @@ mod app {
         let start = {
             let (restart, changes, live_switch, kept, pw) =
                 (restart.clone(), changes.clone(), live_switch.clone(), kept.clone(), popover.as_weak());
+            let pill = pill.clone();
             Rc::new(move |s: Settings, why: Why, trouble: Option<String>| -> changes::Step {
                 let live = lock(&live_switch).on();
                 let step = lock(&changes).change(&s, why, live, Instant::now());
+                step.end_task(&pill);
                 let mut notes: Vec<String> = trouble.into_iter().collect();
                 match &step {
                     changes::Step::Now { stopped } => {

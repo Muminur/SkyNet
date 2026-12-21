@@ -446,6 +446,9 @@ pub fn run<T: Transport>(
                     notify(Event::Live { on: false, error: None });
                 }
                 drop(client.take());
+                // The stop that ended the old session's task (`Step::end_task`)
+                // is not one for the new session.
+                pill.stop_flag().clear();
                 (target, restore, restore_at, retry_at) = (None, None, None, None);
                 (busy, lines, reported) = (false, BTreeMap::new(), 0);
                 (prepared, missing) = (None, None);
@@ -706,8 +709,10 @@ pub fn run<T: Transport>(
                         notify(Event::Tasks(vec![]));
                         (retry_at, retry_wait) = (None, RETRY_FIRST);
                     } else {
+                        // From now, not from before the try: a try that took long
+                        // to fail is waited after as well.
                         retry_wait = next_retry(retry_wait);
-                        retry_at = Some(now + retry_wait);
+                        retry_at = Some(Instant::now() + retry_wait);
                     }
                 }
                 Some(_) => {}
@@ -2449,6 +2454,146 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&Event::Disconnected("the brain did not start within 20 s".into())));
         assert!(seen.contains(&Event::Error(offline_note(true))), "a request meanwhile hears it is on its way: {seen:?}");
+    }
+
+    /// A try that takes long to fail (a brain that never says it is up) is
+    /// followed by the whole wait, like one that failed at once.
+    #[test]
+    fn the_wait_before_the_next_try_starts_when_the_last_one_failed() {
+        let (tx, rx) = channel();
+        let session = std::thread::spawn(move || {
+            run::<MemTransport>(rx, Arc::new(|_| {}), Pill::default(), |_t| Err("unused".into()))
+        });
+        let slow = Duration::from_millis(1200); // longer than the wait after the second try
+        let tries: Arc<Mutex<Vec<(Instant, Instant)>>> = Arc::default();
+        let t2 = tries.clone();
+        tx.send(Cmd::Prepare(Box::new(move || {
+            let began = Instant::now();
+            std::thread::sleep(slow);
+            t2.lock().unwrap().push((began, Instant::now()));
+            Err("the brain did not start".into())
+        })))
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        while tries.lock().unwrap().len() < 3 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let tries = tries.lock().unwrap();
+        let waited = tries[2].0 - tries[1].1;
+        assert!(waited >= next_retry(RETRY_FIRST), "only {waited:?} after the second try");
+    }
+
+    /// An input backend whose every line takes a moment, so a batch runs long
+    /// enough to be stopped in the middle. Posts nothing anywhere.
+    struct SlowInput(Arc<Mutex<usize>>);
+
+    impl Input for SlowInput {
+        fn name(&self) -> &'static str {
+            "slow-fake"
+        }
+        fn post(&mut self, _: &[PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            *self.0.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_millis(40));
+            Ok("pid-events")
+        }
+    }
+
+    /// The person turns confirmations on, or picks a safer mode, while a
+    /// Background task works through a batch: the rest of the batch never
+    /// runs, a question asked meanwhile is a no, and the session under the new
+    /// settings is not a stopped one.
+    #[test]
+    fn a_safer_setting_ends_the_running_batch_and_not_the_new_session() {
+        use crate::changes::{Changes, Step, Why};
+        let was = crate::Settings {
+            disclosure: crate::disclosure::VERSION,
+            mode: "background".into(),
+            app: "Notepad".into(),
+            confirmations: false,
+            ..Default::default()
+        };
+        for now in [
+            crate::Settings { confirmations: true, ..was.clone() },
+            crate::Settings { mode: "guide".into(), ..was.clone() },
+            crate::Settings { mode: "dry-run".into(), ..was.clone() },
+        ] {
+            let what = format!("{} with confirmations {}", now.mode, now.confirmations);
+            let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..2).map(|_| mem_pair()).unzip();
+            transports.reverse();
+            for (b, id) in brains.iter_mut().zip(["s_1", "s_2"]) {
+                b.send_text(encode(ev::SESSION_CREATED, Some(id), 0.0, 1, &json!({"session": id, "brain": "b"}))).unwrap();
+            }
+            let posts: Arc<Mutex<Vec<Arc<Mutex<usize>>>>> = Arc::default();
+            let (p2, pill) = (posts.clone(), Pill::default());
+            let (tx, rx) = channel();
+            let session_pill = pill.clone();
+            let session = std::thread::spawn(move || {
+                run(rx, Arc::new(|_| {}), session_pill, move |_t| {
+                    let binding = Some(TargetBinding { pid: 42, start_time: 1 });
+                    let mut backends = fakes::backends(binding).0;
+                    let count: Arc<Mutex<usize>> = Arc::default();
+                    p2.lock().unwrap().push(count.clone());
+                    backends.input = Box::new(SlowInput(count));
+                    let transport = transports.pop().ok_or("two connections in this test")?;
+                    Ok(Parts { transport, backends, monitor: None, binding, overlay: None, clipboard: None })
+                })
+            });
+            let prepare = |s: &crate::Settings| {
+                let t = Target::for_settings(s, "mem".into());
+                tx.send(Cmd::Prepare(Box::new(move || Ok(Some(t.clone()))))).unwrap();
+            };
+            // `frame_seq` 1: the frame that goes out with the request.
+            let batch = |mode: &str, lines: usize| -> Value {
+                let cmd = |i| json!({"cmd_id": format!("c_{i}"), "line": "click 150 150", "frame_seq": 1, "mode": mode});
+                json!({"cmds": (0..lines).map(cmd).collect::<Vec<_>>()})
+            };
+            let start = Instant::now();
+            let mut changes = Changes::default();
+            assert_eq!(changes.change(&was, Why::Saved, false, start), Step::Now { stopped: None });
+            changes.started(&was);
+            prepare(&was);
+            tx.send(Cmd::Ask("fill in the form".into())).unwrap();
+            recv(&mut brains[0], "input.text.append");
+            changes.asked(Instant::now());
+            // The batch, and a question right behind it.
+            brains[0].send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &batch("background", 100))).unwrap();
+            let ask = json!({"confirm_id": "k_1", "summary": "Send the form", "countdown_s": 30.0});
+            brains[0].send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 3, &ask)).unwrap();
+            let first = loop {
+                if let Some(p) = posts.lock().unwrap().first().filter(|p| *p.lock().unwrap() >= 2) {
+                    break p.clone();
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}: the batch never ran");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+
+            let step = changes.change(&now, Why::Saved, false, Instant::now());
+            assert!(matches!(step, Step::Now { stopped: Some(_) }), "{what}: {step:?}");
+            step.end_task(&pill);
+            let (changed, before) = (Instant::now(), *first.lock().unwrap());
+            prepare(&now);
+            tx.send(Cmd::Ask("go on".into())).unwrap();
+            // The new session is there at once, nothing was asked, and it works.
+            recv(&mut brains[1], "input.text.append");
+            assert!(changed.elapsed() < Duration::from_secs(2), "{what}: {:?}", changed.elapsed());
+            assert!(pill.shown().is_none(), "{what}: the old session's question is a no");
+            assert!(*first.lock().unwrap() <= before + 1, "{what}: only the line in progress ended");
+            assert!(!pill.stop_flag().raised(), "{what}: the new session is not a stopped one");
+            brains[1].send_text(encode(ev::COMMANDS, Some("s_2"), 1.0, 2, &batch(&now.mode, 3))).unwrap();
+            let r = recv(&mut brains[1], ev::COMMAND_RESULTS)["data"]["results"].clone();
+            let all: Vec<&Value> = r.as_array().unwrap().iter().collect();
+            if now.mode == "guide" {
+                assert!(all.iter().all(|r| r["ok"] == false), "Guide never acts: {r}");
+            } else {
+                assert!(all.len() == 3 && all.iter().all(|r| r["ok"] == true), "{what}: {r}");
+            }
+            let second = *posts.lock().unwrap()[1].lock().unwrap();
+            assert_eq!(second, if now.mode == "background" { 3 } else { 0 }, "{what}");
+            tx.send(Cmd::Quit).unwrap();
+            session.join().unwrap();
+        }
     }
 
     #[test]

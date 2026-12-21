@@ -15,6 +15,7 @@
 use std::time::{Duration, Instant};
 
 use crate::live::Company;
+use crate::pill::Pill;
 use crate::session::{Event, Target};
 use crate::{Settings, disclosure, history, providers, targets};
 
@@ -82,6 +83,16 @@ impl Step {
             Step::Setup => Some("SkyNet starts once setup is finished."),
             Step::Wait(note) | Step::Now { stopped: Some(note) } => Some(note),
             Step::Keep | Step::Now { stopped: None } => None,
+        }
+    }
+
+    /// Ends the running task when this change does, as the person's Stop
+    /// would: before the new session is asked for, since the session's thread
+    /// takes no command while it works through a batch. The new session
+    /// starts with the stop cleared (`session::run`, `Cmd::Prepare`).
+    pub fn end_task(&self, pill: &Pill) {
+        if matches!(self, Step::Now { stopped: Some(_) }) {
+            pill.stop();
         }
     }
 }
