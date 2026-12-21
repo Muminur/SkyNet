@@ -1758,6 +1758,9 @@ slint::slint! {
         // before may reach it.
         property <string> env: root.data.env;
         changed env => { root.start-over(); }
+        // Back in this section with a key pasted over a saved one: shown, not
+        // only saved with the rest.
+        init => { root.replacing = root.data.saved && root.value != ""; }
         changed saves => { root.start-over(); }
         function save-now() {
             if (root.value != "" && root.save(root.data.env, root.value)) {
@@ -2104,7 +2107,7 @@ slint::slint! {
                                         spacing: 6px;
                                         Field { text <=> root.show-hotkey; placeholder: "Ctrl+Alt+S"; }
                                         Hint {
-                                            text: "Shows SkyNet from anywhere, or hides it with Settings, History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
+                                            text: "Shows SkyNet from anywhere, or hides it with History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
                                         }
                                     }
                                 }
@@ -2583,7 +2586,11 @@ slint::slint! {
                 }
                 if root.step == 0: Rectangle {
                     height: 150px;
-                    background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%);
+                    // At 125 % the renderer can leave out the row of pixels where
+                    // two stops meet: the stops' own colours lie behind it.
+                    background: Theme.hero-2;
+                    Rectangle { y: parent.height * 0.6; height: parent.height * 0.4; background: Theme.hero-3; }
+                    Rectangle { background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%); }
                     VerticalLayout {
                         alignment: center;
                         spacing: 10px;

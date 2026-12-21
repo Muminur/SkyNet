@@ -1248,9 +1248,20 @@ impl<T: Transport> Client<T> {
     }
 }
 
+/// How long a client that ends goes on trying to let go of what the OS keeps
+/// down (Windows blocks input while UAC or the lock screen is up). Shorter
+/// than the app waits for its session at Quit (3 s).
+const RELEASE_AT_END: Duration = Duration::from_millis(1500);
+
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        // No poll comes after this one to try again.
+        let end = Instant::now() + RELEASE_AT_END;
+        while !self.cfg.mode.posts_nothing() && !self.b.input.held().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            self.b.input.retry_release();
+        }
     }
 }

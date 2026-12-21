@@ -1020,6 +1020,25 @@ fn every_poll_lets_go_again_of_what_the_os_kept_down() {
     assert_eq!(*h.release_retries.borrow(), before + 2);
 }
 
+/// The session is replaced or ends while UAC blocks input: no later poll
+/// tries again, so the end itself does, for a moment.
+#[test]
+fn a_client_that_ends_lets_go_again_of_what_the_os_kept_down() {
+    let (mut c, mut brain, h) = drive_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    *h.release_blocked.borrow_mut() = 3;
+    drop(c);
+    assert!(h.held.borrow().is_empty(), "nothing stays down");
+    // One that stays blocked does not hold up the end for long.
+    let (mut c, mut brain, h) = drive_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    *h.release_blocked.borrow_mut() = u32::MAX;
+    let t0 = std::time::Instant::now();
+    drop(c);
+    let took = t0.elapsed().as_secs_f64();
+    assert!((1.0..2.5).contains(&took), "{took} s");
+}
+
 #[test]
 fn background_mode_never_takes_over_but_esc_twice_still_stops() {
     let (mut c, mut brain, h) = session(Mode::Background, true);

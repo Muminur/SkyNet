@@ -612,7 +612,8 @@ pub struct Ready {
 
 /// Check again, then stream the setup into `dir` with the manifest's size as a
 /// hard cap and keep it only when its SHA-256 matches the signed manifest.
-/// Writes nothing outside `dir`; a failed download leaves no file.
+/// Writes nothing outside `dir`, and there only in a folder of its own that
+/// was not there before ([`fresh_folder`]); a failed download leaves nothing.
 pub fn download(
     http: &dyn Http,
     digest: &dyn Digest,
@@ -629,7 +630,8 @@ pub fn download(
     };
     let a = &offer.asset;
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    let part = dir.join(format!(".download-{}.part", std::process::id()));
+    let own = fresh_folder(dir)?;
+    let part = own.join(".download.part");
     let result = (|| -> Result<PathBuf, String> {
         let answer = open(http, feed, &feed.asset_url(&offer.tag, &a.name), ACCEPT_FILE)?;
         let mut file = std::fs::File::create(&part).map_err(|e| format!("Cannot write {}: {e}", part.display()))?;
@@ -659,7 +661,7 @@ pub fn download(
                 "The download does not match the signed manifest (SHA-256), so it was refused and deleted.".into()
             );
         }
-        let fin = dir.join(&a.name);
+        let fin = own.join(&a.name);
         std::fs::rename(&part, &fin).map_err(|e| format!("Cannot save {}: {e}", fin.display()))?;
         Ok(fin)
     })();
@@ -667,9 +669,30 @@ pub fn download(
         Ok(path) => Ok(Ready { offer, path }),
         Err(e) => {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_dir(&own);
             Err(e)
         }
     }
+}
+
+/// What a download's folder is called ([`is_download_folder`]).
+const FOLDER: &str = "download-";
+
+/// A new folder in `dir` for one download: nothing put there earlier (a DLL
+/// beside the setup, say) is next to what will be run.
+fn fresh_folder(dir: &Path) -> Result<PathBuf, String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let own = dir.join(format!("{FOLDER}{}-{}", std::process::id(), now.as_nanos()));
+    // (`create_dir`: one that exists is an error.)
+    std::fs::create_dir(&own).map_err(|e| format!("Cannot create {}: {e}", own.display()))?;
+    Ok(own)
+}
+
+/// A folder a former download made: removed at start, with what is in it.
+pub fn is_download_folder(name: &str) -> bool {
+    name.strip_prefix(FOLDER)
+        .and_then(|r| r.split_once('-'))
+        .is_some_and(|(a, b)| [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
 }
 
 // ------------------------------------------------------------------- install
@@ -685,11 +708,29 @@ pub fn setup_args(speech_model: bool) -> Vec<std::ffi::OsString> {
     vec!["/passive".into(), "/norestart".into(), model.into()]
 }
 
+/// `path` opened so that, on Windows, nobody can write, replace, rename or
+/// delete it until this is dropped; reading and running it still work.
+fn hold(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        how.share_mode(FILE_SHARE_READ);
+    }
+    how.open(path)
+}
+
 /// Prove the setup again (it sat in a folder this user can write), then
-/// start it. The caller quits right after, so it can replace the files.
+/// start it. It is held ([`hold`]) from before the proof until it runs, so
+/// what was proved is what starts. The caller quits right after, so the
+/// setup can replace the files.
 pub fn install(launch: &dyn Launch, digest: &dyn Digest, ready: &Ready, speech_model: bool) -> Result<(), String> {
-    let ok = digest.sha256(&ready.path).map(|d| hex(&d) == ready.offer.asset.sha256).unwrap_or(false);
+    let held = hold(&ready.path);
+    let ok = held.is_ok() && digest.sha256(&ready.path).is_ok_and(|d| hex(&d) == ready.offer.asset.sha256);
     if !ok {
+        drop(held);
         let _ = std::fs::remove_file(&ready.path);
         return Err("The downloaded installer changed since it was verified, so it was deleted. Check again.".into());
     }
@@ -1317,7 +1358,13 @@ mod tests {
         let dir = tmp("dl");
         let h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
         let r = download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir).unwrap();
-        assert_eq!(r.path, dir.join(SETUP_NAME));
+        assert_eq!(r.path.file_name().unwrap(), SETUP_NAME);
+        let own = r.path.parent().unwrap();
+        assert_eq!(own.parent(), Some(dir.as_path()));
+        assert!(is_download_folder(own.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(std::fs::read_dir(own).unwrap().count(), 1, "nothing beside the setup");
+        let next = download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir).unwrap();
+        assert_ne!(next.path, r.path, "a folder of its own each time");
         assert_eq!(std::fs::read(&r.path).unwrap(), SETUP);
         let cdn_host = "https://release-assets.githubusercontent.com/";
         assert!(h.asked().iter().any(|u| u.starts_with(cdn_host)), "redirect followed");
@@ -1368,8 +1415,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Between the proof and the start nobody can put another file there.
+    #[cfg(windows)]
+    #[test]
+    fn the_proved_setup_cannot_be_swapped_before_it_runs() {
+        /// Tries what a program waiting for its moment would.
+        #[derive(Default)]
+        struct Swap(std::sync::Mutex<Vec<&'static str>>);
+        impl Launch for Swap {
+            fn spawn(&self, program: &Path, _args: &[std::ffi::OsString]) -> Result<(), String> {
+                let (away, folder) = (program.with_extension("old"), program.parent().unwrap());
+                let mut done = self.0.lock().unwrap();
+                if std::fs::write(program, b"evil").is_ok() {
+                    done.push("written");
+                }
+                if std::fs::rename(program, &away).is_ok() {
+                    done.push("renamed");
+                }
+                if std::fs::remove_file(program).is_ok() {
+                    done.push("deleted");
+                }
+                if std::fs::rename(folder, folder.with_extension("x")).is_ok() {
+                    done.push("folder moved");
+                }
+                Ok(())
+            }
+        }
+        let dir = tmp("hold");
+        let h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
+        let r = download(&h, &digest(), &Feed::default(), &trust(), "0.2.0", false, &dir).unwrap();
+        let l = Swap::default();
+        install(&l, &digest(), &r, true).unwrap();
+        assert_eq!(*l.0.lock().unwrap(), Vec::<&str>::new());
+        assert_eq!(std::fs::read(&r.path).unwrap(), SETUP);
+        std::fs::remove_dir_all(dir).unwrap(); // and let go of afterwards
+    }
+
     #[test]
     fn leftovers_are_only_our_downloads() {
+        assert!(is_download_folder("download-42-1766300000000000000"));
+        for other in ["download-", "download-42", "download-42-", "download-a-1", "my download-1-2", "logs"] {
+            assert!(!is_download_folder(other), "{other}");
+        }
         let names: Vec<String> = [SETUP_NAME, ".download-42.part", "notes.txt", "SkyNet-0.2.0-x64.MSI", "other.exe"]
             .map(String::from)
             .into();

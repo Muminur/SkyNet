@@ -69,6 +69,20 @@ fn event(name: &str) -> Result<Handle, String> {
     unsafe { CreateEventW(None, false, false, &HSTRING::from(name)) }.map(Handle).map_err(|e| format!("instance: {e}"))
 }
 
+/// What a start found.
+pub enum Start {
+    /// This is the only SkyNet: it runs.
+    First(Instance),
+    /// Another one runs and shows its popover: this start ends.
+    Shown,
+    /// Another one is there but neither answered nor ended in time.
+    NoAnswer,
+}
+
+/// Said for [`Start::NoAnswer`], when the person started SkyNet.
+pub const NO_ANSWER: &str = "SkyNet is already running, but it does not answer. Wait a moment and start it again. If that \
+     does not help, end skynet.exe in Task Manager first.";
+
 /// Held by the running SkyNet, on the thread that started it. Dropped (or
 /// the process ended): the next one may run.
 pub struct Instance {
@@ -99,9 +113,9 @@ impl Drop for Instance {
     }
 }
 
-/// Some: this is the only SkyNet. None: another one runs (and shows its
-/// popover, when `show`), so this start ends.
-pub fn only(name: &str, show: bool, patience: Duration) -> Result<Option<Instance>, String> {
+/// The only SkyNet, or what became of asking the one that runs to show its
+/// popover (`show`; else it is not asked, only waited for).
+pub fn only(name: &str, show: bool, patience: Duration) -> Result<Start, String> {
     // SAFETY: a named mutex, opened when it exists, not taken yet.
     let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(format!("Local\\{name}"))) }
         .map(Handle)
@@ -126,8 +140,11 @@ pub fn only(name: &str, show: bool, patience: Duration) -> Result<Option<Instanc
         // SAFETY: two handles owned here.
         let w = unsafe { WaitForMultipleObjects(&[mutex.0, answer.0], false, step.as_millis() as u32) };
         first = mine(w);
+        if w == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            return Ok(Start::Shown);
+        }
         if !first && (w != WAIT_TIMEOUT || Instant::now() >= end) {
-            return Ok(None);
+            return Ok(Start::NoAnswer);
         }
     }
     ask.wait(0); // what was asked of the one before is over
@@ -144,7 +161,7 @@ pub fn only(name: &str, show: bool, patience: Duration) -> Result<Option<Instanc
             }
         })
         .map_err(|e| format!("instance: {e}"))?;
-    Ok(Some(Instance { mutex, asked, leaving }))
+    Ok(Start::First(Instance { mutex, asked, leaving }))
 }
 
 #[cfg(test)]
@@ -155,41 +172,64 @@ mod tests {
         format!("SkyNet.Test.{test}.{}", std::process::id())
     }
 
+    fn first(name: &str) -> Instance {
+        match only(name, true, PATIENCE).unwrap() {
+            Start::First(i) => i,
+            _ => panic!("nothing runs yet"),
+        }
+    }
+
     /// Another process's start (its own thread: a mutex belongs to one).
-    fn start(name: &str, show: bool, patience: Duration) -> bool {
+    fn start(name: &str, show: bool, patience: Duration) -> &'static str {
         let name = name.to_string();
-        std::thread::spawn(move || only(&name, show, patience).unwrap().is_some()).join().unwrap()
+        let found = move || match only(&name, show, patience).unwrap() {
+            Start::First(_) => "first",
+            Start::Shown => "shown",
+            Start::NoAnswer => "no answer",
+        };
+        std::thread::spawn(found).join().unwrap()
     }
 
     #[test]
     fn a_second_start_shows_the_first_and_ends() {
         let name = name("second");
-        let first = only(&name, true, PATIENCE).unwrap().expect("nothing runs yet");
+        let first = first(&name);
         assert!(!first.asked());
         let t0 = Instant::now();
-        assert!(!start(&name, true, PATIENCE), "it ends");
+        assert_eq!(start(&name, true, PATIENCE), "shown", "it ends");
         assert!(t0.elapsed() < Duration::from_secs(5), "at once: {:?}", t0.elapsed());
         assert!(first.asked(), "the popover shows");
         assert!(!first.asked(), "once");
         // At sign-in (`--tray`) nothing is shown.
-        assert!(!start(&name, false, Duration::from_millis(100)));
+        assert_eq!(start(&name, false, Duration::from_millis(100)), "no answer");
         assert!(!first.asked());
         drop(first);
-        assert!(start(&name, true, PATIENCE), "and the next one runs");
+        assert_eq!(start(&name, true, PATIENCE), "first", "and the next one runs");
+    }
+
+    /// One that quits but does not end: the person hears why nothing opens.
+    #[test]
+    fn a_start_that_gets_no_answer_says_so() {
+        let name = name("hangs");
+        let old = first(&name);
+        old.leave();
+        std::thread::sleep(Duration::from_millis(400)); // its thread has seen that
+        assert_eq!(start(&name, true, Duration::from_millis(300)), "no answer");
+        drop(old);
     }
 
     /// The installer starts the new SkyNet while the old one still quits.
     #[test]
     fn a_start_while_the_old_one_quits_takes_over() {
         let name = name("quits");
-        let old = only(&name, true, PATIENCE).unwrap().expect("nothing runs yet");
+        let old = first(&name);
         old.leave();
         let n = name.clone();
-        let new = std::thread::spawn(move || only(&n, true, PATIENCE).unwrap().is_some());
+        let new = std::thread::spawn(move || start(&n, true, PATIENCE));
         std::thread::sleep(Duration::from_millis(500));
         assert!(!new.is_finished(), "it waits: the old one still lets go of the keys");
         drop(old);
-        assert!(new.join().unwrap(), "then it runs");
+        assert_eq!(new.join().unwrap(), "first", "then it runs");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! spoken replies), hushed by Stop, Esc and a new push to talk. `main.rs`
 //! plugs in the real microphone, speaker and voice.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -231,6 +232,62 @@ pub fn level(pcm: &[u8]) -> f32 {
     ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0) as f32
 }
 
+/// The microphone test asked for while something else listens.
+pub const MIC_IN_USE: &str = "The microphone is in use (push to talk or Live). Try again when it ends.";
+
+/// A test that ended early: push to talk or Live needed the microphone.
+pub const MIC_TEST_STOPPED: &str = "The microphone test was stopped.";
+
+/// The microphone test that runs, as the UI knows it: never beside push to
+/// talk or Live, and never once Settings is closed.
+#[derive(Default)]
+pub struct MicTest {
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl MicTest {
+    /// May one start now? Its stop flag (for [`mic_test`]), or why not.
+    pub fn begin(&mut self, in_use: bool) -> Result<Arc<AtomicBool>, &'static str> {
+        if in_use {
+            return Err(MIC_IN_USE);
+        }
+        let stop: Arc<AtomicBool> = Arc::default();
+        self.stop = Some(stop.clone());
+        Ok(stop)
+    }
+
+    /// Asked all the time: ends the test once Settings is gone (`shown`) or
+    /// push to talk or Live listens (`in_use`).
+    pub fn watch(&mut self, shown: bool, in_use: bool) {
+        if (!shown || in_use)
+            && let Some(stop) = self.stop.take()
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The test itself: `show` gets the level of each chunk for `time`, or until
+/// `stop`. What it found, in words. Nothing is kept.
+pub fn mic_test(chunks: &Receiver<Vec<u8>>, stop: &AtomicBool, time: Duration, mut show: impl FnMut(f32)) -> &'static str {
+    let (end, mut peak) = (Instant::now() + time, 0f32);
+    while Instant::now() < end {
+        if stop.load(Ordering::SeqCst) {
+            return MIC_TEST_STOPPED;
+        }
+        match chunks.recv_timeout(Duration::from_millis(50)) {
+            Ok(chunk) => {
+                let l = level(&chunk);
+                peak = peak.max(l);
+                show(l);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return "The microphone went away (unplugged or turned off).",
+        }
+    }
+    mic_test_note(peak)
+}
+
 /// What the microphone test says once it ends, from its loudest level.
 pub fn mic_test_note(peak: f32) -> &'static str {
     if peak < 0.15 {
@@ -324,7 +381,7 @@ impl Replies {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -347,6 +404,32 @@ mod tests {
         assert!(mic_test_note(0.0).starts_with("Nothing heard"));
         assert!(mic_test_note(0.3).starts_with("Heard, but quietly"));
         assert_eq!(mic_test_note(0.7), "The microphone works.");
+    }
+
+    #[test]
+    fn the_microphone_test_runs_alone_and_ends_with_settings() {
+        let mut t = MicTest::default();
+        assert_eq!(t.begin(true).unwrap_err(), MIC_IN_USE);
+        for (shown, in_use) in [(false, false), (true, true)] {
+            let stop = t.begin(false).unwrap();
+            t.watch(true, false);
+            assert!(!stop.load(Ordering::SeqCst), "it goes on");
+            t.watch(shown, in_use);
+            assert!(stop.load(Ordering::SeqCst), "shown {shown}, in use {in_use}");
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let t0 = Instant::now();
+            assert_eq!(mic_test(&rx, &stop, Duration::from_secs(5), |_| {}), MIC_TEST_STOPPED);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        }
+        // Left alone it tells the level, and what it heard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(pcm(&[16000, -16000].repeat(240))).unwrap();
+        let mut levels = vec![];
+        let go = AtomicBool::new(false);
+        assert_eq!(mic_test(&rx, &go, Duration::from_millis(200), |l| levels.push(l)), mic_test_note(1.0));
+        assert_eq!(levels.len(), 1);
+        drop(tx);
+        assert!(mic_test(&rx, &go, Duration::from_secs(5), |_| {}).contains("went away"));
     }
 
     const MS: Duration = Duration::from_millis(1);

@@ -8,15 +8,16 @@ and the theme.
 
 | Part | File | What it does |
 |---|---|---|
-| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
+| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change and, once the disclosure is accepted, when it stopped by itself (after a wait that grows), logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
 | Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment. The same variables set on the PC itself are not passed on: the app's brain uses only the keys saved in the app |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json`. One that cannot be understood is kept as `settings.broken.json`, a box says so, and SkyNet starts with the defaults: the disclosure and every consent are asked again |
-| One SkyNet | `instance.rs` | A second start shows the first one's popover and ends; one started while the old one quits (an update) waits for it |
+| One SkyNet | `instance.rs` | A second start shows the first one's popover and ends, or says so when that one does not answer; one started while the old one quits (an update) waits for it |
+| Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
-| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and the window you worked in gets the keyboard back first |
+| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
@@ -212,7 +213,10 @@ while Live is on and SkyNet is idle; otherwise it shows the current status
 sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
 held, or while Live is on; Settings > Voice picks it, and one that is
-unplugged falls back to the Windows default. With speech to text off
+unplugged falls back to the Windows default. **Test microphone** under the
+picker opens it for a few seconds and shows the level; nothing is sent. It does
+not start while push to talk or Live listens, and ends when one of them does
+or Settings closes (`voice::MicTest`). With speech to text off
 (No voice in Settings > Voice or in setup) Ctrl+Space does not open the
 microphone, and the popover says so and points to Settings > Voice
 (`voice::talk_blocked`). Speak replies (off by
@@ -362,9 +366,10 @@ signed with Ed25519 by a key in `src/skynet/update_keys.json`, and its
 manifest is named with its link, never offered. Every request and redirect is HTTPS to a GitHub host
 (WinHTTP, Windows' certificates and proxy), with only `Accept` and
 `User-Agent: SkyNet-update-check`. Nothing installs on its own: "Install
-and restart" downloads the setup into `%LOCALAPPDATA%\SkyNet\Updates`, keeps
-it only if its size and SHA-256 match the signed manifest, checks the hash
-again, runs `SkyNet-Setup.exe /passive /norestart InstallSpeechModel=1` (`0`
+and restart" downloads the setup into a new folder of its own in
+`%LOCALAPPDATA%\SkyNet\Updates`, keeps it only if its size and SHA-256 match
+the signed manifest, checks the hash again while no other program can change
+the file, runs `SkyNet-Setup.exe /passive /norestart InstallSpeechModel=1` (`0`
 when the setup's speech model is not installed; per user, no elevation) and
 quits SkyNet and its brain so the setup can replace the files. Never while a
 task runs. The setup does not start SkyNet again: open it from the Start menu

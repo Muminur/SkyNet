@@ -127,8 +127,12 @@ pub struct FakeInput {
     pub focus_moved: Rc<RefCell<u32>>,
     /// How often the session asked to let go again (Input::retry_release).
     pub release_retries: Rc<RefCell<u32>>,
+    /// The next this many tries to let go are blocked, as Windows does while
+    /// a secure desktop is up: what is held stays held.
+    pub release_blocked: Rc<RefCell<u32>>,
     confirmed: bool,
     typed: Option<usize>,
+    stuck: bool,
 }
 
 impl Default for FakeInput {
@@ -144,8 +148,10 @@ impl Default for FakeInput {
             focus_asked: Rc::default(),
             focus_moved: Rc::default(),
             release_retries: Rc::default(),
+            release_blocked: Rc::default(),
             confirmed: false,
             typed: None,
+            stuck: false,
         }
     }
 }
@@ -259,12 +265,20 @@ impl Input for FakeInput {
     }
     fn retry_release(&mut self) {
         *self.release_retries.borrow_mut() += 1;
+        if self.stuck {
+            let _ = self.release_all();
+        }
     }
 }
 
 impl FakeInput {
     fn release_with(&mut self, ups: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
         let names = self.held.borrow().names();
+        self.stuck = !names.is_empty() && *self.release_blocked.borrow() > 0;
+        if self.stuck {
+            *self.release_blocked.borrow_mut() -= 1;
+            return Err("input: blocked (fake)".into());
+        }
         let mode = self.posted.borrow().last().map(|(m, _)| *m).unwrap_or(Mode::Drive);
         self.posted.borrow_mut().extend(ups.into_iter().map(|e| (mode, e)));
         self.held.borrow_mut().clear();
@@ -405,6 +419,7 @@ pub struct FakeHandles {
     pub focus_asked: Shared<(Mode, Option<TargetBinding>)>,
     pub focus_moved: Rc<RefCell<u32>>,
     pub release_retries: Rc<RefCell<u32>>,
+    pub release_blocked: Rc<RefCell<u32>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub launcher: Rc<RefCell<LauncherState>>,
 }
@@ -441,6 +456,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         focus_asked: input.focus_asked.clone(),
         focus_moved: input.focus_moved.clone(),
         release_retries: input.release_retries.clone(),
+        release_blocked: input.release_blocked.clone(),
         alive: probe.alive.clone(),
         launcher: launcher.state.clone(),
     };

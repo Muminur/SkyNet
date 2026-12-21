@@ -193,7 +193,7 @@ The app starts the brain on a free loopback port inside a Windows Job Object, so
 
 ## 📸 See it on a real PC
 
-Every picture here is a real screenshot of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example the popover's Ready and Planned words, and Groq in the model list). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+These are real screenshots of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example "this computer", now "this PC", and Groq in the model list). Only the confirm pill at the end is drawn by the current app itself, with sample text (`skynet --shots`). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
 
 <table>
 <tr>
@@ -234,7 +234,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC,
   <sub><b>Light, dark or follow Windows</b>, every window at once.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this PC (Parakeet), Parakeet v3 is on this PC, and Speak replies." width="100%"><br>
+  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this computer (Parakeet), Parakeet v3 is on this computer, and Speak replies." width="100%"><br>
   <sub><b>Voice:</b> pick the microphone, download on-device speech in one click, spoken replies.</sub>
 </td>
 </tr>
@@ -246,7 +246,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC,
 </p>
 
 <p align="center">
-  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Click in Notepad, Cancels in 3 s, and Cancel and Allow buttons." width="576"><br>
+  <img src="assets/windows/confirm-pill-light.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Press Send in Mail, Cancels in 3 s, and Cancel and Allow buttons." width="460"><br>
   <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
 </p>
 
@@ -265,8 +265,8 @@ Confirmations and **Esc twice** work the same in every mode.
 
 **What leaves your computer.** This is what SkyNet tells you before anything is shared (word for word from the app):
 
-> - While a request runs, SkyNet shares your screen (or, in Private mode, only the app you pick) and what you type with the model you choose in Settings. Windows draws a yellow border around what is shared.
-> - Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this computer receives them, when it starts.
+> - While a request runs, SkyNet shares your screen (or, in Background, only the app you pick) and what you type with the model you choose in Settings. Windows draws a yellow border around what is shared.
+> - Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this PC receives them, when it starts.
 > - Dry-run is the default: SkyNet plans and shows what it would do, and clicks or types nothing.
 > - Background acts only in the app you pick, without moving your pointer. Guide only points and explains.
 > - Before sending, deleting, paying or entering credentials, SkyNet asks. Waiting out the countdown means no.

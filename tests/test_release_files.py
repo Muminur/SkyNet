@@ -97,6 +97,10 @@ def test_release_yml_releases_dist_only_after_the_check():
     for use in ("subject-path: dist/*", 'gh release upload "$TAG" dist/*', 'gh release create "$TAG" dist/*'):
         assert check < sums < job.index(use), use
     assert "path: dist" in job
+    # Published files are never replaced: it stops when the release has any.
+    assert "--clobber" not in job
+    look, refuse = job.index("gh release view"), job.index("exit 1")
+    assert look < refuse < job.index('gh release upload "$TAG" dist/*')
     # Never makes a tag: it releases one that is there, with its own notes.
     assert "--verify-tag" in job and '--notes-file "docs/release-notes/$TAG.md"' in job
 
