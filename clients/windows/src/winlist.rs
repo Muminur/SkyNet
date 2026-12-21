@@ -526,7 +526,7 @@ mod tests {
         let page = web(1, [40, 40, 560, 460]);
         let over = |bounds| raw(2, 5, bounds);
         let covered = |raws: &[RawWindow]| page_covered(raws, me, &start);
-        assert!(!covered(&[page.clone()]), "nothing above it");
+        assert!(!covered(std::slice::from_ref(&page)), "nothing above it");
         assert!(covered(&[over([-8, -8, 1928, 1040]), page.clone()]), "a maximized window");
         assert!(!covered(&[page.clone(), over([-8, -8, 1928, 1040])]), "that one is below");
         assert!(!covered(&[over([0, 0, 760, 440]), page.clone()]), "a strip shows");
