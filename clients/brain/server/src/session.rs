@@ -1435,7 +1435,13 @@ impl Session {
         }
         if crate::audio::is_stop(&text) {
             // "stop", "arrête", "توقف" ...: stop like Esc twice, even while a task runs.
+            let paused = self.lock().status == "Paused";
             self.stop(true);
+            if paused {
+                // Said again: `label` tells changes only, and the client
+                // waits for what became of its words.
+                self.emit(ev::LABEL_UPDATED, json!({ "label": "Paused" }));
+            }
             return;
         }
         match self.start(&text, true) {
