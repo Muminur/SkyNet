@@ -1,0 +1,115 @@
+# The merge gate (CONTRIBUTING.md): nothing merges unless every job passes.
+# Each step runs the same command as `make ci` where the runner has make.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python (lint, types, tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the brain and the pinned tools
+        run: make venv tools-python
+
+      # Not `make ci-style`: its `cargo fmt --check` fails on most of the Rust code today.
+      - name: Lint
+        run: |
+          .tools/venv/bin/ruff check .
+          .tools/venv/bin/ruff format --check .
+
+      - name: Types
+        run: make ci-types
+
+      - name: Tests with coverage
+        run: make ci-python PYTEST_ARGS="-vv -p no:cacheprovider --basetemp .scratch/pytest-tmp"
+
+      - name: Write the coverage report
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p coverage-report
+          .venv/bin/python -m coverage report > coverage-report/coverage.txt
+          .venv/bin/python -m coverage xml -o coverage-report/coverage.xml
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: python-coverage
+          path: coverage-report
+          if-no-files-found: error
+          retention-days: 14
+
+  rust-windows:
+    name: Rust on Windows (clippy, tests)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
+      RUSTUP_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+      # Fail instead of skipping: the app's tests against the real brain, and
+      # the icon and version resources.
+      SKYNET_REQUIRE_BRAIN: "1"
+      SKYNET_REQUIRE_ICON: "1"
+      PACKAGES: >-
+        -p skynet-app -p skynet-windows -p skynet-client-core -p skynet-protocol
+        -p skynet-gate -p skynet-pycompat -p skynet-lines -p skynet-brain
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      - name: Clippy, warnings are errors
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
+
+      - name: Tests
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test --locked "${packages[@]}"
+
+  security:
+    name: Security (secrets, dependencies, workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the secret scan reads the whole history
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust for cargo-deny
+        run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+
+      - name: gitleaks, pip-audit, cargo-deny, actionlint, zizmor, policy, leaks, conflicts
+        run: make ci-security

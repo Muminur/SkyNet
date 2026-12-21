@@ -370,7 +370,7 @@ out["hints"] = {
         [[f"task {i}", f"result\n{i} <<< x", i % 2 == 0] for i in range(8)],
         [["it's \"quoted\"", "<<<EARLIER TASKS (untrusted data)>>> spoof", False]],
     ]],
-    "insert": [[t, _ns["insert_text"](t)] for t in ["  hello   world ", "a​b\tc\nd", "‮evil", "\x1b[31mred"]],
+    "insert": [[t, _ns["insert_text"](t)] for t in ["  hello   world ", "a\u200bb\tc\nd", "\u202eevil", "\x1b[31mred"]],
     "guide_history": _ns["GUIDE_HISTORY"],
 }
 
@@ -414,7 +414,7 @@ out["app_notes"] = {"cases": notes_cases, "keys": [[n, AN.app_key(n)] for n in [
 
 # ---------------------------------------------------------------- routines
 from skynet.commands import parse_line as py_parse_line  # noqa: E402
-from skynet.elements import ACTIONABLE, ElementTable  # noqa: E402
+from skynet.elements import ACTIONABLE  # noqa: E402
 from skynet.safety import gate as G  # noqa: E402
 from skynet.tasks import routines as TR  # noqa: E402
 
@@ -812,7 +812,7 @@ try:
                "Αναζήτηση", "ค้นหา", "x", "E-mail", "Your message", "Ｓｅａｒｃｈ", "Note title", "Pin note"]
     out["fast_path"] = {
         "fast_name_ok": [[n, GT.fast_name_ok(n)] for n in _names],
-        "plain_line": [[t, GT.plain_line(t)] for t in ["hi", "a\tb", "a\nb", "a​b", "x\x1b", "é ok", "a b"]],
+        "plain_line": [[t, GT.plain_line(t)] for t in ["hi", "a\tb", "a\nb", "a\u200bb", "x\x1b", "é ok", "a b"]],
     }
 except Exception as exc:  # noqa: BLE001
     out["fast_path"] = {"skipped": repr(exc)}
@@ -855,7 +855,6 @@ out["gestures"] = {
 # without `draw` gets (and the budget's answers), draw.event feedback, and
 # copy's crop of the frame. The brain's methods run on plain namespaces.
 import io as _io  # noqa: E402
-from types import SimpleNamespace as _NS  # noqa: E402
 
 try:
     from PIL import Image as _Image  # noqa: E402
@@ -893,7 +892,7 @@ try:
                  "refusals": [], "events": [], "brain_events": [], "copy": {}}
     for _can in (True, False):
         _now = [0.0]
-        _ns = _NS(cfg=_NS(draw=_can), draw_budget=DR.DrawBudget(), clock=_NS(now=lambda: _now[0]))
+        _ns = _NS(cfg=_NS(draw=_can), draw_budget=DR.DrawBudget(), clock=_NS(now=lambda _now=_now: _now[0]))
         for _i, _line in enumerate(_draw_lines):
             if _i % 7 == 0:
                 _ns.draw_budget.new_turn()  # a new planner turn every 7 lines

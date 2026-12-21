@@ -19,6 +19,19 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant: folded into zbus 6; we pin zbus =5.13.2 until the move" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names: folded into zbus 6; we pin zbus =5.13.2 until the move" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: folded into zbus 6; we pin zbus =5.13.2 until the move" },
+  # The Windows app's UI (slint =1.15.1) brings these four. Unmaintained, not
+  # vulnerable, and no newer version exists; they read only the fonts and
+  # images built into the app (ttf-parser, rustybuzz), build it (pin-utils)
+  # or format dates (chrono). Look again at each Slint update.
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained, through slint; no replacement there yet" },
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz: unmaintained, through slint; no replacement there yet" },
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils: unmaintained, through slint's build-time macros" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, through slint" },
+  # curve25519-dalek 4.1.3 (ed25519-dalek =2.2.0, update signatures): wrong
+  # results only with the AVX-512 backend, which needs nightly Rust and
+  # --cfg curve25519_dalek_backend="unstable_avx512". Our builds are stable
+  # and set neither; the effect would be a valid signature refused.
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: only the nightly AVX-512 backend, which we do not build" },
 ]
 
 [licenses]
@@ -31,6 +44,17 @@ allow = [
   "Unlicense",
   # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
   "IJG",
+  # Permissive too; the Windows app's UI (Slint) and TLS (rustls, ring) crates.
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "Zlib",
+  # Mozilla's root certificates as data (webpki-roots).
+  "CDLA-Permissive-2.0",
+  # Slint's royalty-free desktop license, the one the app uses Slint under
+  # (clients/app/Cargo.toml; attribution in About).
+  "LicenseRef-Slint-Royalty-free-2.0",
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 
