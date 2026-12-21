@@ -516,7 +516,7 @@ pub fn pick_release(releases: &Value, current: Version, prereleases: bool) -> Op
     best.map(|b| b.1)
 }
 
-/// A verified, newer release with an MSI for this computer.
+/// A verified, newer release with an MSI for this PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub current: String,
@@ -560,7 +560,7 @@ pub fn check(http: &dyn Http, feed: &Feed, trust: &Trust, current: &str, prerele
         return Err("The update would go back to an older version, so it was refused.".into());
     }
     let Some(asset) = m.assets.iter().find(|a| a.platform == PLATFORM).cloned() else {
-        return Ok(Outcome::NoBuild(format!("SkyNet {} has no build for this computer ({PLATFORM}).", m.version)));
+        return Ok(Outcome::NoBuild(format!("SkyNet {} has no build for this PC ({PLATFORM}).", m.version)));
     };
     if !asset.name.to_ascii_lowercase().ends_with(".msi") {
         return Err(format!("The Windows build of SkyNet {} is not an MSI, so the update was refused.", m.version));

@@ -62,7 +62,7 @@ impl Step {
                 "Ask in plain words. SkyNet looks at your screen, plans the steps and shows them; it acts only in \
                  the mode you pick, and asks before anything that matters."
             }
-            Step::Share => "Nothing leaves your computer until you agree.",
+            Step::Share => "Nothing leaves this PC until you agree.",
             Step::Model => "It plans every step. Your key stays in Windows Credential Manager.",
             Step::Voice => {
                 "Pick how your voice becomes text. Answers appear on screen; Settings > Voice can read them \
@@ -127,6 +127,20 @@ pub const PROVIDERS: &[Provider] = &[
                never acts. Pick a real model to get work done.",
     },
 ];
+
+/// The model Settings has that is none of [`PROVIDERS`] (Ollama, one typed by
+/// hand): setup run again shows it as it is and keeps it unless the person
+/// picks another here.
+const KEPT: Provider = Provider {
+    label: "the model you use now",
+    planner: "",
+    hint: "SkyNet keeps the model you use now. Pick a provider here only to change it.",
+};
+
+/// `Flow::provider` for [`KEPT`], and `Flow::voice` for a speech to text that
+/// is none of [`VOICES`] (Whisper, one typed by hand).
+const KEPT_PROVIDER: usize = PROVIDERS.len();
+const KEPT_VOICE: usize = VOICES.len();
 
 /// Where each tab of a switch starts, as fractions of its width
 /// (`labels.len() + 1` numbers, 0.0 to 1.0): a longer label gets a wider tab.
@@ -342,7 +356,7 @@ pub fn check_format(p: &Provider, key: &str) -> Result<String, String> {
     }
 }
 
-/// The voice step's choices: (label, `Settings::stt`). On this computer
+/// The voice step's choices: (label, `Settings::stt`). On this PC
 /// first; the cloud ones need their key, asked for right there.
 pub const VOICES: [(&str, &str); 5] = [
     ("On this PC", STT_LOCAL),
@@ -358,8 +372,9 @@ pub const NO_VOICE: usize = VOICES.len() - 1;
 /// What the voice step says under the choice.
 pub fn voice_note(i: usize) -> &'static str {
     match VOICES.get(i).map(|v| v.1) {
-        Some(STT_LOCAL) => "Parakeet v3 turns your voice into text on this computer. The audio is not sent anywhere.",
-        Some("") | None => "SkyNet does not listen. Turn voice on later in Settings > Voice.",
+        Some(STT_LOCAL) => "Parakeet v3 turns your voice into text on this PC. The audio is not sent anywhere.",
+        None => "SkyNet keeps the speech to text you use now. Pick one here only to change it.",
+        Some("") => "SkyNet does not listen. Turn voice on later in Settings > Voice.",
         Some(_) => "Your voice goes to this cloud service and comes back as the request. It needs its key, below.",
     }
 }
@@ -376,11 +391,11 @@ pub enum Leave {
 /// One run of onboarding. No `Debug`: it holds a pasted key until it is saved.
 pub struct Flow {
     pub step: Step,
-    /// Index into [`PROVIDERS`].
+    /// Index into [`PROVIDERS`], or `KEPT_PROVIDER`.
     pub provider: usize,
     /// The pasted key, until Continue saves it.
     pub key: String,
-    /// Index into [`VOICES`].
+    /// Index into [`VOICES`], or `KEPT_VOICE`.
     pub voice: usize,
     pub at_login: bool,
     /// Skip was chosen on the model step: no key now.
@@ -400,17 +415,19 @@ impl Flow {
     /// Start over from the current settings (a first run, or Run setup again).
     pub fn new(s: &Settings) -> Flow {
         let have = vendor(&s.provider);
+        let first = s.onboarding == 0;
         // The Demo is where a fresh install starts; offer a real model first.
+        // Any other model in Settings was chosen: it shows as it is.
         let provider = PROVIDERS
             .iter()
-            .position(|p| p.env().is_some() && vendor(p.planner) == have)
-            .unwrap_or(0);
+            .position(|p| vendor(p.planner) == have && (p.env().is_some() || !first))
+            .unwrap_or(if have.is_empty() || (first && s.provider.trim() == DEMO) { 0 } else { KEPT_PROVIDER });
         Flow {
             step: Step::Welcome,
             provider,
             key: String::new(),
-            // A first run offers voice on this computer; a run again keeps the choice.
-            voice: if s.onboarding == 0 { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(0) },
+            // A first run offers voice on this PC; a run again keeps the choice.
+            voice: if first { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(KEPT_VOICE) },
             at_login: s.launch_at_login,
             skipped_key: false,
             chatgpt: is_chatgpt(&s.provider),
@@ -424,12 +441,25 @@ impl Flow {
         if self.chatgpt {
             return &CHATGPT;
         }
-        &PROVIDERS[self.provider.min(PROVIDERS.len() - 1)]
+        PROVIDERS.get(self.provider).unwrap_or(&KEPT)
     }
 
-    /// The provider switch's selection (-1: the ChatGPT plan, which is not on it).
+    /// The provider switch's selection (-1: the ChatGPT plan, or a kept model
+    /// of Settings' own, which are not on it).
     pub fn provider_index(&self) -> i32 {
-        if self.chatgpt { -1 } else { self.provider as i32 }
+        if self.chatgpt || self.provider >= PROVIDERS.len() { -1 } else { self.provider as i32 }
+    }
+
+    /// The voice switch's selection (-1: the kept one, which is not on it).
+    pub fn voice_index(&self) -> i32 {
+        if self.voice < VOICES.len() { self.voice as i32 } else { -1 }
+    }
+
+    /// What the voice switch shows, read back (-1: nothing was picked on it).
+    pub fn pick_voice(&mut self, i: i32) {
+        if let Some(i) = usize::try_from(i).ok().filter(|i| *i < VOICES.len()) {
+            self.voice = i;
+        }
     }
 
     pub fn pick_provider(&mut self, i: usize) {
@@ -557,6 +587,17 @@ impl Flow {
                 }
                 self.skipped_key = false;
             }
+            // A cloud voice's key, pasted and not saved yet. None pasted: it
+            // can still be added in Settings.
+            Step::Voice => {
+                if let Some(k) = VOICES.get(self.voice).and_then(|v| providers::key_for(v.1))
+                    && !self.key.trim().is_empty()
+                {
+                    let key = providers::check_format(k, &self.key)?;
+                    keys.set(k.env, &key)?;
+                }
+                self.key.clear();
+            }
             Step::Finish => return Ok(()),
             _ => {}
         }
@@ -578,7 +619,7 @@ impl Flow {
     /// the same vendor (say a bigger one) stays.
     pub fn planner(&self, s: &Settings, keys: &dyn KeyStore) -> String {
         let p = self.chosen();
-        if !self.key_saved(keys) {
+        if p.planner.is_empty() || !self.key_saved(keys) {
             return s.provider.clone();
         }
         if vendor(&s.provider) == vendor(p.planner) { s.provider.clone() } else { p.planner.to_string() }
@@ -597,7 +638,9 @@ impl Flow {
         // Live follows to the same company, unless the person chose it.
         let planner = self.planner(s, keys);
         s.pick_planner(&planner, self.live_active);
-        s.stt = VOICES[self.voice.min(NO_VOICE)].1.to_string();
+        if let Some((_, stt)) = VOICES.get(self.voice) {
+            s.stt = stt.to_string();
+        }
         s.launch_at_login = self.at_login;
         s.disclosure = s.disclosure.max(disclosure::VERSION);
         s.onboarding = VERSION;
@@ -836,6 +879,73 @@ mod tests {
         assert!(f.key_note(&keys).starts_with("An Anthropic key is already saved."), "{}", f.key_note(&keys));
     }
 
+    /// "Run setup again", Continue to the end with nothing picked: a model and
+    /// a speech to text the steps do not offer stay as they were.
+    #[test]
+    fn running_again_changes_only_what_is_picked() {
+        let path = temp("again");
+        let (keys, run) = (MemoryStore::default(), FakeRun::default());
+        keys.set("OPENROUTER_API_KEY", "sk-or-v1-0123456789abcdef0123").unwrap();
+        let through = |s: &mut Settings, pick: &dyn Fn(&mut Flow)| {
+            let mut f = Flow { step: Step::Model, ..Flow::new(s) };
+            pick(&mut f);
+            f.next(s, &keys).unwrap();
+            // The window's own indexes, read back as the app does.
+            f.pick_voice(f.voice_index());
+            f.next(s, &keys).unwrap();
+            f.finish(s, &path, &keys, &run, Path::new(EXE)).unwrap();
+        };
+        for (provider, stt) in [
+            ("ollama:qwen3-vl:8b", "whisper:small"),
+            ("mistral:large", "canary:180m-flash"),
+            (DEMO, ""),
+            ("chatgpt:default", STT_LOCAL),
+        ] {
+            let mut s = Settings { provider: provider.into(), stt: stt.into(), onboarding: VERSION, ..Settings::default() };
+            through(&mut s, &|_| {});
+            assert_eq!((s.provider.as_str(), s.stt.as_str()), (provider, stt), "nothing was picked");
+            through(&mut s, &|f| {
+                f.pick_provider(0);
+                f.voice = NO_VOICE;
+            });
+            assert_eq!((s.provider.as_str(), s.stt.as_str()), (PROVIDERS[0].planner, ""), "picked: both change");
+        }
+        // The steps say what stays, and show nothing as selected.
+        let kept = Settings { provider: "ollama:x".into(), stt: "whisper:small".into(), onboarding: VERSION, ..Settings::default() };
+        let mut f = Flow { step: Step::Model, ..Flow::new(&kept) };
+        assert_eq!((f.provider_index(), f.voice_index()), (-1, -1));
+        assert!(f.key_note(&keys).contains("keeps the model") && !f.can_skip_key());
+        assert!(voice_note(f.voice).contains("keeps the speech to text"));
+        f.pick_provider(0);
+        assert_eq!(f.provider_index(), 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Continue saves a voice key that was pasted, or says why not.
+    #[test]
+    fn continue_saves_a_pasted_voice_key() {
+        let (mut s, keys) = (Settings::default(), MemoryStore::default());
+        let mut f = Flow { step: Step::Voice, ..Flow::new(&s) };
+        f.pick_voice(1); // Groq
+        f.key = "sk-not-a-groq-key-0123456789abcdef".into();
+        let e = f.next(&mut s, &keys).unwrap_err();
+        assert!(e.contains("gsk_") && !e.contains("0123456789"), "{e}");
+        assert_eq!(f.step, Step::Voice);
+        f.key = format!("gsk_{}", "x".repeat(52));
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(f.step, Step::Finish);
+        assert!(f.key.is_empty() && keys.get("GROQ_API_KEY").unwrap().is_some());
+        // Nothing pasted, or a voice with no key: on it goes.
+        for (voice, key) in [(2, ""), (0, "left over"), (NO_VOICE as i32, "")] {
+            let mut f = Flow { step: Step::Voice, ..Flow::new(&s) };
+            f.pick_voice(voice);
+            f.key = key.into();
+            f.next(&mut s, &keys).unwrap();
+            assert_eq!((f.step, f.key.as_str()), (Step::Finish, ""));
+        }
+        assert!(keys.get("OPENAI_API_KEY").unwrap().is_none());
+    }
+
     #[test]
     fn a_or_an_by_the_sound() {
         for (word, a) in [
@@ -1027,7 +1137,7 @@ mod tests {
         assert_eq!(back.stt, "groq:whisper-large-v3-turbo");
         assert!(!std::fs::read_to_string(&path).unwrap().contains("gsk_"), "keys never reach the settings file");
         assert_eq!(Flow::new(&back).voice, f.voice, "running again keeps the cloud voice");
-        assert_eq!(Flow::new(&Settings::default()).voice, 0, "a first run offers voice on this computer");
+        assert_eq!(Flow::new(&Settings::default()).voice, 0, "a first run offers voice on this PC");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

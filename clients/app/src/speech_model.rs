@@ -87,12 +87,12 @@ pub fn model(spec: &str) -> Option<&'static LocalModel> {
 /// "" is no voice. A saved value that is none of these is kept as one more
 /// row ("Custom: …"), so a hand-edited spec survives a Save.
 pub const STT_CHOICES: [(&str, &str); 6] = [
-    ("On this computer (Parakeet)", "parakeet:v3"),
-    ("On this computer (Whisper small)", "whisper:small"),
+    ("On this PC (Parakeet)", "parakeet:v3"),
+    ("On this PC (Whisper small)", "whisper:small"),
     ("OpenAI (cloud, needs its key)", "openai:gpt-4o-mini-transcribe"),
     ("Gemini (cloud, needs its key)", "gemini:gemini-3.5-flash-lite"),
     ("Groq (cloud, needs its key)", "groq:whisper-large-v3-turbo"),
-    ("None (voice off)", ""),
+    ("No voice", ""),
 ];
 
 /// The picker's rows for the saved `stt`, and which one is selected.
@@ -243,7 +243,7 @@ pub fn status_text(stt: &str, d: &Downloads) -> Option<String> {
     let m = model(stt)?;
     Some(match d.state(m.spec) {
         State::Ready => format!(
-            "{} is on this computer. Your voice stays here; the text of what you say still goes to your model.",
+            "{} is on this PC. Your voice stays here; the text of what you say still goes to your model.",
             m.name
         ),
         State::Missing => {
@@ -429,7 +429,7 @@ mod tests {
         assert!(!installed(&root, &TINY));
         d.refresh_with(|m| m.spec == "parakeet:v3");
         assert_eq!((d.state("parakeet:v3"), d.state("whisper:small")), (State::Ready, State::Missing));
-        assert!(status_text("parakeet:v3", &d).unwrap().contains("is on this computer"));
+        assert!(status_text("parakeet:v3", &d).unwrap().contains("is on this PC"));
         assert_eq!(button_text("parakeet:v3", &d), "");
         assert_eq!(status_text("openai:gpt-4o-mini-transcribe", &d), None, "a cloud model: nothing to download");
         let _ = std::fs::remove_dir_all(&root);
@@ -508,14 +508,14 @@ mod tests {
     fn speech_to_text_is_a_choice_and_a_custom_value_stays() {
         let (rows, i) = stt_rows("parakeet:v3");
         assert_eq!((rows.len(), i), (STT_CHOICES.len(), 0));
-        assert_eq!(rows[0], "On this computer (Parakeet)");
+        assert_eq!(rows[0], "On this PC (Parakeet)");
         assert_eq!(stt_rows("").1, 5, "none: voice off");
         assert_eq!(stt_at(5, "parakeet:v3"), "");
         assert_eq!(stt_at(2, ""), "openai:gpt-4o-mini-transcribe");
         let (rows, i) = stt_rows("whisper-local:large");
         assert_eq!((rows.last().unwrap().as_str(), i), ("Custom: whisper-local:large", 6));
         assert_eq!(stt_at(i, "whisper-local:large"), "whisper-local:large", "kept as it was");
-        let local = STT_CHOICES.iter().filter(|(l, _)| l.starts_with("On this computer"));
+        let local = STT_CHOICES.iter().filter(|(l, _)| l.starts_with("On this PC"));
         for (_, spec) in local {
             assert!(model(spec).is_some(), "{spec} is an on-device model");
         }
