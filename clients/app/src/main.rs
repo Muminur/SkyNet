@@ -1583,13 +1583,22 @@ mod app {
                     Event::TargetMissing { app, why } => show_target_missing(&p, &app, &why),
                     Event::Label(_) | Event::Detail(_) | Event::Tasks(_) => {}
                     Event::Said(s) => p.set_message(s.into()),
+                    // A finished Dry-run task did nothing: say so, and how to act.
+                    Event::Task(t) => {
+                        if let Some(note) = skynet_app::explain::after_task(&t.state, &t.mode)
+                            && !p.get_message().contains(note)
+                        {
+                            let said = p.get_message();
+                            let shown = if said.is_empty() { note.to_string() } else { format!("{said}\n{note}") };
+                            p.set_message(shown.into());
+                        }
+                    }
                     // `session::run` has said why a stop stopped (`explain::brain_error`).
                     Event::Error(s) => p.set_message(s.into()),
                     Event::Confirm
                     | Event::Voice(_)
                     | Event::Stopped
                     | Event::Planned(_)
-                    | Event::Task(_)
                     | Event::Step { .. }
                     | Event::Secret(_)
                     | Event::Clock { .. } => {}
@@ -1982,19 +1991,29 @@ mod app {
         }
         // Show or hide SkyNet from anywhere (Settings > General).
         let (show_tx, show_rx) = channel::<()>();
+        // The combo registered now. Settings may change it: the new one is
+        // registered first, and only then is the old one let go, so a combo
+        // another app owns leaves the working one in place.
+        let show_key: Rc<std::cell::RefCell<Option<skynet_app::shortcut::Registered>>> = Rc::default();
+        let register_show = {
+            let (show_key, pw) = (show_key.clone(), popover.as_weak());
+            Rc::new(move |text: &str| -> Result<String, String> {
+                let c = skynet_app::shortcut::check(text)
+                    .map_err(|e| format!("The show/hide shortcut {text} is not valid: {e}."))?;
+                let r = skynet_app::shortcut::start(c, show_tx.clone())
+                    .map_err(|e| format!("The show/hide shortcut {text} is unavailable: {e}."))?;
+                *show_key.borrow_mut() = Some(r);
+                let label = skynet_app::shortcut::label(c);
+                if let Some(p) = pw.upgrade() {
+                    p.set_hide_shortcut(label.clone().into());
+                }
+                Ok(label)
+            })
+        };
         {
             let text = settings.borrow().show_hotkey.clone();
-            match skynet_app::shortcut::parse(&text) {
-                Ok(c) => {
-                    if let Some(why) = skynet_app::shortcut::clashes(c) {
-                        popover.set_message(format!("The show/hide shortcut {text} is not used: {why}.").into());
-                    } else if let Err(e) = skynet_app::shortcut::start(c, show_tx) {
-                        popover.set_message(format!("The show/hide shortcut {text} is unavailable: {e}.").into());
-                    } else {
-                        popover.set_hide_shortcut(text.into());
-                    }
-                }
-                Err(e) => popover.set_message(format!("The show/hide shortcut {text} is not valid: {e}.").into()),
+            if let Err(e) = register_show(&text) {
+                popover.set_message(e.into());
             }
         }
 
@@ -2025,6 +2044,7 @@ mod app {
                 w.set_countdown(s.countdown_s as i32);
                 w.set_confirmations(s.confirmations);
                 w.set_at_login(s.launch_at_login);
+                w.set_show_hotkey(s.show_hotkey.clone().into());
                 w.set_stt(s.stt.clone().into());
                 let (rows, i) = speech_model::stt_rows(&s.stt);
                 let rows: Vec<SharedString> = rows.into_iter().map(SharedString::from).collect();
@@ -2143,11 +2163,61 @@ mod app {
             });
         }
         {
+            // Settings > Voice's "Test microphone": the microphone picked
+            // (not yet saved) for 5 s, its level shown as it comes; nothing
+            // is kept or sent. Push to talk or Live owns it while they listen.
+            let (sw, mic_rows) = (settings_win.as_weak(), mic_rows.clone());
+            let (talking, live_switch) = (talking.clone(), live_switch.clone());
+            settings_win.on_test_mic(move || {
+                let Some(w) = sw.upgrade() else { return };
+                if talking.borrow().is_some() || lock(&live_switch).on() {
+                    let note = "The microphone is in use (push to talk or Live). Try again when it ends.";
+                    w.set_mic_test_note(note.into());
+                    return;
+                }
+                let picked = mic_rows.borrow().get(w.get_mic_index().max(0) as usize).map(|(id, _)| id.clone());
+                let id = picked.unwrap_or_default();
+                w.set_mic_testing(true);
+                w.set_mic_level(0.0);
+                w.set_mic_test_note("Say something…".into());
+                let weak = w.as_weak();
+                let spawned = std::thread::Builder::new().name("skynet-mic-test".into()).spawn(move || {
+                    let ended = |note: String| {
+                        let _ = weak.upgrade_in_event_loop(move |w| {
+                            w.set_mic_testing(false);
+                            w.set_mic_level(0.0);
+                            w.set_mic_test_note(note.into());
+                        });
+                    };
+                    let mic = match skynet_windows::win::audio::Mic::start_on(&id) {
+                        Ok(m) => m,
+                        Err(e) => return ended(format!("Microphone unavailable: {e}")),
+                    };
+                    let (end, mut peak) = (std::time::Instant::now() + Duration::from_secs(5), 0f32);
+                    while std::time::Instant::now() < end {
+                        match mic.chunks.recv_timeout(Duration::from_millis(200)) {
+                            Ok(chunk) => {
+                                let l = voice::level(&chunk);
+                                peak = peak.max(l);
+                                let _ = weak.upgrade_in_event_loop(move |w| w.set_mic_level(l));
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(_) => return ended("The microphone went away (unplugged or turned off).".into()),
+                        }
+                    }
+                    ended(voice::mic_test_note(peak).into());
+                });
+                if spawned.is_err() {
+                    w.set_mic_testing(false);
+                }
+            });
+        }
+        {
             let (sw, settings, start, path) = (settings_win.as_weak(), settings.clone(), start.clone(), settings_path.clone());
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
             let (panels, listed, live_touched) = (panels.clone(), listed.clone(), live_touched.clone());
-            let live_switch = live_switch.clone();
+            let (live_switch, register_show, show_key) = (live_switch.clone(), register_show.clone(), show_key.clone());
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 // A Live model the app cannot start: nothing is saved, and it
@@ -2156,6 +2226,26 @@ mod app {
                     w.set_save_status(e.into());
                     return;
                 }
+                // The show/hide shortcut: a new combo is registered now; one
+                // that is not valid or is taken saves nothing. The same combo,
+                // already registered, stays (one that failed at start is tried
+                // again).
+                let typed = w.get_show_hotkey().trim().to_string();
+                let had = settings.borrow().show_hotkey.clone();
+                let same =
+                    skynet_app::shortcut::check(&typed).is_ok_and(|c| skynet_app::shortcut::check(&had) == Ok(c));
+                let hotkey = if same && show_key.borrow().is_some() {
+                    had
+                } else {
+                    match register_show(&typed) {
+                        Ok(label) => label,
+                        Err(e) => {
+                            w.set_save_status(e.into());
+                            return;
+                        }
+                    }
+                };
+                w.set_show_hotkey(hotkey.clone().into());
                 let mut s = settings.borrow_mut();
                 // What Save replaces: the note says whether the brain restarts.
                 let before = s.clone();
@@ -2191,6 +2281,7 @@ mod app {
                 s.countdown_s = w.get_countdown().clamp(1, 10) as u32;
                 s.confirmations = w.get_confirmations();
                 s.launch_at_login = w.get_at_login();
+                s.show_hotkey = hotkey;
                 s.stt = speech_model::stt_at(w.get_stt_index().max(0) as usize, &w.get_stt());
                 w.set_stt(s.stt.clone().into());
                 s.speak_replies = w.get_speak();
@@ -2353,8 +2444,23 @@ mod app {
         let mode_refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
             mode_items.iter().map(|m| m as &dyn tray_icon::menu::IsMenuItem).collect();
         let mode_menu = Submenu::with_id_and_items("mode", "Mode", true, &mode_refs).map_err(|e| e.to_string())?;
+        let open_label = |hotkey: &str| format!("Open SkyNet	{hotkey}");
+        let open_item = MenuItem::with_id("open", open_label(&settings.borrow().show_hotkey), true, None);
+        // A shortcut changed in Settings shows in the menu too.
+        let open_timer = slint::Timer::default();
+        {
+            let (item, settings) = (open_item.clone(), settings.clone());
+            let shown = std::cell::RefCell::new(settings.borrow().show_hotkey.clone());
+            open_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+                let Ok(s) = settings.try_borrow() else { return };
+                if *shown.borrow() != s.show_hotkey {
+                    item.set_text(open_label(&s.show_hotkey));
+                    *shown.borrow_mut() = s.show_hotkey.clone();
+                }
+            });
+        }
         let menu = Menu::with_items(&[
-            &MenuItem::with_id("open", format!("Open SkyNet	{}", settings.borrow().show_hotkey), true, None),
+            &open_item,
             &MenuItem::with_id("settings", "Settings…", true, None),
             &MenuItem::with_id("history", "History…", true, None),
             &PredefinedMenuItem::separator(),
@@ -2406,6 +2512,7 @@ mod app {
                             if let Some(w) = settings_hide.upgrade() {
                                 let _ = w.hide();
                             }
+                            panels.hide();
                         } else {
                             show_popover(&p, dark_now(&settings.borrow()));
                         }
@@ -2887,6 +2994,47 @@ mod app {
                     p.set_status(skynet_app::explain::target_status(&s.app).into());
                     p.set_message(why.into());
                 }
+            });
+        }
+        // The brain exiting by itself while SkyNet sits idle: say so and start
+        // it again (at once the first time, later while it keeps dying). What
+        // is asked meanwhile queues behind that Prepare, so nothing is lost.
+        let brain_timer = slint::Timer::default();
+        {
+            let (pw, settings, sup, start) = (popover.as_weak(), settings.clone(), sup.clone(), start.clone());
+            let watchdog = std::cell::RefCell::new(skynet_app::supervisor::Watchdog::default());
+            let restart_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+            brain_timer.start(slint::TimerMode::Repeated, Duration::from_secs(2), move || {
+                let now = std::time::Instant::now();
+                if let Some(at) = restart_at.get() {
+                    if now < at {
+                        return;
+                    }
+                    let Ok(s) = settings.try_borrow().map(|s| s.clone()) else { return };
+                    restart_at.set(None);
+                    skynet_app::applog::line("brain: restarting");
+                    start(s);
+                    return;
+                }
+                // A spawn in progress holds the lock: look again next tick.
+                let Ok(mut sup) = sup.try_lock() else { return };
+                if !sup.crashed() {
+                    // Up again: the note has done its job.
+                    if sup.running()
+                        && let Some(p) = pw.upgrade()
+                        && p.get_message().as_str() == skynet_app::explain::BRAIN_RESTARTING
+                    {
+                        p.set_message("".into());
+                    }
+                    return;
+                }
+                drop(sup);
+                let wait = watchdog.borrow_mut().died(now);
+                skynet_app::applog::line(&format!("brain: exited by itself, restarting in {} s", wait.as_secs()));
+                if let Some(p) = pw.upgrade() {
+                    p.set_message(skynet_app::explain::BRAIN_RESTARTING.into());
+                }
+                restart_at.set(Some(now + wait));
             });
         }
         apply_theme(dark_now(&settings.borrow()));
