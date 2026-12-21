@@ -2,6 +2,8 @@
 # It builds SkyNet-Setup.exe on a clean Windows runner, installs it there, runs
 # what it installed, removes it, and only then publishes a GitHub release with
 # SkyNet-Setup.exe and SHA256SUMS.txt. The text is docs/release-notes/<tag>.md.
+# A pull request that touches the installer gets the same build and trial, and
+# publishes nothing: a setup that does not work is found before there is a tag.
 name: release
 
 on:
@@ -13,13 +15,21 @@ on:
         description: "An existing tag to release, such as v0.2.0"
         required: true
         type: string
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "clients/Cargo.lock"
+      - "clients/app/installer/**"
+      - "clients/scripts/build-msi.ps1"
+      - "packaging/windows/**"
+      - "scripts/ci/smoke-setup.ps1"
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -39,15 +49,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ github.event_name == 'pull_request' && github.ref || format('refs/tags/{0}', env.TAG) }}
           persist-credentials: false
 
       - name: Check that the tag, the version and the notes agree
         run: |
-          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "$env:TAG is not a tag like v1.2.3" }
           $meta = cargo metadata --no-deps --locked --format-version 1 --manifest-path clients/Cargo.toml | Out-String | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
           $version = ($meta.packages | Where-Object { $_.name -eq 'skynet-app' }).version
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $env:TAG = "v$version" } # no tag yet
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "$env:TAG is not a tag like v1.2.3" }
           if ($env:TAG -cne "v$version") { throw "the tag is $env:TAG and clients/Cargo.toml says $version" }
           if (-not (Test-Path "docs/release-notes/$env:TAG.md")) { throw "no docs/release-notes/$env:TAG.md" }
           "VERSION=$version" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
@@ -96,6 +107,7 @@ jobs:
   release:
     name: Publish the release
     needs: setup
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
