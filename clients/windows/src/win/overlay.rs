@@ -11,9 +11,12 @@ use skynet_client_core::draw::{Companion, Overlay, Placed, Scene, Shape};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory,
@@ -38,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::overlay_geom::{Flight, answer_spot, arrow_bend, arrow_head, ink_points, to_layer};
 
@@ -92,17 +95,28 @@ impl Drop for WinOverlay {
 /// Draw `scene` offscreen, `w` x `h` pixels from screen point (x, y), as
 /// RGBA over a neutral backdrop (screenshots: nothing of the real screen).
 pub fn render_rgba(scene: &Scene, now: f64, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    offscreen(x, y, w, h, |p, rt| {
+        for item in &scene.items {
+            draw_one(rt, &p.factory, &p.dwrite, &p.text, &p.bold, &p.round, item, now, x as f64, y as f64);
+        }
+    })
+}
+
+/// The badge beside the pointer, drawn offscreen like [`render_rgba`]:
+/// [`BADGE`] pixels.
+pub fn render_badge_rgba(companion: Companion) -> Result<Vec<u8>, String> {
+    offscreen(0, 0, BADGE.0, BADGE.1, |p, rt| draw_badge(rt, &p.factory, &p.dwrite, &p.bold, companion))
+}
+
+fn offscreen(x: i32, y: i32, w: i32, h: i32, draw: impl Fn(&Painter, &ID2D1RenderTarget)) -> Result<Vec<u8>, String> {
     let p = Painter::new().map_err(|e| e.to_string())?;
     let mut layer = Layer::new(&p.factory, x, y, w, h).map_err(|e| e.to_string())?;
-    let (ox, oy) = (x as f64, y as f64);
     // SAFETY: drawing into our own offscreen bitmap; nothing is shown.
     unsafe {
         let rt: &ID2D1RenderTarget = &layer.rt;
         rt.BeginDraw();
         rt.Clear(Some(&D2D1_COLOR_F { r: 0.93, g: 0.94, b: 0.96, a: 1.0 }));
-        for item in &scene.items {
-            draw_one(rt, &p.factory, &p.dwrite, &p.text, &p.bold, &p.round, item, now, ox, oy);
-        }
+        draw(&p, rt);
         rt.EndDraw(None, None).map_err(|e| e.to_string())?;
         let mut px = vec![0u8; (w * h * 4) as usize];
         let info = BITMAPINFO {
@@ -377,7 +391,7 @@ impl Painter {
                 .map_err(e)?;
             let [vx, vy, vw, vh] = virtual_screen();
             let drawings = Layer::new(&factory, vx, vy, vw, vh).map_err(e)?;
-            let buddy = Layer::new(&factory, 0, 0, 260, 48).map_err(e)?;
+            let buddy = Layer::new(&factory, 0, 0, BADGE.0, BADGE.1).map_err(e)?;
             Ok(Painter { factory, text, bold, round, dwrite, drawings, buddy })
         }
     }
@@ -457,43 +471,105 @@ impl Painter {
             let _ = GetCursorPos(&mut cur);
         }
         let (bx, by) = flight.step((cur.x as f64, cur.y as f64), now);
-        let color = companion.color();
-        let word = companion.word();
-        let (text, dwrite) = (&self.bold, &self.dwrite);
-        self.buddy.paint(bx as i32 - 4, by as i32 - 4, |rt| unsafe {
-            // The drop: a tip at the top left, a round body.
-            let fill = rt.CreateSolidColorBrush(&rgba(color, 1.0), None);
-            if let Ok(fill) = fill {
-                rt.FillEllipse(&D2D1_ELLIPSE { point: pt(17.0, 17.0), radiusX: 11.0, radiusY: 11.0 }, &fill);
-                if let Ok(path) = self.factory.CreatePathGeometry()
-                    && let Ok(sink) = path.Open()
-                {
-                    sink.BeginFigure(pt(4.0, 4.0), D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(pt(19.0, 7.0));
-                    sink.AddLine(pt(7.0, 19.0));
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    rt.FillGeometry(&path, &fill, None);
-                }
-                if !word.is_empty() {
-                    let wide: Vec<u16> = word.encode_utf16().collect();
-                    if let Ok(layout) = dwrite.CreateTextLayout(&wide, text, 200.0, 24.0) {
-                        let mut m = DWRITE_TEXT_METRICS::default();
-                        let _ = layout.GetMetrics(&mut m);
-                        let bg = rt.CreateSolidColorBrush(&rgba([29, 31, 38, 230], 1.0), None);
-                        if let Ok(bg) = bg {
-                            let r = D2D_RECT_F { left: 32.0, top: 10.0, right: 32.0 + m.width + 20.0, bottom: 10.0 + m.height + 8.0 };
-                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &bg);
-                        }
-                        let white = rt.CreateSolidColorBrush(&rgba([255, 255, 255, 255], 1.0), None);
-                        if let Ok(white) = white {
-                            rt.DrawTextLayout(pt(42.0, 14.0), &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        }
-                    }
-                }
-            }
-        });
+        let (factory, dwrite, bold) = (&self.factory, &self.dwrite, &self.bold);
+        self.buddy.paint(bx as i32 - 4, by as i32 - 4, |rt| draw_badge(rt, factory, dwrite, bold, companion));
     }
+}
+
+/// The badge's layer, in pixels.
+pub const BADGE: (i32, i32) = (260, 48);
+
+/// The badge beside the pointer: the SkyNet logo, a dot on it for a state
+/// worth a look, and the state in words.
+fn draw_badge(rt: &ID2D1RenderTarget, factory: &ID2D1Factory, dwrite: &IDWriteFactory, bold: &IDWriteTextFormat, companion: Companion) {
+    // SAFETY: drawing between BeginDraw and EndDraw on our target.
+    unsafe {
+        let _ = draw_mark(rt, factory, 4.0, 4.0, 28.0);
+        let white = rt.CreateSolidColorBrush(&rgba([255, 255, 255, 255], 1.0), None);
+        let Ok(white) = white else { return };
+        if let Some(color) = companion.dot()
+            && let Ok(fill) = rt.CreateSolidColorBrush(&rgba(color, 1.0), None)
+        {
+            let dot = |r| D2D1_ELLIPSE { point: pt(30.0, 30.0), radiusX: r, radiusY: r };
+            rt.FillEllipse(&dot(6.5), &white);
+            rt.FillEllipse(&dot(5.0), &fill);
+        }
+        let word = companion.word();
+        if word.is_empty() {
+            return;
+        }
+        let wide: Vec<u16> = word.encode_utf16().collect();
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, bold, 200.0, 24.0) else { return };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = layout.GetMetrics(&mut m);
+        if let Ok(bg) = rt.CreateSolidColorBrush(&rgba([29, 31, 38, 230], 1.0), None) {
+            // Beside the logo, on its middle line.
+            let h = m.height + 8.0;
+            let r = D2D_RECT_F { left: 40.0, top: 18.0 - h / 2.0, right: 40.0 + m.width + 20.0, bottom: 18.0 + h / 2.0 };
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &bg);
+        }
+        rt.DrawTextLayout(pt(50.0, 18.0 - m.height as f64 / 2.0), &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+}
+
+/// The SkyNet logo, `size` pixels wide at (x, y): the shapes of
+/// `assets/brand/skynet-mark-small.svg`, on its 512 x 512 canvas.
+///
+/// # Safety
+/// `rt` is between BeginDraw and EndDraw.
+unsafe fn draw_mark(rt: &ID2D1RenderTarget, factory: &ID2D1Factory, x: f32, y: f32, size: f32) -> WinResult<()> {
+    // SAFETY: the caller's render target is drawing.
+    unsafe {
+        let k = size / 512.0;
+        let stop = |position, c: [u8; 4]| D2D1_GRADIENT_STOP { position, color: rgba(c, 1.0) };
+        let stops = rt.CreateGradientStopCollection(
+            &[stop(0.0, [0xFF, 0x9A, 0x3D, 255]), stop(0.55, [0xFF, 0x6A, 0x13, 255]), stop(1.0, [0xE8, 0x43, 0x0A, 255])],
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, 0.0), endPoint: pt(512.0, 512.0) };
+        let orange = rt.CreateLinearGradientBrush(&ends, None, &stops)?;
+        let white = rt.CreateSolidColorBrush(&rgba([255, 255, 255, 255], 1.0), None)?;
+        let round = factory.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let arc = factory.CreatePathGeometry()?;
+        let sink = arc.Open()?;
+        sink.BeginFigure(pt(300.0, 128.0), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: pt(396.0, 224.0),
+            size: D2D_SIZE_F { width: 96.0, height: 96.0 },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        let pointer = factory.CreatePathGeometry()?;
+        let sink = pointer.Open()?;
+        sink.BeginFigure(pt(108.0, 92.0), D2D1_FIGURE_BEGIN_FILLED);
+        for (px, py) in [(108.0, 400.0), (186.0, 330.0), (236.0, 434.0), (290.0, 410.0), (240.0, 306.0), (344.0, 300.0)] {
+            sink.AddLine(pt(px, py));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        let mut before = Matrix3x2::default();
+        rt.GetTransform(&mut before);
+        rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+        let tile = D2D_RECT_F { left: 0.0, top: 0.0, right: 512.0, bottom: 512.0 };
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tile, radiusX: 104.0, radiusY: 104.0 }, &orange);
+        rt.DrawGeometry(&arc, &white, 44.0, &round);
+        rt.FillGeometry(&pointer, &white, None);
+        rt.DrawGeometry(&pointer, &white, 22.0, &round);
+        rt.SetTransform(&before);
+    }
+    Ok(())
 }
 
 /// Text in a rounded box with an outline in the drawing's color.
@@ -662,3 +738,29 @@ fn draw_one(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The badge was a plain orange drop: it is the logo now, white pointer
+    /// on an orange tile, with a dot only for a state worth a look.
+    #[test]
+    fn the_badge_shows_the_logo_and_the_state() {
+        let ready = render_badge_rgba(Companion::Listening).unwrap();
+        let error = render_badge_rgba(Companion::Error).unwrap();
+        if let Ok(dir) = std::env::var("SKYNET_TEST_BADGE_DIR") {
+            std::fs::write(format!("{dir}/ready.rgba"), &ready).unwrap();
+            std::fs::write(format!("{dir}/error.rgba"), &error).unwrap();
+            std::fs::write(format!("{dir}/working.rgba"), render_badge_rgba(Companion::Working).unwrap()).unwrap();
+        }
+        let at = |px: &[u8], x: usize, y: usize| {
+            let i = (y * BADGE.0 as usize + x) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        assert!(at(&ready, 12, 18).iter().all(|c| *c > 235), "the pointer is white: {:?}", at(&ready, 12, 18));
+        let [r, g, b] = at(&ready, 20, 7);
+        assert!(r > 230 && (90..170).contains(&g) && b < 90, "the tile is orange: {:?}", [r, g, b]);
+        assert_eq!(at(&ready, 34, 32), [237, 240, 245], "no dot when it is ready");
+        assert_eq!(at(&error, 30, 30), [227, 54, 90], "a red dot after an error");
+    }
+}

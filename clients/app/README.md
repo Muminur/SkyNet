@@ -200,7 +200,8 @@ it exposes to UI Automation (see `../windows/README.md`).
 the model's boxes, circles, arrows, step badges, labels, cards, pen and
 highlighter ink and answer cards are drawn on a click-through layer over
 every monitor (Direct2D), never as input; one Esc clears them (`draw.event`).
-The companion (the SkyNet drop with its state) rides beside the pointer and
+The companion (the SkyNet logo with its state in words, "SkyNet" when it
+is ready) rides beside the pointer and
 flies to where a command acts. `skynet --overlay-demo` shows it for five
 seconds.
 
