@@ -179,7 +179,7 @@ pub fn voice_check(cfg: &Config) -> (String, Option<String>) {
             let k = key_vendor(&cfg.stt).unwrap_or_default();
             format!(
                 "Voice uses {}, which needs {}. Set it, or keep the voice on this computer: {ON_DEVICE_INSTALL}, then \
-                 choose On this computer (Parakeet) in the SkyNet app (Settings > Speech to text) or set \
+                 choose On this PC (Parakeet) in the SkyNet app (Settings > Voice > Speech to text) or set \
                  SKYNET_STT={}.",
                 cfg.stt,
                 key_env(cfg, &k),
@@ -215,7 +215,7 @@ pub fn voice_check(cfg: &Config) -> (String, Option<String>) {
 }
 
 /// How to get the on-device speech model the installer brings (the app's
-/// "On this computer (Parakeet)").
+/// "On this PC (Parakeet)").
 const ON_DEVICE_INSTALL: &str = "skynet-brain speech-model install parakeet:v3";
 
 /// The speech-to-text choice the SkyNet app saved.

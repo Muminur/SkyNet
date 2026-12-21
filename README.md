@@ -235,7 +235,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC,
   <sub><b>Light, dark or follow Windows</b>, every window at once.</sub>
 </td>
 <td align="center" valign="top">
-  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this computer (Parakeet), Parakeet v3 is on this computer, and Speak replies." width="100%"><br>
+  <img src="assets/windows/real/settings-voice.png" alt="SkyNet Settings, Voice: microphone, speech to text On this PC (Parakeet), Parakeet v3 is on this PC, and Speak replies." width="100%"><br>
   <sub><b>Voice:</b> pick the microphone, download on-device speech in one click, spoken replies.</sub>
 </td>
 </tr>
@@ -247,7 +247,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC,
 </p>
 
 <p align="center">
-  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Click in Notepad, in 3 s, and Cancel and Now buttons." width="576"><br>
+  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Click in Notepad, Cancels in 3 s, and Cancel and Allow buttons." width="576"><br>
   <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
 </p>
 

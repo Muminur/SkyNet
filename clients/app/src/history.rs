@@ -430,16 +430,17 @@ pub fn duration(ms: u64) -> String {
     }
 }
 
-/// The detail's summary line: "Today 14:05 · Dry-run · 3 actions · 12.0 s".
+/// The detail's summary line, how it ended (or stands) last: "Today 14:05 ·
+/// Dry-run · 3 actions · 12.0 s · Planned".
 pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
     let n = t.steps.len();
     format!(
-        "{} · {} · {n} action{} · {}{}",
+        "{} · {} · {n} action{} · {} · {}",
         when(t.started_ms, now_ms, offset_s),
         mode_word(&t.mode),
         if n == 1 { "" } else { "s" },
         duration(t.duration_ms(now_ms)),
-        if t.finished() { String::new() } else { format!(" · {}", state_word_for(&t.state, &t.mode)) },
+        state_word_for(&t.state, &t.mode),
     )
 }
 
@@ -704,7 +705,11 @@ mod tests {
             steps: vec![step("c", "click 1 1")],
             ..TaskRecord::default()
         };
-        assert_eq!(meta(&r, t + 60_000, 0), "Today 14:05 · Dry-run · 1 action · 12.0 s");
+        assert_eq!(meta(&r, t + 60_000, 0), "Today 14:05 · Dry-run · 1 action · 12.0 s · Planned");
+        let acted = TaskRecord { mode: "background".into(), ..r.clone() };
+        assert_eq!(meta(&acted, t + 60_000, 0), "Today 14:05 · Background · 1 action · 12.0 s · Done");
+        let stopped = TaskRecord { state: "stopped".into(), ..r.clone() };
+        assert!(meta(&stopped, t + 60_000, 0).ends_with(" · Stopped"));
         let running = TaskRecord { ended_ms: None, state: "active".into(), ..r };
         assert_eq!(meta(&running, t + 2_000, 0), "Today 14:05 · Dry-run · 1 action · 2.0 s · Working");
     }

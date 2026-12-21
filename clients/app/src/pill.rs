@@ -1,6 +1,6 @@
 //! The confirm pill (`BuddyModel` confirm on the Mac): the brain asks before
 //! sending, deleting, paying or entering credentials; the pill shows what,
-//! counts down, and answers no when time runs out. Cancel answers no, Now
+//! counts down, and answers no when time runs out. Cancel answers no, Allow
 //! answers yes; hovering pauses the countdown. The session thread waits in
 //! [`Pill::ask`] while the UI shows it.
 
@@ -48,6 +48,9 @@ struct State {
     next: u64,
     /// What the last "no" was said to (see `Pill::take_refusal`).
     refused: Option<String>,
+    /// The pointer is over the pill (`Pill::hover`): the next question
+    /// starts paused too, though the pointer never left and came back.
+    hovering: bool,
 }
 
 /// Shared between the session thread (ask) and the UI (show, answer).
@@ -83,13 +86,15 @@ impl Pill {
             let mut st = self.lock();
             st.next += 1;
             let id = st.next;
+            let now = Instant::now();
+            let hover_start = st.hovering.then_some(now);
             st.pending = Some(Pending {
                 id,
                 summary: summary.to_string(),
                 total: total_s.max(1.0),
-                start: Instant::now(),
+                start: now,
                 paused: Duration::ZERO,
-                hover_start: None,
+                hover_start,
                 answer: None,
             });
             id
@@ -125,7 +130,7 @@ impl Pill {
         })
     }
 
-    /// Cancel (no) or Now (yes) for the pill `id`.
+    /// Cancel (no) or Allow (yes) for the pill `id`.
     pub fn answer(&self, id: u64, approved: bool) {
         let mut st = self.lock();
         if let Some(p) = st.pending.as_mut().filter(|p| p.id == id) {
@@ -135,9 +140,12 @@ impl Pill {
         self.st.1.notify_all();
     }
 
-    /// The pointer over the pill pauses the countdown.
+    /// The pointer over the pill pauses the countdown. The app tells it where
+    /// the pointer really is all the time, and `false` once the pill is
+    /// gone: a pause can never outlast the pointer.
     pub fn hover(&self, inside: bool) {
         let mut st = self.lock();
+        st.hovering = inside;
         if let Some(p) = st.pending.as_mut() {
             let now = Instant::now();
             match (inside, p.hover_start) {
@@ -186,7 +194,7 @@ mod tests {
         };
         assert_eq!(shown.summary, "Send the email");
         pill.answer(shown.id, true);
-        assert!(asked.join().unwrap(), "Now");
+        assert!(asked.join().unwrap(), "Allow");
 
         let p = pill.clone();
         let asked = std::thread::spawn(move || p.ask("Pay", 5.0, || {}));
@@ -248,5 +256,24 @@ mod tests {
         assert!(s.remaining_s > 0.5);
         pill.answer(s.id, false);
         assert!(!asked.join().unwrap());
+    }
+
+    /// Two questions in a row under a resting pointer: the second waits too.
+    #[test]
+    fn a_second_question_under_the_pointer_starts_paused() {
+        let pill = Pill::default();
+        pill.hover(true);
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Pay", 1.0, || {}));
+        while pill.shown().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(pill.shown().is_some_and(|s| s.remaining_s > 0.9), "paused from the start");
+        // The pointer leaves: it counts down, and running out still means no.
+        pill.hover(false);
+        assert!(!asked.join().unwrap());
+        // Nothing stays paused for the next one.
+        assert!(!pill.ask("Delete", 1.0, || {}));
     }
 }

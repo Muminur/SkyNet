@@ -211,6 +211,18 @@ mod app {
             ours(title).map(|h| unsafe { skynet_app::tray::on_screen(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool()) })
         }
 
+        /// Whether the pointer is over this app's window `title`, asked of
+        /// Windows: the toolkit does not say it left a window that was hidden.
+        pub fn pointer_over(title: &str) -> bool {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+            let Some(h) = ours(title) else { return false };
+            let (mut r, mut p) = (RECT::default(), POINT::default());
+            // SAFETY: reads the pointer's place and our own window's.
+            let known = unsafe { GetWindowRect(h, &mut r).is_ok() && GetCursorPos(&mut p).is_ok() };
+            known && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+        }
+
         /// Show (and bring forward) or hide this app's window `title` with
         /// Windows itself, when the toolkit's own call did not.
         pub fn set_shown(title: &str, shown: bool) {
@@ -504,16 +516,20 @@ mod app {
         }
     }
 
+    /// The confirm pill's title (ui.rs): how Windows finds its window.
+    const PILL_TITLE: &str = "SkyNet asks";
+
     /// The confirm pill at the bottom centre of the monitor the pointer is
-    /// on, above the taskbar.
+    /// on, above the taskbar, as tall as its question.
     fn show_pill(w: &ConfirmPill, dark: bool) {
         w.global::<Theme>().set_dark(dark);
-        w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
+        w.window().set_size(slint::LogicalSize::new(460.0, w.get_wanted_height()));
         let _ = w.show();
-        w.window().set_size(slint::LogicalSize::new(460.0, 56.0));
+        let height = w.get_wanted_height();
+        w.window().set_size(slint::LogicalSize::new(460.0, height));
         let ((left, _, right, bottom), monitor) = system::pointer_monitor();
         let sf = scale(w.window(), monitor);
-        let (pw, ph) = ((460.0 * sf) as i32, (56.0 * sf) as i32);
+        let (pw, ph) = ((460.0 * sf) as i32, (height * sf) as i32);
         let margin = (24.0 * sf) as i32;
         w.window().set_position(slint::PhysicalPosition::new(left + (right - left - pw) / 2, bottom - ph - margin));
     }
@@ -576,8 +592,10 @@ mod app {
     /// Setup's key rows: the chosen model's and the chosen voice's.
     fn sync_setup_keys(w: &Onboarding, f: &Flow, keys: &dyn KeyStore, st: &Statuses) {
         w.set_model_key(key_row(providers::row(f.chosen().key(), keys, st)));
-        let voice = w.get_voice_index().clamp(0, onboarding::NO_VOICE as i32) as usize;
-        w.set_voice_key(key_row(providers::row_for(onboarding::VOICES[voice].1, keys, st)));
+        // (-1, the speech to text of Settings' own: no key is asked for it.)
+        let voice = usize::try_from(w.get_voice_index()).unwrap_or(usize::MAX);
+        let spec = onboarding::VOICES.get(voice).map_or("", |v| v.1);
+        w.set_voice_key(key_row(providers::row_for(spec, keys, st)));
         w.set_voice_note(onboarding::voice_note(voice).into());
     }
 
@@ -604,15 +622,21 @@ mod app {
     /// app.log gets the provider and the outcome, never the key.
     fn test_key(env: String, value: String, keys: Arc<dyn KeyStore>) {
         let st = statuses();
-        lock(st).insert(env.clone(), providers::Status { text: "Testing…".into(), tested: false });
+        let run = providers::test_started(&env, &mut lock(st));
         redraw_keys();
         let _ = std::thread::Builder::new().name("skynet-key-test".into()).spawn(move || {
             let v = providers::test(&env, &value, keys.as_ref(), &skynet_app::update_win::KeyProbe);
+            providers::test_ended(&env, run, &value, &v, &mut lock(st));
             drop(value);
             skynet_app::applog::line(&providers::log_line(&env, &v));
-            lock(st).insert(env, providers::Status { text: v.text, tested: v.ok });
             let _ = slint::invoke_from_event_loop(redraw_keys);
         });
+    }
+
+    /// Replace or Cancel on a key row (`providers::forget_status`).
+    fn forget_key_status(env: SharedString) {
+        providers::forget_status(&env, &mut lock(statuses()));
+        redraw_keys();
     }
 
     /// Onboarding as `f` stands.
@@ -649,7 +673,7 @@ mod app {
         sync_trial(w, f);
         w.set_can_skip(f.can_skip_key());
         w.set_key_note(f.key_note(keys).into());
-        w.set_voice_index(f.voice as i32);
+        w.set_voice_index(f.voice_index());
         sync_setup_keys(w, f, keys, st);
         w.set_at_login(f.at_login);
         w.set_leave_note(f.leave_note(s).into());
@@ -877,7 +901,7 @@ mod app {
         let shot_keys = skynet_app::secrets::MemoryStore::default();
         shot_keys.set("ANTHROPIC_API_KEY", &format!("sk-ant-{}a1B2", "x".repeat(40)))?;
         let mut shot_status = Statuses::default();
-        let works = providers::Status { text: "The key works: Anthropic accepted it.".into(), tested: true };
+        let works = providers::Status { text: "The key works: Anthropic accepted it.".into(), tested: true, ..Default::default() };
         shot_status.insert("ANTHROPIC_API_KEY".into(), works);
         fill_pickers(&settings);
         settings.set_provider("anthropic:claude-sonnet-5-5".into());
@@ -894,7 +918,7 @@ mod app {
         settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
         settings.set_update_checked("2 hours ago".into());
         settings.set_update_status("SkyNet is up to date.".into());
-        settings.set_save_status("Saved. The brain restarts with the new settings.".into());
+        settings.set_save_status("Saved. SkyNet reconnects with the new settings.".into());
         settings.set_monitor_names(model(&[
             skynet_app::monitors::FOLLOW,
             "Display 1 · 2560 × 1440 · 125 % · main",
@@ -910,6 +934,7 @@ mod app {
         let history_w = HistoryWindow::new().map_err(|e| e.to_string())?;
         {
             let row = |id: &str, title: &str, when: &str, state: &str, took: &str| HistoryRow {
+                word: history::state_word(state).into(),
                 id: id.into(),
                 title: title.into(),
                 when: when.into(),
@@ -921,16 +946,17 @@ mod app {
                 row("t2", "Open the Downloads folder", "Today 13:47", "done", "4 s"),
                 row("t1", "Search for Jev in the directory", "Yesterday 17:20", "done", "31 s"),
             ])));
-            history_w.set_page_label("1–3 of 3".into());
+            history_w.set_page_label("3 tasks".into());
             history_w.set_selected("t2".into());
             history_w.set_detail_title("Open the Downloads folder".into());
-            history_w.set_detail_meta("Done · Today 13:47 · 4 s · Background in File Explorer".into());
+            history_w.set_detail_meta("Today 13:47 · Background · 4 actions · 4.0 s · Done".into());
             history_w.set_detail_notes("Opened Downloads from the navigation pane.".into());
             let step = |n: &str, words: &str, line: &str, ok: bool| StepRow { n: n.into(), words: words.into(), line: line.into(), ok };
             history_w.set_steps(ModelRc::new(VecModel::from(vec![
                 step("1", "Click Downloads in the navigation pane", "click_element 14", true),
                 step("2", "Wait for the folder to open", "wait 0.5", true),
-                step("3", "Say what was done", "say \"Downloads is open.\"", true),
+                step("3", "Pressed enter", "press enter · the window was busy", false),
+                step("4", "Said \"Downloads is open.\"", "say \"Downloads is open.\"", true),
             ])));
         }
         let memory_w = MemoryWindow::new().map_err(|e| e.to_string())?;
@@ -951,7 +977,11 @@ mod app {
                 ($w:expr, $name:expr, $size:expr) => {
                     shot!($w, $name, $size, |_: &_| {})
                 };
-                ($w:expr, $name:expr, $size:expr, $setup:expr) => {{
+                ($w:expr, $name:expr, $size:expr, $setup:expr) => {
+                    shot!($w, $name, $size, $setup, None)
+                };
+                // `$click`: a place clicked first (an open picker's list).
+                ($w:expr, $name:expr, $size:expr, $setup:expr, $click:expr) => {{
                     let (w, path) = ($w.as_weak(), dir.join(format!("{}-{theme}.png", $name)));
                     let w2 = w.clone();
                     let setup = $setup;
@@ -970,9 +1000,26 @@ mod app {
                         }
                         Ok(())
                     }));
+                    let click: Option<(f32, f32)> = $click;
+                    if let Some((x, y)) = click {
+                        let w = w.clone();
+                        steps.push(Box::new(move || {
+                            use slint::platform::{PointerEventButton, WindowEvent};
+                            let w = w.upgrade().ok_or("gone")?;
+                            let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
+                            w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                            w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                            Ok(())
+                        }));
+                    }
                     steps.push(Box::new(move || {
                         let w = w.upgrade().ok_or("gone")?;
                         snapshot(w.window(), &path)?;
+                        if click.is_some() {
+                            let text = SharedString::from(slint::platform::Key::Escape);
+                            w.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
+                            w.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                        }
                         w.hide().map_err(|e| e.to_string())
                     }));
                 }};
@@ -996,11 +1043,33 @@ mod app {
             // Dry-run: a finished plan says Planned (what acted says Done), and
             // the running task has the brain's second line under its title.
             shot!(popover, "popover-planned", Some((400.0, 560.0)), |w: &Popover| popover_sample(w, Sample::Planned));
-            {
-                let (w, path) = (pill.as_weak(), dir.join(format!("confirm-pill-{theme}.png")));
+            // Voice off: no word of Ctrl+Space.
+            shot!(popover, "popover-voice-off", Some((400.0, 560.0)), |w: &Popover| {
+                popover_sample(w, Sample::Planned);
+                w.set_voice_on(false);
+            });
+            // Background's picker open, with more apps than it shows at once.
+            shot!(popover, "popover-picker", Some((400.0, 560.0)), |w: &Popover| {
+                popover_sample(w, Sample::Tasks);
+                w.set_voice_on(true);
+                let names = (1..=14).map(|i| if i == 1 { "Notepad".into() } else { SharedString::from(format!("App {i}")) });
+                w.set_target_apps(ModelRc::new(VecModel::from(names.collect::<Vec<_>>())));
+                w.set_target_index(9);
+            }, Some((120.0, 184.0)));
+            // A short question, and the longest kind: shown whole.
+            for (name, question) in [
+                ("confirm-pill", "Press Send in Mail"),
+                (
+                    "confirm-pill-long",
+                    "Type “Hello Sam, the report is attached. Please check…” on edit \"Message body, press Alt+F10 to \
+                     exit\" in Microsoft Outlook — this sends a message to other people",
+                ),
+            ] {
+                let (w, path) = (pill.as_weak(), dir.join(format!("{name}-{theme}.png")));
                 let w2 = w.clone();
                 steps.push(Box::new(move || {
                     let w = w2.upgrade().ok_or("gone")?;
+                    w.set_summary(question.into());
                     show_pill(&w, dark);
                     Ok(())
                 }));
@@ -1017,10 +1086,18 @@ mod app {
                     w.set_theme_index(if dark { 2 } else { 1 });
                 });
             }
+            // The narrowest Settings, with a key still to paste, and an open picker.
+            shot!(settings, "settings-narrow", Some((640.0, 560.0)), |w: &SettingsWindow| w.set_pane(2));
+            shot!(settings, "settings-picker", Some((760.0, 560.0)), |w: &SettingsWindow| w.set_pane(1), Some((400.0, 126.0)));
             shot!(disclosure_w, "disclosure", None);
             shot!(consent_w, "drive-consent", None);
             shot!(history_w, "history", Some((780.0, 520.0)));
-            shot!(memory_w, "memory", Some((560.0, 640.0)));
+            shot!(memory_w, "memory", Some((560.0, 640.0)), |w: &MemoryWindow| w.set_confirm_note_app(-1));
+            // One note asked about.
+            shot!(memory_w, "memory-remove-note", Some((560.0, 640.0)), |w: &MemoryWindow| {
+                w.set_confirm_note_app(0);
+                w.set_confirm_note_line(1);
+            });
             for step in onboarding::Step::ALL {
                 shot!(onboard, format!("onboarding-{}", step.index() + 1), Some((600.0, 660.0)), move |w: &Onboarding| {
                     let s = Settings::default();
@@ -2230,6 +2307,7 @@ mod app {
                 w.set_memory(s.memory);
                 w.set_theme_index(s.theme_index() as i32);
                 w.set_save_status("".into());
+                w.invoke_clear_pasted();
                 sync_setting_keys(&w, keys.as_ref(), &lock(statuses()));
             }
         };
@@ -2302,6 +2380,7 @@ mod app {
             let sw = settings_win.as_weak();
             settings_win.on_close(move || {
                 if let Some(w) = sw.upgrade() {
+                    w.invoke_clear_pasted();
                     let _ = w.hide();
                 }
             });
@@ -2328,7 +2407,7 @@ mod app {
             let (replies, mic_rows) = (replies.clone(), mic_rows.clone());
             let (pw, cw, switch) = (popover.as_weak(), consent_win.as_weak(), switch_after.clone());
             let (panels, listed, live_touched) = (panels.clone(), listed.clone(), live_touched.clone());
-            let live_switch = live_switch.clone();
+            let (live_switch, keys) = (live_switch.clone(), keys.clone());
             settings_win.on_save(move || {
                 let Some(w) = sw.upgrade() else { return };
                 // A Live model the app cannot start: nothing is saved, and it
@@ -2336,6 +2415,31 @@ mod app {
                 if let Err(e) = live::check_provider(&w.get_live_provider()) {
                     w.set_save_status(e.into());
                     return;
+                }
+                // Keys pasted and not saved yet go with the rest; one that is
+                // not a key stops here, and its row says why.
+                let pasted = [
+                    (w.get_planner_key().env.to_string(), w.get_planner_pasted().to_string()),
+                    (w.get_decider_key().env.to_string(), w.get_decider_pasted().to_string()),
+                    (w.get_any_key().env.to_string(), w.get_any_pasted().to_string()),
+                    (w.get_stt_key().env.to_string(), w.get_stt_pasted().to_string()),
+                    (w.get_live_key().env.to_string(), w.get_live_pasted().to_string()),
+                ];
+                // (A line of its own: `redraw_keys` takes the same lock.)
+                let saved_keys = providers::save_pasted(&pasted, keys.as_ref(), &mut lock(statuses()));
+                let mut why = Why::Saved;
+                match saved_keys {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        why = Why::KeySaved; // the brain reads its keys when it starts
+                        w.invoke_clear_pasted();
+                        redraw_keys();
+                    }
+                    Err(e) => {
+                        redraw_keys();
+                        w.set_save_status(e.into());
+                        return;
+                    }
                 }
                 let mut s = settings.borrow_mut();
                 // What Save replaces: the note says whether the brain restarts.
@@ -2394,7 +2498,7 @@ mod app {
                 {
                     w.set_at_login(on); // as Windows has it
                 }
-                let step = start(s.clone(), Why::Saved, None);
+                let step = start(s.clone(), why, None);
                 let note = match (saved, login, step.note()) {
                     (Err(e), ..) | (_, Err(e), _) => e,
                     (_, _, Some(n)) => format!("Saved. {n}"),
@@ -2498,6 +2602,7 @@ mod app {
                 redraw_keys();
                 ok
             });
+            settings_win.on_forget_key_status(forget_key_status);
             let (keys2, settings2, start2) = (keys.clone(), settings.clone(), start.clone());
             let sw = settings_win.as_weak();
             settings_win.on_remove_key(move |env| {
@@ -2531,13 +2636,11 @@ mod app {
                 }
             });
             let p = pill.clone();
-            pill_win.on_now(move || {
+            pill_win.on_allow(move || {
                 if let Some(s) = p.shown() {
                     p.answer(s.id, true);
                 }
             });
-            let p = pill.clone();
-            pill_win.on_hover(move |inside| p.hover(inside));
         }
 
         // The tray icon: a left click shows or hides the popover, a right
@@ -2691,6 +2794,7 @@ mod app {
                     }
                 }
                 if let Some(p) = pw.upgrade() {
+                    p.set_voice_on(voice::talk_blocked(&settings.borrow().stt).is_none());
                     for (i, item) in mode_items.iter().enumerate() {
                         item.set_checked(p.get_mode_index() == i as i32);
                     }
@@ -2698,15 +2802,19 @@ mod app {
                 if let Some(w) = pillw.upgrade() {
                     match pill.shown() {
                         Some(s) => {
+                            // Another question right after: its own height.
+                            let another = w.get_summary() != s.summary.as_str();
                             w.set_summary(s.summary.into());
                             w.set_seconds(s.remaining_s.ceil() as i32);
                             w.set_fraction((s.remaining_s / s.total_s.max(0.001)) as f32);
-                            if !w.window().is_visible() {
+                            if another || !w.window().is_visible() {
                                 show_pill(&w, dark_now(&settings.borrow()));
                             }
+                            pill.hover(system::pointer_over(PILL_TITLE));
                         }
                         None if w.window().is_visible() => {
                             let _ = w.hide();
+                            pill.hover(false);
                         }
                         None => {}
                     }
@@ -2791,6 +2899,7 @@ mod app {
                 redraw_keys();
                 ok
             });
+            onboard.on_forget_key_status(forget_key_status);
             // Setup run again: a removed key leaves the running session too.
             let (keys2, changes2) = (keys.clone(), changes.clone());
             let (settings2, start2) = (settings.clone(), start.clone());
@@ -2806,7 +2915,7 @@ mod app {
         }
         // The UI's choices into the flow, before any move.
         fn read_back(w: &Onboarding, f: &mut Flow) {
-            f.voice = w.get_voice_index().clamp(0, onboarding::NO_VOICE as i32) as usize;
+            f.pick_voice(w.get_voice_index());
             f.at_login = w.get_at_login();
         }
         {
@@ -2828,7 +2937,7 @@ mod app {
                     if let Some(p) = pw.upgrade() {
                         show_popover(&p, dark_now(&s));
                     }
-                    // On this computer was picked: its model downloads now.
+                    // On this PC was picked: its model downloads now.
                     if let Some(m) = speech_model::after_setup(&s.stt, &speech_model::models_root_now()) {
                         sp.download(m.spec, true);
                     }
@@ -2861,6 +2970,7 @@ mod app {
                 let mut f = flow.borrow_mut();
                 read_back(&w, &mut f);
                 f.back();
+                w.set_key_value("".into()); // pasted for the step just left
                 w.set_error("".into());
                 sync_onboarding(&w, &f, keys.as_ref(), &settings.borrow(), &lock(statuses()));
             });

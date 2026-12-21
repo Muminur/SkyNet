@@ -327,9 +327,9 @@ impl Settings {
     /// same.
     pub fn saved_note(&self, before: &Settings) -> &'static str {
         if self.brain_env() == before.brain_env() {
-            "Saved. These settings apply without restarting the brain."
+            "Saved. The new settings apply now."
         } else {
-            "Saved. The brain restarts with the new settings."
+            "Saved. SkyNet reconnects with the new settings."
         }
     }
 
@@ -721,7 +721,7 @@ mod tests {
         // Agreeing or taking it back restarts the brain with the new list.
         let mut after = Settings::default();
         after.agree_live(Company::Gemini);
-        assert_eq!(after.saved_note(&Settings::default()), "Saved. The brain restarts with the new settings.");
+        assert_eq!(after.saved_note(&Settings::default()), "Saved. SkyNet reconnects with the new settings.");
     }
 
     /// Gemini and OpenAI each for planning and for Live, in every mix: each
@@ -798,7 +798,7 @@ mod tests {
     /// promise a restart that does not happen.
     #[test]
     fn the_save_note_says_whether_the_brain_restarts() {
-        const RESTARTS: &str = "Saved. The brain restarts with the new settings.";
+        const RESTARTS: &str = "Saved. SkyNet reconnects with the new settings.";
         let keys = crate::secrets::MemoryStore::default();
         // What the supervisor compares (with the exe and the log it never changes here).
         let env = |s: &Settings| crate::brain_env(s, &keys).unwrap();
@@ -829,7 +829,7 @@ mod tests {
             assert_eq!(after.saved_note(&before) == RESTARTS, restarts, "{what}: {}", after.saved_note(&before));
         }
         // Nothing changed: nothing restarts, and it says so.
-        assert_eq!(before.saved_note(&before), "Saved. These settings apply without restarting the brain.");
+        assert_eq!(before.saved_note(&before), "Saved. The new settings apply now.");
         // Several at once: one restart is enough to say so.
         let both = Settings { theme: "dark".into(), provider: "openai:gpt-6-luna".into(), ..before.clone() };
         assert_eq!(both.saved_note(&before), RESTARTS);
