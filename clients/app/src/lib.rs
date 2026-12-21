@@ -12,6 +12,7 @@ pub mod accounts;
 pub mod applog;
 #[cfg(test)]
 mod brain_pair;
+pub mod changes;
 pub mod cli_trust;
 pub mod confirm_text;
 pub mod disclosure;
