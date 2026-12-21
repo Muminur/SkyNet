@@ -396,7 +396,7 @@ MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
 the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
-`SkyNet-Setup.exe` (about 22.5 MB) chains that MSI with the optional
+`SkyNet-Setup.exe` (about 23 MB) chains that MSI with the optional
 Parakeet v3 speech model (about 670 MB, downloaded and checked file by
 file); it is the one file a release has. `build-setup.ps1` can also build
 `SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
