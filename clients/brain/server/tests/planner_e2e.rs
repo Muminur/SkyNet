@@ -110,7 +110,7 @@ fn a_real_adapter_plans_the_task_with_the_python_prompt() {
         "Held modifiers: none",
         "Confirmed commands: none",
         "Mode: dry-run. Commands are recorded",
-        "Turn 1 of 6. Reply with command lines only.",
+        "Turn 1 of 400. Reply with command lines only.",
     ] {
         assert!(context.contains(line), "{line}: {context}");
     }

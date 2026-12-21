@@ -52,12 +52,16 @@ fn home() -> PathBuf {
 }
 
 fn brain(m: &Mock) -> Brain {
+    brain_that(m, ANSWERS)
+}
+
+fn brain_that(m: &Mock, answers: &str) -> Brain {
     let home = home();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
     cmd.args(["--port", "0", "--print-port", "--provider", "ollama:test", "--decider", "fake"]);
     cmd.env("USERPROFILE", &home).env("HOME", &home).env_remove("SKYNET_DATA_DIR");
     cmd.env("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base));
-    cmd.env("SKYNET_FAKE_ANSWERS", ANSWERS).env("SKYNET_DRIVE_ALLOWED", "1");
+    cmd.env("SKYNET_FAKE_ANSWERS", answers).env("SKYNET_DRIVE_ALLOWED", "1");
     // The screen is given half a second to react, not a second and a half.
     cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", "0.5");
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
@@ -230,8 +234,12 @@ fn start(replies: Vec<Reply>, mode: &str, platform: &str) -> (Mock, Brain, Raw) 
 
 /// `start` for a client that sends `data` in session.create.
 fn start_with(replies: Vec<Reply>, data: Value) -> (Mock, Brain, Raw) {
+    start_that(replies, data, ANSWERS)
+}
+
+fn start_that(replies: Vec<Reply>, data: Value, answers: &str) -> (Mock, Brain, Raw) {
     let m = serve(replies);
-    let b = brain(&m);
+    let b = brain_that(&m, answers);
     let mut raw = Raw::connect(&b);
     raw.send("session.create", data);
     raw.run(|m| m["type"] == "session.created").expect("session.created");
@@ -644,4 +652,42 @@ fn actions_that_change_nothing_on_screen_stop_the_task() {
     let (code, said) = stop_message(&raw);
     assert_eq!(code, "stuck", "{said}");
     assert!(said.contains("changed nothing on screen"), "{said}");
+}
+
+/// The model says done, the check says no, again and again: with room for 400
+/// turns that would be 400 paid calls.
+#[test]
+fn a_done_the_check_never_accepts_ends_the_task() {
+    let no = r#"{"needs_replan": 0.1, "step_done": 0.1}"#;
+    let (m, _b, mut raw) = start_that(vec![chat("done \"booked it\"\n")], session_data("background", "windows"), no);
+    let end = ask(&mut raw, "book the flight");
+    assert_eq!(end["data"]["state"], "stopped");
+    assert_eq!(requests(&m), 4);
+    let (code, said) = stop_message(&raw);
+    assert_eq!(code, "unverified", "{said}");
+    assert!(said.contains("4 times in a row"), "{said}");
+}
+
+#[test]
+fn a_model_that_only_looks_is_stopped_but_may_wait() {
+    let (m, _b, mut raw) = start(vec![chat("inspect 100 100 300 300\n")], "background", "windows");
+    assert_eq!(ask(&mut raw, "find the cheapest flight")["data"]["state"], "stopped");
+    assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (5, "stuck"));
+
+    // A download takes a while: nothing moves, and that is fine.
+    let mut replies: Vec<Reply> = (0..12).map(|_| chat("wait 1\n")).collect();
+    replies.push(chat("done \"installed\"\n"));
+    let (m, _b, mut raw) = start(replies, "background", "windows");
+    let end = ask(&mut raw, "wait for the download");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 13);
+}
+
+/// Dry-run only writes its commands down, so its screen never answers.
+#[test]
+fn a_dry_run_that_never_ends_is_stopped() {
+    let (m, _b, mut raw) =
+        start((0..40).map(|i| chat(&format!("click {} 300\n", 200 + i * 10))).collect(), "dry-run", "windows");
+    assert_eq!(ask(&mut raw, "find the cheapest flight")["data"]["state"], "stopped");
+    assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (20, "stuck"));
 }

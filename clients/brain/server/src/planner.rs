@@ -358,7 +358,10 @@ pub struct Brain {
     /// Turns in a row whose actions changed nothing on screen, and turns in a
     /// row without any command, with what the model said in the last one.
     still_streak: u32,
+    wait_streak: u32,
     talk_streak: u32,
+    /// Turns in a row whose `done` was not accepted.
+    done_streak: u32,
     talked: String,
     prev_actions: Vec<String>,
     turn_actions: Vec<String>,
@@ -544,7 +547,9 @@ impl Brain {
             clipboard_said: false,
             repeat_streak: 0,
             still_streak: 0,
+            wait_streak: 0,
             talk_streak: 0,
+            done_streak: 0,
             talked: String::new(),
             prev_actions: vec![],
             turn_actions: vec![],
@@ -2149,7 +2154,6 @@ impl Brain {
             self.repeat_streak = 0;
         }
         self.prev_actions = self.turn_actions.clone();
-        self.still_streak = if moved || self.dry_run { 0 } else { self.still_streak + 1 };
         if self.repeat_blocked.len() == self.turn_actions.len() {
             result.status = "stuck".into();
             let why = format!("skipped a third attempt at the same actions: {}", self.repeat_blocked.join("; "));
@@ -2163,12 +2167,34 @@ impl Brain {
                 self.turn_shown.join("; ")
             ));
         }
-        if self.still_streak >= STILL_TURNS {
-            result.status = "stuck".into();
-            result.summary = format!("the last {STILL_TURNS} steps changed nothing on screen");
+        false
+    }
+
+    /// At the end of a turn: whether the task repeats itself
+    /// (`after_repeat`), or several turns in a row changed nothing on
+    /// screen. A turn that only waits (a download, an install) counts apart,
+    /// with far more room.
+    fn goes_nowhere(&mut self, changes0: u64, result: &mut RunResult) -> bool {
+        if self.after_repeat(changes0, result) {
             return true;
         }
-        false
+        if self.s.lock().ring.changes > changes0 {
+            (self.still_streak, self.wait_streak) = (0, 0);
+            return false;
+        }
+        let only_waits = self.turn_actions.is_empty() && self.turn_verbs.contains("wait");
+        let (streak, limit) = if only_waits {
+            (&mut self.wait_streak, WAIT_TURNS)
+        } else {
+            (&mut self.still_streak, if self.dry_run { DRY_TURNS } else { STILL_TURNS })
+        };
+        *streak += 1;
+        if *streak < limit {
+            return false;
+        }
+        result.status = "stuck".into();
+        result.summary = format!("the last {limit} steps changed nothing on screen");
+        true
     }
 
     /// After a turn of `n` commands: the model has only talked, several
@@ -2420,6 +2446,14 @@ impl Brain {
                 result.summary = self.said.last().cloned().unwrap_or_default();
                 break;
             }
+            // An accepted `done` ends the task, so this counts the ones that were not.
+            self.done_streak = if self.done_summary.is_some() { self.done_streak + 1 } else { 0 };
+            let last_done = turn >= self.max_turns || self.done_streak >= DONE_TURNS;
+            let no_more = if self.done_streak >= DONE_TURNS {
+                format!("it said so {DONE_TURNS} times in a row")
+            } else {
+                "no turns left".into()
+            };
             if let Some(summary) = self.done_summary.clone() {
                 if self.last_mutating.is_some() && self.settle()? {
                     self.feedback.push(
@@ -2428,16 +2462,16 @@ impl Brain {
                          way."
                             .into(),
                     );
-                    if self.after_repeat(changes0, &mut result) {
-                        break;
-                    }
-                    if turn < self.max_turns {
+                    if !last_done {
+                        if self.goes_nowhere(changes0, &mut result) {
+                            break;
+                        }
                         self.done_summary = None;
                         continue;
                     }
                     result.status = "unverified".into();
                     result.summary = summary;
-                    result.error = "model said done but its last action changed nothing on screen (no turns left)".into();
+                    result.error = format!("model said done but its last action changed nothing on screen ({no_more})");
                     break;
                 }
                 let p = self.verify_done(&summary);
@@ -2450,17 +2484,17 @@ impl Brain {
                 if let Some(p) = p
                     && p < DONE_THRESHOLD
                 {
-                    if !self.dry_run && self.after_repeat(changes0, &mut result) {
-                        break;
-                    }
-                    if !self.dry_run && turn < self.max_turns {
+                    if !self.dry_run && !last_done {
+                        if self.goes_nowhere(changes0, &mut result) {
+                            break;
+                        }
                         self.feedback.push(format!(
                             "Verifier thinks the task is not done yet (p={p:.2}). Check the screen and continue."
                         ));
                         self.done_summary = None;
                         continue;
                     }
-                    let why = if self.dry_run { "dry-run: the screen never changes" } else { "no turns left" };
+                    let why = if self.dry_run { "dry-run: the screen never changes" } else { &no_more };
                     result.status = "unverified".into();
                     result.summary = summary;
                     result.error = format!(
@@ -2474,7 +2508,7 @@ impl Brain {
                 break;
             }
             self.settle()?;
-            if self.after_repeat(changes0, &mut result) {
+            if self.goes_nowhere(changes0, &mut result) {
                 break;
             }
         }
@@ -2829,11 +2863,15 @@ fn no_picture(platform: &str, instant: bool) -> &'static str {
     }
 }
 
-/// This many turns in a row whose actions change nothing on screen, or
-/// without any command, end the task: it goes nowhere, and each turn is a
-/// paid model call.
+/// This many turns in a row that change nothing on screen, only wait, have
+/// no command, or say a `done` that is not accepted, end the task: it goes
+/// nowhere, and each turn is a paid model call. Dry-run only writes its
+/// commands down, so its screen never answers: it gets more.
 const STILL_TURNS: u32 = 5;
+const DRY_TURNS: u32 = 20;
+const WAIT_TURNS: u32 = 60;
 const TALK_TURNS: u32 = 3;
+const DONE_TURNS: u32 = 4;
 /// How much of the model's words `only_talks` tells.
 const TALKED_CHARS: usize = 200;
 
