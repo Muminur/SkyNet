@@ -73,7 +73,9 @@ to: comma-separated `gemini`, `openai`; see Live mode below),
 default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
 vendor is not in the Rust brain yet, so by default Live resolves by
 accessibility only),
-`SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
+`SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_LIVE_IDLE_S` (600: Live turns itself
+off after that long with nobody talking and nothing done; 0 never),
+`SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
 `SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
@@ -276,6 +278,18 @@ Switch to Dry-run, or pick a real model for Background or Drive.` The
 SkyNet app starts the try-out in Dry-run only. A client may pick
 only the configured `live_provider`, one in `allowed_providers` or a local
 one (`safety/egress.py`).
+
+Live connects on a thread of its own, so a stop or `live.stop` gets through
+while a server does not answer; the microphone meanwhile (ten seconds at
+most) goes to the model once it is there. OpenAI Realtime counts as on when
+it has taken the session, so a wrong key or no credit is a refusal with the
+provider's words. Audio and screenshots that wait longer than ten seconds
+for a slow connection are dropped, and nothing more goes out once Live is
+off. A dropped Gemini socket is resumed at most four times in a row (0, 0.5,
+1 and 2 s apart; a minute without a drop starts over); on a `goAway` the old
+socket stays in use until a new one works. When Live ends by itself, the
+`error` of its `live.state` says why: `live session closed: <the provider's
+last error>`, or that nobody talked to it.
 
 Live sends the microphone and the screen to a company (Google for Gemini
 Live, OpenAI for OpenAI Realtime), so two checks come before any connection,

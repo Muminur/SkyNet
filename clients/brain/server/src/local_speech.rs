@@ -217,7 +217,19 @@ impl Engine for Builtin {
     fn load(&self, m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
         #[cfg(feature = "onnx")]
         {
-            let loaded = crate::speech_onnx::load(m, &model_dir(m))?;
+            let dir = model_dir(m);
+            let loaded = crate::speech_onnx::load(m, &dir).map_err(|e| {
+                // Files of the right size can still be damaged (a power cut
+                // while they were written): then the model is not here any
+                // more, and Settings offers the download again.
+                match remove_damaged(m, &dir).as_slice() {
+                    [] => e,
+                    bad => format!(
+                        "{} on this computer was damaged and is removed. Download the model again in Settings > Voice.",
+                        bad.join(", ")
+                    ),
+                }
+            })?;
             Ok(Box::new(loaded))
         }
         #[cfg(not(feature = "onnx"))]
@@ -274,6 +286,60 @@ pub fn problem(m: &LocalModel) -> Option<String> {
     None
 }
 
+/// Remove the files of `m` in `folder` that are not the pinned ones: their
+/// names.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+fn remove_damaged(m: &LocalModel, folder: &Path) -> Vec<&'static str> {
+    let damaged = |p: &Path, sha: &str| -> bool {
+        let mut digest = Sha256::new();
+        let Ok(chunks) = file_chunks(p) else { return false };
+        for chunk in chunks {
+            match chunk {
+                Ok(c) => digest.update(&c),
+                Err(_) => return false, // not read: not known to be damaged
+            }
+        }
+        digest.hex() != sha
+    };
+    let bad = m.files.iter().filter(|(name, _, _, sha)| {
+        let p = folder.join(name);
+        damaged(&p, sha) && std::fs::remove_file(&p).is_ok()
+    });
+    bad.map(|f| f.0).collect()
+}
+
+/// A new `.part` file. On Windows nobody else may delete it while it is
+/// open, so `clear_parts` never takes a running download's.
+fn create_part(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(1); // FILE_SHARE_READ
+    }
+    o.open(p)
+}
+
+/// Delete what cancelled downloads left in `folder` (hundreds of megabytes
+/// each), but not what another process is writing now.
+fn clear_parts(folder: &Path) {
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "part") {
+            continue;
+        }
+        // Elsewhere an open file can be deleted: one written lately is kept.
+        let lately = || {
+            let at = e.metadata().and_then(|m| m.modified()).ok();
+            at.and_then(|t| t.elapsed().ok()).is_none_or(|age| age.as_secs() < 600)
+        };
+        if cfg!(windows) || !lately() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Write `chunks` to a temp file and rename it into place only when the
 /// size and hash match, so a stopped download never looks installed.
 fn save(
@@ -291,7 +357,7 @@ fn save(
         crate::ids::hex128()
     ));
     let result = (|| -> Result<bool, String> {
-        let mut f = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut f = create_part(&part).map_err(|e| e.to_string())?;
         let (mut digest, mut got) = (Sha256::new(), 0u64);
         for chunk in chunks {
             let chunk = chunk?;
@@ -303,10 +369,13 @@ fn save(
             digest.update(&chunk);
             progress(got);
         }
-        drop(f);
         if got != size || digest.hex() != sha {
             return Ok(false);
         }
+        // On the disk before it has its name: a power cut leaves no file of
+        // the right size with holes in it.
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
         std::fs::rename(&part, target).map_err(|e| e.to_string())?;
         Ok(true)
     })();
@@ -359,6 +428,7 @@ fn fetch(url: &str) -> Result<crate::http::Response, String> {
 pub fn install(m: &LocalModel, copies: &[PathBuf], mut progress: impl FnMut(f64)) -> Result<PathBuf, String> {
     let folder = model_dir(m);
     std::fs::create_dir_all(&folder).map_err(|e| format!("Cannot create the speech model folder: {e}"))?;
+    clear_parts(&folder);
     let total: u64 = m.files.iter().map(|f| f.2).sum();
     let mut done = 0u64;
     for (name, remote, size, sha) in m.files {
@@ -611,6 +681,55 @@ mod redirect_tests {
         );
         assert!(super::redirect_target("https://cdn-lfs.hf.co/x").is_some());
         assert!(super::redirect_target("http://example.com/x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("skynet-model-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leftover_parts_go_but_not_one_being_written() {
+        let d = temp("parts");
+        std::fs::write(d.join("a.onnx.1.part"), b"left behind").unwrap();
+        std::fs::write(d.join("a.onnx"), b"the model").unwrap();
+        let running = create_part(&d.join("a.onnx.2.part")).unwrap();
+        clear_parts(&d);
+        assert!(!d.join("a.onnx.1.part").exists());
+        assert!(d.join("a.onnx.2.part").exists(), "another download writes it");
+        assert!(d.join("a.onnx").exists());
+        drop(running);
+        clear_parts(&d);
+        assert!(!d.join("a.onnx.2.part").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_damaged_file_of_the_right_size_is_removed() {
+        const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        const M: LocalModel = LocalModel {
+            spec: "tiny:x",
+            folder: "tiny",
+            repo: "",
+            revision: "",
+            files: &[("good", "good", 3, SHA_ABC), ("bad", "bad", 3, SHA_ABC), ("missing", "missing", 3, SHA_ABC)],
+            languages: &[],
+        };
+        let d = temp("damaged");
+        std::fs::write(d.join("good"), b"abc").unwrap();
+        std::fs::write(d.join("bad"), b"ab\0").unwrap();
+        assert_eq!(remove_damaged(&M, &d), ["bad"]);
+        assert!(d.join("good").exists() && !d.join("bad").exists());
+        assert!(remove_damaged(&M, &d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

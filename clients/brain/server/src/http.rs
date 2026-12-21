@@ -3,10 +3,14 @@
 //! `http://` (local model servers, the offline mock servers of the tests)
 //! runs on std alone; `https://` goes through ureq with rustls on ring (the
 //! `tls` feature, on by default). Redirects are never followed and status
-//! codes come back as they are, for both.
+//! codes come back as they are, for both. Inside a job (`cancel::scope`) the
+//! network runs on a helper thread, so a stop never waits for a silent server.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
 use crate::config::parse_url;
@@ -14,6 +18,11 @@ use crate::config::parse_url;
 pub const USER_AGENT: &str = "skynet/0.2";
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most a streamed `https://` body may stay silent when the caller gives
+/// no timeout: longer than `READ_TIMEOUT`, since a reasoning model can think
+/// for minutes between its headers and its first words.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(180);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 pub const NO_TLS: &str = "https:// needs TLS, which this skynet-brain build does not have yet; use a local \
@@ -74,6 +83,11 @@ impl Response {
 }
 
 fn io_err(e: std::io::Error) -> String {
+    // ureq wraps its own timeouts of a body read in an error of no kind.
+    #[cfg(feature = "tls")]
+    if e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::Timeout(_))) {
+        return "timed out".into();
+    }
     match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out".into(),
         _ => format!("network error ({})", e.kind()),
@@ -152,7 +166,115 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout: Option<Duration>) -> 
     request("GET", url, headers, None, timeout)
 }
 
+/// One request. In a job's `cancel::scope` a stop ends it at once, whatever
+/// the server does; the helper thread then goes when its read times out.
 fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+) -> Result<Response, String> {
+    match crate::cancel::current() {
+        None => request_here(method, url, headers, body, timeout),
+        Some(stop) => request_stoppable(method, url, headers, body, timeout, stop),
+    }
+}
+
+/// A reply's status, headers and host.
+type Head = (u16, Vec<(String, String)>, String);
+
+/// What the helper thread hands over: the head, then the body piece by piece
+/// (an empty one: the end).
+enum Piece {
+    Head(Result<Head, String>),
+    Body(std::io::Result<Vec<u8>>),
+}
+
+fn request_stoppable(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    stop: Arc<AtomicBool>,
+) -> Result<Response, String> {
+    let (method, url) = (method.to_string(), url.to_string());
+    let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    let body = body.map(<[u8]>::to_vec);
+    let stop = Some(stop);
+    if crate::cancel::is_set(&stop) {
+        return Err(crate::cancel::STOPPED.into());
+    }
+    // Bounded: a reader that falls behind slows the server down, as a socket does.
+    let (tx, rx) = sync_channel::<Piece>(16);
+    std::thread::Builder::new()
+        .name("skynet-http".into())
+        .spawn(move || {
+            let headers: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let mut resp = match request_here(&method, &url, &headers, body.as_deref(), timeout) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Piece::Head(Err(e)));
+                    return;
+                }
+            };
+            let head = (resp.status, std::mem::take(&mut resp.headers), resp.host.clone());
+            if tx.send(Piece::Head(Ok(head))).is_err() {
+                return;
+            }
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let piece = match resp.body.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    r => r.map(|n| buf[..n].to_vec()),
+                };
+                let last = !matches!(&piece, Ok(b) if !b.is_empty());
+                if tx.send(Piece::Body(piece)).is_err() || last {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    // The request has its own timeouts: this waits for it, or for a stop.
+    match crate::cancel::recv(&rx, Duration::MAX, &stop) {
+        Ok(Some(Piece::Head(Ok((status, headers, host))))) => {
+            let body = Relayed { rx, stop, have: vec![], at: 0, ended: false };
+            Ok(Response { status, headers, host, body: Box::new(BufReader::new(body)) })
+        }
+        Ok(Some(Piece::Head(Err(e)))) => Err(e),
+        Ok(None) => Err(crate::cancel::STOPPED.into()),
+        Ok(Some(Piece::Body(_))) | Err(_) => Err("network error (the request ended early)".into()),
+    }
+}
+
+/// The body as it comes from the helper thread.
+struct Relayed {
+    rx: Receiver<Piece>,
+    stop: Option<Arc<AtomicBool>>,
+    have: Vec<u8>,
+    at: usize,
+    ended: bool,
+}
+
+impl Read for Relayed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.have.len() && !self.ended {
+            let piece = match crate::cancel::recv(&self.rx, Duration::MAX, &self.stop) {
+                Ok(Some(Piece::Body(b))) => b,
+                Ok(None) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, crate::cancel::STOPPED)),
+                _ => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            };
+            self.ended = !matches!(&piece, Ok(b) if !b.is_empty());
+            (self.have, self.at) = (piece?, 0);
+        }
+        let n = (&self.have[self.at..]).read(buf)?;
+        self.at += n;
+        Ok(n)
+    }
+}
+
+fn request_here(
     method: &str,
     url: &str,
     headers: &[(&str, String)],
@@ -179,7 +301,7 @@ fn request(
     let mut stream = stream.ok_or_else(|| format!("no server answered at {}:{}", u.host, u.port))?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(timeout.unwrap_or(READ_TIMEOUT))).map_err(io_err)?;
-    stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(io_err)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io_err)?;
     let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
     let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}:{}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n", u.path, u.port);
     for (k, v) in headers {
@@ -265,7 +387,7 @@ fn tls_request(
     timeout: Option<Duration>,
     host: &str,
 ) -> Result<Response, String> {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     // ring has no post-quantum key exchange (rustls marks it deprecated for
     // that); the provider that has it, aws-lc-rs, needs cmake and NASM.
@@ -282,6 +404,10 @@ fn tls_request(
         .user_agent(USER_AGENT)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
+        // Each read of the body too, or a server that goes silent mid-reply
+        // would hold its reader for ever.
+        .timeout_per_read(Some(timeout.unwrap_or(BODY_TIMEOUT)))
+        .timeout_per_write(Some(WRITE_TIMEOUT))
         .build()
         .into();
     let map = |e: ureq::Error| match e {
@@ -494,6 +620,71 @@ mod tests {
         let url = serve_once(reply);
         let events: Vec<_> = sse_json(&url, &[], &serde_json::json!({}), None).unwrap().map(Result::unwrap).collect();
         assert_eq!(events, vec![serde_json::json!({"a":1}), serde_json::json!({"b":2}), serde_json::json!({"c":3})]);
+    }
+
+    /// A server that answers with `head`, then says nothing and stays open
+    /// until the returned sender drops.
+    fn stalls_after(head: &'static str) -> (String, std::sync::mpsc::Sender<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(head.as_bytes()).unwrap();
+            let _ = held.recv();
+        });
+        (format!("http://127.0.0.1:{port}/v1/x"), hold)
+    }
+
+    const FIRST_CHUNK: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+
+    /// The HTTPS client (ureq), here over plain HTTP on loopback: a body that
+    /// goes silent ends with the read timeout instead of never.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_silent_https_body_times_out() {
+        let (url, _hold) = stalls_after(FIRST_CHUNK);
+        let t0 = std::time::Instant::now();
+        let mut r = tls_request("GET", &url, &[], None, Some(Duration::from_millis(300)), "h").unwrap();
+        assert_eq!(r.read_chunk(100).unwrap(), b"hello");
+        assert_eq!(r.read_chunk(100), Err("timed out".into()));
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_stop_ends_a_silent_reply_at_once() {
+        // Before the head, and in the middle of the body.
+        for head in ["", FIRST_CHUNK] {
+            let (url, _hold) = stalls_after(head);
+            let stop = Arc::new(AtomicBool::new(false));
+            let s2 = stop.clone();
+            let t = std::thread::spawn(move || {
+                let _scope = crate::cancel::scope(s2);
+                get(&url, &[], None).and_then(|r| r.bytes(100))
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!t.is_finished(), "waits while nothing stops it");
+            let t0 = std::time::Instant::now();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(t.join().unwrap().is_err());
+            assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_reply_in_a_job_reads_the_same() {
+        let _scope = crate::cancel::scope(Arc::new(AtomicBool::new(false)));
+        let url = serve_once("HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Length: 11\r\n\r\none\ntwo\nend");
+        let mut r = get(&url, &[], None).unwrap();
+        assert_eq!((r.status, r.header("x-a"), r.host.as_str()), (200, Some("b"), "127.0.0.1"));
+        for line in [Some("one"), Some("two"), Some("end"), None] {
+            assert_eq!(r.next_line().unwrap().as_deref(), line);
+        }
+        // A reply cut short is an error, not an end.
+        let url = serve_once("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+        assert!(get(&url, &[], None).unwrap().bytes(100).is_err());
     }
 
     #[test]

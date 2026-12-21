@@ -250,6 +250,7 @@ pub const APP_BRAIN_ENV: &str = "SKYNET_APP_BRAIN";
 pub fn brain_command(cfg: &BrainConfig) -> Command {
     let mut cmd = Command::new(&cfg.exe);
     cmd.args(["--port", "0", "--print-port"]);
+    crate::providers::forget_inherited(&mut cmd);
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
@@ -446,6 +447,17 @@ mod tests {
         assert!(envs.contains(&("SKYNET_PROVIDER".to_string(), Some("fake:demo".to_string()))));
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--port", "0", "--print-port"]);
+    }
+
+    #[test]
+    fn a_key_the_app_does_not_hold_is_not_inherited() {
+        let c = brain_command(&cfg(&[("OPENAI_API_KEY", "sk-saved")]));
+        let env = |name: &str| c.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(env("OPENAI_API_KEY"), Some(Some("sk-saved".into())), "a saved key goes to the brain");
+        for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "DASHSCOPE_API_KEY"] {
+            assert_eq!(env(name), Some(None), "{name} of this PC's environment is taken out");
+        }
+        assert_eq!(env("SKYNET_DEXTER_KEY"), None, "the app keeps no such key: only the environment has it");
     }
 
     /// The app is the brain's owner (Drive): one random token per app

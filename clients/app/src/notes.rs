@@ -297,6 +297,7 @@ impl Runner for BrainRunner {
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(&self.exe);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        crate::providers::forget_inherited(&mut cmd);
         for (k, v) in &self.env {
             cmd.env(k, v);
         }

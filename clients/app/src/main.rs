@@ -1302,6 +1302,67 @@ mod app {
         voice::Listening::start(MicChunks(m), cmds.clone(), talk)
     }
 
+    /// Live's microphone: one that goes away is replaced by the default one,
+    /// and `lost` hears when there is none (`voice::Steady`).
+    fn listen_live(
+        cmds: &Sender<Cmd>,
+        mic: &str,
+        lost: impl FnOnce(String) + Send + 'static,
+    ) -> Result<voice::Listening, String> {
+        if std::env::var_os("SKYNET_MIC_WAV").is_some() {
+            return listen(cmds, mic, false);
+        }
+        let mic = mic.to_string();
+        let open = move || {
+            let m = skynet_windows::win::audio::Mic::start_on(&mic).map_err(|e| format!("Microphone unavailable: {e}"))?;
+            Ok::<_, String>(MicChunks(m))
+        };
+        let first = open()?;
+        voice::Listening::start(voice::Steady::new(first, open, lost), cmds.clone(), false)
+    }
+
+    /// Turn Live off for `why`, from any thread: the PC was locked, or no
+    /// microphone is left. Does nothing while Live is off.
+    #[derive(Clone)]
+    struct EndLive {
+        switch: Arc<Mutex<live::Switch>>,
+        streaming: Arc<Mutex<Option<voice::Listening>>>,
+        cmds: Sender<Cmd>,
+        popover: slint::Weak<Popover>,
+    }
+
+    impl EndLive {
+        fn now(&self, why: String) {
+            {
+                let mut s = lock(&self.switch);
+                if !s.active() {
+                    return;
+                }
+                s.flip(false);
+            }
+            self.close_mic();
+            let _ = self.cmds.send(Cmd::Live { on: false, speak: false });
+            let me = self.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if lock(&me.switch).on() {
+                    return; // the person turned it on again
+                }
+                me.close_mic(); // one that was just being opened
+                if let Some(p) = me.popover.upgrade() {
+                    p.set_live(false);
+                    p.set_live_detail("".into());
+                    p.set_message(why.into());
+                }
+            });
+        }
+
+        fn close_mic(&self) {
+            if let Some(l) = lock(&self.streaming).take() {
+                l.cancel();
+            }
+        }
+    }
+
     /// The speaker and the voice Windows has; either may be missing (no
     /// sound device): SkyNet still works, silently.
     struct Out {
@@ -1429,11 +1490,20 @@ mod app {
             lock(&self.downloads).cancel();
             self.redraw();
         }
+
+        /// Quit: the download ends, and its partial file goes.
+        fn quit(&self) {
+            if let Some(j) = lock(&self.job).take() {
+                j.cancel_and_wait(Duration::from_secs(2));
+            }
+        }
     }
 
     /// The brain for the current settings and keys, then a session on it.
     fn prepare_target(sup: &Arc<Mutex<Supervisor>>, keys: &Arc<dyn KeyStore>, s: &Settings) -> Result<Target, String> {
-        let env = skynet_app::brain_env(s, keys.as_ref())?;
+        // Keys that cannot be read may have been removed or changed: the
+        // brain that still holds the old ones ends.
+        let env = skynet_app::brain_env(s, keys.as_ref()).inspect_err(|_| lock(sup).stop())?;
         // The app owns the brain it starts (Drive needs it): the same token
         // goes back to it in every session.create (`session::open`).
         let owner = Some(skynet_app::supervisor::owner_token().to_string()).filter(|t| !t.is_empty());
@@ -1675,6 +1745,22 @@ mod app {
         };
         // The session thread; its events come back on the UI thread.
         let (cmds, rx) = channel::<Cmd>();
+        let end_live = EndLive {
+            switch: live_switch.clone(),
+            streaming: streaming.clone(),
+            cmds: cmds.clone(),
+            popover: popover.as_weak(),
+        };
+        // Nobody is at a locked or sleeping PC: Live, which hears the room, ends.
+        let _lock_watch = {
+            let end_live = end_live.clone();
+            skynet_windows::win::lockwatch::LockWatch::start(move |away| {
+                if away {
+                    end_live.now("Live mode turned itself off because this PC was locked or went to sleep.".into());
+                }
+            })
+            .inspect_err(|e| eprintln!("skynet: Live will not end when the PC is locked: {e}"))
+        };
         // History and Memory, kept on this PC; fed on the session's thread.
         let memory_on = settings.borrow().memory;
         let memory = MemoryStore::open(&paths::memory_file());
@@ -1707,6 +1793,7 @@ mod app {
             let task_list = task_list.clone();
             let downloading = downloading.clone();
             let (kept, changes) = (kept_ui.clone(), changes_ui.clone());
+            let live_cmds = memory_cmds.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 lock(&changes).on_event(&e, Instant::now());
                 to_try(&e);
@@ -1718,6 +1805,11 @@ mod app {
                         l.cancel();
                     }
                     p.set_live(false);
+                }
+                // On at the brain with the switch off here: off there too.
+                let stray = lock(&ls).stray(&e);
+                if stray {
+                    let _ = live_cmds.send(Cmd::Live { on: false, speak: false });
                 }
                 // New settings restarted the brain while Live was on: on
                 // again only with the same company, agreed to; else off, and
@@ -1767,7 +1859,7 @@ mod app {
                     | Event::Secret(_)
                     | Event::Clock { .. } => {}
                     Event::Live { on, error } => {
-                        p.set_live_detail(if on { "Listening and watching" } else { "" }.into());
+                        p.set_live_detail(if on && !stray { "Listening and watching" } else { "" }.into());
                         if let Some(e) = error {
                             p.set_message(format!("Live mode: {e}").into());
                         }
@@ -1893,7 +1985,13 @@ mod app {
                         p.set_message("".into());
                         p.set_status("Choose app".into());
                     }
-                    let _ = cmds.send(Cmd::Prepare(Box::new(|| Ok(None))));
+                    // The brain ends too: it holds the keys and the Live
+                    // agreements of the settings before.
+                    let sup = sup.clone();
+                    let _ = cmds.send(Cmd::Prepare(Box::new(move || {
+                        lock(&sup).stop();
+                        Ok(None)
+                    })));
                     return;
                 }
                 lock(&live_switch).restarting(&s);
@@ -2232,7 +2330,12 @@ mod app {
                         l.cancel(); // one microphone stream at a time
                         p.set_talking(false);
                     }
-                    match listen(&cmds, &settings.borrow().mic_device, false) {
+                    let end_live = end_live.clone();
+                    let lost = move |e: String| {
+                        let e = if e.is_empty() { "the microphone stopped working".into() } else { e };
+                        end_live.now(format!("Live mode turned itself off: {e}. Check the microphone, then turn Live on again."));
+                    };
+                    match listen_live(&cmds, &settings.borrow().mic_device, lost) {
                         Ok(l) => *lock(&streaming) = Some(l),
                         Err(e) => {
                             lock(&live_switch).flip(false);
@@ -3303,6 +3406,7 @@ mod app {
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
+        speech.quit();
         instance.leave(); // a SkyNet started from here on waits for this one to end
         // Let the session end before the process does: dropping its client
         // lets go of any key or button Drive still holds.

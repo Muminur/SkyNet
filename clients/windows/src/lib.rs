@@ -25,6 +25,7 @@
 //! (checked from a Mac with `make check-windows`).
 
 pub mod apps;
+pub mod away;
 pub mod background;
 pub mod frame;
 pub mod hooks;

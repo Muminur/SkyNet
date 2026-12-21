@@ -988,8 +988,12 @@ impl CodexClient {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
             return Err(e);
         }
-        let msg = match rx.recv_timeout(timeout) {
-            Ok(r) => r?,
+        let msg = match crate::cancel::recv(&rx, timeout, &crate::cancel::current()) {
+            Ok(Some(r)) => r?,
+            Ok(None) => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+                return Err(crate::cancel::STOPPED.into());
+            }
             Err(_) => {
                 self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
                 return Err(format!("the Codex CLI did not answer {method} in {:.0} s", timeout.as_secs_f64()));
@@ -1373,9 +1377,10 @@ impl Iterator for CodexStream<'_> {
                 return None;
             }
             let left = self.deadline.saturating_duration_since(Instant::now());
-            let msg = match self.queue.recv_timeout(left) {
-                Ok(Some(m)) => m,
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+            let msg = match crate::cancel::recv(&self.queue, left, &crate::cancel::current()) {
+                Ok(Some(Some(m))) => m,
+                Ok(None) => return self.fail(crate::cancel::STOPPED.into()),
+                Ok(Some(None)) | Err(RecvTimeoutError::Disconnected) => {
                     let tail = self.client.stderr_tail();
                     let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
                     return self.fail(format!("the Codex CLI stopped mid-turn{tail}"));

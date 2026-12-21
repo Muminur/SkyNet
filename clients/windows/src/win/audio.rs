@@ -4,6 +4,7 @@
 //! on-device voice (SAPI). Each runs on a thread of its own with its own
 //! COM apartment; dropping the handle stops it.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -24,6 +25,9 @@ use windows::core::HSTRING;
 use crate::playout;
 
 pub const RATE: u32 = 24_000;
+
+/// The most opening a microphone may take.
+const MIC_START: Duration = Duration::from_secs(3);
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -173,7 +177,14 @@ impl Mic {
                 }
             })
             .map_err(|e| e.to_string())?;
-        ready_rx.recv().map_err(|_| "the microphone did not start".to_string())??;
+        // A driver that hangs does not take the caller (the UI) with it.
+        match ready_rx.recv_timeout(MIC_START) {
+            Ok(started) => started?,
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst); // it closes should it start after all
+                return Err("the microphone did not start".into());
+            }
+        }
         Ok(Mic { stop, chunks: rx, thread: Some(thread) })
     }
 }
@@ -187,8 +198,58 @@ impl Drop for Mic {
     }
 }
 
+/// The default sound device, playing.
+struct Playing {
+    c: IAudioClient,
+    out: IAudioRenderClient,
+    size: u32,
+}
+
+impl Playing {
+    unsafe fn open() -> windows::core::Result<Playing> {
+        // SAFETY: plain COM calls on this thread's apartment.
+        unsafe {
+            let c = client(false, None)?;
+            let out: IAudioRenderClient = c.GetService()?;
+            let size = c.GetBufferSize()?;
+            c.Start()?;
+            Ok(Playing { c, out, size })
+        }
+    }
+
+    /// Hand over what fits of `pending`. True when all has been played and
+    /// the device may go.
+    unsafe fn feed(&self, pending: &mut VecDeque<u8>, quiet: Duration) -> windows::core::Result<bool> {
+        // SAFETY: the buffer holds the `frames` it was asked for.
+        unsafe {
+            let queued = self.c.GetCurrentPadding()?;
+            let waiting = (pending.len() / 2) as u32;
+            let frames = playout::frames_to_write(self.size - queued, waiting, queued, quiet);
+            if frames > 0 {
+                let buf = self.out.GetBuffer(frames)?;
+                let dst = std::slice::from_raw_parts_mut(buf, frames as usize * 2);
+                for (d, s) in dst.iter_mut().zip(pending.drain(..frames as usize * 2)) {
+                    *d = s;
+                }
+                self.out.ReleaseBuffer(frames, 0)?;
+            }
+            Ok(playout::done(waiting, queued, quiet))
+        }
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        // SAFETY: the client is alive; what it still holds is dropped.
+        let _ = unsafe { self.c.Stop() };
+    }
+}
+
 /// Plays PCM16 24 kHz chunks as they come (the agent's voice), with a
-/// small cushion so a voice that arrives in bursts does not stutter.
+/// small cushion so a voice that arrives in bursts does not stutter. The
+/// device is open only while there is something to play (`playout::done`), so
+/// a PC without one at the start, or whose headphones went away, is heard
+/// again with the next words.
 pub struct Speaker {
     tx: Option<Sender<Option<Vec<u8>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -203,51 +264,56 @@ impl Speaker {
                 // SAFETY: COM for this thread; the client lives on it.
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    let _ = (|| -> windows::core::Result<()> {
-                        let c = client(false, None)?;
-                        let out: IAudioRenderClient = c.GetService()?;
-                        let size = c.GetBufferSize()?;
-                        c.Start()?;
-                        let mut pending: std::collections::VecDeque<u8> = Default::default();
-                        let mut last_in = Instant::now();
-                        'run: loop {
-                            // Everything that came in, not one chunk per turn.
-                            let mut next = rx.recv_timeout(Duration::from_millis(10));
-                            loop {
-                                match next {
-                                    Ok(Some(pcm)) => {
-                                        pending.extend(pcm);
-                                        last_in = Instant::now();
-                                    }
-                                    Ok(None) => {
-                                        // Hush: what waits here and what the device holds.
-                                        pending.clear();
-                                        c.Stop()?;
-                                        c.Reset()?;
-                                        c.Start()?;
-                                    }
-                                    Err(RecvTimeoutError::Disconnected) => break 'run,
-                                    Err(RecvTimeoutError::Timeout) => break,
+                    let mut device: Option<Playing> = None;
+                    let mut failed: Option<Instant> = None;
+                    let mut pending: VecDeque<u8> = VecDeque::new();
+                    let mut last_in = Instant::now();
+                    'run: loop {
+                        // Everything that came in, not one chunk per turn. With
+                        // nothing to play it just waits for the next words.
+                        let mut next = if device.is_none() && pending.is_empty() {
+                            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                        } else {
+                            rx.recv_timeout(Duration::from_millis(10))
+                        };
+                        loop {
+                            match next {
+                                Ok(Some(pcm)) => {
+                                    pending.extend(pcm);
+                                    last_in = Instant::now();
                                 }
-                                next = rx.try_recv().map_err(|e| match e {
-                                    std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
-                                    std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
-                                });
+                                Ok(None) => {
+                                    // Hush: what waits here and what the device holds.
+                                    pending.clear();
+                                    device = None;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break 'run,
+                                Err(RecvTimeoutError::Timeout) => break,
                             }
-                            let queued = c.GetCurrentPadding()?;
-                            let frames =
-                                playout::frames_to_write(size - queued, (pending.len() / 2) as u32, queued, last_in.elapsed());
-                            if frames > 0 {
-                                let buf = out.GetBuffer(frames)?;
-                                let dst = std::slice::from_raw_parts_mut(buf, frames as usize * 2);
-                                for (d, s) in dst.iter_mut().zip(pending.drain(..frames as usize * 2)) {
-                                    *d = s;
-                                }
-                                out.ReleaseBuffer(frames, 0)?;
+                            next = rx.try_recv().map_err(|e| match e {
+                                std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+                                std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                            });
+                        }
+                        if device.is_none() && playout::opens((pending.len() / 2) as u32, failed.map(|t| t.elapsed())) {
+                            device = Playing::open().ok();
+                            if device.is_none() {
+                                // No sound device: these words are lost, later ones try again.
+                                pending.clear();
+                                failed = Some(Instant::now());
                             }
                         }
-                        c.Stop()
-                    })();
+                        match device.as_ref().map(|d| d.feed(&mut pending, last_in.elapsed())) {
+                            Some(Ok(true)) => device = None,
+                            // Unplugged or changed: the rest plays on the next one.
+                            Some(Err(_)) => {
+                                device = None;
+                                failed = Some(Instant::now());
+                            }
+                            Some(Ok(false)) | None => {}
+                        }
+                    }
+                    drop(device); // before its COM apartment goes
                     CoUninitialize();
                 }
             })

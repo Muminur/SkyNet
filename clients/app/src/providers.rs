@@ -523,6 +523,13 @@ pub fn test(env: &str, value: &str, keys: &dyn KeyStore, probe: &dyn Probe) -> V
     let who = k.label;
     match probe.status(url, &headers) {
         Ok(200..=299) => Verdict { ok: true, text: format!("The key works: {who} accepted it.") },
+        // OpenAI: a key made with restricted permissions. It is a real one.
+        Ok(403) if k.vendor == "openai" => Verdict {
+            ok: true,
+            text: format!(
+                "{who} knows this key, but it may not list models. Whether it may use the one you picked shows on first use."
+            ),
+        },
         Ok(401 | 403) => no(format!("{who} refused this key. Check it and paste it again.")),
         Ok(400) if k.vendor == "gemini" => no(format!("{who} refused this key. Check it and paste it again.")),
         Ok(402 | 429) => Verdict {
@@ -533,6 +540,16 @@ pub fn test(env: &str, value: &str, keys: &dyn KeyStore, probe: &dyn Probe) -> V
         Err(NetFail::Timeout) => no(format!("No answer from {who} in time. Check the connection and try again.")),
         Err(NetFail::Tls) => no(format!("Could not open a secure connection to {who}.")),
         Err(NetFail::Unreachable) => no(format!("Could not reach {who}. Check the connection and try again.")),
+    }
+}
+
+/// Take the keys of `KEYS` out of what a brain inherits from this app's own
+/// environment: a key removed in Settings must not go on working because the
+/// PC also has it as an environment variable. Call it before adding the
+/// saved ones.
+pub fn forget_inherited(cmd: &mut std::process::Command) {
+    for name in KEYS.iter().flat_map(|k| std::iter::once(&k.env).chain(k.also)) {
+        cmd.env_remove(name);
     }
 }
 
@@ -876,6 +893,10 @@ mod tests {
         let v = test("ANTHROPIC_API_KEY", "sk-ant-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &a);
         assert!(!v.ok && v.text.contains("refused"));
         assert_eq!(a.1.borrow()[0].1[0].0, "x-api-key");
+        let limited = FakeProbe(Ok(403), RefCell::default());
+        let v = test("OPENAI_API_KEY", "sk-proj-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &limited);
+        assert!(v.ok && v.text.contains("may not list models"), "{}", v.text);
+        assert!(!test("GROQ_API_KEY", &fake_groq(), &keys, &limited).ok);
         let g = FakeProbe(Ok(400), RefCell::default());
         assert!(!test("GEMINI_API_KEY", "AIzaxxxxxxxxxxxxxxxxxxxx", &keys, &g).ok, "Gemini says 400 for a bad key");
         assert_eq!(g.1.borrow()[0].1[0].0, "x-goog-api-key");

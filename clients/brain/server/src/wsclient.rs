@@ -4,11 +4,15 @@
 //! rustls and webpki-roots the HTTPS calls use.
 //!
 //! One socket, one owner: the caller sends and polls `recv` with a short
-//! timeout from one thread (`live.rs` runs an IO thread per backend).
+//! timeout from one thread (`live.rs` runs an IO thread per backend). The
+//! socket never blocks: a stop ends a handshake or a write to a server that
+//! stopped reading, and nothing waits longer than its limit.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -16,19 +20,82 @@ use tungstenite::{Message, WebSocket};
 
 use crate::config::parse_url;
 
+/// The most one address may take to answer, and all of a host's together.
+const CONNECT_ONE: Duration = Duration::from_secs(10);
+const CONNECT_ALL: Duration = Duration::from_secs(20);
+/// The TLS and WebSocket handshakes together.
+const HANDSHAKE: Duration = Duration::from_secs(15);
+/// A server that takes nothing for this long is gone.
+const WRITE_STALL: Duration = Duration::from_secs(15);
+/// What `recv` waits for a message.
+const POLL: Duration = Duration::from_millis(20);
+/// Between two looks at a socket that is not ready.
+const NAP: Duration = Duration::from_millis(5);
+
+/// A non-blocking TCP socket that waits here instead of in Windows, where
+/// neither a stop nor a limit reaches it (and where a blocking send that
+/// times out may have sent part of its data).
+pub struct Sock {
+    tcp: TcpStream,
+    stop: Option<Arc<AtomicBool>>,
+    /// While shaking hands a read waits until this; after that for `POLL`.
+    handshake: Option<Instant>,
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = Instant::now();
+        loop {
+            match self.tcp.read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            match self.handshake {
+                Some(_) if crate::cancel::is_set(&self.stop) => return Err(ErrorKind::ConnectionAborted.into()),
+                Some(end) if Instant::now() >= end => return Err(ErrorKind::TimedOut.into()),
+                None if start.elapsed() >= POLL => return Err(ErrorKind::WouldBlock.into()),
+                _ => std::thread::sleep(NAP),
+            }
+        }
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let start = Instant::now();
+        loop {
+            match self.tcp.write(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            if crate::cancel::is_set(&self.stop) {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            if start.elapsed() >= WRITE_STALL {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(NAP);
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// Either kind of stream, so one WebSocket type serves both.
 pub enum Stream {
-    Plain(TcpStream),
+    Plain(Sock),
     #[cfg(feature = "tls")]
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Sock>>),
 }
 
 impl Stream {
-    fn tcp(&self) -> &TcpStream {
+    fn sock(&mut self) -> &mut Sock {
         match self {
             Stream::Plain(s) => s,
             #[cfg(feature = "tls")]
-            Stream::Tls(s) => s.get_ref(),
+            Stream::Tls(s) => s.get_mut(),
         }
     }
 }
@@ -74,8 +141,21 @@ pub enum Recv {
     Closed(u16, String),
 }
 
+/// The first of `addrs` that answers: a host's IPv6 address may lead nowhere
+/// while its IPv4 one works.
+fn connect_any(addrs: &[SocketAddr], stop: &Option<Arc<AtomicBool>>) -> Option<TcpStream> {
+    let end = Instant::now() + CONNECT_ALL;
+    addrs.iter().find_map(|a| {
+        let left = end.saturating_duration_since(Instant::now()).min(CONNECT_ONE);
+        if left.is_zero() || crate::cancel::is_set(stop) {
+            return None;
+        }
+        TcpStream::connect_timeout(a, left).ok()
+    })
+}
+
 #[cfg(feature = "tls")]
-fn tls(host: &str, tcp: TcpStream) -> Result<Stream, String> {
+fn tls(host: &str, tcp: Sock) -> Result<Stream, String> {
     use std::sync::Arc;
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -92,24 +172,31 @@ fn tls(host: &str, tcp: TcpStream) -> Result<Stream, String> {
 }
 
 #[cfg(not(feature = "tls"))]
-fn tls(_host: &str, _tcp: TcpStream) -> Result<Stream, String> {
+fn tls(_host: &str, _tcp: Sock) -> Result<Stream, String> {
     Err(crate::http::NO_TLS.into())
 }
 
 impl WsClient {
-    /// Connect to `url` (ws:// or wss://) with extra request headers.
+    /// Connect to `url` (ws:// or wss://) with extra request headers. In a
+    /// job (`cancel::scope`) a stop ends it.
     pub fn connect(url: &str, headers: &[(&str, String)]) -> Result<WsClient, String> {
+        WsClient::connect_until(url, headers, crate::cancel::current())
+    }
+
+    /// `connect`, ended by `stop`: a handshake at once, a connect at its next
+    /// address. A later write that waits for the server ends by it too.
+    pub fn connect_until(url: &str, headers: &[(&str, String)], stop: Option<Arc<AtomicBool>>) -> Result<WsClient, String> {
         let u = parse_url(url).map_err(|_| "not a valid WebSocket URL".to_string())?;
         let port = u.port;
-        let addr = (u.host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|_| format!("cannot resolve {}", u.host))?
-            .next()
-            .ok_or_else(|| format!("cannot resolve {}", u.host))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-            .map_err(|_| format!("no server answered at {}:{port}", u.host))?;
+        let addrs: Vec<SocketAddr> =
+            (u.host.as_str(), port).to_socket_addrs().map_err(|_| format!("cannot resolve {}", u.host))?.collect();
+        if addrs.is_empty() {
+            return Err(format!("cannot resolve {}", u.host));
+        }
+        let tcp = connect_any(&addrs, &stop).ok_or_else(|| format!("no server answered at {}:{port}", u.host))?;
         let _ = tcp.set_nodelay(true);
-        tcp.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| e.to_string())?;
+        tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let tcp = Sock { tcp, stop, handshake: Some(Instant::now() + HANDSHAKE) };
         let stream = match u.scheme.as_str() {
             "ws" => Stream::Plain(tcp),
             "wss" => tls(&u.host, tcp)?,
@@ -122,10 +209,10 @@ impl WsClient {
             req.headers_mut().insert(name, value);
         }
         let cfg = WebSocketConfig::default().max_message_size(Some(16 << 20));
-        let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(cfg)).map_err(|e| {
+        let (mut ws, _) = tungstenite::client::client_with_config(req, stream, Some(cfg)).map_err(|e| {
             crate::redact::redact(&format!("WebSocket handshake failed: {e}"), &[])
         })?;
-        ws.get_ref().tcp().set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
+        ws.get_mut().sock().handshake = None;
         Ok(WsClient { ws })
     }
 
@@ -146,7 +233,7 @@ impl WsClient {
                     Recv::Closed(c.as_ref().map_or(1005, |c| u16::from(c.code)), c.map(|c| c.reason.to_string()).unwrap_or_default())
                 }
                 Ok(_) => continue,
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || e.raw_os_error() == Some(997) => {
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
                     // tungstenite may hold a queued write: flush it now.
                     let _ = self.ws.flush();
                     Recv::Idle
@@ -162,5 +249,61 @@ impl WsClient {
     pub fn close(&mut self) {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[test]
+    fn the_next_address_is_tried() {
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
+        let up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let there = up.local_addr().unwrap();
+        assert_eq!(connect_any(&[gone, there], &None).unwrap().peer_addr().unwrap(), there);
+        assert!(connect_any(&[gone], &None).is_none());
+        let stop = Some(Arc::new(AtomicBool::new(true)));
+        assert!(connect_any(&[there], &stop).is_none(), "stopped");
+    }
+
+    #[test]
+    fn a_stop_ends_a_handshake_nobody_answers() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/x", l.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || WsClient::connect_until(&url, &[], Some(s2)).is_err());
+        let _quiet = l.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!t.is_finished());
+        let t0 = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        assert!(t.join().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_stop_ends_a_write_the_server_does_not_read() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/x", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || tungstenite::accept(l.accept().unwrap().0).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ws = WsClient::connect_until(&url, &[], Some(stop.clone())).unwrap();
+        let _deaf = server.join().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let mut r = Ok(());
+        while r.is_ok() && t0.elapsed() < Duration::from_secs(10) {
+            r = ws.send_text("x".repeat(4 << 20));
+        }
+        assert!(r.is_err() && t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        ws.close();
     }
 }

@@ -871,6 +871,12 @@ impl Switch {
         }
     }
 
+    /// `e` says that Live is on, but the switch is off (off and on again
+    /// quickly, with a refusal in between): the brain must be told to stop.
+    pub fn stray(&self, e: &Event) -> bool {
+        !self.on && matches!(e, Event::Live { on: true, .. })
+    }
+
     /// Push to talk only while Live is off: Live already listens.
     pub fn allows_talk(&self) -> bool {
         !self.on
@@ -1264,9 +1270,12 @@ mod tests {
         assert!(!s.allows_talk(), "push to talk waits while Live listens");
         assert!(!s.on_event(&Event::Live { on: true, error: None }), "the brain's echo is not a flip");
         assert!(s.on());
+        assert!(!s.stray(&Event::Live { on: true, error: None }));
         assert!(s.on_event(&Event::Live { on: false, error: Some("refused".into()) }));
         assert!(!s.on());
         assert!(!s.on_event(&Event::Live { on: false, error: None }), "already off");
+        assert!(s.stray(&Event::Live { on: true, error: None }), "on at the brain, off here");
+        assert!(!s.stray(&Event::Live { on: false, error: None }));
         for e in [Event::Stopped, Event::Disconnected("gone".into())] {
             s.flip(true);
             assert!(s.on_event(&e), "{e:?} ends Live");

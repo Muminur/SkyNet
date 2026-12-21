@@ -285,11 +285,39 @@ pub fn read_lines(out: impl BufRead, stop: &AtomicBool, mut line: impl FnMut(Str
     }
 }
 
+/// Delete the `.part` files a killed download left in `folder` (hundreds
+/// of megabytes). One that another download is writing cannot be deleted:
+/// Windows refuses (the brain opens it so).
+pub fn clear_parts(folder: &Path) {
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// A running installer: Cancel kills it (the brain renames a file into
-/// place only once its hash matched, so nothing half-written stays).
+/// place only once its hash matched, so nothing half-written stays) and
+/// deletes what it had downloaded so far.
 pub struct Job {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Wait for the installer without holding its lock, so a cancel gets it.
+fn wait_for(child: &Mutex<Option<std::process::Child>>) -> bool {
+    loop {
+        let ended = match child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(c) => c.try_wait(),
+            None => return false,
+        };
+        match ended {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return false,
+        }
+    }
 }
 
 impl Job {
@@ -316,22 +344,30 @@ impl Job {
         let stop = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(Some(child)));
         let (s2, c2) = (stop.clone(), child.clone());
-        std::thread::Builder::new()
+        let folder = model(spec).map(|m| models_root_now().join(m.folder));
+        let thread = std::thread::Builder::new()
             .name("skynet-speech-model".into())
             .spawn(move || {
                 read_lines(std::io::BufReader::new(out), &s2, line);
-                let ok = c2
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .and_then(|mut c| c.wait().ok())
-                    .is_some_and(|s| s.success());
+                let ok = wait_for(&c2);
                 if !s2.load(Ordering::SeqCst) {
                     end(ok);
+                } else if let Some(folder) = folder {
+                    clear_parts(&folder);
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Job { stop, child })
+        Ok(Job { stop, child, thread })
+    }
+
+    /// Cancel, and wait up to `limit` until its files are gone too: for the
+    /// app's own exit, which takes the thread that deletes them along.
+    pub fn cancel_and_wait(&self, limit: std::time::Duration) {
+        self.cancel();
+        let end = std::time::Instant::now() + limit;
+        while !self.thread.is_finished() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub fn cancel(&self) {
@@ -403,6 +439,34 @@ mod tests {
         for (name, size) in &m.files[..n] {
             std::fs::write(d.join(name), vec![0u8; *size as usize]).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancel_never_waits_for_the_installer() {
+        use std::process::{Command, Stdio};
+        // A program that closed its output but runs on: `wait_for` waits.
+        let child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let child = Arc::new(Mutex::new(Some(child)));
+        let c2 = child.clone();
+        let thread = std::thread::spawn(move || { wait_for(&c2); });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let job = Job { stop: Arc::default(), child, thread };
+        let t0 = std::time::Instant::now();
+        job.cancel_and_wait(std::time::Duration::from_secs(10));
+        assert!(job.thread.is_finished());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_no_partial_files() {
+        let d = temp("parts");
+        for name in ["encoder.onnx", "encoder.onnx.71.part"] {
+            std::fs::write(d.join(name), b"x").unwrap();
+        }
+        clear_parts(&d);
+        assert!(d.join("encoder.onnx").exists() && !d.join("encoder.onnx.71.part").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
