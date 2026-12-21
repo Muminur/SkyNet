@@ -9,6 +9,8 @@
 //! system's own live indicator, next to the client's disclosure line.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Capture, Frame};
@@ -16,6 +18,7 @@ use skynet_client_core::displays::{Monitor, MonitorIds};
 use skynet_client_core::frame_gate::FrameGate;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::DisplayInfo;
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -94,6 +97,12 @@ impl D3d {
         Ok(D3d { device, context, winrt })
     }
 
+    /// The device is gone (a GPU reset, a driver update): nothing made on it works again.
+    fn lost(&self) -> bool {
+        // SAFETY: a plain query on a valid device.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid out pointer; the staging texture is created, copied,
@@ -136,13 +145,21 @@ impl D3d {
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
+    /// Held for its Closed event (the monitor or window went away).
+    _item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
     last: Option<Bgra>,
-    /// Counts the frames read back: unchanged while Windows sent nothing new.
+    /// The last frame's number, of all streams (`NEXT_FRAME`): unchanged
+    /// while Windows sent nothing new, and never one another stream had.
     serial: u64,
+    /// When it was last asked for a frame.
+    read: Instant,
 }
+
+static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
 
 impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
@@ -150,20 +167,36 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        item.Closed(&TypedEventHandler::new(move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }))
+        .map_err(err("closed event"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
+            _item: item,
+            closed,
             pool,
             session,
             size,
             last: None,
             serial: 0,
+            read: Instant::now(),
         })
+    }
+
+    /// Whether what it says next can be believed ([`frame::stream_state`]).
+    fn state(&self, d3d: &D3d, failed: bool) -> frame::Stream {
+        frame::stream_state(d3d.lost(), self.closed.load(Ordering::SeqCst), failed, self.read.elapsed())
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one.
+    /// previous one. A stream that ended is an error, never "unchanged".
     fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+        self.read = Instant::now();
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -172,10 +205,21 @@ impl Stream {
             };
         loop {
             let mut newest = None;
-            while let Ok(f) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    let _ = old.Close();
+            let failed = loop {
+                match self.pool.TryGetNextFrame() {
+                    Ok(f) => {
+                        if let Some(old) = newest.replace(f) {
+                            let _ = old.Close();
+                        }
+                    }
+                    Err(e) => break Some(e).filter(|e| frame::failure(e.code().0)),
                 }
+            };
+            if self.state(d3d, failed.is_some()) != frame::Stream::Keep {
+                return Err(match failed {
+                    Some(e) => err("next frame")(e),
+                    None => "capture: Windows ended the capture".into(),
+                });
             }
             if let Some(f) = newest {
                 let content = f.ContentSize().map_err(err("content size"))?;
@@ -199,7 +243,7 @@ impl Stream {
                         self.size = content;
                     }
                     self.last = Some(img?);
-                    self.serial += 1;
+                    self.serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
                 }
             }
             if self.last.is_some() || Instant::now() >= deadline {
@@ -217,6 +261,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+
     }
 }
 
@@ -387,6 +432,48 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
+    /// Before `key`'s stream is read: one that ended is dropped, so it is
+    /// opened again, and a device that is gone is replaced, with every
+    /// stream on it ([`frame::Stream`]). No last picture survives either.
+    fn renew(&mut self, key: isize) -> Result<(), String> {
+        let state = match self.streams.get(&key) {
+            Some(s) => s.state(&self.d3d, false),
+            None if self.d3d.lost() => frame::Stream::NewDevice,
+            None => frame::Stream::Keep,
+        };
+        match state {
+            frame::Stream::Keep => {}
+            frame::Stream::Reopen => {
+                self.streams.remove(&key);
+            }
+            frame::Stream::NewDevice => {
+                self.streams.clear();
+                self.encoded = None;
+                self.d3d = D3d::new()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest frame of `key`'s stream, opened with `item` when there is
+    /// none (or it ended). A stream that fails is dropped with its picture,
+    /// and tried once more from the start; then the capture fails.
+    fn read_stream(&mut self, key: isize, item: impl Fn() -> Result<GraphicsCaptureItem, String>) -> Result<(), String> {
+        let mut again = true;
+        loop {
+            self.renew(key)?;
+            if !self.streams.contains_key(&key) {
+                self.streams.insert(key, Stream::open(&self.d3d, item()?)?);
+            }
+            let stream = self.streams.get_mut(&key).ok_or("capture: no stream")?;
+            let Err(e) = stream.latest(&self.d3d) else { return Ok(()) };
+            self.streams.remove(&key);
+            if !std::mem::replace(&mut again, false) {
+                return Err(e);
+            }
+        }
+    }
+
     fn monitor(&self, display: u32) -> Option<&(isize, Monitor)> {
         self.monitors.iter().find(|(_, m)| m.id == display)
     }
@@ -400,16 +487,11 @@ impl WinCapture {
             .map(|(h, m)| (*h, m.rect))
             .ok_or("capture: unknown display")?;
         let key = -(display as isize);
-        if !self.streams.contains_key(&key) {
+        self.read_stream(key, || {
             // SAFETY: a monitor handle from EnumDisplayMonitors, just now.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForMonitor(HMONITOR(handle as *mut _)) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
-        }
-        let d3d = &self.d3d;
-        let stream = self.streams.get_mut(&key).unwrap();
-        stream.latest(d3d)?;
-        Ok((rect, stream.serial))
+            unsafe { Self::interop()?.CreateForMonitor(HMONITOR(handle as *mut _)) }.map_err(err("monitor item"))
+        })?;
+        Ok((rect, self.streams.get(&key).map_or(0, |s| s.serial)))
     }
 
     fn monitor_image(&self, display: u32) -> Result<&Bgra, String> {
@@ -420,14 +502,14 @@ impl WinCapture {
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        if !self.streams.contains_key(&hwnd) {
+        self.read_stream(hwnd, || {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
-        }
-        let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+            unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))
+        })?;
+        self.streams
+            .get(&hwnd)
+            .and_then(|s| s.last.as_ref())
+            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
