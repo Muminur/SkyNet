@@ -570,6 +570,14 @@ impl Capture for WinCapture {
         probe::windows().into_iter().map(|(_, w)| w).collect()
     }
 
+    fn show_again(&mut self, target: TargetBinding) -> bool {
+        super::restore_target(target)
+    }
+
+    fn page_covered(&self, target: TargetBinding) -> bool {
+        winlist::page_covered(&probe::raw_windows(), target, &probe::memo_start_time())
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region. While

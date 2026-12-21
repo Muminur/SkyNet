@@ -121,6 +121,32 @@ pub fn target_unavailable(app: &str, why: &str) -> String {
     )
 }
 
+/// The brain's words for a request it had no screen picture for
+/// (skynet-brain's planner: "no screen picture arrived", "No screen picture yet").
+pub fn no_picture(message: &str) -> bool {
+    message.to_lowercase().contains("no screen picture")
+}
+
+/// Background's app runs, but no window of it could be shown and seen
+/// (hidden, or on another virtual desktop), so the brain had no picture.
+pub fn target_hidden(app: &str) -> String {
+    let app = label(app);
+    format!(
+        "SkyNet can't see {app}: its window is hidden or on another desktop, and SkyNet could not show it. \
+         Open {app}'s window, then ask again."
+    )
+}
+
+/// Background's app is completely behind other windows, where a browser
+/// stops drawing (`Client::page_covered`).
+pub fn page_covered(app: &str) -> String {
+    let app = label(app);
+    format!(
+        "{app} is completely behind other windows and stops drawing its page there, so SkyNet may see an old \
+         picture of it. Leave part of its window in view while SkyNet works."
+    )
+}
+
 /// The Demo model's refusal to act (`dry_run_only`): with `detail`, the
 /// providers whose key the brain has (`openai,gemini`), the first one is
 /// named; without, the brain's own words.

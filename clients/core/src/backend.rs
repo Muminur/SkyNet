@@ -48,6 +48,18 @@ pub trait Capture {
     }
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// Background: the target has no window on screen. Show its minimized one
+    /// again behind the person's windows, never activated; true when one was
+    /// shown. Default: nothing to show.
+    fn show_again(&mut self, _target: TargetBinding) -> bool {
+        false
+    }
+    /// Background: the target draws its windows with a browser engine and all
+    /// of them are completely behind others, where such an engine stops
+    /// drawing: the picture stays an old one. Default: not known, so no.
+    fn page_covered(&self, _target: TargetBinding) -> bool {
+        false
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.

@@ -96,6 +96,10 @@ const KEEP_FRAMES: usize = 16;
 pub const HEARTBEAT_S: f64 = 1.0;
 const KEEP_TABLES: usize = 8;
 
+/// How long a window shown again gets before its picture is taken: Windows
+/// animates it, and a browser draws its page anew.
+const SHOWN_SETTLE: Duration = Duration::from_millis(600);
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -340,6 +344,45 @@ impl<T: Transport> Client<T> {
             self.log.push(format!("display {current} -> {next}"));
         }
         next
+    }
+
+    /// The picture a request goes with, before its words: Background's app is
+    /// shown again first when it was minimized since the session began
+    /// (`show_target`), and has a moment to draw itself; then the monitor is
+    /// picked (`choose_display`) and one frame sent (`capture_once`).
+    pub fn capture_for_request(&mut self) -> Result<bool, String> {
+        if self.show_target() {
+            std::thread::sleep(SHOWN_SETTLE);
+        }
+        self.choose_display();
+        self.capture_once()
+    }
+
+    /// Background: with no window of the app on screen, show its minimized
+    /// one again behind the person's windows (`Capture::show_again`). True
+    /// when one was shown.
+    pub fn show_target(&mut self) -> bool {
+        let Some(target) = self.binding() else { return false };
+        if self.cfg.mode != Mode::Background || self.stopped || self.guard.tripped().is_some() {
+            return false;
+        }
+        let shown = self.b.capture.show_again(target);
+        if shown {
+            self.log.push("the target was minimized: shown again".into());
+        }
+        shown
+    }
+
+    /// Background's app is a browser (or built on one) completely behind
+    /// other windows: its picture is an old one (`Capture::page_covered`).
+    pub fn page_covered(&self) -> bool {
+        self.cfg.mode == Mode::Background && self.binding().is_some_and(|t| self.b.capture.page_covered(t))
+    }
+
+    /// Background's app runs, but the last capture found no window of it on
+    /// screen: minimized, hidden or on another virtual desktop.
+    pub fn target_hidden(&self) -> bool {
+        self.no_target_window && !self.target_gone()
     }
 
     /// Capture and send one frame if the scope allows it and something

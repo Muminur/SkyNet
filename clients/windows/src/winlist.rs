@@ -27,6 +27,8 @@ pub struct RawWindow {
     /// WS_EX_TOOLWINDOW without WS_EX_APPWINDOW (tooltips, floating palettes
     /// still count: they are the app's pixels; only invisible ones are dropped).
     pub tool: bool,
+    /// WS_EX_LAYERED: it may be see-through, so it hides nothing for sure.
+    pub layered: bool,
     /// DWMWA_EXTENDED_FRAME_BOUNDS: `[left, top, right, bottom]` in physical
     /// pixels, without the invisible resize borders.
     pub bounds: [i32; 4],
@@ -364,6 +366,44 @@ pub fn window_to_restore(
         .map(|w| w.hwnd)
 }
 
+/// Background: every window of the target that a browser engine draws is
+/// completely behind other windows. Such a window stops drawing its page
+/// until a part of it shows, so its picture stays the old one (measured with
+/// Edge: 20 pixels in view are enough). False for other apps: they draw all
+/// the same.
+pub fn page_covered(raws: &[RawWindow], binding: TargetBinding, start_time: &dyn Fn(u32) -> Option<u64>) -> bool {
+    let mut any = false;
+    for (i, w) in raws.iter().enumerate().filter(|(_, w)| w.on_screen() && crate::secure::web_class(&w.class)) {
+        let (pid, _) = owner(w);
+        if pid != binding.pid || start_time(pid) != Some(binding.start_time) {
+            continue;
+        }
+        any = true;
+        // What the windows above it leave of it, as rectangles.
+        let mut left = vec![w.bounds];
+        for above in raws[..i].iter().filter(|a| a.on_screen() && !a.layered) {
+            left = left.into_iter().flat_map(|r| without(r, above.bounds)).collect();
+        }
+        if !left.is_empty() {
+            return false;
+        }
+    }
+    any
+}
+
+/// The parts of `r` outside `cut`, both `[left, top, right, bottom]`.
+fn without(r: [i32; 4], cut: [i32; 4]) -> Vec<[i32; 4]> {
+    let [l, t, rr, b] = r;
+    let (cl, ct, cr, cb) = (cut[0].max(l), cut[1].max(t), cut[2].min(rr), cut[3].min(b));
+    if cl >= cr || ct >= cb {
+        return vec![r];
+    }
+    [[l, t, rr, ct], [l, cb, rr, b], [l, ct, cl, cb], [cr, ct, rr, cb]]
+        .into_iter()
+        .filter(|p| p[0] < p[2] && p[1] < p[3])
+        .collect()
+}
+
 /// Windows' own surfaces: the taskbar, the tray's overflow, Start, the
 /// desktop. Never "the window the person worked in".
 const SHELL_CLASSES: [&str; 8] = [
@@ -476,6 +516,34 @@ mod tests {
         assert_eq!(front_again(&all, 7, Some(1)), Some(5), "never one of ours");
         assert_eq!(front_again(&all, 7, Some(2)), Some(5), "nor the taskbar (the tray icon was clicked)");
         assert_eq!(front_again(&[ours, tray], 7, None), None);
+    }
+
+    #[test]
+    fn a_browser_completely_behind_other_windows_is_covered() {
+        let me = TargetBinding { pid: 9, start_time: 1 };
+        let start = |_: u32| Some(1);
+        let web = |h, bounds| RawWindow { class: "Chrome_WidgetWin_1".into(), ..raw(h, 9, bounds) };
+        let page = web(1, [40, 40, 560, 460]);
+        let over = |bounds| raw(2, 5, bounds);
+        let covered = |raws: &[RawWindow]| page_covered(raws, me, &start);
+        assert!(!covered(&[page.clone()]), "nothing above it");
+        assert!(covered(&[over([-8, -8, 1928, 1040]), page.clone()]), "a maximized window");
+        assert!(!covered(&[page.clone(), over([-8, -8, 1928, 1040])]), "that one is below");
+        assert!(!covered(&[over([0, 0, 760, 440]), page.clone()]), "a strip shows");
+        assert!(covered(&[over([0, 0, 300, 500]), over([300, 0, 700, 500]), page.clone()]), "two side by side");
+        assert!(!covered(&[over([0, 0, 299, 500]), over([300, 0, 700, 500]), page.clone()]), "a gap between them");
+        // What hides nothing: see-through, minimized, cloaked, invisible.
+        let all = [0, 0, 2000, 2000];
+        assert!(!covered(&[RawWindow { layered: true, ..over(all) }, page.clone()]));
+        assert!(!covered(&[RawWindow { iconic: true, ..over(all) }, page.clone()]));
+        assert!(!covered(&[RawWindow { cloaked: true, ..over(all) }, page.clone()]));
+        assert!(!covered(&[RawWindow { visible: false, ..over(all) }, page.clone()]));
+        // One of its windows shows: that one is drawn.
+        assert!(!covered(&[web(3, [600, 0, 900, 300]), over([0, 0, 580, 500]), page.clone()]));
+        // Notepad draws behind others too; another app's browser is not ours.
+        assert!(!covered(&[over(all), raw(1, 9, [40, 40, 560, 460])]));
+        assert!(!page_covered(&[over(all), page.clone()], TargetBinding { pid: 8, start_time: 1 }, &start));
+        assert!(!page_covered(&[over(all), page], TargetBinding { pid: 9, start_time: 2 }, &start), "its pid reused");
     }
 
     #[test]

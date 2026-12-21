@@ -552,9 +552,8 @@ pub fn run<T: Transport>(
                 None => notify(Event::Error(no_session(&missing, target.is_some() || prepared.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
-                    c.choose_display();
                     let from = c.log.len();
-                    let frame = c.capture_once();
+                    let frame = c.capture_for_request();
                     crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", &c.log[from..]));
                     // The app is gone: a request would run blind.
                     gone = c.target_gone();
@@ -563,6 +562,9 @@ pub fn run<T: Transport>(
                         Ok(()) => {
                             busy = true;
                             last_frame = Instant::now();
+                            if !gone && c.page_covered() {
+                                notify(Event::Error(crate::explain::page_covered(app_name(&target))));
+                            }
                         }
                         Err(e) => notify(Event::Error(e)),
                     }
@@ -587,9 +589,8 @@ pub fn run<T: Transport>(
                 Some(c) => {
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
-                    c.choose_display();
                     let from = c.log.len();
-                    let frame = c.capture_once();
+                    let frame = c.capture_for_request();
                     crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", &c.log[from..]));
                     gone = c.target_gone();
                     let sent = if gone { Ok(()) } else { frame.and_then(|_| c.audio_end()) };
@@ -597,6 +598,9 @@ pub fn run<T: Transport>(
                         Ok(()) => {
                             busy = true;
                             last_frame = Instant::now();
+                            if !gone && c.page_covered() {
+                                notify(Event::Error(crate::explain::page_covered(app_name(&target))));
+                            }
                         }
                         Err(e) => notify(Event::Error(e)),
                     }
@@ -611,8 +615,7 @@ pub fn run<T: Transport>(
                 Some(c) if live.ask(on) => {
                     // The brain's own Live model (Settings > Live model).
                     let r = if on {
-                        c.choose_display();
-                        let frame = c.capture_once();
+                        let frame = c.capture_for_request();
                         gone = c.target_gone();
                         if gone { Ok(()) } else { frame.and_then(|_| c.live_start(None, speak)) }
                     } else {
@@ -771,8 +774,14 @@ pub fn run<T: Transport>(
                         // and offer Settings > Models.
                         notify(Event::Error(crate::explain::demo_only(e.detail.as_deref(), &e.message)));
                         notify(Event::Fix(crate::live::Fix::Models));
+                    } else if c.target_hidden() && crate::explain::no_picture(&e.message) {
+                        notify(Event::Error(crate::explain::target_hidden(app_name(&target))));
                     } else {
-                        notify(Event::Error(crate::explain::brain_error(&e.code, &e.message, seen)))
+                        let mut why = crate::explain::brain_error(&e.code, &e.message, seen);
+                        if e.code == "max_turns" && c.page_covered() {
+                            why = format!("{why}\n{}", crate::explain::page_covered(app_name(&target)));
+                        }
+                        notify(Event::Error(why))
                     }
                 }
                 BrainEvent::Commands(batch) => {
@@ -912,6 +921,10 @@ pub fn run<T: Transport>(
                     unseen = Some(e);
                 }
             }
+            // Minimized while it works in the app: shown again, for the next frame.
+            if c.target_hidden() && c.show_target() {
+                crate::applog::line("the app was minimized during the task: shown again");
+            }
             last_frame = Instant::now();
             if c.target_gone() {
                 report_steps(c, &mut lines, &mut reported, &mut failed, &mut secrets, &mut tasks, &target_mode(&target), &notify);
@@ -934,6 +947,11 @@ fn newest_first(tasks: &BTreeMap<String, TaskRow>) -> Vec<TaskRow> {
 /// The session's mode as History keeps it ("" without a target).
 fn target_mode(target: &Option<Target>) -> String {
     target.as_ref().map(|t| t.mode.as_str().to_string()).unwrap_or_default()
+}
+
+/// Background's app as the settings name it ("" without one).
+fn app_name(target: &Option<Target>) -> &str {
+    target.as_ref().and_then(|t| t.app.as_deref()).unwrap_or_default()
 }
 
 /// What a request without a session is told: why Background's app is
@@ -1420,7 +1438,8 @@ fn open<T: Transport>(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::mpsc::channel;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{Sender, channel};
 
     use skynet_client_core::backend::Input;
     use skynet_client_core::fakes;
@@ -3273,6 +3292,156 @@ mod tests {
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::TargetMissing { .. })));
+    }
+
+    /// Background's app, whose window can be minimized while the session runs.
+    struct Minimizable {
+        inner: fakes::FakeCapture,
+        minimized: Arc<AtomicBool>,
+        /// Windows shows it again when asked (not one on another desktop).
+        shows: bool,
+        shown: Arc<AtomicUsize>,
+    }
+
+    impl skynet_client_core::backend::Capture for Minimizable {
+        fn displays(&self) -> Vec<skynet_client_core::protocol::DisplayInfo> {
+            self.inner.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.inner.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<skynet_client_core::privacy::WindowInfo> {
+            if self.minimized.load(Ordering::SeqCst) { vec![] } else { self.inner.windows() }
+        }
+        fn show_again(&mut self, target: TargetBinding) -> bool {
+            assert_eq!(target.pid, 40, "only Background's own app");
+            let shown = self.shows && self.minimized.swap(false, Ordering::SeqCst);
+            self.shown.fetch_add(shown as usize, Ordering::SeqCst);
+            shown
+        }
+        fn page_covered(&self, _target: TargetBinding) -> bool {
+            self.shown.load(Ordering::SeqCst) > 0
+        }
+        fn grab(
+            &mut self,
+            display: u32,
+            plan: &skynet_client_core::privacy::CapturePlan,
+        ) -> Result<skynet_client_core::backend::Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    type Minimized = (Sender<Cmd>, Arc<Mutex<Vec<Event>>>, MemTransport, std::thread::JoinHandle<()>, Arc<AtomicBool>, Arc<AtomicUsize>);
+
+    /// A Background session with Notepad, minimized from the start.
+    fn minimized_notepad(shows: bool) -> Minimized {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let (minimized, shown) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let (m2, n2) = (minimized.clone(), shown.clone());
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let binding = TargetBinding { pid: 40, start_time: 1 };
+                let (mut backends, handles) = fakes::backends(Some(binding));
+                let window = skynet_client_core::privacy::WindowInfo {
+                    owner: binding,
+                    rect: [100.0, 100.0, 800.0, 500.0],
+                    on_screen: true,
+                };
+                backends.capture = Box::new(Minimizable {
+                    inner: fakes::FakeCapture {
+                        owner: Some(binding),
+                        windows: vec![window],
+                        grabs: handles.grabs.clone(),
+                        ..Default::default()
+                    },
+                    minimized: m2.clone(),
+                    shows,
+                    shown: n2.clone(),
+                });
+                let transport = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport, backends, monitor: None, binding: Some(binding), overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+        recv(&mut brain, "session.create");
+        (tx, seen, brain, session, minimized, shown)
+    }
+
+    /// "Task failed: no screen picture arrived", with the app open: it was
+    /// minimized after SkyNet had connected, and nothing showed it again.
+    #[test]
+    fn a_minimized_app_is_shown_again_for_the_request_and_during_the_task() {
+        // Typed, said and Live: the picture is there before the words.
+        for (ask, sent) in [
+            (Cmd::Ask("save it".into()), "input.text.append"),
+            (Cmd::AudioEnd, ev::INPUT_AUDIO_END),
+            (Cmd::Live { on: true, speak: false }, "live.start"),
+        ] {
+            let (tx, _seen, mut brain, session, minimized, shown) = minimized_notepad(true);
+            std::thread::sleep(FRAME_EVERY * 2);
+            assert_eq!(shown.load(Ordering::SeqCst), 0, "left alone while nothing is asked");
+            tx.send(ask).unwrap();
+            let before = until_sent(&mut brain, sent);
+            assert!(before.iter().any(|k| k == ev::FRAME_META), "{sent}: no picture first, only {before:?}");
+            assert_eq!(shown.load(Ordering::SeqCst), 1);
+            // Minimized again while it works: the pictures go on.
+            minimized.store(true, Ordering::SeqCst);
+            assert!(until(|| shown.load(Ordering::SeqCst) == 2), "{sent}: not shown again during the task");
+            recv(&mut brain, ev::FRAME_META);
+            tx.send(Cmd::Quit).unwrap();
+            session.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_covered_browser_is_told_at_the_start_and_when_the_task_gets_nowhere() {
+        let (tx, seen, mut brain, session, _, _) = minimized_notepad(true);
+        // (`Minimizable` stands in: covered once it was shown again, behind the others.)
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        let note = crate::explain::page_covered("Notepad");
+        assert!(told(&seen, &Event::Error(note.clone())));
+        let e = json!({"code": "max_turns", "message": "Stopped after 6 turns without finishing"});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &e)).unwrap();
+        let both = |e: &Event| matches!(e, Event::Error(m) if m.contains("6 turns") && m.ends_with(&note));
+        assert!(until(|| seen.lock().unwrap().iter().any(both)), "{:?}", seen.lock().unwrap());
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// The kinds of message the client sent before the first `kind`.
+    fn until_sent(brain: &mut MemTransport, kind: &str) -> Vec<String> {
+        let (end, mut before) = (Instant::now() + Duration::from_secs(5), vec![]);
+        while Instant::now() < end {
+            if let Ok(Some(skynet_client_core::transport::Incoming::Text(t))) = brain.recv(Duration::from_millis(50)) {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                match v["type"].as_str().unwrap_or_default() {
+                    k if k == kind => return before,
+                    k => before.push(k.to_string()),
+                }
+            }
+        }
+        panic!("no {kind}, only {before:?}");
+    }
+
+    #[test]
+    fn an_app_that_cannot_be_shown_is_named_when_no_picture_came() {
+        let (tx, seen, mut brain, session, _, _) = minimized_notepad(false);
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        // Asked all the same: "open Notepad" needs no picture.
+        recv(&mut brain, "input.text.append");
+        let e = json!({"code": "error", "message": "Task failed: no screen picture arrived: no app is connected, or the app could not capture the screen. Open SkyNet and try again."});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &e)).unwrap();
+        assert!(told(&seen, &Event::Error(crate::explain::target_hidden("Notepad"))));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 
     #[test]
