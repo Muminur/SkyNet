@@ -286,6 +286,12 @@ impl Panels {
         self.run_notes(vec![], true);
     }
 
+    /// The show/hide shortcut hid SkyNet: these go too.
+    pub fn hide(&self) {
+        let _ = self.history.hide();
+        let _ = self.memory.hide();
+    }
+
     /// Settings > Appearance changed (or Windows did, with System).
     pub fn set_dark(&self, dark: bool) {
         self.history.global::<Theme>().set_dark(dark);

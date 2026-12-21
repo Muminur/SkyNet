@@ -1664,6 +1664,14 @@ slint::slint! {
         in-out property <bool> confirmations: true;
         in-out property <bool> at-login;
         in-out property <bool> drive-allowed;
+        // The global show/hide shortcut, as typed (checked on Save).
+        in-out property <string> show-hotkey;
+        // Settings > Voice's microphone test: on for a few seconds, the
+        // level 0..1 meanwhile.
+        in property <bool> mic-testing;
+        in property <float> mic-level;
+        in property <string> mic-test-note;
+        callback test-mic();
         // Settings > Appearance: System, Light, Dark.
         in-out property <int> theme-index: 0;
         callback theme-changed(int);
@@ -1838,6 +1846,17 @@ slint::slint! {
                                         Toggle { text: "Start SkyNet when I sign in to Windows"; on <=> root.at-login; }
                                     }
                                 }
+                                SectionTitle { text: "SHOW / HIDE SHORTCUT"; }
+                                Card {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+                                        Field { text <=> root.show-hotkey; placeholder: "Ctrl+Alt+S"; }
+                                        Hint {
+                                            text: "Shows SkyNet from anywhere, or hides it with Settings, History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
+                                        }
+                                    }
+                                }
                                 SectionTitle { text: "UPDATES"; }
                                 Card {
                                     VerticalLayout {
@@ -1935,6 +1954,33 @@ slint::slint! {
                                         spacing: 6px;
                                         Label { text: "Microphone"; }
                                         Picker { label: "Microphone"; items: root.mic-names; current <=> root.mic-index; }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Button {
+                                                text: root.mic-testing ? "Listening…" : "Test microphone";
+                                                enabled: !root.mic-testing;
+                                                clicked => { root.test-mic(); }
+                                            }
+                                            // The level: a bar that fills as you speak.
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 10px;
+                                                    border-radius: 5px;
+                                                    background: Theme.sunken;
+                                                    Rectangle {
+                                                        x: 0;
+                                                        width: parent.width * clamp(root.mic-level, 0, 1);
+                                                        height: parent.height;
+                                                        border-radius: 5px;
+                                                        background: Theme.canopy;
+                                                        animate width { duration: 80ms; }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if root.mic-test-note != "": Hint { text: root.mic-test-note; }
                                         Hint {
                                             text: "The microphone opens while you hold Ctrl+Space, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.";
                                         }
