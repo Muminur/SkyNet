@@ -15,14 +15,16 @@
     3. Builds the speech model MSI (packaging\windows\speech-model.wxs).
     4. Builds the bundle (packaging\windows\bundle.wxs) twice:
          SkyNet-Setup.exe          downloads the model during setup
-         SkyNet-Setup-Offline.exe  the model inside (-d Offline)
+         SkyNet-Setup-Offline.exe  the model inside (-d Offline); not
+                                   with -OnlineOnly
        into <target>\dist, with their sizes and SHA-256 (also written to
        <target>\dist\SHA256SUMS.txt).
 
     Needs Rust (GNU and MSVC toolchains, see build-msi.ps1), WiX 5 (the
-    `wix` command) and its bootstrapper extension:
+    `wix` command) and its bootstrapper and util extensions:
         dotnet tool install --global wix --version 5.0.2
         wix extension add -g WixToolset.Bal.wixext/5.0.2
+        wix extension add -g WixToolset.Util.wixext/5.0.2
     Nothing is signed (clients\app\installer\README.md) and nothing is
     installed or published.
 
@@ -40,6 +42,10 @@ param(
     [string]$ModelDir,
     # Reuse the MSI that build-msi.ps1 -Speech built last (no cargo, no WiX for it).
     [switch]$NoAppBuild,
+    # Build SkyNet-Setup.exe only (what a release publishes).
+    [switch]$OnlineOnly,
+    # The rustup toolchain, passed on to build-msi.ps1.
+    [string]$Toolchain,
     # Download the model from here instead (tests of a failing download only).
     [string]$ModelUrl,
     # The setup window's logo, a 64 x 64 PNG (default: assets\brand\setup-logo-64.png).
@@ -56,7 +62,7 @@ $repo = Split-Path -Parent (Split-Path -Parent $here)
 $clients = Join-Path $repo 'clients'
 $manifest = Join-Path $clients 'Cargo.toml'
 $speechRs = Join-Path $clients 'brain\server\src\local_speech.rs'
-$BalVersion = '5.0.2'
+$WixVersion = '5.0.2'
 
 function Invoke-Checked {
     param([string]$What, [string]$Exe, [string[]]$Arguments)
@@ -69,19 +75,21 @@ function Get-Sha256 {
     return (Get-FileHash -Algorithm SHA256 $Path).Hash.ToLowerInvariant()
 }
 
-# WiX and its bootstrapper extension first: no point building for minutes to stop at the end.
+# WiX and its extensions first: no point building for minutes to stop at the end.
 $wix = Get-Command wix -ErrorAction SilentlyContinue
 if ($null -eq $wix) {
-    throw "WiX (the 'wix' command) is not installed: dotnet tool install --global wix --version $BalVersion"
+    throw "WiX (the 'wix' command) is not installed: dotnet tool install --global wix --version $WixVersion"
 }
-$wixVersion = (& wix --version | Out-String).Trim()
-if ($wixVersion -notmatch '^5\.') { Write-Warning "WiX ${wixVersion}: bundle.wxs is written for WiX 5" }
-$balDir = Join-Path $env:USERPROFILE ".wix\extensions\WixToolset.Bal.wixext\$BalVersion"
-$balDll = Get-ChildItem -Recurse -Filter '*.wixext.dll' $balDir -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($null -eq $balDll) {
-    throw "The WiX bootstrapper extension is not installed: wix extension add -g WixToolset.Bal.wixext/$BalVersion"
+$foundVersion = (& wix --version | Out-String).Trim()
+if ($foundVersion -notmatch '^5\.') { Write-Warning "WiX ${foundVersion}: bundle.wxs is written for WiX 5" }
+$extArgs = @()
+foreach ($ext in @('WixToolset.Bal.wixext', 'WixToolset.Util.wixext')) {
+    $extDir = Join-Path $env:USERPROFILE ".wix\extensions\$ext\$WixVersion"
+    $extDll = Get-ChildItem -Recurse -Filter '*.wixext.dll' $extDir -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $extDll) { throw "A WiX extension is not installed: wix extension add -g $ext/$WixVersion" }
+    $extArgs += @('-ext', $extDll.FullName)
 }
-Write-Host "WiX $wixVersion, $($balDll.Name) $BalVersion"
+Write-Host "WiX $foundVersion, Bal and Util extensions $WixVersion"
 
 # The model: what local_speech.rs pins for parakeet:v3, so the setup can never disagree with the brain.
 $rs = [IO.File]::ReadAllText($speechRs)
@@ -106,6 +114,7 @@ $target = $meta.target_directory
 if (-not $NoAppBuild) {
     $msiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $clients 'scripts\build-msi.ps1'), '-Speech')
     if ($Jobs -gt 0) { $msiArgs += @('-Jobs', "$Jobs") }
+    if ($Toolchain) { $msiArgs += @('-Toolchain', $Toolchain) }
     Invoke-Checked 'build-msi.ps1 -Speech' 'powershell' $msiArgs
 }
 $appMsi = Join-Path $target "msi\SkyNet-$version-x64.msi"
@@ -114,12 +123,15 @@ if (-not (Test-Path $appMsi)) { throw "no $appMsi (run without -NoAppBuild)" }
 if (-not (Test-Path (Join-Path $stage 'DirectML.dll'))) { throw "$appMsi is not the speech build: run without -NoAppBuild" }
 
 # Every DLL the programs import is a Windows DLL or ships beside them (no VC++ redist package).
+# The Visual C++ runtime must ship: a build PC has it in System32, a fresh Windows does not.
+$MustShip = '^(msvcp|vcruntime|concrt|vccorlib|vcomp|vcamp|mfc)\d'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $dumpbin = $null
 if (Test-Path $vswhere) {
-    $vs = & $vswhere -latest -products * -property installationPath
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if ($vs) { $dumpbin = Get-ChildItem -Recurse -Filter dumpbin.exe (Join-Path $vs 'VC\Tools\MSVC') -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 }
 }
+if ($null -eq $dumpbin -and $env:CI) { throw 'dumpbin not found (Visual Studio C++ tools): CI must not skip the DLL check' }
 if ($null -eq $dumpbin) {
     Write-Warning 'dumpbin not found (Visual Studio C++ tools): the DLL check is skipped'
 } else {
@@ -130,7 +142,8 @@ if ($null -eq $dumpbin) {
         $deps = @([regex]::Matches($out, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value })
         foreach ($dll in $deps) {
             $lower = $dll.ToLowerInvariant()
-            $ok = ($shipped -contains $lower) -or $lower.StartsWith('api-ms-win-') -or $lower.StartsWith('ext-ms-') -or (Test-Path (Join-Path $system32 $dll))
+            $ok = ($shipped -contains $lower) -or $lower.StartsWith('api-ms-win-') -or $lower.StartsWith('ext-ms-') -or
+                ($lower -notmatch $MustShip -and (Test-Path (Join-Path $system32 $dll)))
             if (-not $ok) { throw "$exe imports $dll, which is neither shipped nor part of Windows" }
         }
         Write-Host ("  {0,-18} imports {1}" -f $exe, ($deps -join ', '))
@@ -202,11 +215,35 @@ if (Test-Path $modelOut) { Remove-Item -Recurse -Force $modelOut }
 $modelMsi = Join-Path $modelOut 'SkyNet-SpeechModel.msi'
 Invoke-Checked 'wix build (speech model)' 'wix' @('build', (Join-Path $here 'speech-model.wxs'), '-arch', 'x64', '-d', "ModelDir=$modelFolder", '-o', $modelMsi)
 
-# The two bundles.
+# Its package code, the same in every build of the same model MSI. WiX makes a
+# new one each time, but the ProductCode is fixed: Windows Installer refuses to
+# repair an installed product from an MSI with another package code (error 1638),
+# so a repair by a newer setup would fail. Made from what is in the MSI: the
+# source without its comments, and the files' hashes.
+function Set-PackageCode {
+    param([string]$Msi, [string]$Source, [string[]]$Hashes)
+    $text = [IO.File]::ReadAllText($Source) -replace '(?s)<!--.*?-->', '' -replace '\s+', ' '
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text + ($Hashes -join ' ')))
+    $code = (New-Object Guid (, [byte[]]$bytes[0..15])).ToString('B').ToUpperInvariant()
+    $call = [Reflection.BindingFlags]
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $info = $installer.GetType().InvokeMember('SummaryInformation', $call::GetProperty, $null, $installer, @($Msi, 1))
+    # 9: PID_REVNUMBER, where an MSI keeps its package code.
+    [void]$info.GetType().InvokeMember('Property', $call::SetProperty, $null, $info, @(9, $code))
+    [void]$info.GetType().InvokeMember('Persist', $call::InvokeMethod, $null, $info, $null)
+    foreach ($o in @($info, $installer)) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    return $code
+}
+$code = Set-PackageCode $modelMsi (Join-Path $here 'speech-model.wxs') @($files | ForEach-Object { $_.Sha })
+Write-Host "Speech model MSI, package code $code"
+
+# The bundles.
 $dist = Join-Path $target 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $common = @(
-    'build', (Join-Path $here 'bundle.wxs'), '-arch', 'x64', '-ext', $balDll.FullName,
+    'build', (Join-Path $here 'bundle.wxs'), '-arch', 'x64'
+) + $extArgs + @(
     '-d', "Version=$version",
     '-d', "AppMsi=$appMsi",
     '-d', "ModelMsi=$modelMsi",
@@ -216,8 +253,10 @@ $common = @(
     '-d', "LicenseFile=$(Join-Path $repo 'LICENSE')",
     '-d', "ModelUrl=$(if ($ModelUrl) { $ModelUrl } else { $baseUrl })"
 )
+$variants = @(@{ Name = 'SkyNet-Setup.exe'; Args = @() })
+if (-not $OnlineOnly) { $variants += @{ Name = 'SkyNet-Setup-Offline.exe'; Args = @('-d', 'Offline=1') } }
 $built = @()
-foreach ($variant in @(@{ Name = 'SkyNet-Setup.exe'; Args = @() }, @{ Name = 'SkyNet-Setup-Offline.exe'; Args = @('-d', 'Offline=1') })) {
+foreach ($variant in $variants) {
     $out = Join-Path $setup ([IO.Path]::GetFileNameWithoutExtension($variant.Name))
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     $exe = Join-Path $out $variant.Name
@@ -230,8 +269,9 @@ foreach ($variant in @(@{ Name = 'SkyNet-Setup.exe'; Args = @() }, @{ Name = 'Sk
     $built += Get-Item (Join-Path $dist $variant.Name)
 }
 
-$sums = $built | ForEach-Object { '{0}  {1}' -f (Get-Sha256 $_.FullName), $_.Name }
-Set-Content -Encoding ascii (Join-Path $dist 'SHA256SUMS.txt') $sums
+# LF line ends: sha256sum -c reads a CR as part of the file name.
+$sums = $built | ForEach-Object { "{0}  {1}`n" -f (Get-Sha256 $_.FullName), $_.Name }
+[IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sums -join ''), [Text.Encoding]::ASCII)
 Write-Host ''
 Write-Host "SkyNet $version setup, in ${dist}:"
 foreach ($b in $built) {

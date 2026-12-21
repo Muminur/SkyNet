@@ -3,7 +3,7 @@
 //! removal and every value the build script must pass. Text checks only;
 //! no WiX needed.
 
-use skynet_app::{forget, login, supervisor};
+use skynet_app::{forget, login, supervisor, update};
 
 const WXS: &str = include_str!("../installer/skynet.wxs");
 const SCRIPT: &str = include_str!("../../scripts/build-msi.ps1");
@@ -73,6 +73,73 @@ fn the_script_passes_every_value() {
     }
     assert!(n >= 5);
     assert!(SCRIPT.contains("--locked"));
+}
+
+#[test]
+fn an_msvc_build_ships_the_visual_c_runtime_with_or_without_speech() {
+    // One list: the script's, the MSI's.
+    let list = between(SCRIPT, "$CrtDlls = @(", ")");
+    let dlls: Vec<&str> = list.split(',').map(|d| d.trim().trim_matches('\'')).collect();
+    assert!(dlls.contains(&"vcruntime140.dll"));
+    let group = between(WXS, r#"<ComponentGroup Id="CrtFiles" Directory="INSTALLFOLDER">"#, "</ComponentGroup>");
+    for dll in &dlls {
+        assert!(group.contains(&format!(r#"Source="$(var.CrtDir)\{dll}""#)), "{dll}");
+    }
+    assert_eq!(group.matches("<File ").count(), dlls.len());
+    // Staged for what the programs import, not only for -Speech.
+    let needs = "$needsCrt = $Speech -or (Test-NeedsCrt $appExe) -or (Test-NeedsCrt (Join-Path $stage 'skynet-brain.exe'))";
+    assert!(SCRIPT.contains(needs));
+    assert!(SCRIPT.contains(r#"if ($needsCrt) { $wixArgs += @('-d', "CrtDir=$stage") }"#));
+    // The build PC's own copy in System32 never counts, and CI never skips the check.
+    assert!(SETUP_SCRIPT.contains("$lower -notmatch $MustShip -and (Test-Path (Join-Path $system32 $dll))"));
+    let must = between(SETUP_SCRIPT, "$MustShip = '", "'");
+    for family in ["msvcp", "vcruntime", "concrt", "vcomp", "mfc"] {
+        assert!(must.contains(family), "{family}");
+    }
+    assert!(SETUP_SCRIPT.contains("if ($null -eq $dumpbin -and $env:CI) { throw"));
+    for s in [SCRIPT, SETUP_SCRIPT] {
+        assert!(s.contains("-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64"), "a VS with the C++ tools");
+    }
+}
+
+#[test]
+fn the_updater_runs_the_setup_the_script_builds() {
+    assert!(SETUP_SCRIPT.contains(&format!("Name = '{}'", update::SETUP_NAME)));
+    assert!(MODEL.contains(&format!(r#"Key="{}""#, update::SPEECH_MODEL_KEY)));
+    for speech in [true, false] {
+        for arg in update::setup_args(speech).iter().filter_map(|a| a.to_str()) {
+            let Some((name, _)) = arg.split_once('=') else { continue };
+            let line = between(BUNDLE, &format!(r#"<Variable Name="{name}""#), "/>");
+            assert!(line.contains(r#"bal:Overridable="yes""#), "{name} may be set on the command line");
+        }
+    }
+}
+
+#[test]
+fn leaving_the_speech_model_out_is_remembered_and_the_command_line_wins() {
+    // 2: nobody said. Only then does detection choose.
+    assert!(BUNDLE.contains(r#"<Variable Name="InstallSpeechModel" Type="numeric" Value="2" bal:Overridable="yes" />"#));
+    for (key, variable) in [("Installer", "SkyNetInstalled"), ("SpeechModel", "SpeechModelInstalled")] {
+        let search = between(BUNDLE, &format!(r#"Key="Software\SkyNet\{key}""#), "/>");
+        assert!(search.contains(r#"Result="exists""#) && search.contains(&format!(r#"Variable="{variable}""#)), "{key}");
+    }
+    let keep = between(BUNDLE, r#"<SetVariable Id="KeepSpeechModelOut""#, "/>");
+    assert!(keep.contains(r#"Value="0""#));
+    assert!(keep.contains("InstallSpeechModel = 2 AND SkyNetInstalled AND NOT SpeechModelInstalled"));
+    let default = between(BUNDLE, r#"<SetVariable Id="SpeechModelByDefault""#, "/>");
+    assert!(default.contains(r#"Value="1""#) && default.contains(r#"Condition="InstallSpeechModel = 2""#));
+    assert!(default.contains(r#"After="KeepSpeechModelOut""#));
+}
+
+#[test]
+fn the_script_can_build_only_what_a_release_publishes() {
+    assert!(SETUP_SCRIPT.contains("[switch]$OnlineOnly"));
+    assert!(SETUP_SCRIPT.contains("if (-not $OnlineOnly) { $variants += @{ Name = 'SkyNet-Setup-Offline.exe'"));
+    // sha256sum -c on Linux: LF line ends.
+    assert!(SETUP_SCRIPT.contains(r#"{0}  {1}`n"#) && !SETUP_SCRIPT.contains("Set-Content"));
+    // One package code for every build of the same model MSI (error 1638 on a repair otherwise).
+    assert!(MODEL.contains(r#"ProductCode="64B2CF00-73F6-4728-80B8-DA6151A8A525""#));
+    assert!(SETUP_SCRIPT.contains("$code = Set-PackageCode $modelMsi"));
 }
 
 #[test]
