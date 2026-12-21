@@ -17,6 +17,12 @@ fn main() {
 fn main() {
     if let Err(e) = app::run() {
         eprintln!("skynet: {e}");
+        skynet_app::applog::line(&format!("ended with an error: {e}"));
+        // No console and perhaps no window yet: without a box the app would
+        // just not be there. (Never from the installer's one-shot starts.)
+        if !skynet_app::instance::one_shot(&std::env::args().collect::<Vec<_>>()) {
+            app::tell(&format!("SkyNet had to stop: {e}\n\nThe log is {}.", skynet_app::paths::logs_dir().join("app.log").display()), true);
+        }
         std::process::exit(1);
     }
 }
@@ -36,7 +42,7 @@ mod app {
     use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
-    use skynet_app::{Settings, disclosure, drive, live, login, paths, popover, speech_model, targets, voice};
+    use skynet_app::{Settings, disclosure, drive, instance, live, login, paths, popover, speech_model, targets, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, KeyRowData, LiveTurn, Onboarding, Popover, Row, SettingsWindow,
         Theme,
@@ -44,6 +50,17 @@ mod app {
     use skynet_app::tray::Toggle;
     use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+    /// A plain Windows message box, for what must be said when no window of
+    /// SkyNet can. Waits for OK.
+    pub fn tell(text: &str, error: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+        let icon = if error { MB_ICONERROR } else { MB_ICONWARNING };
+        // SAFETY: a modal box with owned strings and no owner window.
+        unsafe {
+            MessageBoxW(None, &windows::core::HSTRING::from(text), windows::core::w!("SkyNet"), MB_OK | MB_SETFOREGROUND | icon);
+        }
+    }
 
     /// What Windows reports about the screen and the theme.
     mod system {
@@ -1450,9 +1467,17 @@ mod app {
             return shots(dir.into());
         }
         let tray_only = args.iter().any(|a| a == "--tray");
+        // One SkyNet at a time: a second start shows the first one's popover.
+        let Some(instance) = instance::only(instance::NAME, !tray_only, instance::PATIENCE)? else {
+            return Ok(());
+        };
+        let instance = Rc::new(instance);
         let settings_path = paths::settings_file();
         // A Live model in the file SkyNet cannot run is replaced, and said once.
-        let (mut saved, load_note) = Settings::load_noting(&settings_path)?;
+        let (mut saved, load_note, broken) = Settings::load_or_set_aside(&settings_path)?;
+        if let Some(why) = broken {
+            tell(&why, false);
+        }
         let was_background = saved.mode == "background";
         // The chosen app is kept even when it is closed or minimized now:
         // Background says to open it, and binds it once it is there.
@@ -2403,7 +2428,14 @@ mod app {
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             let settings_hide = settings_win.as_weak();
             let bind_first = bind_first.clone();
+            let instance = instance.clone();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                skynet_windows::win::front::note();
+                if instance.asked()
+                    && let Some(p) = pw.upgrade()
+                {
+                    show_popover(&p, dark_now(&settings.borrow())); // SkyNet was started again
+                }
                 while show_rx.try_recv().is_ok() {
                     if let Some(p) = pw.upgrade() {
                         if p.window().is_visible() {
@@ -2928,15 +2960,22 @@ mod app {
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
+        instance.leave(); // a SkyNet started from here on waits for this one to end
         // Let the session end before the process does: dropping its client
         // lets go of any key or button Drive still holds.
-        pill.dismiss();
+        pill.stop();
         let _ = cmds.send(Cmd::Quit);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !session_thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        sup.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        // Not while the brain is still being started (up to 20 s, with the
+        // supervisor locked): the job object ends it with this process.
+        match sup.try_lock() {
+            Ok(mut s) => s.stop(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stop(),
+            Err(std::sync::TryLockError::WouldBlock) => skynet_app::applog::line("quit while the brain was starting"),
+        }
         Ok(())
     }
 }
