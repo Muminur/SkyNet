@@ -3,7 +3,7 @@
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
 switch (Dry-run, Background, Guide, Drive), task list and Stop. Settings
 holds the model, the safety checker, API keys, voice, the confirmation
-countdown, Drive mode's consent, Private mode's monitor, launch at login
+countdown, Drive mode's consent, Background's monitor, launch at login
 and the theme.
 
 | Part | File | What it does |
@@ -13,8 +13,8 @@ and the theme.
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
-| Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Private mode |
-| Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
+| Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
+| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
@@ -41,7 +41,8 @@ saved in settings.json (`"theme"`) and every window, title bars included,
 changes at once. Every colour is a token of `ui.rs`' `Theme`, and all text
 meets WCAG AA contrast in both themes. Each control can be reached with Tab
 (a ring shows the focus) and used with Space or Enter, arrows move segmented
-controls and pickers, Enter is a dialog's default button and Esc closes it
+controls and the highlight in an open picker's list (Enter picks, Esc closes
+the list), Enter is a dialog's default button and Esc closes it
 (the confirm pill: Esc is Cancel, and no key ever confirms). Windows fit a
 768 px high screen at 150 %: they open no taller than the work area and
 scroll inside. `skynet --shots DIR` renders every window in both themes as
@@ -58,7 +59,8 @@ I sign in to Windows, Try it, and Done, which opens the popover). Back goes
 to the step before; Esc or the close box asks "Leave setup?" (Keep going or
 Leave), and leaving before agreeing quits with nothing shared. Finishing
 stores `onboarding` (a version) in settings, so a later onboarding with new
-steps runs again; Settings > Run setup again starts it over. `skynet --shots
+steps runs again; Settings > Privacy > Run setup again starts it
+over, and changes only what you pick in it. `skynet --shots
 DIR` includes each step.
 
 The model step shows agents already **signed in on this PC** first
@@ -99,18 +101,20 @@ setup's model and voice steps) a key row sits right under the picker when
 that provider needs a key, and only then (`providers.rs`; a test walks every
 option of every picker, and a brain test checks the table against the env
 names the brain reads). With no key saved: a masked field with Show, Paste,
-**Test key** and Save. Test key is one GET of the provider's models list
+**Save key** and **Test key**; Save settings, and setup's Continue, save a
+pasted key too. Test key is one GET of the provider's models list
 over WinHTTP (8 s timeout, the key in its header only); the row shows the
 answer in plain words and app.log gets the provider and "accepted" or "not
-accepted", never the key. Test key and Save both check the key's shape first
+accepted", never the key. Test key and Save key both check the key's shape first
 (Gemini keys start with `AIza` or the newer `AQ.`, with at least 16 more
 characters; another provider's key on the wrong row is refused, except that
 the OpenAI-compatible server's row also takes an OpenAI project key,
-`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save
+`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save key
 stores the key in Credential Manager. Once saved, the field goes away: the
 provider, a masked preview (a known prefix, dots and the last four
 characters, such as `gsk_••••••••3XHH` or `AQ.••••••••WXYZ`; only dots under
-12 characters), Saved ✓ (Tested ✓ after a test that worked), Replace, and
+12 characters), a tick and Saved (Tested after a test of that very key that
+worked), Replace, and
 Remove, which asks once more inline. A saved or removed key restarts the
 brain. In Settings > Models, while the Demo is both the saved and the shown
 planner, saving a provider's key also picks that provider's model ("Saved.
@@ -129,7 +133,7 @@ explains that instead and sends nothing.
 
 **Monitors.** On the whole screen SkyNet shares the monitor the pointer is
 on when a request starts (as the Mac app does), and stays on it until the
-next request. In Private mode, Settings > Private mode · Monitor lists
+next request. In Background, Settings > Safety > Background · Monitor lists
 "Follow the app" and every monitor by name, resolution and scale (for
 example `DELL P2419H · 1920 × 1080 · 100 %`). Follow the app shares the
 monitor showing most of the app's top window and moves with it, frame by
@@ -194,8 +198,8 @@ sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
 held, or while Live is on; Settings > Voice picks it, and one that is
 unplugged falls back to the Windows default. With speech to text off
-(Settings > Voice empty, or None in setup) Ctrl+Space does not open the
-microphone: the popover says so and points to Settings > Voice
+(No voice in Settings > Voice or in setup) Ctrl+Space does not open the
+microphone, and the popover says so and points to Settings > Voice
 (`voice::talk_blocked`). Speak replies (off by
 default) reads answers aloud with the voice Windows has (SAPI): no key,
 nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
@@ -309,11 +313,13 @@ The real microphone is checked by an ignored test:
   the preferences you state ("remember that I use Teams") in
   `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a
   password is dropped. Each session gets a short summary with `memory.set`;
-  turning Memory off or clearing it (Settings > Memory and app notes, asks
-  first) sends an empty one. Tasks the model added are never remembered
+  turning Memory off or clearing it (Settings > Privacy > Memory and app
+  notes, asks first) sends an empty one. Tasks the model added are never remembered
   (`memory.rs`, `journal.rs`).
 - *Notes for one app*: pick a running app (named as Windows shows it, with
-  its executable when that differs), then add, edit or remove its notes.
+  its executable when that differs), then add, edit or remove its notes,
+  one at a time or all of them. When a change fails halfway, the notes are
+  put back as they were.
   The brain stores them (`app-notes.json`) and sends them only while
   SkyNet works in that app; the app runs `skynet-brain notes --json` for
   every change and never edits the file itself. Notes are keyed by the
@@ -321,7 +327,7 @@ The real microphone is checked by an ignored test:
   (`notes.rs`; the app list is `skynet-windows`' `apps.rs` and
   `win/desktop.rs`).
 
-**Updates.** Settings > Updates shows this version, when updates were last
+**Updates.** Settings > General > Updates shows this version, when updates were last
 checked and what was found, with "Check now", "Install and restart" and a
 daily check toggle (off by default). Same scheme as the Mac app and
 `src/skynet/update.py`: the GitHub releases of `Muminur/SkyNet` (drafts
