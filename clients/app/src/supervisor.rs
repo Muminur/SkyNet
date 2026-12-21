@@ -117,11 +117,13 @@ pub struct Supervisor {
     spawner: Box<dyn Spawner>,
     current: Option<(u64, Box<dyn Running>)>,
     pub restarts: u32,
+    /// The running brain's death was already reported by `crashed`.
+    reported: bool,
 }
 
 impl Supervisor {
     pub fn new(spawner: Box<dyn Spawner>) -> Supervisor {
-        Supervisor { spawner, current: None, restarts: 0 }
+        Supervisor { spawner, current: None, restarts: 0, reported: false }
     }
 
     /// The brain's port for `cfg`: the running one when nothing changed and
@@ -141,7 +143,24 @@ impl Supervisor {
         let run = self.spawner.spawn(cfg)?;
         let port = run.port();
         self.current = Some((fp, run));
+        self.reported = false;
         Ok(port)
+    }
+
+    /// A brain is up now.
+    pub fn running(&mut self) -> bool {
+        self.current.as_mut().is_some_and(|(_, run)| run.alive())
+    }
+
+    /// True once when the brain this supervisor started has exited by
+    /// itself (one it stopped never counts). The next `ensure` starts it again.
+    pub fn crashed(&mut self) -> bool {
+        let dead = self.current.as_mut().is_some_and(|(_, run)| !run.alive());
+        if dead && !self.reported {
+            self.reported = true;
+            return true;
+        }
+        false
     }
 
     pub fn stop(&mut self) {
@@ -154,6 +173,28 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// How long to wait before starting a brain that died by itself again: at
+/// once the first time, then 2, 4, 8 … up to 30 s while it keeps dying within
+/// a minute of the last death.
+#[derive(Default)]
+pub struct Watchdog {
+    deaths: u32,
+    last: Option<std::time::Instant>,
+}
+
+impl Watchdog {
+    pub const CALM: Duration = Duration::from_secs(60);
+    pub const MAX: Duration = Duration::from_secs(30);
+
+    /// A death seen at `now`: the wait before the restart.
+    pub fn died(&mut self, now: std::time::Instant) -> Duration {
+        let again = self.last.is_some_and(|t| now.duration_since(t) < Self::CALM);
+        self.deaths = if again { self.deaths + 1 } else { 0 };
+        self.last = Some(now);
+        if self.deaths == 0 { Duration::ZERO } else { Duration::from_secs(1u64 << self.deaths.min(5)).min(Self::MAX) }
     }
 }
 
@@ -400,6 +441,42 @@ mod tests {
             log: "brain.log".into(),
             owner: None,
         }
+    }
+
+    #[test]
+    fn a_crash_is_reported_once_and_a_stop_never() {
+        let alive = Arc::new(Mutex::new(false));
+        let spawner = FakeSpawner { next: Mutex::new(9000), alive: alive.clone(), log: Log::default() };
+        let mut s = Supervisor::new(Box::new(spawner));
+        assert!(!s.crashed(), "no brain yet");
+        let a = cfg(&[("SKYNET_PROVIDER", "fake:demo")]);
+        s.ensure(&a).unwrap();
+        assert!(!s.crashed());
+        *alive.lock().unwrap() = false;
+        assert!(s.crashed());
+        assert!(!s.crashed(), "said once");
+        assert_eq!(s.ensure(&a).unwrap(), 9002);
+        assert!(!s.crashed(), "started again");
+        assert!(s.running());
+        *alive.lock().unwrap() = false;
+        assert!(s.crashed(), "a second death is news again");
+        s.stop();
+        assert!(!s.crashed(), "a brain it stopped is no crash");
+    }
+
+    #[test]
+    fn the_watchdog_backs_off_while_the_brain_keeps_dying() {
+        let mut w = Watchdog::default();
+        let t = std::time::Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(w.died(t), Duration::ZERO, "the first death: at once");
+        assert_eq!(w.died(t + s(5)), s(2));
+        assert_eq!(w.died(t + s(10)), s(4));
+        assert_eq!(w.died(t + s(20)), s(8));
+        assert_eq!(w.died(t + s(30)), s(16));
+        assert_eq!(w.died(t + s(40)), s(30), "capped");
+        assert_eq!(w.died(t + s(50)), s(30));
+        assert_eq!(w.died(t + s(200)), Duration::ZERO, "up a while: at once again");
     }
 
     #[test]

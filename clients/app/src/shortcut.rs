@@ -48,21 +48,60 @@ pub fn clashes(c: Combo) -> Option<&'static str> {
     (c.vk == 0x20 && c.mods == CTRL).then_some("Ctrl+Space is push to talk")
 }
 
+/// The settings text, checked: a combo SkyNet can register, or why not.
+pub fn check(text: &str) -> Result<Combo, String> {
+    let c = parse(text)?;
+    match clashes(c) {
+        Some(why) => Err(format!("{why}, choose another")),
+        None => Ok(c),
+    }
+}
+
+/// How SkyNet writes a combo: "Ctrl+Alt+S", modifiers in a fixed order.
+pub fn label(c: Combo) -> String {
+    let mut parts: Vec<String> = [(CTRL, "Ctrl"), (ALT, "Alt"), (SHIFT, "Shift"), (WIN, "Win")]
+        .iter()
+        .filter(|(bit, _)| c.mods & bit != 0)
+        .map(|(_, name)| name.to_string())
+        .collect();
+    parts.push(match c.vk {
+        0x70..=0x7B => format!("F{}", c.vk - 0x70 + 1),
+        vk => char::from_u32(vk).map(String::from).unwrap_or_default(),
+    });
+    parts.join("+")
+}
+
 #[cfg(windows)]
-pub use win::start;
+pub use win::{Registered, start};
 
 #[cfg(windows)]
 mod win {
     use std::sync::mpsc::Sender;
 
-    use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey};
-    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT};
 
     use super::Combo;
 
+    /// A registered shortcut: dropping it frees the combo (its thread ends).
+    pub struct Registered {
+        thread: u32,
+    }
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            // SAFETY: a message to the shortcut's own thread; it may be gone.
+            let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
     /// Register `c` on its own thread; each press sends () to `tx`. An error
     /// (another app owns the combo) comes back before this returns.
-    pub fn start(c: Combo, tx: Sender<()>) -> Result<(), String> {
+    pub fn start(c: Combo, tx: Sender<()>) -> Result<Registered, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("skynet-show-hotkey".into())
@@ -73,13 +112,14 @@ mod win {
                         let _ = ready_tx.send(Err(format!("Another app already uses this shortcut ({e})")));
                         return;
                     }
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok(Registered { thread: GetCurrentThreadId() }));
                     let mut m = MSG::default();
                     while GetMessageW(&mut m, None, 0, 0).as_bool() {
                         if m.message == WM_HOTKEY && tx.send(()).is_err() {
-                            return;
+                            break;
                         }
                     }
+                    let _ = UnregisterHotKey(None, 1);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -99,6 +139,20 @@ mod tests {
         assert!(parse("S").is_err(), "a bare letter would fire while typing");
         assert!(parse("Ctrl+Alt").is_err());
         assert!(parse("Ctrl+Hyper+S").is_err());
+    }
+
+    #[test]
+    fn combos_are_written_one_way() {
+        assert_eq!(label(parse(" alt + ctrl + s ").unwrap()), "Ctrl+Alt+S");
+        assert_eq!(label(parse("shift+alt+f9").unwrap()), "Alt+Shift+F9");
+        assert_eq!(label(parse("Win+Ctrl+7").unwrap()), "Ctrl+Win+7");
+    }
+
+    #[test]
+    fn check_explains_a_clash() {
+        assert!(check(DEFAULT).is_ok());
+        assert!(check("Ctrl+Space").is_err(), "Space is not a key here anyway");
+        assert_eq!(check("Ctrl").unwrap_err(), "Add a letter, a digit or F1-F12, e.g. Ctrl+Alt+S");
     }
 
     #[test]

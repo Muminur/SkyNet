@@ -139,7 +139,16 @@ pub fn demo_only(detail: Option<&str>, message: &str) -> String {
 }
 
 /// The note after a Dry-run task: nothing happened, and how to make it act.
+/// While the brain that died by itself is started again.
+pub const BRAIN_RESTARTING: &str = "The brain stopped, restarting it…";
+
 pub const DRY_RUN_DONE: &str = "Dry-run: nothing was done. Switch to Background or Drive to let SkyNet act.";
+
+/// The note after a task update: the Dry-run note once a dry-run task is
+/// done, nothing otherwise.
+pub fn after_task(state: &str, mode: &str) -> Option<&'static str> {
+    (state == "done" && mode == "dry-run").then_some(DRY_RUN_DONE)
+}
 
 #[cfg(test)]
 mod tests {
@@ -316,6 +325,13 @@ mod tests {
         assert_eq!(demo_only(None, BRAIN), BRAIN);
         assert_eq!(demo_only(Some(""), BRAIN), BRAIN);
         assert_eq!(demo_only(Some("unknown-lab"), BRAIN), BRAIN);
+    }
+
+    #[test]
+    fn a_dry_run_says_nothing_was_done() {
+        assert_eq!(after_task("done", "dry-run"), Some(DRY_RUN_DONE));
+        assert_eq!(after_task("active", "dry-run"), None);
+        assert_eq!(after_task("done", "background"), None);
     }
 
     #[test]

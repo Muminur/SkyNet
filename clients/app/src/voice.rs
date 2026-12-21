@@ -213,6 +213,35 @@ where
     }
 }
 
+/// How loud a PCM16 chunk is, 0..1 for a level meter: its RMS in dBFS with
+/// -60 dB and below as 0 and full scale as 1.
+pub fn level(pcm: &[u8]) -> f32 {
+    let n = pcm.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: f64 = pcm
+        .chunks_exact(2)
+        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2))
+        .sum();
+    let rms = (sum / n as f64).sqrt() / 32768.0;
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0) as f32
+}
+
+/// What the microphone test says once it ends, from its loudest level.
+pub fn mic_test_note(peak: f32) -> &'static str {
+    if peak < 0.15 {
+        "Nothing heard. Check the microphone picked above, that it is not muted, and Windows Settings > Privacy > Microphone."
+    } else if peak < 0.4 {
+        "Heard, but quietly. Speak closer, or raise its level in Windows Sound settings."
+    } else {
+        "The microphone works."
+    }
+}
+
 /// The microphone picker: "System default" first, then each microphone
 /// plugged in (`(id, name)`), and a saved one that is not plugged in kept
 /// as "Not connected (system default)" so the choice is not lost. Returns
@@ -298,6 +327,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    fn pcm(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_level_follows_loudness() {
+        assert_eq!(level(&[]), 0.0);
+        assert_eq!(level(&pcm(&[0; 480])), 0.0, "silence");
+        assert!(level(&pcm(&[10; 480])) < 0.05, "a hiss");
+        let loud = level(&pcm(&[16000, -16000].repeat(240)));
+        assert!(loud > 0.85 && loud <= 1.0, "{loud}");
+        assert!(level(&pcm(&[i16::MAX, i16::MIN].repeat(240))) > 0.999, "full scale");
+    }
+
+    #[test]
+    fn the_test_note_says_what_was_heard() {
+        assert!(mic_test_note(0.0).starts_with("Nothing heard"));
+        assert!(mic_test_note(0.3).starts_with("Heard, but quietly"));
+        assert_eq!(mic_test_note(0.7), "The microphone works.");
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
