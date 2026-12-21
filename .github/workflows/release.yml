@@ -128,8 +128,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          # A published file is never replaced: people have checked its SHA-256.
+          # A release without files (a draft, or one whose upload failed) gets them.
+          if have=$(gh release view "$TAG" --json assets --jq '.assets[].name' 2> /dev/null); then
+            if [ -n "$have" ]; then
+              echo "::error::$TAG already has files: $(echo $have). Release a new version, or delete them first if nobody can have them."
+              exit 1
+            fi
+            gh release upload "$TAG" dist/*
           else
             gh release create "$TAG" dist/* --verify-tag --title "SkyNet $TAG" --notes-file "docs/release-notes/$TAG.md"
           fi
