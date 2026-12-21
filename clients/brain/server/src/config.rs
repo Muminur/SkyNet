@@ -58,8 +58,9 @@ pub struct Config {
     /// Decider spec: `local`, `fake`, `structured:<provider spec>`.
     pub decider: String,
     pub ring_size: usize,
-    /// 0: the mode's default (6, Drive 10).
+    /// 0: the mode's default (`turns_for`).
     pub max_turns: u32,
+    /// 0: the mode's default (`seconds_for`).
     pub max_seconds: f64,
     pub max_tokens: u32,
     pub frames_per_turn: usize,
@@ -146,7 +147,7 @@ impl Default for Config {
             decider: "fake".into(),
             ring_size: 8,
             max_turns: 0,
-            max_seconds: 120.0,
+            max_seconds: 0.0,
             max_tokens: 600,
             frames_per_turn: 1,
             app_response_timeout_s: 1.5,
@@ -489,13 +490,25 @@ impl Config {
         Ok(dropped)
     }
 
+    /// The turns one task may take. A task that acts (Background, Drive) has
+    /// room to finish: the owner's choice, 400. One that gets nowhere is
+    /// stopped long before (`Brain::after_repeat`, `Brain::only_talks`), and
+    /// Stop or Esc twice at any time. Dry-run and Guide look at one screen
+    /// that does not change by what they do.
     pub fn turns_for(&self, mode: &str) -> u32 {
-        if self.max_turns > 0 {
-            self.max_turns
-        } else if mode == "drive" {
-            10
-        } else {
-            6
+        match mode {
+            _ if self.max_turns > 0 => self.max_turns,
+            "background" | "drive" => 400,
+            _ => 6,
+        }
+    }
+
+    /// How long one task may take, in seconds: 400 hours where it acts.
+    pub fn seconds_for(&self, mode: &str) -> f64 {
+        match mode {
+            _ if self.max_seconds > 0.0 => self.max_seconds,
+            "background" | "drive" => 400.0 * 3600.0,
+            _ => 120.0,
         }
     }
 
@@ -809,5 +822,21 @@ mod load_tests {
         assert!(c.apply_file(&crate::toml::parse("ollama = { think = 3 }").unwrap(), true).is_err());
         assert!(c.apply_file(&crate::toml::parse("max_turns = 2.5").unwrap(), true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_that_acts_gets_400_turns_and_400_hours() {
+        let mut c = Config::default();
+        for mode in ["background", "drive"] {
+            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (400, 400.0 * 3600.0), "{mode}");
+        }
+        // These look at one unchanging screen, or answer: more turns add nothing.
+        for mode in ["dry-run", "guide"] {
+            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (6, 120.0), "{mode}");
+        }
+        (c.max_turns, c.max_seconds) = (8, 90.0);
+        for mode in ["background", "drive", "dry-run", "guide"] {
+            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (8, 90.0), "{mode}: the person's own numbers win");
+        }
     }
 }

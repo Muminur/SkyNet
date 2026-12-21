@@ -78,6 +78,8 @@ struct Raw {
     refuse: Vec<(&'static str, &'static str)>,
     /// After a `type` line ran, send this frame (captured after it).
     after_type: Option<Frame>,
+    /// Every click changes the picture, as in an app that works.
+    clicks_show: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +97,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -170,6 +172,11 @@ impl Raw {
                     self.send("computer.command.results", json!({"results": results}));
                     if let (true, Some(which)) = (typed, self.after_type) {
                         self.later_frame(which);
+                    }
+                    if self.clicks_show && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click"))) {
+                        let at = 5.0 + self.seq as f64;
+                        let new = format!("picture {}", self.seq);
+                        self.send_frame(at, new.as_bytes(), json!({"captured": at, "changed_rect": [100, 100, 800, 500]}));
                     }
                 }
                 "confirm.request" => {
@@ -585,4 +592,56 @@ fn typing_in_macos_background_is_not_judged_by_the_screen() {
     let told: Vec<String> = (0..requests(&m)).map(|i| context(&m, i)).collect();
     assert!(told.iter().all(|c| !c.contains("No visible screen change")), "{told:?}");
     assert_eq!(requests(&m), 1, "the first done was not taken: {told:?}");
+}
+
+fn stop_message(raw: &Raw) -> (String, String) {
+    let e = raw.seen.iter().rev().find(|m| m["type"] == "error").unwrap_or_else(|| panic!("no error: {:?}", raw.seen));
+    (e["data"]["code"].as_str().unwrap().into(), e["data"]["message"].as_str().unwrap().into())
+}
+
+/// A flight search was stopped after six turns while every one of them got
+/// further.
+#[test]
+fn a_task_that_gets_further_is_not_stopped_after_a_few_turns() {
+    for mode in ["background", "drive"] {
+        let mut replies: Vec<Reply> = (0..14).map(|i| chat(&format!("click {} 300\n", 200 + i * 40))).collect();
+        replies.push(chat("done \"found it\"\n"));
+        let (m, _b, mut raw) = start(replies, mode, "windows");
+        raw.clicks_show = true;
+        let end = ask(&mut raw, "find the cheapest flight");
+        assert_eq!(end["data"]["state"], "done", "{mode}: {:?}", raw.seen.last());
+        assert_eq!((requests(&m), raw.acted().len()), (15, 14), "{mode}");
+    }
+}
+
+/// "search argus and install it": six turns without one action, and nobody
+/// was told what the model had said instead.
+#[test]
+fn a_model_that_only_talks_is_stopped_and_quoted() {
+    let talk = || chat("I am not able to install software on this computer.\n");
+    let (m, _b, mut raw) = start((0..9).map(|_| talk()).collect(), "background", "windows");
+    let end = ask(&mut raw, "look into argus and install it");
+    assert_eq!(end["data"]["state"], "stopped");
+    assert_eq!(requests(&m), 3, "asked three times, not until the turns run out");
+    let (code, said) = stop_message(&raw);
+    assert_eq!(code, "stuck", "{said}");
+    assert!(said.contains("3 times") && said.contains("not able to install software"), "{said}");
+
+    // One answer without an action is no reason to stop.
+    let (m, _b, mut raw) = start(vec![talk(), chat("click 200 300\n"), talk(), talk(), chat("done \"ok\"\n")], "background", "windows");
+    raw.clicks_show = true;
+    assert_eq!(ask(&mut raw, "look into argus")["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 5);
+}
+
+#[test]
+fn actions_that_change_nothing_on_screen_stop_the_task() {
+    let (m, _b, mut raw) =
+        start((0..12).map(|i| chat(&format!("click {} 300\n", 200 + i * 40))).collect(), "background", "windows");
+    let end = ask(&mut raw, "find the cheapest flight");
+    assert_eq!(end["data"]["state"], "stopped");
+    assert_eq!(requests(&m), 5, "five tries, each somewhere else, and the picture never changed");
+    let (code, said) = stop_message(&raw);
+    assert_eq!(code, "stuck", "{said}");
+    assert!(said.contains("changed nothing on screen"), "{said}");
 }

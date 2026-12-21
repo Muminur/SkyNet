@@ -778,7 +778,7 @@ pub fn run<T: Transport>(
                         notify(Event::Error(crate::explain::target_hidden(app_name(&target))));
                     } else {
                         let mut why = crate::explain::brain_error(&e.code, &e.message, seen);
-                        if e.code == "max_turns" && c.page_covered() {
+                        if matches!(e.code.as_str(), "max_turns" | "stuck") && c.page_covered() {
                             why = format!("{why}\n{}", crate::explain::page_covered(app_name(&target)));
                         }
                         notify(Event::Error(why))

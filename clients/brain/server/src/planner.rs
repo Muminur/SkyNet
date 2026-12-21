@@ -287,6 +287,7 @@ pub struct Brain {
     dry_run: bool,
     guide: bool,
     max_turns: u32,
+    max_seconds: f64,
     scripted: bool,
     /// The provider is the Demo model, whose lines are never sent to the
     /// client outside dry-run (see `execute`).
@@ -354,6 +355,11 @@ pub struct Brain {
     last_dispatch_client_t: Option<f64>,
     changes_at_mutation: u64,
     repeat_streak: u32,
+    /// Turns in a row whose actions changed nothing on screen, and turns in a
+    /// row without any command, with what the model said in the last one.
+    still_streak: u32,
+    talk_streak: u32,
+    talked: String,
     prev_actions: Vec<String>,
     turn_actions: Vec<String>,
     /// `turn_actions` as they may be shown (`shown`).
@@ -463,7 +469,7 @@ impl Brain {
         };
         let scripted = provider.as_ref().is_some_and(|p| crate::provider::scripted(p.name()));
         let demo = provider.as_ref().is_some_and(|p| crate::provider::is_demo(p.name()));
-        let max_turns = s.cfg.turns_for(&mode);
+        let (max_turns, max_seconds) = (s.cfg.turns_for(&mode), s.cfg.seconds_for(&mode));
         let space = match s.cfg.coordinate_space.as_str() {
             "pixels" | "norm1000" => s.cfg.coordinate_space.clone(),
             _ => provider.as_ref().map_or("pixels", |p| p.coordinate_space()).to_string(),
@@ -494,6 +500,7 @@ impl Brain {
             dry_run: mode == "dry-run",
             guide: mode == "guide",
             max_turns,
+            max_seconds,
             scripted,
             demo,
             replaying: false,
@@ -536,6 +543,9 @@ impl Brain {
             draw_lane: Arc::new(Mutex::new(DrawLane::default())),
             clipboard_said: false,
             repeat_streak: 0,
+            still_streak: 0,
+            talk_streak: 0,
+            talked: String::new(),
             prev_actions: vec![],
             turn_actions: vec![],
             turn_shown: vec![],
@@ -2080,6 +2090,8 @@ impl Brain {
                    "input_tokens": null, "output_tokens": null, "repeated_chunks": guard_counts.0,
                    "reordered_chunks": guard_counts.1, "restarts": guard_counts.2}),
         );
+        let said = self.masked_model_text(&text_parts);
+        self.talked = clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), TALKED_CHARS);
         self.provider = Some(provider);
         if let Some(r) = &self.replan {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
@@ -2137,6 +2149,7 @@ impl Brain {
             self.repeat_streak = 0;
         }
         self.prev_actions = self.turn_actions.clone();
+        self.still_streak = if moved || self.dry_run { 0 } else { self.still_streak + 1 };
         if self.repeat_blocked.len() == self.turn_actions.len() {
             result.status = "stuck".into();
             let why = format!("skipped a third attempt at the same actions: {}", self.repeat_blocked.join("; "));
@@ -2150,7 +2163,33 @@ impl Brain {
                 self.turn_shown.join("; ")
             ));
         }
+        if self.still_streak >= STILL_TURNS {
+            result.status = "stuck".into();
+            result.summary = format!("the last {STILL_TURNS} steps changed nothing on screen");
+            return true;
+        }
         false
+    }
+
+    /// After a turn of `n` commands: the model has only talked, several
+    /// times in a row. It may be saying why it cannot do the task, so the
+    /// person is told its words.
+    fn only_talks(&mut self, n: u32, result: &mut RunResult) -> bool {
+        if n > 0 || self.interrupted {
+            self.talk_streak = 0;
+            return false;
+        }
+        self.talk_streak += 1;
+        if self.talk_streak < TALK_TURNS {
+            return false;
+        }
+        result.status = "stuck".into();
+        result.summary = if self.talked.is_empty() {
+            format!("the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model")
+        } else {
+            format!("the model answered {TALK_TURNS} times without doing anything. It said: \"{}\"", self.talked)
+        };
+        true
     }
 
     /// Wait (bounded) for the screen to react to the last line. True when a
@@ -2296,7 +2335,7 @@ impl Brain {
                 result.summary = why.clone();
                 break;
             }
-            if self.s.now() - start > self.s.cfg.max_seconds {
+            if self.s.now() - start > self.max_seconds {
                 result.status = "timeout".into();
                 break;
             }
@@ -2362,6 +2401,9 @@ impl Brain {
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
                 result.summary = why.clone();
+                break;
+            }
+            if self.only_talks(n, &mut result) {
                 break;
             }
             if self.guide && self.showed && (self.done_summary.is_some() || !self.inspected) {
@@ -2787,6 +2829,14 @@ fn no_picture(platform: &str, instant: bool) -> &'static str {
     }
 }
 
+/// This many turns in a row whose actions change nothing on screen, or
+/// without any command, end the task: it goes nowhere, and each turn is a
+/// paid model call.
+const STILL_TURNS: u32 = 5;
+const TALK_TURNS: u32 = 3;
+/// How much of the model's words `only_talks` tells.
+const TALKED_CHARS: usize = 200;
+
 /// `s` cut to `n` characters, ending in an ellipsis when something was cut.
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) }
@@ -2801,6 +2851,7 @@ pub fn failure_message(r: &RunResult) -> String {
         "error" => with("Task failed"),
         "max_turns" => format!("Stopped after {} {} without finishing", r.turns, if r.turns == 1 { "turn" } else { "turns" }),
         "timeout" => "Task exceeded its time limit".into(),
+        "stuck" if !r.summary.is_empty() => format!("Stopped: {}", r.summary),
         "stuck" => "Stopped: the same actions kept repeating without progress".into(),
         "stopped" if !r.summary.is_empty() && r.summary != "stopped" => format!("Task stopped: {}", r.summary),
         "stopped" => "Task stopped".into(),
