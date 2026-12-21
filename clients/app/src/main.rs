@@ -1262,7 +1262,9 @@ mod app {
         }
 
         fn cancel(&self) {
-            if let Some(j) = lock(&self.job).take() {
+            // Not under the lock: the installer's thread takes it when it ends.
+            let job = lock(&self.job).take();
+            if let Some(j) = job {
                 j.cancel();
             }
             lock(&self.downloads).cancel();
@@ -1547,15 +1549,10 @@ mod app {
                 // New settings restarted the brain while Live was on: on
                 // again only with the same company, agreed to; else off, and
                 // said once the header's message is set below.
-                let off_note = match lock(&ls).resumes(&e) {
-                    live::Resumed::Again => {
-                        p.set_live(true);
-                        p.invoke_live_toggled(true);
-                        None
-                    }
-                    live::Resumed::Off(why) => Some(why),
-                    live::Resumed::No => None,
-                };
+                let off_note = live::after_restart(&ls, &e, || {
+                    p.set_live(true);
+                    p.invoke_live_toggled(true);
+                });
                 // The header's word (Ready, Offline, Open <app>, the brain's
                 // label): `popover::status_after` decides it.
                 if let Some(status) = popover::status_after(&e) {
@@ -2224,9 +2221,8 @@ mod app {
             let live_switch = live_switch.clone();
             settings_win.on_ask_live_again(move || {
                 let Some(w) = sw.upgrade() else { return };
-                if lock(&live_switch).on()
-                    && let Some(p) = pw.upgrade()
-                {
+                let live_on = lock(&live_switch).on(); // unlocked before the toggle locks it
+                if live_on && let Some(p) = pw.upgrade() {
                     p.set_live(false);
                     p.invoke_live_toggled(false);
                 }
