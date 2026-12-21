@@ -146,7 +146,9 @@ if ($Brain) {
         # ort's prebuilt ONNX Runtime links with the MSVC toolchain only; its
         # own target folder keeps it apart from the GNU builds.
         $brainTarget = Join-Path $brainMeta.target_directory 'speech'
-        $speechToolchain = if ($Toolchain) { $cargoToolchain } else { @('+stable-x86_64-pc-windows-msvc') }
+        # (@() around it: an `if` hands back a list of one as a plain string,
+        # and adding to that glues every argument into one.)
+        $speechToolchain = @(if ($Toolchain) { $cargoToolchain } else { '+stable-x86_64-pc-windows-msvc' })
         $rustflags = $env:RUSTFLAGS
         $env:RUSTFLAGS = ''
         try {
