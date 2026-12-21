@@ -86,8 +86,8 @@ slint::slint! {
 
     // A listed task: its state ("active", "done", "stopped", "queued": what
     // colours it), the chip's word for it (`popover::Shown`), and the second
-    // line the brain gave the running one.
-    export struct Row { title: string, state: string, word: string, detail: string }
+    // line the brain gave the running one; plan: what a Dry-run would do.
+    export struct Row { title: string, state: string, word: string, detail: string, plan: [string] }
 
     // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
     export struct LiveTurn { who: string, text: string, done: bool }
@@ -855,11 +855,13 @@ slint::slint! {
         // The last few turns of the Live conversation.
         in property <[LiveTurn]> transcript;
         callback live-toggled(bool);
-        callback ask(string);
+        // True when the request was sent: only then the field is emptied.
+        callback ask(string) -> bool;
         callback stop();
         callback mode-changed(int);
         callback app-changed(string);
-        in property <string> hide-shortcut: "Ctrl+Alt+S";
+        // The show/hide shortcut, once it works ("" while it does not).
+        in property <string> hide-shortcut;
         callback open-settings();
         callback open-history();
         callback hide-me();
@@ -979,7 +981,7 @@ slint::slint! {
                         alignment: center;
                         IconButton {
                             icon: "–";
-                            label: "Hide SkyNet (" + root.hide-shortcut + ")";
+                            label: root.hide-shortcut == "" ? "Hide SkyNet" : "Hide SkyNet (" + root.hide-shortcut + ")";
                             clicked => { root.hide-me(); }
                         }
                     }
@@ -999,8 +1001,9 @@ slint::slint! {
                         : root.live ? "Live: just talk, SkyNet listens"
                         : "Ask SkyNet, or hold Ctrl+Space to talk";
                     accepted(text) => {
-                        root.ask(text);
-                        self.text = "";
+                        if (root.ask(text)) {
+                            self.text = "";
+                        }
                     }
                 }
                 // (The ask field says it too, so a short window leaves it out.)
@@ -1166,12 +1169,28 @@ slint::slint! {
                         alignment: start;
                         spacing: 8px;
                         padding-right: 12px;
-                        for t in root.tasks: TaskCard {
-                            title: t.title;
-                            state: t.state;
-                            word: t.word;
-                            detail: t.detail;
-                            stop => { root.stop(); }
+                        for t in root.tasks: VerticalLayout {
+                            spacing: 6px;
+                            TaskCard {
+                                title: t.title;
+                                state: t.state;
+                                word: t.word;
+                                detail: t.detail;
+                                stop => { root.stop(); }
+                            }
+                            // Dry-run: what it would do, under the task.
+                            if t.plan.length > 0: VerticalLayout {
+                                padding-left: 32px;
+                                padding-right: 12px;
+                                padding-bottom: 4px;
+                                spacing: 3px;
+                                for line in t.plan: Text {
+                                    text: line;
+                                    font-size: 12px;
+                                    color: Theme.ink2;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
                 }

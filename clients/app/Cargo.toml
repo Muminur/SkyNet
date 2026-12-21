@@ -32,8 +32,8 @@ slint = { version = "=1.15.1", default-features = false, features = ["std", "com
 skynet-windows.workspace = true
 # The notification-area icon and its click events.
 tray-icon = { version = "=0.28.0", default-features = false }
-# Credential Manager, the Run key, the brain's Job Object, the work area
-# and theme, dark title bars (DWM), window captures for the screenshots,
+# Credential Manager, the Run key, the brain's Job Object, the work area,
+# each monitor's scale and the theme, dark title bars (DWM), window captures for the screenshots,
 # the clipboard (History's Copy log) and updates (WinHTTP for HTTPS, CNG
 # for SHA-256). Same pin as the Windows client (=0.62.2); only these
 # features.
@@ -52,6 +52,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Registry",
     "Win32_Storage_Xps",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
