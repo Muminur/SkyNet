@@ -2,7 +2,8 @@
 //! Python brain (design: src/skynet/update.py): GitHub releases of
 //! `Muminur/SkyNet`, a release manifest `skynet-update.json` signed with
 //! Ed25519 by a key that is not on GitHub, the public keys shipped in this
-//! build (`src/skynet/update_keys.json`), and the SHA-256 of the MSI.
+//! build (`src/skynet/update_keys.json`), and the SHA-256 of the setup
+//! program, `SkyNet-Setup.exe`: the one file a release has and people install.
 //!
 //! Nothing here runs on its own: a check happens when the user clicks
 //! "Check now" or, once they turn it on, at most once a day; an install only
@@ -13,7 +14,7 @@
 //! Every decision (versions, the release, the manifest, the signature, the
 //! hash, the schedule, what the Settings card says) is here and tested with
 //! fakes. The network (`Http`), the hash (`Digest`), Ed25519 (`Ed25519`) and
-//! starting msiexec (`Launch`) are traits; `update_win.rs` has the real ones.
+//! starting the setup (`Launch`) are traits; `update_win.rs` has the real ones.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,10 @@ pub const USER_AGENT: &str = "SkyNet-update-check";
 pub const MANIFEST_NAME: &str = "skynet-update.json";
 pub const SIGNATURE_NAME: &str = "skynet-update.json.sig";
 pub const PLATFORM: &str = "windows-x64";
+/// The Windows file of a release (packaging/windows/build-setup.ps1). Only
+/// this one: the MSI inside it, run alone over an install the setup made,
+/// would leave two entries in Apps & features and a broken uninstall.
+pub const SETUP_NAME: &str = "SkyNet-Setup.exe";
 pub const MAX_API_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
@@ -490,6 +495,12 @@ pub fn parse_manifest(raw: &[u8]) -> Result<Manifest, String> {
 /// only when `prereleases` (opted in). Tags are `vX.Y.Z` either way: an MSI
 /// cannot carry a pre-release suffix.
 pub fn pick_release(releases: &Value, current: Version, prereleases: bool) -> Option<String> {
+    newest(releases, current, prereleases, true)
+}
+
+/// The newest published release strictly newer than `current`; `signed`:
+/// only one that carries the manifest and its signature.
+fn newest(releases: &Value, current: Version, prereleases: bool, signed: bool) -> Option<String> {
     let mut best: Option<(Version, String)> = None;
     for r in releases.as_array().into_iter().flatten() {
         let draft = r.get("draft").and_then(Value::as_bool);
@@ -509,14 +520,14 @@ pub fn pick_release(releases: &Value, current: Version, prereleases: bool) -> Op
             .flatten()
             .filter_map(|a| a.get("name").and_then(Value::as_str))
             .collect();
-        if names.contains(&MANIFEST_NAME) && names.contains(&SIGNATURE_NAME) {
+        if !signed || (names.contains(&MANIFEST_NAME) && names.contains(&SIGNATURE_NAME)) {
             best = Some((v, tag.to_string()));
         }
     }
     best.map(|b| b.1)
 }
 
-/// A verified, newer release with an MSI for this computer.
+/// A verified, newer release with a setup program for this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub current: String,
@@ -535,6 +546,8 @@ pub enum Outcome {
     Unverifiable(String),
     /// A newer release has no Windows build.
     NoBuild(String),
+    /// A newer release has no signed manifest: said, with its link, never offered.
+    Unsigned(String),
 }
 
 /// Ask GitHub and say whether a verified newer release exists.
@@ -547,7 +560,15 @@ pub fn check(http: &dyn Http, feed: &Feed, trust: &Trust, current: &str, prerele
     let releases: Value =
         serde_json::from_slice(&raw).map_err(|_| "GitHub's answer was not readable. Try again later.".to_string())?;
     let Some(tag) = pick_release(&releases, cur, prereleases) else {
-        return Ok(Outcome::UpToDate);
+        return Ok(match newest(&releases, cur, prereleases, false) {
+            Some(tag) => Outcome::Unsigned(format!(
+                "SkyNet {} is out, but it has no signed update manifest, so SkyNet cannot verify it. Download it \
+                 yourself from {}",
+                tag.trim_start_matches('v'),
+                feed.release_page(&tag)
+            )),
+            None => Outcome::UpToDate,
+        });
     };
     let manifest_raw = fetch(http, feed, &feed.asset_url(&tag, MANIFEST_NAME), MAX_MANIFEST_BYTES, ACCEPT_FILE)?;
     let sig = fetch(http, feed, &feed.asset_url(&tag, SIGNATURE_NAME), MAX_SIGNATURE_BYTES, ACCEPT_FILE)?;
@@ -562,8 +583,8 @@ pub fn check(http: &dyn Http, feed: &Feed, trust: &Trust, current: &str, prerele
     let Some(asset) = m.assets.iter().find(|a| a.platform == PLATFORM).cloned() else {
         return Ok(Outcome::NoBuild(format!("SkyNet {} has no build for this computer ({PLATFORM}).", m.version)));
     };
-    if !asset.name.to_ascii_lowercase().ends_with(".msi") {
-        return Err(format!("The Windows build of SkyNet {} is not an MSI, so the update was refused.", m.version));
+    if asset.name != SETUP_NAME {
+        return Err(format!("The Windows build of SkyNet {} is not {SETUP_NAME}, so the update was refused.", m.version));
     }
     Ok(Outcome::Available(Offer {
         current: current.into(),
@@ -581,14 +602,14 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A verified MSI on disk.
+/// A verified setup program on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
     pub offer: Offer,
     pub path: PathBuf,
 }
 
-/// Check again, then stream the MSI into `dir` with the manifest's size as a
+/// Check again, then stream the setup into `dir` with the manifest's size as a
 /// hard cap and keep it only when its SHA-256 matches the signed manifest.
 /// Writes nothing outside `dir`; a failed download leaves no file.
 pub fn download(
@@ -603,7 +624,7 @@ pub fn download(
     let offer = match check(http, feed, trust, current, prereleases)? {
         Outcome::Available(o) => o,
         Outcome::UpToDate => return Err("SkyNet is up to date.".into()),
-        Outcome::Unverifiable(m) | Outcome::NoBuild(m) => return Err(m),
+        Outcome::Unverifiable(m) | Outcome::NoBuild(m) | Outcome::Unsigned(m) => return Err(m),
     };
     let a = &offer.asset;
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
@@ -652,36 +673,38 @@ pub fn download(
 
 // ------------------------------------------------------------------- install
 
-/// `%SystemRoot%\System32\msiexec.exe`, never a PATH lookup.
-pub fn msiexec_path(system_root: Option<&std::ffi::OsStr>) -> PathBuf {
-    let root = system_root.filter(|r| !r.is_empty()).map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    root.join("System32").join("msiexec.exe")
+/// The registry key the setup's speech model writes under HKCU
+/// (packaging/windows/speech-model.wxs): there when the setup installed it.
+pub const SPEECH_MODEL_KEY: &str = r"Software\SkyNet\SpeechModel";
+
+/// The setup's command line: progress only, no questions, no restart of
+/// Windows, and the speech model kept or left out as it is now.
+pub fn setup_args(speech_model: bool) -> Vec<std::ffi::OsString> {
+    let model = if speech_model { "InstallSpeechModel=1" } else { "InstallSpeechModel=0" };
+    vec!["/passive".into(), "/norestart".into(), model.into()]
 }
 
-/// The command line: a per-user MSI, progress only, no questions.
-pub fn msiexec_args(msi: &Path) -> Vec<std::ffi::OsString> {
-    vec!["/i".into(), msi.as_os_str().to_owned(), "/passive".into()]
-}
-
-/// Prove the MSI again (it sat in a folder this user can write), then start
-/// msiexec. The caller quits right after, so the MSI can replace the files.
-pub fn install(launch: &dyn Launch, digest: &dyn Digest, ready: &Ready, msiexec: &Path) -> Result<(), String> {
+/// Prove the setup again (it sat in a folder this user can write), then
+/// start it. The caller quits right after, so it can replace the files.
+pub fn install(launch: &dyn Launch, digest: &dyn Digest, ready: &Ready, speech_model: bool) -> Result<(), String> {
     let ok = digest.sha256(&ready.path).map(|d| hex(&d) == ready.offer.asset.sha256).unwrap_or(false);
     if !ok {
         let _ = std::fs::remove_file(&ready.path);
         return Err("The downloaded installer changed since it was verified, so it was deleted. Check again.".into());
     }
-    launch.spawn(msiexec, &msiexec_args(&ready.path)).map_err(|e| format!("Could not start the installer: {e}"))
+    launch.spawn(&ready.path, &setup_args(speech_model)).map_err(|e| format!("Could not start the installer: {e}"))
 }
 
-/// Files a former download left in the updates folder (MSIs, partial
-/// downloads): removed at start. Nothing else there is touched.
+/// Files a former download left in the updates folder (setups, the MSIs of
+/// older builds, partial downloads): removed at start. Nothing else there is touched.
 pub fn leftovers(names: &[String]) -> Vec<String> {
     names
         .iter()
         .filter(|n| {
             let l = n.to_ascii_lowercase();
-            (l.ends_with(".msi") && asset_name_ok(n)) || (l.starts_with(".download-") && l.ends_with(".part"))
+            l == SETUP_NAME.to_ascii_lowercase()
+                || (l.ends_with(".msi") && asset_name_ok(n))
+                || (l.starts_with(".download-") && l.ends_with(".part"))
         })
         .cloned()
         .collect()
@@ -790,7 +813,7 @@ impl Updates {
                 self.phase = Phase::Available(o);
             }
             Ok(Outcome::UpToDate) => self.note = "SkyNet is up to date.".into(),
-            Ok(Outcome::Unverifiable(m) | Outcome::NoBuild(m)) => self.note = m,
+            Ok(Outcome::Unverifiable(m) | Outcome::NoBuild(m) | Outcome::Unsigned(m)) => self.note = m,
             Err(e) if trigger == Trigger::User => self.note = e,
             Err(_) => {}
         }
@@ -820,7 +843,7 @@ impl Updates {
         }
     }
 
-    /// Starting msiexec failed: nothing changed, SkyNet keeps running.
+    /// Starting the setup failed: nothing changed, SkyNet keeps running.
     pub fn install_failed(&mut self, why: String) {
         self.phase = Phase::Idle;
         self.note = why;
@@ -934,9 +957,9 @@ mod tests {
 
     const KEY: [u8; 32] = [7; 32];
     const OTHER_KEY: [u8; 32] = [9; 32];
-    const MSI: &[u8] = b"fake msi bytes for SkyNet 0.3.0";
-    /// sha256(MSI) (sha256sum); the Windows-only test checks it with CNG.
-    const MSI_SHA: &str = "0dee9219efea0b1e2182ec30faa2a1bb5b38788f78f76ced4d4faea5ae4162b9";
+    const SETUP: &[u8] = b"fake msi bytes for SkyNet 0.3.0";
+    /// sha256(SETUP) (sha256sum); the Windows-only test checks it with CNG.
+    const SETUP_SHA: &str = "0dee9219efea0b1e2182ec30faa2a1bb5b38788f78f76ced4d4faea5ae4162b9";
 
     fn b64(data: &[u8]) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -967,7 +990,7 @@ mod tests {
     }
 
     fn digest() -> FakeDigest {
-        FakeDigest(HashMap::from([(MSI.to_vec(), sha_bytes(MSI_SHA))]))
+        FakeDigest(HashMap::from([(SETUP.to_vec(), sha_bytes(SETUP_SHA))]))
     }
 
     fn manifest(version: &str) -> String {
@@ -980,17 +1003,17 @@ mod tests {
   "notes_url": "https://github.com/Muminur/SkyNet/releases/tag/v{version}",
   "assets": {{
     "macos-arm64": {{"name": "SkyNet-{version}.dmg", "sha256": "{d}", "size": 1000, "team_id": null}},
-    "windows-x64": {{"name": "SkyNet-{version}-x64.msi", "sha256": "{MSI_SHA}", "size": {n}, "publisher": null}}
+    "windows-x64": {{"name": "SkyNet-Setup.exe", "sha256": "{SETUP_SHA}", "size": {n}, "publisher": null}}
   }}
 }}
 "#,
             d = "ab".repeat(32),
-            n = MSI.len()
+            n = SETUP.len()
         )
     }
 
     fn rel(tag: &str, draft: bool, pre: bool, signed: bool) -> Value {
-        let mut assets = vec![serde_json::json!({"name": format!("SkyNet-{}-x64.msi", &tag[1..])})];
+        let mut assets = vec![serde_json::json!({"name": SETUP_NAME})];
         if signed {
             assets.push(serde_json::json!({"name": MANIFEST_NAME}));
             assets.push(serde_json::json!({"name": SIGNATURE_NAME}));
@@ -1009,9 +1032,9 @@ mod tests {
         let sig = format!("{}\n", b64(&fake_sign(&KEY, m.as_bytes())));
         h.route(&feed.asset_url(&tag, SIGNATURE_NAME), 200, sig.as_bytes());
         // GitHub answers release downloads with a redirect to its file host.
-        let cdn = format!("https://release-assets.githubusercontent.com/x/SkyNet-{version}-x64.msi?sig=1");
-        h.redirect(&feed.asset_url(&tag, &format!("SkyNet-{version}-x64.msi")), &cdn);
-        h.route(&cdn, 200, MSI);
+        let cdn = format!("https://release-assets.githubusercontent.com/x/{version}/SkyNet-Setup.exe?sig=1");
+        h.redirect(&feed.asset_url(&tag, SETUP_NAME), &cdn);
+        h.route(&cdn, 200, SETUP);
         h
     }
 
@@ -1064,7 +1087,7 @@ mod tests {
         let win = m.assets.iter().find(|a| a.platform == PLATFORM).unwrap();
         assert_eq!(
             (win.name.as_str(), win.sha256.as_str(), win.size),
-            ("SkyNet-0.3.0-x64.msi", MSI_SHA, MSI.len() as u64)
+            (SETUP_NAME, SETUP_SHA, SETUP.len() as u64)
         );
         assert_eq!(win.publisher, None);
         let good = manifest("0.3.0");
@@ -1077,9 +1100,9 @@ mod tests {
             ("\"size\": 1000", "\"size\": 0"),
             ("\"size\": 1000", "\"size\": true"),
             ("\"size\": 1000", "\"size\": 3000000000"),
-            ("SkyNet-0.3.0-x64.msi", "../SkyNet.msi"),
-            ("SkyNet-0.3.0-x64.msi", "SkyNet..msi"),
-            (MSI_SHA, &MSI_SHA.to_uppercase()),
+            ("SkyNet-Setup.exe", "../SkyNet-Setup.exe"),
+            ("SkyNet-Setup.exe", "SkyNet..exe"),
+            (SETUP_SHA, &SETUP_SHA.to_uppercase()),
             ("\"team_id\": null", "\"team_id\": \"abc\""),
             ("\"publisher\": null", "\"publisher\": \"\""),
             ("\"publisher\": null", "\"publisher\": null, \"extra\": 1"),
@@ -1172,10 +1195,10 @@ mod tests {
         let h = github(vec![rel("v0.3.0", false, false, true), rel("v0.2.0", false, false, true)], "0.3.0");
         let out = check(&h, &Feed::default(), &trust(), "0.2.0", false).unwrap();
         let Outcome::Available(o) = out.clone() else { panic!("{out:?}") };
-        assert_eq!((o.version.as_str(), o.asset.name.as_str()), ("0.3.0", "SkyNet-0.3.0-x64.msi"));
+        assert_eq!((o.version.as_str(), o.asset.name.as_str()), ("0.3.0", SETUP_NAME));
         assert_eq!(o.release_url, "https://github.com/Muminur/SkyNet/releases/tag/v0.3.0");
         let asked = h.asked.lock().unwrap().clone();
-        assert_eq!(asked.len(), 3, "the list, the manifest, its signature; not the MSI");
+        assert_eq!(asked.len(), 3, "the list, the manifest, its signature; not the setup");
         assert_eq!(asked[0], (Feed::default().releases_api(), ACCEPT_API.to_string()));
         assert!(asked.iter().all(|(u, _)| u.starts_with("https://")));
     }
@@ -1195,11 +1218,42 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_release_without_a_signed_manifest_is_named_but_never_offered() {
+        let h = github(vec![rel("v0.3.0", false, false, false), rel("v0.2.0", false, false, true)], "0.2.0");
+        let out = check(&h, &Feed::default(), &trust(), "0.2.0", false).unwrap();
+        let Outcome::Unsigned(why) = out.clone() else { panic!("{out:?}") };
+        assert!(why.contains("SkyNet 0.3.0") && why.contains("cannot verify"), "{why}");
+        assert!(why.ends_with("https://github.com/Muminur/SkyNet/releases/tag/v0.3.0"), "{why}");
+        assert_eq!(h.asked().len(), 1, "only the list");
+        let dir = tmp("dl-unsigned");
+        assert_eq!(download(&h, &digest(), &Feed::default(), &trust(), "0.2.0", false, &dir), Err(why.clone()));
+        assert!(!dir.exists());
+
+        let mut u = Updates::new("0.2.0");
+        u.checked(Ok(out), Trigger::User);
+        let v = u.view(1, 1);
+        assert_eq!(v.status, why);
+        assert!(!v.can_install && v.can_check);
+
+        // Drafts, pre-releases that were not asked for and this version are not news.
+        let old = vec![
+            rel("v0.4.0", true, false, false),
+            rel("v0.3.5", false, true, false),
+            rel("v0.2.0", false, false, false),
+        ];
+        let h = github(old, "0.2.0");
+        assert_eq!(check(&h, &Feed::default(), &trust(), "0.2.0", false), Ok(Outcome::UpToDate));
+        // A signed one is offered though a still newer one is unsigned.
+        let h = github(vec![rel("v0.3.1", false, false, false), rel("v0.3.0", false, false, true)], "0.3.0");
+        assert!(matches!(check(&h, &Feed::default(), &trust(), "0.2.0", false), Ok(Outcome::Available(_))));
+    }
+
+    #[test]
     fn check_refuses_what_the_signature_does_not_cover() {
         let feed = Feed::default();
         // A manifest swapped after signing.
         let mut h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
-        let swapped = manifest("0.3.0").replace(MSI_SHA, &"cd".repeat(32));
+        let swapped = manifest("0.3.0").replace(SETUP_SHA, &"cd".repeat(32));
         h.route(&feed.asset_url("v0.3.0", MANIFEST_NAME), 200, swapped.as_bytes());
         assert!(check(&h, &feed, &trust(), "0.2.0", false).unwrap_err().contains("not signed"));
 
@@ -1223,12 +1277,12 @@ mod tests {
         h.route(&feed.asset_url("v0.3.0", SIGNATURE_NAME), 200, b64(&fake_sign(&KEY, mac_only.as_bytes())).as_bytes());
         assert!(matches!(check(&h, &feed, &trust(), "0.2.0", false), Ok(Outcome::NoBuild(_))));
 
-        // A Windows asset that is not an MSI.
+        // A Windows asset that is not the setup: a bare MSI is never run.
         let mut h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
-        let exe = manifest("0.3.0").replace("SkyNet-0.3.0-x64.msi", "SkyNet-0.3.0-x64.exe");
-        h.route(&feed.asset_url("v0.3.0", MANIFEST_NAME), 200, exe.as_bytes());
-        h.route(&feed.asset_url("v0.3.0", SIGNATURE_NAME), 200, b64(&fake_sign(&KEY, exe.as_bytes())).as_bytes());
-        assert!(check(&h, &feed, &trust(), "0.2.0", false).unwrap_err().contains("not an MSI"));
+        let msi = manifest("0.3.0").replace("SkyNet-Setup.exe", "SkyNet-0.3.0-x64.msi");
+        h.route(&feed.asset_url("v0.3.0", MANIFEST_NAME), 200, msi.as_bytes());
+        h.route(&feed.asset_url("v0.3.0", SIGNATURE_NAME), 200, b64(&fake_sign(&KEY, msi.as_bytes())).as_bytes());
+        assert!(check(&h, &feed, &trust(), "0.2.0", false).unwrap_err().contains("not SkyNet-Setup.exe"));
     }
 
     #[test]
@@ -1257,30 +1311,30 @@ mod tests {
     }
 
     #[test]
-    fn download_keeps_only_a_matching_msi() {
+    fn download_keeps_only_a_matching_setup() {
         let feed = Feed::default();
         let dir = tmp("dl");
         let h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
         let r = download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir).unwrap();
-        assert_eq!(r.path, dir.join("SkyNet-0.3.0-x64.msi"));
-        assert_eq!(std::fs::read(&r.path).unwrap(), MSI);
+        assert_eq!(r.path, dir.join(SETUP_NAME));
+        assert_eq!(std::fs::read(&r.path).unwrap(), SETUP);
         let cdn_host = "https://release-assets.githubusercontent.com/";
         assert!(h.asked().iter().any(|u| u.starts_with(cdn_host)), "redirect followed");
 
         // Another file with the right size: refused and nothing kept.
         let dir2 = tmp("dl-bad");
         let mut h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
-        let cdn = "https://release-assets.githubusercontent.com/x/SkyNet-0.3.0-x64.msi?sig=1";
-        let evil = vec![b'x'; MSI.len()];
+        let cdn = "https://release-assets.githubusercontent.com/x/0.3.0/SkyNet-Setup.exe?sig=1";
+        let evil = vec![b'x'; SETUP.len()];
         h.route(cdn, 200, &evil);
         let e = download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir2).unwrap_err();
         assert!(e.contains("SHA-256"), "{e}");
         assert_eq!(std::fs::read_dir(&dir2).unwrap().count(), 0, "a refused download leaves no file");
 
         // Longer than the manifest says, or shorter.
-        h.route(cdn, 200, &[MSI, b"more"].concat());
+        h.route(cdn, 200, &[SETUP, b"more"].concat());
         assert!(download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir2).unwrap_err().contains("larger"));
-        h.route(cdn, 200, &MSI[..10]);
+        h.route(cdn, 200, &SETUP[..10]);
         assert!(download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir2).unwrap_err().contains("stopped early"));
         assert_eq!(std::fs::read_dir(&dir2).unwrap().count(), 0);
 
@@ -1292,23 +1346,22 @@ mod tests {
     }
 
     #[test]
-    fn install_runs_msiexec_on_the_proved_file_only() {
+    fn install_runs_only_the_proved_setup_and_keeps_the_speech_choice() {
         let feed = Feed::default();
         let dir = tmp("install");
         let h = github(vec![rel("v0.3.0", false, false, true)], "0.3.0");
         let r = download(&h, &digest(), &feed, &trust(), "0.2.0", false, &dir).unwrap();
-        let exe = msiexec_path(Some(std::ffi::OsStr::new(r"C:\Windows")));
-        assert_eq!(exe, PathBuf::from(r"C:\Windows").join("System32").join("msiexec.exe"));
-        assert_eq!(msiexec_path(None), PathBuf::from(r"C:\Windows").join("System32").join("msiexec.exe"));
-        let l = FakeLaunch::default();
-        install(&l, &digest(), &r, &exe).unwrap();
-        let ran = l.0.lock().unwrap().clone();
-        assert_eq!(ran, vec![(exe.clone(), vec!["/i".into(), r.path.clone().into_os_string(), "/passive".into()])]);
+        for (speech, model) in [(true, "InstallSpeechModel=1"), (false, "InstallSpeechModel=0")] {
+            let l = FakeLaunch::default();
+            install(&l, &digest(), &r, speech).unwrap();
+            let ran = l.0.lock().unwrap().clone();
+            assert_eq!(ran, vec![(r.path.clone(), vec!["/passive".into(), "/norestart".into(), model.into()])]);
+        }
 
-        // Swapped after the download: refused, deleted, msiexec not run.
+        // Swapped after the download: refused, deleted, not run.
         std::fs::write(&r.path, b"swapped").unwrap();
         let l = FakeLaunch::default();
-        assert!(install(&l, &digest(), &r, &exe).unwrap_err().contains("changed"));
+        assert!(install(&l, &digest(), &r, true).unwrap_err().contains("changed"));
         assert!(l.0.lock().unwrap().is_empty());
         assert!(!r.path.exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -1316,10 +1369,10 @@ mod tests {
 
     #[test]
     fn leftovers_are_only_our_downloads() {
-        let names: Vec<String> = ["SkyNet-0.3.0-x64.msi", ".download-42.part", "notes.txt", "SkyNet.MSI", "other.exe"]
+        let names: Vec<String> = [SETUP_NAME, ".download-42.part", "notes.txt", "SkyNet-0.2.0-x64.MSI", "other.exe"]
             .map(String::from)
             .into();
-        assert_eq!(leftovers(&names), vec!["SkyNet-0.3.0-x64.msi", ".download-42.part", "SkyNet.MSI"]);
+        assert_eq!(leftovers(&names), vec![SETUP_NAME, ".download-42.part", "SkyNet-0.2.0-x64.MSI"]);
     }
 
     #[test]
@@ -1371,7 +1424,7 @@ mod tests {
 
         u.checked(found, Trigger::User);
         u.begin_install(false).unwrap();
-        u.downloaded(&Ok(Ready { offer: offer.clone(), path: "x.msi".into() }));
+        u.downloaded(&Ok(Ready { offer: offer.clone(), path: SETUP_NAME.into() }));
         assert!(u.view(now, now).status.contains("Start menu"));
         u.install_failed("Could not start the installer: no".into());
         assert!(u.view(now, now).can_check);
