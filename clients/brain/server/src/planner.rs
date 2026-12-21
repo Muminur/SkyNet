@@ -2836,6 +2836,7 @@ fn finish_with(s: &Session, task_id: i64, candidate: Option<Value>) {
 }
 
 /// The job of a planned task (`Session.plan`).
+#[allow(clippy::too_many_arguments)]
 pub fn plan_task(
     s: Arc<Session>,
     task_id: i64,
@@ -3142,7 +3143,7 @@ mod tests {
         r.status = "unverified".into();
         r.summary = "did it".into();
         assert_eq!(failure_note(&r, "m"), "Not verified: did it");
-        assert_eq!(recoverable("off_target_app: x", "background").is_some(), true);
+        assert!(recoverable("off_target_app: x", "background").is_some());
         assert_eq!(recoverable("off_target_app", "drive"), None);
     }
 

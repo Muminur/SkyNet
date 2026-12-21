@@ -1130,7 +1130,7 @@ fn drive_brings_a_running_app_forward_or_launches_it() {
         r[0]["observed"],
         json!({"via": "workspace", "open": "app", "found": "running", "launched": false, "activated": true, "opened_app": "Claude"})
     );
-    assert_eq!(h.launcher.borrow().brought[0].1, true);
+    assert!(h.launcher.borrow().brought[0].1);
 
     h.launcher.borrow_mut().shortcuts.push(Shortcut { name: "Slack".into(), path: r"C:\S\Slack.lnk".into() });
     let r = command(&mut brain, &mut c, open("Slack", Mode::Drive));

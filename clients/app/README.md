@@ -358,21 +358,28 @@ daily check toggle (off by default). Same scheme as the Mac app and
 never, pre-releases only with `"update_prereleases": true` in
 settings.json), a newer `vX.Y.Z` release whose `skynet-update.json` is
 signed with Ed25519 by a key in `src/skynet/update_keys.json`, and its
-`windows-x64` MSI. Every request and redirect is HTTPS to a GitHub host
+`windows-x64` file, `SkyNet-Setup.exe`. A newer release without a signed
+manifest is named with its link, never offered. Every request and redirect is HTTPS to a GitHub host
 (WinHTTP, Windows' certificates and proxy), with only `Accept` and
 `User-Agent: SkyNet-update-check`. Nothing installs on its own: "Install
-and restart" downloads the MSI into `%LOCALAPPDATA%\SkyNet\Updates`, keeps
+and restart" downloads the setup into `%LOCALAPPDATA%\SkyNet\Updates`, keeps
 it only if its size and SHA-256 match the signed manifest, checks the hash
-again, runs `msiexec /i <msi> /passive` (per user, no elevation) and quits
-SkyNet and its brain so the MSI can replace the files. Never while a task
-runs. The MSI does not start SkyNet again: open it from the Start menu
-once the installer's progress window closes (or at the next sign-in with
+again, runs `SkyNet-Setup.exe /passive /norestart InstallSpeechModel=1` (`0`
+when the setup's speech model is not installed; per user, no elevation) and
+quits SkyNet and its brain so the setup can replace the files. Never while a
+task runs. The setup does not start SkyNet again: open it from the Start menu
+once its progress window closes (or at the next sign-in with
 launch at login on). Older downloads are removed at the next start.
 `update.rs` decides everything (tested with a fake GitHub, offline);
-`update_win.rs` is WinHTTP, CNG SHA-256, msiexec and the card. Signatures
+`update_win.rs` is WinHTTP, CNG SHA-256, starting the setup and the card. Signatures
 are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has no
 public key yet, so until one ships the card says this build cannot verify
 updates and no update is offered.
+
+**Closing for an installer.** When the setup (through Windows' Restart
+Manager), a sign-out or a shutdown asks SkyNet to close, it does what Quit
+does, brain included (`endsession.rs`), so an upgrade over a running SkyNet
+can replace its files.
 
 ## Install
 
@@ -386,9 +393,10 @@ the shortcut and the launch at login item, and keeps the settings
 
 `SkyNet-Setup.exe` (about 22.5 MB) chains that MSI with the optional
 Parakeet v3 speech model (about 670 MB, downloaded and checked file by
-file), and `SkyNet-Setup-Offline.exe` (about 471 MB) carries the model
-inside (`packaging/windows/bundle.wxs`). Neither the setup programs nor
-the MSI are code-signed yet, so Windows SmartScreen may warn the first time;
+file); it is the one file a release has. `build-setup.ps1` can also build
+`SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
+(`packaging/windows/bundle.wxs`). Neither the setup programs nor the MSI are
+code-signed yet, so Windows SmartScreen may warn the first time;
 compare each file's SHA-256 with `SHA256SUMS.txt` from the same release.
 
 Build it with WiX v4 or later (the MSI is not signed yet):

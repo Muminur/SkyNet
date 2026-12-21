@@ -226,6 +226,7 @@ impl Reader<'_> {
 }
 
 /// `msgpack.unpackb(data, raw=False, strict_map_key=True)`: one whole value.
+#[allow(clippy::result_unit_err)]
 pub fn unpack(data: &[u8]) -> Result<Mp, ()> {
     let mut r = Reader { b: data, i: 0, depth: 0 };
     let v = r.value()?;
@@ -1114,6 +1115,7 @@ impl DexterPointer {
         let (mut presses, mut scrolls) = (0u32, 0u32);
         let mut ending: Option<&'static str> = None;
         let mut seq = frame.seq;
+        #[allow(clippy::type_complexity)]
         let mut cached: Option<((u64, (i64, i64)), Vec<u8>)> = None;
         let mut last_frame_id = -1i64;
         ws.send_binary(wire::instruction(sid, instruction, 0)?).map_err(|e| socket_err(&e))?;

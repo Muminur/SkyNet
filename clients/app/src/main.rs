@@ -110,14 +110,16 @@ mod app {
                 let bmp = CreateCompatibleBitmap(screen, w, h);
                 let old = SelectObject(mem, bmp.into());
                 let printed = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
-                let mut info = BITMAPINFO::default();
-                info.bmiHeader = BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
+                let mut info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 let mut px = vec![0u8; (w * h * 4) as usize];
@@ -728,6 +730,7 @@ mod app {
 
     thread_local! {
         /// Onboarding's Try it follows the session's events too (UI thread only).
+        #[allow(clippy::type_complexity)]
         static TRY_EVENTS: std::cell::RefCell<Option<Box<dyn Fn(&Event)>>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -3402,6 +3405,11 @@ mod app {
                 });
             }
         }
+        // An installer that replaces the files, or a sign-out: quit cleanly
+        // (without this window the app still runs, so a failure is no reason to stop).
+        let _closing = skynet_app::endsession::watch(|| {
+            let _ = slint::quit_event_loop();
+        });
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain

@@ -247,11 +247,10 @@ any OS.
 
 This section describes the older developer package of the headless client
 with the Python brain. It is not what users install: SkyNet itself, the tray
-app and the Rust `skynet-brain.exe`, ships as `SkyNet-Setup.exe`,
-`SkyNet-Setup-Offline.exe` and the MSI built by `clients/scripts/build-msi.ps1`
-(see the repository README and `../app/installer/README.md`). This checkout
-has no CI workflow files, so which of the checks below CI runs cannot be
-told from it.
+app and the Rust `skynet-brain.exe`, ships as `SkyNet-Setup.exe`, around the
+MSI built by `clients/scripts/build-msi.ps1` (see the repository README and
+`../app/installer/README.md`). CI builds and publishes only that; nothing
+builds this older package or runs its install check any more.
 
 `packaging/build-msi.ps1` builds `SkyNet-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
@@ -272,9 +271,8 @@ to start it on loopback, and `skynet.cmd`, the Start menu entry.
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists SkyNet
   with links to the project and its issues, and removes it.
-- **Install check.** After the build, `packaging/check-msi.ps1` is meant to
-  run on the CI runner (the workflow files are not in this checkout, so that
-  is not checked here). It installs the
+- **Install check.** `packaging/check-msi.ps1` is run by hand on a PC you can
+  give to it, after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
   installed files, and that the installed brain imports. Then it uninstalls

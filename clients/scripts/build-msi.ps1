@@ -15,9 +15,11 @@
     this workspace when it has brain\server.
 
     -Speech builds the brain with on-device speech (the onnx feature, MSVC
-    toolchain; ONNX Runtime is linked in) and ships what it needs next to
-    it: DirectML.dll and the Visual C++ runtime DLLs (app-local, from the
-    Visual Studio redistributable folder).
+    toolchain; ONNX Runtime is linked in) and ships DirectML.dll next to it.
+
+    When a program was built with the MSVC toolchain (always with -Speech),
+    the Visual C++ runtime DLLs are shipped too, app-local, from the Visual
+    Studio redistributable folder: a fresh Windows does not have them.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -BrainWorkspace D:\SkyNet\repo-brain\clients
@@ -36,11 +38,14 @@ param(
     # Build and stage the files, but do not run WiX.
     [switch]$NoMsi,
     # The brain with on-device speech, and the DLLs it needs.
-    [switch]$Speech
+    [switch]$Speech,
+    # The rustup toolchain for both programs, such as
+    # 1.98.1-x86_64-pc-windows-msvc (default: cargo's own; stable MSVC for the -Speech brain).
+    [string]$Toolchain
 )
 
 $ErrorActionPreference = 'Stop'
-# What the speech brain imports from the Visual C++ runtime (skynet.wxs lists the same).
+# The Visual C++ runtime an MSVC build imports from (skynet.wxs lists the same).
 $CrtDlls = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 Set-StrictMode -Version 3
 
@@ -56,6 +61,16 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE): $Exe $($Arguments -join ' ')" }
 }
 
+# Whether a program imports the Visual C++ runtime: its import table names the DLLs in plain ASCII.
+function Test-NeedsCrt {
+    param([string]$Exe)
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe))
+    foreach ($dll in $CrtDlls) {
+        if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
 function Get-CargoMetadata {
     param([string]$Manifest)
     $json = & cargo metadata --format-version 1 --no-deps --locked --manifest-path $Manifest
@@ -66,6 +81,12 @@ function Get-CargoMetadata {
 function Get-JobArgs {
     if ($Jobs -gt 0) { return @('-j', "$Jobs") }
     return @()
+}
+
+$cargoToolchain = @()
+if ($Toolchain) {
+    if ($Speech -and $Toolchain -notmatch 'msvc') { throw "-Speech needs an MSVC toolchain, not $Toolchain" }
+    $cargoToolchain = @("+$Toolchain")
 }
 
 # WiX first: no point building for minutes to stop at the last step.
@@ -99,12 +120,12 @@ Write-Host "SkyNet $version, target $target"
 # Both programs carry the icon as a resource (their build.rs): a build that
 # cannot embed it fails here instead of shipping without it.
 $env:SKYNET_REQUIRE_ICON = '1'
-Invoke-Checked 'building skynet.exe' 'cargo' (@('build', '--release', '--locked', '--manifest-path', $manifest, '-p', 'skynet-app', '--bin', 'skynet') + (Get-JobArgs))
+Invoke-Checked 'building skynet.exe' 'cargo' ($cargoToolchain + @('build', '--release', '--locked', '--manifest-path', $manifest, '-p', 'skynet-app', '--bin', 'skynet') + (Get-JobArgs))
 $stage = Join-Path $target 'msi\stage'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 $ico = Join-Path $stage 'skynet.ico'
-Invoke-Checked 'writing skynet.ico' 'cargo' (@('run', '--release', '--locked', '--manifest-path', $manifest, '-p', 'skynet-app', '--example', 'icon') + (Get-JobArgs) + @('--', $ico))
+Invoke-Checked 'writing skynet.ico' 'cargo' ($cargoToolchain + @('run', '--release', '--locked', '--manifest-path', $manifest, '-p', 'skynet-app', '--example', 'icon') + (Get-JobArgs) + @('--', $ico))
 
 # The brain.
 if ($Brain) {
@@ -125,16 +146,17 @@ if ($Brain) {
         # ort's prebuilt ONNX Runtime links with the MSVC toolchain only; its
         # own target folder keeps it apart from the GNU builds.
         $brainTarget = Join-Path $brainMeta.target_directory 'speech'
+        $speechToolchain = if ($Toolchain) { $cargoToolchain } else { @('+stable-x86_64-pc-windows-msvc') }
         $rustflags = $env:RUSTFLAGS
         $env:RUSTFLAGS = ''
         try {
-            Invoke-Checked 'building skynet-brain.exe (speech)' 'cargo' (@('+stable-x86_64-pc-windows-msvc') + $brainArgs + @('--features', 'onnx', '--target-dir', $brainTarget) + (Get-JobArgs))
+            Invoke-Checked 'building skynet-brain.exe (speech)' 'cargo' ($speechToolchain + $brainArgs + @('--features', 'onnx', '--target-dir', $brainTarget) + (Get-JobArgs))
         } finally {
             $env:RUSTFLAGS = $rustflags
         }
     } else {
         $brainTarget = $brainMeta.target_directory
-        Invoke-Checked 'building skynet-brain.exe' 'cargo' ($brainArgs + (Get-JobArgs))
+        Invoke-Checked 'building skynet-brain.exe' 'cargo' ($cargoToolchain + $brainArgs + (Get-JobArgs))
     }
     $brainExe = Join-Path (Join-Path $brainTarget 'release') 'skynet-brain.exe'
 }
@@ -150,9 +172,15 @@ if ($Speech) {
     $directml = Get-ChildItem -Recurse -Filter 'DirectML.dll' (Split-Path -Parent $brainExe) | Select-Object -First 1
     if ($null -eq $directml) { throw "no DirectML.dll beside ${brainExe}: build the brain with -Speech" }
     Copy-Item $directml.FullName (Join-Path $stage 'DirectML.dll')
-    # The Visual C++ runtime, app-local (Microsoft's redistributable files).
+}
+$needsCrt = $Speech -or (Test-NeedsCrt $appExe) -or (Test-NeedsCrt (Join-Path $stage 'skynet-brain.exe'))
+if ($needsCrt) {
+    # The Visual C++ runtime, app-local (Microsoft's redistributable files),
+    # from the newest Visual Studio that has the C++ tools.
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $vs = & $vswhere -latest -products * -property installationPath
+    if (-not (Test-Path $vswhere)) { throw 'the programs need the Visual C++ runtime, and there is no Visual Studio to take it from' }
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (-not $vs) { throw 'the programs need the Visual C++ runtime, and no Visual Studio here has the C++ tools' }
     $crt = Get-ChildItem -Directory (Join-Path $vs 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT') | Sort-Object FullName | Select-Object -Last 1
     if ($null -eq $crt) { throw "no Visual C++ redistributable folder under $vs" }
     foreach ($dll in $CrtDlls) { Copy-Item (Join-Path $crt.FullName $dll) (Join-Path $stage $dll) }
@@ -176,6 +204,7 @@ $wixArgs = @(
     '-o', $msi
 )
 if ($Speech) { $wixArgs += @('-d', "SpeechDir=$stage") }
+if ($needsCrt) { $wixArgs += @('-d', "CrtDir=$stage") }
 Invoke-Checked 'wix build' 'wix' $wixArgs
 $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash
 Write-Host "Built $msi"

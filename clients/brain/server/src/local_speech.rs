@@ -383,6 +383,7 @@ fn save(
     result
 }
 
+#[allow(clippy::type_complexity)]
 fn file_chunks(p: &Path) -> Result<Box<dyn Iterator<Item = Result<Vec<u8>, String>>>, String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;

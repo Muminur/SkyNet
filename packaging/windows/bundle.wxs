@@ -12,7 +12,8 @@
        Download gets the model later.
 
   A WiX 5 Burn bundle with the standard bootstrapper application (theme.xml,
-  theme.wxl). Built by packaging/windows/build-setup.ps1, which passes:
+  theme.wxl), built with WiX's Bal and Util extensions by
+  packaging/windows/build-setup.ps1, which passes:
 
     Version     the workspace version from Cargo (the MSI's version too)
     AppMsi      SkyNet-<version>-x64.msi
@@ -34,7 +35,8 @@
   through it.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Bundle
       Name="SkyNet"
       Manufacturer="SkyNet contributors"
@@ -59,8 +61,20 @@
       <Payload Name="LICENSE.txt" SourceFile="$(var.LicenseFile)" />
     </BootstrapperApplication>
 
-    <!-- The Options page checkbox; InstallSpeechModel=0 on the command line too. -->
-    <Variable Name="InstallSpeechModel" Type="numeric" Value="1" bal:Overridable="yes" />
+    <!--
+      The Options page checkbox; InstallSpeechModel=0 or 1 on the command
+      line too. 2 means nobody has said: detection (after the command line is
+      read, before any page shows) then makes it 1, or 0 on an upgrade or a
+      repair of a SkyNet without the setup's speech model, so leaving the
+      model out is remembered and never turns into a 670 MB download.
+    -->
+    <Variable Name="InstallSpeechModel" Type="numeric" Value="2" bal:Overridable="yes" />
+    <util:RegistrySearch Id="FindSkyNet" Root="HKCU" Key="Software\SkyNet\Installer" Result="exists" Variable="SkyNetInstalled" />
+    <util:RegistrySearch Id="FindSpeechModel" Root="HKCU" Key="Software\SkyNet\SpeechModel" Result="exists" Variable="SpeechModelInstalled" After="FindSkyNet" />
+    <SetVariable Id="KeepSpeechModelOut" Variable="InstallSpeechModel" Type="numeric" Value="0"
+                 Condition="InstallSpeechModel = 2 AND SkyNetInstalled AND NOT SpeechModelInstalled" After="FindSpeechModel" />
+    <SetVariable Id="SpeechModelByDefault" Variable="InstallSpeechModel" Type="numeric" Value="1"
+                 Condition="InstallSpeechModel = 2" After="KeepSpeechModelOut" />
     <!-- The uninstall page's "Remove my data" checkbox (off; /uninstall /quiet RemoveUserData=1 too). -->
     <Variable Name="RemoveUserData" Type="numeric" Value="0" bal:Overridable="yes" />
     <!-- "Launch SkyNet" on the last page: the installed app (skynet.wxs). -->

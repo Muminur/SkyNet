@@ -2,12 +2,14 @@
 
 The v0.2.0 MSI had no setup screens and no Start menu entry: it copied files
 to Program Files and added bin\\ to PATH, so to a new user it looked like
-nothing happened. The installer now shows the license, its progress and a
+nothing happened. (That developer package, clients/windows/packaging, is
+retired: CI and the release build SkyNet-Setup.exe instead, see
+tests/test_release_files.py. Its sources are still kept and checked here.)
+The installer shows the license, its progress and a
 last page that names the install folder; a Start menu entry starts the brain
 and asks for tasks through a cmd launcher (no new program); and Apps and
-features lists SkyNet. The CI and release msi jobs install the built MSI,
-check all of that and remove it (check-msi.ps1). These tests read the files;
-the MSI is built and installed on Windows in CI.
+features lists SkyNet. check-msi.ps1, run by hand, installs the built MSI,
+checks all of that and removes it. These tests read the files.
 """
 
 import re
@@ -20,9 +22,6 @@ WXS_TEXT = (PKG / "SkyNet.wxs").read_text(encoding="utf-8")
 SCRIPT = (PKG / "build-msi.ps1").read_text(encoding="utf-8")
 START = (PKG / "skynet.cmd").read_text(encoding="utf-8")
 CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8")
-WORKFLOWS = {
-    name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")
-}
 W = "{http://wixtoolset.org/schemas/v4/wxs}"
 UI = "{http://wixtoolset.org/schemas/v4/wxs/ui}"
 
@@ -178,10 +177,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
 
 
-def test_ci_and_release_install_check_and_remove_the_msi():
-    for name, text in WORKFLOWS.items():
-        job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)
-        assert job.index("build-msi.ps1") < job.index("check-msi.ps1"), name
+def test_the_check_script_installs_checks_and_removes_the_msi():
     for needle in (
         'DisplayName -ceq "SkyNet"',
         "Start Menu\\Programs\\SkyNet.lnk",

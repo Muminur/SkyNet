@@ -396,11 +396,9 @@ fn url_origin(whole: &str) -> String {
     for (i, ch) in whole[..end].char_indices() {
         if ch == '(' {
             open.push(i);
-        } else if ch == ')' {
-            if open.pop().is_none() {
-                end = i;
-                break;
-            }
+        } else if ch == ')' && open.pop().is_none() {
+            end = i;
+            break;
         }
     }
     if let Some(&first) = open.first()

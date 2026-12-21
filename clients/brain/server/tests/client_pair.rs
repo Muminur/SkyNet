@@ -270,7 +270,7 @@ fn a_password_typed_after_a_click_is_typed_only_on_yes_and_kept_nowhere() {
                 }
                 Answer::Yes => {
                     assert_eq!(r.state, "done", "{what}: {:?}", r.client.log);
-                    assert_eq!(typed, [secret.clone()], "{what}: typed once, into the field");
+                    assert_eq!(typed, std::slice::from_ref(&secret), "{what}: typed once, into the field");
                     assert_eq!(carrying.last().map(|l| l.1), Some(true), "{what}: sent with secure_ok: {lines:?}");
                     assert_eq!(carrying.len(), if tells { 1 } else { 2 }, "{what}: {lines:?}");
                 }

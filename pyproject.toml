@@ -130,9 +130,11 @@ ignore = ["B905", "E741"]
 
 [tool.ruff.format]
 line-ending = "lf"
+# Dense tables of cases, laid out by hand.
+exclude = ["clients/brain/server/tests/fixtures/gen_fixtures.py"]
 
-# Type check in report-only mode (make ci-types prints the count, never fails)
-# until the count reaches zero; then make ci-lint runs it as a gate.
+# Type check with a ceiling (make ci-types: MYPY_CEILING in the Makefile):
+# the number of errors may only go down.
 [tool.mypy]
 python_version = "3.11"
 files = ["src/skynet"]

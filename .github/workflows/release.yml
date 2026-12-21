@@ -1,0 +1,135 @@
+# A release: push a tag `vX.Y.Z` (or run this by hand for a tag that exists).
+# It builds SkyNet-Setup.exe on a clean Windows runner, installs it there, runs
+# what it installed, removes it, and only then publishes a GitHub release with
+# SkyNet-Setup.exe and SHA256SUMS.txt. The text is docs/release-notes/<tag>.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing tag to release, such as v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  setup:
+    name: Build and try the setup
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
+      RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
+      WIX_VERSION: 5.0.2
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check that the tag, the version and the notes agree
+        run: |
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "$env:TAG is not a tag like v1.2.3" }
+          $meta = cargo metadata --no-deps --locked --format-version 1 --manifest-path clients/Cargo.toml | Out-String | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $version = ($meta.packages | Where-Object { $_.name -eq 'skynet-app' }).version
+          if ($env:TAG -cne "v$version") { throw "the tag is $env:TAG and clients/Cargo.toml says $version" }
+          if (-not (Test-Path "docs/release-notes/$env:TAG.md")) { throw "no docs/release-notes/$env:TAG.md" }
+          "VERSION=$version" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+      - name: Install Rust
+        run: rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'installing WiX failed' }
+          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $tools | Out-File -Append -Encoding ascii $env:GITHUB_PATH
+          $env:PATH = "$tools;$env:PATH"
+          foreach ($ext in 'WixToolset.Bal.wixext', 'WixToolset.Util.wixext') {
+            wix extension add -g "$ext/$env:WIX_VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "installing $ext failed" }
+          }
+
+      - name: Build SkyNet-Setup.exe
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN
+
+      - name: Install it, run it, remove it
+        timeout-minutes: 20
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\smoke-setup.ps1 -Setup clients\target\dist\SkyNet-Setup.exe -Version $env:VERSION
+
+      - name: Keep the setup's logs when something failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup-logs
+          path: ${{ runner.temp }}/skynet-smoke
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup
+          path: |
+            clients/target/dist/SkyNet-Setup.exe
+            clients/target/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release and its files
+      id-token: write # signs the attestation
+      attestations: write # stores it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: setup
+          path: dist
+
+      - name: Check that these are the release's files and nothing else
+        run: |
+          python3 scripts/ci/release_files.py dist
+          cd dist
+          sha256sum --check --strict SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "SkyNet $TAG" --notes-file "docs/release-notes/$TAG.md"
+          fi

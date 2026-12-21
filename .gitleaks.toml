@@ -1,0 +1,12 @@
+title = "SkyNet"
+
+# The default rules, on the whole history (make ci-secrets).
+[extend]
+useDefault = true
+
+# Made-up keys in tests and fixtures. They all count up or go through the
+# alphabet, which no real key does; anything else is still reported.
+[[allowlists]]
+description = "made-up keys in tests"
+regexTarget = "secret"
+regexes = ['''0123456789''', '''1234567890''', '''(?i)abcdefgh''']

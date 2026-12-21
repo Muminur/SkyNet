@@ -31,7 +31,7 @@ def sha256(path: Path) -> str:
 
 
 def write_sums(release: Path, entries: dict[str, str]) -> None:
-    (release / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in entries.items()), encoding="utf-8")
+    (release / "SHA256SUMS.txt").write_text("".join(f"{h}  {n}\n" for n, h in entries.items()), encoding="utf-8")
 
 
 def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.CompletedProcess:
@@ -224,10 +224,11 @@ def test_linux_other_arch_is_refused(tmp_path, linux_release):
     assert r.returncode != 0 and "x86_64" in r.stderr
 
 
-def test_windows_prints_the_msi_link(tmp_path, linux_release):
+def test_windows_prints_the_setup_link(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "x", SKYNET_OS="MINGW64_NT-10.0")
     assert r.returncode == 0
-    assert linux_release.as_uri() + "/SkyNet-windows-x64.msi" in r.stdout
+    assert linux_release.as_uri() + "/SkyNet-Setup.exe" in r.stdout
+    assert linux_release.as_uri() + "/SHA256SUMS.txt" in r.stdout
     assert not (tmp_path / "x").exists()
 
 

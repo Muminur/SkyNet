@@ -53,13 +53,13 @@ mod tests {
     fn a_dry_device_waits_for_a_cushion() {
         assert_eq!(frames_to_write(4_800, 960, 0, 10 * MS), 0, "40 ms is not enough to start on");
         assert_eq!(frames_to_write(4_800, CUSHION, 0, 10 * MS), CUSHION, "80 ms starts it");
-        assert_eq!(frames_to_write(4_800, 9_600, 0, 0 * MS), 4_800, "never more than fits");
+        assert_eq!(frames_to_write(4_800, 9_600, 0, Duration::ZERO), 4_800, "never more than fits");
     }
 
     #[test]
     fn a_playing_device_gets_what_there_is() {
-        assert_eq!(frames_to_write(4_800, 240, 2_000, 0 * MS), 240);
-        assert_eq!(frames_to_write(100, 240, 4_700, 0 * MS), 100);
+        assert_eq!(frames_to_write(4_800, 240, 2_000, Duration::ZERO), 240);
+        assert_eq!(frames_to_write(100, 240, 4_700, Duration::ZERO), 100);
         assert_eq!(frames_to_write(4_800, 0, 0, 500 * MS), 0, "nothing to play");
     }
 

@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(resolve_with(&npm.join("codex.cmd"), "codex", ME, &all_trusted), Ok(exe.clone()));
         assert_eq!(resolve_with(&npm.join("codex.ps1"), "codex", ME, &all_trusted), Ok(exe.clone()));
         assert_eq!(resolve_with(&exe, "codex", ME, &all_trusted), Ok(exe.clone()));
-        assert_eq!(locate_with(&[npm.clone()], "codex", ME, &all_trusted), Ok(exe.clone()));
+        assert_eq!(locate_with(std::slice::from_ref(&npm), "codex", ME, &all_trusted), Ok(exe.clone()));
         // The rule still applies to the binary's folders.
         let vendor = exe.parent().unwrap().to_path_buf();
         let read = move |p: &Path| {
@@ -877,7 +877,7 @@ mod tests {
         };
         let err = resolve_with(&npm.join("codex.cmd"), "codex", ME, &read).unwrap_err();
         assert!(err.starts_with("Users can change the folder"), "{err}");
-        let err = locate_with(&[npm.clone()], "codex", ME, &read).unwrap_err().unwrap();
+        let err = locate_with(std::slice::from_ref(&npm), "codex", ME, &read).unwrap_err().unwrap();
         assert!(err.starts_with("Users can change the folder"), "{err}");
         // No native binary: refused.
         std::fs::remove_file(&exe).unwrap();

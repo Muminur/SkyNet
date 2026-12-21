@@ -866,6 +866,7 @@ mod tests {
     }
 
     /// Records each request; answers with a fixed status.
+    #[allow(clippy::type_complexity)]
     struct FakeProbe(Result<u16, NetFail>, RefCell<Vec<(String, Vec<(&'static str, String)>)>>);
 
     impl Probe for FakeProbe {

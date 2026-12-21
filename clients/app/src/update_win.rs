@@ -1,7 +1,7 @@
 //! The real parts of built-in updates (`update.rs` decides everything):
 //! HTTPS with WinHTTP (Windows' own TLS and proxy settings, redirects not
 //! followed so `update::open` checks each one), SHA-256 with CNG, starting
-//! msiexec, and the Settings > Updates card. The key rows' Test key uses the
+//! the setup, and the Settings > Updates card. The key rows' Test key uses the
 //! same HTTPS ([`KeyProbe`]).
 
 use std::cell::RefCell;
@@ -258,6 +258,21 @@ impl Launch for Spawn {
     }
 }
 
+/// Whether the setup installed the speech model ([`update::SPEECH_MODEL_KEY`]).
+fn speech_model_installed() -> bool {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW};
+    let mut key = HKEY::default();
+    let name = HSTRING::from(update::SPEECH_MODEL_KEY);
+    // SAFETY: opens a key of this user to see that it is there, and closes it.
+    unsafe {
+        let there = RegOpenKeyExW(HKEY_CURRENT_USER, &name, None, KEY_QUERY_VALUE, &mut key).is_ok();
+        if there {
+            let _ = RegCloseKey(key);
+        }
+        there
+    }
+}
+
 /// Ed25519 by ed25519-dalek (strict verification, as the Mac's CryptoKit
 /// and Python's cryptography do).
 struct Dalek;
@@ -393,14 +408,13 @@ pub fn attach(
                 Done::Downloaded(r) => {
                     state.borrow_mut().downloaded(&r);
                     if let Ok(ready) = r {
-                        let msiexec = update::msiexec_path(std::env::var_os("SystemRoot").as_deref());
                         let launched = if busy() {
                             Err(update::STOP_TASK_FIRST.to_string())
                         } else {
-                            update::install(&Spawn, &Cng, &ready, &msiexec)
+                            update::install(&Spawn, &Cng, &ready, speech_model_installed())
                         };
                         match launched {
-                            // The MSI replaces the files once SkyNet (and its brain) are gone.
+                            // The setup replaces the files once SkyNet (and its brain) are gone.
                             Ok(()) => {
                                 refresh();
                                 let _ = slint::quit_event_loop();

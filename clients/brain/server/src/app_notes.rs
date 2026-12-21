@@ -118,6 +118,7 @@ fn take_lock(path: &Path) -> Result<File, String> {
                     }
                 }
             },
+            #[allow(clippy::incompatible_msrv)]
             Some(f) if f.try_lock().is_ok() => {
                 if is_current(f, path) {
                     return Ok(file.take().expect("the file just locked"));

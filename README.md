@@ -58,7 +58,7 @@
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 22.5 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you (or take `SkyNet-Setup-Offline.exe`, about 471 MB, which holds the model).
+- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 22.5 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model is loaded into memory by the first push to talk that needs it, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -68,12 +68,8 @@
 
 ### Install (Windows 10 or 11, x64)
 
-No installer has been published yet. For now, SkyNet is built from source: see [Build from source](#build-from-source). The steps below are for when a release exists.
-
-1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
-   - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 670 MB).
-   - **`SkyNet-Setup-Offline.exe`** includes the model and works without internet.
-2. Setup is unsigned. In PowerShell, open the installer folder and run `Get-FileHash .\SkyNet-Setup-Offline.exe -Algorithm SHA256` (substitute your chosen filename). Compare the hash with the matching entry in a trusted `SHA256SUMS.txt`. Stop if it differs or you cannot verify the source.
+1. Download **`SkyNet-Setup.exe`** from the [latest release](https://github.com/Muminur/SkyNet/releases/latest). It is the only file you need; during setup it downloads the optional Parakeet v3 speech model (about 670 MB). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
+2. Setup is not signed yet, so Windows SmartScreen may warn. In PowerShell, open the folder you saved it in and run `Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256`. Compare the hash with the line in `SHA256SUMS.txt` from the same release, and stop if it differs.
 3. For a clean reinstall, quit SkyNet from the system tray, then open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10). Select **SkyNet > Uninstall**. Leave **Remove my data too** unchecked to keep settings, history and API keys. Checking it permanently deletes those data.
 4. Double-click the verified `.exe`. Choose **Options** to skip on-device speech if desired, then **Install**. Setup installs for your Windows account without administrator rights or Python.
 5. Click **Launch SkyNet** or open **SkyNet** from Start. Look for its icon in the system tray near the clock. If the model download failed, open **Settings > Voice > Download** in SkyNet.
@@ -162,7 +158,7 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
 
 ### Build from source
 
-Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 and `wix extension add -g WixToolset.Bal.wixext/5.0.2`).
+Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 with `wix extension add -g WixToolset.Bal.wixext/5.0.2` and `wix extension add -g WixToolset.Util.wixext/5.0.2`).
 
 The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`) and a MinGW-w64 GCC, when you do not need on-device speech. Use the same command with `cargo +stable-x86_64-pc-windows-gnu build --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain`. This was verified on Windows 11.
 
@@ -170,7 +166,7 @@ The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`
 git clone https://github.com/Muminur/SkyNet; cd SkyNet
 cargo build --release --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain   # then run clients\target\release\skynet.exe
 powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Speech                      # optional: the MSI with on-device speech
-powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe and SkyNet-Setup-Offline.exe
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe, and SkyNet-Setup-Offline.exe with the model inside (-OnlineOnly leaves it out)
 ```
 
 `skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
