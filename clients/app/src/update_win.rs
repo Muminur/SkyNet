@@ -302,8 +302,15 @@ enum Done {
     Downloaded(Result<Ready, String>),
 }
 
-/// Remove a former download's files from the updates folder.
+/// Remove a former download's files and folders from the updates folder.
 fn clean(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // (A link is not a folder here. A setup still running keeps its own
+        // folder until the next start.)
+        if e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_str().is_some_and(update::is_download_folder) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
     let names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -458,6 +465,38 @@ mod tests {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
         assert!(Cng.sha256(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The hold on the proved setup does not keep Windows from starting it,
+    /// and what a download left is gone at a later start.
+    #[test]
+    fn a_held_setup_starts_and_is_cleaned_up_later() {
+        let dir = std::env::temp_dir().join(format!("skynet-update-run-{}", std::process::id()));
+        let own = dir.join("download-1-2");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(dir.join("mine")).unwrap();
+        // A small program of Windows stands in for the setup: it ends at once.
+        let path = own.join(update::SETUP_NAME);
+        std::fs::copy(r"C:\Windows\System32\where.exe", &path).unwrap();
+        let asset = update::Asset {
+            platform: update::PLATFORM.into(),
+            name: update::SETUP_NAME.into(),
+            sha256: update::hex(&Cng.sha256(&path).unwrap()),
+            size: 1,
+            team_id: None,
+            publisher: None,
+        };
+        let no = String::new;
+        let offer =
+            update::Offer { current: no(), version: no(), tag: no(), published: no(), release_url: no(), asset };
+        update::install(&Spawn, &Cng, &Ready { offer, path }, false).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while own.exists() && Instant::now() < end {
+            clean(&dir); // works once it has ended
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!own.exists() && dir.join("mine").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
