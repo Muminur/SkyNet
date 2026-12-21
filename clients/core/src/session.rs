@@ -130,6 +130,8 @@ pub struct Client<T: Transport> {
     stopped: bool,
     /// The app's Stop, raised before its `cancel` arrives.
     stop: StopFlag,
+    /// What the user did while a confirmation waited, for the next `poll_user`.
+    kept: Vec<UserEvent>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -185,6 +187,7 @@ impl<T: Transport> Client<T> {
             typed: None,
             stopped: false,
             stop: StopFlag::default(),
+            kept: Vec::new(),
             monitor: None,
             confirmer: None,
             confirm_reasons: VecDeque::new(),
@@ -661,9 +664,9 @@ impl<T: Transport> Client<T> {
             }
             kill.stopped() || stop.raised()
         });
-        // What the user did while the question waited, to the session.
-        for e in seen {
-            self.on_user_event(e)?;
+        self.kept.extend(seen);
+        if kill.stopped() {
+            self.poll_user()?;
         }
         Ok(approved && !self.stopped && !self.stop.raised())
     }
@@ -1032,10 +1035,10 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
-        let events = match self.monitor.as_mut() {
-            Some(m) => m(),
-            None => return Ok(Decision::Ignore),
-        };
+        let mut events = std::mem::take(&mut self.kept);
+        if let Some(m) = self.monitor.as_mut() {
+            events.extend(m());
+        }
         let mut strongest = Decision::Ignore;
         for e in events {
             match self.on_user_event(e)? {
