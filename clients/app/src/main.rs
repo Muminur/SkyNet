@@ -2905,6 +2905,11 @@ mod app {
                 });
             }
         }
+        // An installer that replaces the files, or a sign-out: quit cleanly
+        // (without this window the app still runs, so a failure is no reason to stop).
+        let _closing = skynet_app::endsession::watch(|| {
+            let _ = slint::quit_event_loop();
+        });
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
