@@ -62,6 +62,9 @@ pub struct Config {
     pub max_turns: u32,
     /// 0: the default (`seconds`).
     pub max_seconds: f64,
+    /// The most one reply may hold. A ceiling, not a target: what a model
+    /// thinks before it answers counts too, and at 600 the newer ones could
+    /// use it all up and answer nothing.
     pub max_tokens: u32,
     pub frames_per_turn: usize,
     pub app_response_timeout_s: f64,
@@ -148,7 +151,7 @@ impl Default for Config {
             ring_size: 8,
             max_turns: 0,
             max_seconds: 0.0,
-            max_tokens: 600,
+            max_tokens: 4000,
             frames_per_turn: 1,
             app_response_timeout_s: 1.5,
             coordinate_space: "auto".into(),

@@ -205,6 +205,8 @@ pub struct OpenAIResponses {
     name: String,
     key: Option<String>,
     base_url: String,
+    /// The model refused a reasoning effort: ask without one from now on.
+    plain: bool,
 }
 
 fn event_reason(event: &Value) -> String {
@@ -299,7 +301,7 @@ impl Provider for OpenAIResponses {
     }
 
     fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "input": responses_inputs(&req.messages, &req.images),
             "stream": true,
@@ -309,13 +311,18 @@ impl Provider for OpenAIResponses {
         let key = self.key.clone().ok_or("no OpenAI API key (set OPENAI_API_KEY)")?;
         let url = format!("{}/responses", self.base_url);
         let host = parse_url(&self.base_url).map(|u| u.host).unwrap_or_default();
-        let resp = http::post_json(
-            &url,
-            &[("Authorization", format!("Bearer {key}")), ("Content-Type", "application/json".into())],
-            &body.to_string(),
-            req.timeout,
-        )
-        .map_err(perr)?;
+        let headers = [("Authorization", format!("Bearer {key}")), ("Content-Type", "application/json".into())];
+        // The models that reason first: as little as they all take.
+        let reasons = !self.plain && ["gpt-5", "gpt-6", "o3", "o4"].iter().any(|m| self.model.starts_with(m));
+        if reasons {
+            body["reasoning"] = json!({"effort": "low"});
+        }
+        let mut resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
+        if reasons && resp.status == 400 {
+            body.as_object_mut().map(|b| b.remove("reasoning"));
+            resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
+            self.plain = resp.is_success();
+        }
         if !resp.is_success() {
             let status = resp.status;
             let reason = safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), 200);
@@ -692,6 +699,38 @@ pub struct Anthropic {
     name: String,
     key: Option<String>,
     base_url: String,
+    /// The model refused `quick`: ask plainly from now on.
+    plain: bool,
+}
+
+/// Whether a Claude model takes `output_config.effort` (platform.claude.com/docs,
+/// "Effort", read 2026-12-21): Opus from 4.5, Sonnet from 4.6, Haiku from 5,
+/// every Fable and Mythos.
+pub fn claude_takes_effort(model: &str) -> bool {
+    let mut parts = model.trim_start_matches("claude-").split('-');
+    let family = parts.next().unwrap_or_default();
+    // A date (claude-opus-4-20250514) is no minor version.
+    let mut number = || parts.next().and_then(|p| p.parse::<u32>().ok()).filter(|n| *n < 100).unwrap_or(0);
+    let version = (number(), number());
+    model.starts_with("claude-")
+        && match family {
+            "opus" => version >= (4, 5),
+            "sonnet" => version >= (4, 6),
+            "haiku" => version >= (5, 0),
+            "fable" | "mythos" => true,
+            _ => false,
+        }
+}
+
+/// `payload` for a control loop: the newer models think before every answer
+/// unless told how much, at medium or high effort; low is the quickest. The
+/// system prompt, the same every turn, is cached.
+fn quick(mut payload: Value) -> Value {
+    payload["output_config"] = json!({"effort": "low"});
+    if let Some(system) = payload["system"].as_str().map(str::to_string) {
+        payload["system"] = json!([{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]);
+    }
+    payload
 }
 
 struct AnthropicStream {
@@ -764,7 +803,17 @@ impl Provider for Anthropic {
             ("content-type", "application/json".to_string()),
         ];
         let payload = anthropic_payload(&self.model, &req.messages, &req.images, req.max_tokens);
-        let sse = http::sse_json(&format!("{}/messages", self.base_url), &headers, &payload, req.timeout).map_err(perr)?;
+        let url = format!("{}/messages", self.base_url);
+        if !self.plain && claude_takes_effort(&self.model) {
+            match http::sse_json(&url, &headers, &quick(payload.clone()), req.timeout) {
+                Ok(sse) => return Ok(plain(AnthropicStream { sse, done: false })),
+                Err(e) if e.starts_with("HTTP 400 from ") => {}
+                Err(e) => return Err(perr(e)),
+            }
+        }
+        let sse = http::sse_json(&url, &headers, &payload, req.timeout).map_err(perr)?;
+        // Plain worked where quick did not (or was not tried).
+        self.plain = true;
         Ok(plain(AnthropicStream { sse, done: false }))
     }
 }
@@ -944,6 +993,7 @@ impl OpenAIResponses {
             name: format!("openai:{model}"),
             key,
             base_url: base_url.trim_end_matches('/').into(),
+            plain: false,
         }
     }
 }
@@ -979,6 +1029,7 @@ impl Anthropic {
             name: format!("anthropic:{model}"),
             key,
             base_url: base_url.trim_end_matches('/').into(),
+            plain: false,
         }
     }
 }
@@ -1049,12 +1100,14 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 let u = cfg.base_url("openai")?;
                 if u.is_empty() { "https://api.openai.com/v1".into() } else { u }
             },
+            plain: false,
         }),
         "anthropic" | "claude" => Box::new(Anthropic {
             name: format!("anthropic:{model}"),
             model,
             key: cfg.api_key("anthropic"),
             base_url: cfg.base_url("anthropic")?,
+            plain: false,
         }),
         "gemini" | "google" => {
             let model = model.strip_prefix("models/").unwrap_or(&model).to_string();

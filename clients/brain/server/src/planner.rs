@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skynet_gate::Action;
 use skynet_gate::rules::{FOCUS_KEYS, MODIFIER_KEYS};
@@ -69,6 +69,10 @@ const MAX_RECOVERIES: u32 = 2;
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
 const DONE_THRESHOLD: f64 = 0.5;
 const EARLY_DONE_THRESHOLD: f64 = 0.8;
+/// After an action the next turn is planned from a picture that has not
+/// changed for `QUIET`, waiting `QUIET_MOST` at most (a page that never rests).
+const QUIET: Duration = Duration::from_millis(400);
+const QUIET_MOST: Duration = Duration::from_millis(1000);
 
 const RECOVERY_HINTS: &[(&str, &str)] = &[
     (
@@ -360,6 +364,10 @@ pub struct Brain {
     still_streak: u32,
     wait_streak: u32,
     talk_streak: u32,
+    /// The step_done check on its way, with the decider it borrowed
+    /// (`start_early_done`), and what it said when that ends the task.
+    early: Option<std::sync::mpsc::Receiver<(Box<dyn Decider>, Option<f64>)>>,
+    early_done: Option<f64>,
     /// Turns in a row whose `done` was not accepted.
     done_streak: u32,
     talked: String,
@@ -550,6 +558,8 @@ impl Brain {
             wait_streak: 0,
             talk_streak: 0,
             done_streak: 0,
+            early: None,
+            early_done: None,
             talked: String::new(),
             prev_actions: vec![],
             turn_actions: vec![],
@@ -2063,7 +2073,12 @@ impl Brain {
                 first_chunk_t.get_or_insert(now);
                 text_parts.push_str(&chunk);
                 let start = *line_start.get_or_insert(now);
-                for p in parser.feed(&chunk) {
+                let lines = parser.feed(&chunk);
+                if !lines.is_empty() && self.early_done_says_so()? {
+                    stopped = true;
+                    break;
+                }
+                for p in lines {
                     self.line_marks = (Some(start), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
@@ -2077,7 +2092,8 @@ impl Brain {
             }
             if !stopped {
                 let now = self.s.now();
-                for p in parser.flush() {
+                let lines = if self.early_done_says_so()? { vec![] } else { parser.flush() };
+                for p in lines {
                     self.line_marks = (line_start.or(Some(now)), Some(now));
                     self.handle(p, &frame, &mut n, &mut done_queued)?;
                 }
@@ -2315,20 +2331,82 @@ impl Brain {
 
     /// The decider's step_done probability on the newest frame, or None.
     fn step_done(&mut self, expected: &str) -> Option<f64> {
-        let frame = self.s.lock().ring.newest().cloned()?;
-        let text = format!("Task: {}\nExpected effect: {expected}{}", self.task, self.app_state(&frame));
-        let timeout = Some(Duration::from_secs_f64(self.s.cfg.risk_timeout_s.max(10.0)));
-        let answers = self.decider.decide(&[step_done_question()], &text, &[image(&frame)], timeout).ok()?;
-        answers.iter().find(|a| a.name == "step_done")?.probability
+        let (text, frame) = self.step_done_ask(expected)?;
+        let timeout = self.step_done_timeout();
+        step_done_of(&mut *self.decider, &text, &frame, timeout)
     }
 
-    /// `_early_done`: step_done about the whole task, 0 when the opened app
-    /// is not in front.
-    fn early_done(&mut self) -> Option<f64> {
+    fn step_done_ask(&self, expected: &str) -> Option<(String, Frame)> {
+        let frame = self.s.lock().ring.newest().cloned()?;
+        Some((format!("Task: {}\nExpected effect: {expected}{}", self.task, self.app_state(&frame)), frame))
+    }
+
+    fn step_done_timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.s.cfg.risk_timeout_s.max(10.0))
+    }
+
+    /// Ask step_done about the whole task (`_early_done`) while the next turn
+    /// is planned, not before it: with a decider over the network that is a
+    /// second or more of every step. Nothing the model writes runs before the
+    /// answer is in (`early_done_says_so`). Not asked when the opened app is
+    /// not in front.
+    fn start_early_done(&mut self) -> Result<(), Cancelled> {
         if self.app_check().is_some() {
-            return Some(0.0);
+            return Ok(());
         }
-        self.step_done("everything the task asks for is complete.")
+        let Some((text, frame)) = self.step_done_ask("everything the task asks for is complete.") else { return Ok(()) };
+        let timeout = self.step_done_timeout();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut decider = std::mem::replace(&mut self.decider, Box::new(crate::decider::LocalDecider));
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let _scope = crate::cancel::scope(cancel);
+            let p = step_done_of(&mut *decider, &text, &frame, timeout);
+            let _ = tx.send((decider, p));
+        });
+        self.early = Some(rx);
+        // The model plans from the newest picture: let the app finish drawing
+        // first (or a quick decider answer).
+        let (start, seen) = (Instant::now(), self.s.lock().ring.changes);
+        let (mut changes, mut quiet_since) = (seen, start);
+        while quiet_since.elapsed() < QUIET && start.elapsed() < QUIET_MOST {
+            if self.early_done_within(Duration::from_millis(20))? {
+                break;
+            }
+            let now = self.s.lock().ring.changes;
+            if now != changes {
+                (changes, quiet_since) = (now, Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the answer of `start_early_done` if it comes within `wait`.
+    fn early_done_within(&mut self, wait: Duration) -> Result<bool, Cancelled> {
+        use std::sync::mpsc::RecvTimeoutError;
+        self.check()?;
+        let Some(rx) = &self.early else { return Ok(true) };
+        match rx.recv_timeout(wait) {
+            Ok((decider, p)) => {
+                self.decider = decider;
+                self.early_done = p.filter(|p| *p >= EARLY_DONE_THRESHOLD);
+            }
+            Err(RecvTimeoutError::Timeout) => return Ok(false),
+            // It panicked, the decider with it: a new one.
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Ok(d) = crate::decider::get_decider(&self.s.cfg.decider, &self.s.cfg) {
+                    self.decider = d;
+                }
+            }
+        }
+        self.early = None;
+        Ok(true)
+    }
+
+    /// Wait for the answer: whether the task is done already.
+    fn early_done_says_so(&mut self) -> Result<bool, Cancelled> {
+        while !self.early_done_within(Duration::from_millis(50))? {}
+        Ok(self.early_done.is_some())
     }
 
     /// `_verify_done`: step_done about the claimed effect.
@@ -2371,14 +2449,12 @@ impl Brain {
                 self.feedback.push("The user interrupted; re-check the screen before acting.".into());
             }
             turn += 1;
+            let verified = |p: f64| format!("verified complete by step_done (p={p:.2}) without another planner turn");
             if self.turn_mutated && !self.refused_turn && !self.dry_run {
-                let p = self.early_done();
-                if p.is_some_and(|p| p >= EARLY_DONE_THRESHOLD) {
+                self.start_early_done()?;
+                if let Some(p) = self.early_done.take() {
                     result.status = "done".into();
-                    result.summary = format!(
-                        "verified complete by step_done (p={:.2}) without another planner turn",
-                        p.unwrap_or_default()
-                    );
+                    result.summary = verified(p);
                     turn -= 1;
                     break;
                 }
@@ -2393,7 +2469,19 @@ impl Brain {
             self.repeat_blocked.clear();
             let changes0 = self.s.lock().ring.changes;
             self.turn_commands = 0;
-            let n = match self.turn(turn) {
+            let planned = self.turn(turn);
+            if !matches!(planned, Err(TurnError::Cancelled)) {
+                // A reply without a command, or a failed one, did not wait for it.
+                self.early_done_says_so()?;
+            }
+            if let Some(p) = self.early_done.take() {
+                // Nothing of what the model planned meanwhile ran.
+                result.status = "done".into();
+                result.summary = verified(p);
+                turn -= 1;
+                break;
+            }
+            let n = match planned {
                 Ok((n, _)) => n,
                 Err(TurnError::Cancelled) => return Err(Cancelled),
                 Err(TurnError::Model(e)) => {
@@ -2861,6 +2949,12 @@ fn no_picture(platform: &str, instant: bool) -> &'static str {
              Open SkyNet and try again."
         }
     }
+}
+
+/// The step_done probability `decider` gives for `text` on `frame`, or None.
+fn step_done_of(decider: &mut dyn Decider, text: &str, frame: &Frame, timeout: Duration) -> Option<f64> {
+    let answers = decider.decide(&[step_done_question()], text, &[image(frame)], Some(timeout)).ok()?;
+    answers.iter().find(|a| a.name == "step_done")?.probability
 }
 
 /// This many turns in a row that change nothing on screen, only wait, have
@@ -3464,6 +3558,64 @@ mod tests {
             let r = b.run("show me a dry run").unwrap();
             assert_eq!(sent_lines(&rx), Vec::<String>::new(), "{mode}: nothing the Demo planned was sent");
             assert_eq!(r.status, "stopped", "{mode}: {r:?}");
+        }
+    }
+
+    struct SlowPlanner(&'static str);
+    impl crate::provider::Provider for SlowPlanner {
+        fn name(&self) -> &str {
+            "test:slow"
+        }
+        fn stream(&mut self, _: &Request) -> Result<crate::provider::Stream<'_>, String> {
+            std::thread::sleep(Duration::from_millis(1200));
+            Ok(Box::new(std::iter::once(Ok(self.0.to_string().into()))))
+        }
+    }
+
+    struct SlowDecider(f64);
+    impl Decider for SlowDecider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn decide(
+            &mut self,
+            _: &[crate::decider::Question],
+            _: &str,
+            _: &[crate::provider::Image],
+            _: Option<Duration>,
+        ) -> Result<Vec<crate::decider::Answer>, crate::decider::DecideError> {
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(vec![crate::decider::Answer {
+                name: "step_done".into(),
+                probability: Some(self.0),
+                choice: None,
+                probabilities: None,
+                score: None,
+                latency_ms: 1500.0,
+                backend: "slow".into(),
+                confidence: None,
+            }])
+        }
+    }
+
+    /// The check whether the task is done and the plan of the next step used
+    /// to take turns: 1.5 s and then 1.2 s here. They run together, and
+    /// nothing planned runs before the check has spoken.
+    #[test]
+    fn the_done_check_runs_while_the_next_step_is_planned() {
+        for (p, status) in [(0.95, "done"), (0.1, "max_turns")] {
+            let (s, rx) = client_in("background");
+            s.lock().ring.push(crate::frames::tests::frame(1, 0.0, b"one", true));
+            let words = if p > 0.5 { "click 10 10\n" } else { "I am only talking.\n" };
+            let mut b = Brain::new(s, Some(Box::new(SlowPlanner(words))), Box::new(SlowDecider(p)), Arc::default());
+            (b.turn_mutated, b.max_turns) = (true, 1);
+            let start = Instant::now();
+            let r = b.run("book it").unwrap();
+            let took = start.elapsed().as_millis();
+            assert_eq!(r.status, status, "{r:?}");
+            assert_eq!(sent_lines(&rx), Vec::<String>::new(), "nothing ran");
+            assert_eq!(b.decider.name(), "slow", "it has its decider back");
+            assert!(took < 2600, "{status}: {took} ms");
         }
     }
 }
