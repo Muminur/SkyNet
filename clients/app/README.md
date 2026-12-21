@@ -198,7 +198,10 @@ unplugged falls back to the Windows default. With speech to text off
 microphone: the popover says so and points to Settings > Voice
 (`voice::talk_blocked`). Speak replies (off by
 default) reads answers aloud with the voice Windows has (SAPI): no key,
-nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
+nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once. When the
+lock screen or a UAC prompt takes the keyboard while the keys are down, or
+after two minutes, the recording is dropped and nothing of it is sent
+(`hotkey::Hold`).
 
 | Part | File | What it does |
 |---|---|---|

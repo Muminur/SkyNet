@@ -89,6 +89,8 @@ pub enum Cmd {
     Audio(Vec<u8>),
     /// The push to talk ended.
     AudioEnd,
+    /// The push to talk was cut off: what was sent of it is no request.
+    Unsaid,
     /// Live mode on or off; `speak`: the model answers aloud.
     Live { on: bool, speak: bool },
     /// The planner context for `memory.set` ("" clears it): sent now when
@@ -422,6 +424,8 @@ pub fn run<T: Transport>(
     let mut failed: Option<(String, String)> = None;
     // Why the last periodic capture failed: told once, not 4 times a second.
     let mut unseen: Option<String> = None;
+    // The session whose brain still holds the audio of a talk that was cut off.
+    let mut unsaid: Option<String> = None;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -567,9 +571,14 @@ pub fn run<T: Transport>(
                 if let Some(c) = client.as_mut()
                     && !live.drops_audio()
                 {
+                    if unsaid.take().is_some_and(|s| c.session.as_ref() == Some(&s)) {
+                        // A new talk must not begin with the old one's words.
+                        let _ = c.cancel();
+                    }
                     let _ = c.send_audio(&pcm);
                 }
             }
+            Some(Cmd::Unsaid) => unsaid = client.as_ref().and_then(|c| c.session.clone()),
             Some(Cmd::AudioEnd) => match client.as_mut() {
                 None => notify(Event::Error(no_session(&missing, target.is_some() || prepared.is_some()))),
                 Some(c) => {
@@ -705,6 +714,11 @@ pub fn run<T: Transport>(
             }
         }
         let Some(c) = client.as_mut() else { continue };
+        // The brain forgets a recording on a stop. While a task runs that
+        // would end it too, so it waits for the task, or for the next talk.
+        if !busy && !live.on() && unsaid.take().is_some_and(|s| c.session.as_ref() == Some(&s)) {
+            let _ = c.cancel();
+        }
         // What a password entry taught holds for its own session only.
         secrets.follow(c.session.as_deref());
         // Live streams the microphone: never sit on its chunks for long.
@@ -2268,6 +2282,37 @@ mod tests {
         brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 90, &json!({"label": "Paused"}))).unwrap();
         assert!(told(&seen, &Event::Label("Paused".into())));
         assert_eq!(frames(&mut brain), 0, "after \"stop\" was said");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// A talk cut off by the lock screen: the brain forgets what it got of
+    /// it, without ending a task that runs.
+    #[test]
+    fn a_talk_that_was_cut_off_is_forgotten() {
+        let (tx, _seen, mut brain, session) = connected();
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::Unsaid).unwrap();
+        recv(&mut brain, "computer.input.nack");
+
+        tx.send(Cmd::Ask("open the settings".into())).unwrap();
+        recv(&mut brain, "input.text.append");
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::Unsaid).unwrap();
+        let stops = |brain: &mut MemTransport| {
+            let end = Instant::now() + Duration::from_millis(400);
+            let mut n = 0;
+            while Instant::now() < end {
+                if let Ok(Some(skynet_client_core::transport::Incoming::Text(t))) = brain.recv(Duration::from_millis(20)) {
+                    n += usize::from(serde_json::from_str::<Value>(&t).unwrap()["type"] == "computer.input.nack");
+                }
+            }
+            n
+        };
+        assert_eq!(stops(&mut brain), 0, "the task goes on");
+        // The next talk never starts with the old words.
+        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        assert_eq!(stops(&mut brain), 1);
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
     }

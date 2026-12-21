@@ -2461,6 +2461,18 @@ mod app {
                                 }
                             });
                         }
+                        skynet_app::hotkey::Talk::Cancel => {
+                            if let Some(p) = pw.upgrade() {
+                                p.set_talking(false);
+                            }
+                            let Some(l) = talking.borrow_mut().take() else { continue };
+                            if let Some(p) = pw.upgrade() {
+                                p.set_message(skynet_app::hotkey::CUT_OFF.into());
+                            }
+                            // As above: it waits for the microphone.
+                            let cmds = cmds.clone();
+                            std::thread::spawn(move || l.discard(&cmds));
+                        }
                     }
                 }
                 while let Ok(id) = tray_rx.try_recv() {
