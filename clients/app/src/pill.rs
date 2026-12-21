@@ -17,6 +17,11 @@ pub fn wait_s(requested: f64, limit: f64) -> f64 {
     asked.min(cap)
 }
 
+/// A question must have been on screen this long before Allow counts: a
+/// second click on the question before it, or one aimed at a question that
+/// just timed out, never says yes to one nobody has read. Cancel always counts.
+pub const ALLOW_AFTER: Duration = Duration::from_millis(500);
+
 /// What the UI shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
@@ -48,8 +53,8 @@ impl Pending {
 struct State {
     pending: Option<Pending>,
     next: u64,
-    /// The question the UI showed last (`Pill::drawn`).
-    drawn: Option<u64>,
+    /// The question the UI showed last, and since when (`Pill::drawn`).
+    drawn: Option<(u64, Instant)>,
     /// What the last "no" was said to (see `Pill::take_refusal`).
     refused: Option<String>,
     /// The pointer is over the pill (`Pill::hover`): the next question
@@ -153,27 +158,42 @@ impl Pill {
         })
     }
 
-    /// Cancel (no) or Allow (yes) for the pill `id`.
+    /// Cancel (no) or Allow (yes) for the pill `id`. The first answer
+    /// stands: an Allow never takes back a no (a Stop's, say).
     pub fn answer(&self, id: u64, approved: bool) {
         let mut st = self.lock();
-        if let Some(p) = st.pending.as_mut().filter(|p| p.id == id) {
+        if let Some(p) = st.pending.as_mut().filter(|p| p.id == id && p.answer.is_none()) {
             p.answer = Some(approved);
         }
         drop(st);
         self.st.1.notify_all();
     }
 
-    /// The UI shows question `id` now.
+    /// The UI shows question `id` now (told again and again while it does).
     pub fn drawn(&self, id: u64) {
-        self.lock().drawn = Some(id);
+        let mut st = self.lock();
+        if st.drawn.is_none_or(|(d, _)| d != id) {
+            st.drawn = Some((id, Instant::now()));
+        }
+    }
+
+    /// Whether this press on the pill counts: Cancel always; Allow only on
+    /// the question that waits now, once it has been shown for `ALLOW_AFTER`.
+    pub fn takes(&self, approved: bool) -> bool {
+        let st = self.lock();
+        let waits = st.pending.as_ref().filter(|p| p.answer.is_none()).map(|p| p.id);
+        !approved || st.drawn.is_some_and(|(id, since)| waits == Some(id) && since.elapsed() >= ALLOW_AFTER)
     }
 
     /// Cancel or Allow, pressed on the pill as it is on screen: the answer to
     /// the question shown there. One that came after it, not shown yet, is
-    /// not answered.
+    /// not answered, nor is one shown too short a time to read (`takes`).
     pub fn answer_drawn(&self, approved: bool) {
+        if !self.takes(approved) {
+            return;
+        }
         let drawn = self.lock().drawn;
-        if let Some(id) = drawn {
+        if let Some((id, _)) = drawn {
             self.answer(id, approved);
         }
     }
@@ -288,8 +308,50 @@ mod tests {
         assert_eq!(shown.summary, "Pay 900 euros");
         let third = ask("Send");
         pill.drawn(wait_shown(&pill).id);
+        std::thread::sleep(ALLOW_AFTER);
         pill.answer_drawn(true);
         assert!(third.join().unwrap());
+    }
+
+    /// The second click of a double click on Allow, or a click aimed at a
+    /// question that just timed out, lands on the next one as it appears.
+    #[test]
+    fn now_allow_counts_only_once_the_question_could_be_read() {
+        let pill = Pill::default();
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Pay 900 euros", 5.0, || {}));
+        let id = wait_shown(&pill).id;
+        pill.drawn(id);
+        assert!(!pill.takes(true) && pill.takes(false));
+        pill.answer_drawn(true);
+        assert!(pill.shown().is_some(), "still asked");
+        std::thread::sleep(ALLOW_AFTER);
+        pill.drawn(id); // drawn again and again: the time counts from the first
+        assert!(pill.takes(true));
+        pill.answer_drawn(true);
+        assert!(asked.join().unwrap());
+
+        // Cancel is a no at once.
+        let p = pill.clone();
+        let asked = std::thread::spawn(move || p.ask("Delete", 5.0, || {}));
+        pill.drawn(wait_shown(&pill).id);
+        pill.answer_drawn(false);
+        assert!(!asked.join().unwrap());
+        assert!(!pill.takes(true), "nothing is asked any more");
+    }
+
+    /// The first answer stands, whichever thread looks at it when.
+    #[test]
+    fn a_late_allow_never_takes_back_a_no() {
+        let pill = Pill::default();
+        // The session's thread is not waiting yet: both answers come first.
+        let p = pill.clone();
+        let both = move || {
+            let id = p.shown().unwrap().id;
+            p.answer(id, false);
+            p.answer(id, true);
+        };
+        assert!(!pill.ask("Pay", 5.0, both));
     }
 
     #[test]
