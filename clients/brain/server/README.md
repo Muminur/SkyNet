@@ -166,7 +166,10 @@ skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PAT
 A serving brain writes `~/.skynet/control-<port>.json` (a loopback port, a
 random token, the brain's process id and start time, its WebSocket port, and
 `app: true` when the SkyNet app started it) and answers one JSON line per
-request for the app session connected to it (`control.rs`). `skynet-brain
+request for the app session connected to it (`control.rs`). A brain that
+starts removes the files of brains that are gone: by process id and start
+time, or, for an older brain's file without them, when its port refuses the
+connection. `skynet-brain
 mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 `skynet_task_status`, `skynet_tasks`, `skynet_act`, `skynet_point`,
 `skynet_decide`, `skynet_stop` and `skynet_set_mode` with Python's semantics
