@@ -154,6 +154,22 @@ impl History {
         });
     }
 
+    /// No session runs these any more (the app or the brain quit mid-task, or
+    /// a new session took over): every unfinished task is stopped. It ended
+    /// before the task after it started, and by `now_ms`. True when any was.
+    pub fn stop_unfinished(&mut self, now_ms: u64) -> bool {
+        let (mut by, mut changed) = (now_ms, false);
+        for t in &mut self.tasks {
+            if !t.finished() {
+                t.state = "stopped".into();
+                t.ended_ms = Some(by.max(t.started_ms));
+                changed = true;
+            }
+            by = by.min(t.started_ms); // newest first
+        }
+        changed
+    }
+
     /// The active task of this session (never a stale one from history).
     fn active(&mut self, session: &str) -> Option<&mut TaskRecord> {
         let prefix = run_key(session, "");
@@ -515,6 +531,31 @@ mod tests {
         assert_eq!(h.tasks[0].title, "running");
         assert!(h.tasks.iter().all(|t| t.title != "quit mid-task"), "an earlier session's unfinished task ages out");
         assert_eq!(h.tasks.last().unwrap().title, format!("t{}", 30));
+    }
+
+    #[test]
+    fn a_task_nobody_runs_any_more_is_stopped_with_an_end() {
+        let mut h = History::default();
+        h.update(&up("s1", "1", "active", "cut off"), 1_000);
+        h.update(&up("s1", "2", "queued", "never ran"), 2_000);
+        h.update(&up("s2", "1", "done", "finished"), 5_000);
+        h.update(&up("s2", "2", "active", "the last one"), 6_000);
+        assert!(h.stop_unfinished(9_000));
+        let seen: Vec<_> = h.tasks.iter().map(|t| (t.title.as_str(), t.state.as_str(), t.ended_ms)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("the last one", "stopped", Some(9_000)),
+                ("finished", "done", Some(5_000)),
+                ("never ran", "stopped", Some(5_000)),
+                ("cut off", "stopped", Some(2_000)),
+            ]
+        );
+        assert!(!h.stop_unfinished(10_000), "once");
+        // A clock set back never ends a task before it started.
+        h.update(&up("s3", "1", "active", "later"), 20_000);
+        h.stop_unfinished(1);
+        assert_eq!(h.tasks[0].ended_ms, Some(20_000));
     }
 
     #[test]
