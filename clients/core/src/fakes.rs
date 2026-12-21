@@ -122,6 +122,8 @@ pub struct FakeInput {
     pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
     /// How often it was told an element action may have moved the focus (Input::focus_moved).
     pub focus_moved: Rc<RefCell<u32>>,
+    /// How often the session asked to let go again (Input::retry_release).
+    pub release_retries: Rc<RefCell<u32>>,
     confirmed: bool,
     typed: Option<usize>,
 }
@@ -138,6 +140,7 @@ impl Default for FakeInput {
             tells_focus_kind: Rc::default(),
             focus_asked: Rc::default(),
             focus_moved: Rc::default(),
+            release_retries: Rc::default(),
             confirmed: false,
             typed: None,
         }
@@ -250,6 +253,9 @@ impl Input for FakeInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
+    }
+    fn retry_release(&mut self) {
+        *self.release_retries.borrow_mut() += 1;
     }
 }
 
@@ -395,6 +401,7 @@ pub struct FakeHandles {
     pub tells_focus_kind: Rc<RefCell<bool>>,
     pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
     pub focus_moved: Rc<RefCell<u32>>,
+    pub release_retries: Rc<RefCell<u32>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub launcher: Rc<RefCell<LauncherState>>,
 }
@@ -430,6 +437,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tells_focus_kind: input.tells_focus_kind.clone(),
         focus_asked: input.focus_asked.clone(),
         focus_moved: input.focus_moved.clone(),
+        release_retries: input.release_retries.clone(),
         alive: probe.alive.clone(),
         launcher: launcher.state.clone(),
     };

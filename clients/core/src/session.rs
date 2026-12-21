@@ -1035,6 +1035,7 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
+        self.b.input.retry_release();
         let mut events = std::mem::take(&mut self.kept);
         if let Some(m) = self.monitor.as_mut() {
             events.extend(m());

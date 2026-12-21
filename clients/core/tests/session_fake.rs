@@ -1012,6 +1012,15 @@ fn the_runner_loop_sees_takeover_while_the_agent_holds_a_key() {
 }
 
 #[test]
+fn every_poll_lets_go_again_of_what_the_os_kept_down() {
+    let (mut c, _brain, h) = drive_session();
+    let before = *h.release_retries.borrow();
+    c.poll_user().unwrap();
+    c.poll_user().unwrap();
+    assert_eq!(*h.release_retries.borrow(), before + 2);
+}
+
+#[test]
 fn background_mode_never_takes_over_but_esc_twice_still_stops() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
