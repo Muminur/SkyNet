@@ -39,7 +39,7 @@ mod app {
     use skynet_app::secrets::{CredentialStore, KEYS, KeyStore};
     use skynet_app::session::{self, Cmd, ConnectError, Event, Parts, Target, TargetCheck};
     use skynet_client_core::privacy::TargetBinding;
-    use skynet_app::supervisor::{BrainConfig, ProcessSpawner, Supervisor, brain_exe};
+    use skynet_app::supervisor::{Again, BrainConfig, ProcessSpawner, Supervisor, brain_exe};
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
     use skynet_app::changes::{self, Changes, Why};
@@ -1683,8 +1683,16 @@ mod app {
         }
         let tray_only = args.iter().any(|a| a == "--tray");
         // One SkyNet at a time: a second start shows the first one's popover.
-        let Some(instance) = instance::only(instance::NAME, !tray_only, instance::PATIENCE)? else {
-            return Ok(());
+        let instance = match instance::only(instance::NAME, !tray_only, instance::PATIENCE)? {
+            instance::Start::First(i) => i,
+            instance::Start::Shown => return Ok(()),
+            instance::Start::NoAnswer => {
+                // (Started at sign-in: another one runs, which is all it wanted.)
+                if !tray_only {
+                    tell(instance::NO_ANSWER, false);
+                }
+                return Ok(());
+            }
         };
         let instance = Rc::new(instance);
         let settings_path = paths::settings_file();
@@ -2050,7 +2058,16 @@ mod app {
                     }
                     changes::Step::Setup => restart(s), // opens setup
                     changes::Step::Wait(note) => notes.push(note.clone()),
-                    changes::Step::Keep => {}
+                    changes::Step::Keep => {
+                        // Changed back: what the popover said of waiting is over.
+                        if let Some(p) = pw.upgrade() {
+                            let said = p.get_message();
+                            let left = lock(&changes).after_wait(&said);
+                            if left != said.as_str() {
+                                p.set_message(left.into());
+                            }
+                        }
+                    }
                 }
                 if !notes.is_empty()
                     && let Some(p) = pw.upgrade()
@@ -2158,8 +2175,7 @@ mod app {
                 }
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow().clone();
-                let offline = || lock(&changes).offline().then(|| changes::NOT_SENT.to_string());
-                let refused = bind_first(&s).or_else(offline);
+                let refused = bind_first(&s).or_else(|| lock(&changes).not_sent().map(str::to_owned));
                 let sent = refused.is_none();
                 if sent {
                     if s.mode == "drive" {
@@ -2437,6 +2453,7 @@ mod app {
                 // in Task Manager too.
                 w.set_at_login(login::enabled(&login::Registry).unwrap_or(s.launch_at_login));
                 w.set_show_hotkey(s.show_hotkey.clone().into());
+                w.set_mic_test_note("".into());
                 w.set_stt(s.stt.clone().into());
                 let (rows, i) = speech_model::stt_rows(&s.stt);
                 let rows: Vec<SharedString> = rows.into_iter().map(SharedString::from).collect();
@@ -2558,19 +2575,24 @@ mod app {
                 }
             });
         }
+        let mic_test: Rc<std::cell::RefCell<voice::MicTest>> = Rc::default();
         {
             // Settings > Voice's "Test microphone": the microphone picked
             // (not yet saved) for 5 s, its level shown as it comes; nothing
-            // is kept or sent. Push to talk or Live owns it while they listen.
+            // is kept or sent. Push to talk or Live owns it while they listen,
+            // and closing Settings ends it (the UI timer below watches both).
             let (sw, mic_rows) = (settings_win.as_weak(), mic_rows.clone());
-            let (talking, live_switch) = (talking.clone(), live_switch.clone());
+            let (talking, live_switch, mic_test) = (talking.clone(), live_switch.clone(), mic_test.clone());
             settings_win.on_test_mic(move || {
                 let Some(w) = sw.upgrade() else { return };
-                if talking.borrow().is_some() || lock(&live_switch).on() {
-                    let note = "The microphone is in use (push to talk or Live). Try again when it ends.";
-                    w.set_mic_test_note(note.into());
-                    return;
-                }
+                let in_use = talking.borrow().is_some() || lock(&live_switch).on();
+                let stop = match mic_test.borrow_mut().begin(in_use) {
+                    Ok(stop) => stop,
+                    Err(why) => {
+                        w.set_mic_test_note(why.into());
+                        return;
+                    }
+                };
                 let picked = mic_rows.borrow().get(w.get_mic_index().max(0) as usize).map(|(id, _)| id.clone());
                 let id = picked.unwrap_or_default();
                 w.set_mic_testing(true);
@@ -2589,19 +2611,12 @@ mod app {
                         Ok(m) => m,
                         Err(e) => return ended(format!("Microphone unavailable: {e}")),
                     };
-                    let (end, mut peak) = (std::time::Instant::now() + Duration::from_secs(5), 0f32);
-                    while std::time::Instant::now() < end {
-                        match mic.chunks.recv_timeout(Duration::from_millis(200)) {
-                            Ok(chunk) => {
-                                let l = voice::level(&chunk);
-                                peak = peak.max(l);
-                                let _ = weak.upgrade_in_event_loop(move |w| w.set_mic_level(l));
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(_) => return ended("The microphone went away (unplugged or turned off).".into()),
-                        }
-                    }
-                    ended(voice::mic_test_note(peak).into());
+                    let show = |l| {
+                        let _ = weak.upgrade_in_event_loop(move |w| w.set_mic_level(l));
+                    };
+                    let note = voice::mic_test(&mic.chunks, &stop, Duration::from_secs(5), show);
+                    drop(mic); // closed before the button works again
+                    ended(note.into());
                 });
                 if spawned.is_err() {
                     w.set_mic_testing(false);
@@ -2866,6 +2881,9 @@ mod app {
             let answer = |yes: bool| {
                 let (p, w) = (pill.clone(), pill_win.as_weak());
                 move || {
+                    if !p.takes(yes) {
+                        return; // Allow on a question that only just appeared
+                    }
                     skynet_windows::win::front::give_back();
                     if let Some(w) = w.upgrade() {
                         let _ = w.hide();
@@ -2952,6 +2970,7 @@ mod app {
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             let (bind_first, apply_waiting, changes) = (bind_first.clone(), apply_waiting.clone(), changes.clone());
             let instance = instance.clone();
+            let sw = settings_win.as_weak();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
                 skynet_windows::win::front::note();
                 if instance.asked()
@@ -2991,7 +3010,8 @@ mod app {
                             let s = settings.borrow().clone();
                             let blocked = s.mode_problem()
                                 .or_else(|| voice::talk_blocked(&s.stt).map(str::to_owned))
-                                .or_else(|| bind_first(&s));
+                                .or_else(|| bind_first(&s))
+                                .or_else(|| lock(&changes).not_sent().map(str::to_owned));
                             if let Some(why) = blocked {
                                 if let Some(p) = pw.upgrade() {
                                     say(&p, &why, dark_now(&s));
@@ -3018,6 +3038,10 @@ mod app {
                                 p.set_talking(false);
                             }
                             let Some(l) = talking.borrow_mut().take() else { continue };
+                            if settings.borrow().mode == "drive" {
+                                // As for a typed request: keys go to the person's window.
+                                skynet_windows::win::front::give_back();
+                            }
                             // Off the UI thread: the microphone takes a moment to close.
                             let (pw, changes, dark) = (pw.clone(), changes.clone(), dark_now(&settings.borrow()));
                             // (As running from here: it is on its way.)
@@ -3048,6 +3072,10 @@ mod app {
                         }
                     }
                 }
+                mic_test.borrow_mut().watch(
+                    sw.upgrade().is_some_and(|w| w.window().is_visible()),
+                    talking.borrow().is_some() || lock(&live_switch).on(),
+                );
                 while let Ok(id) = tray_rx.try_recv() {
                     let Some(p) = pw.upgrade() else { continue };
                     match id.as_str() {
@@ -3508,7 +3536,9 @@ mod app {
         }
         // The brain exiting by itself while SkyNet sits idle: say so and start
         // it again (at once the first time, later while it keeps dying). What
-        // is asked meanwhile queues behind that Prepare, so nothing is lost.
+        // is asked meanwhile stays in the ask field (`Changes::not_sent`), or
+        // queues behind that Prepare. The session tries again too and may be
+        // first; nothing is started before the disclosure is accepted.
         let brain_timer = slint::Timer::default();
         {
             let (pw, settings, sup, restart) = (popover.as_weak(), settings.clone(), sup.clone(), restart.clone());
@@ -3521,13 +3551,15 @@ mod app {
                         return;
                     }
                     let Ok(s) = settings.try_borrow().map(|s| s.clone()) else { return };
-                    restart_at.set(None);
-                    // The session tries again too and may have been first.
-                    if sup.try_lock().is_ok_and(|mut sup| sup.running()) {
-                        return;
+                    let running = sup.try_lock().ok().map(|mut sup| sup.running());
+                    let step = skynet_app::supervisor::again(!disclosure::needed(s.disclosure), running);
+                    if step != Again::Wait {
+                        restart_at.set(None);
                     }
-                    skynet_app::applog::line("brain: restarting");
-                    restart(s);
+                    if step == Again::Start {
+                        skynet_app::applog::line("brain: restarting");
+                        restart(s);
+                    }
                     return;
                 }
                 // A spawn in progress holds the lock: look again next tick.
@@ -3573,11 +3605,13 @@ mod app {
             let _ = slint::quit_event_loop();
         });
         slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+        // First: a SkyNet started from here on waits for this one to end,
+        // however long the rest takes.
+        instance.leave();
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
         speech.quit();
-        instance.leave(); // a SkyNet started from here on waits for this one to end
         // Let the session end before the process does: dropping its client
         // lets go of any key or button Drive still holds.
         pill.stop();

@@ -45,6 +45,9 @@ pub const WAITS_FIRST: &str =
 pub const NOT_SENT: &str =
     "SkyNet is not connected to its brain right now, so your request was not sent. Try again in a moment.";
 
+/// Asked while SkyNet's brain starts for the first time: it stays there too.
+pub const STARTING: &str = "SkyNet is still starting, so your request was not sent. Try again in a moment.";
+
 /// Try it while a task runs: it would end that task.
 pub const TRY_LATER: &str = "SkyNet is working on a task. Wait for it or press Stop, then try it.";
 
@@ -104,6 +107,8 @@ pub struct Changes {
     /// It has no connection (`offline`), or Background's app is not there.
     down: bool,
     offline: bool,
+    /// The brain has answered since SkyNet started.
+    met: bool,
     busy: bool,
     asked: Option<Instant>,
     /// When the last task ended.
@@ -164,7 +169,9 @@ impl Changes {
     /// picked since the last one: it is bound afresh (`Binding::forget`).
     pub fn started(&mut self, s: &Settings) -> bool {
         let picked = self.picked;
-        *self = Changes { running: Some(s.clone()), ..Changes::default() };
+        // (Offline until it is there again: a request is not lost meanwhile.)
+        let (offline, met) = (self.offline, self.met);
+        *self = Changes { running: Some(s.clone()), offline, met, ..Changes::default() };
         picked
     }
 
@@ -186,7 +193,13 @@ impl Changes {
 
     /// The session has no brain right now.
     pub fn offline(&self) -> bool {
-        self.offline
+        self.offline || !self.met
+    }
+
+    /// Why a request would be lost now, if so: no brain to take it, or its
+    /// very first start is still on its way (and may fail).
+    pub fn not_sent(&self) -> Option<&'static str> {
+        self.offline().then_some(if self.offline { NOT_SENT } else { STARTING })
     }
 
     /// Why nothing may be sent under `s` now, if so.
@@ -212,6 +225,7 @@ impl Changes {
 
     /// The session's events: is it there, and does it work on something?
     pub fn on_event(&mut self, e: &Event, now: Instant) {
+        self.met |= matches!(e, Event::Connected { .. } | Event::TargetMissing { .. });
         match e {
             Event::Connected { .. } => {
                 // (A request sent meanwhile waited for this: it runs now.)
@@ -445,8 +459,12 @@ mod tests {
     fn a_change_taken_back_before_it_applied_is_dropped() {
         let t = Instant::now();
         let mut c = working(&in_mode("dry-run"), t);
-        assert!(matches!(c.change(&in_mode("drive"), Why::Saved, false, t), Step::Wait(_)));
+        let step = c.change(&in_mode("drive"), Why::Saved, false, t);
+        let note = step.note().unwrap().to_string();
+        assert!(matches!(step, Step::Wait(_)));
         assert_eq!(c.change(&in_mode("dry-run"), Why::Saved, false, t), Step::Keep);
+        // Nothing waits any more, so the popover does not say so either.
+        assert_eq!(c.after_wait(&format!("Opened the file.\n{note}\n{WAITS_FIRST}")), "Opened the file.");
         c.on_event(&tasks("done"), t);
         assert_eq!(c.due(t + SETTLE, false), None);
         // A key saved meanwhile is not dropped with it: the brain has the old one.
@@ -548,6 +566,23 @@ mod tests {
         assert!(!c.working(t), "queued only: nothing runs");
     }
 
+    /// The very first start may take long, and may fail: a request sent into
+    /// it would be gone.
+    #[test]
+    fn nothing_is_sent_before_the_brain_first_answers() {
+        let (mut c, t) = (Changes::default(), Instant::now());
+        assert_eq!(c.not_sent(), Some(STARTING));
+        c.started(&in_mode("dry-run"));
+        assert_eq!(c.not_sent(), Some(STARTING));
+        c.on_event(&Event::Disconnected("no".into()), t);
+        assert_eq!(c.not_sent(), Some(NOT_SENT));
+        c.on_event(&Event::Connected { brain: "b".into() }, t);
+        assert_eq!(c.not_sent(), None);
+        // A new session on a brain that is there: requests queue behind it.
+        c.started(&in_mode("guide"));
+        assert_eq!(c.not_sent(), None);
+    }
+
     /// Without a connection, Save tries again even with nothing changed.
     #[test]
     fn a_session_that_is_down_is_started_again() {
@@ -557,8 +592,10 @@ mod tests {
         for (down, offline) in [(Event::Disconnected("lost".into()), true), (missing, false)] {
             let mut c = working(&s, t);
             c.on_event(&down, t);
-            assert_eq!(c.offline(), offline);
+            assert_eq!((c.offline(), c.not_sent()), (offline, offline.then_some(NOT_SENT)));
             assert_eq!(c.change(&s, Why::Saved, false, t), Step::Now { stopped: None });
+            c.started(&s);
+            assert_eq!(c.offline(), offline, "starting it again is not being there");
             c.on_event(&Event::Connected { brain: "b".into() }, t);
             assert!(!c.offline());
             assert_eq!(c.change(&s, Why::Saved, false, t), Step::Keep);

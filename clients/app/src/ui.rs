@@ -1758,6 +1758,9 @@ slint::slint! {
         // before may reach it.
         property <string> env: root.data.env;
         changed env => { root.start-over(); }
+        // Back in this section with a key pasted over a saved one: shown, not
+        // only saved with the rest.
+        init => { root.replacing = root.data.saved && root.value != ""; }
         changed saves => { root.start-over(); }
         function save-now() {
             if (root.value != "" && root.save(root.data.env, root.value)) {
@@ -2104,7 +2107,7 @@ slint::slint! {
                                         spacing: 6px;
                                         Field { text <=> root.show-hotkey; placeholder: "Ctrl+Alt+S"; }
                                         Hint {
-                                            text: "Shows SkyNet from anywhere, or hides it with Settings, History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
+                                            text: "Shows SkyNet from anywhere, or hides it with History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
                                         }
                                     }
                                 }

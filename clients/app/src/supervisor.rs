@@ -198,6 +198,27 @@ impl Watchdog {
     }
 }
 
+/// What the watchdog does once its wait is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// A start is in progress: look again.
+    Wait,
+    /// Nothing to do: it is up again (the session was first), or nothing may
+    /// run (`agreed`: the disclosure is accepted).
+    Leave,
+    Start,
+}
+
+/// `running`: a brain is up; None while the supervisor is starting one.
+pub fn again(agreed: bool, running: Option<bool>) -> Again {
+    match running {
+        _ if !agreed => Again::Leave,
+        None => Again::Wait,
+        Some(true) => Again::Leave,
+        Some(false) => Again::Start,
+    }
+}
+
 /// Start the real brain process.
 pub struct ProcessSpawner;
 
@@ -477,6 +498,16 @@ mod tests {
         assert_eq!(w.died(t + s(40)), s(30), "capped");
         assert_eq!(w.died(t + s(50)), s(30));
         assert_eq!(w.died(t + s(200)), Duration::ZERO, "up a while: at once again");
+    }
+
+    #[test]
+    fn the_watchdog_starts_nothing_twice_and_nothing_unagreed() {
+        assert_eq!(again(true, Some(false)), Again::Start);
+        assert_eq!(again(true, Some(true)), Again::Leave, "the session was first");
+        assert_eq!(again(true, None), Again::Wait, "the session is starting it");
+        for running in [None, Some(true), Some(false)] {
+            assert_eq!(again(false, running), Again::Leave, "nothing before the disclosure");
+        }
     }
 
     #[test]
