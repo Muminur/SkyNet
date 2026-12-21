@@ -1,8 +1,9 @@
 //! Windows.Graphics.Capture. Full screen (the default): one capture item for
 //! the chosen monitor. Private mode (opt-in): one item per top-level window of
 //! the bound app instance, composited on black; no window means no frame,
-//! and a failed window capture means no frame (never a fallback to the
-//! monitor). D3D11 staging readback, then JPEG through WIC.
+//! and a failed window capture means no frame, except for a window that
+//! closed meanwhile, which is left out (never a fallback to the monitor).
+//! D3D11 staging readback, then JPEG through WIC.
 //!
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
@@ -525,6 +526,11 @@ impl WinCapture {
     }
 }
 
+/// The window is still on screen, asked again after its capture failed.
+fn still_there(hwnd: isize) -> bool {
+    winlist::still_there(&probe::raw_windows(), hwnd)
+}
+
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
@@ -594,6 +600,9 @@ impl Capture for WinCapture {
             // The app the window belongs to (a Store app frame: the app, not the frame host).
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+                if !still_there(hwnd) {
+                    continue; // a menu or tooltip that closed since the list was read
+                }
                 return Err("capture: a window changed owner".into());
             }
             for k in keep {
@@ -610,7 +619,14 @@ impl Capture for WinCapture {
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+            let img = match self.window_image(hwnd) {
+                Ok(img) => img.clone(),
+                // It closed meanwhile (a menu, a tooltip): the frame shows what
+                // is left of the app. A window still there is never left out
+                // without a word, and nothing else is captured in its place.
+                Err(_) if !still_there(hwnd) => continue,
+                Err(e) => return Err(e),
+            };
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.

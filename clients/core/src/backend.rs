@@ -134,6 +134,10 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Try again to let go of what the OS would not let the last release put
+    /// up (Windows blocks input while a secure desktop, such as UAC, is up).
+    /// The session calls it on every poll; it does nothing when nothing is stuck.
+    fn retry_release(&mut self) {}
 }
 
 /// `open "name"`: what is on this computer, and opening it. The decisions

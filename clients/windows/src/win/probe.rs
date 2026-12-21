@@ -132,6 +132,17 @@ fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
         .collect()
 }
 
+/// The classes of the visible windows inside `h`, at any depth.
+pub fn child_classes(h: HWND) -> Vec<String> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the
+    // call; IsWindowVisible is a plain query.
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize));
+        children.into_iter().filter(|c| IsWindowVisible(*c).as_bool()).map(class_name).collect()
+    }
+}
+
 /// The app process a top-level window belongs to, and the window UI
 /// Automation starts from (a Store app's CoreWindow, else the window).
 pub fn owner_of(h: HWND) -> (u32, isize) {

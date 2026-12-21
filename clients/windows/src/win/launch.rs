@@ -269,7 +269,7 @@ impl Launcher for WinLauncher {
             if !foreground {
                 // Background: restored behind the user's windows, never activated.
                 if IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    super::show_behind(h);
                 }
                 return Ok(false);
             }

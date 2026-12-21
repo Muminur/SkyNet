@@ -31,11 +31,18 @@
 //! counts ([`focus_kind`]). The field's value is never read. Pure; the
 //! Windows calls are in `win::input`.
 //!
+//! A browser engine ([`web_class`], [`web_framework`]) builds the tree of its
+//! page late, only once it is asked: until then no password field is found in
+//! it, and the focus is the window, its pane or an empty document. Such an
+//! answer is [`Scan::Bare`] or [`Focus::Bare`]: asked again for up to
+//! [`WEB_WAIT`] ([`settled`]), then unknown. With the page there, a focus on
+//! the page itself (its document) is plain, as any element that is no
+//! password field.
+//!
 //! Limits: UI Automation knows only what an app reports. A window with no
 //! UI Automation provider for its content (a remote desktop or VM console,
-//! a terminal asking for a password, a custom-drawn or Java UI), or one
-//! that builds its tree late (a browser before its first accessibility
-//! request), can answer "no password field" for one that is there.
+//! a terminal asking for a password, a custom-drawn or Java UI) can answer
+//! "no password field" for one that is there.
 //!
 //! Which messages type: [`enters`]. Background posts WM_KEYDOWN, WM_KEYUP
 //! and WM_CHAR only (a modifier, so Alt, is refused there, and with it every
@@ -43,7 +50,10 @@
 //! whole by [`skynet_client_core::safety::enters_keys`] (any key going down,
 //! so `press ctrl+v`, the only way to paste, too).
 
+use std::time::Duration;
+
 use crate::background::{Msg, WM_CHAR, WM_KEYDOWN, WM_SYSCHAR, WM_SYSKEYDOWN};
+use crate::uia::control;
 use skynet_client_core::protocol::FocusKind;
 
 /// ES_PASSWORD: the edit control shows its text as dots.
@@ -66,6 +76,46 @@ pub fn classic(class: &str, style: u32) -> Option<bool> {
     edit_class(class).then_some(style & ES_PASSWORD != 0)
 }
 
+/// A window a browser engine draws in: Chromium (Chrome, Edge, Electron apps,
+/// WebView2) or Gecko (Firefox).
+pub fn web_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.starts_with("chrome_") || c.starts_with("mozilla")
+}
+
+/// An element a browser engine reports, by its FrameworkId.
+pub fn web_framework(framework: &str) -> bool {
+    ["chrome", "gecko"].iter().any(|f| framework.eq_ignore_ascii_case(f))
+}
+
+/// In a browser engine: the focused element, by its control type, does not
+/// tell where in the page the keys go. The window or its pane never does; the
+/// page's document does once it has something in it (`content`): then the
+/// page is there and nothing in it has the focus.
+pub fn bare_focus(control_type: i32, content: bool) -> bool {
+    match control_type {
+        control::WINDOW | control::PANE => true,
+        control::DOCUMENT => !content,
+        _ => false,
+    }
+}
+
+/// How long a browser that has not built its page's tree yet is asked again,
+/// and how often. The first question makes it build one.
+pub const WEB_WAIT: Duration = Duration::from_millis(1500);
+pub const WEB_POLL: Duration = Duration::from_millis(100);
+
+/// `ask` again while its answer is `bare` and `wait` (which waits a moment)
+/// says there is time left: the last answer.
+pub fn settled<T: Copy + PartialEq>(bare: T, mut ask: impl FnMut() -> T, mut wait: impl FnMut() -> bool) -> T {
+    loop {
+        let answer = ask();
+        if answer != bare || !wait() {
+            return answer;
+        }
+    }
+}
+
 fn kind_of(password: bool) -> FocusKind {
     if password { FocusKind::Password } else { FocusKind::Plain }
 }
@@ -76,6 +126,8 @@ fn kind_of(password: bool) -> FocusKind {
 pub enum Scan {
     Found,
     NoneFound,
+    /// None was found, but the browser's page is not in the tree (yet): not "none".
+    Bare,
     /// It could not be asked (an error or a timeout): not "none".
     Failed,
 }
@@ -89,6 +141,9 @@ pub enum Focus {
     Element { password: bool },
     /// UI Automation answered and none has it.
     Nothing,
+    /// A browser's window, pane or empty page has it ([`bare_focus`]): where
+    /// in the page the keys go is not known.
+    Bare,
     /// It could not be asked: UI Automation failed, an IsPassword could not
     /// be read, or the app did not answer in time. Not the same as
     /// [`Focus::Nothing`].
@@ -98,7 +153,8 @@ pub enum Focus {
 /// Background: what the control keys would reach is. A classic edit
 /// control by its style ([`classic`]); any other by `scan` (any password
 /// field in the window: none means Plain), and when there is one, by `focus`
-/// (the focused element). A [`Scan::Failed`], an unknown focus
+/// (the focused element). A [`Scan::Failed`], a page that is not there
+/// ([`Scan::Bare`], [`Focus::Bare`]), an unknown focus
 /// ([`Focus::Nothing`]) and a [`Focus::Failed`] are Unknown, never Plain
 /// (fail closed: the line is then asked for, never typed blind). Neither
 /// closure is asked for a classic edit control, and `focus` only when a
@@ -114,25 +170,25 @@ pub fn receiver_kind(
     }
     match scan() {
         Scan::NoneFound => FocusKind::Plain,
-        Scan::Failed => FocusKind::Unknown,
+        Scan::Failed | Scan::Bare => FocusKind::Unknown,
         Scan::Found => match focus() {
             Focus::Element { password } => kind_of(password),
-            Focus::Nothing | Focus::Failed => FocusKind::Unknown,
+            Focus::Nothing | Focus::Bare | Focus::Failed => FocusKind::Unknown,
         },
     }
 }
 
 /// Drive: the control keys would reach is where the system's focus is. A
 /// classic edit control by its style; any other by `focus`, whose
-/// [`Focus::Failed`] (and [`Focus::Nothing`], which cannot be told of the
-/// system's focus) is Unknown.
+/// [`Focus::Failed`] and [`Focus::Bare`] (and [`Focus::Nothing`], which
+/// cannot be told of the system's focus) are Unknown.
 pub fn focus_kind(class: &str, style: u32, focus: impl FnOnce() -> Focus) -> FocusKind {
     if let Some(password) = classic(class, style) {
         return kind_of(password);
     }
     match focus() {
         Focus::Element { password } => kind_of(password),
-        Focus::Nothing | Focus::Failed => FocusKind::Unknown,
+        Focus::Nothing | Focus::Bare | Focus::Failed => FocusKind::Unknown,
     }
 }
 
@@ -317,5 +373,59 @@ mod tests {
         assert!(enters(&Msg::Key { msg: WM_SYSKEYDOWN, vk: 0x41 }));
         assert!(enters(&Msg::Key { msg: WM_SYSCHAR, vk: 0x41 }));
         assert_eq!((WM_SYSKEYDOWN, WM_SYSCHAR), (0x0104, 0x0106));
+    }
+
+    #[test]
+    fn a_browser_page_that_is_not_there_yet_is_unknown_and_a_known_one_is_not_asked_about() {
+        for class in ["Chrome_RenderWidgetHostHWND", "Chrome_WidgetWin_1", "MozillaWindowClass", "chrome_widgetwin_0"] {
+            assert!(web_class(class), "{class}");
+        }
+        for class in ["Notepad", "HwndWrapper[App;;1]", "XChrome_", "ApplicationFrameWindow", ""] {
+            assert!(!web_class(class), "{class}");
+        }
+        assert!(web_framework("Chrome") && web_framework("Gecko"));
+        assert!(!web_framework("Win32") && !web_framework("WPF") && !web_framework(""));
+
+        // No tree: the window, its pane or an empty document has the focus.
+        for (control_type, content) in
+            [(control::WINDOW, false), (control::WINDOW, true), (control::PANE, true), (control::DOCUMENT, false)]
+        {
+            assert!(bare_focus(control_type, content), "{control_type} {content}");
+        }
+        // The page is there: its body, a field, a link, a button are known.
+        for control_type in [control::DOCUMENT, control::EDIT, control::HYPERLINK, control::BUTTON] {
+            assert!(!bare_focus(control_type, true), "{control_type}");
+        }
+        assert!(!bare_focus(control::EDIT, false), "an empty field is a known one");
+
+        let class = "Chrome_WidgetWin_1";
+        assert_eq!(focus_kind(class, 0, || Focus::Bare), Unknown);
+        assert_eq!(receiver_kind(class, 0, || Scan::Bare, never_focus), Unknown);
+        assert_eq!(receiver_kind(class, 0, || Scan::Found, || Focus::Bare), Unknown);
+    }
+
+    #[test]
+    fn a_browser_is_asked_again_until_its_page_is_there_or_the_time_is_up() {
+        let run = |answers: &[Focus], waits: usize| {
+            let (mut answers, mut left, mut asked) = (answers.iter().copied(), waits, 0);
+            let got = settled(
+                Focus::Bare,
+                || {
+                    asked += 1;
+                    answers.next().unwrap_or(Focus::Bare)
+                },
+                || {
+                    left = left.saturating_sub(1);
+                    left > 0
+                },
+            );
+            (got, asked)
+        };
+        let field = Focus::Element { password: true };
+        assert_eq!(run(&[field], 5), (field, 1), "known at once: no wait");
+        assert_eq!(run(&[Focus::Bare, Focus::Bare, field], 5), (field, 3), "the page's password field");
+        assert_eq!(run(&[Focus::Bare, Focus::Failed], 5), (Focus::Failed, 2));
+        assert_eq!(run(&[], 4), (Focus::Bare, 4), "never there: it ends");
+        assert!(WEB_WAIT > WEB_POLL && WEB_WAIT < Duration::from_secs(2), "a brief wait");
     }
 }

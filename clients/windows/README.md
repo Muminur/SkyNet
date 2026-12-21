@@ -43,12 +43,12 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Monitors | `EnumDisplayMonitors`, `GetMonitorInfoW` (`MONITORINFOEXW`), `GetDpiForMonitor` (effective DPI), `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (the monitor's name and device path) | `monitors.rs` (names, keys, ids that stay with each monitor, which streams a new layout closes), core `displays.rs` (the monitor under a point, the display rule) |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame; a stream that Windows closed, that fails or that nobody read for 5 s is opened again, and a graphics device that is gone (a GPU reset, a driver update) is replaced, so an old picture never stands for the screen | `frame.rs` (`stream_state`, crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
+| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame (a window that closed meanwhile, such as a menu, is left out); `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element. Typed keys are checked too, before they are posted, in Background and Drive (see Password fields and typed keys, below) | `uia.rs` (`reads_value`, `plan_act`), `secure.rs`, `win/input.rs` |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus` (not in Background: a focus, or a press on a text field, is refused there with `background_focus`); raw lines as messages posted to the target's own windows. A mouse point goes to the target's control under it: `WindowFromPoint` where the target is on top, else a search of the target's own windows, so clicks and scrolls work while another app covers it and never reach a window of another app. A point where another process draws inside the target (an embedded web view) is refused: use its numbered elements. Keys go to the focused control of the target window the last Background click landed in, else of its topmost window (the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then the clicked control). A minimized target is shown again without activating it and placed behind the other windows (`winlist::window_to_restore`; a trace of the foreground window during the restore, on the fixture, showed no change); the session stays with the instance it bound while that still runs, and binds the new one after it was closed and reopened. The pointer never moves. One known limit: typing by element number (`type #N`, which is `ValuePattern.SetValue`) can bring the target to the front. On a classic edit control it did in every real-desktop run of the fixture, so in Background a `type #N` may take the front from your window. Posted messages cannot carry modifier keys, so shortcuts with Ctrl, Alt, Shift or Win are refused and need drive mode; plain keys work. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause (one burst lost and repeated characters in Windows 11 Notepad, public #939), shorter for lines over 801 characters so all pauses of a line stay within 12 s (6 ms at the 2,000-character cap); before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; in full screen no key goes out while a window of SkyNet itself is in front, and nothing is pressed or scrolled on one; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`, `refuse_own_windows`) |
-| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
+| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of (a key as the key that went down, whatever the layout is now) on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; holding Esc down counts as one press; the session polls them between brain messages, before every command and while a confirmation waits (Esc twice answers it with No); a line posted in Background ends between two messages on Esc twice or the app's Stop; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
 **Password fields and typed keys** (`secure.rs`, `win/input.rs`). In
@@ -73,6 +73,14 @@ capability), so the brain asks the user first, with confirmations off too.
   in front usually has none, and then the focus is unknown. UI Automation
   failing or timing out is unknown too. Drive reads the system focus only.
   The field's value is never read.
+- A browser (window classes `Chrome_*` and `Mozilla*`, also inside another
+  app) builds its page's tree only once it is asked. While the page is not
+  in the tree, or the focus is the browser's window, its pane or an empty
+  document, SkyNet asks again for up to 1.5 s, and then the focus is unknown.
+  With the page there, its body is an ordinary place to press keys.
+- Drive looks again right after each check, before the keys go out: a key or
+  click of the user, a held modifier or another window in front since the
+  check began stops the line.
 - Unknown counts as a password field: the line is refused, and the brain asks
   the user, unless the user said yes. Each UI Automation search runs on a
   thread of its own with a 5 s deadline, and at most 3 run at once (more are
@@ -85,9 +93,10 @@ capability), so the brain asks the user first, with confirmations off too.
   milliseconds.
 - Typed text is checked again before each part after a Tab or line break
   (100 ms after it, and 8 s for the whole line plus 200 ms for each later
-  part, at most 20 s; the brain waits 30 s for a line's result. Past that it
-  is unknown). A refusal says how many characters went out before it. The
-  brain asks once and, on yes, sends only what was not typed yet.
+  part. Past that it is unknown). A refusal says how many characters went out
+  before it. The brain asks once and, on yes, sends only what was not typed
+  yet. The checks and the typing of one line share one limit of 20 s
+  (`keys::LINE_LIMIT`); the brain waits 30 s for a line's result.
 - Limit: the check and the key are two steps. After a click, a Tab or a line
   break, and after an action by element number through UI Automation (press,
   focus or fill), the check waits 100 ms for the focus to settle, which
@@ -95,11 +104,24 @@ capability), so the brain asks the user first, with confirmations off too.
   than that is not seen.
 - Limit: UI Automation knows only what an app reports. A window with no UI
   Automation provider for its content (a remote desktop or VM console, a
-  terminal asking for a password, a custom-drawn or Java UI), or one that
-  builds its tree late (a browser before its first accessibility request),
-  can answer "no password field" for one that is there. Only the fixture
-  was run against this, not real browsers, UWP or WPF apps
-  (`docs/windows-verification.md`).
+  terminal asking for a password, a custom-drawn or Java UI) can answer "no
+  password field" for one that is there. Only the fixture was run against
+  this, not real browsers, UWP or WPF apps (`docs/windows-verification.md`).
+
+**Where input is refused.** In Background a window that its app's own modal
+dialog disabled gets no click and no key: keys go to the topmost window that
+is enabled and is no tooltip, shadow or glow, and a point on a disabled
+window is refused. So is a click on a window's frame (title bar, border, menu
+bar, scroll bar), which a posted message does not reach: use the numbered
+elements. A Store app's frame belongs to another process and counts as the
+app in Drive. A key or button that Windows would not let go of (a `SendInput`
+blocked by an elevated window) stays held and is let go of on a later poll;
+until then Drive lines are refused.
+
+**An app that does not answer.** Reading an app's elements may take 8 s and an
+element action 5 s, each on a thread of its own, so a hung app never holds the
+session or Stop. An action that ran out of time says whether nothing was done
+or it may have taken effect.
 
 Esc twice stops the session in every mode, and in Background it also releases a mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,

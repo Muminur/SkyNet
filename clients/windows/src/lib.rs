@@ -27,6 +27,7 @@
 pub mod apps;
 pub mod away;
 pub mod background;
+pub mod bounded;
 pub mod frame;
 pub mod hooks;
 pub mod keys;

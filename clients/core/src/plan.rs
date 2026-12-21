@@ -97,12 +97,32 @@ impl fmt::Display for PlannedEvent {
 /// and let go of all of them on Esc twice, takeover, a failed post and exit.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
+    /// As the line that pressed them named them; compared by [`key_name`].
     keys: Vec<String>,
+    /// The OS key code each went down as (`went_down_as`), by [`key_name`]:
+    /// a punctuation key sits elsewhere on another keyboard layout.
+    codes: Vec<(String, u16)>,
     buttons: Vec<Button>,
     /// Where the last posted move went, and where the first held button went
     /// down (global points): a stop lets go there.
     pointer: Option<(f64, f64)>,
     pressed_at: Option<(f64, f64)>,
+}
+
+/// One name for a key that has several (`ctrl` is `control`, `esc` is
+/// `escape`), any case: what was held under one is let go of under another.
+pub fn key_name(key: &str) -> String {
+    let k = key.to_lowercase();
+    match k.as_str() {
+        "ctrl" => "control",
+        "alt" => "option",
+        "win" | "super" => "cmd",
+        "enter" => "return",
+        "esc" => "escape",
+        "backspace" => "delete",
+        _ => return k,
+    }
+    .into()
 }
 
 /// `hold mouse right` parses to the key `mouse_right`: that button.
@@ -127,8 +147,14 @@ impl Held {
     /// One event that went out (all of its OS records were accepted).
     pub fn apply(&mut self, e: &PlannedEvent) {
         match e {
-            PlannedEvent::KeyDown { key } if !self.keys.contains(key) => self.keys.push(key.clone()),
-            PlannedEvent::KeyUp { key } => self.keys.retain(|k| k != key),
+            PlannedEvent::KeyDown { key } if !self.keys.iter().any(|k| key_name(k) == key_name(key)) => {
+                self.keys.push(key.clone())
+            }
+            PlannedEvent::KeyUp { key } => {
+                let name = key_name(key);
+                self.keys.retain(|k| key_name(k) != name);
+                self.codes.retain(|(k, _)| *k != name);
+            }
             PlannedEvent::MouseMove { x, y } => self.pointer = Some((*x, *y)),
             PlannedEvent::MouseDown { button } if !self.buttons.contains(button) => {
                 if self.buttons.is_empty() {
@@ -144,6 +170,17 @@ impl Held {
             }
             _ => {}
         }
+    }
+    /// The OS key code a held key went down as, so it comes up as the same one.
+    pub fn went_down_as(&mut self, key: &str, code: u16) {
+        let name = key_name(key);
+        self.codes.retain(|(k, _)| *k != name);
+        self.codes.push((name, code));
+    }
+    /// The code `key` went down as, while it is held.
+    pub fn code(&self, key: &str) -> Option<u16> {
+        let name = key_name(key);
+        self.codes.iter().find(|(k, _)| *k == name).map(|(_, code)| *code)
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
@@ -183,6 +220,7 @@ impl Held {
     }
     pub fn clear(&mut self) {
         self.keys.clear();
+        self.codes.clear();
         self.buttons.clear();
         self.pressed_at = None;
     }
@@ -341,5 +379,38 @@ mod tests {
         assert_eq!(h.keys(), ["shift"]);
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
+    }
+
+    #[test]
+    fn a_key_held_under_one_name_is_let_go_of_under_another() {
+        let down = |k: &str| PlannedEvent::KeyDown { key: k.into() };
+        let up = |k: &str| PlannedEvent::KeyUp { key: k.into() };
+        for (held, released) in [
+            ("ctrl", "control"),
+            ("control", "Ctrl"),
+            ("alt", "option"),
+            ("win", "cmd"),
+            ("enter", "return"),
+            ("esc", "escape"),
+            ("backspace", "delete"),
+            ("A", "a"),
+        ] {
+            let mut h = Held::default();
+            h.apply(&down(held));
+            h.went_down_as(held, 7);
+            h.apply(&down(released));
+            assert_eq!(h.names(), [held], "one key, by the name it was held under");
+            assert_eq!(h.code(released), Some(7));
+            h.apply(&up(released));
+            assert!(h.is_empty(), "hold {held}, release {released}");
+            assert_eq!(h.code(held), None);
+        }
+        // Different keys stay apart.
+        let mut h = Held::default();
+        h.apply(&down("control"));
+        for other in ["rightcontrol", "shift", "forwarddelete"] {
+            h.apply(&up(other));
+        }
+        assert_eq!(h.names(), ["control"]);
     }
 }

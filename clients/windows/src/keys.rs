@@ -12,6 +12,8 @@
 //! foreground window. SkyNet uses it only in drive mode. Background mode
 //! acts through UI Automation patterns on the bound target instead.
 
+use std::time::Duration;
+
 use skynet_client_core::lines::Button;
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
@@ -184,6 +186,17 @@ pub const TYPE_GAP_MS: u64 = 15;
 /// measured in Notepad yet.
 pub const TYPE_BUDGET_MS: u64 = 12_000;
 
+/// The most one line may take in all, from its first check to its last key:
+/// the password check, the pauses and the checks again share it. The brain
+/// waits 30 s for a line's result, and part of that may go before the line
+/// starts (a read of the app's elements in progress, `win::ax`); a line that
+/// outlasts the wait would be planned, and typed, a second time.
+pub const LINE_LIMIT: Duration = Duration::from_secs(20);
+
+/// The refusal of the rest of a line at [`LINE_LIMIT`].
+pub const LINE_TOO_LONG: &str = "input: typing took too long and stopped part way; look at what was typed before \
+                                 typing the rest";
+
 /// The pause between the characters of a line of `chars` characters.
 pub fn type_gap_ms(chars: usize) -> u64 {
     if chars < 2 {
@@ -321,9 +334,29 @@ impl<'a> TypingWatch<'a> {
         }
     }
 
-    /// Ok while typing may go on. The window in front is taken at the first
-    /// check, after the line's first character, so a click earlier in the
-    /// same batch may still bring a window forward.
+    /// The line's keys were checked against the window `front` (it is the
+    /// bound app's, not SkyNet's own, its focus is no password field): from
+    /// the first check on, only that window may be in front.
+    pub fn from_window(mut self, front: isize) -> Self {
+        self.window = Some(front);
+        self
+    }
+
+    /// `slow` (the password check, which may take seconds), then [`Self::check`]
+    /// at once: what changed meanwhile (another window in front, a held
+    /// modifier, the user's own input) stops the line before its next key.
+    pub fn check_after(
+        &mut self,
+        held: &Held,
+        slow: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        slow()?;
+        self.check(held)
+    }
+
+    /// Ok while typing may go on. Without [`Self::from_window`] the window in
+    /// front is taken at the first check, after the line's first character,
+    /// so a click earlier in the same batch may still bring a window forward.
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
@@ -389,7 +422,7 @@ pub fn held_vks(held: &Held) -> Vec<u16> {
         .iter()
         .filter_map(|k| match virtual_key(k) {
             Ok(Vk::Code(vk)) => Some(vk),
-            _ => None,
+            _ => held.code(k),
         })
         .collect()
 }
@@ -478,7 +511,8 @@ pub fn refuse_own_windows(
 /// Windows accepted. `held` follows each event whose records all went out.
 /// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
 /// everything the agent holds, including a key left down in the middle of
-/// an event (a Unicode character), and returns an error. Typed text goes one
+/// an event (a Unicode character), and returns an error; what Windows does
+/// not let go either stays in `held` ([`let_go`]). Typed text goes one
 /// character per call (`pace_typing`, public #939). Each pause between typed
 /// characters goes through `pause`, which sleeps and then checks that typing
 /// may go on (`TypingWatch`); when it says no, everything held is let go and
@@ -517,7 +551,7 @@ pub fn drive_checked(
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
-        .map(|e| records_with(std::slice::from_ref(e), screen, layout))
+        .map(|e| event_records(e, held, screen, layout))
         .collect::<Result<_, _>>()?;
     let mut i = 0;
     while i < events.len() {
@@ -525,11 +559,7 @@ pub fn drive_checked(
             if !gaps[i] {
                 sleep(ms);
             } else if let Err(e) = pause(ms, held) {
-                let release = release_records(held, screen, layout);
-                held.clear();
-                if !release.is_empty() {
-                    send(&release);
-                }
+                let_go(held, Vec::new(), false, screen, layout, send);
                 return Err(e);
             }
             i += 1;
@@ -538,11 +568,7 @@ pub fn drive_checked(
         if let Some(typed) = marks[i]
             && let Err(e) = check(typed, held)
         {
-            let release = release_records(held, screen, layout);
-            held.clear();
-            if !release.is_empty() {
-                send(&release);
-            }
+            let_go(held, Vec::new(), false, screen, layout, send);
             return Err(e);
         }
         let end = (i..events.len())
@@ -560,6 +586,9 @@ pub fn drive_checked(
             let n = per_event[k].len();
             if left >= n {
                 held.apply(&events[k]);
+                if let (PlannedEvent::KeyDown { key }, [Record::Key { vk, .. }]) = (&events[k], &per_event[k][..]) {
+                    held.went_down_as(key, *vk);
+                }
                 left -= n;
             } else {
                 dangling = ups_for(&per_event[k][..left]);
@@ -567,36 +596,92 @@ pub fn drive_checked(
             }
         }
         if sent < batch.len() {
-            let mut release = dangling;
-            release.extend(release_records(held, screen, layout));
-            held.clear();
-            if !release.is_empty() {
-                send(&release);
-            }
-            return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
+            return Err(if let_go(held, dangling, false, screen, layout, send) {
+                "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into()
+            } else {
+                "input: SendInput was blocked part way (UIPI or a secure desktop); what is held is let go of as soon \
+                 as Windows allows it"
+                    .into()
+            });
         }
         i = end;
     }
     Ok(())
 }
 
+/// One event's records. A key the agent holds comes up as the key that went
+/// down: on another keyboard layout its name may sit on another key.
+fn event_records(
+    e: &PlannedEvent,
+    held: &Held,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+) -> Result<Vec<Record>, String> {
+    if let PlannedEvent::KeyUp { key } = e
+        && let Some(vk) = held.code(key)
+    {
+        let extended = if is_extended(key) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        return Ok(vec![Record::Key {
+            vk,
+            scan: 0,
+            flags: extended | KEYEVENTF_KEYUP,
+        }]);
+    }
+    records_with(std::slice::from_ref(e), screen, layout)
+}
+
 /// Records that let go of everything in `held`.
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    records_each(&held.release_events(), screen, layout)
-}
-
-/// Records a stop lets go with: a held button moves back to where it went
-/// down first (`Held::let_go_events`).
-pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    records_each(&held.let_go_events(), screen, layout)
-}
-
-fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    events
+    held.release_events()
         .iter()
-        .filter_map(|e| records_with(std::slice::from_ref(e), screen, layout).ok())
+        .filter_map(|e| event_records(e, held, screen, layout).ok())
         .flatten()
         .collect()
+}
+
+/// Lets go of everything in `held`, after `dangling` (the ups of an event
+/// that was cut in the middle). `back`, for a stop: a held button moves back
+/// to where it went down first (`Held::let_go_events`). Whether Windows took
+/// all of it: what it did not take is still down, so it stays in `held` (a
+/// Return or Tab of `dangling` too), for the next try.
+pub fn let_go(
+    held: &mut Held,
+    dangling: Vec<Record>,
+    back: bool,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+) -> bool {
+    let events = if back { held.let_go_events() } else { held.release_events() };
+    let mut batch = dangling;
+    let loose = batch.len();
+    // Each event with how many records of the batch it needs sent.
+    let mut steps = Vec::new();
+    for e in events {
+        batch.extend(event_records(&e, held, screen, layout).unwrap_or_default());
+        steps.push((batch.len(), e));
+    }
+    let sent = if batch.is_empty() {
+        0
+    } else {
+        send(&batch).min(batch.len())
+    };
+    if sent == batch.len() {
+        held.clear();
+        return true;
+    }
+    for (_, e) in steps.iter().filter(|(end, _)| *end <= sent) {
+        held.apply(e);
+    }
+    for r in &batch[sent.min(loose)..loose] {
+        let name = match r {
+            Record::Key { vk: VK_RETURN, .. } => "return",
+            Record::Key { vk: VK_TAB, .. } => "tab",
+            _ => continue, // a character's packet key: nothing stays down with it
+        };
+        held.apply(&PlannedEvent::KeyDown { key: name.into() });
+    }
+    false
 }
 
 /// Key-up and button-up records for what a cut-short prefix left down.
@@ -1534,5 +1619,99 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    /// The password check can take seconds: what changed during it stops the
+    /// line before its first key, not after it.
+    #[test]
+    fn what_changed_while_the_focus_was_checked_stops_the_line_before_its_first_key() {
+        use std::cell::Cell;
+        let (input, front, ctrl) = (Cell::new(0u64), Cell::new(1isize), Cell::new(false));
+        let user_input = || input.get();
+        let modifiers = |_: &Held| if ctrl.get() { Err("bad_command: release Ctrl".to_string()) } else { Ok(()) };
+        let front_now = || front.get();
+        let on_target = |_: isize| true; // full screen: any window but SkyNet's own
+        let held = Held::default();
+        let run = |change: &dyn Fn()| {
+            input.set(0);
+            front.set(1);
+            ctrl.set(false);
+            let mut watch =
+                TypingWatch::new(&user_input, &modifiers, &front_now, &on_target).from_window(front.get());
+            watch.check_after(&held, || {
+                change();
+                Ok(())
+            })
+        };
+        assert!(run(&|| ()).is_ok());
+        assert!(run(&|| front.set(2)).unwrap_err().starts_with("off_target_window"));
+        assert!(run(&|| input.set(1)).unwrap_err().starts_with("interrupted"));
+        assert!(run(&|| ctrl.set(true)).unwrap_err().contains("Ctrl"));
+        // The password refusal itself comes first, as it is.
+        let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &on_target).from_window(9);
+        assert_eq!(watch.check_after(&held, || Err("password".into())), Err("password".into()));
+    }
+
+    /// A secure desktop (UAC) takes no input at all: a held key that could
+    /// not be let go of is still down, so it is not forgotten.
+    #[test]
+    fn a_key_up_that_windows_blocks_stays_held_for_the_next_try() {
+        let mut held = Held::default();
+        let events = [
+            PlannedEvent::KeyDown { key: "control".into() },
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::KeyDown { key: "a".into() },
+        ];
+        let mut calls = 0;
+        // Ctrl and Shift went down, then nothing more, the release included.
+        let r = drive(&events, SCREEN, &no_layout, &mut held, &mut |_| { calls += 1; if calls == 1 { 2 } else { 0 } }, &mut |_| {}, &mut |_, _| Ok(()));
+        assert!(!r.unwrap_err().contains("released"), "nothing was released");
+        assert_eq!(held.names(), ["control", "shift"]);
+        // Part of it: Shift comes up, Ctrl is still down.
+        assert!(!let_go(&mut held, Vec::new(), true, SCREEN, &no_layout, &mut |_| 1));
+        assert_eq!(held.names(), ["control"]);
+        let mut sent = Vec::new();
+        assert!(let_go(&mut held, Vec::new(), true, SCREEN, &no_layout, &mut |b| {
+            sent.extend_from_slice(b);
+            b.len()
+        }));
+        assert_eq!(sent, [Record::Key { vk: 0xA2, scan: 0, flags: KEYEVENTF_KEYUP }]);
+        assert!(held.is_empty());
+        // A Return cut between down and up, and its up blocked too.
+        let mut first = true;
+        let enter = [PlannedEvent::Unicode { text: "\n".into() }];
+        let r = drive(&enter, SCREEN, &no_layout, &mut held, &mut |_| usize::from(std::mem::take(&mut first)), &mut |_| {}, &mut |_, _| Ok(()));
+        assert!(r.is_err());
+        assert_eq!(held.names(), ["return"]);
+    }
+
+    /// `hold [` on one layout, let go of on another: the same key comes up.
+    #[test]
+    fn a_held_punctuation_key_comes_up_as_the_key_that_went_down() {
+        let us = |c: char| (c == '[').then_some(0x00DBi16);
+        let other = |c: char| (c == '[').then_some(0x0037i16);
+        let up = Record::Key { vk: 0xDB, scan: 0, flags: KEYEVENTF_KEYUP };
+        let press = |held: &mut Held| {
+            let down = [PlannedEvent::KeyDown { key: "[".into() }];
+            drive(&down, SCREEN, &us, held, &mut |b| b.len(), &mut |_| {}, &mut |_, _| Ok(())).unwrap();
+        };
+        let mut held = Held::default();
+        press(&mut held);
+        assert_eq!(release_records(&held, SCREEN, &other), std::slice::from_ref(&up));
+        assert_eq!(release_records(&held, SCREEN, &no_layout), std::slice::from_ref(&up), "a layout without that key");
+        // The line `release [` too.
+        let mut sent = Vec::new();
+        let events = [PlannedEvent::KeyUp { key: "[".into() }];
+        drive(&events, SCREEN, &other, &mut held, &mut |b| { sent.extend_from_slice(b); b.len() }, &mut |_| {}, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(sent, [up]);
+        assert!(held.is_empty() && held.code("[").is_none());
+    }
+
+    #[test]
+    fn a_whole_line_ends_inside_the_brain_wait() {
+        // 30 s, less a read of the app's elements that was in progress (win::ax).
+        const { assert!(LINE_LIMIT.as_secs() + 8 < 30) };
+        assert!(Duration::from_millis(TYPE_BUDGET_MS) < LINE_LIMIT, "the longest line still fits");
+        assert_eq!(skynet_client_core::protocol::safe_key_error(LINE_TOO_LONG), LINE_TOO_LONG, "told as it is");
     }
 }
