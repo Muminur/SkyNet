@@ -95,13 +95,16 @@ No installer has been published yet. For now, SkyNet is built from source: see [
 - Background cannot press shortcuts with Ctrl, Alt, Shift or Win on Windows.
   SkyNet uses the app's menus, buttons and numbered elements instead, and tells
   you when a step needs Drive mode. Plain keys such as Enter, Tab, Backspace,
-  Escape and the arrows work.
+  Escape and the arrows work. Clicks by position do not reach a window's title
+  bar, menu bar or scroll bars, or a window waiting behind its own dialog, and
+  SkyNet says so instead of clicking.
 - Typing into a **password field** always asks first. Before SkyNet types or
   presses a key, it checks where the keys would go: a classic Windows text
   box says for itself whether it is a password field, and any other control
   (a browser, a WPF or Store app) is asked through UI Automation. If the focus
   is in a password field, or SkyNet cannot tell (the window holds a password
-  field and the focused element is unknown, or UI Automation fails or times
+  field and the focused element is unknown, a browser does not show its page
+  to UI Automation yet, or UI Automation fails or times
   out), it counts as a password field and asks you, even with confirmations
   turned off. Waiting out the countdown means no. When SkyNet cannot check the
   field, you approve text you cannot read, and only the hard deny rules have
