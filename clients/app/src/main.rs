@@ -936,6 +936,7 @@ mod app {
         sync_setting_keys(&settings, &shot_keys, &shot_status);
         settings.set_mic_names(model(&["System default", "Microphone (Realtek High Definition Audio)", "Headset (Jabra Evolve2 65)"]));
         settings.set_update_version(format!("SkyNet {}", skynet_app::update::CURRENT).into());
+        settings.set_show_hotkey(skynet_app::shortcut::DEFAULT.into());
         settings.set_update_checked("2 hours ago".into());
         settings.set_update_status("SkyNet is up to date.".into());
         settings.set_save_status("Saved. SkyNet reconnects with the new settings.".into());

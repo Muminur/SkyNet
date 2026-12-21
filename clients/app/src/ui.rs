@@ -2586,7 +2586,11 @@ slint::slint! {
                 }
                 if root.step == 0: Rectangle {
                     height: 150px;
-                    background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%);
+                    // At 125 % the renderer can leave out the row of pixels where
+                    // two stops meet: the stops' own colours lie behind it.
+                    background: Theme.hero-2;
+                    Rectangle { y: parent.height * 0.6; height: parent.height * 0.4; background: Theme.hero-3; }
+                    Rectangle { background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%); }
                     VerticalLayout {
                         alignment: center;
                         spacing: 10px;
