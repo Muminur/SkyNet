@@ -122,14 +122,60 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
+const WS_DISABLED: u32 = 0x0800_0000;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// The refusal of input to a window that waits for a dialog of its app: a
+/// modal dialog disables the windows behind it, and a posted message would
+/// reach them all the same, as no click or key of the person can.
+pub const BEHIND_DIALOG: &str = "input: post: that window takes no input now: a dialog of the app is open in front of \
+                                 it. Answer the dialog first";
+
+/// What a top-level window's class and styles (GWL_STYLE, GWL_EXSTYLE) say
+/// about keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTop {
+    /// It takes them.
+    Takes,
+    /// A tooltip, a shadow or a glow around another window
+    /// (WS_EX_TRANSPARENT), or a popup that is never active
+    /// (WS_EX_NOACTIVATE): keys go there only after a click in it.
+    Helper,
+    /// Disabled: a modal dialog of the app is open.
+    Disabled,
+}
+
+pub fn key_state(class: &str, style: u32, ex_style: u32) -> KeyTop {
+    if style & WS_DISABLED != 0 {
+        KeyTop::Disabled
+    } else if ex_style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 || class.eq_ignore_ascii_case("tooltips_class32") {
+        KeyTop::Helper
+    } else {
+        KeyTop::Takes
+    }
+}
+
 /// The target's top-level window that background keys go to: the one the
-/// last background click landed in while it is still on screen, else the
-/// topmost (the one painted last, so the one the frame shows on top).
-/// `order` is [`paint_order`]; `clicked` is the clicked window's top-level.
-pub fn key_top(order: &[(isize, [f64; 4])], clicked: Option<isize>) -> Option<isize> {
-    clicked
-        .filter(|c| order.iter().any(|(h, _)| h == c))
-        .or_else(|| order.last().map(|(h, _)| *h))
+/// last background click landed in while it is still on screen and enabled,
+/// else the topmost one that takes keys (`state`, [`key_state`]; `order` is
+/// painted last to first, so the frame shows it on top). Neither a window
+/// disabled by its own modal dialog nor a tooltip is one; without any, the
+/// refusal. `order` is [`paint_order`]; `clicked` is the clicked window's
+/// top-level.
+pub fn key_top(
+    order: &[(isize, [f64; 4])],
+    clicked: Option<isize>,
+    state: &dyn Fn(isize) -> KeyTop,
+) -> Result<isize, &'static str> {
+    let clicked = clicked.filter(|c| order.iter().any(|(h, _)| h == c) && state(*c) != KeyTop::Disabled);
+    let topmost = || order.iter().rev().map(|(h, _)| *h).find(|h| state(*h) == KeyTop::Takes);
+    clicked.or_else(topmost).ok_or_else(|| {
+        if order.iter().any(|(h, _)| state(*h) == KeyTop::Disabled) {
+            BEHIND_DIALOG
+        } else {
+            "off_target_window"
+        }
+    })
 }
 
 /// The control that takes background keys inside the top-level window `top`.
@@ -185,6 +231,36 @@ pub fn target_window_at(
         })
         .find(|(h, _)| !click_through(*h))
         .map(|(h, _)| *h)
+}
+
+/// [`target_window_at`] for a click, checked: [`BEHIND_DIALOG`] when the
+/// topmost of the target's windows there is disabled.
+pub fn clickable_at(
+    windows: &[(isize, WindowInfo)],
+    binding: TargetBinding,
+    point: (f64, f64),
+    click_through: &dyn Fn(isize) -> bool,
+    enabled: &dyn Fn(isize) -> bool,
+) -> Result<Option<isize>, &'static str> {
+    match target_window_at(windows, binding, point, click_through) {
+        Some(h) if !enabled(h) => Err(BEHIND_DIALOG),
+        found => Ok(found),
+    }
+}
+
+/// The app a window belongs to when it sits in a Store app's frame, whose
+/// own process (`frame_pid`) draws the frame for every Store app: `app`, the
+/// frame's [`owner`], when the window (`pid`) is the app's or the frame's
+/// own. Any other window belongs to its own process.
+pub fn app_pid(pid: u32, frame_pid: u32, app: u32) -> u32 {
+    if pid == frame_pid { app } else { pid }
+}
+
+/// Whether window `hwnd` is still one of the windows on screen: a capture
+/// that failed because its window closed is skipped, any other fails the
+/// whole frame. An empty list is one that could not be read: it says nothing.
+pub fn still_there(raws: &[RawWindow], hwnd: isize) -> bool {
+    raws.is_empty() || raws.iter().any(|w| w.hwnd == hwnd && w.on_screen())
 }
 
 const WS_EX_TRANSPARENT: u32 = 0x20;
@@ -577,10 +653,69 @@ mod tests {
     #[test]
     fn keys_follow_the_window_of_the_last_click_else_the_topmost() {
         let order = vec![(4, [0.0, 0.0, 10.0, 10.0]), (1, [20.0, 0.0, 10.0, 10.0])];
-        assert_eq!(key_top(&order, None), Some(1), "the topmost (painted last)");
-        assert_eq!(key_top(&order, Some(4)), Some(4), "the window the last click landed in");
-        assert_eq!(key_top(&order, Some(9)), Some(1), "that window is gone or minimized");
-        assert_eq!(key_top(&[], Some(4)), None);
+        let takes = |_: isize| KeyTop::Takes;
+        assert_eq!(key_top(&order, None, &takes), Ok(1), "the topmost (painted last)");
+        assert_eq!(key_top(&order, Some(4), &takes), Ok(4), "the window the last click landed in");
+        assert_eq!(key_top(&order, Some(9), &takes), Ok(1), "that window is gone or minimized");
+        assert_eq!(key_top(&[], Some(4), &takes), Err("off_target_window"));
+    }
+
+    #[test]
+    fn keys_never_go_behind_a_modal_dialog_or_to_a_tooltip() {
+        const DISABLED: u32 = 0x0800_0000;
+        assert_eq!(key_state("Notepad", 0x14CF_0000, 0x100), KeyTop::Takes);
+        assert_eq!(key_state("Notepad", 0x14CF_0000 | DISABLED, 0x100), KeyTop::Disabled);
+        assert_eq!(key_state("SysShadow", 0x9400_0000, 0x0008_0020), KeyTop::Helper, "WS_EX_TRANSPARENT");
+        assert_eq!(key_state("Glow", 0x9400_0000, 0x0800_0080), KeyTop::Helper, "WS_EX_NOACTIVATE");
+        assert_eq!(key_state("tooltips_class32", 0x9400_0000, 0x88), KeyTop::Helper);
+
+        // Bottom first: the main window, its dialog, the dialog's tooltip.
+        let at = [0.0, 0.0, 10.0, 10.0];
+        let order = vec![(1, at), (2, at), (3, at)];
+        let state = |h: isize| match h {
+            1 => KeyTop::Disabled,
+            2 => KeyTop::Takes,
+            _ => KeyTop::Helper,
+        };
+        assert_eq!(key_top(&order, None, &state), Ok(2), "the dialog");
+        assert_eq!(key_top(&order, Some(1), &state), Ok(2), "the main window was clicked before the dialog came");
+        assert_eq!(key_top(&order, Some(3), &state), Ok(3), "a popup that was clicked");
+        assert_eq!(key_top(&order[..1], Some(1), &state), Err(BEHIND_DIALOG), "the dialog is another process's");
+        assert_eq!(key_top(&order[2..], None, &state), Err("off_target_window"));
+        assert!(BEHIND_DIALOG.starts_with("input: post:"), "the brain looks at the screen again");
+    }
+
+    #[test]
+    fn a_click_behind_a_modal_dialog_is_refused() {
+        let me = TargetBinding { pid: 10, start_time: 1 };
+        let w = |rect| WindowInfo { owner: me, rect, on_screen: true };
+        // Topmost first: the dialog over its disabled main window.
+        let list = vec![(2, w([100.0, 100.0, 50.0, 50.0])), (1, w([0.0, 0.0, 400.0, 300.0]))];
+        let at = |p| clickable_at(&list, me, p, &|_| false, &|h| h != 1);
+        assert_eq!(at((110.0, 110.0)), Ok(Some(2)), "the dialog");
+        assert_eq!(at((10.0, 10.0)), Err(BEHIND_DIALOG));
+        assert_eq!(at((900.0, 10.0)), Ok(None), "off the target");
+    }
+
+    #[test]
+    fn a_store_app_frame_and_its_title_bar_are_the_apps_own() {
+        // The frame host is process 500, Calculator 42.
+        assert_eq!(app_pid(500, 500, 42), 42, "the frame, its title bar");
+        assert_eq!(app_pid(42, 500, 42), 42, "the app's own window inside it");
+        assert_eq!(app_pid(7, 500, 42), 7, "another process inside it is still another");
+        assert_eq!(app_pid(7, 7, 7), 7, "an ordinary window");
+        assert_eq!(app_pid(8, 7, 7), 8, "web content another process draws in one");
+    }
+
+    #[test]
+    fn only_a_window_that_is_gone_may_be_left_out_of_a_frame() {
+        let mut hidden = raw(2, 10, [0, 0, 100, 100]);
+        hidden.visible = false;
+        let raws = [raw(1, 10, [0, 0, 100, 100]), hidden];
+        assert!(still_there(&raws, 1));
+        assert!(!still_there(&raws, 2), "a closing menu is hidden first");
+        assert!(!still_there(&raws, 3), "gone");
+        assert!(still_there(&[], 1), "the windows could not be read");
     }
 
     #[test]
