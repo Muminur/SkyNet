@@ -1943,7 +1943,8 @@ mod app {
 
         // Setup (with the disclosure), once its window is there. It opens
         // from the event loop: who asks for it may be using the settings.
-        let setup_window: Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>> = Rc::default();
+        type Opener = Rc<dyn Fn()>;
+        let setup_window: Rc<std::cell::RefCell<Option<Opener>>> = Rc::default();
         let open_setup: Rc<dyn Fn()> = {
             let setup_window = setup_window.clone();
             Rc::new(move || {

@@ -18,6 +18,10 @@ use crate::live::Company;
 use crate::session::{Event, Target};
 use crate::{Settings, disclosure, history, providers, targets};
 
+/// What a session was started with (`used`): the brain's environment, the
+/// target, and Live's model with its permission while Live is on.
+type Used<'a> = (Vec<(String, String)>, Target, Option<(&'a str, bool)>);
+
 /// After the task ended, how long its last reports get before the waiting
 /// change starts a new session.
 pub const SETTLE: Duration = Duration::from_secs(1);
@@ -244,7 +248,7 @@ impl Changes {
 
 /// What the session and its brain are started with, keys aside. Live is
 /// started with the microphone and whether it speaks, too.
-fn used(s: &Settings, live: bool) -> (Vec<(String, String)>, Target, Option<(&str, bool)>) {
+fn used(s: &Settings, live: bool) -> Used<'_> {
     let mut t = Target::for_settings(s, String::new());
     // Drive's consent matters to a session in Drive only.
     t.drive_consent &= s.mode == "drive";
