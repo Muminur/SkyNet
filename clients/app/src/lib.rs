@@ -22,6 +22,8 @@ pub mod forget;
 pub mod history;
 pub mod hotkey;
 pub mod icon;
+#[cfg(windows)]
+pub mod instance;
 pub mod journal;
 pub mod live;
 pub mod login;

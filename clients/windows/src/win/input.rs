@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{front, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::secure;
@@ -80,6 +80,8 @@ pub struct WinInput {
     /// The last post was refused by the password-field floor after this
     /// many characters of its text (`Input::take_typed`).
     typed: Option<usize>,
+    /// The person's Stop (`Input::watch_stop`).
+    stop: safety::StopFlag,
     /// When the last line that may move the focus (a click, a Tab or line
     /// break: [`keys::moves_focus`]) went out.
     focus_moved: Option<Instant>,
@@ -93,6 +95,9 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// focus ([`focus_window`]), and how recent a click must be to wait at all.
 const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 const JUST_CLICKED: Duration = Duration::from_secs(2);
+
+/// How often a wait inside a line looks whether the person stopped it.
+const STOP_POLL: Duration = Duration::from_millis(20);
 
 /// The least a click line keeps the foreground locked ([`ForegroundLock`]).
 const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
@@ -696,7 +701,13 @@ impl WinInput {
         let mut sent = 0;
         let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
         let secure_ok = self.secure_ok;
+        // Stop and Esc twice end the line between two messages.
+        let (stop, escapes) = (self.stop.clone(), monitor::escape_count());
+        let stopped = || stop.raised() || monitor::escape_count() != escapes;
         for (m, part) in msgs {
+            if stopped() && !background::completes(&m) {
+                return Err(safety::STOPPED_BY_USER.into());
+            }
             if let Some(before) = part {
                 // The Tab or line break just posted may have moved the focus
                 // (to a password field): found and checked again, after a
@@ -794,7 +805,12 @@ impl WinInput {
                     };
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
-                Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+                Msg::Sleep { ms } => {
+                    let end = Instant::now() + Duration::from_millis(ms);
+                    while !stopped() && Instant::now() < end {
+                        std::thread::sleep(STOP_POLL.min(end.saturating_duration_since(Instant::now())));
+                    }
+                }
             }
         }
         if lock.0 {
@@ -880,33 +896,36 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
-        if let Some(target) = target {
+        let mut cursor = POINT::default();
+        // SAFETY: plain reads; results are checked before use.
+        let (cursor, in_front) = unsafe {
+            let _ = GetCursorPos(&mut cursor);
+            ((cursor.x as f64, cursor.y as f64), GetForegroundWindow())
+        };
+        // SAFETY: a plain query; the window is checked by the callers.
+        let window_there = |x: f64, y: f64| unsafe {
+            WindowFromPoint(POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            })
+        };
+        match target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
-            let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
-            };
-            let on_target = |x: f64, y: f64| {
-                // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
-                    },
-                    target,
-                )
-            };
-            keys::require_on_target(
+            Some(target) => keys::require_on_target(
                 events,
-                (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                owned_by(front, target),
-            )?;
+                cursor,
+                &|x, y| owned_by(window_there(x, y), target),
+                owned_by(in_front, target),
+            )?,
+            // Full screen: any window but SkyNet's own.
+            None => keys::refuse_own_windows(
+                events,
+                cursor,
+                self.held.release_events().iter().any(|e| matches!(e, PlannedEvent::MouseUp { .. })),
+                &|x, y| front::is_own(window_there(x, y)),
+                front::is_own(in_front),
+            )?,
         }
         if safety::enters_keys(events)
             && let Err(e) = safety::secure_entry(drive_focus_kind(SEARCH_DEADLINE), self.secure_ok)
@@ -926,9 +945,13 @@ impl WinInput {
         let modifiers =
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
-        let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
-        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let front_now = || unsafe { GetForegroundWindow() }.0 as isize;
+        let on_target = |w: isize| {
+            let w = HWND(w as *mut _);
+            target.map_or_else(|| !front::is_own(w), |t| owned_by(w, t))
+        };
+        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front_now, &on_target);
+        let stop = self.stop.clone();
         // Typed text is checked again before each part after a Tab or line
         // break: it may have moved the system's focus to a password field.
         let mut recheck = Recheck::new(recheck_budget(later_parts(events)));
@@ -943,6 +966,9 @@ impl WinInput {
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
+                if stop.raised() {
+                    return Err(safety::STOPPED_BY_USER.into());
+                }
                 watch.check(held)
             },
             &mut |before, _| {
@@ -965,6 +991,10 @@ impl Input for WinInput {
 
     fn confirm_secure_entry(&mut self, confirmed: bool) {
         self.secure_ok = confirmed;
+    }
+
+    fn watch_stop(&mut self, stop: safety::StopFlag) {
+        self.stop = stop;
     }
 
     fn tells_focus_kind(&self) -> bool {

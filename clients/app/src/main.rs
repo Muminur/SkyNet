@@ -17,6 +17,12 @@ fn main() {
 fn main() {
     if let Err(e) = app::run() {
         eprintln!("skynet: {e}");
+        skynet_app::applog::line(&format!("ended with an error: {e}"));
+        // No console and perhaps no window yet: without a box the app would
+        // just not be there. (Never from the installer's one-shot starts.)
+        if !skynet_app::instance::one_shot(&std::env::args().collect::<Vec<_>>()) {
+            app::tell(&format!("SkyNet had to stop: {e}\n\nThe log is {}.", skynet_app::paths::logs_dir().join("app.log").display()), true);
+        }
         std::process::exit(1);
     }
 }
@@ -37,7 +43,7 @@ mod app {
     use skynet_app::onboarding::{self, Flow, Leave, Step};
     use skynet_app::settings::{MODES, THEMES};
     use skynet_app::changes::{self, Changes, Why};
-    use skynet_app::{Settings, disclosure, drive, live, login, paths, popover, speech_model, targets, voice};
+    use skynet_app::{Settings, disclosure, drive, instance, live, login, paths, popover, speech_model, targets, voice};
     use skynet_app::ui::{
         AgentRow, ConfirmPill, Disclosure, DriveConsent, KeyRowData, LiveTurn, Onboarding, Popover, Row, SettingsWindow,
         Theme,
@@ -45,6 +51,17 @@ mod app {
     use skynet_app::tray::Toggle;
     use skynet_app::{history, journal::Journal, memory::MemoryStore, notes, panels};
     use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+    /// A plain Windows message box, for what must be said when no window of
+    /// SkyNet can. Waits for OK.
+    pub fn tell(text: &str, error: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+        let icon = if error { MB_ICONERROR } else { MB_ICONWARNING };
+        // SAFETY: a modal box with owned strings and no owner window.
+        unsafe {
+            MessageBoxW(None, &windows::core::HSTRING::from(text), windows::core::w!("SkyNet"), MB_OK | MB_SETFOREGROUND | icon);
+        }
+    }
 
     /// What Windows reports about the screen and the theme.
     mod system {
@@ -1404,7 +1421,9 @@ mod app {
         }
 
         fn cancel(&self) {
-            if let Some(j) = lock(&self.job).take() {
+            // Not under the lock: the installer's thread takes it when it ends.
+            let job = lock(&self.job).take();
+            if let Some(j) = job {
                 j.cancel();
             }
             lock(&self.downloads).cancel();
@@ -1590,9 +1609,17 @@ mod app {
             return shots(dir.into());
         }
         let tray_only = args.iter().any(|a| a == "--tray");
+        // One SkyNet at a time: a second start shows the first one's popover.
+        let Some(instance) = instance::only(instance::NAME, !tray_only, instance::PATIENCE)? else {
+            return Ok(());
+        };
+        let instance = Rc::new(instance);
         let settings_path = paths::settings_file();
         // A Live model in the file SkyNet cannot run is replaced, and said once.
-        let (mut saved, load_note) = Settings::load_noting(&settings_path)?;
+        let (mut saved, load_note, broken) = Settings::load_or_set_aside(&settings_path)?;
+        if let Some(why) = broken {
+            tell(&why, false);
+        }
         let was_background = saved.mode == "background";
         // The chosen app is kept even when it is closed or minimized now:
         // Background says to open it, and binds it once it is there.
@@ -1695,15 +1722,10 @@ mod app {
                 // New settings restarted the brain while Live was on: on
                 // again only with the same company, agreed to; else off, and
                 // said once the header's message is set below.
-                let off_note = match lock(&ls).resumes(&e) {
-                    live::Resumed::Again => {
-                        p.set_live(true);
-                        p.invoke_live_toggled(true);
-                        None
-                    }
-                    live::Resumed::Off(why) => Some(why),
-                    live::Resumed::No => None,
-                };
+                let off_note = live::after_restart(&ls, &e, || {
+                    p.set_live(true);
+                    p.invoke_live_toggled(true);
+                });
                 // The header's word (Ready, Offline, Open <app>, the brain's
                 // label): `popover::status_after` decides it.
                 if let Some(status) = popover::status_after(&e) {
@@ -2027,6 +2049,10 @@ mod app {
                 let refused = bind_first(&s).or_else(offline);
                 let sent = refused.is_none();
                 if sent {
+                    if s.mode == "drive" {
+                        // Keys go to the window in front: the person's, not this one.
+                        skynet_windows::win::front::give_back();
+                    }
                     lock(&changes).asked(Instant::now());
                     let _ = cmds.send(Cmd::Ask(text.to_string()));
                 }
@@ -2056,7 +2082,7 @@ mod app {
                     p.set_talking(false);
                     p.set_live(false);
                 }
-                pill.dismiss(); // a waiting confirmation is a no
+                pill.stop(); // a waiting confirmation is a no, and the line in progress ends
                 let _ = cmds.send(Cmd::Stop);
             });
         }
@@ -2222,6 +2248,9 @@ mod app {
                     p.set_live_detail("Starting".into());
                     // A restart resumes Live only with this company (`live::resume`).
                     lock(&live_switch).started_with(&settings.borrow().live_provider);
+                    if settings.borrow().mode == "drive" {
+                        skynet_windows::win::front::give_back(); // as for a typed request
+                    }
                 }
                 let _ = cmds.send(Cmd::Live { on, speak: settings.borrow().speak_replies });
             });
@@ -2516,9 +2545,8 @@ mod app {
             let live_switch = live_switch.clone();
             settings_win.on_ask_live_again(move || {
                 let Some(w) = sw.upgrade() else { return };
-                if lock(&live_switch).on()
-                    && let Some(p) = pw.upgrade()
-                {
+                let live_on = lock(&live_switch).on(); // unlocked before the toggle locks it
+                if live_on && let Some(p) = pw.upgrade() {
                     p.set_live(false);
                     p.invoke_live_toggled(false);
                 }
@@ -2629,18 +2657,21 @@ mod app {
 
         // The confirm pill follows the shared state.
         {
-            let p = pill.clone();
-            pill_win.on_cancel(move || {
-                if let Some(s) = p.shown() {
-                    p.answer(s.id, false);
+            // The pill had the keyboard (Esc is Cancel): the window the
+            // person worked in gets it back before the answer goes out, or
+            // the confirmed keys would be refused as typed into SkyNet.
+            let answer = |yes: bool| {
+                let (p, w) = (pill.clone(), pill_win.as_weak());
+                move || {
+                    skynet_windows::win::front::give_back();
+                    if let Some(w) = w.upgrade() {
+                        let _ = w.hide();
+                    }
+                    p.answer_drawn(yes);
                 }
-            });
-            let p = pill.clone();
-            pill_win.on_allow(move || {
-                if let Some(s) = p.shown() {
-                    p.answer(s.id, true);
-                }
-            });
+            };
+            pill_win.on_cancel(answer(false));
+            pill_win.on_allow(answer(true));
         }
 
         // The tray icon: a left click shows or hides the popover, a right
@@ -2701,7 +2732,14 @@ mod app {
             let (cmds, talking, live_switch, replies, settings) =
                 (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
             let (bind_first, apply_waiting, changes) = (bind_first.clone(), apply_waiting.clone(), changes.clone());
+            let instance = instance.clone();
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                skynet_windows::win::front::note();
+                if instance.asked()
+                    && let Some(p) = pw.upgrade()
+                {
+                    show_popover(&p, dark_now(&settings.borrow())); // SkyNet was started again
+                }
                 apply_waiting(false);
                 // By what Windows shows, not only what the toolkit believes;
                 // the popover only: Settings may hold unsaved edits.
@@ -2773,6 +2811,18 @@ mod app {
                                 });
                             });
                         }
+                        skynet_app::hotkey::Talk::Cancel => {
+                            if let Some(p) = pw.upgrade() {
+                                p.set_talking(false);
+                            }
+                            let Some(l) = talking.borrow_mut().take() else { continue };
+                            if let Some(p) = pw.upgrade() {
+                                p.set_message(skynet_app::hotkey::CUT_OFF.into());
+                            }
+                            // As above: it waits for the microphone.
+                            let cmds = cmds.clone();
+                            std::thread::spawn(move || l.discard(&cmds));
+                        }
                     }
                 }
                 while let Ok(id) = tray_rx.try_recv() {
@@ -2810,6 +2860,7 @@ mod app {
                             if another || !w.window().is_visible() {
                                 show_pill(&w, dark_now(&settings.borrow()));
                             }
+                            pill.drawn(s.id); // what Allow and Cancel answer from here on
                             pill.hover(system::pointer_over(PILL_TITLE));
                         }
                         None if w.window().is_visible() => {
@@ -3252,15 +3303,22 @@ mod app {
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
+        instance.leave(); // a SkyNet started from here on waits for this one to end
         // Let the session end before the process does: dropping its client
         // lets go of any key or button Drive still holds.
-        pill.dismiss();
+        pill.stop();
         let _ = cmds.send(Cmd::Quit);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !session_thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        sup.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        // Not while the brain is still being started (up to 20 s, with the
+        // supervisor locked): the job object ends it with this process.
+        match sup.try_lock() {
+            Ok(mut s) => s.stop(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stop(),
+            Err(std::sync::TryLockError::WouldBlock) => skynet_app::applog::line("quit while the brain was starting"),
+        }
         Ok(())
     }
 }

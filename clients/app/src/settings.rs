@@ -167,6 +167,43 @@ impl Settings {
         }
     }
 
+    /// `load_noting` for the start of the app: a file that cannot be
+    /// understood is set aside (renamed, never deleted) and the defaults are
+    /// used, so the disclosure and every consent are asked again. The third
+    /// value says so, for the person. A file that is there and cannot be
+    /// read (in use, no permission) is an error: it may be a good one.
+    #[allow(clippy::type_complexity)]
+    pub fn load_or_set_aside(path: &Path) -> Result<(Settings, Option<String>, Option<String>), String> {
+        // Another program (a backup, a virus scanner) may hold it for a moment.
+        let mut tries = 0;
+        while let Err(e) = std::fs::read(path) {
+            tries += 1;
+            if e.kind() == std::io::ErrorKind::NotFound {
+                break;
+            }
+            if tries == 5 {
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let why = match Settings::load_noting(path) {
+            Ok((s, note)) => return Ok((s, note, None)),
+            Err(why) => why,
+        };
+        let aside = (1..)
+            .map(|n| path.with_file_name(if n == 1 { "settings.broken.json".into() } else { format!("settings.broken-{n}.json") }))
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| path.with_extension("broken"));
+        std::fs::rename(path, &aside).map_err(|e| format!("{why}; and it could not be set aside: {e}"))?;
+        crate::applog::line(&format!("settings set aside as {}: {why}", aside.display()));
+        let told = format!(
+            "SkyNet could not read its settings file, so it starts with the default settings and asks for your \
+             agreement again. Your saved keys are not affected.\n\nThe old file was kept as {}.",
+            aside.display()
+        );
+        Ok((Settings::default(), None, Some(told)))
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.clone().clamped()).map_err(|e| e.to_string())?;
         write_atomic(path, &text)
@@ -552,6 +589,36 @@ mod tests {
         assert!(s.brain_env().contains(&("SKYNET_LIVE_PROVIDER".into(), "openai-realtime:gpt-realtime-2.1".into())));
         let odd = Settings { live_provider: "qwen-omni:x".into(), ..Settings::default() }.clamped();
         assert_eq!(odd.live_provider, crate::live::DEFAULT_PROVIDER, "one the app does not start: the default");
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside_and_nothing_counts_as_agreed() {
+        let dir = std::env::temp_dir().join(format!("skynet-app-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let start = || Settings::load_or_set_aside(&path).unwrap();
+        assert_eq!(start(), (Settings::default(), None, None), "a first run");
+        // Cut short by a crash or a full disk, with consents in it.
+        let broken = "{\"mode\": \"drive\", \"disclosure\": 9, \"drive_consent\": 9, \"live_agreed\": [\"openai\"";
+        for name in ["settings.broken.json", "settings.broken-2.json"] {
+            std::fs::write(&path, broken).unwrap();
+            let (s, _, told) = start();
+            assert_eq!(s, Settings::default());
+            assert_eq!((s.disclosure, s.drive_consent, s.onboarding), (0, 0, 0), "asked again");
+            assert!(s.live_agreed.is_empty() && s.mode == "dry-run");
+            assert!(told.unwrap().contains(name));
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), broken, "kept as it was");
+            assert!(!path.exists());
+        }
+        // Not text at all.
+        std::fs::write(&path, [0xFF, 0xFE, 0x00]).unwrap();
+        assert!(start().2.is_some());
+        // There, but not a file that can be read: an error, nothing is moved.
+        std::fs::create_dir(&path).unwrap();
+        assert!(Settings::load_or_set_aside(&path).is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -10,12 +10,13 @@ and the theme.
 |---|---|---|
 | Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
 | Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
-| Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
+| Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json`. One that cannot be understood is kept as `settings.broken.json`, a box says so, and SkyNet starts with the defaults: the disclosure and every consent are asked again |
+| One SkyNet | `instance.rs` | A second start shows the first one's popover and ends; one started while the old one quits (an update) waits for it |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
-| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses |
+| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
@@ -216,7 +217,10 @@ unplugged falls back to the Windows default. With speech to text off
 microphone, and the popover says so and points to Settings > Voice
 (`voice::talk_blocked`). Speak replies (off by
 default) reads answers aloud with the voice Windows has (SAPI): no key,
-nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
+nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once. When the
+lock screen or a UAC prompt takes the keyboard while the keys are down, or
+after two minutes, the recording is dropped and nothing of it is sent
+(`hotkey::Hold`).
 
 | Part | File | What it does |
 |---|---|---|

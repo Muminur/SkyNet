@@ -115,6 +115,8 @@ fn proof(token: &str, nonce: &str) -> String {
 /// are removed first.
 pub fn start(hub: Arc<Hub>, ws_port: u16, app: bool) -> Result<Control, String> {
     sweep(&control_dir());
+    // On a thread: Windows takes about two seconds to say a port is closed.
+    std::thread::spawn(|| sweep_without_pid(&control_dir()));
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("control port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = format!("{}{}", crate::ids::hex128(), crate::ids::hex128());
@@ -249,9 +251,9 @@ fn control_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Remove the control files in `dir` whose brain is gone: the recorded
 /// process does not exist, or a process with that pid started at another
-/// time (a reused pid). A file with no pid (an older brain's), one that
-/// does not parse, or one whose process cannot be checked is kept. Never
-/// touches any other file. The removed paths.
+/// time (a reused pid). A file with no pid (an older brain's: see
+/// [`sweep_without_pid`]), one that does not parse, or one whose process
+/// cannot be checked is kept. Never touches any other file. The removed paths.
 pub fn sweep(dir: &Path) -> Vec<PathBuf> {
     let mut removed = vec![];
     for path in control_files(dir) {
@@ -261,10 +263,32 @@ pub fn sweep(dir: &Path) -> Vec<PathBuf> {
         if process::state(pid, started) != process::State::Gone {
             continue;
         }
-        // Still the file that was judged (a new brain may have just
-        // replaced it): only then remove it.
-        if std::fs::read(&path).is_ok_and(|now| now == before) && std::fs::remove_file(&path).is_ok() {
-            removed.push(path);
+        remove_if_still(path, &before, &mut removed);
+    }
+    removed
+}
+
+/// Remove `path` while it is still the file that was judged (`before`): a
+/// new brain may have just replaced it.
+fn remove_if_still(path: PathBuf, before: &[u8], removed: &mut Vec<PathBuf>) {
+    if std::fs::read(&path).is_ok_and(|now| now == before) && std::fs::remove_file(&path).is_ok() {
+        removed.push(path);
+    }
+}
+
+/// Remove the control files in `dir` that name no process (an older
+/// brain's) and whose control port refuses the connection: a brain listens
+/// before it writes its file and until it ends, so that one is gone. A port
+/// that accepts, or says nothing in time, keeps its file. The removed paths.
+pub fn sweep_without_pid(dir: &Path) -> Vec<PathBuf> {
+    let mut removed = vec![];
+    for path in control_files(dir) {
+        let Ok(before) = std::fs::read(&path) else { continue };
+        let Some(ep) = read_endpoint(&path).filter(|e| e.pid.is_none()) else { continue };
+        let refused = TcpStream::connect_timeout(&([127, 0, 0, 1], ep.port).into(), Duration::from_secs(5))
+            .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused);
+        if refused {
+            remove_if_still(path, &before, &mut removed);
         }
     }
     removed
@@ -829,6 +853,27 @@ mod tests {
         assert_eq!(removed, [dir.join("control-1.json")]);
         for n in ["control-2.json", "control-3.json", "control-4.json.bak", "control-5.json.1234.tmp", "other.json",
                   "control-x.json"] {
+            assert!(dir.join(n).exists(), "{n} kept");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_without_a_pid_goes_once_its_port_is_closed() {
+        let dir = std::env::temp_dir().join(format!("skynet-control-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, v: Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |l: &TcpListener| l.local_addr().unwrap().port();
+        write("control-1.json", json!({"port": port(&closed), "token": "t"}));
+        write("control-2.json", json!({"port": port(&live), "token": "t"})); // an older brain that runs
+        // A pid, but no start time that could be read: `sweep` keeps it, and so does this.
+        write("control-3.json", json!({"port": port(&closed), "token": "t", "pid": 1, "started": null}));
+        write("other.json", json!({"port": port(&closed), "token": "t"}));
+        drop(closed);
+        assert_eq!(sweep_without_pid(&dir), [dir.join("control-1.json")]);
+        for n in ["control-2.json", "control-3.json", "other.json"] {
             assert!(dir.join(n).exists(), "{n} kept");
         }
         let _ = std::fs::remove_dir_all(&dir);

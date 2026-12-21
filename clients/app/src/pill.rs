@@ -7,6 +7,8 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use skynet_client_core::safety::StopFlag;
+
 /// The pill waits the shorter of the brain's countdown and Settings; a
 /// missing or nonsense value falls back to the 10 s cap (`confirmWait`).
 pub fn wait_s(requested: f64, limit: f64) -> f64 {
@@ -46,6 +48,8 @@ impl Pending {
 struct State {
     pending: Option<Pending>,
     next: u64,
+    /// The question the UI showed last (`Pill::drawn`).
+    drawn: Option<u64>,
     /// What the last "no" was said to (see `Pill::take_refusal`).
     refused: Option<String>,
     /// The pointer is over the pill (`Pill::hover`): the next question
@@ -57,6 +61,8 @@ struct State {
 #[derive(Clone, Default)]
 pub struct Pill {
     st: Arc<(Mutex<State>, Condvar)>,
+    /// The person's Stop, seen by the session's clients at once.
+    stop: StopFlag,
 }
 
 impl Pill {
@@ -67,7 +73,13 @@ impl Pill {
     /// Ask and wait for the answer; time running out is no. `notify` tells
     /// the UI to show the pill. A no is remembered (`take_refusal`).
     pub fn ask(&self, summary: &str, total_s: f64, notify: impl Fn()) -> bool {
-        let approved = self.wait_for_answer(summary, total_s, notify);
+        self.ask_unless(summary, total_s, notify, || false)
+    }
+
+    /// [`Pill::ask`]; `stopped` is asked every moment meanwhile (never with
+    /// the pill locked), and true answers no (Esc twice).
+    pub fn ask_unless(&self, summary: &str, total_s: f64, notify: impl Fn(), stopped: impl FnMut() -> bool) -> bool {
+        let approved = self.wait_for_answer(summary, total_s, notify, stopped);
         if !approved {
             self.lock().refused = Some(summary.to_string());
         }
@@ -81,7 +93,13 @@ impl Pill {
         self.lock().refused.take()
     }
 
-    fn wait_for_answer(&self, summary: &str, total_s: f64, notify: impl Fn()) -> bool {
+    fn wait_for_answer(
+        &self,
+        summary: &str,
+        total_s: f64,
+        notify: impl Fn(),
+        mut stopped: impl FnMut() -> bool,
+    ) -> bool {
         let id = {
             let mut st = self.lock();
             st.next += 1;
@@ -100,8 +118,13 @@ impl Pill {
             id
         };
         notify();
-        let mut st = self.lock();
         loop {
+            let ended = stopped();
+            let mut st = self.lock();
+            if ended {
+                st.pending = None;
+                return false;
+            }
             let now = Instant::now();
             let Some(p) = st.pending.as_mut().filter(|p| p.id == id) else { return false };
             if let Some(a) = p.answer {
@@ -114,7 +137,7 @@ impl Pill {
                 return false; // time-out means no
             }
             let step = Duration::from_secs_f64(left.min(0.1));
-            st = self.st.1.wait_timeout(st, step).unwrap_or_else(|e| e.into_inner()).0;
+            drop(self.st.1.wait_timeout(st, step));
         }
     }
 
@@ -138,6 +161,32 @@ impl Pill {
         }
         drop(st);
         self.st.1.notify_all();
+    }
+
+    /// The UI shows question `id` now.
+    pub fn drawn(&self, id: u64) {
+        self.lock().drawn = Some(id);
+    }
+
+    /// Cancel or Allow, pressed on the pill as it is on screen: the answer to
+    /// the question shown there. One that came after it, not shown yet, is
+    /// not answered.
+    pub fn answer_drawn(&self, approved: bool) {
+        let drawn = self.lock().drawn;
+        if let Some(id) = drawn {
+            self.answer(id, approved);
+        }
+    }
+
+    /// The person's Stop (and Quit): no to anything still waiting, and the
+    /// line in progress ends. `Cmd::Stop`, sent after this, does the rest.
+    pub fn stop(&self) {
+        self.stop.raise();
+        self.dismiss();
+    }
+
+    pub fn stop_flag(&self) -> &StopFlag {
+        &self.stop
     }
 
     /// The pointer over the pill pauses the countdown. The app tells it where
@@ -208,6 +257,55 @@ mod tests {
         assert!(!pill.ask("Delete", 1.0, || {}), "time-out means no");
         assert!(t0.elapsed() >= Duration::from_millis(950));
         assert!(pill.shown().is_none());
+    }
+
+    fn wait_shown(pill: &Pill) -> Shown {
+        loop {
+            if let Some(s) = pill.shown() {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A press on the pill answers the question on screen, never one that
+    /// replaced it a moment ago.
+    #[test]
+    fn now_answers_only_the_question_that_was_shown() {
+        let pill = Pill::default();
+        let ask = |what: &'static str| {
+            let p = pill.clone();
+            std::thread::spawn(move || p.ask(what, 1.0, || {}))
+        };
+        let first = ask("Type hello");
+        pill.drawn(wait_shown(&pill).id);
+        pill.dismiss();
+        assert!(!first.join().unwrap());
+        let second = ask("Pay 900 euros");
+        let shown = wait_shown(&pill);
+        pill.answer_drawn(true); // aimed at the first
+        assert!(!second.join().unwrap(), "never seen: time runs out, no");
+        assert_eq!(shown.summary, "Pay 900 euros");
+        let third = ask("Send");
+        pill.drawn(wait_shown(&pill).id);
+        pill.answer_drawn(true);
+        assert!(third.join().unwrap());
+    }
+
+    #[test]
+    fn a_stop_seen_while_waiting_answers_no_at_once() {
+        let pill = Pill::default();
+        let (t0, p) = (Instant::now(), pill.clone());
+        let mut polls = 0;
+        let stopped = || {
+            polls += 1;
+            let _ = p.shown(); // the pill is not locked here
+            polls == 3
+        };
+        assert!(!pill.ask_unless("Pay", 30.0, || {}, stopped));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(pill.shown().is_none());
+        assert_eq!(pill.take_refusal().as_deref(), Some("Pay"));
     }
 
     #[test]

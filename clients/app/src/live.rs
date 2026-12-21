@@ -877,6 +877,24 @@ impl Switch {
     }
 }
 
+/// What a session event does to Live after a restart (`Switch::resumes`):
+/// `again` starts it again, else why it stays off, if there is something to
+/// say. The switch is unlocked before `again` runs: starting Live flips the
+/// switch, which takes the same lock (on the UI thread, where waiting for a
+/// lock it holds itself would freeze the app for good).
+pub fn after_restart(switch: &std::sync::Mutex<Switch>, e: &Event, again: impl FnOnce()) -> Option<String> {
+    // A `match` on the locked switch itself would keep it locked through its arms.
+    let resumed = switch.lock().unwrap_or_else(|e| e.into_inner()).resumes(e);
+    match resumed {
+        Resumed::Again => {
+            again();
+            None
+        }
+        Resumed::Off(why) => Some(why),
+        Resumed::No => None,
+    }
+}
+
 /// How many turns the popover keeps.
 pub const TURNS: usize = 6;
 /// How much of a turn it keeps (the end of it).
@@ -984,6 +1002,31 @@ mod tests {
         assert_eq!(provider("fake:fixture"), "fake:fixture", "offline, to try Live without a key");
         assert_eq!(provider("qwen-omni:x"), DEFAULT_PROVIDER, "untested backends stay out of the app");
         assert_eq!(provider(""), DEFAULT_PROVIDER);
+    }
+
+    /// The app froze when new settings restarted the brain while Live was on:
+    /// the handler that starts Live again locks the switch too.
+    #[test]
+    fn live_starts_again_after_a_restart_without_holding_the_switch() {
+        use std::sync::{Arc, Mutex};
+        let switch: Arc<Mutex<Switch>> = Arc::default();
+        {
+            let mut s = switch.lock().unwrap();
+            s.resume = true; // it was on when the brain restarted (`restarting`)
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sw = switch.clone();
+        std::thread::spawn(move || {
+            let connected = Event::Connected { brain: "skynet/0.2".into() };
+            let note = after_restart(&sw, &connected, || {
+                // As the popover's `live-toggled` handler does.
+                sw.lock().unwrap().flip(true);
+            });
+            let _ = tx.send(note);
+        });
+        let note = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(note, Ok(None), "the handler waits for a lock its own caller holds");
+        assert!(switch.lock().unwrap().on());
     }
 
     #[test]

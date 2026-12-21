@@ -19,7 +19,7 @@ use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, StopFlag, UserEvent};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Clone)]
@@ -83,7 +83,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 /// Asks the user about one `confirm.request` (the app's confirm pill) and
 /// returns their answer; it may block until they answer or time runs out.
-pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+/// While it waits it calls the second argument every moment: true means the
+/// user pressed Esc twice or Stop, and the answer is no.
+pub type Confirmer = Box<dyn FnMut(&ConfirmRequest, &mut dyn FnMut() -> bool) -> bool>;
 
 /// `memory.set` text, at most (the protocol's maxLength).
 pub const MEMORY_CHARS: usize = 2000;
@@ -126,6 +128,10 @@ pub struct Client<T: Transport> {
     /// many characters of its text (`Input::take_typed`).
     typed: Option<usize>,
     stopped: bool,
+    /// The app's Stop, raised before its `cancel` arrives.
+    stop: StopFlag,
+    /// What the user did while a confirmation waited, for the next `poll_user`.
+    kept: Vec<UserEvent>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -180,6 +186,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             typed: None,
             stopped: false,
+            stop: StopFlag::default(),
+            kept: Vec::new(),
             monitor: None,
             confirmer: None,
             confirm_reasons: VecDeque::new(),
@@ -563,7 +571,7 @@ impl<T: Transport> Client<T> {
                     && match self.cfg.confirm {
                         ConfirmPolicy::Deny => false,
                         ConfirmPolicy::Approve => true,
-                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(&r)),
+                        ConfirmPolicy::Ask => self.ask_user(&r)?,
                     };
                 // Never the summary: it may hold text typed into a password field.
                 self.log.push(format!(
@@ -639,6 +647,30 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Ask the user about `r`. Their input is watched meanwhile: Esc twice
+    /// answers no and stops everything, as at any other time.
+    fn ask_user(&mut self, r: &ConfirmRequest) -> Result<bool, String> {
+        let Some(ask) = self.confirmer.as_mut() else { return Ok(false) };
+        let (monitor, stop) = (&mut self.monitor, &self.stop);
+        // Esc twice as the arbiter will tell it, from where it stands now.
+        let mut kill = self.arbiter.kill.clone();
+        let mut seen: Vec<UserEvent> = Vec::new();
+        let approved = ask(r, &mut || {
+            for e in monitor.as_mut().map(|m| m()).unwrap_or_default() {
+                if e.tag != safety::EVENT_TAG && e.kind == (safety::UserEventKind::KeyDown { escape: true }) {
+                    kill.on_escape(e.t);
+                }
+                seen.push(e);
+            }
+            kill.stopped() || stop.raised()
+        });
+        self.kept.extend(seen);
+        if kill.stopped() {
+            self.poll_user()?;
+        }
+        Ok(approved && !self.stopped && !self.stop.raised())
+    }
+
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
@@ -646,6 +678,11 @@ impl<T: Transport> Client<T> {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
+                break;
+            }
+            // Stop was pressed: nothing more runs; the app's `cancel`, on
+            // its way, answers for the rest.
+            if self.stop.raised() {
                 break;
             }
             if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
@@ -700,7 +737,7 @@ impl<T: Transport> Client<T> {
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
-            return Err("bad_command: stopped by the user".into());
+            return Err(safety::STOPPED_BY_USER.into());
         }
         if self.overlay.is_some() && crate::draw::verb_of(&c.line).is_some() {
             return self.run_draw(c);
@@ -800,6 +837,13 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// The app's Stop button, shared: once raised, the line in progress ends
+    /// early and no other runs, before `cancel` (which clears it) is called.
+    pub fn set_stop_flag(&mut self, stop: StopFlag) {
+        self.b.input.watch_stop(stop.clone());
+        self.stop = stop;
     }
 
     /// Where drawings and the companion go. With one, the session offers
@@ -967,6 +1011,7 @@ impl<T: Transport> Client<T> {
     /// stops the task, like user input taking over, but the session stays
     /// usable for the next request (Esc twice ends it for good).
     pub fn cancel(&mut self) -> Result<(), String> {
+        self.stop.clear();
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -975,7 +1020,7 @@ impl<T: Transport> Client<T> {
             cmd_id: id.clone(),
             ok: false,
             at,
-            error: Some("bad_command: stopped by the user".into()),
+            error: Some(safety::STOPPED_BY_USER.into()),
             observed: None,
         }));
         let nack = InputNack {
@@ -990,10 +1035,10 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
-        let events = match self.monitor.as_mut() {
-            Some(m) => m(),
-            None => return Ok(Decision::Ignore),
-        };
+        let mut events = std::mem::take(&mut self.kept);
+        if let Some(m) = self.monitor.as_mut() {
+            events.extend(m());
+        }
         let mut strongest = Decision::Ignore;
         for e in events {
             match self.on_user_event(e)? {

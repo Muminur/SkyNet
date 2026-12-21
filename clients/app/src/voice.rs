@@ -128,6 +128,17 @@ impl Listening {
         self.thread.take().is_some_and(|t| t.join().unwrap_or(false))
     }
 
+    /// The talk was cut off (`hotkey::Talk::Cancel`): the microphone closes,
+    /// and the brain is told to forget what it already got, once no more is
+    /// on its way. Waits for the microphone thread, so not for the UI thread.
+    pub fn discard(mut self, out: &Sender<Cmd>) {
+        let _ = self.end.send(false);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = out.send(Cmd::Unsaid);
+    }
+
     /// Stop: the microphone closes and nothing more is sent.
     pub fn cancel(self) {
         let _ = self.end.send(false);
