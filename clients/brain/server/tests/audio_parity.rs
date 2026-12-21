@@ -77,8 +77,7 @@ fn the_vad_cuts_the_same_utterances() {
 #[test]
 fn stt_requests_match_python() {
     let a = audio();
-    let mut cfg = skynet_brain::Config::default();
-    cfg.stt_language = "fr-CA".into();
+    let mut cfg = skynet_brain::Config { stt_language: "fr-CA".into(), ..Default::default() };
     let gem = skynet_brain::stt::make_stt("gemini:models/gemini-3.5-flash-lite", &cfg).unwrap();
     assert_eq!(gem.name(), a["gemini_model"].as_str().unwrap());
     let g = skynet_brain::stt::GeminiTranscription::prompt_for("fr-CA");

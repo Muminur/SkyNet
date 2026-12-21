@@ -379,7 +379,7 @@ fn a_password_after_a_click_is_never_shown_or_kept_by_the_app_or_the_brain() {
             let typed = input.typed.lock().unwrap().clone();
             let state = seen.iter().rev().find_map(|e| if let Event::Task(t) = e { Some(t.state.clone()) } else { None });
             if answer == Some(true) {
-                assert_eq!(typed, [secret.clone()], "{what}: yes types it, once");
+                assert_eq!(typed, std::slice::from_ref(&secret), "{what}: yes types it, once");
                 assert_eq!(state.as_deref(), Some("done"), "{what}");
             } else {
                 assert!(typed.is_empty(), "{what}: typed {typed:?}");

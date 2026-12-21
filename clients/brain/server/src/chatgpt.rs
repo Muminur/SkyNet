@@ -882,6 +882,7 @@ pub struct CodexClient {
     t: Arc<dyn Transport>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Reply>>>,
+    #[allow(clippy::type_complexity)]
     threads: Mutex<HashMap<String, Sender<Option<Map<String, Value>>>>>,
     closed: AtomicBool,
     pub account: Mutex<Option<Value>>,

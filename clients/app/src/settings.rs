@@ -451,10 +451,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("skynet-app-settings-{}", std::process::id()));
         let path = dir.join("settings.json");
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
-        let mut s = Settings::default();
-        s.countdown_s = 99;
-        s.mode = "drive".into();
-        s.provider = "openrouter:google/gemini-3.1-flash-lite".into();
+        let mut s = Settings {
+            countdown_s: 99,
+            mode: "drive".into(),
+            provider: "openrouter:google/gemini-3.1-flash-lite".into(),
+            ..Settings::default()
+        };
         s.save(&path).unwrap();
         let back = Settings::load(&path).unwrap();
         assert_eq!((back.countdown_s, back.mode.as_str()), (10, "dry-run"), "drive without consent is dry-run");

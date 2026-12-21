@@ -189,6 +189,7 @@ pub struct Hooks {
     /// Hands a History replay's request to the session.
     pub replay: Box<dyn Fn(String)>,
     /// Puts text on the clipboard.
+    #[allow(clippy::type_complexity)]
     pub copy: Box<dyn Fn(&str) -> Result<(), String>>,
     /// Brings this app's window with that title to the front.
     pub to_front: Box<dyn Fn(&str)>,
@@ -196,6 +197,7 @@ pub struct Hooks {
     pub dark: Box<dyn Fn() -> bool>,
     /// Sizes a window just shown to the screen (logical width and height
     /// wanted) and gives its title bar the theme.
+    #[allow(clippy::type_complexity)]
     pub place: Box<dyn Fn(&slint::Window, &str, f32, f32, bool)>,
     /// SkyNet's own executables, never offered for notes.
     pub own: Vec<String>,

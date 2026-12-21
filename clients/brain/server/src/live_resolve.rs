@@ -437,6 +437,7 @@ impl Resolver {
         let t0 = Instant::now();
         let deadline = t0 + wait;
         let mut cands: Option<Vec<Candidate>> = None;
+        #[allow(clippy::while_immutable_condition)]
         while self.ax {
             let previous = self.s.lock().elements.received;
             cands = self.s.ax_query(cancel);

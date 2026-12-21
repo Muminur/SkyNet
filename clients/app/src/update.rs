@@ -168,7 +168,7 @@ impl Feed {
             Some(p) => format!("{}:{p}", t.host),
             None => t.host.clone(),
         };
-        if !self.allowed.iter().any(|h| *h == netloc) {
+        if !self.allowed.contains(&netloc) {
             return Err(refused());
         }
         Ok(t)
@@ -539,6 +539,7 @@ pub struct Offer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Available(Offer),
     UpToDate,

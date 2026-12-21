@@ -117,8 +117,7 @@ mod tests {
 
     #[test]
     fn configured_allowed_and_local_specs_only() {
-        let mut cfg = Config::default();
-        cfg.live_provider = "gemini-live:gemini-4-live".into();
+        let mut cfg = Config { live_provider: "gemini-live:gemini-4-live".into(), ..Config::default() };
         assert!(check(Kind::LiveProvider, "gemini-live:gemini-4-live", &cfg).is_ok());
         assert!(check(Kind::LiveProvider, " fake:fixture ", &cfg).is_ok_and(|s| s == "fake:fixture"));
         let e = check(Kind::LiveProvider, "openai-realtime:gpt-realtime-2.1", &cfg).unwrap_err();

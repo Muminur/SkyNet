@@ -1917,6 +1917,7 @@ mod tests {
 
     /// A session against a scripted brain, connected: its commands, what it
     /// told the app, the brain's side and the thread.
+    #[allow(clippy::type_complexity)]
     fn connected() -> (std::sync::mpsc::Sender<Cmd>, Arc<Mutex<Vec<Event>>>, MemTransport, std::thread::JoinHandle<()>) {
         let (transport, mut brain) = mem_pair();
         let mut transport = Some(transport);
@@ -3245,7 +3246,7 @@ mod tests {
                 }
             }
             if answer == Answer::Yes {
-                assert_eq!(left.typed, [secret.clone()], "the executor gets the text itself");
+                assert_eq!(left.typed, std::slice::from_ref(&secret), "the executor gets the text itself");
                 assert!(steps.last().is_some_and(|s| s.ok), "the confirmed entry replaced the refused step");
             } else {
                 assert!(left.typed.is_empty(), "{answer:?}: nothing typed");
@@ -3380,7 +3381,7 @@ mod tests {
             assert!(history.contains(&format!("log in with {secret} please")), "{case}: an earlier record was rewritten: {history}");
             assert!(history.contains(&format!("used {secret}")), "{case}: {history}");
             assert!(memory.contains(&format!("log in with {secret} please")), "{case}: Memory was rewritten: {memory}");
-            assert_eq!(left.typed, [secret.clone()], "{case}");
+            assert_eq!(left.typed, std::slice::from_ref(&secret), "{case}");
             // Typed with the yes, into a field nobody could check: this task's own title is
             // masked from then on. Typed into an ordinary field: nothing is learned.
             let masked_title = format!("sign in with {m}");

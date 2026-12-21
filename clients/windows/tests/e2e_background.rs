@@ -1639,6 +1639,7 @@ fn brain(script: &std::path::Path, dir: std::path::PathBuf) -> Brain {
 /// Size and area (`[x, y, w, h]` global) of every frame the session captured.
 struct FrameSizes {
     inner: Box<dyn skynet_client_core::backend::Capture>,
+    #[allow(clippy::type_complexity)]
     sizes: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32, [f64; 4])>>>,
 }
 
