@@ -1779,6 +1779,10 @@ mod app {
                     }
                     return;
                 }
+                if s.mode == "drive" {
+                    // Keys go to the window in front: the person's, not this one.
+                    skynet_windows::win::front::give_back();
+                }
                 let _ = cmds.send(Cmd::Ask(text.to_string()));
             });
         }
@@ -1801,7 +1805,7 @@ mod app {
                     p.set_talking(false);
                     p.set_live(false);
                 }
-                pill.dismiss(); // a waiting confirmation is a no
+                pill.stop(); // a waiting confirmation is a no, and the line in progress ends
                 let _ = cmds.send(Cmd::Stop);
             });
         }
@@ -1967,6 +1971,9 @@ mod app {
                     p.set_live_detail("Starting".into());
                     // A restart resumes Live only with this company (`live::resume`).
                     lock(&live_switch).started_with(&settings.borrow().live_provider);
+                    if settings.borrow().mode == "drive" {
+                        skynet_windows::win::front::give_back(); // as for a typed request
+                    }
                 }
                 let _ = cmds.send(Cmd::Live { on, speak: settings.borrow().speak_replies });
             });
@@ -2320,18 +2327,21 @@ mod app {
 
         // The confirm pill follows the shared state.
         {
-            let p = pill.clone();
-            pill_win.on_cancel(move || {
-                if let Some(s) = p.shown() {
-                    p.answer(s.id, false);
+            // The pill had the keyboard (Esc is Cancel): the window the
+            // person worked in gets it back before the answer goes out, or
+            // the confirmed keys would be refused as typed into SkyNet.
+            let answer = |yes: bool| {
+                let (p, w) = (pill.clone(), pill_win.as_weak());
+                move || {
+                    skynet_windows::win::front::give_back();
+                    if let Some(w) = w.upgrade() {
+                        let _ = w.hide();
+                    }
+                    p.answer_drawn(yes);
                 }
-            });
-            let p = pill.clone();
-            pill_win.on_now(move || {
-                if let Some(s) = p.shown() {
-                    p.answer(s.id, true);
-                }
-            });
+            };
+            pill_win.on_cancel(answer(false));
+            pill_win.on_now(answer(true));
             let p = pill.clone();
             pill_win.on_hover(move |inside| p.hover(inside));
         }
@@ -2513,6 +2523,7 @@ mod app {
                             if !w.window().is_visible() {
                                 show_pill(&w, dark_now(&settings.borrow()));
                             }
+                            pill.drawn(s.id); // what Now and Cancel answer from here on
                         }
                         None if w.window().is_visible() => {
                             let _ = w.hide();
