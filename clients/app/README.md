@@ -9,7 +9,7 @@ and the theme.
 | Part | File | What it does |
 |---|---|---|
 | Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
-| Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
+| Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment. The same variables set on the PC itself are not passed on: the app's brain uses only the keys saved in the app |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
@@ -204,7 +204,7 @@ nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
 |---|---|---|
 | Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass |
 | Voice | `voice.rs` | The tap gate, the microphone stream into the session, the microphone picker, what is spoken and when it stops |
-| Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter) and SAPI |
+| Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter; open only while there is something to play, on the default device of that moment) and SAPI |
 
 **Live.** The Live switch in the popover starts a spoken conversation:
 the microphone streams to the Live model (Settings > Voice > Live model:
@@ -232,8 +232,12 @@ stops its voice at once (the brain's `live.activity` with `interrupted`).
 Live ends with the switch, Stop, Esc twice, Quit, a brain restart (new
 settings) or a lost connection, and the microphone closes with it; a
 refusal (no key, a company not agreed to or not allowed) shows why and
-turns the switch back off. Push to talk waits while Live is on, and turning
-Live on ends a push to talk.
+turns the switch back off. Live also ends when the PC is locked or goes to
+sleep (`../windows/src/win/lockwatch.rs`) and after ten minutes in which
+nobody talked to it and nothing ran (the brain's `SKYNET_LIVE_IDLE_S`). A
+microphone that goes away is replaced by the Windows default (`voice::Steady`);
+with none left Live ends, and the popover says so. Push to talk waits while
+Live is on, and turning Live on ends a push to talk.
 
 *Asking first.* Live sends the microphone and the screen to a company
 (Google for Gemini Live, OpenAI for OpenAI Realtime), so the first time for
