@@ -16,6 +16,7 @@ pub mod probe;
 
 use skynet_client_core::backend::Backends;
 use skynet_client_core::privacy::TargetBinding;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -74,8 +75,16 @@ pub fn restore_target(target: TargetBinding) -> bool {
         return false;
     };
     let h = probe::hwnd(h);
-    // SAFETY: a window of the target, just checked; ShowWindow and
-    // SetWindowPos only show it and change its place in the z-order.
+    show_behind(h);
+    // SAFETY: a plain query.
+    !unsafe { IsIconic(h) }.as_bool()
+}
+
+/// Shows a minimized window again behind every other one, never activated
+/// ([`restore_target`], `open` in Background).
+fn show_behind(h: HWND) {
+    // SAFETY: ShowWindow and SetWindowPos only show the window the caller
+    // checked and change its place in the z-order.
     unsafe {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
@@ -87,7 +96,6 @@ pub fn restore_target(target: TargetBinding) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        !IsIconic(h).as_bool()
     }
 }
 
