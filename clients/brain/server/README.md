@@ -55,8 +55,7 @@ dropped with a warning), then SKYNET_* environment variables, then flags;
 `toml.rs`, a hand-written subset (no dates, no arrays of tables) checked
 against Python's `tomllib`. Environment variables and flags: `SKYNET_PROVIDER` (or
 `--provider`), `SKYNET_DECIDER` (`--decider`), `SKYNET_MAX_TURNS`,
-`SKYNET_MAX_SECONDS` (per task; 0 is the mode's default: 400 turns and 400
-hours in Background and Drive, 6 turns and 120 s in Dry-run and Guide),
+`SKYNET_MAX_SECONDS` (per task; 0 is the default: 400 turns and 400 hours),
 `SKYNET_MAX_TOKENS`, `SKYNET_FRAMES_PER_TURN`, `SKYNET_COORDINATE_SPACE`,
 `SKYNET_RISK_THRESHOLD`, `SKYNET_RISK_TIMEOUT_S`, `SKYNET_CONFIRMATIONS`,
 `SKYNET_STT_LANGUAGE`, `SKYNET_REASONING_EFFORT`, `SKYNET_OLLAMA_THINK`,

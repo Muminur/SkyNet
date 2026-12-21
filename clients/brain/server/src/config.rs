@@ -58,9 +58,9 @@ pub struct Config {
     /// Decider spec: `local`, `fake`, `structured:<provider spec>`.
     pub decider: String,
     pub ring_size: usize,
-    /// 0: the mode's default (`turns_for`).
+    /// 0: the default (`turns`).
     pub max_turns: u32,
-    /// 0: the mode's default (`seconds_for`).
+    /// 0: the default (`seconds`).
     pub max_seconds: f64,
     pub max_tokens: u32,
     pub frames_per_turn: usize,
@@ -490,26 +490,17 @@ impl Config {
         Ok(dropped)
     }
 
-    /// The turns one task may take. A task that acts (Background, Drive) has
-    /// room to finish: the owner's choice, 400. One that gets nowhere is
-    /// stopped long before (`Brain::after_repeat`, `Brain::only_talks`), and
-    /// Stop or Esc twice at any time. Dry-run and Guide look at one screen
-    /// that does not change by what they do.
-    pub fn turns_for(&self, mode: &str) -> u32 {
-        match mode {
-            _ if self.max_turns > 0 => self.max_turns,
-            "background" | "drive" => 400,
-            _ => 6,
-        }
+    /// The turns one task may take, in every mode and with every model: room
+    /// to finish, the owner's choice of 400. One that gets nowhere is stopped
+    /// long before (`Brain::after_repeat`, `Brain::only_talks`), and Stop or
+    /// Esc twice at any time.
+    pub fn turns(&self) -> u32 {
+        if self.max_turns > 0 { self.max_turns } else { 400 }
     }
 
-    /// How long one task may take, in seconds: 400 hours where it acts.
-    pub fn seconds_for(&self, mode: &str) -> f64 {
-        match mode {
-            _ if self.max_seconds > 0.0 => self.max_seconds,
-            "background" | "drive" => 400.0 * 3600.0,
-            _ => 120.0,
-        }
+    /// How long one task may take, in seconds: 400 hours.
+    pub fn seconds(&self) -> f64 {
+        if self.max_seconds > 0.0 { self.max_seconds } else { 400.0 * 3600.0 }
     }
 
     /// The key for `vendor` from the first of its env vars that is set.
@@ -825,18 +816,10 @@ mod load_tests {
     }
 
     #[test]
-    fn a_task_that_acts_gets_400_turns_and_400_hours() {
+    fn a_task_gets_400_turns_and_400_hours() {
         let mut c = Config::default();
-        for mode in ["background", "drive"] {
-            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (400, 400.0 * 3600.0), "{mode}");
-        }
-        // These look at one unchanging screen, or answer: more turns add nothing.
-        for mode in ["dry-run", "guide"] {
-            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (6, 120.0), "{mode}");
-        }
+        assert_eq!((c.turns(), c.seconds()), (400, 400.0 * 3600.0));
         (c.max_turns, c.max_seconds) = (8, 90.0);
-        for mode in ["background", "drive", "dry-run", "guide"] {
-            assert_eq!((c.turns_for(mode), c.seconds_for(mode)), (8, 90.0), "{mode}: the person's own numbers win");
-        }
+        assert_eq!((c.turns(), c.seconds()), (8, 90.0), "the person's own numbers win");
     }
 }

@@ -469,7 +469,7 @@ impl Brain {
         };
         let scripted = provider.as_ref().is_some_and(|p| crate::provider::scripted(p.name()));
         let demo = provider.as_ref().is_some_and(|p| crate::provider::is_demo(p.name()));
-        let (max_turns, max_seconds) = (s.cfg.turns_for(&mode), s.cfg.seconds_for(&mode));
+        let (max_turns, max_seconds) = (s.cfg.turns(), s.cfg.seconds());
         let space = match s.cfg.coordinate_space.as_str() {
             "pixels" | "norm1000" => s.cfg.coordinate_space.clone(),
             _ => provider.as_ref().map_or("pixels", |p| p.coordinate_space()).to_string(),

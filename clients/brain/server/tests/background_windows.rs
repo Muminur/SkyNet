@@ -603,7 +603,7 @@ fn stop_message(raw: &Raw) -> (String, String) {
 /// further.
 #[test]
 fn a_task_that_gets_further_is_not_stopped_after_a_few_turns() {
-    for mode in ["background", "drive"] {
+    for mode in ["background", "drive", "dry-run"] {
         let mut replies: Vec<Reply> = (0..14).map(|i| chat(&format!("click {} 300\n", 200 + i * 40))).collect();
         replies.push(chat("done \"found it\"\n"));
         let (m, _b, mut raw) = start(replies, mode, "windows");
