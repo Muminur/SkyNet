@@ -8,7 +8,9 @@ The two sections dated 2026-12-19 say what was run on the repo's own test
 window that day (Windows 11, an earlier stage of the code), and what the
 real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so they have not run), and the last
-section lists what has not been verified on a real PC at all.
+section lists what has not been verified on a real PC at all. "The final
+code" there means the code of 2026-12-20: it has changed since, and no
+real-desktop test was run on the later code.
 
 ## UI
 
@@ -17,7 +19,9 @@ sample content, light then dark; no brain, no session, no network, no
 settings read or written) and looked at, and again with
 `SLINT_SCALE_FACTOR` set to 1.0 and 1.5 (Slint's winit backend honours it;
 the shots size each window in physical pixels so the override draws the
-whole window). The committed PNGs are at this machine's 125 %. They are
+whole window). The committed PNGs were drawn again on 2026-12-21 from the
+merged tree and looked at: at 125 % (`SLINT_SCALE_FACTOR=1.25`), the confirm
+pill at 100 % (it sizes itself by the monitor's own scale). They are
 opaque (alpha 255 everywhere, with the window's real background).
 
 Common to all windows:
