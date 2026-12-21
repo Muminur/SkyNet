@@ -420,6 +420,8 @@ pub fn run<T: Transport>(
     // task on it without saying which (and the words may repeat what was
     // typed, so they are only used when the brain's own show no password entry).
     let mut failed: Option<(String, String)> = None;
+    // Why the last periodic capture failed: told once, not 4 times a second.
+    let mut unseen: Option<String> = None;
     loop {
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
@@ -449,13 +451,17 @@ pub fn run<T: Transport>(
                         preparing = Some(prepare); // kept by the Connect below
                         Some(Cmd::Connect(t))
                     }
-                    result => {
+                    Ok(None) => {
                         notify(Event::Tasks(vec![]));
-                        if let Err(e) = result {
-                            notify(Event::Disconnected(e));
-                        } else {
-                            notify(Event::Label("Choose app".into()));
-                        }
+                        notify(Event::Label("Choose app".into()));
+                        continue;
+                    }
+                    Err(e) => {
+                        // The brain did not start (a slow PC, say): tried
+                        // again below, as after a lost connection.
+                        (prepared, retry_wait) = (Some(prepare), RETRY_FIRST);
+                        notify(Event::Tasks(vec![]));
+                        notify(Event::Disconnected(e));
                         continue;
                     }
                 }
@@ -536,7 +542,7 @@ pub fn run<T: Transport>(
                 }
             },
             Some(Cmd::Ask(text)) => match client.as_mut() {
-                None => notify(Event::Error(no_session(&missing, target.is_some()))),
+                None => notify(Event::Error(no_session(&missing, target.is_some() || prepared.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
                     c.choose_display();
@@ -565,7 +571,7 @@ pub fn run<T: Transport>(
                 }
             }
             Some(Cmd::AudioEnd) => match client.as_mut() {
-                None => notify(Event::Error(no_session(&missing, target.is_some()))),
+                None => notify(Event::Error(no_session(&missing, target.is_some() || prepared.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
@@ -586,7 +592,7 @@ pub fn run<T: Transport>(
             },
             Some(Cmd::Live { on, speak }) => match client.as_mut() {
                 None if on => {
-                    let why = no_session(&missing, target.is_some());
+                    let why = no_session(&missing, target.is_some() || prepared.is_some());
                     notify(Event::Live { on: false, error: Some(why) });
                 }
                 None => {}
@@ -626,6 +632,10 @@ pub fn run<T: Transport>(
                         notify(Event::Error(e));
                     }
                 }
+                // Nothing runs now. Stopped while the brain still wrote down
+                // what was said, no task ever says so.
+                busy = false;
+                pill.stop_flag().clear();
             }
             None => {}
         }
@@ -644,25 +654,33 @@ pub fn run<T: Transport>(
             target = Some(user);
         }
         // The connection was lost (or never made): try again, with a
-        // growing wait, as long as there is a target. A new target resets it.
+        // growing wait, as long as there is a target, or one to resolve (the
+        // brain never started yet). A new target resets it.
         // Each try resolves the brain again (`Prepare`), so a brain that died
         // is started again and its new port used. Background's app missing
         // is not the brain's fault: nothing is tried until the person acts.
         if client.is_none()
             && missing.is_none()
-            && let Some(t) = target.clone()
+            && (target.is_some() || prepared.is_some())
         {
             let now = Instant::now();
             match retry_at {
                 None => retry_at = Some(now + retry_wait),
                 Some(at) if now >= at => {
-                    let fresh = match prepared.as_ref().map(|p| p()) {
-                        None | Some(Ok(None)) => Ok(t),
-                        Some(Ok(Some(new))) => Ok(Target { url: new.url, ..t }),
-                        Some(Err(e)) => Err(e),
+                    let fresh = match (prepared.as_ref().map(|p| p()), target.clone()) {
+                        (None | Some(Ok(None)), t) => Ok(t),
+                        (Some(Ok(Some(new))), Some(t)) => Ok(Some(Target { url: new.url, ..t })),
+                        (Some(Ok(new)), None) => Ok(new),
+                        (Some(Err(e)), _) => Err(e),
                     };
                     client = match fresh {
-                        Ok(t) => {
+                        Ok(None) => {
+                            // The brain runs now, and there is no app to work in.
+                            (prepared, retry_at) = (None, None);
+                            notify(Event::Label("Choose app".into()));
+                            continue;
+                        }
+                        Ok(Some(t)) => {
                             let c = open(&t, &notify, &pill, &mut connect, &mut missing);
                             target = Some(t);
                             c
@@ -698,6 +716,11 @@ pub fn run<T: Transport>(
         match step {
             Ok(Some(ev)) => match ev {
                 BrainEvent::Label(l) => {
+                    if l.label == "Paused" {
+                        // Said "stop": nothing runs, and with no task no
+                        // update says so. (A task still active says it next.)
+                        busy = false;
+                    }
                     notify(Event::Label(l.label));
                     // What it is doing, when it says (the next label replaces it).
                     if let Some(detail) = l.detail.filter(|d| !d.trim().is_empty()) {
@@ -770,7 +793,7 @@ pub fn run<T: Transport>(
                     }));
                     tasks.insert(id.clone(), TaskRow { id, title: t.title, state: t.state });
                     busy = tasks.values().any(|r| r.state == "active");
-                    notify(Event::Tasks(tasks.values().rev().take(20).cloned().collect()));
+                    notify(Event::Tasks(newest_first(&tasks)));
                     if restore.is_some() {
                         restore_at = replay_over(&tasks).then(|| restore_at.unwrap_or(Instant::now() + REPLAY_SETTLE));
                     }
@@ -790,6 +813,9 @@ pub fn run<T: Transport>(
                 if live.end() {
                     notify(Event::Live { on: false, error: None });
                 }
+                // The brain is gone, and its tasks with it: none is "Working".
+                tasks.clear();
+                notify(Event::Tasks(vec![]));
                 notify(Event::Disconnected(format!("Lost the connection to the brain ({e}). Reconnecting…")));
                 if restore.is_some() {
                     restore_at = Some(Instant::now()); // a lost replay: the user's mode again
@@ -840,6 +866,8 @@ pub fn run<T: Transport>(
             notify(Event::Label("Stopped".into()));
             client = None;
             busy = false;
+            tasks.clear();
+            notify(Event::Tasks(vec![]));
             if let Some(user) = restore.take() {
                 // Stopped during a replay: the fresh session is the user's own.
                 (target, restore_at) = (Some(user), None);
@@ -852,8 +880,13 @@ pub fn run<T: Transport>(
             continue;
         }
         if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
-            if let Err(e) = c.capture_once() {
-                notify(Event::Error(e));
+            match c.capture_once() {
+                Ok(_) => unseen = None,
+                Err(e) if unseen.as_ref() == Some(&e) => {}
+                Err(e) => {
+                    notify(Event::Error(e.clone()));
+                    unseen = Some(e);
+                }
             }
             last_frame = Instant::now();
             if c.target_gone() {
@@ -863,6 +896,15 @@ pub fn run<T: Transport>(
             }
         }
     }
+}
+
+/// The popover's tasks: the last 20, newest first. The brain numbers them, so
+/// task 10 is newer than task 9.
+fn newest_first(tasks: &BTreeMap<String, TaskRow>) -> Vec<TaskRow> {
+    let mut rows: Vec<TaskRow> = tasks.values().cloned().collect();
+    rows.sort_by(|a, b| (b.id.parse::<u64>().ok(), &b.id).cmp(&(a.id.parse::<u64>().ok(), &a.id)));
+    rows.truncate(20);
+    rows
 }
 
 /// The session's mode as History keeps it ("" without a target).
@@ -1171,7 +1213,7 @@ fn retitle(
         }));
     }
     if changed {
-        notify(Event::Tasks(tasks.values().rev().take(20).cloned().collect()));
+        notify(Event::Tasks(newest_first(tasks)));
     }
 }
 
@@ -1332,11 +1374,12 @@ fn open<T: Transport>(
     if let Some(cb) = parts.clipboard {
         c.set_clipboard(cb);
     }
+    c.set_stop_flag(pill.stop_flag().clone());
     let (p, n, limit, app) = (pill.clone(), notify.clone(), t.countdown_s, t.app.clone());
-    c.set_confirmer(Box::new(move |r| {
+    c.set_confirmer(Box::new(move |r, stopped| {
         // Plain words for what, where and why; the line only when nothing better exists.
         let said = crate::confirm_text::describe(&r.summary, r.reason.as_deref(), app.as_deref());
-        p.ask(&said, wait_s(r.countdown_s, limit), || n(Event::Confirm))
+        p.ask_unless(&said, wait_s(r.countdown_s, limit), || n(Event::Confirm), stopped)
     }));
     match c.start(Duration::from_secs(5)) {
         Ok(created) => {
@@ -2190,6 +2233,212 @@ mod tests {
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         assert_eq!(lives(&seen), [Event::Live { on: false, error: None }]);
+    }
+
+    /// How many frames the client sends in 700 ms (one every `FRAME_EVERY`
+    /// while it works, none while nothing runs).
+    fn frames(brain: &mut MemTransport) -> usize {
+        // What was sent before is not counted.
+        while let Ok(Some(_)) = brain.recv(Duration::from_millis(1)) {}
+        let end = Instant::now() + Duration::from_millis(700);
+        let mut n = 0;
+        while Instant::now() < end {
+            if let Ok(Some(skynet_client_core::transport::Incoming::Text(t))) = brain.recv(Duration::from_millis(20)) {
+                n += usize::from(serde_json::from_str::<Value>(&t).unwrap()["type"] == ev::FRAME_META);
+            }
+        }
+        n
+    }
+
+    /// Stop, or a spoken "stop", while the brain still writes down what was
+    /// said: no task ever says it is over, and the screen must not be sent on.
+    #[test]
+    fn no_screen_is_sent_after_a_stop_without_a_task() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::AudioEnd).unwrap();
+        recv(&mut brain, "input.audio.end");
+        assert!(frames(&mut brain) >= 1, "the brain is listening: frames flow");
+        tx.send(Cmd::Stop).unwrap();
+        recv(&mut brain, "computer.input.nack");
+        assert_eq!(frames(&mut brain), 0, "after Stop");
+
+        tx.send(Cmd::AudioEnd).unwrap();
+        recv(&mut brain, "input.audio.end");
+        assert!(frames(&mut brain) >= 1);
+        brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 90, &json!({"label": "Paused"}))).unwrap();
+        assert!(told(&seen, &Event::Label("Paused".into())));
+        assert_eq!(frames(&mut brain), 0, "after \"stop\" was said");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// Esc twice while a task runs: the popover's list is empty, and the
+    /// fresh session sends no screen for the old task.
+    #[test]
+    fn esc_twice_clears_the_tasks_and_sends_no_more_screens() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut transports, mut brains): (Vec<_>, Vec<_>) = (0..2).map(|_| mem_pair()).unzip();
+        transports.reverse();
+        for b in brains.iter_mut() {
+            b.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &json!({"session": "s_1", "brain": "skynet/0.2"}))).unwrap();
+        }
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let esc = Arc::new(AtomicBool::new(false));
+        let e2 = esc.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transports.pop().ok_or("two connections in this test")?;
+                let e3 = e2.clone();
+                let monitor: UserMonitor = Box::new(move || {
+                    let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+                    if e3.swap(false, Ordering::SeqCst) { vec![key(10.0), key(10.3)] } else { vec![] }
+                });
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Ask("open the settings".into())).unwrap();
+        recv(&mut brains[0], "input.text.append");
+        let task = |state| json!({"task_id": 1, "state": state, "title": "open the settings"});
+        brains[0].send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task("active"))).unwrap();
+        let active = Event::Tasks(vec![TaskRow { id: "1".into(), title: "open the settings".into(), state: "active".into() }]);
+        assert!(told(&seen, &active));
+        esc.store(true, Ordering::SeqCst);
+        recv(&mut brains[1], "session.create");
+        let last = |seen: &Mutex<Vec<Event>>| {
+            seen.lock().unwrap().iter().rev().find(|e| matches!(e, Event::Tasks(_))).cloned()
+        };
+        assert_eq!(last(&seen), Some(Event::Tasks(vec![])), "nothing is \"Working\"");
+        // The new brain says something: the old task must not count as running.
+        brains[1].send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &json!({"code": "audio", "message": "No speech heard"}))).unwrap();
+        assert!(told(&seen, &Event::Error("No speech heard".into())));
+        assert_eq!(frames(&mut brains[1]), 0);
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn a_lost_brain_leaves_no_task_working() {
+        let (tx, seen, mut brain, session) = connected();
+        let task = json!({"task_id": 1, "state": "active", "title": "open the settings"});
+        brain.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)).unwrap();
+        let active = Event::Tasks(vec![TaskRow { id: "1".into(), title: "open the settings".into(), state: "active".into() }]);
+        assert!(told(&seen, &active));
+        drop(brain);
+        assert!(until(|| seen.lock().unwrap().iter().any(|e| matches!(e, Event::Disconnected(_)))));
+        let last = seen.lock().unwrap().iter().rev().find(|e| matches!(e, Event::Tasks(_))).cloned();
+        assert_eq!(last, Some(Event::Tasks(vec![])));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    fn until(done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// The first start of the brain fails (it did not answer in time): it is
+    /// tried again, as after a lost connection.
+    #[test]
+    fn a_brain_that_did_not_start_is_tried_again() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &json!({"session": "s_1", "brain": "skynet/0.2"}))).unwrap();
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let starts = Mutex::new(0);
+        tx.send(Cmd::Prepare(Box::new(move || {
+            let mut n = starts.lock().unwrap();
+            *n += 1;
+            if *n < 3 { Err("the brain did not start within 20 s".into()) } else { Ok(Some(target())) }
+        })))
+        .unwrap();
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        recv(&mut brain, "session.create");
+        assert!(told(&seen, &Event::Connected { brain: "skynet/0.2".into() }));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&Event::Disconnected("the brain did not start within 20 s".into())));
+        assert!(seen.contains(&Event::Error(offline_note(true))), "a request meanwhile hears it is on its way: {seen:?}");
+    }
+
+    #[test]
+    fn a_capture_that_keeps_failing_is_told_once() {
+        use skynet_client_core::backend::{Capture, Frame};
+        use skynet_client_core::privacy::{CapturePlan, WindowInfo};
+        use skynet_client_core::protocol::DisplayInfo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The first frame works, then the graphics device is gone.
+        struct Broken(fakes::FakeCapture, Arc<AtomicUsize>);
+        impl Capture for Broken {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                self.0.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.0.display_bounds(display)
+            }
+            fn windows(&self) -> Vec<WindowInfo> {
+                self.0.windows()
+            }
+            fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                match self.1.fetch_add(1, Ordering::SeqCst) {
+                    0 => self.0.grab(display, plan),
+                    _ => Err("capture: device".into()),
+                }
+            }
+        }
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(transport);
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &json!({"session": "s_1", "brain": "skynet/0.2"}))).unwrap();
+        let (tx, rx) = channel();
+        let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let s2 = seen.clone();
+        let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let g2 = grabs.clone();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                let mut backends = fakes::backends(None).0;
+                backends.capture = Box::new(Broken(fakes::FakeCapture::new(), g2.clone()));
+                Ok(Parts { transport: t, backends, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert!(until(|| grabs.load(Ordering::SeqCst) >= 4), "it keeps trying");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let errors = seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Error(_))).count();
+        assert_eq!(errors, 1, "{:?}", seen.lock().unwrap());
+    }
+
+    #[test]
+    fn task_10_is_newer_than_task_9() {
+        let row = |id: &str| (id.to_string(), TaskRow { id: id.into(), title: String::new(), state: "done".into() });
+        let ids = |t: &BTreeMap<String, TaskRow>| newest_first(t).into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(&["1", "2", "9", "10", "11"].map(row).into()), ["11", "10", "9", "2", "1"]);
+        let many: BTreeMap<_, _> = (1..=30).map(|n| row(&n.to_string())).collect();
+        assert_eq!(ids(&many), (11..=30).rev().map(|n| n.to_string()).collect::<Vec<_>>(), "the newest 20");
     }
 
     #[test]
