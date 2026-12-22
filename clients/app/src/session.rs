@@ -7,8 +7,8 @@
 //! sent), so nothing is shared while SkyNet sits idle in the tray.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Backends;
@@ -21,7 +21,7 @@ use skynet_client_core::protocol::{
 };
 use skynet_client_core::safety::{ConfirmPolicy, line_enters_keys};
 use skynet_client_core::session::UserMonitor;
-use skynet_client_core::transport::Transport;
+use skynet_client_core::transport::{Transport, Waker};
 use skynet_client_core::{Client, ClientConfig};
 
 use crate::history::{Step, TaskUpdate};
@@ -386,6 +386,12 @@ pub fn run<T: Transport>(
     pill: Pill,
     mut connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
 ) {
+    // A request that comes while the session waits for the brain ends that wait.
+    let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
+    let cmds = pass_on(cmds, waker.clone());
+    let mut connect = |t: &Target| {
+        connect(t).inspect(|p| *waker.lock().unwrap_or_else(|e| e.into_inner()) = p.transport.waker())
+    };
     let mut client: Option<Client<T>> = None;
     // The last Prepare's resolver: a reconnect asks it again for the brain's
     // port, so a brain that died is started again. None after a bare Connect.
@@ -475,8 +481,8 @@ pub fn run<T: Transport>(
             }
             other => other,
         };
-        // More microphone audio is probably queued: take it before waiting.
-        let audio = matches!(cmd, Some(Cmd::Audio(_)));
+        // More requests may be queued: take them all before waiting.
+        let more = cmd.is_some();
         // Asked, talked or Live during a replay: that is for the user's own
         // mode, which comes back first.
         if matches!(cmd, Some(Cmd::Ask(_) | Cmd::Audio(_) | Cmd::Live { on: true, .. }))
@@ -730,7 +736,7 @@ pub fn run<T: Transport>(
         // What a password entry taught holds for its own session only.
         secrets.follow(c.session.as_deref());
         let frame_in = (busy || live.on()).then(|| FRAME_EVERY.saturating_sub(last_frame.elapsed()));
-        let wait = pump_wait(audio, live.on(), frame_in);
+        let wait = pump_wait(more, live.on(), frame_in);
         let step = (|| -> Result<Option<BrainEvent>, String> {
             c.poll_user()?;
             c.pump(wait)
@@ -935,11 +941,37 @@ pub fn run<T: Transport>(
     }
 }
 
+/// The requests from `from`, in order, on a channel of the session's own; after
+/// each one (and after the last, when the UI goes away) the session is woken.
+fn pass_on(from: Receiver<Cmd>, waker: Arc<Mutex<Option<Waker>>>) -> Receiver<Cmd> {
+    let (tx, rx) = channel();
+    let wake = move || {
+        if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            w.wake();
+        }
+    };
+    std::thread::spawn(move || {
+        for cmd in from {
+            let quit = matches!(cmd, Cmd::Quit);
+            if tx.send(cmd).is_err() {
+                return; // the session ended
+            }
+            wake();
+            if quit {
+                return;
+            }
+        }
+        drop(tx);
+        wake();
+    });
+    rx
+}
+
 /// How long one pump may wait for the brain. `frame_in`: the time until the
 /// next look at the screen (zero: due now), None while nothing runs.
-fn pump_wait(audio: bool, live: bool, frame_in: Option<Duration>) -> Duration {
+fn pump_wait(more: bool, live: bool, frame_in: Option<Duration>) -> Duration {
     // Live streams the microphone: never sit on its chunks for long.
-    let slice = if audio { Duration::ZERO } else if live { Duration::from_millis(20) } else { Duration::from_millis(100) };
+    let slice = if more { Duration::ZERO } else if live { Duration::from_millis(20) } else { Duration::from_millis(100) };
     frame_in.map_or(slice, |d| d.min(slice))
 }
 
@@ -1454,7 +1486,7 @@ mod tests {
     use skynet_client_core::plan::{Held, PlannedEvent};
     use skynet_client_core::protocol::{encode, ev};
     use skynet_client_core::safety::{UserEvent, UserEventKind};
-    use skynet_client_core::transport::{MemTransport, mem_pair};
+    use skynet_client_core::transport::{MemTransport, Waker, mem_pair};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1496,7 +1528,7 @@ mod tests {
         assert_eq!(pump_wait(false, false, Some(Duration::ZERO)), Duration::ZERO, "overdue: taken now");
         assert_eq!(pump_wait(false, true, Some(ms(250))), ms(20), "Live's own slice");
         assert_eq!(pump_wait(false, true, Some(ms(5))), ms(5));
-        assert_eq!(pump_wait(true, true, Some(ms(250))), Duration::ZERO, "more audio may be queued");
+        assert_eq!(pump_wait(true, true, Some(ms(250))), Duration::ZERO, "more requests may be queued");
         // One second of a task, on a clock that only the waits move: a frame every 250 ms.
         let (mut now, mut last, mut frames, mut pumps) = (ms(0), ms(0), vec![], 0);
         while now < ms(1000) {
@@ -1508,6 +1540,55 @@ mod tests {
             }
         }
         assert_eq!((frames, pumps), (vec![250, 500, 750, 1000], 12), "and it never spins");
+    }
+
+    /// A transport whose waits only a message or a waker ends (30 s otherwise).
+    struct Patient(MemTransport);
+    impl Transport for Patient {
+        fn send_text(&mut self, text: String) -> Result<(), String> {
+            self.0.send_text(text)
+        }
+        fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+            self.0.send_binary(bytes)
+        }
+        fn recv(&mut self, timeout: Duration) -> Result<Option<skynet_client_core::transport::Incoming>, String> {
+            self.0.recv(if timeout.is_zero() { timeout } else { Duration::from_secs(30) })
+        }
+        fn waker(&self) -> Option<Waker> {
+            self.0.waker()
+        }
+    }
+
+    /// A request ends the session's wait for the brain: it does not sit out
+    /// the pump. Several at once are each taken once, in order.
+    #[test]
+    fn a_request_is_taken_when_it_comes_not_after_the_pump() {
+        let (transport, mut brain) = mem_pair();
+        let mut transport = Some(Patient(transport));
+        let (tx, rx) = channel();
+        let session = std::thread::spawn(move || {
+            run(rx, Arc::new(|_| {}), Pill::default(), move |_t| {
+                let t = transport.take().ok_or("one connection in this test")?;
+                Ok(Parts { transport: t, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brain, "session.create");
+        let ask = |t: &str| tx.send(Cmd::Ask(t.into())).unwrap();
+        ask("one");
+        assert_eq!(recv(&mut brain, "input.text.append")["data"]["text"], "one"); // within 5 s
+        for t in ["two", "three", "four"] {
+            ask(t);
+        }
+        for t in ["two", "three", "four"] {
+            assert_eq!(recv(&mut brain, "input.text.append")["data"]["text"], t);
+        }
+        tx.send(Cmd::Stop).unwrap();
+        recv(&mut brain, "computer.input.nack");
+        drop(tx); // the UI went away: the session ends too
+        session.join().unwrap();
     }
 
     #[test]
