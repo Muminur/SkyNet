@@ -166,18 +166,16 @@ struct Reader {
     asked: Vec<usize>,
 }
 
-/// Whether an element is a password field, asked of the app now and not only
-/// of the tree read before (`cached`): a field can turn into one since. What
-/// cannot be read counts as one ([`uia::password_now`]). Asked before any
-/// value is, by a read and by an action.
-fn password_now(e: &IUIAutomationElement, cached: bool) -> bool {
+/// IsPassword asked of the app now, not taken from the tree read before (a
+/// field can turn into a password field since); None when it cannot be read.
+/// For [`uia::password_now`], before any value is asked for.
+fn live_password(e: &IUIAutomationElement) -> Option<bool> {
     // SAFETY: a property read on an element of this reader's client.
-    let live = unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()).ok();
-    uia::password_now(cached, live)
+    unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()).ok()
 }
 
 /// The value of a live element (ValuePattern.Value) in one call; None when
-/// it has no value pattern. Only after [`password_now`] said no.
+/// it has no value pattern. Only through [`uia::checked_value`].
 fn value_of(e: &IUIAutomationElement) -> Option<String> {
     // SAFETY: a property read on an element of this reader's client. `true`:
     // no value pattern is answered as such, not as an empty text.
@@ -243,12 +241,11 @@ impl Reader {
             };
             self.store.push(e.clone());
             if uia::reads_value(control_type, is_password, under_password) {
-                out.is_password = password_now(e, is_password);
-                if !out.is_password {
+                (out.is_password, out.value) = uia::checked_value(is_password, live_password(e), || {
                     #[cfg(test)]
                     self.asked.push(out.handle);
-                    out.value = value_of(e).map(|v| uia::clip_value(&v));
-                }
+                    value_of(e)
+                });
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
@@ -360,7 +357,7 @@ impl Reader {
             // Typing by element: the field's IsPassword as it is now, not as
             // the tree said when it was read (a field can turn into a
             // password field since), read before anything else is.
-            e.is_password = password_now(&live, e.is_password);
+            e.is_password = uia::password_now(e.is_password, live_password(&live));
         }
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
@@ -418,6 +415,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, ChildStdout, Command, Stdio};
+    use std::sync::{Mutex, MutexGuard};
     use windows::Win32::Foundation::{HWND, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DispatchMessageW, ES_PASSWORD, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG,
@@ -508,6 +506,7 @@ mod tests {
         target: TargetBinding,
         /// Kept open: the process still prints to it.
         _out: BufReader<ChildStdout>,
+        _turn: MutexGuard<'static, ()>,
     }
 
     impl Drop for TestWindow {
@@ -518,7 +517,11 @@ mod tests {
     }
 
     impl TestWindow {
+        /// One at a time: when threads of a process start UI Automation for
+        /// the first time at once, CreateCacheRequest fails (0x80004005).
         fn open() -> TestWindow {
+            static TURN: Mutex<()> = Mutex::new(());
+            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             crate::win::init().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
@@ -536,7 +539,7 @@ mod tests {
                 .expect("the window opened");
             let pid = process.id();
             let target = TargetBinding { pid, start_time: probe::start_time(pid).unwrap() };
-            TestWindow { process, top, target, _out: out }
+            TestWindow { process, top, target, _out: out, _turn: turn }
         }
 
         fn control(&self, id: i32) -> HWND {
@@ -608,11 +611,14 @@ mod tests {
         // SAFETY: a plain query.
         assert!(!unsafe { IsWindow(Some(probe::hwnd(field))) }.as_bool(), "it is gone");
         let (live, stored) = window.stored(&reader, TURNS_ID);
-        // SAFETY: a property read on an element that is gone: an error.
-        assert!(unsafe { live.CurrentIsPassword() }.is_err(), "the live check fails");
-        assert!(!reader.asked.contains(&stored.handle), "its value was requested");
-        assert_eq!(stored.value, None);
-        assert!(stored.is_password, "unreadable: counts as one");
+        // Windows 11 answers with an error, Windows Server 2022 with "no".
+        // (What an error means is tested on any of them in `uia`.)
+        let answer = live_password(live);
+        if answer.is_none() {
+            assert!(!reader.asked.contains(&stored.handle), "its value was requested");
+            assert!(stored.is_password, "unreadable: counts as one");
+        }
+        assert_eq!(stored.value, None, "the live check answered {answer:?}");
         assert!(!format!("{nodes:?} {:?}", reader.last).contains(SECRET));
         assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
     }
