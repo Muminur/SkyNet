@@ -5,7 +5,9 @@
 
 Every number in BENCHMARKS.md comes from a raw run file written by
 scripts/bench_speed.py: the tables, the settings, the machine, the date and
-the changes listed under each table. Nothing is typed in by hand, and a test
+the changes listed under each table. The Windows section comes from
+benchmarks/windows/, whose runs were made with a tool that is not in this
+repository. Nothing is typed in by hand, and a test
 (tests/test_bench_report.py) fails when the committed file differs from what
 this script renders.
 """
@@ -154,6 +156,17 @@ SECTIONS = (
 )
 
 
+# The cases of benchmarks/windows/local-overhead.json, in words.
+WINDOWS_CASES = {
+    "background-type-1turn": "Background, typing, one model call",
+    "background-type-3turns": "Background, typing, three model calls",
+    "background-type-3turns-slowtree": "the same in an app whose elements are slow to read",
+    "drive-notepad-3turns": "Drive, Notepad, three model calls",
+    "dryrun-notepad": "Dry-run, Notepad, with a planned wait",
+    "guide-format-menu": "Guide, pointing at a menu",
+}
+
+
 def load(name: str, runs_dir: Path) -> dict:
     return json.loads((runs_dir / f"{name}.json").read_text(encoding="utf-8"))
 
@@ -229,13 +242,56 @@ def changes(step: Step, data: dict, before: dict) -> list[str]:
     return out
 
 
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values)
+
+
+def windows_section(runs_dir: Path) -> list[str]:
+    """What SkyNet itself adds to a task on Windows, before and after."""
+    name = "windows/local-overhead"
+    data = load(name, runs_dir)
+    before, after, call = data["before"], data["after"], data["model_call"]
+    rows = [(f"`{c}`: {what}", before["cases"][c], after["cases"][c]) for c, what in WINDOWS_CASES.items()]
+    rows.append(("**mean of the cases**", before["mean"], after["mean"]))
+    three, wait = "background-type-3turns", "dryrun-notepad"
+    model = 3 * call["ms"]
+    old, new = (model + _mean(side["cases"][three]) for side in (before, after))
+    return [
+        "",
+        "## Windows: what SkyNet itself adds to a task",
+        "",
+        "The time a task spends in the Windows app and the brain, from the request to the end of the task, without "
+        "the time of the model. Lower is better. Recorded tasks are replayed through the app's real session loop "
+        "and the real brain. The model, the Windows mouse and keyboard input and the reading of an app's elements "
+        "are stand-ins replayed from recordings, so this is not the time of a whole task on a real desktop. The "
+        "recordings show a real screen and are not published, so unlike the tables above this one cannot be rerun "
+        "from the repository.",
+        "",
+        f"{len(before['mean'])} runs before and {len(after['mean'])} after, each case replayed {data['rounds']} times "
+        f"per run. {data['machine']}, {data['date']}. Commits {before['commit']} and {after['commit']}. "
+        f"Raw: [`{name}.json`](benchmarks/{name}.json).",
+        "",
+        "| case | before (ms) | after (ms) | change (ms) |",
+        "|---|---:|---:|---:|",
+        *(f"| {label} | {_mean(b):.0f} | {_mean(a):.0f} | {_mean(a) - _mean(b):+.0f} |" for label, b, a in rows),
+        "",
+        "What changed: the app and the brain now go on when something happens (a request, a message, the next frame "
+        "being due, the end of a turn) instead of at their next look, and Dry-run no longer sits out a wait it only "
+        f"plans. That wait is most of the gain of `{wait}`, and a good part of the gain of the mean.",
+        "",
+        f"The model still takes most of the time. A real call took about {call['ms'] / 1000:.1f} s the same day "
+        f"({call['model']}), roughly {call['share']} of a step. With three such calls, `{three}` goes from about "
+        f"{old / 1000:.1f} s to {new / 1000:.1f} s, {(old - new) / old * 100:.0f}% less.",
+    ]
+
+
 def render(runs_dir: Path = RUNS) -> str:
     lines = [
         "# Benchmarks",
         "",
         "How long SkyNet takes from the moment you stop talking to what you see: feedback, the first action and "
         "the first written answer. Everything here runs offline with no model, no network and no real input, so "
-        "anyone can rerun it.",
+        "anyone can rerun it, except for the last section: what SkyNet itself adds to a task on Windows.",
         "",
         "```sh",
         "make bench-speed                                   # the speed tables",
@@ -283,6 +339,7 @@ def render(runs_dir: Path = RUNS) -> str:
                 diff = changes(step, data, load(step.vs, runs_dir))
                 if diff:
                     lines += ["", *diff]
+    lines += windows_section(runs_dir)
     return "\n".join(lines) + "\n"
 
 

@@ -15,7 +15,7 @@ and the theme.
 | Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
-| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
+| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
 | Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
@@ -326,7 +326,7 @@ The real microphone is checked by an ignored test:
   A Dry-run task that ran to its end is *Planned*, not Done, and its
   actions read as plans ("Would click", "Would type"), because nothing was
   clicked or typed; lines that type or press keys are masked as described
-  under Password fields.
+  under Password fields. A planned wait is listed but not waited for.
   *Replay in Dry-run* sends the task's request again, marked as a replay
   (the brain starts it as a model task, so it is never remembered), in a
   dry-run session with the same app scope: nothing is clicked or typed.
