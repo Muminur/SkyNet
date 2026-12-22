@@ -716,6 +716,7 @@ fn openai_live_without_its_key_names_the_variable_and_never_falls_back() {
 fn openai_live_with_its_consent_hears_sees_speaks_and_gates_its_lines() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (heard, all_heard) = std::sync::mpsc::channel::<()>();
     let mock: JoinHandle<(Vec<Value>, Value)> = std::thread::spawn(move || {
         let mut got = vec![];
         let (mut ws, uri, headers) = accept(&listener);
@@ -752,7 +753,10 @@ fn openai_live_with_its_consent_hears_sees_speaks_and_gates_its_lines() {
             "call_id": "c1", "name": "act", "arguments": "{\"lines\": [\"press enter\", \"type \\\"sudo ls\\\"\"]}"}}));
         let out = read_until(&mut ws, &mut got, |v| v["item"]["type"] == "function_call_output");
         send(&mut ws, json!({"type": "response.done", "response": {"status": "completed"}}));
-        std::thread::sleep(Duration::from_millis(300));
+        // Closed only once the brain has read that: this socket still holds
+        // messages nobody reads, so its close is a reset, and Windows then
+        // drops what the brain has not read yet.
+        let _ = all_heard.recv();
         let _ = ws.close(None);
         let _ = ws.flush();
         (got, out)
@@ -767,12 +771,14 @@ fn openai_live_with_its_consent_hears_sees_speaks_and_gates_its_lines() {
     assert_eq!(on["data"], json!({"on": true, "provider": OPENAI_LIVE, "fps": 0.5, "audio_rate": 24000}));
     r.frame();
     r.talk(0.3, true);
+    let said = r.until(|m| m["type"] == "live.transcript" && m["data"]["final"] == true).unwrap();
+    assert_eq!(said["data"], json!({"role": "agent", "text": "On it", "final": true}));
+    heard.send(()).unwrap();
     let off = r.until(|m| m["type"] == "live.state").unwrap();
     assert!(off["data"]["error"].as_str().unwrap().starts_with("live session closed: OpenAI Realtime closed the connection"), "{off}");
     let (_, out) = mock.join().unwrap();
     // The voice reached the client as it came, at the rate live.state told.
     assert_eq!(r.voice, vec![vec![0u8; 8], vec![1, 2, 3, 4]]);
-    assert!(r.seen.iter().any(|m| m["type"] == "live.transcript" && m["data"] == json!({"role": "agent", "text": "On it", "final": true})));
     // The model's lines went through the safety gate like any other.
     let lines = r.lines();
     assert!(lines.iter().any(|l| l.starts_with("press enter")), "{lines:?}");
