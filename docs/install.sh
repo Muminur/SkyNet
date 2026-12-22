@@ -61,7 +61,7 @@ release_base() {
 # fetch <url> <file>: HTTPS only (file:// for a local mirror), redirects HTTPS only.
 fetch() {
   curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$2" "$1" \
-    || fail "could not download $1 (is there a release with this file yet?)"
+    || fail "could not download $1 (is there a release with this file yet? If not, build from source: https://github.com/Muminur/SkyNet)"
 }
 
 sha256_of() {
