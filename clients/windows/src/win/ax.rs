@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn a_field_that_is_gone_before_its_value_is_read_has_none() {
+    fn a_field_that_is_gone_before_its_value_is_read_gives_no_text() {
         let window = TestWindow::open();
         let mut reader = Reader::new(true).unwrap();
         let field = window.control(TURNS_ID).0 as isize;
@@ -611,14 +611,20 @@ mod tests {
         // SAFETY: a plain query.
         assert!(!unsafe { IsWindow(Some(probe::hwnd(field))) }.as_bool(), "it is gone");
         let (live, stored) = window.stored(&reader, TURNS_ID);
-        // Windows 11 answers with an error, Windows Server 2022 with "no".
-        // (What an error means is tested on any of them in `uia`.)
-        let answer = live_password(live);
-        if answer.is_none() {
-            assert!(!reader.asked.contains(&stored.handle), "its value was requested");
-            assert!(stored.is_password, "unreadable: counts as one");
+        // (What an answer that fails means is tested on any system in `uia`.)
+        match live_password(live) {
+            // Windows 11: an error.
+            None => {
+                assert!(!reader.asked.contains(&stored.handle), "its value was requested");
+                assert_eq!(stored.value, None);
+                assert!(stored.is_password, "unreadable: counts as one");
+            }
+            // Windows Server 2022: "no", and an empty text, for a control that is gone.
+            Some(answer) => {
+                assert!(!answer);
+                assert!(stored.value.as_deref().unwrap_or_default().is_empty(), "text of a field that is gone");
+            }
         }
-        assert_eq!(stored.value, None, "the live check answered {answer:?}");
         assert!(!format!("{nodes:?} {:?}", reader.last).contains(SECRET));
         assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
     }
