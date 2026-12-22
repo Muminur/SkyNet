@@ -100,6 +100,9 @@ pub struct Config {
     pub log_sessions: bool,
     pub key_envs: BTreeMap<String, Vec<String>>,
     pub base_urls: BTreeMap<String, String>,
+    /// OpenRouter providers to try first, in order (`provider_slugs`). Empty:
+    /// OpenRouter chooses, and its requests say nothing about providers.
+    pub openrouter_providers: Vec<String>,
     /// Live mode's realtime model (`gemini-live:gemini-4-live`).
     pub live_provider: String,
     /// With speech on this computer, Gemini Live may still hear and see
@@ -176,6 +179,7 @@ impl Default for Config {
                 .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
                 .collect(),
             base_urls: DEFAULT_BASE_URLS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            openrouter_providers: vec![],
             live_provider: "gemini-live:gemini-4-live".into(),
             allow_gemini_live: false,
             allow_openai_live: false,
@@ -209,6 +213,40 @@ fn truthy(raw: &str) -> bool {
 /// empty ones left out ("" is none).
 pub fn live_agreed_list(raw: &str) -> Vec<String> {
     raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+/// The longest OpenRouter provider slug taken, and the most of them.
+pub const MAX_PROVIDER_SLUG: usize = 64;
+pub const MAX_PROVIDER_SLUGS: usize = 10;
+
+/// OpenRouter provider slugs (`google-vertex/global`) from a setting, in
+/// order (None: an entry that is no text). A bad one is left out: the second
+/// list says which and why, never what it held, which may be a key pasted in
+/// the wrong place.
+pub fn provider_slugs<'a>(items: impl IntoIterator<Item = Option<&'a str>>) -> (Vec<String>, Vec<String>) {
+    let (mut slugs, mut warnings) = (vec![], vec![]);
+    for (i, item) in items.into_iter().enumerate() {
+        let slug = item.map(str::trim);
+        match slug {
+            Some("") => {}
+            Some(s)
+                if s.len() <= MAX_PROVIDER_SLUG
+                    && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'/' | b'_' | b'.' | b'-')) =>
+            {
+                if slugs.len() == MAX_PROVIDER_SLUGS {
+                    warnings.push(format!("entry {} and later ignored: at most {MAX_PROVIDER_SLUGS} are used", i + 1));
+                    break;
+                }
+                slugs.push(s.to_string());
+            }
+            _ => warnings.push(format!(
+                "entry {} ignored: not a provider slug (lower-case letters, digits and / _ . -, at most \
+                 {MAX_PROVIDER_SLUG} characters)",
+                i + 1
+            )),
+        }
+    }
+    (slugs, warnings)
 }
 
 impl Config {
@@ -380,6 +418,9 @@ impl Config {
         if let Some(v) = env("SKYNET_ALLOWED_DECIDERS") {
             c.allowed_deciders = list(v);
         }
+        if let Some(v) = env("SKYNET_OPENROUTER_PROVIDERS") {
+            c.set_openrouter_providers(v.split(',').map(Some));
+        }
         Ok(())
     }
 
@@ -450,6 +491,11 @@ impl Config {
                         self.allowed_deciders = items;
                     }
                 }
+                // A preference: a bad value is ignored, not a reason not to start.
+                "openrouter_providers" => match value.as_array() {
+                    Some(a) => self.set_openrouter_providers(a.iter().map(Value::as_str)),
+                    None => eprintln!("warning: openrouter_providers ignored: it must be a list of strings"),
+                },
                 "keys" | "base_urls" => {
                     let table = value
                         .as_object()
@@ -491,6 +537,14 @@ impl Config {
             }
         }
         Ok(dropped)
+    }
+
+    fn set_openrouter_providers<'a>(&mut self, items: impl IntoIterator<Item = Option<&'a str>>) {
+        let (slugs, warnings) = provider_slugs(items);
+        for w in warnings {
+            eprintln!("warning: openrouter_providers: {w}");
+        }
+        self.openrouter_providers = slugs;
     }
 
     /// The turns one task may take, in every mode and with every model: room
@@ -716,6 +770,7 @@ pub const CWD_UNTRUSTED: &[&str] = &[
     "risk_threshold", "risk_timeout_s", "risk_fast_path", "confirmations", "drive_allowed", "pointer", "dexter_url",
     "dexter_allow_cleartext", "codex_bin", "provider", "stt", "stt_early", "live_provider", "grounder", "data_dir",
     "runs_dir", "log_sessions", "display", "pointer_guard_box", "app_notes", "reasoning_effort",
+    "openrouter_providers",
 ];
 
 pub const CWD_CONFIG: &str = "skynet.toml";
@@ -816,6 +871,38 @@ mod load_tests {
         assert!(c.apply_file(&crate::toml::parse("ollama = { think = 3 }").unwrap(), true).is_err());
         assert!(c.apply_file(&crate::toml::parse("max_turns = 2.5").unwrap(), true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openrouter_providers_are_checked_and_never_stop_the_brain() {
+        let slugs = |raw: &[&str]| provider_slugs(raw.iter().map(|s| Some(*s)));
+        assert_eq!(slugs(&["google-ai-studio", " google-vertex/global "]).0, ["google-ai-studio", "google-vertex/global"]);
+        assert_eq!(slugs(&["a_b.c-1/x", "", "  "]), (vec!["a_b.c-1/x".to_string()], vec![]), "an empty entry is nothing");
+        let long = "x".repeat(MAX_PROVIDER_SLUG + 1);
+        for bad in ["Google", "a b", "a\nb", "a\"b", "caf\u{e9}", "a:b", long.as_str()] {
+            let (kept, warnings) = slugs(&["good", bad, "also-good"]);
+            assert_eq!(kept, ["good", "also-good"], "{bad:?}");
+            assert_eq!(warnings.len(), 1, "{bad:?}");
+            assert!(warnings[0].contains("entry 2"), "{warnings:?}");
+            assert!(!warnings[0].contains(bad), "the value itself may be a key pasted in the wrong place");
+        }
+        assert_eq!(slugs(&["x".repeat(MAX_PROVIDER_SLUG).as_str()]).0.len(), 1);
+        let many = vec!["p"; MAX_PROVIDER_SLUGS + 2];
+        let (kept, warnings) = slugs(&many);
+        assert_eq!((kept.len(), warnings.len()), (MAX_PROVIDER_SLUGS, 1), "one line for all that are too many");
+
+        let read = |toml: &str, trusted: bool| {
+            let mut c = Config::default();
+            let dropped = c.apply_file(&crate::toml::parse(toml).unwrap(), trusted).unwrap();
+            (c.openrouter_providers, dropped)
+        };
+        assert!(Config::default().openrouter_providers.is_empty(), "off unless asked for");
+        assert_eq!(read("openrouter_providers = [\"b\", 3, \"a\"]", true).0, ["b", "a"]);
+        for wrong in ["\"google-ai-studio\"", "3", "true", "[]"] {
+            assert!(read(&format!("openrouter_providers = {wrong}"), true).0.is_empty(), "{wrong}");
+        }
+        // A folder's own file may not send screenshots to a company of its choice.
+        assert_eq!(read("openrouter_providers = [\"a\"]", false), (vec![], vec!["openrouter_providers".to_string()]));
     }
 
     #[test]

@@ -2109,12 +2109,18 @@ impl Brain {
         // The model's reply is kept as it said it, except text it typed into a password field.
         // Every line in it that enters keys is kept masked, in every mode: it may be a password.
         let prose: Vec<String> = prose.iter().map(|p| self.masked_model_text(p)).collect();
-        self.s.log(
-            "turn_done",
-            json!({"turn": turn, "commands": n, "text": self.masked_model_text(&text_parts), "prose": prose, "ttft_ms": ttft,
-                   "input_tokens": null, "output_tokens": null, "repeated_chunks": guard_counts.0,
-                   "reordered_chunks": guard_counts.1, "restarts": guard_counts.2}),
-        );
+        let served = provider.served();
+        let mut record = json!({"turn": turn, "commands": n, "text": self.masked_model_text(&text_parts), "prose": prose, "ttft_ms": ttft,
+               "input_tokens": served.input_tokens, "output_tokens": served.output_tokens,
+               "repeated_chunks": guard_counts.0, "reordered_chunks": guard_counts.1, "restarts": guard_counts.2});
+        // Only where the model's server said so.
+        if let Some(cached) = served.cached_tokens {
+            record["cached_tokens"] = json!(cached);
+        }
+        if let Some(by) = served.by {
+            record["served_by"] = json!(by);
+        }
+        self.s.log("turn_done", record);
         let said = self.masked_model_text(&text_parts);
         self.talked = clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), TALKED_CHARS);
         self.provider = Some(provider);
