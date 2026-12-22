@@ -27,8 +27,11 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 Nothing merges unless `make ci` passes. On every pull request and push to
 `main`, `.github/workflows/ci.yml` runs its Python, types and security parts
 on Linux, and clippy and the tests of the Windows app, client and Rust brain
-on Windows. `cargo fmt --check`, the Swift and the Linux client parts run only
-in `make ci` on your machine. It stops at the first problem:
+on Windows. Its macOS job runs the Swift lint and tests, then builds and
+checks the DMG; its Linux job runs `make check-linux`, `make test-linux` and
+`make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
+`cargo fmt --check` runs only in `make ci` on your machine. It stops at the
+first problem:
 
 | Part | Target | What it checks |
 | --- | --- | --- |
@@ -58,11 +61,26 @@ timeout on every job, no `continue-on-error`. A test that cannot pass on
 Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
 
-A release: write `docs/release-notes/vX.Y.Z.md`, set the version in
-`clients/Cargo.toml`, merge, and push the tag `vX.Y.Z`.
-`.github/workflows/release.yml` then builds `SkyNet-Setup.exe`, installs, runs
-and removes it on a clean Windows runner, and publishes it with
-`SHA256SUMS.txt`. Nothing else is published.
+A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
+that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
+`cargo update --workspace --offline --manifest-path clients/Cargo.toml`
+updates the lock), merge, and push the tag `vX.Y.Z`.
+`.github/workflows/release.yml` then builds three files:
+
+- `SkyNet-Setup.exe`, installed, run and removed on a clean Windows runner;
+- `SkyNet-macOS.dmg` for Apple silicon, mounted and its app's self-test run.
+  It is unsigned: an ad-hoc signature, no Apple developer identity, not
+  notarized, so macOS blocks a downloaded copy until the user allows it;
+- `SkyNet-linux-x86_64.AppImage`, started and used for two dry runs, one of
+  them on an empty virtual screen.
+
+The macOS and Linux files are previews, checked on GitHub's machines only and
+not on a real desktop. The three are published together with one
+`SHA256SUMS.txt` and a build provenance attestation, or not at all: a failed
+build or check of any of them stops the release. To try it all before there
+is a tag, run the workflow by hand from the Actions tab with "dry run" on (the
+default): it publishes nothing and leaves the files on the run as the artifact
+`release`.
 
 
 ## Rules
