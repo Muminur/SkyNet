@@ -279,7 +279,7 @@ These are real screenshots of the installed MSI on a Windows 10 PC, taken from a
   <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
 </p>
 
-## 🎛️ Four modes. You stay in charge.
+## 🚦 Four modes. You stay in charge.
 
 | Mode | What it does | Your pointer |
 |---|---|---|
@@ -290,7 +290,7 @@ These are real screenshots of the installed MSI on a Windows 10 PC, taken from a
 
 Confirmations and **Esc twice** work the same in every mode.
 
-## 🛡️ Safety and privacy
+## 🔐 Safety and privacy
 
 **What leaves your computer.** This is what SkyNet tells you before anything is shared (word for word from the app):
 
@@ -411,7 +411,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1      
 
 The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`). `skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
 
-## ⚖️ SkyNet vs OpenAI Skydive
+## 🆚 SkyNet vs OpenAI Skydive
 
 | | **SkyNet** | OpenAI Skydive |
 |---|---|---|
@@ -425,7 +425,7 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 
 <sub>OpenAI Skydive details as of December 2026, from OpenAI's help page [Using Skydive](https://help.openai.com/en/articles/20001745-using-skydive) and announcement [Meet Skydive](https://openai.com/index/meet-skydive/). SkyNet is an independent project and is not affiliated with OpenAI.</sub>
 
-## 🗺️ Roadmap
+## 📍 Roadmap
 
 **Done**
 
