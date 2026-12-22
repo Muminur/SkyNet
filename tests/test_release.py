@@ -179,6 +179,7 @@ class FakeGitHub:
         found = next(r for r in self.releases if path == f"releases/{r['id']}")
         if method == "PATCH":
             assert data["tag_name"] == TAG, "without it the API drops the tag"
+            self.latest = data.pop("make_latest", "true") if data.get("draft") is False else None
             self.set(found, data)
         return found
 
@@ -237,6 +238,12 @@ def test_a_new_release_is_public_only_when_complete(hub, run):
     assert run() == 0
     assert_public(hub, NOTES)
     assert [] not in hub.seen_public
+
+
+def test_an_older_version_does_not_become_the_latest(hub, run):
+    """ "legacy" lets GitHub choose by date and version; its default is this one."""
+    assert run() == 0
+    assert hub.latest == "legacy"
 
 
 def test_a_public_release_without_files_gets_them(hub, run):

@@ -189,7 +189,9 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     if not ours(release):
         return False
     tag_exists(repo, tag)
-    release = edit(repo, release, draft=False, body=unmarked(release["body"]))
+    # "legacy": GitHub picks the latest release by date and version, so an older
+    # version does not become the one that the download links lead to.
+    release = edit(repo, release, draft=False, body=unmarked(release["body"]), make_latest="legacy")
     if release["draft"]:
         raise Refused(f"{tag} is still a draft after publishing it")
     return True
