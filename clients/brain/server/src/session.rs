@@ -39,6 +39,8 @@ pub enum Out {
     /// A media frame (kind 3: the Live model's voice).
     Binary(Vec<u8>),
     Close(u16, String),
+    /// The connection is over: nothing is sent after this.
+    End,
 }
 
 /// Errors a client event can cause; each becomes an `error` event, and the
