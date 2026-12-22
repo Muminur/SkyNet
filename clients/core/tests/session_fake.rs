@@ -10,7 +10,7 @@ use skynet_client_core::open::{AppWindow, Shortcut};
 use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use skynet_client_core::protocol::*;
 use skynet_client_core::safety::{ConfirmPolicy, Decision, EVENT_TAG, UserEvent, UserEventKind};
-use skynet_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use skynet_client_core::transport::{Incoming, MemTransport, Transport, WsTransport, mem_pair};
 use skynet_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
 
@@ -1264,6 +1264,57 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+/// Over a real socket: a stop that has reached this PC when the session looks
+/// comes before the command that was held back, however short a time ago.
+#[test]
+fn a_stop_that_has_just_arrived_comes_before_a_held_back_command() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}{SESSION_PATH}", listener.local_addr().unwrap());
+    let accept = std::thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0).unwrap());
+    let client_end = WsTransport::connect(&url, Duration::from_secs(10)).unwrap();
+    let mut brain = accept.join().unwrap();
+    brain.get_ref().set_nodelay(true).unwrap();
+    let mut say = |kind: &str, data: Value| {
+        let env = json!({"type": kind, "id": "evt_b", "session": "s_1", "ts": 1.0, "data": data});
+        brain.send(tungstenite::Message::text(env.to_string())).unwrap();
+    };
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    say("session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(10)).unwrap();
+    assert!(c.capture_once().unwrap());
+    // Without a stop the command does run once the wait is over.
+    say("computer.commands", json!({"cmds": [cmd("c1", "wait 1"), cmd("c2", "press a")]}));
+    while c.results.len() < 2 {
+        c.pump(Duration::from_secs(10)).unwrap();
+    }
+    assert!(!h.posted.borrow().is_empty(), "{:?}", c.results);
+    let mut ran = vec![];
+    for micros in [0, 20, 50, 100] {
+        h.posted.borrow_mut().clear();
+        for round in 1..=100 {
+            say("computer.commands", json!({"cmds": [cmd("c1", "wait 1"), cmd("c2", "press a")]}));
+            while c.pump(Duration::from_secs(10)).unwrap().is_none() {}
+            std::thread::sleep(Duration::from_millis(2)); // the wait is over
+            say("computer.label.updated", json!({"label": "Paused"}));
+            let sent = Instant::now();
+            while sent.elapsed() < Duration::from_micros(micros) {
+                std::hint::spin_loop();
+            }
+            c.pump(Duration::ZERO).unwrap();
+            while c.labels.len() < round {
+                c.pump(Duration::from_secs(10)).unwrap();
+            }
+        }
+        c.labels.clear();
+        ran.push((micros, h.posted.borrow().iter().filter(|(_, e)| e.to_string() == "key_down a").count()));
+    }
+    assert_eq!(ran, [(0, 0), (20, 0), (50, 0), (100, 0)], "(us after the stop, times `press a` ran in 100)");
 }
 
 #[test]
