@@ -2109,7 +2109,8 @@ impl Brain {
         // The model's reply is kept as it said it, except text it typed into a password field.
         // Every line in it that enters keys is kept masked, in every mode: it may be a password.
         let prose: Vec<String> = prose.iter().map(|p| self.masked_model_text(p)).collect();
-        let served = provider.served();
+        // Only the run log reads it.
+        let served = if self.s.telemetry.is_some() { provider.served() } else { Default::default() };
         let mut record = json!({"turn": turn, "commands": n, "text": self.masked_model_text(&text_parts), "prose": prose, "ttft_ms": ttft,
                "input_tokens": served.input_tokens, "output_tokens": served.output_tokens,
                "repeated_chunks": guard_counts.0, "reordered_chunks": guard_counts.1, "restarts": guard_counts.2});

@@ -89,6 +89,30 @@ pub struct Served {
     pub cached_tokens: Option<u64>,
 }
 
+impl Served {
+    /// Keep what one event of a chat stream says; anything malformed is
+    /// passed over. `names_backend`: its `provider` field is who answered.
+    /// This runs on every event, before the text in it is handed on.
+    fn note(&mut self, ev: &Value, names_backend: bool) {
+        if names_backend
+            && let Some(name) = ev.get("provider").and_then(Value::as_str).map(str::trim)
+            && !name.is_empty()
+            && name.chars().count() <= 64
+            && self.by.as_deref() != Some(name)
+            && skynet_pycompat::text::is_printable(name)
+        {
+            self.by = Some(name.to_string());
+        }
+        let Some(usage) = ev.get("usage") else { return };
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+        if let (Some(input), Some(output)) = (count("prompt_tokens"), count("completion_tokens")) {
+            self.input_tokens = Some(input);
+            self.output_tokens = Some(output);
+            self.cached_tokens = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
+        }
+    }
+}
+
 pub trait Provider: Send {
     /// `openai:gpt-6-luna`, `fake:demo`.
     fn name(&self) -> &str;
@@ -444,6 +468,7 @@ pub struct ChatCompletions {
     space: &'static str,
     /// OpenRouter: the providers to try first (`Config::openrouter_providers`).
     order: Vec<String>,
+    /// Its name as it came; `served()` scrubs it.
     served: Served,
 }
 
@@ -499,14 +524,6 @@ impl ChatCompletions {
     }
 }
 
-/// The name of the company OpenRouter says it sent a request to, if it is
-/// fit for a log line.
-fn backend_name(v: &Value) -> Option<String> {
-    let name = v.as_str()?.trim();
-    let fit = !name.is_empty() && name.chars().count() <= 64 && skynet_pycompat::text::is_printable(name);
-    fit.then(|| redact(name, &[]))
-}
-
 struct ChatStream<'a> {
     sse: Sse,
     vendor: String,
@@ -517,24 +534,6 @@ struct ChatStream<'a> {
     done: bool,
     /// Vercel: streamed tool calls by index, (name, arguments).
     calls: Option<std::collections::BTreeMap<i64, (String, String)>>,
-}
-
-impl ChatStream<'_> {
-    /// Keep what `ev` says about the reply; anything malformed is passed over.
-    fn note(&mut self, ev: &Value) {
-        if self.names_backend
-            && let Some(name) = ev.get("provider").and_then(backend_name)
-        {
-            self.served.by = Some(name);
-        }
-        let Some(usage) = ev.get("usage") else { return };
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-        if let (Some(input), Some(output)) = (count("prompt_tokens"), count("completion_tokens")) {
-            self.served.input_tokens = Some(input);
-            self.served.output_tokens = Some(output);
-            self.served.cached_tokens = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
-        }
-    }
 }
 
 impl Iterator for ChatStream<'_> {
@@ -565,7 +564,7 @@ impl Iterator for ChatStream<'_> {
                 }
                 Some(Ok(ev)) => ev,
             };
-            self.note(&ev);
+            self.served.note(&ev, self.names_backend);
             if let Some(err) = ev.get("error") {
                 self.done = true;
                 let msg = match err {
@@ -694,7 +693,9 @@ impl Provider for ChatCompletions {
     }
 
     fn served(&self) -> Served {
-        self.served.clone()
+        let mut s = self.served.clone();
+        s.by = s.by.map(|name| redact(&name, &[]));
+        s
     }
 
     fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
@@ -1301,6 +1302,17 @@ mod tests {
         assert_eq!(collect(&mut p, vec![]), "done\n");
         assert_eq!(collect(&mut p, vec![]), "done\n");
         assert!(scripted("fake:demo") && scripted(" FAKE:x") && !scripted("openai:gpt"));
+    }
+
+    /// Scrubbing takes milliseconds the first time and runs on no event of
+    /// the stream: only when somebody asks who answered.
+    #[test]
+    fn a_backend_name_is_scrubbed_when_asked_for_not_on_every_event() {
+        let odd = "sk-madeup0123456789";
+        let mut p = ChatCompletions::new("openrouter", "x/y", None, "http://127.0.0.1:9", false, "");
+        p.served.note(&json!({"provider": odd, "choices": []}), true);
+        assert_eq!(p.served.by.as_deref(), Some(odd), "kept as it came");
+        assert_eq!(p.served().by.as_deref(), Some("[redacted]"));
     }
 
     #[test]

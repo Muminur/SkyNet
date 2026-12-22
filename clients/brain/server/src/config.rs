@@ -220,18 +220,19 @@ pub const MAX_PROVIDER_SLUG: usize = 64;
 pub const MAX_PROVIDER_SLUGS: usize = 10;
 
 /// OpenRouter provider slugs (`google-vertex/global`) from a setting, in
-/// order (None: an entry that is no text). A bad one is left out: the second
-/// list says which and why, never what it held, which may be a key pasted in
-/// the wrong place.
+/// order, repeats dropped (None: an entry that is no text). A bad one, or one
+/// that looks like a key pasted in the wrong place, is left out: the second
+/// list says which and why, never what it held.
 pub fn provider_slugs<'a>(items: impl IntoIterator<Item = Option<&'a str>>) -> (Vec<String>, Vec<String>) {
-    let (mut slugs, mut warnings) = (vec![], vec![]);
+    let (mut slugs, mut warnings): (Vec<String>, Vec<String>) = (vec![], vec![]);
     for (i, item) in items.into_iter().enumerate() {
-        let slug = item.map(str::trim);
-        match slug {
+        match item.map(str::trim) {
             Some("") => {}
+            Some(s) if slugs.iter().any(|have| have == s) => {}
             Some(s)
                 if s.len() <= MAX_PROVIDER_SLUG
-                    && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'/' | b'_' | b'.' | b'-')) =>
+                    && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'/' | b'_' | b'.' | b'-'))
+                    && crate::redact::redact_provider_text(s) == s =>
             {
                 if slugs.len() == MAX_PROVIDER_SLUGS {
                     warnings.push(format!("entry {} and later ignored: at most {MAX_PROVIDER_SLUGS} are used", i + 1));
@@ -241,12 +242,24 @@ pub fn provider_slugs<'a>(items: impl IntoIterator<Item = Option<&'a str>>) -> (
             }
             _ => warnings.push(format!(
                 "entry {} ignored: not a provider slug (lower-case letters, digits and / _ . -, at most \
-                 {MAX_PROVIDER_SLUG} characters)",
+                 {MAX_PROVIDER_SLUG} characters, nothing like a key)",
                 i + 1
             )),
         }
     }
     (slugs, warnings)
+}
+
+/// What a config value is, for an error that goes to the log: never the value.
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "nothing",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "a table",
+    }
 }
 
 impl Config {
@@ -435,7 +448,7 @@ impl Config {
                 dropped.push(raw_key.clone());
                 continue;
             }
-            let want = |what: &str| format!("config {key:?} must be {what}, got {value}");
+            let want = |what: &str| format!("config {key:?} must be {what}, got {}", kind(value));
             let string = || value.as_str().map(str::to_string).ok_or_else(|| want("a string"));
             let boolean = || value.as_bool().ok_or_else(|| want("a boolean"));
             let int = || value.as_i64().ok_or_else(|| want("an integer"));
@@ -526,7 +539,8 @@ impl Config {
                         }
                         Some(other) => {
                             return Err(format!(
-                                "config 'ollama.think' must be true, false or a list of model names, got {other}"
+                                "config 'ollama.think' must be true, false or a list of model names, got {}",
+                                kind(other)
                             ));
                         }
                     };
@@ -887,8 +901,8 @@ mod load_tests {
             assert!(!warnings[0].contains(bad), "the value itself may be a key pasted in the wrong place");
         }
         assert_eq!(slugs(&["x".repeat(MAX_PROVIDER_SLUG).as_str()]).0.len(), 1);
-        let many = vec!["p"; MAX_PROVIDER_SLUGS + 2];
-        let (kept, warnings) = slugs(&many);
+        let many: Vec<String> = (0..MAX_PROVIDER_SLUGS + 2).map(|i| format!("p{i}")).collect();
+        let (kept, warnings) = provider_slugs(many.iter().map(|s| Some(s.as_str())));
         assert_eq!((kept.len(), warnings.len()), (MAX_PROVIDER_SLUGS, 1), "one line for all that are too many");
 
         let read = |toml: &str, trusted: bool| {
@@ -903,6 +917,46 @@ mod load_tests {
         }
         // A folder's own file may not send screenshots to a company of its choice.
         assert_eq!(read("openrouter_providers = [\"a\"]", false), (vec![], vec!["openrouter_providers".to_string()]));
+    }
+
+    #[test]
+    fn a_key_pasted_as_an_openrouter_provider_is_never_sent() {
+        let hex = "0123456789abcdef".repeat(2);
+        for key in [format!("sk-{hex}"), format!("sk-or-v1-{hex}"), format!("vck_{hex}"), hex.clone()] {
+            let (kept, warnings) = provider_slugs([Some("good"), Some(key.as_str())]);
+            assert_eq!(kept, ["good"], "{key}");
+            assert_eq!(warnings.len(), 1, "{key}");
+            assert!(warnings[0].contains("entry 2") && !warnings[0].contains(&key), "{warnings:?}");
+        }
+        let real = [
+            "google-ai-studio", "google-vertex/global", "google-vertex/us-east5", "amazon-bedrock", "azure", "deepinfra/fp8",
+            "together", "nextbit/int8", "sambanova",
+        ];
+        assert_eq!(provider_slugs(real.map(Some)), (real.map(str::to_string).to_vec(), vec![]));
+    }
+
+    #[test]
+    fn a_repeated_openrouter_provider_counts_once() {
+        let (kept, warnings) = provider_slugs(["b", "a", " b", "a", "c"].map(Some));
+        assert_eq!((kept, warnings), (["b", "a", "c"].map(str::to_string).to_vec(), vec![]));
+        // Repeats do not use up the places there are.
+        let items: Vec<String> = (0..MAX_PROVIDER_SLUGS).flat_map(|i| [format!("p{i}"), "p0".to_string()]).collect();
+        let (kept, warnings) = provider_slugs(items.iter().map(|s| Some(s.as_str())));
+        assert_eq!((kept.len(), warnings.len()), (MAX_PROVIDER_SLUGS, 0));
+    }
+
+    /// These go to the brain's log, and the value may be a key in the wrong place.
+    #[test]
+    fn an_error_about_the_kind_of_a_value_never_repeats_it() {
+        for doc in [
+            "provider = [\"madeupsecret\"]", "allowed_providers = \"madeupsecret\"", "max_turns = \"madeupsecret\"",
+            "confirmations = \"madeupsecret\"", "ollama = \"madeupsecret\"", "ollama = { think = \"madeupsecret\" }",
+            "keys = \"madeupsecret\"",
+        ] {
+            let e = Config::default().apply_file(&crate::toml::parse(doc).unwrap(), true).unwrap_err();
+            assert!(!e.contains("madeupsecret"), "{doc}: {e}");
+            assert!(e.contains(doc.split(' ').next().unwrap()), "it names the setting: {e}");
+        }
     }
 
     #[test]
