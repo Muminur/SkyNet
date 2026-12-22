@@ -631,6 +631,22 @@ mod app {
         });
     }
 
+    thread_local! {
+        /// Takes what the talk keys report (UI thread only).
+        static TAKE_TALK: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The talk keys went down or came up: the UI thread takes it now, not at
+    /// the next look of its timer. From any thread.
+    fn talk_came() {
+        let _ = slint::invoke_from_event_loop(|| {
+            let take = TAKE_TALK.with_borrow(|t| t.clone());
+            if let Some(take) = take {
+                take();
+            }
+        });
+    }
+
     /// The key rows' status lines (the last Test key, save or removal).
     fn statuses() -> &'static Mutex<Statuses> {
         static S: std::sync::OnceLock<Mutex<Statuses>> = std::sync::OnceLock::new();
@@ -2397,7 +2413,7 @@ mod app {
 
         // Push to talk: hold Ctrl+Space.
         let (talk_tx, talk_rx) = channel();
-        if let Err(e) = skynet_app::hotkey::start(talk_tx) {
+        if let Err(e) = skynet_app::hotkey::start(skynet_app::hotkey::Reports::new(talk_tx, talk_came)) {
             popover.set_message(lock(&kept).add(format!("The talk shortcut is unavailable: {e}")).into());
         }
         // Show or hide SkyNet from anywhere (Settings > General).
@@ -2968,41 +2984,15 @@ mod app {
             .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;
-        let timer = slint::Timer::default();
-        {
-            let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
-            let (cmds, talking, live_switch, replies, settings) =
-                (cmds.clone(), talking.clone(), live_switch.clone(), replies.clone(), settings.clone());
-            let (bind_first, apply_waiting, changes) = (bind_first.clone(), apply_waiting.clone(), changes.clone());
-            let instance = instance.clone();
-            let sw = settings_win.as_weak();
-            timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
-                skynet_windows::win::front::note();
-                if instance.asked()
-                    && let Some(p) = pw.upgrade()
-                {
-                    show_popover(&p, dark_now(&settings.borrow())); // SkyNet was started again
-                }
-                apply_waiting(false);
-                // By what Windows shows, not only what the toolkit believes;
-                // the popover only: Settings may hold unsaved edits.
-                let toggle_popover = |p: &Popover, by: &str| {
-                    if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE)) == Toggle::Hide {
-                        hide_popover(p, by);
-                    } else {
-                        show_popover(p, dark_now(&settings.borrow()));
-                    }
-                };
-                while show_rx.try_recv().is_ok() {
-                    if let Some(p) = pw.upgrade() {
-                        let was_shown = system::on_screen(POPOVER_TITLE) == Some(true);
-                        toggle_popover(&p, "shortcut");
-                        if was_shown {
-                            panels.hide(); // History and Memory go with it
-                        }
-                    }
-                }
+        let take_talk: Rc<dyn Fn()> = {
+            let (pw, cmds, talking, live_switch) = (popover.as_weak(), cmds.clone(), talking.clone(), live_switch.clone());
+            let (replies, settings, changes) = (replies.clone(), settings.clone(), changes.clone());
+            let (bind_first, apply_waiting) = (bind_first.clone(), apply_waiting.clone());
+            Rc::new(move || {
                 while let Ok(t) = talk_rx.try_recv() {
+                    // As the timer does before anything else.
+                    skynet_windows::win::front::note();
+                    apply_waiting(false);
                     match t {
                         skynet_app::hotkey::Talk::Down => {
                             // Talking over SkyNet: it stops speaking, Live or not.
@@ -3077,6 +3067,43 @@ mod app {
                         }
                     }
                 }
+            })
+        };
+        TAKE_TALK.set(Some(take_talk.clone()));
+        let timer = slint::Timer::default();
+        {
+            let (pw, pillw, pill, panels) = (popover.as_weak(), pill_win.as_weak(), pill.clone(), panels.clone());
+            let (talking, live_switch, settings) = (talking.clone(), live_switch.clone(), settings.clone());
+            let apply_waiting = apply_waiting.clone();
+            let instance = instance.clone();
+            let sw = settings_win.as_weak();
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+                skynet_windows::win::front::note();
+                if instance.asked()
+                    && let Some(p) = pw.upgrade()
+                {
+                    show_popover(&p, dark_now(&settings.borrow())); // SkyNet was started again
+                }
+                apply_waiting(false);
+                // By what Windows shows, not only what the toolkit believes;
+                // the popover only: Settings may hold unsaved edits.
+                let toggle_popover = |p: &Popover, by: &str| {
+                    if skynet_app::tray::toggle(p.window().is_visible(), system::on_screen(POPOVER_TITLE)) == Toggle::Hide {
+                        hide_popover(p, by);
+                    } else {
+                        show_popover(p, dark_now(&settings.borrow()));
+                    }
+                };
+                while show_rx.try_recv().is_ok() {
+                    if let Some(p) = pw.upgrade() {
+                        let was_shown = system::on_screen(POPOVER_TITLE) == Some(true);
+                        toggle_popover(&p, "shortcut");
+                        if was_shown {
+                            panels.hide(); // History and Memory go with it
+                        }
+                    }
+                }
+                take_talk(); // one that came before the event loop ran
                 mic_test.borrow_mut().watch(
                     sw.upgrade().is_some_and(|w| w.window().is_visible()),
                     talking.borrow().is_some() || lock(&live_switch).on(),
@@ -3613,6 +3640,7 @@ mod app {
         // First: a SkyNet started from here on waits for this one to end,
         // however long the rest takes.
         instance.leave();
+        TAKE_TALK.set(None); // and the recording it may hold
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }

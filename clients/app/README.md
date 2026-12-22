@@ -231,7 +231,7 @@ after two minutes, the recording is dropped and nothing of it is sent
 
 | Part | File | What it does |
 |---|---|---|
-| Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass |
+| Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass; going down and up wakes the UI thread, which does not wait for its 50 ms timer |
 | Voice | `voice.rs` | The tap gate, the microphone stream into the session, the microphone picker, what is spoken and when it stops |
 | Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter; open only while there is something to play, on the default device of that moment) and SAPI |
 

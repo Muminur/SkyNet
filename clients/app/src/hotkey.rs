@@ -6,6 +6,8 @@
 //! recording is dropped instead ([`Hold`]): what was heard after it was not
 //! meant for SkyNet.
 
+use std::sync::mpsc::Sender;
+
 /// What the hotkey reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Talk {
@@ -92,12 +94,31 @@ pub fn decide(ctrl_held: bool, space: bool, down: bool, talking: bool) -> (Optio
     }
 }
 
+/// Where the reports go, and who is told that one is there: whoever takes
+/// them need not look every moment.
+pub struct Reports {
+    out: Sender<Talk>,
+    wake: Box<dyn Fn() + Send>,
+}
+
+impl Reports {
+    pub fn new(out: Sender<Talk>, wake: impl Fn() + Send + 'static) -> Reports {
+        Reports { out, wake: Box::new(wake) }
+    }
+
+    /// Called on the hook's thread, which Windows waits for: `wake` only
+    /// passes the word on.
+    pub fn say(&self, t: Talk) {
+        let _ = self.out.send(t);
+        (self.wake)();
+    }
+}
+
 #[cfg(windows)]
 pub use win::start;
 
 #[cfg(windows)]
 mod win {
-    use std::sync::mpsc::Sender;
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
@@ -111,9 +132,9 @@ mod win {
         SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     };
 
-    use super::{Hold, Talk};
+    use super::{Hold, Reports, Talk};
 
-    static OUT: Mutex<Option<Sender<Talk>>> = Mutex::new(None);
+    static OUT: Mutex<Option<Reports>> = Mutex::new(None);
     /// The keys, and the timer that watches them while recording (0: none).
     /// Used on the hook thread only (the hook and its message loop).
     static HOLD: Mutex<(Hold, usize)> = Mutex::new((Hold::new(), 0));
@@ -126,8 +147,8 @@ mod win {
     }
 
     fn report(t: Talk) {
-        if let Some(tx) = OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = tx.send(t);
+        if let Some(out) = OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            out.say(t);
         }
     }
 
@@ -194,9 +215,9 @@ mod win {
         unsafe { CallNextHookEx(None, code, wp, lp) }
     }
 
-    /// Install the hook on its own thread; reports go to `tx`.
-    pub fn start(tx: Sender<Talk>) -> Result<(), String> {
-        *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    /// Install the hook on its own thread.
+    pub fn start(to: Reports) -> Result<(), String> {
+        *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("skynet-hotkey".into())
@@ -256,6 +277,52 @@ mod tests {
         assert_eq!(h.key(true, true, false, MAX_HOLD_S + 3.0), (None, true), "let go at last");
         assert_eq!(h, Hold::Idle);
         assert_eq!(h.key(true, true, true, MAX_HOLD_S + 3.1), (Some(Talk::Down), true));
+    }
+
+    /// Injected key events, a reader that only looks when it is woken (the
+    /// UI's event loop) and a fake microphone: no hook, no tray.
+    #[test]
+    fn letting_go_ends_the_request_without_waiting_for_a_look() {
+        use crate::session::Cmd;
+        use crate::voice::{Listening, MIN_HOLD};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let ((out, talks), (wake, woken), (cmds, sent), (listens, listening)) = (channel(), channel(), channel(), channel());
+        let reports = Reports::new(out, move || wake.send(()).unwrap_or_default());
+        let ui = std::thread::spawn(move || {
+            let mut talking = None;
+            while woken.recv().is_ok() {
+                while let Ok(t) = talks.try_recv() {
+                    match t {
+                        Talk::Down => {
+                            let (mic, chunks) = channel();
+                            mic.send(vec![1, 0]).unwrap();
+                            talking = Some((mic, Listening::start(chunks, cmds.clone(), true).unwrap()));
+                            listens.send(()).unwrap();
+                        }
+                        Talk::Up => assert!(talking.take().is_some_and(|(_mic, l)| l.finish())),
+                        Talk::Cancel => {}
+                    }
+                }
+            }
+        });
+        let mut hold = Hold::default();
+        let mut key = |down: bool, t: f64| {
+            if let (Some(said), _) = hold.key(true, true, down, t) {
+                reports.say(said);
+            }
+        };
+        key(true, 0.0);
+        assert!(listening.recv_timeout(Duration::from_secs(5)).is_ok(), "nobody took the keys going down");
+        std::thread::sleep(MIN_HOLD);
+        let t0 = Instant::now();
+        key(false, 1.0);
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Audio(_))), "what was heard comes first");
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::AudioEnd)), "then the end");
+        assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
+        drop(reports);
+        ui.join().unwrap();
     }
 
     #[test]
