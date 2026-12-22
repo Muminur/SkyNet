@@ -56,8 +56,16 @@ CLIENT="$WORK/squashfs-root/usr/bin/skynet-linux"
 LIBS=$(ldd "$CLIENT")
 echo "$LIBS"
 case "$LIBS" in *"not found"*) fail "a library the client needs is missing here" ;; esac
+# docs/install.sh turns away systems older than this: the two must agree.
+MIN_GLIBC=$(sed -n 's/^MIN_GLIBC=//p' "$ROOT/docs/install.sh")
+[ -n "$MIN_GLIBC" ] || fail "no MIN_GLIBC in docs/install.sh"
 if command -v objdump >/dev/null; then
-  echo "   newest glibc symbol: $(objdump -T "$CLIENT" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
+  NEEDS=$(objdump -T "$CLIENT" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)
+  echo "   needs glibc $NEEDS, docs/install.sh asks for $MIN_GLIBC"
+  [ "$(printf '%s\n' "$NEEDS" "$MIN_GLIBC" | sort -V | tail -n 1)" = "$MIN_GLIBC" ] ||
+    fail "the client needs glibc $NEEDS: raise MIN_GLIBC in docs/install.sh"
+else
+  skip "objdump is not installed (binutils)"
 fi
 
 dry_run() { # name command...

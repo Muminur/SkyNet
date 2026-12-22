@@ -7,11 +7,15 @@
 # https://github.com/Muminur/SkyNet, checks it against SHA256SUMS.txt from the same release, copies
 # SkyNet.app to /Applications (or ~/Applications when /Applications is not
 # writable), clears the download quarantine flag on that app only, and opens it.
-# Linux: puts the AppImage in ~/.local/bin/skynet after the same check.
+# Linux: puts the AppImage in ~/.local/bin/skynet after the same check. It
+# needs glibc 2.39 or newer and libpipewire-0.3, and stops without them.
 # Windows: prints the link to the setup program.
 #
-# The releases so far hold only the Windows setup. On macOS and Linux this
-# stops with a message until one has their file: build from source (README).
+# The macOS and Linux files are previews: built and checked on GitHub's
+# machines, not yet run on a real Mac or Linux desktop. The macOS app is
+# unsigned. Release 0.2.0 has only the Windows setup; where the latest release
+# has no file for this system, this stops with a message: build from source
+# (README).
 #
 # A checksum that is missing or does not match stops the script before
 # anything is mounted or installed. It never uses sudo.
@@ -28,6 +32,9 @@ DMG_NAME=SkyNet-macOS.dmg
 APPIMAGE_NAME=SkyNet-linux-x86_64.AppImage
 SETUP_NAME=SkyNet-Setup.exe
 SUMS_NAME=SHA256SUMS.txt
+# What the AppImage's client needs from the system
+# (clients/linux/packaging/check-appimage.sh compares the build with this).
+MIN_GLIBC=2.39
 
 TMP=""
 MNT=""
@@ -101,6 +108,7 @@ install_macos() {
   major=${ver%%.*}
   [ "$major" -ge 14 ] 2>/dev/null || fail "SkyNet needs macOS 14 or newer (this Mac has $ver)."
   command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found"
+  say "SkyNet for macOS is an unsigned preview: built and checked on GitHub's machines, not yet run on a real Mac desktop. Apple has not checked it."
 
   if [ -n "${SKYNET_INSTALL_DIR:-}" ]; then
     DEST=$SKYNET_INSTALL_DIR
@@ -133,6 +141,7 @@ install_macos() {
   mv "$STAGE" "$DEST/SkyNet.app" || fail "could not move SkyNet.app into $DEST"
   STAGE=""
   # Only this app, and only after its checksum matched.
+  say "This app is unsigned, so macOS would block it: removing the download quarantine flag from $DEST/SkyNet.app"
   xattr -dr com.apple.quarantine "$DEST/SkyNet.app" 2>/dev/null || true
   say "Installed $DEST/SkyNet.app"
 
@@ -144,6 +153,22 @@ install_macos() {
   fi
 }
 
+# Stop before downloading a client that cannot start here.
+check_linux_libraries() {
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '$1 == "glibc" { print $2 }') || glibc=""
+  [ -n "$glibc" ] || fail "SkyNet needs glibc $MIN_GLIBC or newer, and this system does not report a glibc; nothing was installed"
+  awk -v have="$glibc" -v want="$MIN_GLIBC" 'BEGIN {
+    split(have, h, "."); split(want, w, ".")
+    exit !(h[1] + 0 > w[1] + 0 || (h[1] + 0 == w[1] + 0 && h[2] + 0 >= w[2] + 0))
+  }' || fail "SkyNet needs glibc $MIN_GLIBC or newer (Ubuntu 24.04 or newer, for example), and this system has $glibc; nothing was installed"
+  # ldconfig is often outside a user's PATH.
+  libs=$(PATH="$PATH:/usr/sbin:/sbin"; ldconfig -p 2>/dev/null) || libs=""
+  case "$libs" in
+    *libpipewire-0.3.so.0*) ;;
+    *) fail "SkyNet needs the library libpipewire-0.3, which was not found (package libpipewire-0.3-0t64 on Ubuntu, pipewire-libs on Fedora); nothing was installed" ;;
+  esac
+}
+
 install_linux() {
   arch=${SKYNET_ARCH:-$(uname -m)}
   case "$arch" in
@@ -151,6 +176,8 @@ install_linux() {
     *) fail "the Linux build is for x86_64; this machine is $arch" ;;
   esac
   DEST=${SKYNET_INSTALL_DIR:-"$HOME/.local/bin"}
+  say "SkyNet for Linux is a preview: built and checked on GitHub's machines, not yet run on a real Linux desktop."
+  check_linux_libraries
 
   download_checked "$APPIMAGE_NAME"
 
