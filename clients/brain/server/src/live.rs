@@ -437,6 +437,11 @@ impl LiveAgent {
         match ev {
             LiveEvent::ToolCall { call_id, name, args } => {
                 let mut inner = self.inner();
+                // Under the lock `cancel_tools` takes: what `close` does not find
+                // running there is not started after it.
+                if self.stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 if !call_id.is_empty() {
                     let running = inner.runs.values().any(|r| r.call_id == call_id);
                     let answered = inner.answered.iter().find(|(c, _)| *c == call_id).map(|(_, r)| r.clone());
@@ -1071,6 +1076,83 @@ mod tests {
         a.close();
         assert_eq!(Arc::strong_count(&a), 1, "a thread still runs");
         assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    /// A model whose one event, a `say`, is handed over only when the test
+    /// lets it: `asked` hears that the events thread wants it.
+    struct Late {
+        asked: std::sync::mpsc::Sender<()>,
+        go: Mutex<Receiver<()>>,
+    }
+
+    impl LiveBackend for Late {
+        fn name(&self) -> String {
+            "late:x".into()
+        }
+        fn model(&self) -> String {
+            "x".into()
+        }
+        fn max_fps(&self) -> f64 {
+            1.0
+        }
+        fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_tool_result(&self, _call_id: &str, _name: &str, _result: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn next_event(&self, _timeout: Duration) -> Option<LiveEvent> {
+            let _ = self.asked.send(());
+            // A test that failed dropped its sender: nothing waits for good.
+            lock(&self.go).recv().ok()?;
+            Some(LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "too late"}) })
+        }
+        fn close(&self) {}
+    }
+
+    /// The events thread has taken a tool call when Live is turned off, and
+    /// the running tools are cancelled before it gets to start this one: it
+    /// never starts, and the off is the last the client hears.
+    #[test]
+    fn a_closing_live_starts_no_new_tool() {
+        let (mut a, rx) = agent();
+        let (asked, taken) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        Arc::get_mut(&mut a).unwrap().backend = Arc::new(Late { asked, go: Mutex::new(wait) });
+        let s = a.s.clone();
+        a.start().unwrap();
+        s.lock().live = Some(a.clone());
+        a.told_on();
+        taken.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _ = rx.try_iter().count();
+        let off = std::thread::spawn(move || s.live_stop(true));
+        // `close` takes the loops to wait for them once the tools are cancelled.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !lock(&a.loops).is_empty() {
+            assert!(Instant::now() < end, "Live does not close");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        off.join().unwrap();
+        assert_eq!(a.inner().next_run, 0, "a tool started");
+        assert_eq!(Arc::strong_count(&a), 1, "a thread still runs");
+        let told: Vec<String> = rx
+            .try_iter()
+            .filter_map(|o| match o {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok()?["type"].as_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["live.state"]);
     }
 
     #[test]
