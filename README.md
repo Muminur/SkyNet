@@ -75,7 +75,7 @@ Version 0.2.0, about 23 MB, for Windows 10 or 11 on x64. It is the only file you
 - It downloads the optional Parakeet v3 speech model (about 670 MB) from Hugging Face, so your voice can be turned into text on your PC. This is on by default. With it, the install needs about 1.3 GB of free space while it runs. If the download fails, SkyNet is still installed, and **Settings > Voice > Download** gets the model later.
 - It does not make SkyNet start when you sign in to Windows. You can turn that on in the last step of the first run, or in Settings.
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop and tested many tasks that it finished. What was and was not checked one by one is in the [release notes](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. What was and was not checked one by one is in the [release notes](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
 
 ### Check the download
 
@@ -432,7 +432,7 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user setup, released as `SkyNet-Setup.exe`: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop and tested many tasks that it finished (2026-12-22). The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22. The author has also run 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (2026-12-22). The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog

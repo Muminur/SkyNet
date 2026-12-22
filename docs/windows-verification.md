@@ -2,8 +2,9 @@
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
 Slint 1.15.1, software renderer, winit backend) and how. SkyNet's author has
-run version 0.2.0 on a real Windows 11 desktop and tested many tasks that it
-finished (next section). That use was not recorded feature by feature, so the
+run version 0.2.0 on a real Windows 11 desktop with models from Anthropic,
+OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished
+(next section). That use was not recorded feature by feature, so the
 tables below do not count it. Most rows were run on
 earlier builds of this branch (the installed app, on Windows 10) and say so.
 The two sections dated 2026-12-19 say what was run on the repo's own test
@@ -25,10 +26,11 @@ run of the real-desktop tests on the later code is on record.
   checked, and `skynet --shots` drew its pictures. The tray app was not used
   in that check.
 - **2026-12-22, the author's own use:** the author has run SkyNet on a
-  Windows 11 Pro desktop and tested many tasks that it finished. It was a
+  Windows 11 Pro desktop with models from Anthropic, OpenAI, OpenRouter,
+  Gemini and Groq, and tested many tasks that it finished. It was a
   0.2.0 build of the same source as the published setup (one internal
-  variable name differs), installed with the per-user setup. Which models,
-  modes and features were used was not recorded.
+  variable name differs), installed with the per-user setup. Which modes
+  and features were used was not recorded.
 
 The first two checks ran no request.
 
@@ -379,7 +381,8 @@ Where a test or an earlier build covers part of an item, that is said.
 - **Each feature one by one, with the current build.** The rows of
   "Features on a real PC" and of the single-file installer were run on an
   earlier build, on Windows 10 Home 19045, and the task rows with one model
-  (`anthropic:claude-haiku-5-5`): no row for another provider is on record.
+  (`anthropic:claude-haiku-5-5`): no row for another provider is on record
+  (the author's own use is in the 0.2.0 section above).
   The logo section was checked on a build that is older than the current
   tree too.
 - **The password question in the tray app's own pill.** The tests that cover

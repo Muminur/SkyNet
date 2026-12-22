@@ -234,8 +234,9 @@ has the dates, builds and results; in short:
   some of those tests.
 - On a Windows 11 PC the 0.2.0 setup was installed, started and looked
   through (by 2026-12-21), and a newer build installed (2026-12-22).
-- SkyNet's author has run version 0.2.0 on a real Windows 11 desktop and
-  tested many tasks that it finished (2026-12-22). Which features that used
+- SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with
+  models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many
+  tasks that it finished (2026-12-22). Which features that used
   was not recorded; the task checks above are from earlier builds, on
   Windows 10.
 

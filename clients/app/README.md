@@ -468,8 +468,9 @@ Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop and tested
-many tasks that it finished (2026-12-22); which features that used was not
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models
+from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks
+that it finished (2026-12-22); which features that used was not
 recorded. Before that, the 0.2.0 setup was installed, started and looked
 through on Windows 11 (by 2026-12-21). Every other recorded real-PC result is
 from an earlier build (the installed app, on Windows 10) or from the repo's
