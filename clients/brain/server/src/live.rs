@@ -186,7 +186,7 @@ pub struct LiveAgent {
     act_lock: Mutex<()>,
     closed: AtomicBool,
     /// The session has told the client that Live is on (`told_on`): only
-    /// then may an end of it be told.
+    /// then may anything else of it be told, its end too.
     on: AtomicBool,
     /// Set by close: the pumps end.
     stop: Arc<AtomicBool>,
@@ -248,6 +248,7 @@ impl LiveAgent {
     /// The session told the client that Live is on.
     pub fn told_on(&self) {
         self.on.store(true, Ordering::SeqCst);
+        self.s.notify();
     }
 
     /// Stop everything: the tools, the pumps, the backend. The microphone and
@@ -379,10 +380,18 @@ impl LiveAgent {
     }
 
     fn events_loop(self: Arc<Self>) {
+        // A provider can talk, or close, before the session has even told the
+        // client that Live is on: that comes first, and the events wait.
+        while !self.on.load(Ordering::SeqCst) {
+            let told = self.s.wait_until(Some(&self.stop), Duration::from_secs(5), |_| self.on.load(Ordering::SeqCst).then_some(()));
+            if told.is_err() {
+                return; // turned off meanwhile
+            }
+        }
         while !self.stop.load(Ordering::SeqCst) {
             let Some(ev) = self.backend.next_event(Duration::from_millis(100)) else {
                 if let Some(why) = self.idle_too_long() {
-                    return self.end(&why);
+                    return self.s.live_ended(&self, &why);
                 }
                 continue;
             };
@@ -390,21 +399,9 @@ impl LiveAgent {
             self.on_event(ev);
             if closed {
                 let why = self.inner().last_error.clone();
-                return self.end(&why.map_or(CLOSED.into(), |e| cut(&format!("{CLOSED}: {e}"), 300)));
+                return self.s.live_ended(&self, &why.map_or(CLOSED.into(), |e| cut(&format!("{CLOSED}: {e}"), 300)));
             }
         }
-    }
-
-    /// Live ends by itself, with the reason. A provider can close it before
-    /// the session has even told the client that it is on: that comes first.
-    fn end(self: &Arc<Self>, why: &str) {
-        while !self.on.load(Ordering::SeqCst) {
-            if self.stop.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        self.s.live_ended(self, why);
     }
 
     /// Nobody has talked to Live for `Config::live_idle_s`, and nothing runs:
@@ -1059,6 +1056,21 @@ mod tests {
         assert!(other, "another thread may not");
         drop(turn);
         assert!(!a.s.lock().turn_busy());
+    }
+
+    /// Live turned off before the client was told that it is on: what the
+    /// model said meanwhile is told nobody, and no thread is left waiting.
+    #[test]
+    fn a_live_stopped_before_it_was_told_on_says_nothing_and_ends() {
+        let (a, rx) = agent();
+        let _ = rx.try_iter().count();
+        a.backend.send_text("hi").unwrap(); // the fake answers with a transcript
+        a.start().unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        assert!(!early, "an event before Live was told on");
+        a.close();
+        assert_eq!(Arc::strong_count(&a), 1, "a thread still runs");
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     #[test]

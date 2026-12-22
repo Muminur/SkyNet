@@ -1881,11 +1881,12 @@ impl Session {
                 json!({"on": true, "provider": backend.name(), "fps": backend.max_fps(), "audio_rate": TALK_RATE}),
             );
         }
-        agent.told_on();
         // Listening tells clients to drop pending commands and release held input.
         if !self.lock().turn_busy() {
             self.label("Listening");
         }
+        // Only now may the model's first line run: Listening would drop it.
+        agent.told_on();
         Ok(())
     }
 
@@ -2176,6 +2177,101 @@ mod tests {
         let st = states(&rx);
         assert_eq!(st.last().map(|v| v["on"].clone()), Some(json!(true)), "{st:?}");
         s.live_stop(false);
+    }
+
+    /// A Live model that talks the moment it is connected. The session asks
+    /// for its name to tell the client that Live is on: that waits until the
+    /// events were all handled, or for 300 ms when nobody takes them.
+    struct Eager {
+        events: Mutex<std::collections::VecDeque<crate::live_backends::LiveEvent>>,
+        drained: AtomicBool,
+    }
+
+    impl crate::live_backends::LiveBackend for Eager {
+        fn name(&self) -> String {
+            let end = Instant::now() + Duration::from_millis(300);
+            while !self.drained.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            "eager:x".into()
+        }
+        fn model(&self) -> String {
+            "x".into()
+        }
+        fn max_fps(&self) -> f64 {
+            1.0
+        }
+        fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_frame(&self, _frame: &Frame, _note: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_tool_result(&self, _call_id: &str, _name: &str, _result: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn next_event(&self, timeout: Duration) -> Option<crate::live_backends::LiveEvent> {
+            let next = self.events.lock().unwrap().pop_front();
+            if next.is_none() {
+                self.drained.store(true, Ordering::SeqCst);
+                std::thread::sleep(timeout);
+            }
+            next
+        }
+        fn close(&self) {}
+    }
+
+    /// Whatever a model says while Live starts, the client hears first that
+    /// Live is on (and Listening, which drops pending commands), then all of
+    /// it, in order.
+    #[test]
+    fn live_is_told_on_before_anything_the_model_says() {
+        use crate::live_backends::LiveEvent;
+        let (s, rx) = session("fake:x", None, false);
+        s.label("Paused"); // as after a stop: Live says Listening again
+        let _ = rx.try_iter().count();
+        let events = [
+            LiveEvent::Activity(true),
+            LiveEvent::TranscriptIn { text: "say hi".into(), last: true },
+            LiveEvent::TranscriptOut("Sure".into()),
+            LiveEvent::TurnComplete,
+            LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "hi"}) },
+        ];
+        let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false) });
+        s.lock().live_starting = Some(backend.clone());
+        s.live_connect(backend, false).unwrap();
+        let mut seen = vec![];
+        // `say` runs on a thread of its own: read until both it and the state came.
+        while !["say", "live.state"].iter().all(|k| seen.iter().any(|s: &String| s.starts_with(k))) {
+            let Out::Text(t) = rx.recv_timeout(Duration::from_secs(10)).expect("an event is missing") else { continue };
+            let m: Value = serde_json::from_str(&t).unwrap();
+            let d = &m["data"];
+            seen.push(match m["type"].as_str().unwrap() {
+                "live.state" => format!("live.state {}", d["on"]),
+                "live.transcript" => format!("live.transcript {} {} {}", d["role"], d["text"], d["final"]),
+                "computer.label.updated" => format!("label {}", d["label"]),
+                kind => kind.to_string(),
+            });
+        }
+        s.live_stop(false);
+        assert_eq!(
+            seen,
+            [
+                "live.state true",
+                "label \"Listening\"",
+                "live.activity",
+                "live.transcript \"user\" \"say hi\" true",
+                "live.transcript \"agent\" \"Sure\" false",
+                "live.transcript \"agent\" \"Sure\" true",
+                "say",
+            ]
+        );
     }
 
     #[test]
