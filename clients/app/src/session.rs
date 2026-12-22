@@ -729,8 +729,8 @@ pub fn run<T: Transport>(
         }
         // What a password entry taught holds for its own session only.
         secrets.follow(c.session.as_deref());
-        // Live streams the microphone: never sit on its chunks for long.
-        let wait = if audio { Duration::ZERO } else if live.on() { Duration::from_millis(20) } else { Duration::from_millis(100) };
+        let frame_in = (busy || live.on()).then(|| FRAME_EVERY.saturating_sub(last_frame.elapsed()));
+        let wait = pump_wait(audio, live.on(), frame_in);
         let step = (|| -> Result<Option<BrainEvent>, String> {
             c.poll_user()?;
             c.pump(wait)
@@ -933,6 +933,14 @@ pub fn run<T: Transport>(
             }
         }
     }
+}
+
+/// How long one pump may wait for the brain. `frame_in`: the time until the
+/// next look at the screen (zero: due now), None while nothing runs.
+fn pump_wait(audio: bool, live: bool, frame_in: Option<Duration>) -> Duration {
+    // Live streams the microphone: never sit on its chunks for long.
+    let slice = if audio { Duration::ZERO } else if live { Duration::from_millis(20) } else { Duration::from_millis(100) };
+    frame_in.map_or(slice, |d| d.min(slice))
 }
 
 /// The popover's tasks: the last 20, newest first. The brain numbers them, so
@@ -1474,6 +1482,32 @@ mod tests {
             }
         }
         panic!("no {kind}");
+    }
+
+    /// The next frame is taken when it is due, not when a whole pump slice
+    /// that began before it is over.
+    #[test]
+    fn a_pump_never_waits_past_the_next_frame() {
+        let ms = Duration::from_millis;
+        let slice = ms(100);
+        assert_eq!(pump_wait(false, false, None), slice, "nothing runs: no frame is due, no extra wake-ups");
+        assert_eq!(pump_wait(false, false, Some(ms(250))), slice);
+        assert_eq!(pump_wait(false, false, Some(ms(40))), ms(40));
+        assert_eq!(pump_wait(false, false, Some(Duration::ZERO)), Duration::ZERO, "overdue: taken now");
+        assert_eq!(pump_wait(false, true, Some(ms(250))), ms(20), "Live's own slice");
+        assert_eq!(pump_wait(false, true, Some(ms(5))), ms(5));
+        assert_eq!(pump_wait(true, true, Some(ms(250))), Duration::ZERO, "more audio may be queued");
+        // One second of a task, on a clock that only the waits move: a frame every 250 ms.
+        let (mut now, mut last, mut frames, mut pumps) = (ms(0), ms(0), vec![], 0);
+        while now < ms(1000) {
+            now += pump_wait(false, false, Some(FRAME_EVERY.saturating_sub(now - last)));
+            pumps += 1;
+            if now - last >= FRAME_EVERY {
+                frames.push(now.as_millis());
+                last = now;
+            }
+        }
+        assert_eq!((frames, pumps), (vec![250, 500, 750, 1000], 12), "and it never spins");
     }
 
     #[test]
