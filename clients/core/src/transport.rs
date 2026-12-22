@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -113,20 +114,25 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
 /// Stop, Esc twice and Quit with it.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often the reader looks whether its client was dropped: on Windows
-/// `shutdown` does not end a read that waits. Messages never wait for this.
+/// How often a reader that waits looks whether its client was dropped: on
+/// Windows `shutdown` does not end a read that waits. Messages never wait for
+/// this.
 const DROPPED_CHECK: Duration = Duration::from_secs(1);
 
 /// A thread waits for the socket and fills the inbox, so `recv` can be woken.
 /// It holds the lock only to take what has arrived, never while it waits.
-/// It ends with the connection, or within `DROPPED_CHECK` of the drop.
+/// It ends with the connection, or within about `DROPPED_CHECK` of the drop,
+/// and the connection with it, whether `shutdown` worked or not.
 pub struct WsTransport {
     ws: Arc<Mutex<WebSocket<TcpStream>>>,
-    socket: TcpStream,
+    dropped: Arc<AtomicBool>,
     inbox: Arc<Inbox>,
     /// A write ran out of time: part of a message may have gone out, so the
     /// brain can read nothing after it. The connection is lost, and why.
     lost: Option<String>,
+    /// `shutdown` does nothing, as when Windows refuses it.
+    #[cfg(test)]
+    no_shutdown: bool,
 }
 
 impl WsTransport {
@@ -140,17 +146,17 @@ impl WsTransport {
         // From here on only the reader waits for the socket.
         let socket = ws.get_ref().try_clone().map_err(|e| e.to_string())?;
         socket.set_read_timeout(Some(DROPPED_CHECK)).map_err(|e| e.to_string())?;
-        let peek = socket.try_clone().map_err(|e| e.to_string())?;
         let (ws, inbox) = (Arc::new(Mutex::new(ws)), Arc::new(Inbox::default()));
-        let (w, i) = (ws.clone(), inbox.clone());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (w, i, d) = (ws.clone(), inbox.clone(), dropped.clone());
         std::thread::Builder::new()
             .name("skynet-ws-read".into())
             .spawn(move || {
-                let end = read_all(&w, &peek, &i);
+                let end = read_all(&w, &socket, &i, &d);
                 i.change(|q| q.end = Some(end));
             })
             .map_err(|e| e.to_string())?;
-        Ok(WsTransport { ws, socket, inbox, lost: None })
+        Ok(WsTransport { ws, dropped, inbox, lost: None, #[cfg(test)] no_shutdown: false })
     }
 
     fn write(&mut self, m: Message) -> Result<(), String> {
@@ -171,8 +177,15 @@ impl WsTransport {
 
 impl Drop for WsTransport {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+        #[cfg(test)]
+        if self.no_shutdown {
+            return;
+        }
         // The brain sees the end at once, though the reader still has the socket.
-        let _ = self.socket.shutdown(Shutdown::Both);
+        // On the socket that connected: Windows can refuse it on a duplicate
+        // (10057, not connected) while the connection is up.
+        let _ = lock(&self.ws).get_ref().shutdown(Shutdown::Both);
     }
 }
 
@@ -180,9 +193,10 @@ fn lock(ws: &Mutex<WebSocket<TcpStream>>) -> MutexGuard<'_, WebSocket<TcpStream>
     ws.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Every message into the inbox until the connection ends: closed, or why not.
-fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox) -> Result<(), String> {
-    loop {
+/// Every message into the inbox until the client is dropped or the connection
+/// ends: closed, or why not.
+fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox, dropped: &AtomicBool) -> Result<(), String> {
+    while !dropped.load(Ordering::Acquire) {
         // All that is there first: one read of the socket may hold several messages.
         let message = match read_now(ws) {
             Ok(Some(Message::Text(t))) => Incoming::Text(t.as_str().to_string()),
@@ -198,6 +212,7 @@ fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox)
         };
         inbox.change(|q| q.messages.push_back(message));
     }
+    Ok(())
 }
 
 /// The next message that has arrived whole, without waiting for one. Writes
@@ -391,6 +406,16 @@ mod timeout_tests {
         assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Text("last".into()))));
         assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Closed)));
         assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Closed)), "and it stays closed");
+    }
+
+    /// Windows can refuse a `shutdown` of a connection that is up.
+    #[test]
+    fn a_dropped_client_ends_the_connection_even_when_shutdown_fails() {
+        let (mut ws, mut brain) = connected();
+        ws.no_shutdown = true;
+        drop(ws);
+        brain.get_ref().set_read_timeout(Some(SOON)).unwrap();
+        assert!(!matches!(brain.read(), Err(tungstenite::Error::Io(e)) if timed_out(&e)), "the brain sees it go");
     }
 
     #[test]
