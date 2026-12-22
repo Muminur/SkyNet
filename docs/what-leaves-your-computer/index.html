@@ -15,7 +15,7 @@
 <meta property="og:image" content="https://muminur.github.io/SkyNet/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="article:modified_time" content="2026-12-15">
+<meta property="article:modified_time" content="2026-12-22">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -30,7 +30,7 @@
       "description": "What SkyNet sends, and to which model: screen frames, voice audio and accessibility text, per role and per provider. No telemetry.",
       "url": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "datePublished": "2026-12-15",
-      "dateModified": "2026-12-15",
+      "dateModified": "2026-12-22",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "publisher": { "@type": "Organization", "name": "SkyNet", "url": "https://muminur.github.io/SkyNet/" },
       "about": { "@id": "https://muminur.github.io/SkyNet/#app" }
@@ -39,11 +39,11 @@
       "@type": "FAQPage",
       "mainEntity": [
         { "@type": "Question", "name": "Does SkyNet have telemetry?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your Mac. Data goes only to the model providers you configure." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Data goes only to the model providers you configure." } },
         { "@type": "Question", "name": "Can SkyNet run with nothing leaving my Mac?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes: use a local planner model, the offline local decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes: use a local planner model, the offline local decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC." } },
         { "@type": "Question", "name": "Where are my API keys stored?",
-          "acceptedAnswer": { "@type": "Answer", "text": "The app keeps keys in your login Keychain and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs." } }
+          "acceptedAnswer": { "@type": "Answer", "text": "The app keeps keys in Windows Credential Manager (on a Mac, in your login Keychain) and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs." } }
       ]
     }
   ]
@@ -69,12 +69,14 @@
 <main>
 <article class="wrap">
   <h1>What leaves your computer</h1>
-  <p class="dateline">Updated 15 Dec 2026. Describes the code on the main branch on that date.</p>
+  <p class="dateline">Updated 22 Dec 2026 with the notes for Windows. The rest describes the macOS app, from the code on the main branch on 15 Dec 2026.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
-    <p>SkyNet sends three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your Mac. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
+    <p>SkyNet sends three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your computer. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
   </div>
+
+  <p><b>On Windows,</b> the released platform, some details differ. SkyNet shares your screen (or, in Background, only the app you pick) only while a request runs or Live is on. Your API keys are in Windows Credential Manager. With on-device speech (Parakeet), your voice is turned into text on your PC. SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates. More in the README: <a href="https://github.com/Muminur/SkyNet#-safety-and-privacy">Safety and privacy</a>.</p>
 
   <h2>The three kinds of data</h2>
 
@@ -141,11 +143,11 @@
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Does SkyNet have telemetry?</h3>
-  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your Mac. Data goes only to the model providers you configure.</p>
+  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Data goes only to the model providers you configure.</p>
   <h3>Can SkyNet run with nothing leaving my Mac?</h3>
-  <p>Yes: use a local planner model, the offline <code>local</code> decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default.</p>
+  <p>Yes: use a local planner model, the offline <code>local</code> decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC.</p>
   <h3>Where are my API keys stored?</h3>
-  <p>The app keeps keys in your login Keychain and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs.</p>
+  <p>The app keeps keys in Windows Credential Manager (on a Mac, in your login Keychain) and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs.</p>
   </section>
 
   <p>Read the code: <a href="https://github.com/Muminur/SkyNet">SkyNet on GitHub</a>. If something here does not match it, please open an issue.</p>
