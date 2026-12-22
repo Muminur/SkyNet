@@ -165,11 +165,12 @@ What to know before you set it:
 
 To see who answered, turn on run logs, and give them a folder by its full
 path (without one, `runs` is made in whatever folder the app was started
-in). These lines go above the first `[table]` too:
+in). Write your user folder out, since `%USERPROFILE%` is not filled in
+here. These lines go above the first `[table]` too:
 
 ```toml
 log_sessions = true
-runs_dir = 'C:\Users\you\skynet-runs'
+runs_dir = '<your user folder>\skynet-runs'
 ```
 
 Each `turn_done` record then has `served_by` next to its token counts. It is
