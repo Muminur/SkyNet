@@ -437,8 +437,8 @@ fn tls_request(
         other => format!("network error ({})", crate::redact::redact(&other.to_string(), &[])),
     };
     let resp = match method {
-        "GET" => crate::keepalive::send(|idle| for_this_call(agent.get(url), headers, timeout, idle).call()),
-        _ => crate::keepalive::send(|idle| for_this_call(agent.post(url), headers, timeout, idle).send(body.unwrap_or_default())),
+        "GET" => crate::keepalive::send(url, |idle| for_this_call(agent.get(url), headers, timeout, idle).call()),
+        _ => crate::keepalive::send(url, |idle| for_this_call(agent.post(url), headers, timeout, idle).send(body.unwrap_or_default())),
     }
     .map_err(map)?;
     let status = resp.status().as_u16();

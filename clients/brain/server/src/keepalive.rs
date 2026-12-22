@@ -5,18 +5,35 @@
 //! connection is kept once its reply was read to the end.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use ureq::http::Uri;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 use crate::http::{CONNECT_TIMEOUT, USER_AGENT, WRITE_TIMEOUT};
 
-/// How long an unused connection is kept: longer than most steps take, shorter
-/// than the providers keep theirs (120 s and more, measured 2026-12-22).
-pub const IDLE: Duration = Duration::from_secs(90);
+/// How long an unused connection is kept. The gap between two steps of a task
+/// is about 2 s, so this serves a whole task. The providers keep theirs longer
+/// (120 s and more, measured 2026-12-22), but the longer one lies unused, the
+/// likelier it died without a word, and that costs a call its whole timeout.
+pub const IDLE: Duration = Duration::from_secs(30);
+
+/// The services with a connection that fell silent (`origin`): the others
+/// kept to them may be as dead, so the next call takes none of them.
+static SILENT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn silent() -> MutexGuard<'static, BTreeSet<String>> {
+    SILENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What ureq keeps connections by: scheme, host and port.
+fn origin(url: &Uri) -> String {
+    format!("{:?} {:?}", url.scheme(), url.authority())
+}
 
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -58,10 +75,13 @@ thread_local! {
 /// Sends with `send(idle)`, which is to use no connection unused for `idle`.
 /// A server may close a kept connection just as a request goes out on it. The
 /// request is then sent once more, on a new connection, when not one byte of a
-/// reply had come; what fails on a new connection fails.
-pub fn send<R>(send: impl Fn(Duration) -> Result<R, ureq::Error>) -> Result<R, ureq::Error> {
+/// reply had come; what fails on a new connection fails. A request that ran
+/// out of time is not sent again: the server may be at work on it.
+pub fn send<R>(url: &str, send: impl Fn(Duration) -> Result<R, ureq::Error>) -> Result<R, ureq::Error> {
     SENT.set(Sent::default());
-    let r = send(IDLE);
+    // With no idle time at all ureq drops every connection kept to the service.
+    let distrust = url.parse().is_ok_and(|u| silent().remove(&origin(&u)));
+    let r = send(if distrust { Duration::ZERO } else { IDLE });
     let sent = SENT.get();
     let lost = matches!(&r, Err(ureq::Error::Io(e)) if matches!(
         e.kind(),
@@ -73,7 +93,7 @@ pub fn send<R>(send: impl Fn(Duration) -> Result<R, ureq::Error>) -> Result<R, u
 }
 
 /// ureq's own connector, noting for `send` what the connections do. ureq
-/// opens and uses them on the thread that calls it.
+/// opens and uses them on the thread that calls it, or that reads the reply.
 #[derive(Debug)]
 struct Watch(DefaultConnector);
 
@@ -82,12 +102,12 @@ impl Connector for Watch {
 
     fn connect(&self, details: &ConnectionDetails, chained: Option<()>) -> Result<Option<Watched>, ureq::Error> {
         SENT.set(Sent { opened: true, ..SENT.get() });
-        Ok(self.0.connect(details, chained)?.map(Watched))
+        Ok(self.0.connect(details, chained)?.map(|t| Watched(t, origin(details.uri))))
     }
 }
 
 #[derive(Debug)]
-struct Watched(Box<dyn Transport>);
+struct Watched(Box<dyn Transport>, String);
 
 impl Transport for Watched {
     fn buffers(&mut self) -> &mut dyn Buffers {
@@ -99,7 +119,11 @@ impl Transport for Watched {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let came = self.0.await_input(timeout)?;
+        let came = self.0.await_input(timeout).inspect_err(|e| {
+            if matches!(e, ureq::Error::Timeout(_)) {
+                silent().insert(self.1.clone());
+            }
+        })?;
         if came {
             SENT.set(Sent { answered: true, ..SENT.get() });
         }
@@ -173,6 +197,11 @@ mod tests {
 
     /// `act(n)`: what to do with the n-th request, counted over all connections.
     fn serve(act: impl Fn(usize) -> Act + Send + Sync + 'static) -> Server {
+        serve_by(move |_, n| act(n))
+    }
+
+    /// `act(c, n)`: the same, for the n-th request, which came on connection `c`.
+    fn serve_by(act: impl Fn(usize, usize) -> Act + Send + Sync + 'static) -> Server {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/ureq", l.local_addr().unwrap().port());
         let (accepted, requests, act) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])), Arc::new(act));
@@ -180,7 +209,7 @@ mod tests {
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let (mut s, requests, act) = (s.unwrap(), requests.clone(), act.clone());
-                accepted.fetch_add(1, Ordering::SeqCst);
+                let c = accepted.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     while let Some(r) = read_request(&mut s) {
                         let n = {
@@ -188,7 +217,7 @@ mod tests {
                             all.push(r);
                             all.len() - 1
                         };
-                        let Act(pieces, close) = act(n);
+                        let Act(pieces, close) = act(c, n);
                         for (i, p) in pieces.iter().enumerate() {
                             if i > 0 {
                                 std::thread::sleep(Duration::from_millis(30));
@@ -355,6 +384,34 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(post(&s, "k", Some(Duration::from_millis(300))), Err("timed out".into()));
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    /// The way to the service died without a word (a VPN switched, a firewall
+    /// forgot the connections): all that were kept are dead, and only the
+    /// first call finds out by waiting.
+    #[test]
+    fn dead_kept_connections_cost_one_call_not_each_its_own() {
+        const WAIT: Option<Duration> = Some(Duration::from_secs(1));
+        for silent in [vec![], vec!["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"]] {
+            let s = serve_by(move |c, n| {
+                if n < 3 {
+                    std::thread::sleep(Duration::from_millis(500)); // three at a time: three connections
+                } else if c < 3 {
+                    return Act(silent.clone(), false);
+                }
+                answer(OK)
+            });
+            std::thread::scope(|t| {
+                for _ in 0..3 {
+                    t.spawn(|| assert!(post(&s, "k", None).is_ok()));
+                }
+            });
+            assert_eq!(s.accepted(), 3);
+            assert_eq!(post(&s, "k", WAIT), Err("timed out".into()));
+            assert_eq!(post(&s, "k", WAIT), Ok((200, b"ok".to_vec())), "the next call");
+            assert_eq!(post(&s, "k", WAIT), Ok((200, b"ok".to_vec())), "and the one after it");
+            assert_eq!((s.accepted(), s.requests().len()), (4, 6), "one new connection, kept again");
+        }
     }
 
     /// A streamed reply whose last chunk comes a moment after its last event,
