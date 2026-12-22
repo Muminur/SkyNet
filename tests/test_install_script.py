@@ -21,6 +21,24 @@ SCRIPT = next((p for p in CANDIDATES if p.exists()), None)
 if SCRIPT is None:
     pytest.skip("install.sh not present", allow_module_level=True)
 
+
+def find_sh() -> str | None:
+    """`sh`, or on Windows the one that comes with Git, which is often not on PATH."""
+    if found := shutil.which("sh"):
+        return found
+    git = shutil.which("git") if os.name == "nt" else None
+    bundled = Path(git).resolve().parents[1] / "bin" / "sh.exe" if git else None
+    return str(bundled) if bundled and bundled.is_file() else None
+
+
+SH = find_sh()
+if SH is None:
+    pytest.skip("no sh here (on Windows it comes with Git)", allow_module_level=True)
+
+# Git's sh.exe on Windows puts its own tools first on PATH, before the stand-ins
+# of linux_system(). So PATH is set inside, and a second sh runs the script.
+START = 'PATH="$(cd "$1" && pwd):$PATH"; export PATH; exec sh "$2"'
+
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
 DMG = "SkyNet-macOS.dmg"
 APPIMAGE = "SkyNet-linux-x86_64.AppImage"
@@ -56,7 +74,7 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
     if not system.exists():
         linux_system(tmp_path)
     env = {
-        "PATH": os.pathsep.join([str(system), os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
         "HOME": str(tmp_path / "home"),
         "TMPDIR": str(tmpdir),
         "SKYNET_RELEASE_URL": release.as_uri(),
@@ -64,7 +82,8 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
         "SKYNET_NO_OPEN": "1",
         **extra,
     }
-    return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+    command = [SH, "-c", START, "sh", str(system), str(SCRIPT)]
+    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 
 
 def leftovers(tmp_path: Path) -> list[Path]:
@@ -307,5 +326,5 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     if "{{REPO_SLUG}}" not in SCRIPT.read_text(encoding="utf-8"):
         pytest.skip("rendered copy")
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "SKYNET_OS": "Linux"}
-    r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([SH, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "unrendered template" in r.stderr
