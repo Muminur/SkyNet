@@ -389,6 +389,11 @@ can replace its files.
 
 ## Install
 
+To use SkyNet, download `SkyNet-Setup.exe` from the
+[latest release](https://github.com/Muminur/SkyNet/releases/latest) and run it
+(steps: [the repository README](../../README.md#-download-for-windows)). The MSI
+described next is inside it.
+
 `SkyNet-<version>-x64.msi` installs SkyNet for the current user on Windows
 10 or 11 (x64): no admin rights, no Python, nothing else to install. It
 puts `skynet.exe` and `skynet-brain.exe` side by side in

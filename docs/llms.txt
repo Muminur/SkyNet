@@ -48,4 +48,4 @@ Launched 14 Dec 2026 in the ChatGPT desktop app for macOS (Apple silicon). OpenA
 - [OpenAI Skydive alternative for Linux](https://muminur.github.io/SkyNet/openai-skydive-alternative-linux/): what runs on Linux today.
 - [OpenAI Skydive alternative in France and the EU](https://muminur.github.io/SkyNet/openai-skydive-alternative-france-eu/): Business Premium limits and keeping data on your Mac.
 - [What leaves your computer](https://muminur.github.io/SkyNet/what-leaves-your-computer/): screen frames, audio and accessibility text, per role and per provider.
-- [Install](https://muminur.github.io/SkyNet/#install): git clone, make app, open app/build/SkyNet.app.
+- [Install](https://muminur.github.io/SkyNet/#install): Windows: download and run SkyNet-Setup.exe from https://github.com/Muminur/SkyNet/releases/latest. macOS: git clone, make app, open app/build/SkyNet.app.

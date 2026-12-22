@@ -30,9 +30,9 @@
       "description": "Open-source alternative to OpenAI Skydive. You talk to your computer and it sees the screen and acts (clicks, types, scrolls) in your apps. Works with OpenAI, Anthropic, Google Gemini, OpenRouter or a local model (Ollama, LM Studio).",
       "url": "https://muminur.github.io/SkyNet/",
       "sameAs": ["https://github.com/Muminur/SkyNet"],
-      "downloadUrl": "https://github.com/Muminur/SkyNet",
+      "downloadUrl": "https://github.com/Muminur/SkyNet/releases/latest",
       "applicationCategory": "UtilitiesApplication",
-      "operatingSystem": "macOS 14 or later (Apple silicon)",
+      "operatingSystem": "Windows 10 or 11 (x64), macOS 14 or later (Apple silicon)",
       "license": "https://opensource.org/licenses/MIT",
       "isAccessibleForFree": true,
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -90,6 +90,9 @@
 
   <section class="wrap">
     <h2 id="install">Install</h2>
+    <h3>Windows 10 or 11 (x64)</h3>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download SkyNet-Setup.exe</a> (version 0.2.0, about 23 MB) and run it. It installs for your Windows account only, with no administrator rights. The setup is not signed yet, so Windows SmartScreen may show &quot;Windows protected your PC&quot;: <a href="https://github.com/Muminur/SkyNet#-download-for-windows">check the file and install it step by step</a>.</p>
+    <h3>macOS 14 or later, built from source</h3>
     <p>You need macOS 14 or later on Apple silicon, the Command Line Tools and Python 3.11+ (or <a href="https://docs.astral.sh/uv/">uv</a>). Xcode is not needed.</p>
 <pre><code><span class="c"># 1. Command Line Tools, if you do not have them</span>
 xcode-select --install
