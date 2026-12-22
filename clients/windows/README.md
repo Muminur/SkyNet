@@ -232,8 +232,10 @@ has the dates, builds and results; in short:
   earlier stage, before the changes to the focus check since (the wait after
   element actions, the longer budget for long texts, at most 20 s) and to
   some of those tests.
-- Nothing of the installed app has been run on a real PC with the current
-  build: its checks (above) are from earlier builds, on Windows 10.
+- On a Windows 11 PC the 0.2.0 setup was installed, started and looked
+  through (by 2026-12-21), and a newer build installed (2026-12-22). No request
+  was run with a real model: the task checks above are from earlier builds,
+  on Windows 10.
 
 Not run on a real PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several

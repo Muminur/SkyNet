@@ -1,8 +1,9 @@
 # Windows app verification
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
-Slint 1.15.1, software renderer, winit backend) and how. No check on a real
-Windows PC has been made with the current build. Most rows were run on
+Slint 1.15.1, software renderer, winit backend) and how. With the 0.2.0
+setup, only installing and looking was done on a real PC (Windows 11, next
+section): no request has been run with a real model. Most rows were run on
 earlier builds of this branch (the installed app, on Windows 10) and say so.
 The two sections dated 2026-12-19 say what was run on the repo's own test
 window that day (Windows 11, an earlier stage of the code), and what the
@@ -11,6 +12,18 @@ start stopped at a locked desktop, so they have not run), and the last
 section lists what has not been verified on a real PC at all. "The final
 code" there means the code of 2026-12-20: it has changed since, and no
 real-desktop test was run on the later code.
+
+## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
+
+- **Recorded 2026-12-21:** a setup built from the code as it then was, over
+  an earlier SkyNet 0.2.0 on one Windows 11 PC. SkyNet kept the settings, history
+  and speech model, started, connected to its brain and opened its windows
+  and lists.
+- **2026-12-22:** a setup built from commit 42304c1 was installed on a
+  Windows 11 PC without a window. The installed files and the version were
+  checked, and `skynet --shots` drew its pictures. The tray app was not used.
+
+No request was run with a real model in either.
 
 ## UI
 
@@ -354,13 +367,14 @@ Limits that stand after this run:
 None of the following has been run on a real Windows PC with the current
 build. Where a test or an earlier build covers part of it, that is said.
 
-- **The installed app, as a whole, with the current build.** The rows of
+- **Requests in the installed app, with the current build.** It was only
+  installed, started and looked through (the 0.2.0 section above). The rows of
   "Features on a real PC" and of the single-file installer were run on an
   earlier build, on Windows 10 Home 19045, and the task rows with one model
   (`anthropic:claude-haiku-5-5`): no run of another provider is on record.
   The logo section was checked on a build that is older than the current
-  tree too. On Windows 11 only the repo's own test window
-  (`skynet-fixture`) was used, never the installed app.
+  tree too. On Windows 11 tasks were run only on the repo's own test window
+  (`skynet-fixture`), never through the installed app.
 - **The password question in the tray app's own pill.** The tests that cover
   it answer the question themselves: the tray app's pill window was not
   involved (see the table above, "The real `skynet-brain.exe` and the real
@@ -415,8 +429,9 @@ build. Where a test or an earlier build covers part of it, that is said.
   is, and sends nothing to it, whether it picks the brain by discovery or
   from the file `SKYNET_PORT` names), have unit tests only (`control.rs`); no
   elevated process was started.
-- **The installer rows on the current tree** (install, upgrade, uninstall,
-  offline): last run on an earlier build, see above.
+- **The installer rows on the current tree** (setup's own window, uninstall,
+  offline): last run on an earlier build, see above. Only the installs of the
+  0.2.0 section were done since.
 - **Remove my data too** (`skynet.exe --remove-user-data`, the uninstall
   page's checkbox): not run on a real PC, see the single-file installer table.
   Its folder removal and its conditions are unit-tested.

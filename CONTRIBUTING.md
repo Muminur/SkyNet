@@ -37,7 +37,7 @@ in `make ci` on your machine. It stops at the first problem:
 | Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile |
 | Rust | `make ci-rust` | `cargo clippy -D warnings` (also for the Windows backends), every client test |
 | Swift | `make ci-swift` | `swift build` and `swift test` (macOS only) |
-| Security | `make ci-security` | gitleaks on the full history; pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only); actionlint, zizmor and the workflow policy; the leak scan |
+| Security | `make ci-security` | gitleaks on the full history; pip-audit on every pin and lock (the Makefile names each ignored advisory and why); cargo-deny (advisories, licenses, crates.io only); actionlint, zizmor and the workflow policy; the leak scan |
 
 `make fmt` formats Python and Rust and applies the safe lint fixes. The tools
 are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`

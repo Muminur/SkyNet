@@ -386,7 +386,7 @@ Both connect to a brain over the same loopback protocol.
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user MSI: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. Nothing has been checked on a real PC with this build: the final code's real-desktop tests were started nine times on 2026-12-20 and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22, but no request has been run with a real model on either. The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog
@@ -399,7 +399,7 @@ Both connect to a brain over the same loopback protocol.
 **Next**
 
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
-- [ ] The installed app as a whole with this build, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] Requests in the installed app with this build and a real model, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed MSI and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
 

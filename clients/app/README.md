@@ -463,10 +463,12 @@ Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
 
-No check on a real Windows PC has been made with this build: every real-PC
-result is from an earlier build (the installed app, on Windows 10) or from
-the repo's own test window on an earlier stage of the code (Windows 11). Not
-run on a real PC with this build: the installed app as a whole, the password
+On a real PC the 0.2.0 setup was only installed, started and looked through
+(Windows 11, by 2026-12-21; a newer build was installed on 2026-12-22 and its
+tray app not used). Every other real-PC result is from an earlier build (the
+installed app, on Windows 10) or from the repo's own test window on an
+earlier stage of the code (Windows 11). Not run on a real PC with this
+build: a request with a real model, the password
 question in the app's own pill (the tests answer it themselves), the Demo's
 refusal outside Dry-run and the offline try-out's Dry-run-only start (unit
 tests, and tests with a real brain for the refusal), Live against a real
