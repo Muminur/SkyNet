@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe"><img src="https://img.shields.io/badge/Download-SkyNet--Setup.exe-f97316?style=for-the-badge" alt="Download SkyNet-Setup.exe for Windows"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/100%25-Rust-B7410E?style=for-the-badge&logo=rust" alt="100% Rust">
+  <img src="https://img.shields.io/badge/Rust-B7410E?style=for-the-badge&logo=rust" alt="Written in Rust">
 </p>
 <p align="center">
   <a href="https://github.com/Muminur/SkyNet/releases/latest"><img src="https://img.shields.io/github/v/release/Muminur/SkyNet?style=flat-square&logo=github" alt="Latest release"></a>
@@ -113,7 +113,7 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 23 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
+- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 23 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model is loaded into memory by the first push to talk that needs it, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -467,6 +467,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep SkyNet
 ## 📄 License
 
 MIT. See [LICENSE](LICENSE).
+
+SkyNet is based on [Freefall](https://github.com/walidboulanouar/freefall) (MIT); its copyright notice is kept in [LICENSE](LICENSE).
 
 ---
 
