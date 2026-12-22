@@ -20,7 +20,7 @@
       assets\brand\wix-dialog.bmp              WixUI dialog, 493x312
       assets\brand\skynet-banner-{light,dark}.svg/.png   README banner, 1280x400
       assets\brand\skynet-lockup-{light,dark}.png        mark + wordmark, trimmed
-      assets\brand\social-preview.png          1280x640
+      assets\social-preview.png                1280x640, the repository's social preview
       app\Resources\AppIcon.icns               the Mac app icon
       docs\favicon.svg, docs\og.png, docs\assets\skynet-logo-{light,dark}.png
 
@@ -33,7 +33,9 @@
 [CmdletBinding()]
 param(
     # msedge.exe; found in the usual places when not given.
-    [string]$Edge
+    [string]$Edge,
+    # Only assets\social-preview.png and docs\og.png.
+    [switch]$CardsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -284,7 +286,33 @@ try {
     Write-Host "Edge: $Edge"
     $mark = Get-FileUrl $markSvg
 
-    # 1. The mark at each size.
+    # 1. Social previews: GitHub (1280x640, uploaded by hand in the repository
+    #    settings) and the site's og.png (1200x630).
+    function Get-Card([int]$W, [int]$H, [string]$Line1, [string]$Line2) {
+        # The longer line keeps a margin on the narrower card.
+        $small = if ($W -lt 1280) { 24 } else { 26 }
+        return @"
+<div style="position:relative;width:${W}px;height:${H}px;overflow:hidden;background:linear-gradient(135deg,#FFF6EE 0%,#FFFFFF 55%,#FFF1E6 100%);font-family:'Segoe UI',system-ui,sans-serif">
+<div style="position:absolute;left:-180px;top:-200px;width:760px;height:760px;border-radius:50%;background:radial-gradient(circle,rgba(255,154,61,.28) 0%,rgba(255,154,61,0) 70%)"></div>
+<div style="position:absolute;right:-220px;bottom:-260px;width:700px;height:700px;border-radius:50%;background:radial-gradient(circle,rgba(255,106,19,.16) 0%,rgba(255,106,19,0) 70%)"></div>
+<div style="position:absolute;left:96px;top:0;height:${H}px;display:flex;align-items:center">
+<img src="$mark" width="300" height="300" style="filter:drop-shadow(0 18px 36px rgba(232,67,10,.28))">
+<div style="margin-left:56px">
+<div style="$wordmarkFont;font-size:150px;line-height:1;letter-spacing:-4px"><span style="color:#1C1C1E">Sky</span><span style="color:#FF6A13">Net</span></div>
+<div style="margin-top:22px;font-size:46px;font-weight:700;color:#1C1C1E">$Line1</div>
+<div style="margin-top:10px;font-size:${small}px;white-space:nowrap;color:#5A606C">$Line2</div>
+</div></div>
+<div style="position:absolute;left:96px;bottom:40px;font-size:24px;color:#5A606C">github.com/Muminur/SkyNet</div>
+</div>
+"@
+    }
+    $cardLine1 = 'You talk. It clicks.'
+    $cardLine2 = 'Open-source desktop automation agent &middot; Windows &middot; any model'
+    Invoke-Render -W 1280 -H 640 -Out (Join-Path $repo 'assets\social-preview.png') -Body (Get-Card 1280 640 $cardLine1 $cardLine2)
+    Invoke-Render -W 1200 -H 630 -Out (Join-Path $repo 'docs\og.png') -Body (Get-Card 1200 630 $cardLine1 $cardLine2)
+    if ($CardsOnly) { Write-Host 'Done (social previews only).'; return }
+
+    # 2. The mark at each size.
     $tmp = @{}
     $jobs = @()
     foreach ($n in 16, 20, 24, 32, 48) { $tmp["small$n"] = Join-Path $work "small-$n.png"; $jobs += @{ Svg = $smallSvg; Size = $n; Out = $tmp["small$n"] } }
@@ -293,20 +321,20 @@ try {
     Copy-Item $tmp['small48'] (Join-Path $brand 'skynet-mark-small-48.png') -Force
     foreach ($n in 64, 128, 256, 512) { Copy-Item $tmp["full$n"] (Join-Path $brand "skynet-mark-$n.png") -Force }
 
-    # 2. skynet.ico: the small mark up to 24 px, the full mark above.
+    # 3. skynet.ico: the small mark up to 24 px, the full mark above.
     $ico = @()
     foreach ($n in 16, 20, 24) { $ico += @{ Size = $n; Bytes = [System.IO.File]::ReadAllBytes($tmp["small$n"]) } }
     foreach ($n in 32, 40, 48, 64, 256) { $ico += @{ Size = $n; Bytes = [System.IO.File]::ReadAllBytes($tmp["full$n"]) } }
     Write-Ico $ico (Join-Path $brand 'skynet.ico')
 
-    # 3. The tray icon when the exe has no icon resource: raw RGBA, 32 px, small mark.
+    # 4. The tray icon when the exe has no icon resource: raw RGBA, 32 px, small mark.
     Write-Rgba $tmp['small32'] (Join-Path $brand 'skynet-tray-32.rgba')
 
-    # 4. The setup bundle's logo.
+    # 5. The setup bundle's logo.
     Copy-Item $tmp['full64'] (Join-Path $brand 'setup-logo-64.png') -Force
     Copy-Item $tmp['full128'] (Join-Path $brand 'setup-logo-128.png') -Force
 
-    # 5. WixUI bitmaps: the banner (top of the inner dialogs, text sits on
+    # 6. WixUI bitmaps: the banner (top of the inner dialogs, text sits on
     #    its left) and the dialog (Welcome and Finish; text on the right).
     $bannerPng = Join-Path $work 'wix-banner.png'
     Invoke-Render -W 493 -H 58 -Out $bannerPng -Body "<div style=`"width:493px;height:58px;background:#FFFFFF;position:relative`"><img src=`"$mark`" width=`"40`" height=`"40`" style=`"position:absolute;right:12px;top:9px`"></div>"
@@ -321,7 +349,7 @@ try {
 "@
     Write-Bmp24 $dialogPng (Join-Path $brand 'wix-dialog.bmp')
 
-    # 6. The README banner, light and dark: SVG (mark inlined), then PNG.
+    # 7. The README banner, light and dark: SVG (mark inlined), then PNG.
     foreach ($dark in $false, $true) {
         $theme = if ($dark) { 'dark' } else { 'light' }
         $svgOut = Join-Path $brand "skynet-banner-$theme.svg"
@@ -329,7 +357,7 @@ try {
         Invoke-Render -W 1280 -H 400 -Out (Join-Path $brand "skynet-banner-$theme.png") -Body "<img src=`"$(Get-FileUrl $svgOut)`" width=`"1280`" height=`"400`">"
     }
 
-    # 7. Lockups (mark + wordmark), trimmed: docs header and anywhere else.
+    # 8. Lockups (mark + wordmark), trimmed: docs header and anywhere else.
     foreach ($dark in $false, $true) {
         $theme = if ($dark) { 'dark' } else { 'light' }
         $sky = if ($dark) { '#FFFFFF' } else { '#1C1C1E' }
@@ -344,26 +372,6 @@ try {
         Invoke-Trim $raw (Join-Path $brand "skynet-lockup-$theme.png") 2
         Copy-Item (Join-Path $brand "skynet-lockup-$theme.png") (Join-Path $repo "docs\assets\skynet-logo-$theme.png") -Force
     }
-
-    # 8. Social previews: GitHub (1280x640) and the site's og.png (1200x630).
-    function Get-Card([int]$W, [int]$H, [string]$Line1, [string]$Line2) {
-        return @"
-<div style="position:relative;width:${W}px;height:${H}px;overflow:hidden;background:linear-gradient(135deg,#FFF6EE 0%,#FFFFFF 55%,#FFF1E6 100%);font-family:'Segoe UI',system-ui,sans-serif">
-<div style="position:absolute;left:-180px;top:-200px;width:760px;height:760px;border-radius:50%;background:radial-gradient(circle,rgba(255,154,61,.28) 0%,rgba(255,154,61,0) 70%)"></div>
-<div style="position:absolute;right:-220px;bottom:-260px;width:700px;height:700px;border-radius:50%;background:radial-gradient(circle,rgba(255,106,19,.16) 0%,rgba(255,106,19,0) 70%)"></div>
-<div style="position:absolute;left:96px;top:0;height:${H}px;display:flex;align-items:center">
-<img src="$mark" width="300" height="300" style="filter:drop-shadow(0 18px 36px rgba(232,67,10,.28))">
-<div style="margin-left:56px">
-<div style="$wordmarkFont;font-size:150px;line-height:1;letter-spacing:-4px"><span style="color:#1C1C1E">Sky</span><span style="color:#FF6A13">Net</span></div>
-<div style="margin-top:22px;font-size:46px;font-weight:700;color:#1C1C1E">$Line1</div>
-<div style="margin-top:10px;font-size:28px;color:#5A606C">$Line2</div>
-</div></div>
-<div style="position:absolute;left:96px;bottom:40px;font-size:24px;color:#8A8F99">github.com/Muminur/SkyNet</div>
-</div>
-"@
-    }
-    Invoke-Render -W 1280 -H 640 -Out (Join-Path $brand 'social-preview.png') -Body (Get-Card 1280 640 'Talk. It clicks.' 'An open-source desktop agent, built in Rust.')
-    Invoke-Render -W 1200 -H 630 -Out (Join-Path $repo 'docs\og.png') -Body (Get-Card 1200 630 'Talk. It clicks.' 'Open source, MIT, any model.')
 
     # 9. The site's favicon: the small mark, as it is.
     Copy-Item $smallSvg (Join-Path $repo 'docs\favicon.svg') -Force

@@ -3,18 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyNet: the open-source alternative to OpenAI Skydive</title>
-<meta name="description" content="SkyNet is a free, open-source (MIT) alternative to OpenAI Skydive for Windows 10 and 11, with a macOS app you build from source. Talk to your computer and it sees the screen and clicks, types and scrolls in your apps, with any model: OpenAI, Anthropic, Gemini, OpenRouter or a local model.">
+<title>SkyNet: open-source desktop automation agent for Windows</title>
+<meta name="description" content="Open-source AI desktop agent for Windows 10 and 11. Ask by voice or text: it sees the screen, clicks and types in your apps, with the model you pick.">
 <link rel="canonical" href="https://muminur.github.io/SkyNet/">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SkyNet">
-<meta property="og:title" content="SkyNet: the open-source alternative to OpenAI Skydive">
-<meta property="og:description" content="Talk to your computer. SkyNet sees the screen and acts in your apps. Free, MIT, any model, Windows 10 and 11.">
+<meta property="og:title" content="SkyNet: open-source desktop automation agent for Windows">
+<meta property="og:description" content="You talk. It clicks. SkyNet sees the screen and acts in your Windows apps, with the model you pick. Free, MIT.">
 <meta property="og:url" content="https://muminur.github.io/SkyNet/">
 <meta property="og:image" content="https://muminur.github.io/SkyNet/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The SkyNet logo and the words: You talk. It clicks. Open-source desktop automation agent.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -27,26 +28,51 @@
       "@type": "SoftwareApplication",
       "@id": "https://muminur.github.io/SkyNet/#app",
       "name": "SkyNet",
-      "description": "Open-source alternative to OpenAI Skydive. You talk to your computer and it sees the screen and acts (clicks, types, scrolls) in your apps. Works with OpenAI, Anthropic, Google Gemini, OpenRouter or a local model (Ollama, LM Studio).",
+      "description": "Open-source desktop automation agent for Windows. You ask by voice or text, and it sees the screen and clicks, types and scrolls in your apps (AI computer use) with the model you choose: Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM).",
       "url": "https://muminur.github.io/SkyNet/",
-      "sameAs": ["https://github.com/Muminur/SkyNet"],
-      "downloadUrl": "https://github.com/Muminur/SkyNet/releases/latest",
+      "sameAs": [
+        "https://github.com/Muminur/SkyNet"
+      ],
+      "downloadUrl": "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe",
+      "softwareVersion": "0.2.0",
+      "releaseNotes": "https://github.com/Muminur/SkyNet/releases/latest",
       "applicationCategory": "UtilitiesApplication",
-      "operatingSystem": "Windows 10 or 11 (x64), macOS 14 or later (Apple silicon, built from source)",
+      "operatingSystem": "Windows 10 (x64), Windows 11 (x64)",
       "license": "https://opensource.org/licenses/MIT",
+      "image": "https://muminur.github.io/SkyNet/og.png",
       "isAccessibleForFree": true,
-      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
       "featureList": [
-        "Voice and text control of your computer",
+        "Control of your computer by voice or text",
         "Sees the screen and clicks, types and scrolls in your apps",
-        "Any model: OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio",
-        "Background mode: acts inside an app without moving your mouse pointer",
-        "MCP server so Claude Code, Codex and Cursor can drive it",
-        "Confirmation before sending messages, deleting, buying or paying, enforced in code on your computer",
+        "Models: Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM)",
+        "Dry-run by default on Windows: shows the plan and clicks nothing",
+        "Background mode: acts inside one app without moving your mouse pointer",
+        "MCP server, so other agents can drive it",
+        "Asks before sending, deleting, paying or entering a password, enforced in code on your computer",
         "Press Esc twice to stop everything",
         "No telemetry"
       ],
       "dateModified": "2026-12-22"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://muminur.github.io/SkyNet/#code",
+      "name": "SkyNet source code",
+      "codeRepository": "https://github.com/Muminur/SkyNet",
+      "programmingLanguage": [
+        "Rust",
+        "Python",
+        "Swift"
+      ],
+      "license": "https://opensource.org/licenses/MIT",
+      "targetProduct": {
+        "@id": "https://muminur.github.io/SkyNet/#app"
+      }
     },
     {
       "@type": "WebSite",
@@ -76,13 +102,10 @@
 
 <main>
   <section class="hero wrap">
-    <h1>The open-source alternative to OpenAI Skydive</h1>
-    <p class="lede">Talk to your computer. SkyNet sees the screen and clicks, types and scrolls in your apps, with any model you choose.</p>
-    <a class="btn" href="https://github.com/Muminur/SkyNet">
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z"/></svg>
-      Star on GitHub
-    </a>
-    <p class="stars"><a href="https://github.com/Muminur/SkyNet/stargazers">1,200+ GitHub stars in its first day</a>&nbsp;(as of 15 Dec 2026)</p>
+    <h1>Open-source desktop automation agent for Windows</h1>
+    <p class="lede">You talk. It clicks. Ask by voice or text, and SkyNet sees the screen and clicks, types and scrolls in your apps, with the AI model you choose.</p>
+    <a class="btn" href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download for Windows</a>
+    <p class="stars">Version 0.2.0, free and MIT licensed. <a href="https://github.com/Muminur/SkyNet">Source code on GitHub</a></p>
     <div class="hero-media">
       <img src="assets/skynet-popover.png" alt="The SkyNet popover: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, and a list of tasks with their state." width="500" height="700" loading="eager">
     </div>
@@ -105,50 +128,37 @@ make app
 <span class="c"># 3. Open it</span>
 open app/build/SkyNet.app</code></pre>
     <p>Onboarding asks for three macOS permissions, lets you pick a model and paste its key (saved in your login Keychain), then runs a dry run that shows where it would click and clicks nothing. No key yet? Pick <b>Demo</b>, a scripted model that needs no key and no network.</p>
+    <h3>Linux, built from source</h3>
+    <p>The Linux client is a command-line preview for X11 and Wayland. No Linux download is released: <a href="https://github.com/Muminur/SkyNet/blob/main/clients/README.md">how to build it</a>.</p>
 
-    <h2>Why SkyNet</h2>
+    <h2>What SkyNet does</h2>
     <ul>
-      <li><b>Any model.</b> OpenAI, Anthropic, Google Gemini, OpenRouter, or a local model with Ollama or LM Studio. OpenAI Skydive works only with OpenAI's model.</li>
-      <li><b>Free.</b> MIT licensed. You pay only your own model API usage, or nothing with a local model. Skydive needs a ChatGPT Pro plan ($100+ a month) or a Business Premium seat.</li>
-      <li><b>Background mode.</b> Acts inside an app without moving your mouse pointer, so you keep working.</li>
-      <li><b>Safety checks in code.</b> A confirmation before sending messages, deleting, buying or paying is enforced on your computer, not left to the model. Press Esc twice to stop everything.</li>
-      <li><b>You know what it sends.</b> SkyNet shows what it sends and to which model, you can limit capture to the one app you pick, and there is no telemetry. <a href="what-leaves-your-computer/">What leaves your computer</a>.</li>
-      <li><b>Other agents can drive it.</b> An MCP server lets Claude Code, Codex and Cursor use it.</li>
-      <li><b>Tested.</b> Over 300 automated tests; dependencies pinned to exact versions.</li>
+      <li><b>Computer use with the model you pick.</b> Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM).</li>
+      <li><b>Free.</b> MIT licensed. You pay your model provider for what you use, and nobody for a local model.</li>
+      <li><b>Dry-run first.</b> On Windows, by default it plans on your real screen, shows every step, and clicks and types nothing.</li>
+      <li><b>Background mode.</b> Acts inside the one app you pick without moving your mouse pointer, so you can keep working.</li>
+      <li><b>Safety checks in code.</b> Sending, deleting, paying and entering a password wait for your yes. That check runs on your computer and is not left to the model. Press Esc twice to stop everything.</li>
+      <li><b>You know what it sends.</b> SkyNet tells you what it sends and to which model, you can limit it to one app, and there is no telemetry. <a href="what-leaves-your-computer/">What leaves your computer</a>.</li>
+      <li><b>Other agents can drive it.</b> It has an MCP server for agents such as Claude Code, Codex and Cursor.</li>
     </ul>
-
-    <h2>Since launch</h2>
-    <p class="muted small">As of 15 Dec 2026.</p>
-    <ul class="facts">
-      <li><b>1,200+ stars</b>on GitHub in its first day</li>
-      <li><b>190+ forks</b>in its first day</li>
-      <li><b>50+ pull requests</b>from the community</li>
-      <li><b>330,000+ views</b>on the launch post on X</li>
-    </ul>
-    <p>SkyNet was built in about 30 minutes on launch night, using Skydive itself. Windows 10 and 11 (x64) is the released platform, from v0.2.0 (<a href="https://github.com/Muminur/SkyNet/releases">releases</a>); the macOS app (macOS 14 or later, Apple silicon) is built from source, and the Linux client is a preview, also built from source.</p>
 
     <h2>Read next</h2>
     <ul class="links">
-      <li><a href="best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a><br><span class="muted small">Verdict, comparison table and FAQ, updated 22 Dec 2026.</span></li>
-      <li><a href="skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a><br><span class="muted small">Models, price, platforms, region limits and safety, side by side.</span></li>
-      <li><a href="skynet-vs-opensky/">SkyNet vs Opensky</a><br><span class="muted small">The two open-source OpenAI Skydive alternatives, compared.</span></li>
-      <li><a href="openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="openai-skydive-alternative-linux/">for Linux</a><br><span class="muted small">What runs there today. SkyNet has a released setup for Windows; its Linux client is a preview.</span></li>
-      <li><a href="openai-skydive-alternative-france-eu/">OpenAI Skydive alternative in France and the EU</a><br><span class="muted small">No Business Premium seat needed, and data can stay on your computer.</span></li>
-      <li><a href="what-leaves-your-computer/">What leaves your computer</a><br><span class="muted small">Frames, audio and accessibility text, per provider.</span></li>
+      <li><a href="what-leaves-your-computer/">What leaves your computer</a><br><span class="muted small">Screen frames, audio and accessibility text, per provider.</span></li>
+      <li><a href="best-openai-skydive-alternatives/">OpenAI Skydive alternatives compared</a><br><span class="muted small">SkyNet, Opensky, Clicky, Claude computer use and Gemini tasks, with sources.</span></li>
+      <li><a href="skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a><br><span class="muted small">Models, price, platforms, regions and safety, side by side.</span></li>
+      <li><a href="skynet-vs-opensky/">SkyNet vs Opensky</a><br><span class="muted small">Two open-source desktop agents, compared.</span></li>
+      <li><a href="openai-skydive-alternative-windows/">OpenAI Skydive alternatives for Windows</a> and <a href="openai-skydive-alternative-linux/">for Linux</a><br><span class="muted small">What runs there today.</span></li>
+      <li><a href="openai-skydive-alternative-france-eu/">OpenAI Skydive alternatives in France and the EU</a><br><span class="muted small">Which plans include Skydive there, and how to keep data on your computer.</span></li>
     </ul>
-
-    <div class="cta">
-      <p>If SkyNet is useful to you, star it on GitHub. It helps other people find it.</p>
-      <a class="btn" href="https://github.com/Muminur/SkyNet">Star on GitHub</a>
-    </div>
   </section>
 </main>
 
 <footer>
-  <nav class="wrap guides" aria-label="Guides"><a href="best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a> · <a href="skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a> · <a href="skynet-vs-opensky/">SkyNet vs Opensky</a> · <a href="openai-skydive-alternative-windows/">For Windows</a> · <a href="openai-skydive-alternative-linux/">For Linux</a> · <a href="openai-skydive-alternative-france-eu/">France and the EU</a> · <a href="what-leaves-your-computer/">What leaves your computer</a></nav>
+  <nav class="wrap guides" aria-label="Guides"><a href="best-openai-skydive-alternatives/">OpenAI Skydive alternatives</a> · <a href="skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a> · <a href="skynet-vs-opensky/">SkyNet vs Opensky</a> · <a href="openai-skydive-alternative-windows/">Skydive alternatives for Windows</a> · <a href="openai-skydive-alternative-linux/">for Linux</a> · <a href="openai-skydive-alternative-france-eu/">in France and the EU</a> · <a href="what-leaves-your-computer/">What leaves your computer</a></nav>
   <div class="wrap">
-    <span>SkyNet is open source under the MIT license. Not affiliated with OpenAI.</span>
-    <span><a href="https://github.com/Muminur/SkyNet">GitHub</a> · <a href="llms.txt">llms.txt</a> · <a href="sitemap.xml">Sitemap</a></span>
+    <span>SkyNet is open source under the MIT license. It is based on <a href="https://github.com/walidboulanouar/freefall">Freefall</a> (MIT), whose copyright notice is kept in <a href="https://github.com/Muminur/SkyNet/blob/main/LICENSE">LICENSE</a>. Not affiliated with OpenAI.</span>
+    <span><a href="https://github.com/Muminur/SkyNet">SkyNet on GitHub</a> · <a href="llms.txt">llms.txt</a> · <a href="sitemap.xml">Sitemap</a></span>
   </div>
 </footer>
 </body>
