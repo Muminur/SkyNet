@@ -24,18 +24,20 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 
 ## The merge gate: `make ci`
 
-Nothing merges unless `make ci` passes. CI runs the same targets, one job per
-part, on every pull request (macOS and Linux; Windows runs the same pytest and
-cargo commands). It stops at the first problem:
+Nothing merges unless `make ci` passes. On every pull request and push to
+`main`, `.github/workflows/ci.yml` runs its Python, types and security parts
+on Linux, and clippy and the tests of the Windows app, client and Rust brain
+on Windows. `cargo fmt --check`, the Swift and the Linux client parts run only
+in `make ci` on your machine. It stops at the first problem:
 
 | Part | Target | What it checks |
 | --- | --- | --- |
-| Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy prints its error count (report only for now) |
+| Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy finds no more errors than the ceiling in the Makefile |
 | Schema | `make ci-schema` | the protocol schema is valid, its examples validate, the brain's frames match it |
-| Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile (macOS) |
+| Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile |
 | Rust | `make ci-rust` | `cargo clippy -D warnings` (also for the Windows backends), every client test |
 | Swift | `make ci-swift` | `swift build` and `swift test` (macOS only) |
-| Security | `make ci-security` | gitleaks on the full history; pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only); actionlint, zizmor and the workflow policy; the leak scan |
+| Security | `make ci-security` | gitleaks on the full history; pip-audit on every pin and lock (the Makefile names each ignored advisory and why); cargo-deny (advisories, licenses, crates.io only); actionlint, zizmor and the workflow policy; the leak scan |
 
 `make fmt` formats Python and Rust and applies the safe lint fixes. The tools
 are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`
@@ -55,6 +57,12 @@ every action pinned by full commit SHA, a read-only token by default, a
 timeout on every job, no `continue-on-error`. A test that cannot pass on
 Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
+
+A release: write `docs/release-notes/vX.Y.Z.md`, set the version in
+`clients/Cargo.toml`, merge, and push the tag `vX.Y.Z`.
+`.github/workflows/release.yml` then builds `SkyNet-Setup.exe`, installs, runs
+and removes it on a clean Windows runner, and publishes it with
+`SHA256SUMS.txt`. Nothing else is published.
 
 
 ## Rules

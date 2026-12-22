@@ -4,9 +4,10 @@ Public #810: on Windows 11 with Smart App Control (only signed or reputable
 code runs), the unsigned _asyncio.pyd and _overlapped.pyd of the
 python-build-standalone CPython were blocked, so the brain could not start.
 The build script now pins the python.org embed-amd64 zip by version and
-SHA-256, checks every python.org binary's Authenticode signature, and the CI
-and release jobs provide a host Python of the same minor version for pip.
-These checks read the files only; the MSI itself is built on Windows in CI.
+SHA-256, checks every python.org binary's Authenticode signature, and needs a
+host Python of the same minor version for pip. This developer package is
+retired (CI and the release build SkyNet-Setup.exe, which has no Python); its
+sources are kept, and these checks read them.
 """
 
 import re
@@ -18,21 +19,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / "clients/windows/packaging/build-msi.ps1").read_text(encoding="utf-8")
 LAUNCHER = (ROOT / "clients/windows/packaging/skynet-brain.cmd").read_text(encoding="utf-8")
-WORKFLOWS = {
-    name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")
-}
 
 
 def default(param: str) -> str:
     m = re.search(rf'\$({param}) = "([^"]+)"', SCRIPT)
     assert m, f"no default for -{param}"
     return m.group(2)
-
-
-def msi_job(text: str) -> str:
-    m = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
-    assert m, "no msi job"
-    return m.group(1)
 
 
 def test_the_bundled_python_is_the_pinned_python_org_embeddable_zip():
@@ -105,16 +97,6 @@ def test_site_packages_is_on_the_embeddable_path_and_pip_runs_on_a_matching_host
 
 def test_the_brain_starts_isolated():
     assert '"%~dp0brain\\python\\python.exe" -I -B -m skynet.cli serve %*' in LAUNCHER
-
-
-def test_ci_and_release_build_the_msi_with_a_host_python_of_the_same_minor():
-    minor = ".".join(default("PythonVersion").split(".")[:2])
-    for name, text in WORKFLOWS.items():
-        assert "SKYNET_PY_URL" not in text and "SKYNET_PY_SHA256" not in text, name
-        job = msi_job(text)
-        assert "actions/setup-python@" in job, name
-        assert f'python-version: "{minor}"' in job, name
-        assert "build-msi.ps1 -HostPython python" in job, name
 
 
 @pytest.fixture

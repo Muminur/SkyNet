@@ -262,7 +262,7 @@ fn structured_decisions_from_any_provider() {
     assert!(matches!(d.decide(&[risk(5)], "x", &[], None), Err(skynet_brain::decider::DecideError::Malformed(_))));
     let r = m.requests.lock().unwrap()[0].json();
     assert_eq!(r["messages"][0]["content"], skynet_brain::decide_text::STRUCTURED_PROMPT);
-    assert_eq!(r["max_tokens"], 800);
+    assert_eq!(r["max_tokens"], 4000);
     // The user message is Python's json.dumps of the same questions.
     let qs3 = [risk(5), step_done(), target(vec!["Send".into(), "Cancel".into()])];
     assert_eq!(
@@ -337,4 +337,50 @@ fn vercel_gateway_streams_text_then_tool_call_lines() {
     let mut nokey = skynet_brain::provider::get_provider("vercel:openai/gpt-6-luna", &cfg).unwrap();
     assert_eq!(run(&mut *nokey).unwrap_err(), "no Vercel AI Gateway key (set AI_GATEWAY_API_KEY)");
     assert_eq!(skynet_brain::Config::default().base_url("vercel").unwrap(), "https://ai-gateway.vercel.sh/v1");
+}
+
+/// The newer Claude and GPT models think before every answer, at medium or
+/// high effort unless told: slow, and it used up the whole reply.
+#[test]
+fn models_that_think_first_are_asked_to_be_quick() {
+    let done = || sse(&[json!({"type": "message_stop"})], false);
+    let refused = || error(400, r#"{"error": {"message": "output_config is not supported"}}"#);
+    let m = serve(vec![done(), refused(), done(), done()]);
+    let base = format!("{}/v1", m.base);
+    let mut p = Anthropic::new("claude-haiku-5-5", Some(KEY.into()), &base);
+    run(&mut p).unwrap();
+    // A model that will not take it is asked plainly, once and from then on.
+    run(&mut p).unwrap();
+    run(&mut p).unwrap();
+    let sent: Vec<Value> = m.requests.lock().unwrap().iter().map(|r| r.json()).collect();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0]["output_config"], json!({"effort": "low"}));
+    assert_eq!(sent[0]["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+    let plain = anthropic_payload("claude-haiku-5-5", &request().messages, &request().images, 600);
+    assert_eq!(sent[0]["messages"], plain["messages"]);
+    assert_eq!((sent[1]["output_config"].is_null(), &sent[2], &sent[3]), (false, &plain, &plain));
+
+    for (model, takes) in [
+        ("claude-haiku-5-5", true),
+        ("claude-sonnet-5-5", true),
+        ("claude-opus-5-5", true),
+        ("claude-fable-5-2", true),
+        ("claude-opus-4-5-20251101", true),
+        ("claude-haiku-4-5-20251001", false),
+        ("claude-sonnet-4-5", false),
+        ("claude-opus-4-20250514", false),
+        ("test-model", false),
+    ] {
+        assert_eq!(skynet_brain::provider::claude_takes_effort(model), takes, "{model}");
+    }
+
+    let ok = || sse(&[json!({"type": "response.output_text.delta", "delta": "done\n"}), json!({"type": "response.completed"})], false);
+    let m = serve(vec![ok(), refused(), ok(), ok()]);
+    let mut p = OpenAIResponses::new("gpt-6-luna", Some(KEY.into()), &format!("{}/v1", m.base));
+    for _ in 0..3 {
+        assert_eq!(run(&mut p).unwrap(), "done\n");
+    }
+    let sent: Vec<Value> = m.requests.lock().unwrap().iter().map(|r| r.json()["reasoning"].clone()).collect();
+    assert_eq!(sent, [json!({"effort": "low"}), json!({"effort": "low"}), Value::Null, Value::Null]);
+    assert!(skynet_brain::Config::default().max_tokens >= 4000, "room to think and still answer");
 }

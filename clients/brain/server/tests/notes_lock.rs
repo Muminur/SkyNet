@@ -82,6 +82,7 @@ fn a_lock_file_an_older_version_left_is_used_and_then_removed() {
 /// Open the lock file as another program would and take the lock.
 fn hold(dir: &Path) -> std::fs::File {
     let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_file(dir)).unwrap();
+    #[allow(clippy::incompatible_msrv)]
     f.try_lock().expect("the lock was free");
     f
 }

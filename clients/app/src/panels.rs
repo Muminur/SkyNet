@@ -33,6 +33,9 @@ pub struct Row {
     pub title: String,
     pub when: String,
     pub state: String,
+    /// The state in words ("Done", "Planned", "Stopped"): the row's dot
+    /// alone does not say it.
+    pub word: String,
     pub took: String,
 }
 
@@ -78,6 +81,7 @@ pub fn history_model(
             title: t.title.clone(),
             when: history::when(t.started_ms, now_ms, offset_s),
             state: t.state.clone(),
+            word: history::state_word_for(&t.state, &t.mode).into(),
             took: history::duration(t.duration_ms(now_ms)),
         })
         .collect();
@@ -189,6 +193,7 @@ pub struct Hooks {
     /// Hands a History replay's request to the session.
     pub replay: Box<dyn Fn(String)>,
     /// Puts text on the clipboard.
+    #[allow(clippy::type_complexity)]
     pub copy: Box<dyn Fn(&str) -> Result<(), String>>,
     /// Brings this app's window with that title to the front.
     pub to_front: Box<dyn Fn(&str)>,
@@ -196,6 +201,7 @@ pub struct Hooks {
     pub dark: Box<dyn Fn() -> bool>,
     /// Sizes a window just shown to the screen (logical width and height
     /// wanted) and gives its title bar the theme.
+    #[allow(clippy::type_complexity)]
     pub place: Box<dyn Fn(&slint::Window, &str, f32, f32, bool)>,
     /// SkyNet's own executables, never offered for notes.
     pub own: Vec<String>,
@@ -320,6 +326,7 @@ impl Panels {
                 title: r.title.into(),
                 when: r.when.into(),
                 state: r.state.into(),
+                word: r.word.into(),
                 took: r.took.into(),
             })
             .collect();
@@ -330,6 +337,10 @@ impl Panels {
         w.set_empty_text(model.empty_text.into());
         w.set_busy(lock(&self.journal).busy);
         let d = model.detail;
+        // "Copied the log." was said of the task shown until now.
+        if d.as_ref().map_or("", |d| d.id.as_str()) != w.get_selected().as_str() {
+            w.set_action_status("".into());
+        }
         w.set_selected(d.as_ref().map(|d| d.id.clone()).unwrap_or_default().into());
         w.set_detail_title(d.as_ref().map(|d| d.title.clone()).unwrap_or_default().into());
         w.set_detail_meta(d.as_ref().map(|d| d.meta.clone()).unwrap_or_default().into());
@@ -359,6 +370,12 @@ impl Panels {
     /// Runs `plan` (then lists) off the UI thread; with `apps`, also reads
     /// the running apps. The window updates when the brain answers.
     fn run_notes(&self, plan: Vec<Vec<String>>, apps: bool) {
+        self.run_notes_for(plan, apps, None);
+    }
+
+    /// `run_notes`; `rewrites`: the app whose notes the plan removes and adds
+    /// back, and what they are now, to put back if a step fails.
+    fn run_notes_for(&self, plan: Vec<Vec<String>>, apps: bool, rewrites: Option<NoteRow>) {
         if self.memory.get_working() {
             return;
         }
@@ -370,7 +387,10 @@ impl Panels {
         let (weak, state) = (self.memory.as_weak(), self.notes.clone());
         let changes = !plan.is_empty();
         std::thread::spawn(move || {
-            let answer = notes::run_all(runner.as_ref(), &plan);
+            let answer = match &rewrites {
+                Some(r) => notes::run_or_restore(runner.as_ref(), &plan, &r.app, &r.lines),
+                None => notes::run_all(runner.as_ref(), &plan),
+            };
             let choices = read_apps.map(|f| {
                 let own: Vec<&str> = own.iter().map(String::as_str).collect();
                 notes::choices(&f(), &own)
@@ -400,6 +420,16 @@ impl Panels {
         });
     }
 
+    /// The app in row `app` of the notes list, with its notes.
+    fn note_row(&self, app: i32) -> Result<NoteRow, String> {
+        let st = lock(&self.notes);
+        let rows = notes_model(&st.answer, &st.choices);
+        usize::try_from(app)
+            .ok()
+            .and_then(|i| rows.into_iter().nth(i))
+            .ok_or_else(|| "That app's notes are gone; refresh and try again.".into())
+    }
+
     fn wire(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let me = move || weak.upgrade();
@@ -425,7 +455,6 @@ impl Panels {
                         v.page = v.page.saturating_add_signed(d as isize);
                         v.selected = None;
                     }
-                    p.history.set_action_status("".into());
                     p.fill_history();
                 }
             });
@@ -500,24 +529,31 @@ impl Panels {
             let me = me.clone();
             self.memory.on_save_edit(move |app, line, text| {
                 let Some(p) = me() else { return };
-                let plan = {
-                    let st = lock(&p.notes);
-                    let rows = notes_model(&st.answer, &st.choices);
-                    match usize::try_from(app).ok().and_then(|i| rows.get(i)) {
-                        Some(r) => {
-                            let line = usize::try_from(line).unwrap_or(usize::MAX);
-                            notes::edit_plan(&r.app, &r.lines, line, &text)
-                        }
-                        None => Err("That app's notes are gone; refresh and try again.".into()),
-                    }
-                };
+                let plan = p.note_row(app).and_then(|r| {
+                    let line = usize::try_from(line).unwrap_or(usize::MAX);
+                    notes::edit_plan(&r.app, &r.lines, line, &text).map(|plan| (plan, r))
+                });
                 match plan {
-                    Ok(plan) if plan.is_empty() => {
+                    Ok((plan, _)) if plan.is_empty() => {
                         p.memory.set_edit_app(-1);
                         p.memory.set_edit_line(-1);
                         p.memory.set_note_text("".into());
                     }
-                    Ok(plan) => p.run_notes(plan, false),
+                    Ok((plan, r)) => p.run_notes_for(plan, false, Some(r)),
+                    Err(e) => p.memory.set_notes_status(e.into()),
+                }
+            });
+        }
+        {
+            let me = me.clone();
+            self.memory.on_remove_note(move |app, line| {
+                let Some(p) = me() else { return };
+                let plan = p.note_row(app).and_then(|r| {
+                    let line = usize::try_from(line).unwrap_or(usize::MAX);
+                    notes::drop_plan(&r.app, &r.lines, line).map(|plan| (plan, r))
+                });
+                match plan {
+                    Ok((plan, r)) => p.run_notes_for(plan, false, Some(r)),
                     Err(e) => p.memory.set_notes_status(e.into()),
                 }
             });
@@ -526,12 +562,9 @@ impl Panels {
             let me = me.clone();
             self.memory.on_remove_app(move |app| {
                 let Some(p) = me() else { return };
-                let target = {
-                    let st = lock(&p.notes);
-                    usize::try_from(app).ok().and_then(|i| notes_model(&st.answer, &st.choices).into_iter().nth(i))
-                };
-                if let Some(r) = target {
-                    p.run_notes(vec![notes::remove_args(&r.app)], false);
+                match p.note_row(app) {
+                    Ok(r) => p.run_notes(vec![notes::remove_args(&r.app)], false),
+                    Err(e) => p.memory.set_notes_status(e.into()),
                 }
             });
         }
@@ -623,6 +656,7 @@ mod tests {
         assert_eq!(m.rows.len(), 2);
         assert_eq!(m.rows[0].title, "rename it");
         assert_eq!((m.rows[0].when.as_str(), m.rows[0].took.as_str()), ("Today 14:05", "4.0 s"));
+        assert_eq!((m.rows[0].word.as_str(), m.rows[1].word.as_str()), ("Working", "Done"));
         let d = m.detail.unwrap();
         assert_eq!(d.title, "save it", "the newest finished task first");
         assert_eq!(d.notes, "Saved twice");

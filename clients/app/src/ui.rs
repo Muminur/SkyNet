@@ -7,8 +7,9 @@
 //! token meets WCAG AA on the surfaces it is drawn on, in both themes.
 //!
 //! Keyboard: Tab reaches every control (a ring shows where), Space or Enter
-//! activates it, arrows move a segmented control, a picker or a list; Enter
-//! is a dialog's default button and Esc closes it.
+//! activates it, arrows move a segmented control or an open picker's
+//! list (Enter picks, Esc closes it); Enter is a dialog's default button and
+//! Esc closes it.
 
 slint::slint! {
     export global Theme {
@@ -69,7 +70,12 @@ slint::slint! {
         out property <color> hero-4: root.dark ? rgb(132,66,46) : rgb(244,162,124);
         out property <color> hero-ink: root.dark ? rgb(243,244,247) : rgb(21,23,28);
         out property <color> hero-ink2: root.dark ? rgba(243,244,247,0.800) : rgba(21,23,28,0.750);
-        out property <string> font: "Segoe UI Variable Text";
+        // On Windows 10 and 11, with a real Semibold and Bold. ("Segoe UI
+        // Variable Text" is on 11 only, and drew every weight as regular.)
+        out property <string> font: "Segoe UI";
+        // Shortcuts, command lines and masked keys. (Cascadia is not on
+        // every Windows 10.)
+        out property <string> mono: "Consolas";
         // A control that took the focus asks the scroller around it to
         // bring it into view (`Scroller`); window coordinates.
         out property <length> reveal-x;
@@ -86,11 +92,60 @@ slint::slint! {
 
     // A listed task: its state ("active", "done", "stopped", "queued": what
     // colours it), the chip's word for it (`popover::Shown`), and the second
-    // line the brain gave the running one.
-    export struct Row { title: string, state: string, word: string, detail: string }
+    // line the brain gave the running one; plan: what a Dry-run would do.
+    export struct Row { title: string, state: string, word: string, detail: string, plan: [string] }
 
     // One turn of a Live conversation: "You" or "SkyNet"; done: final words.
     export struct LiveTurn { who: string, text: string, done: bool }
+
+    // A small drawn sign. Never a font's: the arrow, tick and cross signs are
+    // not in Segoe UI, and the renderer drew nothing in their place.
+    component Icon inherits Path {
+        in property <color> tint: Theme.ink2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.6px;
+    }
+
+    component ChevronIcon inherits Icon { commands: "M 4 6.5 L 8 10.5 L 12 6.5"; }
+    component CheckIcon inherits Icon { commands: "M 3 8.5 L 6.5 12 L 13 4.5"; }
+    component CrossIcon inherits Icon { commands: "M 4 4 L 12 12 M 12 4 L 4 12"; }
+    component DashIcon inherits Icon { commands: "M 3 8 L 13 8"; }
+    component GearIcon inherits Icon {
+        commands: "M 8 3.7 A 4.3 4.3 0 1 1 7.99 3.7 M 8 6.4 A 1.6 1.6 0 1 1 7.99 6.4 M 8 3.4 L 8 1.4 M 11.25 4.75 L 12.67 3.33 M 12.6 8 L 14.6 8 M 11.25 11.25 L 12.67 12.67 M 8 12.6 L 8 14.6 M 4.75 11.25 L 3.33 12.67 M 3.4 8 L 1.4 8 M 4.75 4.75 L 3.33 3.33";
+    }
+
+    // The words of the icon button under the pointer (`TipLayer` draws them);
+    // window coordinates.
+    global Tip {
+        in-out property <string> text;
+        in-out property <length> right;
+        in-out property <length> bottom;
+    }
+
+    // The tooltip, last in a window with icon buttons: over all the rest.
+    component TipLayer inherits Rectangle {
+        if Tip.text != "": Rectangle {
+            width: words.preferred-width + 16px;
+            height: 24px;
+            x: max(4px, Tip.right - self.width);
+            y: Tip.bottom + 6px;
+            border-radius: 6px;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.hairline-strong;
+            words := Text {
+                text: Tip.text;
+                font-size: 12px;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
 
     // The SkyNet mark (assets/brand, rendered from skynet-mark.svg): the
     // small mark's own pixels up to 32 px, the full mark above.
@@ -110,6 +165,9 @@ slint::slint! {
     // brings a control into view when the keyboard moves the focus to it.
     component Scroller inherits Rectangle {
         in-out property <length> viewport-y <=> fl.viewport-y;
+        // How far right of itself the bar sits: in the margin beside it, so
+        // that what scrolls is as wide as what is above it.
+        in property <length> gutter;
         property <length> room: max(0px, fl.viewport-height - fl.height);
         property <int> tick: Theme.reveal-tick;
         changed tick => {
@@ -133,7 +191,7 @@ slint::slint! {
             }
         }
         if root.room > 0px: Rectangle {
-            x: root.width - 10px;
+            x: root.width - 10px + root.gutter;
             width: 10px;
             height: root.height;
             thumb := Rectangle {
@@ -227,9 +285,10 @@ slint::slint! {
         }
     }
 
-    // A round button with one glyph (the popover's Settings).
+    // A round button with one icon in it (the popover's Settings), and its
+    // words in a tooltip.
     component IconButton inherits Rectangle {
-        in property <string> icon;
+        out property <color> tint: ta.has-hover ? Theme.ink : Theme.ink2;
         in property <string> label;
         callback clicked;
         width: 30px;
@@ -240,16 +299,27 @@ slint::slint! {
         accessible-label: root.label;
         accessible-action-default => { root.clicked(); }
         background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
-        Text {
-            text: root.icon;
-            font-size: 16px;
-            color: ta.has-hover ? Theme.ink : Theme.ink2;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        @children
         ta := TouchArea {
             mouse-cursor: pointer;
-            clicked => { root.clicked(); }
+            clicked => {
+                Tip.text = "";
+                root.clicked();
+            }
+            changed has-hover => {
+                if (!self.has-hover) {
+                    Tip.text = "";
+                }
+            }
+        }
+        Timer {
+            interval: 500ms;
+            running: ta.has-hover && !ta.pressed && Tip.text == "";
+            triggered => {
+                Tip.right = root.absolute-position.x + root.width;
+                Tip.bottom = root.absolute-position.y + root.height;
+                Tip.text = root.label;
+            }
         }
         fs := FocusScope {
             focus-on-click: false;
@@ -384,6 +454,13 @@ slint::slint! {
             height: parent.height - 6px;
             mouse-cursor: pointer;
             clicked => { root.pick(i); }
+            accessible-role: tab;
+            accessible-label: item;
+            accessible-item-selectable: true;
+            accessible-item-selected: i == root.current;
+            accessible-item-index: i;
+            accessible-item-count: root.items.length;
+            accessible-action-default => { root.pick(i); }
             Rectangle {
                 border-radius: 8px;
                 background: i == root.current ? transparent : parent.pressed ? Theme.pressed : parent.has-hover ? Theme.hover : transparent;
@@ -395,7 +472,7 @@ slint::slint! {
                 text: item;
                 font-family: Theme.font;
                 font-size: 13px;
-                font-weight: i == root.current ? 650 : 500;
+                font-weight: i == root.current ? 600 : 500;
                 color: i == root.current ? Theme.ink : Theme.ink2;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -428,13 +505,138 @@ slint::slint! {
         }
     }
 
-    // A drop-down list: the chosen item; a click (Space, Enter) opens the
-    // others, Up and Down step through them.
+    // The list of the picker that is open, one for a window. Not inside the
+    // picker: a list whose picker goes away under it (the mode changed from
+    // the tray menu, another section of Settings) would end the program.
+    global Choices {
+        in-out property <[string]> items;
+        in-out property <int> current;
+        // The highlighted row.
+        in-out property <int> lit;
+        in-out property <length> x;
+        in-out property <length> y;
+        in-out property <length> width;
+        // The open picker's label, unique in its window.
+        in-out property <string> owner;
+        in-out property <int> opened;
+        // Row `row` was picked: the owner takes it.
+        in-out property <int> row;
+        in-out property <string> text;
+        in-out property <int> picked;
+    }
+
+    // Draws `Choices`; last in every window that has a picker.
+    component PickerLayer inherits Rectangle {
+        property <int> opened: Choices.opened;
+        changed opened => { list.show(); }
+        function commit(i: int) {
+            list.close();
+            Choices.row = i;
+            Choices.text = Choices.items[i];
+            Choices.picked += 1;
+        }
+        list := PopupWindow {
+            x: Choices.x;
+            y: Choices.y;
+            width: Choices.width;
+            height: min(8, Choices.items.length) * 32px + 8px;
+            // A click on the scrollbar keeps it open; a row closes it itself.
+            close-policy: close-on-click-outside;
+            forward-focus: rows-keys;
+            Rectangle {
+                border-radius: 8px;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.hairline-strong;
+                drop-shadow-blur: 12px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: Theme.shadow-strong;
+                rows-keys := FocusScope {
+                    // Scroll until the highlighted row shows.
+                    function follow() {
+                        let top = Choices.lit * 32px;
+                        if (top + rows.viewport-y < 0px) {
+                            rows.viewport-y = -top;
+                        } else if (top + 32px + rows.viewport-y > rows.height) {
+                            rows.viewport-y = rows.height - 32px - top;
+                        }
+                    }
+                    function light(i: int) {
+                        Choices.lit = max(0, min(Choices.items.length - 1, i));
+                        self.follow();
+                    }
+                    init => { self.follow(); }
+                    key-pressed(e) => {
+                        if (e.text == Key.DownArrow) {
+                            self.light(Choices.lit + 1);
+                        } else if (e.text == Key.UpArrow) {
+                            self.light(Choices.lit - 1);
+                        } else if (e.text == Key.Home) {
+                            self.light(0);
+                        } else if (e.text == Key.End) {
+                            self.light(Choices.items.length - 1);
+                        } else if (e.text == Key.Return || e.text == " ") {
+                            root.commit(Choices.lit);
+                        } else if (e.text == Key.Escape || e.text == Key.Tab) {
+                            list.close();
+                        }
+                        // The window behind never gets a key meant for the list.
+                        accept
+                    }
+                    rows := Scroller {
+                        x: 4px;
+                        y: 4px;
+                        width: parent.width - 8px;
+                        height: parent.height - 8px;
+                        gutter: 3px;
+                        VerticalLayout {
+                            alignment: start;
+                            for item[i] in Choices.items: Rectangle {
+                                height: 32px;
+                                border-radius: 6px;
+                                background: row.pressed ? Theme.pressed : i == Choices.current ? Theme.canopy-soft : row.has-hover || i == Choices.lit ? Theme.hover : transparent;
+                                border-width: i == Choices.lit ? 1px : 0px;
+                                border-color: Theme.focus;
+                                accessible-role: list-item;
+                                accessible-label: item;
+                                accessible-item-selectable: true;
+                                accessible-item-selected: i == Choices.current;
+                                accessible-item-index: i;
+                                accessible-item-count: Choices.items.length;
+                                accessible-action-default => { root.commit(i); }
+                                row := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.commit(i); }
+                                }
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: item;
+                                    font-family: Theme.font;
+                                    font-size: 13px;
+                                    font-weight: i == Choices.current ? 600 : 400;
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A drop-down list: the chosen item; a click (Space, Enter, Up or Down)
+    // opens the others, at most eight rows of them at once (the rest scroll).
+    // In the open list Up, Down, Home and End move the highlight, Enter or
+    // Space picks it and Esc closes the list: nothing is picked on the way.
     component Picker inherits Rectangle {
         in property <[string]> items;
         in-out property <int> current;
         in property <string> label;
-        // The user picked row `i` (a click or an arrow key).
+        // The user picked row `i` (a click, or Enter in the open list).
         callback changed(int);
         // A click on the row already chosen counts as a pick too (Background:
         // choosing the same app again binds it again).
@@ -452,6 +654,32 @@ slint::slint! {
                 root.pick(i);
             }
         }
+        function open-list() {
+            if (root.items.length > 0) {
+                Choices.items = root.items;
+                Choices.current = root.current;
+                Choices.lit = max(0, min(root.items.length - 1, root.current));
+                Choices.x = root.absolute-position.x;
+                Choices.y = root.absolute-position.y + root.height + 4px;
+                Choices.width = root.width;
+                Choices.owner = root.label;
+                Choices.opened += 1;
+            }
+        }
+        property <int> picked: Choices.picked;
+        changed picked => {
+            // (The words too: the rows may have changed since they were drawn.)
+            if (Choices.owner == root.label && Choices.text == root.items[Choices.row]) {
+                root.click(Choices.row);
+            }
+        }
+        // The apps were listed again while the list is open: it shows them.
+        changed items => {
+            if (Choices.owner == root.label) {
+                Choices.items = root.items;
+                Choices.current = root.current;
+            }
+        }
         height: 38px;
         border-radius: 8px;
         background: open.pressed ? Theme.pressed : open.has-hover ? Theme.hover : Theme.sunken;
@@ -460,6 +688,9 @@ slint::slint! {
         forward-focus: fs;
         accessible-role: combobox;
         accessible-label: root.label;
+        accessible-expandable: true;
+        accessible-action-expand => { root.open-list(); }
+        accessible-action-default => { root.open-list(); }
         accessible-value: root.current >= 0 && root.current < root.items.length ? root.items[root.current] : "";
         Text {
             x: 12px;
@@ -472,34 +703,17 @@ slint::slint! {
             vertical-alignment: center;
             overflow: elide;
         }
-        Text {
-            x: parent.width - 28px;
-            width: 16px;
-            height: parent.height;
-            text: "▾";
-            font-size: 12px;
-            color: Theme.ink2;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        ChevronIcon { x: parent.width - 28px; }
         open := TouchArea {
             mouse-cursor: pointer;
-            clicked => { list.show(); }
+            clicked => { root.open-list(); }
         }
         fs := FocusScope {
             focus-on-click: false;
             focus-gained(r) => { Theme.reveal(root.absolute-position.x, root.absolute-position.y, root.height); }
             key-pressed(e) => {
-                if (e.text == Key.DownArrow) {
-                    root.pick(min(root.items.length - 1, root.current + 1));
-                    return accept;
-                }
-                if (e.text == Key.UpArrow) {
-                    root.pick(max(0, root.current - 1));
-                    return accept;
-                }
-                if (e.text == Key.Return || e.text == " ") {
-                    list.show();
+                if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == " ") {
+                    root.open-list();
                     return accept;
                 }
                 reject
@@ -513,44 +727,6 @@ slint::slint! {
             border-radius: 11px;
             border-width: 2px;
             border-color: Theme.focus;
-        }
-        list := PopupWindow {
-            x: 0;
-            y: root.height + 4px;
-            width: root.width;
-            Rectangle {
-                border-radius: 8px;
-                background: Theme.raised;
-                border-width: 1px;
-                border-color: Theme.hairline-strong;
-                drop-shadow-blur: 12px;
-                drop-shadow-offset-y: 2px;
-                drop-shadow-color: Theme.shadow-strong;
-                VerticalLayout {
-                    padding: 4px;
-                    for item[i] in root.items: Rectangle {
-                        height: 32px;
-                        border-radius: 6px;
-                        background: row.pressed ? Theme.pressed : row.has-hover ? Theme.hover : i == root.current ? Theme.canopy-soft : transparent;
-                        row := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.click(i); }
-                        }
-                        Text {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            height: parent.height;
-                            text: item;
-                            font-family: Theme.font;
-                            font-size: 13px;
-                            font-weight: i == root.current ? 650 : 500;
-                            color: Theme.ink;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -641,7 +817,7 @@ slint::slint! {
     component SectionTitle inherits Text {
         font-family: Theme.font;
         font-size: 11px;
-        font-weight: 650;
+        font-weight: 600;
         color: Theme.ink3;
         letter-spacing: 0.4px;
         wrap: word-wrap;
@@ -750,7 +926,7 @@ slint::slint! {
                 text: root.title;
                 font-family: Theme.font;
                 font-size: 13px;
-                font-weight: root.state == "active" ? 650 : 500;
+                font-weight: root.state == "active" ? 600 : 500;
                 color: root.state == "stopped" ? Theme.ink2 : Theme.ink;
                 overflow: elide;
                 vertical-alignment: center;
@@ -766,7 +942,7 @@ slint::slint! {
                     text: root.title;
                     font-family: Theme.font;
                     font-size: 13px;
-                    font-weight: root.state == "active" ? 650 : 500;
+                    font-weight: root.state == "active" ? 600 : 500;
                     color: root.state == "stopped" ? Theme.ink2 : Theme.ink;
                     overflow: elide;
                 }
@@ -789,7 +965,7 @@ slint::slint! {
                         text: root.word;
                         font-family: Theme.font;
                         font-size: 11px;
-                        font-weight: 650;
+                        font-weight: 600;
                         color: root.tint-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -855,11 +1031,15 @@ slint::slint! {
         // The last few turns of the Live conversation.
         in property <[LiveTurn]> transcript;
         callback live-toggled(bool);
-        callback ask(string);
+        // True when the request was sent: only then the field is emptied.
+        callback ask(string) -> bool;
         callback stop();
         callback mode-changed(int);
         callback app-changed(string);
-        in property <string> hide-shortcut: "Ctrl+Alt+S";
+        // The show/hide shortcut, once it works ("" while it does not).
+        in property <string> hide-shortcut;
+        // Speech to text is on: Ctrl+Space listens (`voice::talk_blocked`).
+        in property <bool> voice-on: true;
         callback open-settings();
         callback open-history();
         callback hide-me();
@@ -977,18 +1157,18 @@ slint::slint! {
                     }
                     VerticalLayout {
                         alignment: center;
-                        IconButton {
-                            icon: "–";
-                            label: "Hide SkyNet (" + root.hide-shortcut + ")";
+                        hide-button := IconButton {
+                            label: root.hide-shortcut == "" ? "Hide SkyNet" : "Hide SkyNet (" + root.hide-shortcut + ")";
                             clicked => { root.hide-me(); }
+                            DashIcon { tint: hide-button.tint; }
                         }
                     }
                     VerticalLayout {
                         alignment: center;
-                        IconButton {
-                            icon: "⚙";
+                        settings-button := IconButton {
                             label: "Settings";
                             clicked => { root.open-settings(); }
+                            GearIcon { tint: settings-button.tint; }
                         }
                     }
                 }
@@ -997,10 +1177,11 @@ slint::slint! {
                     font-size: 14px;
                     placeholder: root.talking ? "Listening… let go of Ctrl+Space to send"
                         : root.live ? "Live: just talk, SkyNet listens"
-                        : "Ask SkyNet, or hold Ctrl+Space to talk";
+                        : root.voice-on ? "Ask SkyNet, or hold Ctrl+Space to talk" : "Ask SkyNet";
                     accepted(text) => {
-                        root.ask(text);
-                        self.text = "";
+                        if (root.ask(text)) {
+                            self.text = "";
+                        }
                     }
                 }
                 // (The ask field says it too, so a short window leaves it out.)
@@ -1086,7 +1267,7 @@ slint::slint! {
                                     text: t.who;
                                     width: 44px;
                                     font-size: 12px;
-                                    font-weight: 650;
+                                    font-weight: 600;
                                     color: t.who == "You" ? Theme.ink2 : Theme.canopy-ink;
                                 }
                                 Text {
@@ -1157,6 +1338,7 @@ slint::slint! {
                     wrap: word-wrap;
                 }
                 Scroller {
+                    gutter: 12px;
                     // The list gives way first when the window is short, but
                     // never below one row (the transcript and the banner give
                     // way after it, down to theirs).
@@ -1165,13 +1347,29 @@ slint::slint! {
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
-                        padding-right: 12px;
-                        for t in root.tasks: TaskCard {
-                            title: t.title;
-                            state: t.state;
-                            word: t.word;
-                            detail: t.detail;
-                            stop => { root.stop(); }
+                        for t in root.tasks: VerticalLayout {
+                            spacing: 6px;
+                            TaskCard {
+                                title: t.title;
+                                state: t.state;
+                                word: t.word;
+                                detail: t.detail;
+                                stop => { root.stop(); }
+                            }
+                            // Dry-run: what it would do, under the task.
+                            if t.plan.length > 0: VerticalLayout {
+                                padding-left: 32px;
+                                padding-right: 12px;
+                                padding-bottom: 4px;
+                                spacing: 3px;
+                                for line in t.plan: Text {
+                                    text: line;
+                                    font-family: Theme.font;
+                                    font-size: 12px;
+                                    color: Theme.ink2;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
                 }
@@ -1194,13 +1392,13 @@ slint::slint! {
                     padding-top: 14px;
                     padding-bottom: 15px;
                     spacing: 6px;
-                    Text {
+                    if root.voice-on: Text {
                         text: "Hold";
                         font-size: 11px;
                         color: Theme.ink3;
                         vertical-alignment: center;
                     }
-                    VerticalLayout {
+                    if root.voice-on: VerticalLayout {
                         alignment: center;
                         Rectangle {
                             height: 18px;
@@ -1211,7 +1409,7 @@ slint::slint! {
                             border-color: Theme.hairline-strong;
                             keys := Text {
                                 text: "Ctrl+Space";
-                                font-family: "Cascadia Mono";
+                                font-family: Theme.mono;
                                 font-size: 10px;
                                 color: Theme.ink2;
                                 horizontal-alignment: center;
@@ -1220,7 +1418,7 @@ slint::slint! {
                         }
                     }
                     Text {
-                        text: "to talk · Esc twice stops all";
+                        text: root.voice-on ? "to talk · Esc twice stops all" : "Esc twice stops all";
                         font-size: 11px;
                         color: Theme.ink3;
                         vertical-alignment: center;
@@ -1237,6 +1435,8 @@ slint::slint! {
                 }
             }
         }
+        PickerLayer { }
+        TipLayer { }
     }
 
     // The countdown ring: an arc for the time left.
@@ -1268,7 +1468,7 @@ slint::slint! {
         }
         Text {
             text: root.label;
-            font-family: "Cascadia Mono";
+            font-family: Theme.mono;
             font-size: 11px;
             font-weight: 700;
             color: Theme.ink;
@@ -1281,7 +1481,10 @@ slint::slint! {
         title: "SkyNet asks";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
         preferred-width: 460px;
-        preferred-height: 56px;
+        preferred-height: root.wanted-height;
+        // One line, or as tall as the whole question needs: what is being
+        // confirmed is not cut off (only one far longer than any real one).
+        out property <length> wanted-height: max(56px, min(question.preferred-height, 210px) + limit.preferred-height + 20px);
         no-frame: true;
         always-on-top: true;
         background: Theme.surface;
@@ -1291,17 +1494,11 @@ slint::slint! {
         in property <int> seconds;
         in property <float> fraction: 1;
         callback cancel();
-        callback now();
-        callback hover(bool);
+        callback allow();
         Rectangle {
             border-width: 1px;
             border-color: Theme.hairline-strong;
             border-radius: 0;
-        }
-        ta := TouchArea {
-            width: 100%;
-            height: 100%;
-            changed has-hover => { root.hover(self.has-hover); }
         }
         // Esc is a no. Enter is not a yes: a stray key must never confirm.
         keys := FocusScope {
@@ -1323,20 +1520,27 @@ slint::slint! {
                         label: root.seconds;
                     }
                 }
-                Text {
-                    text: root.summary;
-                    font-size: 13px;
-                    font-weight: 650;
-                    color: Theme.ink;
-                    vertical-alignment: center;
-                    overflow: elide;
+                VerticalLayout {
+                    alignment: center;
                     horizontal-stretch: 1;
-                }
-                Text {
-                    text: "in " + root.seconds + " s";
-                    font-size: 12px;
-                    color: Theme.ink2;
-                    vertical-alignment: center;
+                    question := Text {
+                        text: root.summary;
+                        // Its own width, not the window's: the height the pill
+                        // asks for is right before the window has it.
+                        width: 230px;
+                        max-height: 210px;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                    // Doing nothing is a no.
+                    limit := Text {
+                        text: "Cancels in " + root.seconds + " s";
+                        font-size: 12px;
+                        color: Theme.ink2;
+                    }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -1348,7 +1552,7 @@ slint::slint! {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Button { text: "Now"; accent-text: true; clicked => { root.now(); } }
+                    Button { text: "Allow"; accent-text: true; clicked => { root.allow(); } }
                 }
             }
         }
@@ -1476,7 +1680,7 @@ slint::slint! {
             height: parent.height;
             text: root.text;
             font-size: 13px;
-            font-weight: root.selected ? 650 : 500;
+            font-weight: root.selected ? 600 : 500;
             color: root.selected ? Theme.ink : Theme.ink2;
             vertical-alignment: center;
             overflow: elide;
@@ -1523,27 +1727,44 @@ slint::slint! {
     }
 
     // A provider's key, right under its picker. No key yet: a masked field
-    // (Show to check it), Paste, Test key and Save. Saved: the field goes
-    // away; the provider, a masked preview (prefix, dots, last four), Saved ✓
-    // or Tested ✓, Replace, and Remove (asked once more, inline).
+    // (Show to check it) and Paste, then Save key and Test key. Saved: the
+    // field goes away; the provider, a masked preview (prefix, dots, last
+    // four), Saved or Tested, Replace, and Remove (asked once more, inline).
     component KeyRow inherits Rectangle {
         in property <KeyRowData> data;
-        // The pasted key until it is saved (setup's Continue saves it too).
+        // The pasted key until it is saved (Save settings and setup's
+        // Continue save it too).
         in-out property <string> value;
+        // Goes up when the window saved the pasted keys itself.
+        in property <int> saves;
         in property <bool> hint-visible: true;
         callback test(string, string);
         // True when it was saved: the field empties.
         callback save(string, string) -> bool;
         callback remove(string);
+        // Replace or Cancel: what was said about the other key goes.
+        callback forget(string);
         property <bool> show-key;
         property <bool> replacing;
         property <bool> confirm-remove;
         property <bool> entering: !root.data.saved || root.replacing;
+        function start-over() {
+            root.value = "";
+            root.replacing = false;
+            root.confirm-remove = false;
+            root.show-key = false;
+        }
+        // Another provider's row now: nothing typed or asked about the one
+        // before may reach it.
+        property <string> env: root.data.env;
+        changed env => { root.start-over(); }
+        // Back in this section with a key pasted over a saved one: shown, not
+        // only saved with the rest.
+        init => { root.replacing = root.data.saved && root.value != ""; }
+        changed saves => { root.start-over(); }
         function save-now() {
             if (root.value != "" && root.save(root.data.env, root.value)) {
-                root.value = "";
-                root.replacing = false;
-                root.show-key = false;
+                root.start-over();
             }
         }
         VerticalLayout {
@@ -1555,20 +1776,21 @@ slint::slint! {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Text { text: root.data.label + " key"; font-size: 13px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
+                        spacing: 5px;
+                        Text { text: root.data.label + " key"; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+                        VerticalLayout { alignment: center; padding-left: 3px; CheckIcon { width: 12px; height: 12px; tint: Theme.landed-ink; } }
                         Text {
-                            text: root.data.tested ? "Tested ✓" : "Saved ✓";
+                            horizontal-stretch: 1;
+                            text: root.data.tested ? "Tested" : "Saved";
                             font-size: 12px;
-                            font-weight: 650;
+                            font-weight: 600;
                             color: Theme.landed-ink;
                             vertical-alignment: center;
                         }
                     }
                     Text {
                         text: root.data.preview;
-                        font-family: "Cascadia Mono";
+                        font-family: Theme.mono;
                         font-size: 12px;
                         color: Theme.ink2;
                         accessible-role: text;
@@ -1585,8 +1807,9 @@ slint::slint! {
                             text: "Replace";
                             accent-text: true;
                             clicked => {
-                                root.value = "";
+                                root.start-over();
                                 root.replacing = true;
+                                root.forget(root.data.env);
                             }
                         }
                     }
@@ -1602,8 +1825,7 @@ slint::slint! {
                             text: "Yes";
                             danger: true;
                             clicked => {
-                                root.confirm-remove = false;
-                                root.replacing = false;
+                                root.start-over();
                                 root.remove(root.data.env);
                             }
                         }
@@ -1623,19 +1845,22 @@ slint::slint! {
                 }
                 Button { text: root.show-key ? "Hide" : "Show"; height: 38px; clicked => { root.show-key = !root.show-key; } }
                 Button { text: "Paste"; height: 38px; clicked => { field.paste(); } }
+            }
+            // A row of their own: all of them fit in the narrowest window.
+            if root.entering: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button { text: "Save key"; primary: true; enabled: root.value != ""; clicked => { root.save-now(); } }
                 if root.data.can-test: Button {
                     text: "Test key";
-                    height: 38px;
                     enabled: root.value != "";
                     clicked => { root.test(root.data.env, root.value); }
                 }
-                Button { text: "Save"; primary: true; height: 38px; enabled: root.value != ""; clicked => { root.save-now(); } }
                 if root.replacing: Button {
                     text: "Cancel";
-                    height: 38px;
                     clicked => {
-                        root.value = "";
-                        root.replacing = false;
+                        root.start-over();
+                        root.forget(root.data.env);
                     }
                 }
             }
@@ -1675,7 +1900,7 @@ slint::slint! {
         // Settings > Appearance: System, Light, Dark.
         in-out property <int> theme-index: 0;
         callback theme-changed(int);
-        // Private mode's monitor: "Follow the app", then each monitor.
+        // Background's monitor: "Follow the app", then each monitor.
         in property <[string]> monitor-names;
         in-out property <int> monitor-index: 0;
         // Every key the app keeps (Models > Other API keys), and the one shown.
@@ -1698,6 +1923,34 @@ slint::slint! {
         in property <KeyRowData> live-key;
         in property <KeyRowData> any-key;
         in property <string> live-note;
+        // The keys pasted in those rows and not saved yet: Save settings
+        // saves them too, whichever section shows. A row that changes to
+        // another provider starts empty.
+        in-out property <string> planner-pasted;
+        in-out property <string> decider-pasted;
+        in-out property <string> stt-pasted;
+        in-out property <string> live-pasted;
+        in-out property <string> any-pasted;
+        property <string> planner-env: root.planner-key.env;
+        property <string> decider-env: root.decider-key.env;
+        property <string> stt-env: root.stt-key.env;
+        property <string> live-env: root.live-key.env;
+        property <string> any-env: root.any-key.env;
+        changed planner-env => { root.planner-pasted = ""; }
+        changed decider-env => { root.decider-pasted = ""; }
+        changed stt-env => { root.stt-pasted = ""; }
+        changed live-env => { root.live-pasted = ""; }
+        changed any-env => { root.any-pasted = ""; }
+        property <int> key-saves;
+        // The pasted keys are saved, or the window closes: none stays.
+        public function clear-pasted() {
+            root.planner-pasted = "";
+            root.decider-pasted = "";
+            root.stt-pasted = "";
+            root.live-pasted = "";
+            root.any-pasted = "";
+            root.key-saves += 1;
+        }
         // A picker or a model id changed: the rows follow.
         callback keys-changed();
         changed provider => { root.keys-changed(); }
@@ -1707,6 +1960,7 @@ slint::slint! {
         callback test-key(string, string);
         callback save-key(string, string) -> bool;
         callback remove-key(string);
+        callback forget-key-status(string);
         // The saved speech to text (kept for a custom value), the picker's
         // rows and choice, and an on-device model's line and button.
         in-out property <string> stt;
@@ -1853,7 +2107,7 @@ slint::slint! {
                                         spacing: 6px;
                                         Field { text <=> root.show-hotkey; placeholder: "Ctrl+Alt+S"; }
                                         Hint {
-                                            text: "Shows SkyNet from anywhere, or hides it with Settings, History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
+                                            text: "Shows SkyNet from anywhere, or hides it with History and Memory. Ctrl or Alt plus a letter, a digit or F1-F12, e.g. Ctrl+Alt+S. It changes when you save.";
                                         }
                                     }
                                 }
@@ -1867,7 +2121,7 @@ slint::slint! {
                                             VerticalLayout {
                                                 horizontal-stretch: 1;
                                                 spacing: 2px;
-                                                Text { text: root.update-version; font-size: 13px; font-weight: 650; color: Theme.ink; wrap: word-wrap; }
+                                                Text { text: root.update-version; font-size: 13px; font-weight: 600; color: Theme.ink; wrap: word-wrap; }
                                                 Hint { text: "Last checked: " + root.update-checked; }
                                             }
                                             if root.update-can-check: VerticalLayout {
@@ -1902,14 +2156,16 @@ slint::slint! {
                                     VerticalLayout {
                                         padding: 12px;
                                         spacing: 6px;
-                                        Label { text: "Planner"; }
                                         Picker { label: "Planner"; items: root.planner-names; current <=> root.planner-index; changed(i) => { root.planner-picked(i); } }
-                                        Field { text <=> root.provider; placeholder: "vendor:model, e.g. anthropic:claude-sonnet-5-5"; }
+                                        Field { text <=> root.provider; placeholder: "vendor:model, e.g. anthropic:claude-sonnet-5-5"; accepted => { root.save(); } }
                                         if root.planner-key.shown: KeyRow {
                                             data: root.planner-key;
+                                            value <=> root.planner-pasted;
+                                            saves: root.key-saves;
                                             test(e, v) => { root.test-key(e, v); }
                                             save(e, v) => { return root.save-key(e, v); }
                                             remove(e) => { root.remove-key(e); }
+                                            forget(e) => { root.forget-key-status(e); }
                                         }
                                     }
                                 }
@@ -1918,14 +2174,16 @@ slint::slint! {
                                     VerticalLayout {
                                         padding: 12px;
                                         spacing: 6px;
-                                        Label { text: "Safety checker"; }
                                         Picker { label: "Safety checker"; items: root.decider-names; current <=> root.decider-index; changed(i) => { root.decider-picked(i); } }
-                                        Field { text <=> root.decider; placeholder: "local (no key) or a model"; }
+                                        Field { text <=> root.decider; placeholder: "local (no key) or a model"; accepted => { root.save(); } }
                                         if root.decider-key.shown: KeyRow {
                                             data: root.decider-key;
+                                            value <=> root.decider-pasted;
+                                            saves: root.key-saves;
                                             test(e, v) => { root.test-key(e, v); }
                                             save(e, v) => { return root.save-key(e, v); }
                                             remove(e) => { root.remove-key(e); }
+                                            forget(e) => { root.forget-key-status(e); }
                                         }
                                     }
                                 }
@@ -1937,9 +2195,12 @@ slint::slint! {
                                         Picker { label: "Provider"; items: root.key-names; current <=> root.key-index; }
                                         KeyRow {
                                             data: root.any-key;
+                                            value <=> root.any-pasted;
+                                            saves: root.key-saves;
                                             test(e, v) => { root.test-key(e, v); }
                                             save(e, v) => { return root.save-key(e, v); }
                                             remove(e) => { root.remove-key(e); }
+                                            forget(e) => { root.forget-key-status(e); }
                                         }
                                     }
                                 }
@@ -1947,7 +2208,7 @@ slint::slint! {
                             // Voice: the microphone, speech to text, replies, Live.
                             if root.pane == 2: VerticalLayout {
                                 spacing: 12px;
-                                SectionTitle { text: "VOICE · HOLD CTRL+SPACE TO TALK"; }
+                                SectionTitle { text: "PUSH TO TALK · HOLD CTRL+SPACE"; }
                                 Card {
                                     VerticalLayout {
                                         padding: 12px;
@@ -1988,16 +2249,19 @@ slint::slint! {
                                         Label { text: "Speech to text"; }
                                         Picker { label: "Speech to text"; items: root.stt-names; current <=> root.stt-index; }
                                         Hint {
-                                            text: root.stt-index == 5 ? "None: voice is off and Ctrl+Space does not listen."
-                                                : root.stt-index < 2 ? "Push-to-talk audio stays on this computer. Your model receives the transcript. Live has a separate permission below."
+                                            text: root.stt-index == 5 ? "No voice: Ctrl+Space does not listen."
+                                                : root.stt-index < 2 ? "Push-to-talk audio stays on this PC. Your model receives the transcript. Live has a separate permission below."
                                                 : root.stt-index < 5 ? "Your voice goes to this cloud service with its key, below, and comes back as the request."
                                                 : "Turns what you say into the request.";
                                         }
                                         if root.stt-key.shown: KeyRow {
                                             data: root.stt-key;
+                                            value <=> root.stt-pasted;
+                                            saves: root.key-saves;
                                             test(e, v) => { root.test-key(e, v); }
                                             save(e, v) => { return root.save-key(e, v); }
                                             remove(e) => { root.remove-key(e); }
+                                            forget(e) => { root.forget-key-status(e); }
                                         }
                                         if root.stt-status != "" || root.stt-action != "": HorizontalLayout {
                                             spacing: 8px;
@@ -2016,7 +2280,7 @@ slint::slint! {
                                         spacing: 6px;
                                         Toggle { text: "Speak replies"; on <=> root.speak; }
                                         Hint {
-                                            text: "Off by default. Answers are always written on screen; this reads them out loud too, with the voice Windows has: no key, nothing leaves your computer. Ctrl+Space, Stop or Esc stop it at once.";
+                                            text: "Off by default. Answers are always written on screen; this reads them out loud too, with the voice Windows has: no key, nothing leaves this PC. Ctrl+Space, Stop or Esc stop it at once.";
                                         }
                                     }
                                 }
@@ -2027,7 +2291,7 @@ slint::slint! {
                                         spacing: 6px;
                                         Label { text: "Live model"; }
                                         Picker { label: "Live model"; items: root.live-names; current <=> root.live-index; changed(i) => { root.live-picked(i); } }
-                                        Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; }
+                                        Field { text <=> root.live-provider; placeholder: "gemini-live:gemini-4-live or openai-realtime:gpt-realtime-2.1"; accepted => { root.save(); } }
                                         // One permission, the chosen company's own (`live::voice_texts`).
                                         if root.live-company == "gemini": Toggle { text: root.live-allow; on <=> root.allow-gemini-live; }
                                         if root.live-company == "openai": Toggle { text: root.live-allow; on <=> root.allow-openai-live; }
@@ -2035,9 +2299,12 @@ slint::slint! {
                                         Hint { text: root.live-help; }
                                         if root.live-key.shown: KeyRow {
                                             data: root.live-key;
+                                            value <=> root.live-pasted;
+                                            saves: root.key-saves;
                                             test(e, v) => { root.test-key(e, v); }
                                             save(e, v) => { return root.save-key(e, v); }
                                             remove(e) => { root.remove-key(e); }
+                                            forget(e) => { root.forget-key-status(e); }
                                         }
                                         if !root.live-key.shown: Hint { text: root.live-note; }
                                         HorizontalLayout {
@@ -2047,10 +2314,10 @@ slint::slint! {
                                     }
                                 }
                             }
-                            // Safety: confirmations, Drive, the countdown; Private mode's monitor.
+                            // Safety: confirmations, Drive, the countdown; Background's monitor.
                             if root.pane == 3: VerticalLayout {
                                 spacing: 12px;
-                                SectionTitle { text: "SAFETY"; }
+                                SectionTitle { text: "CONFIRMATIONS AND DRIVE"; }
                                 Card {
                                     VerticalLayout {
                                         padding: 12px;
@@ -2078,7 +2345,6 @@ slint::slint! {
                                             }
                                             Text {
                                                 text: root.countdown + " s";
-                                                font-family: "Cascadia Mono";
                                                 font-size: 13px;
                                                 color: Theme.ink;
                                                 min-width: 36px;
@@ -2094,7 +2360,7 @@ slint::slint! {
                                         }
                                     }
                                 }
-                                SectionTitle { text: "PRIVATE MODE · MONITOR"; }
+                                SectionTitle { text: "BACKGROUND · MONITOR"; }
                                 Card {
                                     VerticalLayout {
                                         padding: 8px;
@@ -2170,6 +2436,7 @@ slint::slint! {
                 }
             }
         }
+        PickerLayer { }
     }
 
     // A keycap, for the push-to-talk keys.
@@ -2187,7 +2454,7 @@ slint::slint! {
         cap := Text {
             text: root.text;
             font-size: 13px;
-            font-weight: 650;
+            font-weight: 600;
             color: Theme.ink;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -2235,10 +2502,16 @@ slint::slint! {
         in property <KeyRowData> model-key;
         in property <KeyRowData> voice-key;
         callback voice-changed(int);
-        changed voice-index => { root.voice-changed(self.voice-index); }
+        // (Both steps' rows share `key-value`: a key pasted for one voice is
+        // never offered to the next.)
+        changed voice-index => {
+            root.key-value = "";
+            root.voice-changed(self.voice-index);
+        }
         callback test-key(string, string);
         callback save-key(string, string) -> bool;
         callback remove-key(string);
+        callback forget-key-status(string);
         in property <[string]> talk-keys: ["Ctrl", "Space"];
         in-out property <bool> at-login;
         in property <string> error;
@@ -2313,7 +2586,11 @@ slint::slint! {
                 }
                 if root.step == 0: Rectangle {
                     height: 150px;
-                    background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%);
+                    // At 125 % the renderer can leave out the row of pixels where
+                    // two stops meet: the stops' own colours lie behind it.
+                    background: Theme.hero-2;
+                    Rectangle { y: parent.height * 0.6; height: parent.height * 0.4; background: Theme.hero-3; }
+                    Rectangle { background: @linear-gradient(180deg, Theme.hero-1 0%, Theme.hero-2 40%, Theme.hero-3 75%, Theme.hero-4 100%); }
                     VerticalLayout {
                         alignment: center;
                         spacing: 10px;
@@ -2402,14 +2679,18 @@ slint::slint! {
                                         HorizontalLayout {
                                             spacing: 8px;
                                             alignment: start;
-                                            Text { text: a.name; font-size: 13px; font-weight: 650; color: Theme.ink; }
+                                            Text { text: a.name; font-size: 13px; font-weight: 600; color: Theme.ink; }
                                             Text { text: "Signed in on this PC"; font-size: 12px; color: Theme.ink3; vertical-alignment: center; }
                                         }
                                         Hint { text: a.line; }
                                     }
                                     VerticalLayout {
                                         alignment: center;
-                                        if a.selected: Text { text: "✓ Selected"; font-size: 12px; font-weight: 650; color: Theme.landed-ink; }
+                                        if a.selected: HorizontalLayout {
+                                            spacing: 5px;
+                                            VerticalLayout { alignment: center; CheckIcon { width: 12px; height: 12px; tint: Theme.landed-ink; } }
+                                            Text { text: "Selected"; font-size: 12px; font-weight: 600; color: Theme.landed-ink; vertical-alignment: center; }
+                                        }
                                         if !a.selected: Button { text: a.button; clicked => { root.use-agent(i); } }
                                     }
                                 }
@@ -2435,6 +2716,7 @@ slint::slint! {
                                 test(e, v) => { root.test-key(e, v); }
                                 save(e, v) => { return root.save-key(e, v); }
                                 remove(e) => { root.remove-key(e); }
+                                forget(e) => { root.forget-key-status(e); }
                             }
                             Hint { text: root.key-note; }
                             Text {
@@ -2475,9 +2757,11 @@ slint::slint! {
                             Hint { text: root.voice-note; }
                             if root.voice-key.shown: KeyRow {
                                 data: root.voice-key;
+                                value <=> root.key-value;
                                 test(e, v) => { root.test-key(e, v); }
                                 save(e, v) => { return root.save-key(e, v); }
                                 remove(e) => { root.remove-key(e); }
+                                forget(e) => { root.forget-key-status(e); }
                             }
                         }
                         // 5. Launch at login, then Try it.
@@ -2521,7 +2805,7 @@ slint::slint! {
                                     for p[i] in root.planned: HorizontalLayout {
                                         spacing: 8px;
                                         Text { text: (i + 1) + "."; font-size: 12px; color: Theme.ink3; min-width: 18px; }
-                                        Text { text: p; font-size: 12px; font-family: "Cascadia Mono"; color: Theme.ink2; wrap: word-wrap; horizontal-stretch: 1; }
+                                        Text { text: p; font-size: 12px; font-family: Theme.mono; color: Theme.ink2; wrap: word-wrap; horizontal-stretch: 1; }
                                     }
                                 }
                             }
@@ -2550,7 +2834,7 @@ slint::slint! {
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
-                            Text { text: "Leave setup?"; font-size: 13px; font-weight: 650; color: Theme.ink; }
+                            Text { text: "Leave setup?"; font-size: 13px; font-weight: 600; color: Theme.ink; }
                             Hint { text: root.leave-note; }
                         }
                         VerticalLayout {
@@ -2661,7 +2945,7 @@ slint::slint! {
 
     // ---- History, Memory and per-app notes (windows-history) ----
 
-    export struct HistoryRow { id: string, title: string, when: string, state: string, took: string }
+    export struct HistoryRow { id: string, title: string, when: string, state: string, word: string, took: string }
     export struct StepRow { n: string, words: string, line: string, ok: bool }
     export struct NoteApp { label: string, lines: [string] }
 
@@ -2764,13 +3048,13 @@ slint::slint! {
                         }
                         Scroller {
                             vertical-stretch: 1;
+                            gutter: 11px;
                             VerticalLayout {
                                 alignment: start;
                                 spacing: 2px;
-                                padding-right: 10px;
                                 for r in root.rows: ListRow {
                                     height: 48px;
-                                    label: r.title;
+                                    label: r.title + ", " + r.word + ", " + r.when + ", " + r.took;
                                     selected: r.id == root.selected;
                                     clicked => { root.select(r.id); }
                                     HorizontalLayout {
@@ -2787,12 +3071,12 @@ slint::slint! {
                                             Text {
                                                 text: r.title;
                                                 font-size: 13px;
-                                                font-weight: r.id == root.selected ? 650 : 400;
+                                                font-weight: r.id == root.selected ? 600 : 400;
                                                 color: Theme.ink;
                                                 overflow: elide;
                                             }
                                             Text {
-                                                text: r.when;
+                                                text: r.word + " · " + r.when;
                                                 font-size: 11px;
                                                 color: r.id == root.selected ? Theme.ink2 : Theme.ink3;
                                                 overflow: elide;
@@ -2800,7 +3084,6 @@ slint::slint! {
                                         }
                                         Text {
                                             text: r.took;
-                                            font-family: "Cascadia Mono";
                                             font-size: 11px;
                                             color: r.id == root.selected ? Theme.ink2 : Theme.ink3;
                                             vertical-alignment: center;
@@ -2857,9 +3140,9 @@ slint::slint! {
                     SectionTitle { text: root.steps.length == 0 ? "NO ACTIONS" : "ACTIONS"; }
                     Scroller {
                         vertical-stretch: 1;
+                        gutter: 14px;
                         VerticalLayout {
                             alignment: start;
-                            padding-right: 12px;
                             for s in root.steps: HorizontalLayout {
                                 spacing: 10px;
                                 padding-top: 6px;
@@ -2867,7 +3150,7 @@ slint::slint! {
                                 Text {
                                     text: s.n;
                                     width: 24px;
-                                    font-family: "Cascadia Mono";
+                                    font-family: Theme.mono;
                                     font-size: 11px;
                                     color: Theme.ink3;
                                     vertical-alignment: center;
@@ -2882,18 +3165,18 @@ slint::slint! {
                                     }
                                     Text {
                                         text: s.line;
-                                        font-family: "Cascadia Mono";
+                                        font-family: Theme.mono;
                                         font-size: 11px;
                                         color: Theme.ink3;
                                         overflow: elide;
                                     }
                                 }
-                                Text {
-                                    text: s.ok ? "✓" : "✕";
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    color: s.ok ? Theme.landed-ink : Theme.cutaway-ink;
-                                    vertical-alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    accessible-role: image;
+                                    accessible-label: s.ok ? "Worked" : "Failed";
+                                    if s.ok: CheckIcon { tint: Theme.landed-ink; }
+                                    if !s.ok: CrossIcon { tint: Theme.cutaway-ink; }
                                 }
                             }
                         }
@@ -2946,9 +3229,13 @@ slint::slint! {
         in-out property <int> edit-app: -1;
         in-out property <int> edit-line: -1;
         in-out property <int> confirm-remove: -1;
+        // One note asked about: its app's row and its line.
+        in-out property <int> confirm-note-app: -1;
+        in-out property <int> confirm-note-line: -1;
         callback add-note(int, string);
         callback save-edit(int, int, string);
         callback remove-app(int);
+        callback remove-note(int, int);
         callback refresh();
         callback close();
         function commit() {
@@ -2967,6 +3254,8 @@ slint::slint! {
                         root.confirm-clear = false;
                     } else if (root.confirm-remove >= 0) {
                         root.confirm-remove = -1;
+                    } else if (root.confirm-note-app >= 0) {
+                        root.confirm-note-app = -1;
                     } else if (root.edit-app >= 0) {
                         root.edit-app = -1;
                         root.edit-line = -1;
@@ -2981,7 +3270,6 @@ slint::slint! {
             Scroller {
                 VerticalLayout {
                     padding: 20px;
-                    padding-right: 24px;
                     spacing: 12px;
                     alignment: start;
                     HorizontalLayout {
@@ -3077,7 +3365,7 @@ slint::slint! {
                                     Text {
                                         text: app.label;
                                         font-size: 13px;
-                                        font-weight: 650;
+                                        font-weight: 600;
                                         color: Theme.ink;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
@@ -3087,7 +3375,11 @@ slint::slint! {
                                         text: "Remove";
                                         danger: true;
                                         height: 28px;
-                                        clicked => { root.confirm-remove = i; }
+                                        enabled: !root.working;
+                                        clicked => {
+                                            root.confirm-note-app = -1;
+                                            root.confirm-remove = i;
+                                        }
                                     }
                                 }
                                 if root.confirm-remove == i: HorizontalLayout {
@@ -3102,16 +3394,19 @@ slint::slint! {
                                     }
                                     Button { text: "Cancel"; height: 28px; clicked => { root.confirm-remove = -1; } }
                                     Button {
-                                        text: "Remove all notes";
+                                        text: root.working ? "Working…" : "Remove all notes";
                                         danger: true;
                                         height: 28px;
+                                        // A command already runs: this one would do nothing.
+                                        enabled: !root.working;
                                         clicked => {
                                             root.confirm-remove = -1;
                                             root.remove-app(i);
                                         }
                                     }
                                 }
-                                for line[j] in app.lines: HorizontalLayout {
+                                for line[j] in app.lines: note-row := HorizontalLayout {
+                                    property <bool> asked: root.confirm-note-app == i && root.confirm-note-line == j;
                                     spacing: 8px;
                                     padding-left: 10px;
                                     Text {
@@ -3122,9 +3417,40 @@ slint::slint! {
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                     }
-                                    Button {
+                                    if note-row.asked: Text {
+                                        text: "Remove this note?";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.ink;
+                                        vertical-alignment: center;
+                                    }
+                                    if note-row.asked: Button { text: "Cancel"; height: 26px; clicked => { root.confirm-note-app = -1; } }
+                                    if note-row.asked: Button {
+                                        text: root.working ? "Working…" : "Yes";
+                                        danger: true;
+                                        height: 26px;
+                                        enabled: !root.working;
+                                        clicked => {
+                                            root.confirm-note-app = -1;
+                                            root.remove-note(i, j);
+                                        }
+                                    }
+                                    if !note-row.asked: Button {
+                                        text: "Remove";
+                                        danger: true;
+                                        height: 26px;
+                                        // (Not during an edit: its text would be lost.)
+                                        enabled: !root.working && root.edit-app < 0;
+                                        clicked => {
+                                            root.confirm-remove = -1;
+                                            root.confirm-note-app = i;
+                                            root.confirm-note-line = j;
+                                        }
+                                    }
+                                    if !note-row.asked: Button {
                                         text: "Edit";
                                         height: 26px;
+                                        enabled: !root.working;
                                         clicked => {
                                             root.edit-app = i;
                                             root.edit-line = j;
@@ -3176,7 +3502,7 @@ slint::slint! {
                                                 width: parent.width - 16px;
                                                 text: c;
                                                 font-size: 13px;
-                                                font-weight: k == root.choice ? 650 : 400;
+                                                font-weight: k == root.choice ? 600 : 400;
                                                 color: Theme.ink;
                                                 vertical-alignment: center;
                                                 overflow: elide;
@@ -3221,5 +3547,22 @@ slint::slint! {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Signs outside Segoe UI were drawn as nothing (a picker with no arrow,
+    /// History with no result): only characters that font has go in a text,
+    /// anything else is an `Icon`.
+    #[test]
+    fn texts_use_only_characters_the_font_has() {
+        let source = include_str!("ui.rs");
+        let has = "\u{2026}\u{b7}\u{2022}\u{2013}\u{2014}\u{2039}\u{203a}\u{2212}\u{201c}\u{201d}";
+        for (n, line) in source.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+            let odd: String = line.chars().filter(|c| !c.is_ascii() && !has.contains(*c)).collect();
+            assert!(odd.is_empty(), "ui.rs line {}: {odd}", n + 1);
+        }
+        assert!(source.contains("out property <string> font: \"Segoe UI\";"), "a font of Windows 10 and 11");
     }
 }

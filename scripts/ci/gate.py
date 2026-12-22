@@ -54,11 +54,16 @@ def pins(out: Path | None) -> list[str]:
 # ---------------------------------------------------------------- leaks
 # A home folder of a real machine, and an email that is not a placeholder or
 # a GitHub noreply address. The same rules the public tree is exported under.
+# Made-up Windows users the Rust tests write: one letter, "me" and "ana".
 MACHINE_PATH = re.compile(
-    r"/Users/(?!Shared\b)[A-Za-z0-9._-]+|/home/[a-z][a-z0-9._-]+|[A-Z]:\\{1,2}Users\\{1,2}(?!runneradmin\b)\w+"
+    r"/Users/(?!Shared\b)[A-Za-z0-9._-]+|/home/[a-z][a-z0-9._-]+"
+    r"|[A-Z]:\\{1,2}Users\\{1,2}(?!(?:runneradmin|[a-z]|me|ana)\b)\w+"
 )
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z][\w.-]*")
-EMAIL_OK = re.compile(r"@(example\.(com|org|net)|users\.noreply\.github\.com)$")
+# From the "@" on, with one name character before it: a pattern that starts with
+# the whole name takes minutes on the long lines of the JSON fixtures.
+EMAIL = re.compile(r"(?<=[\w.+-])@[\w-]+\.[A-Za-z][\w.-]*")
+# Also "a@b.com" and "x@y.com", and what a URL test writes before a host.
+EMAIL_OK = re.compile(r"@(([\w-]+\.)*example(\.(com|org|net))?|users\.noreply\.github\.com|github\.com|[by]\.com)$")
 SKIP_DIRS = ("docs/",)  # the website: generated from a template the export already scanned
 
 

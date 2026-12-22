@@ -2,10 +2,11 @@
 
     python3 scripts/ci/release_files.py <dist-dir>
 
-A release carries only the files below. The check fails when the folder holds
-any other file or a subfolder, holds no installer, or SHA256SUMS does not
-list exactly the other files with their SHA-256, so nothing else (README
-images, logs, build leftovers) can reach a release.
+A release carries only the files below: the one Windows setup and its
+checksum. The check fails when the folder holds any other file or a
+subfolder, holds no setup, or SHA256SUMS.txt does not list exactly the setup
+with its SHA-256, so nothing else (README images, logs, build leftovers) can
+reach a release.
 """
 
 from __future__ import annotations
@@ -14,8 +15,9 @@ import hashlib
 import sys
 from pathlib import Path
 
-INSTALLERS = ("SkyNet-macOS.dmg", "SkyNet-linux-x86_64.AppImage", "SkyNet-windows-x64.msi")
-ALLOWED = frozenset(INSTALLERS + ("skynet.rb", "skynet-sbom.spdx.json", "SHA256SUMS"))
+INSTALLERS = ("SkyNet-Setup.exe",)
+SUMS = "SHA256SUMS.txt"
+ALLOWED = frozenset((*INSTALLERS, SUMS))
 
 
 def sha256(path: Path) -> str:
@@ -34,19 +36,19 @@ def problems(dist: Path) -> list[str]:
     names = {p.name for p in found if p.is_file()}
     if not names & set(INSTALLERS):
         out.append("no installer in the release")
-    if "SHA256SUMS" not in names:
-        return out + ["SHA256SUMS is missing"]
+    if SUMS not in names:
+        return out + [f"{SUMS} is missing"]
     listed: dict[str, str] = {}
-    for line in (dist / "SHA256SUMS").read_text().splitlines():
+    for line in (dist / SUMS).read_text().splitlines():
         digest, _, name = line.strip().partition(" ")
         listed[name.strip().lstrip("*")] = digest
-    for name in sorted((names - {"SHA256SUMS"}) | set(listed)):
+    for name in sorted((names - {SUMS}) | set(listed)):
         if name not in listed:
-            out.append(f"SHA256SUMS does not list {name}")
+            out.append(f"{SUMS} does not list {name}")
         elif name not in names:
-            out.append(f"SHA256SUMS lists {name}, which is not in the release")
+            out.append(f"{SUMS} lists {name}, which is not in the release")
         elif listed[name] != sha256(dist / name):
-            out.append(f"SHA256SUMS has the wrong SHA-256 for {name}")
+            out.append(f"{SUMS} has the wrong SHA-256 for {name}")
     return out
 
 

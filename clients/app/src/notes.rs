@@ -152,6 +152,17 @@ pub fn edit_plan(app: &str, lines: &[String], index: usize, text: &str) -> Resul
     Ok(plan)
 }
 
+/// The commands that take line `index` out of `app`'s notes, the others kept
+/// in order (removed and added back, as in [`edit_plan`]).
+pub fn drop_plan(app: &str, lines: &[String], index: usize) -> Result<Vec<Vec<String>>, String> {
+    check_app(app)?;
+    if index >= lines.len() {
+        return Err("That note is gone; refresh and try again.".into());
+    }
+    let others = lines.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| add_args(app, l));
+    Ok(std::iter::once(remove_args(app)).chain(others).collect())
+}
+
 /// One running app: its executable's name without .exe, and the name the
 /// app gives itself (its file description), when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +232,44 @@ pub fn run_all(runner: &dyn Runner, plan: &[Vec<String>]) -> Answer {
     last.unwrap_or_else(|| ask(runner, &list_args()))
 }
 
+/// Run a plan that removes `app`'s notes and adds them back ([`edit_plan`],
+/// [`drop_plan`]). If a step fails, the notes go back to `before`: a brain
+/// that stops answering halfway never costs the person a note. When even that
+/// fails, the error holds the notes, so they can be typed again.
+pub fn run_or_restore(runner: &dyn Runner, plan: &[Vec<String>], app: &str, before: &[String]) -> Answer {
+    let mut a = run_all(runner, plan);
+    if a.ok {
+        return a;
+    }
+    let why = a.error.take().unwrap_or_else(|| "The brain refused the change.".into());
+    // Twice: what failed may have been one busy moment (the notes file locked).
+    let back = restore(runner, app, before) || restore(runner, app, before);
+    a.error = Some(if back {
+        format!("{why} The notes are as they were.")
+    } else {
+        format!("{why} The notes for {app} could not all be put back. They were: {}", before.join(" · "))
+    });
+    a
+}
+
+/// Bring `app`'s notes back to `before`, if they are not. True once they are.
+fn restore(runner: &dyn Runner, app: &str, before: &[String]) -> bool {
+    let now = ask(runner, &list_args());
+    if !now.ok {
+        return false;
+    }
+    let stored = now.app_names().into_iter().find(|a| app_key(a) == app_key(app));
+    let lines = stored.as_deref().map(|a| now.lines(a)).unwrap_or(&[]);
+    if lines == before {
+        return true;
+    }
+    let mut plan: Vec<Vec<String>> = before.iter().map(|l| add_args(app, l)).collect();
+    if !lines.is_empty() {
+        plan.insert(0, remove_args(app));
+    }
+    run_all(runner, &plan).ok
+}
+
 /// One command's answer; a brain that did not answer is an error answer.
 pub fn ask(runner: &dyn Runner, args: &[String]) -> Answer {
     match runner.run(args) {
@@ -248,6 +297,7 @@ impl Runner for BrainRunner {
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(&self.exe);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        crate::providers::forget_inherited(&mut cmd);
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
@@ -290,11 +340,18 @@ mod tests {
         apps: Mutex<Vec<(String, Vec<String>)>>,
         calls: Mutex<Vec<Vec<String>>>,
         fail_on: Option<&'static str>,
+        /// The brain stops answering at this call and after it, or only at it.
+        gone_from: Option<usize>,
+        gone_at: Option<usize>,
     }
 
     impl Runner for FakeBrain {
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
+            let n = self.calls.lock().unwrap().len();
+            if self.gone_from.is_some_and(|g| n >= g) || self.gone_at == Some(n) {
+                return Err("The brain did not answer in time.".into());
+            }
             assert_eq!(&args[..2], ["notes", "--json"]);
             let mut apps = self.apps.lock().unwrap();
             let mut o = serde_json::json!({"ok": true, "error": null, "app": null, "apps": {}, "enabled": true});
@@ -400,6 +457,53 @@ mod tests {
             }
         }
         assert_eq!(ask(&Gone, &list_args()).error.as_deref(), Some("cannot start skynet-brain.exe"));
+    }
+
+    fn brain_with(lines: &[&str]) -> FakeBrain {
+        let kept = lines.iter().map(|l| l.to_string()).collect();
+        FakeBrain { apps: Mutex::new(vec![("olk".into(), kept)]), ..FakeBrain::default() }
+    }
+
+    fn kept(b: &FakeBrain) -> Vec<String> {
+        b.apps.lock().unwrap().first().map(|(_, l)| l.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn one_note_is_removed_and_the_others_stay() {
+        let brain = brain_with(&["a", "b", "c"]);
+        let before = kept(&brain);
+        let a = run_or_restore(&brain, &drop_plan("olk", &before, 1).unwrap(), "olk", &before);
+        assert!(a.ok);
+        assert_eq!(a.lines("olk"), ["a", "c"]);
+        let one = brain_with(&["a"]);
+        let a = run_or_restore(&one, &drop_plan("olk", &kept(&one), 0).unwrap(), "olk", &kept(&one));
+        assert!(a.ok && a.apps.is_empty(), "the last note takes its app with it");
+        assert!(drop_plan("olk", &before, 3).is_err());
+    }
+
+    /// An edit removes the app's notes and adds them back: whichever step
+    /// fails, no note is lost.
+    #[test]
+    fn a_failed_edit_puts_the_notes_back() {
+        let lines = ["a", "b", "c"];
+        for step in 1..=4 {
+            let brain = FakeBrain { gone_at: Some(step), ..brain_with(&lines) };
+            let before = kept(&brain);
+            let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
+            assert!(!a.ok, "step {step}");
+            assert_eq!(kept(&brain), lines, "step {step}");
+            assert!(a.error.unwrap().ends_with("The notes are as they were."));
+        }
+        // One note refused: the same.
+        let brain = FakeBrain { fail_on: Some("B"), ..brain_with(&lines) };
+        let before = kept(&brain);
+        let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
+        assert_eq!(a.error.as_deref(), Some("refused The notes are as they were."));
+        assert_eq!(kept(&brain), lines);
+        // The brain gone for good after the removal: the message holds them.
+        let brain = FakeBrain { gone_from: Some(2), ..brain_with(&lines) };
+        let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
+        assert!(a.error.unwrap().ends_with("They were: a · b · c"));
     }
 
     #[test]

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -86,6 +88,24 @@ def test_the_repo_workflows_pass_the_policy(gate):
     assert gate.workflows() == []
 
 
+def test_the_workflows_build_with_the_makefiles_rust():
+    pinned = re.search(r"^RUST_TOOLCHAIN := (\S+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M).group(1)
+    for name in ("ci.yml", "release.yml"):
+        text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        used = re.findall(r"(?:RUST(?:UP)?_TOOLCHAIN: |rustup toolchain install )(\d+\.\d+\.\d+)", text)
+        assert used and set(used) == {pinned}, name
+
+
+def test_ci_gates_every_pull_request_and_main():
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "  pull_request:\n  push:\n    branches: [main]\n" in text
+    for command in ("ruff check .", "make ci-types", "make ci-python", "make ci-security", "-- -D warnings"):
+        assert command in text, command
+    crates = ("app", "windows", "client-core", "protocol", "gate", "lines", "brain")
+    for crate in crates:
+        assert re.search(rf"-p skynet-{crate}\b", text), crate
+
+
 def test_every_python_dependency_is_pinned_exactly(gate, tmp_path):
     out = tmp_path / "pins.txt"
     assert gate.pins(out) == []
@@ -98,11 +118,20 @@ def test_leak_patterns(gate):
     assert gate.MACHINE_PATH.search(home)
     assert gate.MACHINE_PATH.search("/" + "home/" + "someone")
     assert not gate.MACHINE_PATH.search("/" + "Users/" + "Shared/x")
+    assert gate.MACHINE_PATH.search("C:\\" + "Users\\" + "someone")
+    for made_up in ("u", "me", "ana"):
+        assert not gate.MACHINE_PATH.search("C:\\" + f"Users\\{made_up}\\x")
     mail = "someone" + "@" + "mail.test"
     assert gate.EMAIL.search(mail) and not gate.EMAIL_OK.search(mail)
     for ok in ("a" + "@" + "example.com", "1+a" + "@" + "users.noreply.github.com"):
         assert gate.EMAIL_OK.search(gate.EMAIL.search(ok).group(0))
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
+    # A second address right after a harmless one is still seen, and a long line is quick.
+    two = "a" + "@" + "example.com+" + mail
+    assert any(not gate.EMAIL_OK.search(m.group(0)) for m in gate.EMAIL.finditer(two))
+    start = time.monotonic()
+    assert not gate.EMAIL.search("x" * 1_000_000)
+    assert time.monotonic() - start < 5
 
 
 def test_conflict_markers_are_found(gate, tmp_path):

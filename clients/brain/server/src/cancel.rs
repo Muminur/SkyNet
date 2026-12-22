@@ -1,0 +1,103 @@
+//! A stop reaches a wait that has no cancel argument of its own: a job (a
+//! task, an instant command, a Live tool) names its cancel flag for the
+//! thread it runs on (`scope`), and the waits underneath (`http.rs`, the
+//! Codex CLI, `wsclient.rs`) end as soon as it is set. Without it a silent
+//! server would hold a stop up for as long as its own timeout.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How often a wait looks at the flag.
+const STEP: Duration = Duration::from_millis(20);
+
+/// What a wait ended by the flag says (the job is over: nobody is told).
+pub const STOPPED: &str = "stopped";
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Puts back what was there before when it drops.
+pub struct Scope(Option<Arc<AtomicBool>>);
+
+/// From here until the guard drops, waits on this thread end when `flag` is set.
+pub fn scope(flag: Arc<AtomicBool>) -> Scope {
+    Scope(CURRENT.with(|c| c.replace(Some(flag))))
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        CURRENT.with(|c| *c.borrow_mut() = before);
+    }
+}
+
+/// This thread's flag, when it runs in a `scope`.
+pub fn current() -> Option<Arc<AtomicBool>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+pub fn is_set(flag: &Option<Arc<AtomicBool>>) -> bool {
+    flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+}
+
+/// `rx.recv_timeout(wait)` that a stop ends early: `Ok(None)` when it did.
+pub fn recv<T>(rx: &Receiver<T>, wait: Duration, flag: &Option<Arc<AtomicBool>>) -> Result<Option<T>, RecvTimeoutError> {
+    let start = Instant::now();
+    loop {
+        if is_set(flag) {
+            return Ok(None);
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        match rx.recv_timeout(if flag.is_some() { left.min(STEP) } else { left }) {
+            Ok(v) => return Ok(Some(v)),
+            Err(RecvTimeoutError::Timeout) if start.elapsed() < wait => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Wait at most `limit` for a thread to end; one that has not is left to end
+/// by itself. False when it was left.
+pub fn join_within<T>(h: JoinHandle<T>, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while !h.is_finished() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = h.join();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_ends_a_wait_only_in_its_scope() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let (_tx, rx) = std::sync::mpsc::channel::<u8>();
+        assert!(current().is_none());
+        {
+            let _s = scope(flag);
+            assert_eq!(recv(&rx, Duration::from_secs(60), &current()), Ok(None));
+        }
+        assert!(current().is_none(), "what was there before");
+        assert_eq!(recv(&rx, Duration::from_millis(30), &current()), Err(RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn a_thread_that_does_not_end_is_left() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let h = std::thread::spawn(move || rx.recv());
+        assert!(!join_within(h, Duration::from_millis(30)));
+        drop(tx);
+        assert!(join_within(std::thread::spawn(|| ()), Duration::from_secs(5)));
+    }
+}

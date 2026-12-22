@@ -4,11 +4,14 @@
 #   curl -fsSL https://muminur.github.io/SkyNet/install.sh | sh
 #
 # macOS 14+: downloads SkyNet-macOS.dmg from the latest release of
-# https://github.com/Muminur/SkyNet, checks it against SHA256SUMS from the same release, copies
+# https://github.com/Muminur/SkyNet, checks it against SHA256SUMS.txt from the same release, copies
 # SkyNet.app to /Applications (or ~/Applications when /Applications is not
 # writable), clears the download quarantine flag on that app only, and opens it.
 # Linux: puts the AppImage in ~/.local/bin/skynet after the same check.
-# Windows: prints the MSI link.
+# Windows: prints the link to the setup program.
+#
+# The releases so far hold only the Windows setup. On macOS and Linux this
+# stops with a message until one has their file: build from source (README).
 #
 # A checksum that is missing or does not match stops the script before
 # anything is mounted or installed. It never uses sudo.
@@ -23,8 +26,8 @@ set -eu
 REPO='Muminur/SkyNet'
 DMG_NAME=SkyNet-macOS.dmg
 APPIMAGE_NAME=SkyNet-linux-x86_64.AppImage
-MSI_NAME=SkyNet-windows-x64.msi
-SUMS_NAME=SHA256SUMS
+SETUP_NAME=SkyNet-Setup.exe
+SUMS_NAME=SHA256SUMS.txt
 
 TMP=""
 MNT=""
@@ -71,7 +74,7 @@ sha256_of() {
   fi
 }
 
-# verify <file> <name>: the file's SHA-256 must equal the line for <name> in SHA256SUMS.
+# verify <file> <name>: the file's SHA-256 must equal the line for <name> in SHA256SUMS.txt.
 verify() {
   expected=$(awk -v n="$2" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME")
   [ -n "$expected" ] || fail "$2 is not listed in $SUMS_NAME; nothing was installed"
@@ -171,8 +174,8 @@ main() {
     Darwin | darwin) install_macos ;;
     Linux | linux) install_linux ;;
     MINGW* | MSYS* | CYGWIN* | Windows* | windows)
-      say "On Windows, download and run the installer:"
-      say "  $BASE/$MSI_NAME"
+      say "On Windows, download and run the setup (not signed yet):"
+      say "  $BASE/$SETUP_NAME"
       say "Check it against $BASE/$SUMS_NAME"
       ;;
     *) fail "no SkyNet build for $os" ;;

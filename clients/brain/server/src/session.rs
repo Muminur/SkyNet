@@ -90,6 +90,9 @@ pub const DEMO_ONLY: &str = "The Demo model only shows a plan. Pick a model in S
 /// provider is not allowed to hear and see (detail: which one).
 pub const LIVE_NEEDS_CONSENT: &str = "live_needs_consent";
 
+/// How long a stop waits for the jobs it cancelled.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// The planning providers a key can be given for, in the order the Demo
 /// refusal names them.
 const PLAN_KEY_VENDORS: &[&str] = &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "vercel"];
@@ -181,6 +184,10 @@ pub struct State {
     last_jpeg: Option<(Arc<Vec<u8>>, u32, u32)>,
     /// Live mode, while it is on.
     pub live: Option<Arc<crate::live::LiveAgent>>,
+    /// Live mode while it connects (on a thread of its own: `live_connect`).
+    pub live_starting: Option<Arc<dyn crate::live_backends::LiveBackend>>,
+    /// The microphone since live.start, for the model once it is connected.
+    pub live_early: Vec<u8>,
     /// The thread of the Live batch that holds the acting turn.
     pub live_turn: Option<std::thread::ThreadId>,
     /// The drawing lane of the brain planning the running task, for
@@ -243,6 +250,8 @@ impl State {
             last_error: None,
             last_jpeg: None,
             live: None,
+            live_starting: None,
+            live_early: vec![],
             live_turn: None,
             planning: None,
             draw_notes: vec![],
@@ -726,6 +735,17 @@ impl Session {
                 live.feed_audio(payload);
                 return Ok(());
             }
+            let mut st = self.lock();
+            if st.live_starting.is_some() {
+                if payload.len() % 2 == 1 {
+                    return Err("invalid PCM16".into());
+                }
+                st.live_early.extend_from_slice(payload);
+                let over = st.live_early.len().saturating_sub(MAX_LIVE_EARLY);
+                st.live_early.drain(..over);
+                return Ok(());
+            }
+            drop(st);
             return self.push_audio(payload);
         }
         let mut st = self.lock();
@@ -752,7 +772,7 @@ impl Session {
                 st.guard_stopped = true;
                 drop(st);
                 eprintln!("skynet-brain: frame guard tripped: {}", tripped.unwrap_or_default());
-                self.live_stop(true, false);
+                self.live_stop(true);
                 self.stop(false);
             }
             return Ok(());
@@ -867,7 +887,7 @@ impl Session {
             ClientEvent::InputNack(n) => {
                 self.stop(true);
                 if n.scope == skynet_protocol::NackScope::Escape {
-                    self.live_stop(true, false); // Esc twice ends the live session too
+                    self.live_stop(true); // Esc twice ends the live session too
                 }
             }
             ClientEvent::RoutinesSet(_) => {
@@ -890,10 +910,21 @@ impl Session {
             ClientEvent::DrawEvent(d) => self.draw_event(&d)?,
             ClientEvent::LiveStart(l) => {
                 // The client already has a live.state with the reason; the
-                // session stays open so it can retry.
-                let _ = self.live_start(l.provider, l.speak == Some(true));
+                // session stays open so it can retry. The connection has a
+                // thread of its own: this one keeps reading the client, so a
+                // stop (or live.stop) gets through meanwhile.
+                let speak = l.speak == Some(true);
+                if let Ok(Some(backend)) = self.live_prepare(l.provider, speak) {
+                    let (me, b) = (self.clone(), backend.clone());
+                    let started = std::thread::Builder::new()
+                        .name("skynet-live-start".into())
+                        .spawn(move || drop(me.live_connect(b, speak)));
+                    if let Err(e) = started {
+                        let _ = self.live_failed(&backend, &e.to_string());
+                    }
+                }
             }
-            ClientEvent::LiveStop => self.live_stop(true, false),
+            ClientEvent::LiveStop => self.live_stop(true),
             ClientEvent::AxResult(r) => self.resolve(&r.query_id, data),
             ClientEvent::AxElements(_) => {
                 let mut st = self.lock();
@@ -1246,7 +1277,10 @@ impl Session {
         }
         let handle = std::thread::Builder::new()
             .name("skynet-task".into())
-            .spawn(move || planner::plan_task(me, t.id, title, provider, decider, c, routine, recording))
+            .spawn(move || {
+                let _scope = crate::cancel::scope(c.clone());
+                planner::plan_task(me, t.id, title, provider, decider, c, routine, recording)
+            })
             .map_err(|e| e.to_string())?;
         st.job = Some(Job { handle, cancel });
         Ok(())
@@ -1275,7 +1309,10 @@ impl Session {
         }
         let handle = std::thread::Builder::new()
             .name("skynet-instant".into())
-            .spawn(move || planner::run_instant(me, t.id, title, intent, decider, c))
+            .spawn(move || {
+                let _scope = crate::cancel::scope(c.clone());
+                planner::run_instant(me, t.id, title, intent, decider, c)
+            })
             .map_err(|e| e.to_string())?;
         st.job = Some(Job { handle, cancel });
         Ok(())
@@ -1314,7 +1351,10 @@ impl Session {
         let line = format!("type {}", skynet_lines::commands::quote(&text));
         let handle = std::thread::Builder::new()
             .name("skynet-insert".into())
-            .spawn(move || planner::run_insert(me, line, decider, c))
+            .spawn(move || {
+                let _scope = crate::cancel::scope(c.clone());
+                planner::run_insert(me, line, decider, c)
+            })
             .map_err(|e| e.to_string())?;
         st.job = Some(Job { handle, cancel });
         Ok(())
@@ -1435,7 +1475,13 @@ impl Session {
         }
         if crate::audio::is_stop(&text) {
             // "stop", "arrête", "توقف" ...: stop like Esc twice, even while a task runs.
+            let paused = self.lock().status == "Paused";
             self.stop(true);
+            if paused {
+                // Said again: `label` tells changes only, and the client
+                // waits for what became of its words.
+                self.emit(ev::LABEL_UPDATED, json!({ "label": "Paused" }));
+            }
             return;
         }
         match self.start(&text, true) {
@@ -1467,11 +1513,17 @@ impl Session {
             job.cancel.store(true, Ordering::SeqCst);
         }
         self.notify();
-        if let Some(job) = job {
-            let _ = job.handle.join();
-        }
-        for t in tools {
-            let _ = t.join();
+        // They end at once (`cancel::scope`); one that does not is left behind,
+        // cancelled: this is the thread that reads the client, and it never
+        // waits for a server.
+        let handles = job.map(|j| j.handle).into_iter().chain(tools);
+        let end = Instant::now() + STOP_WAIT;
+        let left = handles
+            .map(|h| crate::cancel::join_within(h, end.saturating_duration_since(Instant::now())))
+            .filter(|ended| !ended)
+            .count();
+        if left > 0 {
+            eprintln!("skynet-brain: {left} stopped job(s) still ending; going on without them");
         }
         {
             let mut st = self.lock();
@@ -1489,7 +1541,7 @@ impl Session {
 
     pub fn close(&self) {
         self.stop(false);
-        self.live_stop(false, false);
+        self.live_stop(false);
     }
 
     // ------------------------------------------------------------ control (MCP)
@@ -1608,6 +1660,7 @@ impl Session {
             let handle = std::thread::Builder::new()
                 .name("skynet-act".into())
                 .spawn(move || {
+                    let _scope = crate::cancel::scope(c.clone());
                     let r = (|| {
                         me.fresh(Some(&c)).map_err(|_| "interrupted".to_string())?;
                         let mut b = planner::Brain::new(me.clone(), None, decider, c.clone());
@@ -1629,17 +1682,31 @@ impl Session {
 
     // ------------------------------------------------------------ live mode
 
-    /// Is `agent` this session's Live agent?
-    pub fn live_is(&self, agent: &Arc<crate::live::LiveAgent>) -> bool {
-        self.lock().live.as_ref().is_some_and(|a| Arc::ptr_eq(a, agent))
+    /// Prepare and connect in one go, on this thread.
+    pub fn live_start(self: &Arc<Self>, provider: Option<String>, speak: bool) -> Result<(), String> {
+        match self.live_prepare(provider, speak)? {
+            Some(backend) => self.live_connect(backend, speak),
+            None => Ok(()),
+        }
     }
 
-    /// `live.start`: connect the realtime model. Err (already reported to
-    /// the client in a live.state) says why it did not start.
-    pub fn live_start(self: &Arc<Self>, provider: Option<String>, speak: bool) -> Result<(), String> {
+    /// `live.start` up to the network: which realtime model, and whether it
+    /// may start. None: Live is on or connecting already. Err (already
+    /// reported to the client in a live.state) says why it may not.
+    fn live_prepare(
+        self: &Arc<Self>,
+        provider: Option<String>,
+        speak: bool,
+    ) -> Result<Option<Arc<dyn crate::live_backends::LiveBackend>>, String> {
         use crate::redact::redact;
-        if self.lock().live.is_some() || self.guard_tripped() {
-            return Ok(());
+        {
+            let st = self.lock();
+            if st.live.is_some() || st.live_starting.is_some() {
+                return Ok(None);
+            }
+        }
+        if self.guard_tripped() {
+            return Ok(None);
         }
         let cfg = &self.cfg;
         let mut spec = cfg.live_provider.clone();
@@ -1704,23 +1771,6 @@ impl Session {
                 return Err(reason);
             }
         }
-        let fail = |name: &str, kind: &str, e: String, code: Option<(&str, String)>| -> String {
-            let reason: String = redact(&format!("{kind}: {e}"), &[])
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(300)
-                .collect();
-            eprintln!("Live startup failed: {reason}");
-            let mut data = json!({"on": false, "provider": redact(name, &[]), "error": reason});
-            if let Some((code, detail)) = code {
-                data["code"] = json!(code);
-                data["detail"] = json!(detail);
-            }
-            self.emit(ev::LIVE_STATE, data);
-            reason
-        };
         // The selected provider or none: never another company's on the
         // brain's own initiative, not even when this one has no key.
         let backend = match crate::live_backends::make_backend_speaking(&spec, cfg, cfg.live_silence_ms, speak) {
@@ -1730,9 +1780,55 @@ impl Session {
                 let missing = crate::config::key_vendor(&spec)
                     .filter(|k| cfg.api_key(k).is_none() && e.contains("API key"))
                     .map(|k| ("missing_key", cfg.key_env_name(&k)));
-                return Err(fail(&spec, kind, e, missing));
+                return Err(self.live_not_started(&spec, kind, &e, missing));
             }
         };
+        let mut st = self.lock();
+        st.live_starting = Some(backend.clone());
+        st.live_early.clear();
+        Ok(Some(backend))
+    }
+
+    /// Tell the client why Live did not start; the reason, scrubbed.
+    fn live_not_started(&self, name: &str, kind: &str, e: &str, code: Option<(&str, String)>) -> String {
+        use crate::redact::redact;
+        let reason: String = redact(&format!("{kind}: {e}"), &[])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(300)
+            .collect();
+        eprintln!("Live startup failed: {reason}");
+        let mut data = json!({"on": false, "provider": redact(name, &[]), "error": reason});
+        if let Some((code, detail)) = code {
+            data["code"] = json!(code);
+            data["detail"] = json!(detail);
+        }
+        self.emit(ev::LIVE_STATE, data);
+        reason
+    }
+
+    /// The connection of `backend` failed: said, unless Live was turned off
+    /// meanwhile (that was told already).
+    fn live_failed(&self, backend: &Arc<dyn crate::live_backends::LiveBackend>, e: &str) -> String {
+        let mut st = self.lock();
+        if !st.live_starting.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)) {
+            return crate::cancel::STOPPED.into();
+        }
+        st.live_starting = None;
+        st.live_early.clear();
+        self.live_not_started(&backend.name(), "ProviderError", e, None)
+    }
+
+    /// Connect what `live_prepare` made: seconds, or most of a minute with a
+    /// server that does not answer. Turning Live off ends it.
+    fn live_connect(
+        self: &Arc<Self>,
+        backend: Arc<dyn crate::live_backends::LiveBackend>,
+        speak: bool,
+    ) -> Result<(), String> {
+        let cfg = &self.cfg;
         let started = (|| -> Result<Arc<crate::live::LiveAgent>, String> {
             let grounder = (!cfg.grounder.is_empty())
                 .then(|| crate::live_resolve::Grounder::new(&cfg.grounder, cfg).ok())
@@ -1760,35 +1856,78 @@ impl Session {
             Ok(a) => a,
             Err(e) => {
                 backend.close();
-                return Err(fail(&backend.name(), "ProviderError", e, None));
+                return Err(self.live_failed(&backend, &e));
             }
         };
+        // Closes the agent, once the lock below is free, unless it is told on.
+        let _starting = crate::live::Starting(agent.clone());
         {
             let mut st = self.lock();
-            st.live = Some(agent);
+            if !st.live_starting.as_ref().is_some_and(|b| Arc::ptr_eq(b, &backend)) {
+                // Turned off while it connected: the client was told.
+                return Err(crate::cancel::STOPPED.into());
+            }
+            st.live_starting = None;
+            // What was said meanwhile, before anything newer.
+            for pcm in std::mem::take(&mut st.live_early).chunks(4800) {
+                agent.feed_audio(pcm);
+            }
+            st.live = Some(agent.clone());
             drop_audio(&mut st);
             st.audio_overflow = false;
+            // Told under the lock: an off that follows is told after it.
+            self.emit(
+                ev::LIVE_STATE,
+                json!({"on": true, "provider": backend.name(), "fps": backend.max_fps(), "audio_rate": TALK_RATE}),
+            );
         }
-        self.emit(
-            ev::LIVE_STATE,
-            json!({"on": true, "provider": backend.name(), "fps": backend.max_fps(), "audio_rate": TALK_RATE}),
-        );
         // Listening tells clients to drop pending commands and release held input.
         if !self.lock().turn_busy() {
             self.label("Listening");
         }
+        // Only now may the model's first line run: Listening would drop it.
+        agent.told_on();
         Ok(())
     }
 
-    /// End Live mode. `disconnected`: the provider closed it.
-    pub fn live_stop(&self, notify: bool, disconnected: bool) {
-        let Some(agent) = self.lock().live.take() else { return };
+    /// End Live mode, or its start while it still connects.
+    pub fn live_stop(&self, notify: bool) {
+        let (agent, starting) = {
+            let mut st = self.lock();
+            st.live_early.clear();
+            (st.live.take(), st.live_starting.take())
+        };
+        if let Some(agent) = agent {
+            self.live_close(&agent, notify, None);
+        } else if let Some(backend) = starting {
+            backend.close(); // `live_connect` finds it is not wanted any more
+            if notify {
+                self.emit(ev::LIVE_STATE, json!({"on": false, "provider": backend.name()}));
+            }
+        }
+    }
+
+    /// `agent` ended by itself (the provider closed it, nobody used it): the
+    /// client hears why, unless Live was turned off meanwhile.
+    pub fn live_ended(&self, agent: &Arc<crate::live::LiveAgent>, why: &str) {
+        {
+            let mut st = self.lock();
+            if !st.live.as_ref().is_some_and(|a| Arc::ptr_eq(a, agent)) {
+                return;
+            }
+            st.live = None;
+        }
+        self.live_close(agent, true, Some(why));
+    }
+
+    fn live_close(&self, agent: &Arc<crate::live::LiveAgent>, notify: bool, why: Option<&str>) {
         agent.close();
         // A replacement may have started while the old backend was closing.
-        if notify && self.lock().live.is_none() {
+        let st = self.lock();
+        if notify && st.live.is_none() && st.live_starting.is_none() {
             let mut data = json!({"on": false, "provider": agent.backend.name()});
-            if disconnected {
-                data["error"] = json!("live session closed");
+            if let Some(why) = why {
+                data["error"] = json!(crate::redact::redact(why, &[]));
             }
             self.emit(ev::LIVE_STATE, data);
         }
@@ -1898,6 +2037,8 @@ pub const HISTORY_TTL_S: f64 = 30.0 * 60.0;
 pub const MAX_TALK_S: usize = 120;
 /// Push-to-talk audio: PCM16 mono at this rate.
 pub const TALK_RATE: u32 = 24_000;
+/// The microphone kept while Live connects: the last ten seconds.
+const MAX_LIVE_EARLY: usize = 10 * 2 * TALK_RATE as usize;
 
 /// Discard the recording so far and its early transcription.
 fn drop_audio(st: &mut State) {
@@ -2035,7 +2176,141 @@ mod tests {
         s.live_start(None, false).unwrap();
         let st = states(&rx);
         assert_eq!(st.last().map(|v| v["on"].clone()), Some(json!(true)), "{st:?}");
-        s.live_stop(false, false);
+        s.live_stop(false);
+    }
+
+    /// A Live model that talks the moment it is connected. The session asks
+    /// for its name to tell the client that Live is on: that waits until the
+    /// events were all handled, or for 300 ms when nobody takes them. Asked
+    /// for the first time while `broken`, it panics.
+    struct Eager {
+        events: Mutex<std::collections::VecDeque<crate::live_backends::LiveEvent>>,
+        drained: AtomicBool,
+        broken: AtomicBool,
+    }
+
+    impl crate::live_backends::LiveBackend for Eager {
+        fn name(&self) -> String {
+            assert!(!self.broken.swap(false, Ordering::SeqCst), "broken on purpose");
+            let end = Instant::now() + Duration::from_millis(300);
+            while !self.drained.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            "eager:x".into()
+        }
+        fn model(&self) -> String {
+            "x".into()
+        }
+        fn max_fps(&self) -> f64 {
+            1.0
+        }
+        fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_frame(&self, _frame: &Frame, _note: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_tool_result(&self, _call_id: &str, _name: &str, _result: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn next_event(&self, timeout: Duration) -> Option<crate::live_backends::LiveEvent> {
+            let next = self.events.lock().unwrap().pop_front();
+            if next.is_none() {
+                self.drained.store(true, Ordering::SeqCst);
+                std::thread::sleep(timeout);
+            }
+            next
+        }
+        fn close(&self) {}
+    }
+
+    /// Whatever a model says while Live starts, the client hears first that
+    /// Live is on (and Listening, which drops pending commands), then all of
+    /// it, in order.
+    #[test]
+    fn live_is_told_on_before_anything_the_model_says() {
+        use crate::live_backends::LiveEvent;
+        let (s, rx) = session("fake:x", None, false);
+        s.label("Paused"); // as after a stop: Live says Listening again
+        let _ = rx.try_iter().count();
+        let events = [
+            LiveEvent::Activity(true),
+            LiveEvent::TranscriptIn { text: "say hi".into(), last: true },
+            LiveEvent::TranscriptOut("Sure".into()),
+            LiveEvent::TurnComplete,
+            LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "hi"}) },
+        ];
+        let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false), broken: AtomicBool::new(false) });
+        s.lock().live_starting = Some(backend.clone());
+        s.live_connect(backend, false).unwrap();
+        // The label is sent within microseconds, so its place among the events
+        // below could be luck: it was out before the model's events were let go.
+        let agent = s.lock().live.clone().unwrap();
+        assert_eq!(*agent.label_at_on.lock().unwrap(), "Listening");
+        let mut seen = vec![];
+        // `say` runs on a thread of its own: read until both it and the state came.
+        while !["say", "live.state"].iter().all(|k| seen.iter().any(|s: &String| s.starts_with(k))) {
+            let Out::Text(t) = rx.recv_timeout(Duration::from_secs(10)).expect("an event is missing") else { continue };
+            let m: Value = serde_json::from_str(&t).unwrap();
+            let d = &m["data"];
+            seen.push(match m["type"].as_str().unwrap() {
+                "live.state" => format!("live.state {}", d["on"]),
+                "live.transcript" => format!("live.transcript {} {} {}", d["role"], d["text"], d["final"]),
+                "computer.label.updated" => format!("label {}", d["label"]),
+                kind @ ("live.activity" | "say") => kind.to_string(),
+                _ => continue, // nothing the model said
+            });
+        }
+        s.live_stop(false);
+        assert_eq!(
+            seen,
+            [
+                "live.state true",
+                "label \"Listening\"",
+                "live.activity",
+                "live.transcript \"user\" \"say hi\" true",
+                "live.transcript \"agent\" \"Sure\" false",
+                "live.transcript \"agent\" \"Sure\" true",
+                "say",
+            ]
+        );
+    }
+
+    /// A start that ends before the client was told that Live is on leaves
+    /// no Live behind: nothing listens, no thread waits, and what the model
+    /// said is told nobody.
+    #[test]
+    fn a_live_that_is_never_told_on_is_closed() {
+        use crate::live_backends::LiveEvent;
+        for wanted in [true, false] {
+            let (s, rx) = session("fake:x", None, false);
+            let _ = rx.try_iter().count();
+            let events = Mutex::new([LiveEvent::TranscriptOut("Sure".into())].into());
+            let backend = Arc::new(Eager { events, drained: AtomicBool::new(false), broken: AtomicBool::new(wanted) });
+            // It panics on the way, or it was turned off while it connected.
+            s.lock().live_starting = wanted.then(|| backend.clone() as _);
+            let b = backend.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.live_connect(b, false)));
+            assert_eq!(r.is_err(), wanted);
+            assert!(s.lock().live.is_none(), "Live is still on");
+            assert_eq!(Arc::strong_count(&backend), 1, "a thread still runs");
+            let told: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|o| match o {
+                    Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                    _ => None,
+                })
+                .collect();
+            // An off that was asked for is told by the one who asked.
+            assert_eq!(told.len(), wanted as usize, "{told:?}");
+            assert!(told.iter().all(|m| m["type"] == "live.state" && m["data"]["on"] == false), "{told:?}");
+        }
     }
 
     #[test]

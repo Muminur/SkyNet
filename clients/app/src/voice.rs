@@ -4,6 +4,7 @@
 //! spoken replies), hushed by Stop, Esc and a new push to talk. `main.rs`
 //! plugs in the real microphone, speaker and voice.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -128,6 +129,17 @@ impl Listening {
         self.thread.take().is_some_and(|t| t.join().unwrap_or(false))
     }
 
+    /// The talk was cut off (`hotkey::Talk::Cancel`): the microphone closes,
+    /// and the brain is told to forget what it already got, once no more is
+    /// on its way. Waits for the microphone thread, so not for the UI thread.
+    pub fn discard(mut self, out: &Sender<Cmd>) {
+        let _ = self.end.send(false);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = out.send(Cmd::Unsaid);
+    }
+
     /// Stop: the microphone closes and nothing more is sent.
     pub fn cancel(self) {
         let _ = self.end.send(false);
@@ -137,6 +149,68 @@ impl Listening {
 impl Drop for Listening {
     fn drop(&mut self) {
         let _ = self.end.send(false);
+    }
+}
+
+/// The waits before each try to open a microphone again.
+const REOPEN: [Duration; 4] =
+    [Duration::ZERO, Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+/// A microphone that worked this long was a good one: the tries start over.
+const GOOD: Duration = Duration::from_secs(10);
+
+/// Live's microphone: one that goes away (unplugged, disabled) is opened
+/// again (`open` falls back to the default one), and when none opens `lost`
+/// is told once, so Live never stays on without hearing anybody.
+pub struct Steady<S, O, L> {
+    source: Option<S>,
+    open: O,
+    lost: Option<L>,
+    since: Instant,
+    tries: usize,
+    last_error: String,
+}
+
+impl<S, O, L> Steady<S, O, L> {
+    pub fn new(source: S, open: O, lost: L) -> Self {
+        Steady { source: Some(source), open, lost: Some(lost), since: Instant::now(), tries: 0, last_error: String::new() }
+    }
+}
+
+impl<S, O, L> Chunks for Steady<S, O, L>
+where
+    S: Chunks,
+    O: FnMut() -> Result<S, String> + Send + 'static,
+    L: FnOnce(String) + Send + 'static,
+{
+    fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+        if let Some(s) = &mut self.source {
+            let r = s.recv(wait);
+            if r != Err(RecvTimeoutError::Disconnected) {
+                return r;
+            }
+            if self.since.elapsed() >= GOOD {
+                self.tries = 0;
+            }
+            (self.source, self.since) = (None, Instant::now());
+        }
+        let Some(pause) = REOPEN.get(self.tries) else {
+            if let Some(lost) = self.lost.take() {
+                lost(std::mem::take(&mut self.last_error));
+            }
+            return Err(RecvTimeoutError::Disconnected);
+        };
+        if self.since.elapsed() < *pause {
+            std::thread::sleep(wait);
+            return Err(RecvTimeoutError::Timeout);
+        }
+        self.tries += 1;
+        match (self.open)() {
+            Ok(s) => self.source = Some(s),
+            Err(e) => self.last_error = e,
+        }
+        self.since = Instant::now();
+        // One look at a time: a Live turned off meanwhile ends between two.
+        Err(RecvTimeoutError::Timeout)
     }
 }
 
@@ -156,6 +230,62 @@ pub fn level(pcm: &[u8]) -> f32 {
         return 0.0;
     }
     ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0) as f32
+}
+
+/// The microphone test asked for while something else listens.
+pub const MIC_IN_USE: &str = "The microphone is in use (push to talk or Live). Try again when it ends.";
+
+/// A test that ended early: push to talk or Live needed the microphone.
+pub const MIC_TEST_STOPPED: &str = "The microphone test was stopped.";
+
+/// The microphone test that runs, as the UI knows it: never beside push to
+/// talk or Live, and never once Settings is closed.
+#[derive(Default)]
+pub struct MicTest {
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl MicTest {
+    /// May one start now? Its stop flag (for [`mic_test`]), or why not.
+    pub fn begin(&mut self, in_use: bool) -> Result<Arc<AtomicBool>, &'static str> {
+        if in_use {
+            return Err(MIC_IN_USE);
+        }
+        let stop: Arc<AtomicBool> = Arc::default();
+        self.stop = Some(stop.clone());
+        Ok(stop)
+    }
+
+    /// Asked all the time: ends the test once Settings is gone (`shown`) or
+    /// push to talk or Live listens (`in_use`).
+    pub fn watch(&mut self, shown: bool, in_use: bool) {
+        if (!shown || in_use)
+            && let Some(stop) = self.stop.take()
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The test itself: `show` gets the level of each chunk for `time`, or until
+/// `stop`. What it found, in words. Nothing is kept.
+pub fn mic_test(chunks: &Receiver<Vec<u8>>, stop: &AtomicBool, time: Duration, mut show: impl FnMut(f32)) -> &'static str {
+    let (end, mut peak) = (Instant::now() + time, 0f32);
+    while Instant::now() < end {
+        if stop.load(Ordering::SeqCst) {
+            return MIC_TEST_STOPPED;
+        }
+        match chunks.recv_timeout(Duration::from_millis(50)) {
+            Ok(chunk) => {
+                let l = level(&chunk);
+                peak = peak.max(l);
+                show(l);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return "The microphone went away (unplugged or turned off).",
+        }
+    }
+    mic_test_note(peak)
 }
 
 /// What the microphone test says once it ends, from its loudest level.
@@ -251,7 +381,7 @@ impl Replies {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -274,6 +404,32 @@ mod tests {
         assert!(mic_test_note(0.0).starts_with("Nothing heard"));
         assert!(mic_test_note(0.3).starts_with("Heard, but quietly"));
         assert_eq!(mic_test_note(0.7), "The microphone works.");
+    }
+
+    #[test]
+    fn the_microphone_test_runs_alone_and_ends_with_settings() {
+        let mut t = MicTest::default();
+        assert_eq!(t.begin(true).unwrap_err(), MIC_IN_USE);
+        for (shown, in_use) in [(false, false), (true, true)] {
+            let stop = t.begin(false).unwrap();
+            t.watch(true, false);
+            assert!(!stop.load(Ordering::SeqCst), "it goes on");
+            t.watch(shown, in_use);
+            assert!(stop.load(Ordering::SeqCst), "shown {shown}, in use {in_use}");
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let t0 = Instant::now();
+            assert_eq!(mic_test(&rx, &stop, Duration::from_secs(5), |_| {}), MIC_TEST_STOPPED);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        }
+        // Left alone it tells the level, and what it heard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(pcm(&[16000, -16000].repeat(240))).unwrap();
+        let mut levels = vec![];
+        let go = AtomicBool::new(false);
+        assert_eq!(mic_test(&rx, &go, Duration::from_millis(200), |l| levels.push(l)), mic_test_note(1.0));
+        assert_eq!(levels.len(), 1);
+        drop(tx);
+        assert!(mic_test(&rx, &go, Duration::from_secs(5), |_| {}).contains("went away"));
     }
 
     const MS: Duration = Duration::from_millis(1);
@@ -375,6 +531,43 @@ mod tests {
         mic.send(vec![7, 0]).unwrap();
         assert!(l.finish());
         assert_eq!(drain(&cmds), ["audio 7"], "even a short one; Live has no end of request");
+    }
+
+    #[test]
+    fn live_goes_on_with_the_next_microphone() {
+        let (mic, first) = channel();
+        let (mic2, second) = channel();
+        let (out, cmds) = channel();
+        let (lost, told) = channel();
+        let mut next = Some(second);
+        let open = move || next.take().ok_or("Microphone unavailable: none".to_string());
+        let l = Listening::start(Steady::new(first, open, move |e| lost.send(e).unwrap()), out, false).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        drop(mic); // unplugged
+        mic2.send(vec![2, 0]).unwrap(); // the default one
+        for want in [1, 2] {
+            match cmds.recv_timeout(Duration::from_secs(5)) {
+                Ok(Cmd::Audio(pcm)) => assert_eq!(pcm[0], want),
+                _ => panic!("chunk {want} never came"),
+            }
+        }
+        assert!(told.try_recv().is_err(), "nothing was lost");
+        drop(mic2); // and now there is none
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)).unwrap(), "Microphone unavailable: none");
+        l.cancel();
+    }
+
+    #[test]
+    fn a_live_turned_off_hears_of_no_lost_microphone() {
+        let (mic, first) = channel::<Vec<u8>>();
+        let (out, _cmds) = channel();
+        let (lost, told) = channel();
+        let open = || Err::<Receiver<Vec<u8>>, _>("none".to_string());
+        let l = Listening::start(Steady::new(first, open, move |e| lost.send(e).unwrap()), out, false).unwrap();
+        drop(mic);
+        std::thread::sleep(100 * MS);
+        l.cancel();
+        assert_eq!(told.recv_timeout(Duration::from_secs(6)), Err(RecvTimeoutError::Disconnected));
     }
 
     #[test]

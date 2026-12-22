@@ -5,11 +5,15 @@
 
 use std::collections::BTreeMap;
 
-use crate::history::{TaskUpdate, state_word_for};
+use crate::history::{TaskUpdate, state_word_for, words_for};
 use crate::session::{Event, TaskRow};
 
 /// The most tasks the popover lists (the session reports as many).
 pub const MAX_TASKS: usize = 20;
+
+/// The most planned actions the popover lists under a Dry-run task; History
+/// has all of them.
+pub const PLAN_LINES: usize = 12;
 
 /// The longest second line a task row shows (the row elides what does not fit).
 pub const DETAIL_CHARS: usize = 120;
@@ -54,6 +58,33 @@ impl Offer {
     }
 }
 
+/// What a new session must not wipe from the popover before the person could
+/// read it (what went wrong at start, why a task was stopped): said again
+/// with the next connection, then gone.
+#[derive(Debug, Default)]
+pub struct Kept(Vec<String>);
+
+impl Kept {
+    /// Keep `note` too. Returns all that is kept, for the popover now.
+    pub fn add(&mut self, note: impl Into<String>) -> String {
+        let note = note.into();
+        if !note.is_empty() && !self.0.contains(&note) {
+            self.0.push(note);
+        }
+        self.0.join("\n")
+    }
+
+    /// The new session is there: what the popover says now ("" for nothing).
+    pub fn connected(&mut self) -> String {
+        std::mem::take(&mut self.0).join("\n")
+    }
+}
+
+/// A choice that applies now but could not be saved.
+pub fn not_saved(e: &str) -> String {
+    format!("Your choice is not saved and is lost when SkyNet closes: {e}")
+}
+
 /// What the header says once `e` is told, when the event sets it.
 pub fn status_after(e: &Event) -> Option<String> {
     match e {
@@ -78,6 +109,36 @@ pub struct Shown {
     /// What the brain says this running task is doing right now, as it said
     /// it (`LabelUpdated.detail`); empty for any other task.
     pub detail: String,
+    /// What a Dry-run task would do, in plain words: the newest one's only.
+    pub plan: Vec<String>,
+}
+
+/// A plan as the popover keeps it: its first actions, and how many more.
+#[derive(Debug, Clone, Default)]
+struct Plan {
+    lines: Vec<String>,
+    more: usize,
+}
+
+impl Plan {
+    /// Command lines of the brain, masked by the session as they need.
+    fn add(&mut self, lines: &[String]) {
+        for l in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            if self.lines.len() < PLAN_LINES {
+                self.lines.push(one_line(&words_for(l, "dry-run"), DETAIL_CHARS));
+            } else {
+                self.more += 1;
+            }
+        }
+    }
+
+    fn shown(&self) -> Vec<String> {
+        let mut out = self.lines.clone();
+        if self.more > 0 {
+            out.push(format!("and {} more, in History", self.more));
+        }
+        out
+    }
 }
 
 /// A listed task and the mode it ran in ("" when the session did not say).
@@ -85,6 +146,7 @@ pub struct Shown {
 struct Entry {
     row: TaskRow,
     mode: String,
+    plan: Plan,
 }
 
 /// The popover's tasks: this session's, newest first, then the finished ones
@@ -101,6 +163,8 @@ pub struct TaskList {
     modes: BTreeMap<String, String>,
     /// What the brain says it is doing now, for the running task.
     detail: String,
+    /// Lines that came before the list named the task they are for.
+    early: Vec<String>,
 }
 
 impl TaskList {
@@ -115,11 +179,21 @@ impl TaskList {
             // The tasks of the session that ended, and what it was doing, go with it.
             self.modes.clear();
             self.detail.clear();
+            self.early.clear();
         } else {
+            let mut before = std::mem::take(&mut self.now);
             self.now = rows
                 .into_iter()
-                .map(|row| Entry { mode: self.modes.get(&row.id).cloned().unwrap_or_default(), row })
+                .map(|row| {
+                    let plan = before.iter_mut().find(|e| e.row.id == row.id).map(|e| std::mem::take(&mut e.plan));
+                    let mode = self.modes.get(&row.id).cloned().unwrap_or_default();
+                    Entry { mode, row, plan: plan.unwrap_or_default() }
+                })
                 .collect();
+            if self.running() {
+                let early = std::mem::take(&mut self.early);
+                self.plan(&early);
+            }
             if !self.running() {
                 self.detail.clear(); // the task it was said about is over
             }
@@ -131,9 +205,17 @@ impl TaskList {
         self.now.iter().any(|e| e.row.state == "active")
     }
 
+    /// The brain's next lines: the running task's.
+    fn plan(&mut self, lines: &[String]) {
+        match self.now.iter_mut().find(|e| e.row.state == "active") {
+            Some(e) => e.plan.add(lines),
+            None => self.early.extend(lines.iter().take(PLAN_LINES).cloned()),
+        }
+    }
+
     /// The rows as listed: this session's, then the earlier ones.
     fn shown(&self) -> Vec<Shown> {
-        let mut said = false;
+        let (mut said, mut planned) = (false, false);
         self.now
             .iter()
             .chain(self.earlier.iter())
@@ -141,12 +223,15 @@ impl TaskList {
             .map(|e| {
                 // What the brain says it is doing belongs to the task that runs.
                 let running = e.row.state == "active" && !std::mem::replace(&mut said, true);
+                // One plan: more would push every other task out of view.
+                let plan = e.mode == "dry-run" && !e.plan.lines.is_empty() && !std::mem::replace(&mut planned, true);
                 Shown {
                     id: e.row.id.clone(),
                     title: e.row.title.clone(),
                     state: e.row.state.clone(),
                     word: state_word_for(&e.row.state, &e.mode).to_string(),
                     detail: if running { self.detail.clone() } else { String::new() },
+                    plan: if plan { e.plan.shown() } else { vec![] },
                 }
             })
             .collect()
@@ -181,6 +266,18 @@ impl TaskList {
             // The brain's next label: what it said about the last one is over.
             Event::Label(_) => self.say(""),
             Event::Detail(d) => self.say(d),
+            Event::Planned(lines) => {
+                self.plan(lines);
+                Some(self.shown())
+            }
+            // A text that turned out to be a password is masked here too.
+            Event::Secret(s) => {
+                let secrets = [s.text().to_string()];
+                for l in self.now.iter_mut().chain(&mut self.earlier).flat_map(|e| &mut e.plan.lines) {
+                    *l = crate::session::scrubbed(l, &secrets);
+                }
+                Some(self.shown())
+            }
             _ => None,
         }
     }
@@ -397,6 +494,59 @@ mod tests {
         // A long one is cut for the row, not kept whole.
         let long = list.on_event(&Event::Detail("word ".repeat(100))).unwrap();
         assert!(long[0].detail.chars().count() <= DETAIL_CHARS && long[0].detail.ends_with('…'), "{}", long[0].detail);
+    }
+
+    fn planned(lines: &[&str]) -> Event {
+        Event::Planned(lines.iter().map(|l| l.to_string()).collect())
+    }
+
+    /// Dry-run is there to show its plan: under the task, in plain words.
+    #[test]
+    fn a_dry_run_task_lists_what_it_would_do() {
+        let mut list = TaskList::default();
+        told(&mut list, "1", "active", "dry-run", &[("1", "active")]);
+        list.on_event(&planned(&["press win", "type \"\u{2022}\u{2022}\u{2022}\"", ""]));
+        let plan = ["Would press win", "Would type \"\u{2022}\u{2022}\u{2022}\""];
+        let shown = told(&mut list, "1", "done", "dry-run", &[("1", "done")]);
+        assert_eq!((shown[0].word.as_str(), &shown[0].plan[..]), ("Planned", &plan.map(String::from)[..]));
+        // The mode changes: the finished task keeps its plan ...
+        assert_eq!(list.on_event(&Event::Tasks(vec![])).unwrap()[0].plan, plan);
+        // ... until a newer Dry-run task has one.
+        told(&mut list, "1", "active", "dry-run", &[("1", "active")]);
+        let shown = list.on_event(&planned(&["click 1 2"])).unwrap();
+        assert_eq!(shown[0].plan, ["Would click"]);
+        assert!(shown[1].plan.is_empty());
+    }
+
+    #[test]
+    fn a_long_plan_is_cut_and_points_to_history() {
+        let mut list = TaskList::default();
+        list.on_event(&planned(&["wait 5"])); // before the list names the task
+        told(&mut list, "1", "active", "dry-run", &[("1", "active")]);
+        let shown = list.on_event(&planned(&["click 1 2"; PLAN_LINES + 2])).unwrap();
+        assert_eq!(shown[0].plan.len(), PLAN_LINES + 1);
+        assert_eq!((shown[0].plan[0].as_str(), shown[0].plan[PLAN_LINES].as_str()), ("Would wait 5 ms", "and 3 more, in History"));
+    }
+
+    /// A task that acts has done its steps, not planned them.
+    #[test]
+    fn a_task_that_acts_lists_no_plan() {
+        let mut list = TaskList::default();
+        told(&mut list, "1", "active", "background", &[("1", "active")]);
+        list.on_event(&planned(&["click 1 2"]));
+        let shown = told(&mut list, "1", "done", "background", &[("1", "done")]);
+        assert!(shown[0].plan.is_empty());
+    }
+
+    #[test]
+    fn what_must_be_read_survives_the_first_connection_only() {
+        let mut k = Kept::default();
+        assert_eq!(k.add("The talk shortcut is unavailable."), "The talk shortcut is unavailable.");
+        let both = "The talk shortcut is unavailable.\nThe show/hide shortcut is not valid.";
+        assert_eq!(k.add("The show/hide shortcut is not valid."), both, "the second does not hide the first");
+        k.add("The talk shortcut is unavailable.");
+        assert_eq!(k.connected(), both);
+        assert_eq!(k.connected(), "", "a later connection clears the message as before");
     }
 
     #[test]

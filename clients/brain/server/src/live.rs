@@ -35,6 +35,10 @@ use crate::provider::Image;
 use crate::session::Session;
 
 pub const RAW_TOLERANCE_PX: i64 = 16;
+/// `live.state` when the provider closed Live, before the provider's reason.
+const CLOSED: &str = "live session closed";
+/// How long `close` waits for Live's threads.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Outcome words that mean a line did not run.
 const ACT_FAIL: &[&str] = &["denied", "error", "skipped", "busy", "refused"];
 use crate::session::BUSY;
@@ -150,6 +154,10 @@ struct Inner {
     last_voice_t: f64,
     last_tool_t: f64,
     last_act_t: Option<f64>,
+    /// When somebody last talked or the model last did something.
+    last_used_t: f64,
+    /// The provider's last error: why Live ended, when it did.
+    last_error: Option<String>,
     refs: Vec<(String, Found)>,
     runs: HashMap<u64, ToolRun>,
     next_run: u64,
@@ -177,10 +185,31 @@ pub struct LiveAgent {
     inner: Mutex<Inner>,
     act_lock: Mutex<()>,
     closed: AtomicBool,
+    /// The session has told the client that Live is on (`told_on`): only
+    /// then may anything else of it be told, its end too.
+    on: AtomicBool,
     /// Set by close: the pumps end.
     stop: Arc<AtomicBool>,
     audio_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
     loops: Mutex<Vec<JoinHandle<()>>>,
+    /// The session's label when `told_on` was called.
+    #[cfg(test)]
+    pub(crate) label_at_on: Mutex<String>,
+}
+
+/// A started agent on its way to `told_on`. When that never comes (a return
+/// or a panic on the way), Live ends: it must not stay on without a word
+/// while the microphone and the screen go out. Dropped without the session's
+/// lock held.
+pub struct Starting(pub Arc<LiveAgent>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if !self.0.on.load(Ordering::SeqCst) {
+            self.0.s.live_ended(&self.0, CLOSED);
+            self.0.close(); // also when the session never had it
+        }
+    }
 }
 
 impl LiveAgent {
@@ -197,9 +226,12 @@ impl LiveAgent {
             inner: Mutex::new(Inner { last_voice_t: -1e9, last_tool_t: -1e9, ..Inner::default() }),
             act_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
+            on: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             audio_tx: Mutex::new(None),
             loops: Mutex::new(vec![]),
+            #[cfg(test)]
+            label_at_on: Mutex::default(),
         }
     }
 
@@ -211,7 +243,12 @@ impl LiveAgent {
 
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         self.backend.connect(live_prompt(), &tools())?;
-        self.inner().metrics.started_t = self.s.now();
+        {
+            let now = self.s.now();
+            let mut inner = self.inner();
+            inner.metrics.started_t = now;
+            inner.last_used_t = now;
+        }
         let (tx, rx) = sync_channel::<Vec<u8>>(500);
         *lock(&self.audio_tx) = Some(tx);
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
@@ -228,22 +265,40 @@ impl LiveAgent {
         Ok(())
     }
 
-    /// Stop everything: the tools, the pumps, the backend. Never joins the
-    /// calling thread (a disconnect ends the session from the event loop).
+    /// Set `flag` under the session's lock, as `wait_until` reads it, and wake
+    /// the waiters. Never called with that lock held.
+    fn set(&self, flag: &AtomicBool) {
+        let st = self.s.lock();
+        flag.store(true, Ordering::SeqCst);
+        drop(st);
+        self.s.notify();
+    }
+
+    /// The session told the client that Live is on.
+    pub fn told_on(&self) {
+        self.set(&self.on);
+        // After it: this takes the session's lock too, and would hide that `set` does not.
+        #[cfg(test)]
+        self.label_at_on.lock().unwrap().clone_from(&self.s.lock().status);
+    }
+
+    /// Stop everything: the tools, the pumps, the backend. The microphone and
+    /// the screen stop first. Never joins the calling thread (a disconnect
+    /// ends the session from the event loop), and never waits long for one
+    /// that does not end (`CLOSE_WAIT`).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.stop.store(true, Ordering::SeqCst);
-        for h in self.cancel_tools() {
-            let _ = h.join();
-        }
-        lock(&self.audio_tx).take();
-        self.s.notify();
-        let me = std::thread::current().id();
-        let loops: Vec<JoinHandle<()>> = lock(&self.loops).drain(..).collect();
+        self.set(&self.stop);
         self.backend.close();
-        for h in loops {
+        lock(&self.audio_tx).take();
+        let mut threads = self.cancel_tools();
+        self.s.notify();
+        threads.extend(lock(&self.loops).drain(..));
+        let me = std::thread::current().id();
+        let end = Instant::now() + CLOSE_WAIT;
+        for h in threads {
             if h.thread().id() != me {
-                let _ = h.join();
+                crate::cancel::join_within(h, end.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -356,17 +411,48 @@ impl LiveAgent {
     }
 
     fn events_loop(self: Arc<Self>) {
+        // A provider can talk, or close, before the session has even told the
+        // client that Live is on: that comes first, and the events wait.
+        while !self.on.load(Ordering::SeqCst) {
+            let told = self.s.wait_until(Some(&self.stop), Duration::from_secs(5), |_| self.on.load(Ordering::SeqCst).then_some(()));
+            if told.is_err() {
+                return; // turned off meanwhile
+            }
+        }
         while !self.stop.load(Ordering::SeqCst) {
-            let Some(ev) = self.backend.next_event(Duration::from_millis(100)) else { continue };
+            let Some(ev) = self.backend.next_event(Duration::from_millis(100)) else {
+                if let Some(why) = self.idle_too_long() {
+                    return self.s.live_ended(&self, &why);
+                }
+                continue;
+            };
             let closed = ev == LiveEvent::Closed;
             self.on_event(ev);
             if closed {
-                if self.s.live_is(&self) {
-                    self.s.live_stop(true, true);
-                }
-                return;
+                let why = self.inner().last_error.clone();
+                return self.s.live_ended(&self, &why.map_or(CLOSED.into(), |e| cut(&format!("{CLOSED}: {e}"), 300)));
             }
         }
+    }
+
+    /// Nobody has talked to Live for `Config::live_idle_s`, and nothing runs:
+    /// why it turns off (a forgotten Live streams a room and a screen).
+    fn idle_too_long(&self) -> Option<String> {
+        let limit = self.s.cfg.live_idle_s;
+        if limit <= 0.0 || self.s.now() - self.inner().last_used_t < limit {
+            return None;
+        }
+        if self.s.lock().job_running() || !self.inner().runs.is_empty() {
+            self.used(); // the wait starts over when the task ends
+            return None;
+        }
+        let time = if limit < 90.0 { format!("{limit:.0} seconds") } else { format!("{:.0} minutes", limit / 60.0) };
+        Some(format!("nobody talked to it for {time}, so it turned itself off. Your microphone and screen are no longer shared."))
+    }
+
+    fn used(&self) {
+        let now = self.s.now();
+        self.inner().last_used_t = now;
     }
 
     fn trace(&self, v: Value) {
@@ -376,9 +462,17 @@ impl LiveAgent {
     fn on_event(self: &Arc<Self>, ev: LiveEvent) {
         let s = &self.s;
         let t = (s.now() * 1000.0).round() / 1000.0;
+        if !matches!(ev, LiveEvent::Usage(_) | LiveEvent::Error(_) | LiveEvent::Closed | LiveEvent::ToolCancel(_)) {
+            self.used();
+        }
         match ev {
             LiveEvent::ToolCall { call_id, name, args } => {
                 let mut inner = self.inner();
+                // Under the lock `cancel_tools` takes: what `close` does not find
+                // running there is not started after it.
+                if self.stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 if !call_id.is_empty() {
                     let running = inner.runs.values().any(|r| r.call_id == call_id);
                     let answered = inner.answered.iter().find(|(c, _)| *c == call_id).map(|(_, r)| r.clone());
@@ -402,7 +496,10 @@ impl LiveAgent {
                 // Registered before it starts, so a stop always sees it.
                 let spawned = std::thread::Builder::new()
                     .name("skynet-live-tool".into())
-                    .spawn(move || me.tool(id, &cid, &nm, args, c2));
+                    .spawn(move || {
+                        let _scope = crate::cancel::scope(c2.clone());
+                        me.tool(id, &cid, &nm, args, c2)
+                    });
                 if let Ok(h) = spawned {
                     let thread = h.thread().id();
                     inner.runs.insert(id, ToolRun { call_id, cancel, thread, handle: Some(h) });
@@ -470,7 +567,11 @@ impl LiveAgent {
                 }
             }
             LiveEvent::Usage(u) => self.inner().metrics.usage.add(&u),
-            LiveEvent::Error(e) => self.inner().metrics.errors.push(cut(&e, 200)),
+            LiveEvent::Error(e) => {
+                let mut inner = self.inner();
+                inner.metrics.errors.push(cut(&e, 200));
+                inner.last_error = Some(e);
+            }
             LiveEvent::Closed => {}
         }
     }
@@ -991,6 +1092,123 @@ mod tests {
         assert!(other, "another thread may not");
         drop(turn);
         assert!(!a.s.lock().turn_busy());
+    }
+
+    /// Live turned off before the client was told that it is on: what the
+    /// model said meanwhile is told nobody, and no thread is left waiting.
+    #[test]
+    fn a_live_stopped_before_it_was_told_on_says_nothing_and_ends() {
+        let (a, rx) = agent();
+        let _ = rx.try_iter().count();
+        a.backend.send_text("hi").unwrap(); // the fake answers with a transcript
+        a.start().unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        assert!(!early, "an event before Live was told on");
+        a.close();
+        assert_eq!(Arc::strong_count(&a), 1, "a thread still runs");
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    /// A model whose one event, a `say`, is handed over only when the test
+    /// lets it: `asked` hears that the events thread wants it.
+    struct Late {
+        asked: std::sync::mpsc::Sender<()>,
+        go: Mutex<Receiver<()>>,
+    }
+
+    impl LiveBackend for Late {
+        fn name(&self) -> String {
+            "late:x".into()
+        }
+        fn model(&self) -> String {
+            "x".into()
+        }
+        fn max_fps(&self) -> f64 {
+            1.0
+        }
+        fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_tool_result(&self, _call_id: &str, _name: &str, _result: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn next_event(&self, _timeout: Duration) -> Option<LiveEvent> {
+            let _ = self.asked.send(());
+            // A test that failed dropped its sender: nothing waits for good.
+            lock(&self.go).recv().ok()?;
+            Some(LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "too late"}) })
+        }
+        fn close(&self) {}
+    }
+
+    /// The events thread has taken a tool call when Live is turned off, and
+    /// the running tools are cancelled before it gets to start this one: it
+    /// never starts, and the off is the last the client hears.
+    #[test]
+    fn a_closing_live_starts_no_new_tool() {
+        let (mut a, rx) = agent();
+        let (asked, taken) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        Arc::get_mut(&mut a).unwrap().backend = Arc::new(Late { asked, go: Mutex::new(wait) });
+        let s = a.s.clone();
+        a.start().unwrap();
+        s.lock().live = Some(a.clone());
+        a.told_on();
+        taken.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _ = rx.try_iter().count();
+        let off = std::thread::spawn(move || s.live_stop(true));
+        // `close` takes the loops to wait for them once the tools are cancelled.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !lock(&a.loops).is_empty() {
+            assert!(Instant::now() < end, "Live does not close");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        off.join().unwrap();
+        assert_eq!(a.inner().next_run, 0, "a tool started");
+        assert_eq!(Arc::strong_count(&a), 1, "a thread still runs");
+        let told: Vec<String> = rx
+            .try_iter()
+            .filter_map(|o| match o {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok()?["type"].as_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["live.state"]);
+    }
+
+    /// `wait_until` looks at its flags under the session's lock: a flag set
+    /// without it could change between that look and the wait, and its notify
+    /// would wake nobody.
+    #[test]
+    fn on_and_stop_are_set_under_the_session_lock() {
+        let (a, _rx) = agent();
+        let check = |flag: &AtomicBool, set: &(dyn Fn() + Sync)| {
+            let st = a.s.lock();
+            std::thread::scope(|sc| {
+                let t = sc.spawn(set);
+                let end = Instant::now() + Duration::from_millis(200);
+                while !flag.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let early = flag.load(Ordering::SeqCst);
+                drop(st);
+                t.join().unwrap();
+                assert!(!early, "set while somebody else held the lock");
+            });
+            assert!(flag.load(Ordering::SeqCst));
+        };
+        check(&a.on, &|| a.told_on());
+        check(&a.stop, &|| a.close());
     }
 
     #[test]

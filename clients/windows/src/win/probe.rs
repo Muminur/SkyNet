@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -132,6 +132,17 @@ fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
         .collect()
 }
 
+/// The classes of the visible windows inside `h`, at any depth.
+pub fn child_classes(h: HWND) -> Vec<String> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the
+    // call; IsWindowVisible is a plain query.
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize));
+        children.into_iter().filter(|c| IsWindowVisible(*c).as_bool()).map(class_name).collect()
+    }
+}
+
 /// The app process a top-level window belongs to, and the window UI
 /// Automation starts from (a Store app's CoreWindow, else the window).
 pub fn owner_of(h: HWND) -> (u32, isize) {
@@ -183,6 +194,7 @@ fn raw_window(h: HWND) -> RawWindow {
             visible: IsWindowVisible(h).as_bool(),
             cloaked,
             iconic: IsIconic(h).as_bool(),
+            layered: ex & WS_EX_LAYERED.0 != 0,
             tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
             bounds: [r.left, r.top, r.right, r.bottom],
         }

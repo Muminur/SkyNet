@@ -55,6 +55,7 @@ dropped with a warning), then SKYNET_* environment variables, then flags;
 `toml.rs`, a hand-written subset (no dates, no arrays of tables) checked
 against Python's `tomllib`. Environment variables and flags: `SKYNET_PROVIDER` (or
 `--provider`), `SKYNET_DECIDER` (`--decider`), `SKYNET_MAX_TURNS`,
+`SKYNET_MAX_SECONDS` (per task; 0 is the default: 400 turns and 400 hours),
 `SKYNET_MAX_TOKENS`, `SKYNET_FRAMES_PER_TURN`, `SKYNET_COORDINATE_SPACE`,
 `SKYNET_RISK_THRESHOLD`, `SKYNET_RISK_TIMEOUT_S`, `SKYNET_CONFIRMATIONS`,
 `SKYNET_STT_LANGUAGE`, `SKYNET_REASONING_EFFORT`, `SKYNET_OLLAMA_THINK`,
@@ -73,7 +74,9 @@ to: comma-separated `gemini`, `openai`; see Live mode below),
 default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
 vendor is not in the Rust brain yet, so by default Live resolves by
 accessibility only),
-`SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_ALLOWED_PROVIDERS` and
+`SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_LIVE_IDLE_S` (600: Live turns itself
+off after that long with nobody talking and nothing done; 0 never),
+`SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
 `SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
@@ -166,7 +169,10 @@ skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PAT
 A serving brain writes `~/.skynet/control-<port>.json` (a loopback port, a
 random token, the brain's process id and start time, its WebSocket port, and
 `app: true` when the SkyNet app started it) and answers one JSON line per
-request for the app session connected to it (`control.rs`). `skynet-brain
+request for the app session connected to it (`control.rs`). A brain that
+starts removes the files of brains that are gone: by process id and start
+time, or, for an older brain's file without them, when its port refuses the
+connection. `skynet-brain
 mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
 `skynet_task_status`, `skynet_tasks`, `skynet_act`, `skynet_point`,
 `skynet_decide`, `skynet_stop` and `skynet_set_mode` with Python's semantics
@@ -273,6 +279,18 @@ Switch to Dry-run, or pick a real model for Background or Drive.` The
 SkyNet app starts the try-out in Dry-run only. A client may pick
 only the configured `live_provider`, one in `allowed_providers` or a local
 one (`safety/egress.py`).
+
+Live connects on a thread of its own, so a stop or `live.stop` gets through
+while a server does not answer; the microphone meanwhile (ten seconds at
+most) goes to the model once it is there. OpenAI Realtime counts as on when
+it has taken the session, so a wrong key or no credit is a refusal with the
+provider's words. Audio and screenshots that wait longer than ten seconds
+for a slow connection are dropped, and nothing more goes out once Live is
+off. A dropped Gemini socket is resumed at most four times in a row (0, 0.5,
+1 and 2 s apart; a minute without a drop starts over); on a `goAway` the old
+socket stays in use until a new one works. When Live ends by itself, the
+`error` of its `live.state` says why: `live session closed: <the provider's
+last error>`, or that nobody talked to it.
 
 Live sends the microphone and the screen to a company (Google for Gemini
 Live, OpenAI for OpenAI Realtime), so two checks come before any connection,

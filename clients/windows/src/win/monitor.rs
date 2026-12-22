@@ -5,10 +5,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::safety::UserEvent;
+use skynet_client_core::safety::{EscHold, KillSwitch, UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -43,6 +43,33 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
+/// How often the user pressed Esc twice, counted on the hook thread like
+/// `USER_INPUT`: a Background line looks at it between its messages, so it
+/// ends at once and not when the session next reads the events.
+static ESCAPES: AtomicU64 = AtomicU64::new(0);
+
+/// The Esc-twice count; `u64::MAX` once the hooks are lost.
+pub fn escape_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    ESCAPES.load(Ordering::SeqCst)
+}
+
+/// The Esc key as the hook thread knows it. Kept for the whole process: a
+/// session that starts while Esc is held must not take a repeat for a press.
+static ESC: LazyLock<Mutex<(EscHold, KillSwitch)>> = LazyLock::new(|| Mutex::new((EscHold::default(), KillSwitch::new())));
+
+/// A keyboard event with the repeats of a held Esc told apart from presses.
+fn esc_presses(e: UserEvent, escape: bool) -> UserEvent {
+    let mut esc = ESC.lock().unwrap_or_else(|e| e.into_inner());
+    let e = esc.0.filter(e, escape);
+    if e.kind == (UserEventKind::KeyDown { escape: true }) && hooks::counts_as_user_input(&e) && esc.1.on_escape(e.t) {
+        ESCAPES.fetch_add(1, Ordering::SeqCst);
+    }
+    e
+}
+
 fn forward(e: Option<UserEvent>) {
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
@@ -61,7 +88,8 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        let e = hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now());
+        forward(e.map(|e| esc_presses(e, k.vkCode == hooks::VK_ESCAPE)));
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -161,5 +189,34 @@ impl Drop for Monitor {
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skynet_client_core::safety::EVENT_TAG;
+
+    /// The one test of `ESC` and `ESCAPES`, which are shared by the process.
+    #[test]
+    fn only_two_presses_of_esc_end_a_background_line() {
+        let key = |vk, wparam, extra, t| {
+            esc_presses(hooks::keyboard(wparam, vk, extra, t).unwrap(), vk == hooks::VK_ESCAPE);
+            escape_count()
+        };
+        let esc = |wparam, t| key(hooks::VK_ESCAPE, wparam, 0, t);
+        let start = escape_count();
+        for i in 0..40 {
+            assert_eq!(esc(hooks::WM_KEYDOWN, 1.0 + f64::from(i) * 0.03), start, "held down");
+        }
+        esc(hooks::WM_KEYUP, 2.3);
+        for t in [10.0, 10.1] {
+            key(hooks::VK_ESCAPE, hooks::WM_KEYDOWN, EVENT_TAG as usize, t);
+        }
+        assert_eq!(escape_count(), start, "the agent's own Esc");
+        esc(hooks::WM_KEYDOWN, 20.0);
+        esc(hooks::WM_KEYUP, 20.1);
+        assert_eq!(esc(hooks::WM_KEYDOWN, 20.3), start + 1);
+        esc(hooks::WM_KEYUP, 20.4);
     }
 }

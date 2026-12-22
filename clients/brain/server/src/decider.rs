@@ -486,7 +486,7 @@ impl Decider for StructuredDecider {
                 Message::new("user", &structured_payload(questions, text)),
             ],
             images: images.to_vec(),
-            max_tokens: 800.max(128 * questions.len() as u32),
+            max_tokens: 4000.max(128 * questions.len() as u32), // with room to think (`Config::max_tokens`)
             timeout,
         };
         let mut raw = String::new();

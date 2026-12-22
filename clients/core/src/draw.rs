@@ -548,10 +548,13 @@ impl Companion {
         }
     }
 
+    /// What the badge beside the pointer says. The brain's "Listening" only
+    /// means it is ready for a request, with no microphone open: the badge
+    /// says whose it is instead.
     pub fn word(self) -> &'static str {
         match self {
             Companion::Idle => "",
-            Companion::Listening => "Listening",
+            Companion::Listening => "SkyNet",
             Companion::Thinking => "Thinking",
             Companion::Working => "Working",
             Companion::Waiting => "Waiting for you",
@@ -559,6 +562,11 @@ impl Companion {
             Companion::Error => "Error",
             Companion::Done => "Done",
         }
+    }
+
+    /// The color of the dot on the badge's logo, for a state worth a look.
+    pub fn dot(self) -> Option<[u8; 4]> {
+        matches!(self, Companion::Waiting | Companion::Paused | Companion::Error | Companion::Done).then(|| self.color())
     }
 
     /// RGBA (the Mac palette).
@@ -655,7 +663,9 @@ mod tests {
     #[test]
     fn companion_from_labels() {
         assert_eq!(Companion::from_label("Waiting for you"), Companion::Waiting);
-        assert_eq!(Companion::from_label("Listening").word(), "Listening");
+        assert_eq!(Companion::from_label("Listening").word(), "SkyNet", "no microphone is open");
+        assert_eq!(Companion::from_label("Listening").dot(), None);
+        assert_eq!(Companion::from_label("Error").dot(), Some(Companion::Error.color()));
         assert_eq!(Companion::from_label("whatever"), Companion::Idle);
     }
 

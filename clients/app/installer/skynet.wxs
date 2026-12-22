@@ -9,8 +9,10 @@
     BrainExe     skynet-brain.exe, release build
     IconFile     skynet.ico (written by the app crate's icon example)
     LicenseFile  the repository's LICENSE
-    SpeechDir    (with -Speech) the folder with DirectML.dll and the
-                 Visual C++ runtime DLLs for the speech brain
+    SpeechDir    (with -Speech) the folder with DirectML.dll for the
+                 speech brain
+    CrtDir       (when a program was built with MSVC) the folder with the
+                 Visual C++ runtime DLLs
 
   Installs to %LOCALAPPDATA%\Programs\SkyNet: skynet.exe and
   skynet-brain.exe side by side (the app finds the brain next to itself,
@@ -84,8 +86,7 @@
 
     <!--
       On-device speech (build-msi.ps1 -Speech passes SpeechDir): the brain
-      is built with ONNX Runtime linked in and needs DirectML.dll and the
-      Visual C++ runtime beside it (app-local; the list matches $CrtDlls).
+      is built with ONNX Runtime linked in and needs DirectML.dll beside it.
     -->
     <?ifdef SpeechDir?>
     <ComponentGroup Id="SpeechFiles" Directory="INSTALLFOLDER">
@@ -93,20 +94,26 @@
         <File Name="DirectML.dll" Source="$(var.SpeechDir)\DirectML.dll" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="DirectML.dll" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+    </ComponentGroup>
+    <?endif?>
+
+    <!-- The Visual C++ runtime of an MSVC build, app-local (the list matches $CrtDlls). -->
+    <?ifdef CrtDir?>
+    <ComponentGroup Id="CrtFiles" Directory="INSTALLFOLDER">
       <Component Guid="D88BB15C-A54D-51C5-8F60-153AF7BBFF89">
-        <File Name="msvcp140.dll" Source="$(var.SpeechDir)\msvcp140.dll" KeyPath="no" />
+        <File Name="msvcp140.dll" Source="$(var.CrtDir)\msvcp140.dll" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="msvcp140.dll" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Guid="5984DE8B-66B9-5696-92CB-3FA565F71E1A">
-        <File Name="msvcp140_1.dll" Source="$(var.SpeechDir)\msvcp140_1.dll" KeyPath="no" />
+        <File Name="msvcp140_1.dll" Source="$(var.CrtDir)\msvcp140_1.dll" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="msvcp140_1.dll" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Guid="43B87643-0FD0-583F-AE3E-67770DEB54A0">
-        <File Name="vcruntime140.dll" Source="$(var.SpeechDir)\vcruntime140.dll" KeyPath="no" />
+        <File Name="vcruntime140.dll" Source="$(var.CrtDir)\vcruntime140.dll" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="vcruntime140.dll" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Guid="13C90682-2ED5-576D-85D4-262DF1F8591E">
-        <File Name="vcruntime140_1.dll" Source="$(var.SpeechDir)\vcruntime140_1.dll" KeyPath="no" />
+        <File Name="vcruntime140_1.dll" Source="$(var.CrtDir)\vcruntime140_1.dll" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\SkyNet\Installer" Name="vcruntime140_1.dll" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
@@ -128,6 +135,9 @@
       <ComponentRef Id="StartMenuShortcut" />
       <?ifdef SpeechDir?>
       <ComponentGroupRef Id="SpeechFiles" />
+      <?endif?>
+      <?ifdef CrtDir?>
+      <ComponentGroupRef Id="CrtFiles" />
       <?endif?>
     </Feature>
 

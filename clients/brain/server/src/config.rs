@@ -58,9 +58,13 @@ pub struct Config {
     /// Decider spec: `local`, `fake`, `structured:<provider spec>`.
     pub decider: String,
     pub ring_size: usize,
-    /// 0: the mode's default (6, Drive 10).
+    /// 0: the default (`turns`).
     pub max_turns: u32,
+    /// 0: the default (`seconds`).
     pub max_seconds: f64,
+    /// The most one reply may hold. A ceiling, not a target: what a model
+    /// thinks before it answers counts too, and at 600 the newer ones could
+    /// use it all up and answer nothing.
     pub max_tokens: u32,
     pub frames_per_turn: usize,
     pub app_response_timeout_s: f64,
@@ -111,6 +115,9 @@ pub struct Config {
     pub grounder: String,
     /// End-of-speech silence before the Live model answers.
     pub live_silence_ms: u32,
+    /// Live turns itself off after this long with nobody talking and nothing
+    /// done (SKYNET_LIVE_IDLE_S); 0: never.
+    pub live_idle_s: f64,
     /// More specs a caller (live.start, MCP) may pick (`safety/egress.py`).
     pub allowed_providers: Vec<String>,
     pub allowed_deciders: Vec<String>,
@@ -143,8 +150,8 @@ impl Default for Config {
             decider: "fake".into(),
             ring_size: 8,
             max_turns: 0,
-            max_seconds: 120.0,
-            max_tokens: 600,
+            max_seconds: 0.0,
+            max_tokens: 4000,
             frames_per_turn: 1,
             app_response_timeout_s: 1.5,
             coordinate_space: "auto".into(),
@@ -175,6 +182,7 @@ impl Default for Config {
             live_agreed: None,
             grounder: "gemini-computer-use:gemini-3.5-flash-lite".into(),
             live_silence_ms: 300,
+            live_idle_s: 600.0,
             allowed_providers: vec![],
             allowed_deciders: vec![],
             pointer: String::new(),
@@ -361,6 +369,9 @@ impl Config {
         if let Some(v) = int("SKYNET_LIVE_SILENCE_MS")? {
             c.live_silence_ms = v.clamp(0, 60_000) as u32;
         }
+        if let Some(v) = num("SKYNET_LIVE_IDLE_S")? {
+            c.live_idle_s = v.max(0.0);
+        }
         // Lists from the environment: comma-separated, like Python's _coerce.
         let list = |raw: String| raw.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
         if let Some(v) = env("SKYNET_ALLOWED_PROVIDERS") {
@@ -482,14 +493,17 @@ impl Config {
         Ok(dropped)
     }
 
-    pub fn turns_for(&self, mode: &str) -> u32 {
-        if self.max_turns > 0 {
-            self.max_turns
-        } else if mode == "drive" {
-            10
-        } else {
-            6
-        }
+    /// The turns one task may take, in every mode and with every model: room
+    /// to finish, the owner's choice of 400. One that gets nowhere is stopped
+    /// long before (`Brain::after_repeat`, `Brain::only_talks`), and Stop or
+    /// Esc twice at any time.
+    pub fn turns(&self) -> u32 {
+        if self.max_turns > 0 { self.max_turns } else { 400 }
+    }
+
+    /// How long one task may take, in seconds: 400 hours.
+    pub fn seconds(&self) -> f64 {
+        if self.max_seconds > 0.0 { self.max_seconds } else { 400.0 * 3600.0 }
     }
 
     /// The key for `vendor` from the first of its env vars that is set.
@@ -802,5 +816,13 @@ mod load_tests {
         assert!(c.apply_file(&crate::toml::parse("ollama = { think = 3 }").unwrap(), true).is_err());
         assert!(c.apply_file(&crate::toml::parse("max_turns = 2.5").unwrap(), true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_gets_400_turns_and_400_hours() {
+        let mut c = Config::default();
+        assert_eq!((c.turns(), c.seconds()), (400, 400.0 * 3600.0));
+        (c.max_turns, c.max_seconds) = (8, 90.0);
+        assert_eq!((c.turns(), c.seconds()), (8, 90.0), "the person's own numbers win");
     }
 }

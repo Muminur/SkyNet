@@ -12,6 +12,13 @@
 //! press choice LegacyIAccessible DoDefaultAction (classic Win32 controls with
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
+//!
+//! Every read and action runs on a thread of its own with a deadline
+//! ([`crate::bounded`]): an app that does not answer would otherwise hold
+//! the session, Stop and Esc twice with it, for as long as it hangs.
+
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, TargetBinding};
@@ -29,6 +36,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::BSTR;
 
 use super::probe;
+use crate::bounded::{Claim, bounded};
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -48,11 +56,99 @@ const _: () = {
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
 
+/// How long one read of the app's elements, and one action on an element,
+/// may take. An element line reads and then acts, and a read for a frame may
+/// be in progress before it: all three stay inside the brain's 30 s wait.
+const TREE_DEADLINE: Duration = Duration::from_secs(8);
+const ACT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Reads and actions that may run at once, those past their deadline
+/// included (they end when the app answers): past it, the next fail at once.
+const MAX_CALLS: usize = 3;
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+const NO_TREE: &str = "uia: the app did not answer in time, so its elements could not be read";
+/// "uia: act:" is what the brain knows as an action that may have happened.
+const NOT_ACTED: &str = "uia: act: the app did not answer in time, so nothing was done";
+const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
+
+/// UI Automation's client objects, handed from one thread to another.
+struct InMta<T>(T);
+
+// SAFETY: they are free-threaded and every thread that touches them (the
+// session's and the bounded ones) is in the one multithreaded apartment
+// (`win::init`), where an interface pointer is good on any thread. Only one
+// thread has them at a time.
+unsafe impl<T> Send for InMta<T> {}
+
+impl<T> InMta<T> {
+    /// Takes all of it, so a closure moves the wrapper and not what is in it.
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
 
 pub struct WinAx {
+    background: bool,
+    /// None once a call did not come back: its thread still has it. The next
+    /// read makes a new one; until then every element is stale.
+    reader: Option<Reader>,
+}
+
+impl WinAx {
+    pub fn new(background: bool) -> Result<WinAx, String> {
+        Ok(WinAx {
+            background,
+            reader: Some(Reader::new(background)?),
+        })
+    }
+
+    /// `call` with the reader on a bounded thread; None when it did not come back.
+    fn on_thread<T: Send + 'static>(
+        &mut self,
+        reader: Reader,
+        deadline: Duration,
+        call: impl FnOnce(&mut Reader) -> T + Send + 'static,
+    ) -> Option<T> {
+        let moved = InMta(reader);
+        let (reader, out) = bounded(&CALLS, MAX_CALLS, deadline, move || {
+            let _ = super::init(); // this thread's COM apartment
+            let mut reader = moved.into_inner();
+            let out = call(&mut reader);
+            InMta((reader, out))
+        })?
+        .into_inner();
+        self.reader = Some(reader);
+        Some(out)
+    }
+}
+
+impl Accessibility for WinAx {
+    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        let reader = match self.reader.take() {
+            Some(r) => r,
+            None => Reader::new(self.background)?,
+        };
+        self.on_thread(reader, TREE_DEADLINE, move |r| r.tree(target, region, frame))
+            .unwrap_or_else(|| Err(NO_TREE.into()))
+    }
+
+    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        let reader = self.reader.take().ok_or("stale_target")?;
+        let (element, action) = (element.clone(), action.clone());
+        let claim = Claim::default();
+        let theirs = claim.clone();
+        self.on_thread(reader, ACT_DEADLINE, move |r| r.act(target, &element, &action, &theirs))
+            .unwrap_or_else(|| Err(if claim.give_up() { NOT_ACTED } else { MAYBE_ACTED }.into()))
+    }
+}
+
+/// The UI Automation client and the elements of its last read.
+struct Reader {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
@@ -62,8 +158,8 @@ pub struct WinAx {
     last: Vec<UiaElement>,
 }
 
-impl WinAx {
-    pub fn new(background: bool) -> Result<WinAx, String> {
+impl Reader {
+    fn new(background: bool) -> Result<Reader, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
             let uia: IUIAutomation =
@@ -76,7 +172,7 @@ impl WinAx {
             cache
                 .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
                 .map_err(err("tree filter"))?;
-            Ok(WinAx {
+            Ok(Reader {
                 background,
                 uia,
                 cache,
@@ -173,7 +269,7 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
-impl Accessibility for WinAx {
+impl Reader {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
@@ -202,7 +298,15 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
-    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+    /// `claim`: taken right before the action itself, so one that was given
+    /// up on while the app was still being asked is never done late.
+    fn act(
+        &mut self,
+        target: TargetBinding,
+        element: &AxElement,
+        action: &AxAction,
+        claim: &Claim,
+    ) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
@@ -238,6 +342,9 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if !claim.begin() {
+            return Err(NOT_ACTED.into());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

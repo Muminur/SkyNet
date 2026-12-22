@@ -198,6 +198,27 @@ impl Watchdog {
     }
 }
 
+/// What the watchdog does once its wait is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// A start is in progress: look again.
+    Wait,
+    /// Nothing to do: it is up again (the session was first), or nothing may
+    /// run (`agreed`: the disclosure is accepted).
+    Leave,
+    Start,
+}
+
+/// `running`: a brain is up; None while the supervisor is starting one.
+pub fn again(agreed: bool, running: Option<bool>) -> Again {
+    match running {
+        _ if !agreed => Again::Leave,
+        None => Again::Wait,
+        Some(true) => Again::Leave,
+        Some(false) => Again::Start,
+    }
+}
+
 /// Start the real brain process.
 pub struct ProcessSpawner;
 
@@ -291,6 +312,7 @@ pub const APP_BRAIN_ENV: &str = "SKYNET_APP_BRAIN";
 pub fn brain_command(cfg: &BrainConfig) -> Command {
     let mut cmd = Command::new(&cfg.exe);
     cmd.args(["--port", "0", "--print-port"]);
+    crate::providers::forget_inherited(&mut cmd);
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
@@ -479,6 +501,16 @@ mod tests {
     }
 
     #[test]
+    fn the_watchdog_starts_nothing_twice_and_nothing_unagreed() {
+        assert_eq!(again(true, Some(false)), Again::Start);
+        assert_eq!(again(true, Some(true)), Again::Leave, "the session was first");
+        assert_eq!(again(true, None), Again::Wait, "the session is starting it");
+        for running in [None, Some(true), Some(false)] {
+            assert_eq!(again(false, running), Again::Leave, "nothing before the disclosure");
+        }
+    }
+
+    #[test]
     fn restarts_only_on_a_change_or_a_crash() {
         let log = Log::default();
         let alive = Arc::new(Mutex::new(false));
@@ -523,6 +555,17 @@ mod tests {
         assert!(envs.contains(&("SKYNET_PROVIDER".to_string(), Some("fake:demo".to_string()))));
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--port", "0", "--print-port"]);
+    }
+
+    #[test]
+    fn a_key_the_app_does_not_hold_is_not_inherited() {
+        let c = brain_command(&cfg(&[("OPENAI_API_KEY", "sk-saved")]));
+        let env = |name: &str| c.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(env("OPENAI_API_KEY"), Some(Some("sk-saved".into())), "a saved key goes to the brain");
+        for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "DASHSCOPE_API_KEY"] {
+            assert_eq!(env(name), Some(None), "{name} of this PC's environment is taken out");
+        }
+        assert_eq!(env("SKYNET_DEXTER_KEY"), None, "the app keeps no such key: only the environment has it");
     }
 
     /// The app is the brain's owner (Drive): one random token per app

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "output_dir": "./rca",
+  "claude": {
+    "use_bare": false,
+    "permission_mode": "plan",
+    "allowed_tools": "Read"
+  },
+  "obsidian": {
+    "enabled": false
+  }
+}

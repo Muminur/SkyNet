@@ -22,6 +22,45 @@ pub fn has_pixels(width: i32, height: i32) -> bool {
     width > 0 && height > 0
 }
 
+/// What a capture stream does before its next frame is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// It works: a stream Windows sends nothing new for shows an unchanged screen.
+    Keep,
+    /// Close it and open another.
+    Reopen,
+    /// The graphics device is gone (a GPU reset, a driver update, sleep):
+    /// a new device, and every stream opened again on it.
+    NewDevice,
+}
+
+/// A stream nobody read for this long is opened again: the two frames
+/// Windows queues are from back then, and across a sleep the stream may
+/// have died without a word. A new stream starts with the screen as it is.
+pub const UNREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a stream can still be believed. "Nothing new" from a stream that
+/// ended would leave the last picture standing for the screen for good.
+/// `closed`: Windows closed its item; `failed`: asking it for a frame gave a
+/// real error (`failure`); `unread`: since it was last read.
+pub fn stream_state(device_lost: bool, closed: bool, failed: bool, unread: std::time::Duration) -> Stream {
+    if device_lost {
+        Stream::NewDevice
+    } else if closed || failed || unread > UNREAD {
+        Stream::Reopen
+    } else {
+        Stream::Keep
+    }
+}
+
+/// Whether an answer of TryGetNextFrame is a failure: no frame queued is
+/// a null result, which the bindings turn into an error whose code is S_OK
+/// (or, in the next version, E_POINTER); a failure has another negative code.
+pub fn failure(code: i32) -> bool {
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    code < 0 && code != E_POINTER
+}
+
 impl Bgra {
     pub fn black(width: u32, height: u32) -> Bgra {
         let mut data = vec![0u8; width as usize * height as usize * 4];
@@ -191,6 +230,23 @@ mod tests {
         assert!(!has_pixels(1280, 0));
         assert!(!has_pixels(-1, -1));
         assert!(has_pixels(1280, 720));
+    }
+
+    #[test]
+    fn a_stream_that_ended_is_never_taken_for_an_unchanged_screen() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert_eq!(stream_state(false, false, false, ms(250)), Stream::Keep, "nothing changed on screen");
+        assert_eq!(stream_state(false, true, false, ms(250)), Stream::Reopen, "Windows closed it");
+        assert_eq!(stream_state(false, false, true, ms(250)), Stream::Reopen, "it fails");
+        assert_eq!(stream_state(false, false, false, ms(6000)), Stream::Reopen, "idle, or asleep, since");
+        for closed in [false, true] {
+            assert_eq!(stream_state(true, closed, true, ms(0)), Stream::NewDevice, "the GPU was reset");
+        }
+        assert!(!failure(0), "no frame queued");
+        for code in [0x887A_0005_u32, 0x887A_0007, 0x8000_0013, 0x8000_4005] {
+            assert!(failure(code as i32), "{code:#x}"); // device removed, reset, RO_E_CLOSED, E_FAIL
+        }
     }
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {

@@ -12,15 +12,19 @@ pub mod accounts;
 pub mod applog;
 #[cfg(test)]
 mod brain_pair;
+pub mod changes;
 pub mod cli_trust;
 pub mod confirm_text;
 pub mod disclosure;
 pub mod drive;
+pub mod endsession;
 pub mod explain;
 pub mod forget;
 pub mod history;
 pub mod hotkey;
 pub mod icon;
+#[cfg(windows)]
+pub mod instance;
 pub mod journal;
 pub mod live;
 pub mod login;

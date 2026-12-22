@@ -90,7 +90,7 @@ fn shows_after(f: &Frame, t: f64, client_t: Option<f64>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn frame(seq: u64, t: f64, jpeg: &[u8], changed: bool) -> Frame {

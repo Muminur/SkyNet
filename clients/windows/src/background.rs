@@ -58,6 +58,18 @@ pub enum Msg {
     Sleep { ms: u64 },
 }
 
+/// A message that finishes what the one before it began (a key coming up,
+/// the second half of a character): it goes out even when the person stops
+/// the line, so no key stays down in the target. (`release_all` lets go of a
+/// held button.)
+pub fn completes(m: &Msg) -> bool {
+    match *m {
+        Msg::Key { msg, .. } => msg == WM_KEYUP,
+        Msg::Char { unit } => (0xDC00..0xE000).contains(&unit),
+        _ => false,
+    }
+}
+
 /// Down, up and double-click messages and the wParam bit of a button.
 fn button_msgs(b: Button) -> (u32, u32, u32, usize) {
     match b {
@@ -205,6 +217,18 @@ pub fn client_point(x: i32, y: i32, window_dpi: u32, monitor_dpi: u32, per_monit
     }
     let scale = |v: i32| (v as f64 * window_dpi as f64 / monitor_dpi as f64).floor() as i32;
     (scale(x), scale(y))
+}
+
+/// The refusal of a point a posted click cannot reach ([`in_client`]).
+pub const OUTSIDE_CLIENT: &str = "input: post: that point is on the window's frame (its title bar, border, menu bar or \
+                                  scroll bar), where a click posted in Background does nothing; use its numbered \
+                                  elements instead";
+
+/// Whether a point, in client coordinates, is in a client area of this size.
+/// Posted mouse messages speak of the client area only: at a point of the
+/// title bar, a menu bar or a scroll bar the app does nothing with them.
+pub fn in_client((x, y): (i32, i32), (width, height): (i32, i32)) -> bool {
+    (0..width).contains(&x) && (0..height).contains(&y)
 }
 
 const MODIFIER_NAMES: [&str; 12] = [
@@ -374,6 +398,17 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_line_leaves_no_key_down_and_no_half_character() {
+        let events = [
+            PlannedEvent::KeyDown { key: "return".into() },
+            PlannedEvent::KeyUp { key: "return".into() },
+            PlannedEvent::Unicode { text: "a😀".into() },
+        ];
+        let done: Vec<bool> = messages(&events).unwrap().iter().map(completes).collect();
+        assert_eq!(done, [false, true, false, false, true], "return down, up, a, and the two halves");
+    }
 
     fn mouse(msg: u32, x: f64, y: f64, wparam: usize) -> Msg {
         Msg::Mouse { msg, x, y, wparam }
@@ -756,5 +791,20 @@ mod tests {
                 Msg::Char { unit: b'c' as u16 },
             ]
         );
+    }
+
+    #[test]
+    fn a_click_on_the_frame_is_refused_not_reported_as_done() {
+        let size = (400, 300);
+        for at in [(0, 0), (399, 299), (200, 10)] {
+            assert!(in_client(at, size), "{at:?}");
+        }
+        // The title bar and the borders; a window with no client area.
+        for at in [(200, -12), (-1, 50), (400, 50), (50, 300)] {
+            assert!(!in_client(at, size), "{at:?}");
+        }
+        assert!(!in_client((0, 0), (0, 0)));
+        assert!(OUTSIDE_CLIENT.starts_with("input: post:"), "the brain tries another way after this one");
+        assert!(OUTSIDE_CLIENT.contains("numbered"));
     }
 }

@@ -155,6 +155,10 @@ fn spoken_requests_start_tasks_and_spoken_stops_stop() {
     r.send("input.audio.end", json!({}));
     let paused = r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused");
     assert!(paused.is_some(), "a spoken stop stops, it starts nothing");
+    r.talk(1.0, true);
+    r.send("input.audio.end", json!({}));
+    let paused = r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused");
+    assert!(paused.is_some(), "said again: answered again, so the client stops sending its screen");
 }
 
 #[test]

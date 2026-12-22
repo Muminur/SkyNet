@@ -1,14 +1,29 @@
 # Windows app verification
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
-Slint 1.15.1, software renderer, winit backend) and how. No check on a real
-Windows PC has been made with the current build. Most rows were run on
+Slint 1.15.1, software renderer, winit backend) and how. With the 0.2.0
+setup, only installing and looking was done on a real PC (Windows 11, next
+section): no request has been run with a real model. Most rows were run on
 earlier builds of this branch (the installed app, on Windows 10) and say so.
 The two sections dated 2026-12-19 say what was run on the repo's own test
 window that day (Windows 11, an earlier stage of the code), and what the
 real-desktop tests of the final code did when they were started again (every
 start stopped at a locked desktop, so they have not run), and the last
-section lists what has not been verified on a real PC at all.
+section lists what has not been verified on a real PC at all. "The final
+code" there means the code of 2026-12-20: it has changed since, and no
+real-desktop test was run on the later code.
+
+## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
+
+- **Recorded 2026-12-21:** a setup built from the code as it then was, over
+  an earlier SkyNet 0.2.0 on one Windows 11 PC. SkyNet kept the settings, history
+  and speech model, started, connected to its brain and opened its windows
+  and lists.
+- **2026-12-22:** a setup built from commit 42304c1 was installed on a
+  Windows 11 PC without a window. The installed files and the version were
+  checked, and `skynet --shots` drew its pictures. The tray app was not used.
+
+No request was run with a real model in either.
 
 ## UI
 
@@ -17,7 +32,9 @@ sample content, light then dark; no brain, no session, no network, no
 settings read or written) and looked at, and again with
 `SLINT_SCALE_FACTOR` set to 1.0 and 1.5 (Slint's winit backend honours it;
 the shots size each window in physical pixels so the override draws the
-whole window). The committed PNGs are at this machine's 125 %. They are
+whole window). The committed PNGs were drawn again on 2026-12-21 from the
+merged tree and looked at: at 125 % (`SLINT_SCALE_FACTOR=1.25`), the confirm
+pill at 100 % (it sizes itself by the monitor's own scale). They are
 opaque (alpha 255 everywhere, with the window's real background).
 
 Common to all windows:
@@ -53,17 +70,17 @@ Common to all windows:
 | Window | Elements | Checked | Result | Evidence |
 |---|---|---|---|---|
 | Popover | Logo, status dot and label, Settings (gear) button, ask field, Listening banner, mode switch (Dry-run, Background, Guide, Drive), Live switch, Live detail and transcript, mode hint, app field (Background), message banner, task cards (state chip, Stop), History, Stop | Each control traced to its handler in `main.rs` (ask, mode change with Drive consent, app change, Live, Settings, History, Stop); focus opens in the ask field; Esc hides it and hushes speech; task list scrolls with a scrollbar; contrast of chips and hints; no clipping at 1.0/1.25/1.5 (titles elide) | Pass. Fixed: gear became a focusable button with hover/pressed; message banner sized by its text; chips and transcript names use AA text tokens; list scrollbar; size fitted to the work area | `popover-light.png`, `popover-dark.png` |
-| Confirm pill | Countdown ring, summary, seconds, Cancel, Now | Cancel and Now answer the pill (`pill.answer`); hover pauses; Esc is Cancel; Enter deliberately does nothing (a stray key must never confirm) | Pass. Added Esc = Cancel; themed | `confirm-pill-light.png`, `confirm-pill-dark.png` |
+| Confirm pill | Countdown ring, summary, seconds, Cancel, Allow (Now until the rename) | Cancel and Allow answer the pill (`pill.answer`); hover pauses; Esc is Cancel; Enter deliberately does nothing (a stray key must never confirm) | Pass. Added Esc = Cancel; themed | `confirm-pill-light.png`, `confirm-pill-dark.png` |
 | Settings | Sidebar (General, Models, Voice, Safety, Privacy); Appearance segmented control; launch at login; Updates (Check now, Install and restart, daily check); planner and safety checker fields; key provider tabs, key field, Save key, Remove, key status; microphone picker, speech to text, Speak replies, Live model; confirmations, Allow Drive, countdown − / +; Private-mode monitor choices; Memory switch, Memory and app notes…, History…, Run setup again; footer status, Close, Save settings | Was 2104 px tall with no scrolling: now sections like the Mac, each in a scroller, 760 × 560 at most, Save always visible. Every callback traced (`save`, `save-key`, `delete-key`, `theme-changed`, `check-updates`, `install-update`, `update-auto-changed`, `open-memory`, `open-history`, `run-setup`, new `close`). Enter saves, Esc closes. | Pass. Fixed: Save's message showed in the keys card (now in the footer next to Save); Save key disabled while the field is empty, Enter in the key field saves it; − and + disabled at 1 s and 10 s; daily-check switch reports user flips only; speech-to-text field says when voice is off; Remove styled as destructive | `settings-light.png` (General), `settings-models-*.png`, `settings-voice-*.png`, `settings-safety-*.png`, `settings-privacy-*.png` (each `-light`/`-dark`) |
 | Onboarding (5 steps) | Progress dots, hero (step 1), heading and subtitle, disclosure points (2), signed-in agents with Use / Add key, Check again, provider tabs, key field, Demo link (3), keycaps and speech-to-text choice (4), launch at login and Try it with the planned steps (5), error line, Leave setup bar (Keep going, Leave), Back, Skip, Continue / Done | Callbacks traced to `onboarding.rs` through `main.rs`; Enter is the step's primary button, Esc asks to leave (again: keep going); content scrolls; window fitted to the work area (it was a fixed 660 px) | Pass. Fixed: hero has a dusk variant and themed text in dark; Try it disabled while planning; "Selected" uses AA green and a check mark | `onboarding-1-light.png` … `onboarding-5-light.png`, `onboarding-1-dark.png` … `onboarding-5-dark.png` |
 | Drive consent | Heading, points, Not now, Allow Drive | Allow stores consent (and switches mode when asked from the popover); Not now restores the Settings switch; Enter allows (the user chose Drive to get here), Esc is Not now; long heading wraps | Pass. Added keyboard and dark title bar | `drive-consent-light.png`, `drive-consent-dark.png` |
 | Disclosure | Hero, heading, numbered points, Quit, I understand, continue | Themed (shown by onboarding step 2 in the running app; this standalone window is kept for the shots); Enter accepts | Pass | `disclosure-light.png`, `disclosure-dark.png` |
-| History | Search field, task rows (state dot, title, when, duration), Newer / Older and page label, detail title, meta, notes, actions list (✓ / ✕), Replay in Dry-run (disabled while a task runs), Copy log, status | Callbacks traced to `panels.rs` (search, page, select, replay, copy-log); rows reachable by Tab and Enter; search focused on open; Esc closes; both lists scroll with scrollbars | Pass. Fixed: rows got pressed/focus states and a selected weight, the "when" text keeps AA on the selected tint, ✓ / ✕ use AA tokens | `history-light.png`, `history-dark.png` |
+| History | Search field, task rows (state dot, title, when, duration), Newer / Older and page label, detail title, meta, notes, actions list (a tick or a cross), Replay in Dry-run (disabled while a task runs), Copy log, status | Callbacks traced to `panels.rs` (search, page, select, replay, copy-log); rows reachable by Tab and Enter; search focused on open; Esc closes; both lists scroll with scrollbars | Pass. Fixed: rows got pressed/focus states and a selected weight, the "when" text keeps AA on the selected tint, ✓ / ✕ use AA tokens | `history-light.png`, `history-dark.png` |
 | Memory and notes | Memory explanation, remembered items, Clear memory → confirm (Cancel, Clear), per-app notes with Remove → confirm and Edit, Running apps list with Refresh, note field, Cancel, Add note / Save change, status lines | Callbacks traced to `panels.rs`; Esc steps back (confirm, edit, then closes); Enter in the note field adds or saves; Edit puts the focus in the field | Pass. Fixed: Clear memory disabled when nothing is remembered, Add note disabled while empty or working, Refresh disabled while working, "Looking for apps…" while the list loads | `memory-light.png`, `memory-dark.png` |
 | Overlay drawings | Boxes, arrows, step badges, labels, answer card | Drawn by `skynet-windows` over whatever is on screen with its own fixed high-contrast card (white, dark ink), independent of the app theme; unchanged | Pass (not themed by design) | `overlay-drawings.png` |
 
-Also fixed: push to talk with speech to text off (Settings > Voice empty,
-or None in setup) no longer opens the microphone; the popover says so and
+Also fixed: push to talk with speech to text off (No voice in Settings > Voice
+or in setup) no longer opens the microphone; the popover says so and
 points to Settings > Voice (`voice::talk_blocked`, tested).
 
 ### Needs a look on a real screen
@@ -350,13 +367,14 @@ Limits that stand after this run:
 None of the following has been run on a real Windows PC with the current
 build. Where a test or an earlier build covers part of it, that is said.
 
-- **The installed app, as a whole, with the current build.** The rows of
+- **Requests in the installed app, with the current build.** It was only
+  installed, started and looked through (the 0.2.0 section above). The rows of
   "Features on a real PC" and of the single-file installer were run on an
   earlier build, on Windows 10 Home 19045, and the task rows with one model
   (`anthropic:claude-haiku-5-5`): no run of another provider is on record.
   The logo section was checked on a build that is older than the current
-  tree too. On Windows 11 only the repo's own test window
-  (`skynet-fixture`) was used, never the installed app.
+  tree too. On Windows 11 tasks were run only on the repo's own test window
+  (`skynet-fixture`), never through the installed app.
 - **The password question in the tray app's own pill.** The tests that cover
   it answer the question themselves: the tray app's pill window was not
   involved (see the table above, "The real `skynet-brain.exe` and the real
@@ -411,8 +429,9 @@ build. Where a test or an earlier build covers part of it, that is said.
   is, and sends nothing to it, whether it picks the brain by discovery or
   from the file `SKYNET_PORT` names), have unit tests only (`control.rs`); no
   elevated process was started.
-- **The installer rows on the current tree** (install, upgrade, uninstall,
-  offline): last run on an earlier build, see above.
+- **The installer rows on the current tree** (setup's own window, uninstall,
+  offline): last run on an earlier build, see above. Only the installs of the
+  0.2.0 section were done since.
 - **Remove my data too** (`skynet.exe --remove-user-data`, the uninstall
   page's checkbox): not run on a real PC, see the single-file installer table.
   Its folder removal and its conditions are unit-tested.

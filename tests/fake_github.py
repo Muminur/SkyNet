@@ -28,7 +28,7 @@ from skynet.update import FEED_REPO as REPO  # the one place the feed repo is na
 MANIFEST = "skynet-update.json"
 NAMES = {
     "macos-arm64": "SkyNet-macOS.dmg",
-    "windows-x64": "SkyNet-windows-x64.msi",
+    "windows-x64": "SkyNet-Setup.exe",
     "linux-x86_64": "SkyNet-linux-x86_64.AppImage",
 }
 

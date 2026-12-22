@@ -169,14 +169,9 @@ TOOLCHAIN_BIN = $(dir $(shell rustup which --toolchain $(RUST_TOOLCHAIN) cargo))
 CARGO = PATH="$(TOOLCHAIN_BIN):$$PATH" cargo
 # Line coverage of the brain on macOS was 81.11% on 15 Dec 2026; the floor
 # sits one point under it. Raise it when coverage goes up, never lower it.
-# Linux and Windows skip the macOS-only modules, so they report coverage
-# without a floor.
-COV_FLOOR := 80.11
-ifeq ($(shell uname -s),Darwin)
-COV_FAIL_UNDER := $(COV_FLOOR)
-else
-COV_FAIL_UNDER := 0
-endif
+# The same floor holds on Linux, where CI runs: the suite covered 87.64% on
+# Windows on 21 Dec 2026, which like Linux cannot run the macOS-only modules.
+COV_FAIL_UNDER := 80.11
 # Own temp folder: the shared system one is cleaned up by other pytest runs on
 # the same machine, which fails tests at setup.
 PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
@@ -202,7 +197,7 @@ fmt: tools-python
 	$(TPY)/ruff format .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all
 
-# Lint: ruff (rules in pyproject.toml), ruff format, cargo fmt; mypy reports only.
+# Lint: ruff (rules in pyproject.toml), ruff format, cargo fmt; mypy with a ceiling.
 ci-lint: ci-style ci-types
 
 ci-style: tools-python venv
@@ -210,9 +205,18 @@ ci-style: tools-python venv
 	$(TPY)/ruff format --check .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all --check
 
+# mypy found this many errors in src/ on 21 Dec 2026. More fails the gate:
+# lower it when errors are fixed, never raise it. One platform for every
+# machine, so the count does not depend on who runs it.
+MYPY_CEILING := 125
 ci-types: tools-python venv
-	@n=$$($(TPY)/mypy --python-executable $(PY) 2>&1 | grep -c ': error:' || true); \
-		echo "mypy (report only, not a gate yet): $$n error(s) in src/"
+	@mkdir -p .scratch
+	@$(TPY)/mypy --platform linux --python-executable $(PY) > .scratch/mypy.txt 2>&1 || true
+	@grep -E '^(Found|Success)' .scratch/mypy.txt || { cat .scratch/mypy.txt; echo "mypy did not finish"; exit 1; }
+	@n=$$(grep -c ': error:' .scratch/mypy.txt || true); \
+		if [ "$$n" -gt $(MYPY_CEILING) ]; then grep ': error:' .scratch/mypy.txt; \
+			echo "mypy: $$n errors in src/, at most $(MYPY_CEILING) allowed"; exit 1; fi; \
+		echo "mypy: $$n error(s) in src/, at most $(MYPY_CEILING) allowed"
 
 # The protocol schema is valid JSON Schema and every example in it validates,
 # and the brain's frames match it (tests/test_protocol_spec.py).
@@ -252,18 +256,26 @@ ci-swift: ci-swift-lint
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the one reviewed false positive).
+# Secrets anywhere in the git history (.gitleaks.toml lets through the made-up keys in tests).
 ci-secrets: tools-gitleaks
 	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
+#
+# Each ignore names one advisory and why; any other advisory fails the gate.
+# GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): a crash in Pillow's ImageMath integer
+# divide/modulo, which SkyNet does not call. No patched Pillow exists as of
+# 2026-12-22 (13.0.0 is the latest and is affected). Once a fixed release is
+# out, remove this ignore and bump the pin (pyproject.toml, and both brain
+# locks with scripts/dmg_brain.py lock).
+PIP_AUDIT_IGNORES := --ignore-vuln GHSA-rr9w-vmjp-9cg9
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip -r .scratch/ci/pins.txt
+	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --no-deps --disable-pip -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
-		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
+		$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 

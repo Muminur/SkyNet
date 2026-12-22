@@ -68,6 +68,7 @@ pub fn acquire_at(path: &std::path::Path) -> Result<ActingLock, AgentActing> {
         OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)
     };
     let file = open().map_err(|e| AgentActing::Unavailable(format!("{}", e.kind())))?;
+    #[allow(clippy::incompatible_msrv)]
     match file.try_lock() {
         Ok(()) => Ok(ActingLock { _file: file }),
         Err(TryLockError::WouldBlock) => Err(AgentActing::Held),

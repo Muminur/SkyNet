@@ -212,14 +212,14 @@ pub const PLANNERS: &[Choice] = &[
     c("Gemini", "gemini:gemini-3.1-flash-lite"),
     c("DeepSeek", "deepseek:deepseek-flash"),
     c("Groq", GROQ_PLANNER),
-    c("Ollama on this computer (no key)", "ollama:qwen3-vl:8b"),
+    c("Ollama on this PC (no key)", "ollama:qwen3-vl:8b"),
     c("ChatGPT plan (Codex CLI, no key)", "chatgpt:default"),
     c("Demo (no key, never acts)", "fake:demo"),
 ];
 
 /// Settings > Models > Safety checker.
 pub const DECIDERS: &[Choice] = &[
-    c("On this computer (no key)", "local"),
+    c("On this PC (no key)", "local"),
     c("OpenAI Decisions", "openai"),
     c("Jev through OpenRouter", "jev:openrouter:typesafe/jev-1.14"),
     c("Jev (TypeSafe)", "jev"),
@@ -313,10 +313,37 @@ pub struct Row {
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub text: String,
+    /// The saved key itself was tested and works (never a pasted one).
     pub tested: bool,
+    /// The Test key still on its way (0: none), see [`test_ended`].
+    pub run: u64,
 }
 
 pub type Statuses = std::collections::BTreeMap<String, Status>;
+
+/// A Test key starts: the row says so. The number goes to [`test_ended`].
+pub fn test_started(env: &str, statuses: &mut Statuses) -> u64 {
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    statuses.insert(env.into(), Status { text: "Testing…".into(), tested: false, run });
+    run
+}
+
+/// The answer to Test key `run`. Dropped when the row moved on meanwhile
+/// (Replace, Cancel, a save, a removal, another test): it is about a key
+/// that is no longer the one shown. `value`: what was tested, "" for the saved
+/// key; only that one is ever marked Tested.
+pub fn test_ended(env: &str, run: u64, value: &str, v: &Verdict, statuses: &mut Statuses) {
+    if statuses.get(env).is_some_and(|s| s.run == run) {
+        let tested = v.ok && value.trim().is_empty();
+        statuses.insert(env.into(), Status { text: v.text.clone(), tested, run: 0 });
+    }
+}
+
+/// Replace or Cancel on a key row: what was said about the other key goes.
+pub fn forget_status(env: &str, statuses: &mut Statuses) {
+    statuses.remove(env);
+}
 
 /// The row for a key (None: the provider needs none, so no row).
 pub fn row(kind: Option<&'static KeyKind>, keys: &dyn KeyStore, statuses: &Statuses) -> Row {
@@ -397,8 +424,32 @@ pub fn save(env: &str, value: &str, keys: &dyn KeyStore, statuses: &mut Statuses
         Ok(()) => "Saved in Windows Credential Manager.".to_string(),
         Err(e) => e.clone(),
     };
-    statuses.insert(env.into(), Status { text, tested: false });
+    statuses.insert(env.into(), Status { text, ..Status::default() });
     r
+}
+
+/// "Save settings" with keys pasted but not saved yet, `(env, value)` per
+/// row ("" for none): all of them are saved, or, when one is not a key its row
+/// takes, none is and the note for the window says which (its row says why).
+/// How many were saved.
+pub fn save_pasted(pasted: &[(String, String)], keys: &dyn KeyStore, statuses: &mut Statuses) -> Result<usize, String> {
+    let waiting: Vec<&(String, String)> = pasted.iter().filter(|(_, v)| !v.trim().is_empty()).collect();
+    let refused = |env: &str| {
+        let label = by_env(env).map_or("pasted", |k| k.label);
+        format!("Nothing was saved: check the {label} key you pasted.")
+    };
+    for (env, value) in &waiting {
+        if let Some(e) = by_env(env).and_then(|k| check_format(k, value).err()) {
+            statuses.insert(env.clone(), Status { text: e, ..Status::default() });
+            return Err(refused(env));
+        }
+    }
+    for (env, value) in &waiting {
+        // (Windows refused: a key before it may be saved already.)
+        let label = by_env(env).map_or("pasted", |k| k.label);
+        save(env, value, keys, statuses).map_err(|_| format!("The {label} key could not be saved, nor the settings."))?;
+    }
+    Ok(waiting.len())
 }
 
 /// Remove a saved key; the row asks for a new one again.
@@ -408,7 +459,7 @@ pub fn remove(env: &str, keys: &dyn KeyStore, statuses: &mut Statuses) -> Result
         Ok(()) => "Removed.".to_string(),
         Err(e) => e.clone(),
     };
-    statuses.insert(env.into(), Status { text, tested: false });
+    statuses.insert(env.into(), Status { text, ..Status::default() });
     r
 }
 
@@ -472,6 +523,13 @@ pub fn test(env: &str, value: &str, keys: &dyn KeyStore, probe: &dyn Probe) -> V
     let who = k.label;
     match probe.status(url, &headers) {
         Ok(200..=299) => Verdict { ok: true, text: format!("The key works: {who} accepted it.") },
+        // OpenAI: a key made with restricted permissions. It is a real one.
+        Ok(403) if k.vendor == "openai" => Verdict {
+            ok: true,
+            text: format!(
+                "{who} knows this key, but it may not list models. Whether it may use the one you picked shows on first use."
+            ),
+        },
         Ok(401 | 403) => no(format!("{who} refused this key. Check it and paste it again.")),
         Ok(400) if k.vendor == "gemini" => no(format!("{who} refused this key. Check it and paste it again.")),
         Ok(402 | 429) => Verdict {
@@ -482,6 +540,16 @@ pub fn test(env: &str, value: &str, keys: &dyn KeyStore, probe: &dyn Probe) -> V
         Err(NetFail::Timeout) => no(format!("No answer from {who} in time. Check the connection and try again.")),
         Err(NetFail::Tls) => no(format!("Could not open a secure connection to {who}.")),
         Err(NetFail::Unreachable) => no(format!("Could not reach {who}. Check the connection and try again.")),
+    }
+}
+
+/// Take the keys of `KEYS` out of what a brain inherits from this app's own
+/// environment: a key removed in Settings must not go on working because the
+/// PC also has it as an environment variable. Call it before adding the
+/// saved ones.
+pub fn forget_inherited(cmd: &mut std::process::Command) {
+    for name in KEYS.iter().flat_map(|k| std::iter::once(&k.env).chain(k.also)) {
+        cmd.env_remove(name);
     }
 }
 
@@ -517,22 +585,22 @@ mod tests {
             ("planner", "Gemini", Some("GEMINI_API_KEY")),
             ("planner", "DeepSeek", Some("DEEPSEEK_API_KEY")),
             ("planner", "Groq", Some("GROQ_API_KEY")),
-            ("planner", "Ollama on this computer (no key)", None),
+            ("planner", "Ollama on this PC (no key)", None),
             ("planner", "ChatGPT plan (Codex CLI, no key)", None),
             ("planner", "Demo (no key, never acts)", None),
-            ("decider", "On this computer (no key)", None),
+            ("decider", "On this PC (no key)", None),
             ("decider", "OpenAI Decisions", Some("OPENAI_API_KEY")),
             ("decider", "Jev through OpenRouter", Some("OPENROUTER_API_KEY")),
             ("decider", "Jev (TypeSafe)", Some("TYPESAFE_API_KEY")),
             ("live", "Gemini Live", Some("GEMINI_API_KEY")),
             ("live", "OpenAI Realtime", Some("OPENAI_API_KEY")),
             ("live", "Offline try-out (no key)", None),
-            ("stt", "On this computer (Parakeet)", None),
-            ("stt", "On this computer (Whisper small)", None),
+            ("stt", "On this PC (Parakeet)", None),
+            ("stt", "On this PC (Whisper small)", None),
             ("stt", "OpenAI (cloud, needs its key)", Some("OPENAI_API_KEY")),
             ("stt", "Gemini (cloud, needs its key)", Some("GEMINI_API_KEY")),
             ("stt", "Groq (cloud, needs its key)", Some("GROQ_API_KEY")),
-            ("stt", "None (voice off)", None),
+            ("stt", "No voice", None),
             ("setup model", "OpenRouter", Some("OPENROUTER_API_KEY")),
             ("setup model", "OpenAI", Some("OPENAI_API_KEY")),
             ("setup model", "Anthropic", Some("ANTHROPIC_API_KEY")),
@@ -648,14 +716,60 @@ mod tests {
         assert_eq!(r.status, "Saved in Windows Credential Manager.");
         assert_eq!(keys.get("GROQ_API_KEY").unwrap().as_deref(), Some(fake_groq().as_str()));
 
-        st.insert("GROQ_API_KEY".into(), Status { text: "ok".into(), tested: true });
-        assert!(row_for("groq:m", &keys, &st).tested, "Tested ✓ after a test that worked");
+        st.insert("GROQ_API_KEY".into(), Status { text: "ok".into(), tested: true, ..Status::default() });
+        assert!(row_for("groq:m", &keys, &st).tested, "Tested after a test that worked");
 
         remove("GROQ_API_KEY", &keys, &mut st).unwrap();
         let r = row_for("groq:m", &keys, &st);
         assert!(r.shown && !r.saved && !r.tested && r.preview.is_empty(), "the input comes back");
         assert!(keys.get("GROQ_API_KEY").unwrap().is_none());
         assert!(!row_for("fake:demo", &keys, &st).shown);
+    }
+
+    /// Tested is said of the saved key only, and an answer that comes after
+    /// the row moved on (Replace, Cancel, a save) is about another key.
+    #[test]
+    fn a_test_counts_only_for_the_key_it_tested() {
+        let keys = MemoryStore::default();
+        let mut st = Statuses::default();
+        save("GROQ_API_KEY", &fake_groq(), &keys, &mut st).unwrap();
+        let works = Verdict { ok: true, text: "The key works: Groq accepted it.".into() };
+        // A pasted replacement that works says nothing about the saved key.
+        let run = test_started("GROQ_API_KEY", &mut st);
+        assert_eq!(row_for("groq:m", &keys, &st).status, "Testing…");
+        test_ended("GROQ_API_KEY", run, "gsk_other", &works, &mut st);
+        let r = row_for("groq:m", &keys, &st);
+        assert!(!r.tested && r.status == works.text);
+        // Cancel: its line goes, and so does an answer still on its way.
+        let run = test_started("GROQ_API_KEY", &mut st);
+        forget_status("GROQ_API_KEY", &mut st);
+        test_ended("GROQ_API_KEY", run, "gsk_other", &works, &mut st);
+        assert_eq!(row_for("groq:m", &keys, &st).status, "");
+        // Saved while the old key's test runs: the answer is not the new key's.
+        let run = test_started("GROQ_API_KEY", &mut st);
+        save("GROQ_API_KEY", &fake_groq(), &keys, &mut st).unwrap();
+        test_ended("GROQ_API_KEY", run, "", &works, &mut st);
+        assert!(!row_for("groq:m", &keys, &st).tested);
+        // The saved key itself.
+        let run = test_started("GROQ_API_KEY", &mut st);
+        test_ended("GROQ_API_KEY", run, "", &works, &mut st);
+        assert!(row_for("groq:m", &keys, &st).tested);
+    }
+
+    #[test]
+    fn save_settings_takes_the_pasted_keys_or_says_which_is_wrong() {
+        let keys = MemoryStore::default();
+        let mut st = Statuses::default();
+        let row = |e: &str, v: &str| (e.to_string(), v.to_string());
+        assert_eq!(save_pasted(&[row("GROQ_API_KEY", ""), row("", " ")], &keys, &mut st), Ok(0));
+        let bad = [row("GROQ_API_KEY", &fake_groq()), row("ANTHROPIC_API_KEY", "gsk_xxxxxxxxxxxxxxxxxxxxxxxx")];
+        let e = save_pasted(&bad, &keys, &mut st).unwrap_err();
+        assert_eq!(e, "Nothing was saved: check the Anthropic key you pasted.");
+        assert!(keys.env().unwrap().is_empty(), "none is kept when one is wrong");
+        assert!(row_for("anthropic:m", &keys, &st).status.contains("Groq"), "its row says why");
+        let good = [row("GROQ_API_KEY", &fake_groq()), row("ANTHROPIC_API_KEY", "")];
+        assert_eq!(save_pasted(&good, &keys, &mut st), Ok(1));
+        assert!(row_for("groq:m", &keys, &st).saved);
     }
 
     /// Google AI Studio's newer keys start "AQ." (as "AQ.Ab8R..."), the
@@ -752,6 +866,7 @@ mod tests {
     }
 
     /// Records each request; answers with a fixed status.
+    #[allow(clippy::type_complexity)]
     struct FakeProbe(Result<u16, NetFail>, RefCell<Vec<(String, Vec<(&'static str, String)>)>>);
 
     impl Probe for FakeProbe {
@@ -779,6 +894,10 @@ mod tests {
         let v = test("ANTHROPIC_API_KEY", "sk-ant-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &a);
         assert!(!v.ok && v.text.contains("refused"));
         assert_eq!(a.1.borrow()[0].1[0].0, "x-api-key");
+        let limited = FakeProbe(Ok(403), RefCell::default());
+        let v = test("OPENAI_API_KEY", "sk-proj-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &limited);
+        assert!(v.ok && v.text.contains("may not list models"), "{}", v.text);
+        assert!(!test("GROQ_API_KEY", &fake_groq(), &keys, &limited).ok);
         let g = FakeProbe(Ok(400), RefCell::default());
         assert!(!test("GEMINI_API_KEY", "AIzaxxxxxxxxxxxxxxxxxxxx", &keys, &g).ok, "Gemini says 400 for a bad key");
         assert_eq!(g.1.borrow()[0].1[0].0, "x-goog-api-key");

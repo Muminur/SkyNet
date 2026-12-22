@@ -10,11 +10,12 @@ Most people get it inside **`SkyNet-Setup.exe`**, the single-file setup
 
 [`packaging/windows`](../../../packaging/windows) builds two WiX 5 Burn
 bundles from one source (`bundle.wxs`), per user like the MSI (no admin
-prompt, no UAC):
+prompt, no UAC). A release has the first one only; the offline setup is for
+building yourself:
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | about 22.5 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup.exe` | about 23 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
 | `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:
@@ -53,7 +54,12 @@ SkyNet-Setup.exe /log setup.log        a log where you want it (default: %TEMP%\
 A newer `SkyNet-Setup.exe` replaces the installed one (the bundle's
 UpgradeCode, and the MSI's `MajorUpgrade`), so there is still one entry.
 The model MSI keeps its ProductCode while the model's files stay the same,
-so an upgrade does not download the model again.
+so an upgrade does not download the model again; `build-setup.ps1` also gives
+every build of it the same package code, which Windows Installer asks for
+when a newer setup repairs it. Leaving the model out is remembered: an
+upgrade or a repair of a SkyNet without the setup's model
+(`HKCU\Software\SkyNet\Installer` there, `...\SpeechModel` not) leaves it out
+too, unless you tick the option or pass `InstallSpeechModel=1`.
 
 **Uninstall** (Settings > Apps > SkyNet > Uninstall, or `/uninstall`)
 removes SkyNet, the shortcut, the launch-at-login value and the speech
@@ -83,23 +89,28 @@ the script uses the app's own `skynet.ico` and says so.
 ### Build the setup
 
 Needs what the MSI needs (Rust with the GNU and MSVC toolchains, WiX 5)
-plus WiX's bootstrapper extension:
+plus WiX's bootstrapper and util extensions:
 
 ```
 dotnet tool install --global wix --version 5.0.2
 wix extension add -g WixToolset.Bal.wixext/5.0.2
+wix extension add -g WixToolset.Util.wixext/5.0.2
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Jobs 3
 ```
 
 `build-setup.ps1` runs `build-msi.ps1 -Speech`, checks with `dumpbin
-/dependents` (when Visual Studio's C++ tools are there) that every DLL the
-programs import comes with Windows or ships beside them, checks the four
+/dependents` (when Visual Studio's C++ tools are there; with `CI` set they
+must be) that every DLL the programs import comes with Windows or ships
+beside them (the Visual C++ runtime must ship, even if this PC has it), checks the four
 model files in your models folder (or `-ModelDir`) against
 `local_speech.rs`, downloading and checking any that are missing, builds
 `SkyNet-SpeechModel.msi`, then both bundles, and writes
 `<target>\dist\SkyNet-Setup.exe`, `SkyNet-Setup-Offline.exe` and
 `SHA256SUMS.txt`, printing sizes and SHA-256s. `-NoAppBuild` reuses the
-last MSI.
+last MSI, `-OnlineOnly` builds `SkyNet-Setup.exe` alone and `-Toolchain`
+names the rustup toolchain. `.github/workflows/release.yml` runs it with the
+last two for each `v*` tag, installs and removes the result on a clean
+runner, and publishes `SkyNet-Setup.exe` and `SHA256SUMS.txt`.
 
 To sign the setups, sign the programs and the MSIs first (see "Code
 signing"), then each bundle's engine and the bundle:
@@ -153,12 +164,13 @@ after staging (no WiX needed); `-Jobs N` limits cargo's parallel jobs.
 
 By default the brain is built with its default features (HTTPS models, no
 on-device speech); with the GNU toolchain both programs import only DLLs
-that come with Windows. `-Speech` builds the brain with on-device speech
-(Parakeet, Whisper: the `onnx` feature, MSVC toolchain, ONNX Runtime
-linked in) and ships what it imports beside it: `DirectML.dll` from ort's
-ONNX Runtime download and the Visual C++ runtime (`msvcp140.dll`,
+that come with Windows. A program built with the MSVC toolchain imports the
+Visual C++ runtime, so the script then ships it beside them (`msvcp140.dll`,
 `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), copied
-app-local from the Visual Studio redistributable folder. The speech models
+app-local from the Visual Studio redistributable folder. `-Speech` builds
+the brain with on-device speech (Parakeet, Whisper: the `onnx` feature, MSVC
+toolchain, ONNX Runtime linked in) and also ships `DirectML.dll` from ort's
+ONNX Runtime download. The speech models
 themselves are downloaded by the brain on first use, not shipped.
 
 `wix build` does not run the Windows Installer checks (ICEs); to run them
@@ -183,9 +195,10 @@ compares only the first three parts, so every release needs a new
 
 Double-click the MSI, or `msiexec /i SkyNet-<version>-x64.msi` (`/qn` for
 no window). Uninstall from Settings > Apps, or
-`msiexec /x SkyNet-<version>-x64.msi`. Quit SkyNet first (tray icon, right
-click, Quit SkyNet); otherwise Windows Installer asks to close it (with `/qn`, the
-files in use may wait for a restart).
+`msiexec /x SkyNet-<version>-x64.msi`. A running SkyNet closes when the
+installer asks it to (`endsession.rs`). A `skynet-brain.exe mcp` that another
+agent started is not part of the app: close that agent first, or the file in
+use may wait for a restart.
 
 Uninstalling removes the program folder, the shortcut and the launch at
 login value (the MSI runs `skynet.exe --remove-login-item` before the files

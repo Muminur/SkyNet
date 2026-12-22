@@ -6,6 +6,7 @@ use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, FocusKind, Mode};
+use crate::safety::StopFlag;
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -47,6 +48,18 @@ pub trait Capture {
     }
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// Background: the target has no window on screen. Show its minimized one
+    /// again behind the person's windows, never activated; true when one was
+    /// shown. Default: nothing to show.
+    fn show_again(&mut self, _target: TargetBinding) -> bool {
+        false
+    }
+    /// Background: the target draws its windows with a browser engine and all
+    /// of them are completely behind others, where such an engine stops
+    /// drawing: the picture stays an old one. Default: not known, so no.
+    fn page_covered(&self, _target: TargetBinding) -> bool {
+        false
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
@@ -109,6 +122,10 @@ pub trait Input {
     /// accessibility backend) just ran: it may have moved the focus, so the
     /// next `focus_kind` waits for the target first, as after a click.
     fn focus_moved(&mut self) {}
+    /// The person's Stop (`Client::set_stop_flag`). A backend whose post can
+    /// take long looks at it as it goes, and once it is raised lets go of
+    /// what it holds and fails with `safety::STOPPED_BY_USER`.
+    fn watch_stop(&mut self, _stop: StopFlag) {}
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.
@@ -129,6 +146,10 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Try again to let go of what the OS would not let the last release put
+    /// up (Windows blocks input while a secure desktop, such as UAC, is up).
+    /// The session calls it on every poll; it does nothing when nothing is stuck.
+    fn retry_release(&mut self) {}
 }
 
 /// `open "name"`: what is on this computer, and opening it. The decisions

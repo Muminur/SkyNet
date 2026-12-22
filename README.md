@@ -58,7 +58,7 @@
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 22.5 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you (or take `SkyNet-Setup-Offline.exe`, about 471 MB, which holds the model).
+- **🦀 Small, native, all Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 23 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model is loaded into memory by the first push to talk that needs it, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -68,12 +68,8 @@
 
 ### Install (Windows 10 or 11, x64)
 
-No installer has been published yet. For now, SkyNet is built from source: see [Build from source](#build-from-source). The steps below are for when a release exists.
-
-1. Choose **one** installer from [Releases](https://github.com/Muminur/SkyNet/releases). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
-   - **`SkyNet-Setup.exe`** downloads the optional Parakeet v3 speech model (about 670 MB).
-   - **`SkyNet-Setup-Offline.exe`** includes the model and works without internet.
-2. Setup is unsigned. In PowerShell, open the installer folder and run `Get-FileHash .\SkyNet-Setup-Offline.exe -Algorithm SHA256` (substitute your chosen filename). Compare the hash with the matching entry in a trusted `SHA256SUMS.txt`. Stop if it differs or you cannot verify the source.
+1. Download **`SkyNet-Setup.exe`** from the [latest release](https://github.com/Muminur/SkyNet/releases/latest). It is the only file you need; during setup it downloads the optional Parakeet v3 speech model (about 670 MB). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
+2. Setup is not signed yet, so Windows SmartScreen may warn. In PowerShell, open the folder you saved it in and run `Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256`. Compare the hash with the line in `SHA256SUMS.txt` from the same release, and stop if it differs.
 3. For a clean reinstall, quit SkyNet from the system tray, then open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10). Select **SkyNet > Uninstall**. Leave **Remove my data too** unchecked to keep settings, history and API keys. Checking it permanently deletes those data.
 4. Double-click the verified `.exe`. Choose **Options** to skip on-device speech if desired, then **Install**. Setup installs for your Windows account without administrator rights or Python.
 5. Click **Launch SkyNet** or open **SkyNet** from Start. Look for its icon in the system tray near the clock. If the model download failed, open **Settings > Voice > Download** in SkyNet.
@@ -95,13 +91,16 @@ No installer has been published yet. For now, SkyNet is built from source: see [
 - Background cannot press shortcuts with Ctrl, Alt, Shift or Win on Windows.
   SkyNet uses the app's menus, buttons and numbered elements instead, and tells
   you when a step needs Drive mode. Plain keys such as Enter, Tab, Backspace,
-  Escape and the arrows work.
+  Escape and the arrows work. Clicks by position do not reach a window's title
+  bar, menu bar or scroll bars, or a window waiting behind its own dialog, and
+  SkyNet says so instead of clicking.
 - Typing into a **password field** always asks first. Before SkyNet types or
   presses a key, it checks where the keys would go: a classic Windows text
   box says for itself whether it is a password field, and any other control
   (a browser, a WPF or Store app) is asked through UI Automation. If the focus
   is in a password field, or SkyNet cannot tell (the window holds a password
-  field and the focused element is unknown, or UI Automation fails or times
+  field and the focused element is unknown, a browser does not show its page
+  to UI Automation yet, or UI Automation fails or times
   out), it counts as a password field and asks you, even with confirmations
   turned off. Waiting out the countdown means no. When SkyNet cannot check the
   field, you approve text you cannot read, and only the hard deny rules have
@@ -159,7 +158,7 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
 
 ### Build from source
 
-Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 and `wix extension add -g WixToolset.Bal.wixext/5.0.2`).
+Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 with `wix extension add -g WixToolset.Bal.wixext/5.0.2` and `wix extension add -g WixToolset.Util.wixext/5.0.2`).
 
 The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`) and a MinGW-w64 GCC, when you do not need on-device speech. Use the same command with `cargo +stable-x86_64-pc-windows-gnu build --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain`. This was verified on Windows 11.
 
@@ -167,7 +166,7 @@ The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`
 git clone https://github.com/Muminur/SkyNet; cd SkyNet
 cargo build --release --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain   # then run clients\target\release\skynet.exe
 powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Speech                      # optional: the MSI with on-device speech
-powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe and SkyNet-Setup-Offline.exe
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe, and SkyNet-Setup-Offline.exe with the model inside (-OnlineOnly leaves it out)
 ```
 
 `skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
@@ -194,7 +193,7 @@ The app starts the brain on a free loopback port inside a Windows Job Object, so
 
 ## 📸 See it on a real PC
 
-Every picture here is a real screenshot of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example the popover's Ready and Planned words, and Groq in the model list). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
+These are real screenshots of the installed MSI on a Windows 10 PC, taken from an earlier build, so a few labels differ from the current app (for example "this computer", now "this PC", and Groq in the model list). Only the confirm pill at the end is drawn by the current app itself, with sample text (`skynet --shots`). What was checked, and how: [`docs/windows-verification.md`](docs/windows-verification.md).
 
 <table>
 <tr>
@@ -247,7 +246,7 @@ Every picture here is a real screenshot of the installed MSI on a Windows 10 PC,
 </p>
 
 <p align="center">
-  <img src="assets/windows/real/confirm-pill.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Click in Notepad, in 3 s, and Cancel and Now buttons." width="576"><br>
+  <img src="assets/windows/confirm-pill-light.png" alt="The confirm pill: a countdown ring at 3, the step in plain words, Press Send in Mail, Cancels in 3 s, and Cancel and Allow buttons." width="460"><br>
   <sub><b>The confirm pill.</b> Risky steps wait for you. Hovering pauses the countdown; Esc is Cancel; no key ever confirms; running out of time means no.</sub>
 </p>
 
@@ -266,8 +265,8 @@ Confirmations and **Esc twice** work the same in every mode.
 
 **What leaves your computer.** This is what SkyNet tells you before anything is shared (word for word from the app):
 
-> - While a request runs, SkyNet shares your screen (or, in Private mode, only the app you pick) and what you type with the model you choose in Settings. Windows draws a yellow border around what is shared.
-> - Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this computer receives them, when it starts.
+> - While a request runs, SkyNet shares your screen (or, in Background, only the app you pick) and what you type with the model you choose in Settings. Windows draws a yellow border around what is shared.
+> - Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this PC receives them, when it starts.
 > - Dry-run is the default: SkyNet plans and shows what it would do, and clicks or types nothing.
 > - Background acts only in the app you pick, without moving your pointer. Guide only points and explains.
 > - Before sending, deleting, paying or entering credentials, SkyNet asks. Waiting out the countdown means no.
@@ -275,7 +274,7 @@ Confirmations and **Esc twice** work the same in every mode.
 
 And the rest:
 
-- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use.
+- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it.
 - **Passwords stay out.** Password field values are never read, and a password field is never acted on by element. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it.
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s.
@@ -387,7 +386,7 @@ Both connect to a brain over the same loopback protocol.
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
 - [x] One per-user MSI: no admin rights, no Python
-- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. Nothing has been checked on a real PC with this build: the final code's real-desktop tests were started nine times on 2026-12-20 and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
+- [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22, but no request has been run with a real model on either. The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
 - [x] Drive mode behind a consent dialog
@@ -400,7 +399,7 @@ Both connect to a brain over the same loopback protocol.
 **Next**
 
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
-- [ ] The installed app as a whole with this build, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
+- [ ] Requests in the installed app with this build and a real model, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed MSI and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
 

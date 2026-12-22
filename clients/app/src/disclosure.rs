@@ -7,10 +7,9 @@ pub const TITLE: &str = "Before SkyNet starts";
 
 /// What leaves this computer, and how to stop it, in plain words.
 pub const POINTS: &[&str] = &[
-    "While a request runs, SkyNet shares your screen (or, in Private mode, only the app you pick) and what you type \
+    "While a request runs, SkyNet shares your screen (or, in Background, only the app you pick) and what you type \
      with the model you choose in Settings. Windows draws a yellow border around what is shared.",
-    "Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this computer receives them, when it \
-     starts.",
+    "Your API keys stay in Windows Credential Manager. Only the SkyNet brain on this PC receives them, when it starts.",
     "Dry-run is the default: SkyNet plans and shows what it would do, and clicks or types nothing.",
     "Background acts only in the app you pick, without moving your pointer. Guide only points and explains.",
     "Before sending, deleting, paying or entering credentials, SkyNet asks. Waiting out the countdown means no.",

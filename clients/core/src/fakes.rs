@@ -12,6 +12,9 @@ use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, FocusKind, Mode};
 
+/// What a fake was asked, in order, readable while the client holds the fake.
+pub type Shared<T> = Rc<RefCell<Vec<T>>>;
+
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
 pub const FIXTURE_SIZE: [u32; 2] = [1280, 800];
@@ -119,11 +122,17 @@ pub struct FakeInput {
     /// The backend says it can tell the focus kind (`Input::tells_focus_kind`).
     pub tells_focus_kind: Rc<RefCell<bool>>,
     /// Every `Input::focus_kind` question, with its mode and target.
-    pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
+    pub focus_asked: Shared<(Mode, Option<TargetBinding>)>,
     /// How often it was told an element action may have moved the focus (Input::focus_moved).
     pub focus_moved: Rc<RefCell<u32>>,
+    /// How often the session asked to let go again (Input::retry_release).
+    pub release_retries: Rc<RefCell<u32>>,
+    /// The next this many tries to let go are blocked, as Windows does while
+    /// a secure desktop is up: what is held stays held.
+    pub release_blocked: Rc<RefCell<u32>>,
     confirmed: bool,
     typed: Option<usize>,
+    stuck: bool,
 }
 
 impl Default for FakeInput {
@@ -138,8 +147,11 @@ impl Default for FakeInput {
             tells_focus_kind: Rc::default(),
             focus_asked: Rc::default(),
             focus_moved: Rc::default(),
+            release_retries: Rc::default(),
+            release_blocked: Rc::default(),
             confirmed: false,
             typed: None,
+            stuck: false,
         }
     }
 }
@@ -251,11 +263,22 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn retry_release(&mut self) {
+        *self.release_retries.borrow_mut() += 1;
+        if self.stuck {
+            let _ = self.release_all();
+        }
+    }
 }
 
 impl FakeInput {
     fn release_with(&mut self, ups: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
         let names = self.held.borrow().names();
+        self.stuck = !names.is_empty() && *self.release_blocked.borrow() > 0;
+        if self.stuck {
+            *self.release_blocked.borrow_mut() -= 1;
+            return Err("input: blocked (fake)".into());
+        }
         let mode = self.posted.borrow().last().map(|(m, _)| *m).unwrap_or(Mode::Drive);
         self.posted.borrow_mut().extend(ups.into_iter().map(|e| (mode, e)));
         self.held.borrow_mut().clear();
@@ -278,7 +301,7 @@ impl ProcessProbe for FakeProbe {
 /// A clipboard that keeps every picture put on it (PNG, bitmap).
 #[derive(Clone, Default)]
 pub struct FakeClipboard {
-    pub pictures: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>,
+    pub pictures: Shared<(Vec<u8>, Vec<u8>)>,
     pub fail: Rc<RefCell<Option<String>>>,
 }
 
@@ -393,8 +416,10 @@ pub struct FakeHandles {
     pub focus_after_tab: Rc<RefCell<Option<FocusKind>>>,
     /// The fake input offers `focus.kind` (`FakeInput::tells_focus_kind`).
     pub tells_focus_kind: Rc<RefCell<bool>>,
-    pub focus_asked: Rc<RefCell<Vec<(Mode, Option<TargetBinding>)>>>,
+    pub focus_asked: Shared<(Mode, Option<TargetBinding>)>,
     pub focus_moved: Rc<RefCell<u32>>,
+    pub release_retries: Rc<RefCell<u32>>,
+    pub release_blocked: Rc<RefCell<u32>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub launcher: Rc<RefCell<LauncherState>>,
 }
@@ -430,6 +455,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tells_focus_kind: input.tells_focus_kind.clone(),
         focus_asked: input.focus_asked.clone(),
         focus_moved: input.focus_moved.clone(),
+        release_retries: input.release_retries.clone(),
+        release_blocked: input.release_blocked.clone(),
         alive: probe.alive.clone(),
         launcher: launcher.state.clone(),
     };

@@ -30,7 +30,11 @@ impl Journal {
     /// History from `history_path` (None: kept in memory only, for tests and
     /// `--shots`), memory from its store.
     pub fn new(history_path: Option<PathBuf>, memory: MemoryStore, memory_on: bool) -> Journal {
-        let history = history_path.as_deref().map(History::load).unwrap_or_default();
+        let mut history = history_path.as_deref().map(History::load).unwrap_or_default();
+        // What the last run left unfinished ended by its last save.
+        let saved = history_path.as_deref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        let saved_ms = saved.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+        history.stop_unfinished(saved_ms.unwrap_or_else(crate::history::now_ms));
         Journal {
             history,
             memory,
@@ -112,8 +116,10 @@ impl Journal {
                 }
             }
             Event::Secret(s) => return self.forget_secret(s.text()),
+            // An empty list: a new session starts.
+            Event::Tasks(rows) if rows.is_empty() => self.session_over(now_ms),
             Event::Tasks(rows) => self.set_busy(rows.iter().any(|r| r.state == "active")),
-            Event::Connected { .. } | Event::Disconnected(_) | Event::TargetMissing { .. } => self.set_busy(false),
+            Event::Connected { .. } | Event::Disconnected(_) | Event::TargetMissing { .. } => self.session_over(now_ms),
             _ => {}
         }
         None
@@ -139,6 +145,14 @@ impl Journal {
             Err(e) => self.problem = Some(e),
         }
         None
+    }
+
+    /// The session is gone, and what it was running with it.
+    fn session_over(&mut self, now_ms: u64) {
+        self.set_busy(false);
+        if self.history.stop_unfinished(now_ms) {
+            self.save_history();
+        }
     }
 
     fn set_busy(&mut self, busy: bool) {
@@ -196,7 +210,10 @@ mod tests {
         assert_eq!(j.history.tasks[0].steps.len(), 1);
         // Both are on disk.
         let again = Journal::new(Some(dir.join("history.json")), MemoryStore::open(&dir.join("memory.json")), true);
-        assert_eq!(again.history, j.history);
+        // (Task 1 was running when this "app" quit: it is stopped now.)
+        assert_eq!(again.history.tasks[0], j.history.tasks[0]);
+        assert_eq!(again.history.tasks[1].state, "stopped");
+        assert!(again.history.tasks[1].ended_ms.is_some());
         assert_eq!(again.memory.contents.tasks.len(), 1);
         assert!(j.problem.is_none());
         let _ = std::fs::remove_dir_all(dir);
@@ -232,6 +249,21 @@ mod tests {
         let before = j.serial;
         j.on_event(&Event::Clock { session: "s_1".into(), cmd_id: "nope".into(), ms: 1.0 }, 3);
         assert_eq!(j.serial, before, "an unknown command changes nothing");
+    }
+
+    #[test]
+    fn a_replaced_session_leaves_no_task_working() {
+        let gone = Event::TargetMissing { app: "notepad".into(), why: "closed".into() };
+        let ends = [Event::Tasks(vec![]), Event::Connected { brain: "b".into() }, Event::Disconnected("lost".into()), gone];
+        for end in ends {
+            let mut j = Journal::new(None, MemoryStore::open(&temp("replaced").join("memory.json")), false);
+            j.task(&up("1", "active", "save it", Some("user")), 100);
+            let before = j.serial;
+            j.on_event(&end, 900);
+            let t = &j.history.tasks[0];
+            assert_eq!((t.state.as_str(), t.ended_ms), ("stopped", Some(900)), "{end:?}");
+            assert!(j.serial > before, "an open window redraws");
+        }
     }
 
     #[test]

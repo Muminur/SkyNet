@@ -3,25 +3,28 @@
 The tray app. A click on the SkyNet icon opens the popover: ask field, mode
 switch (Dry-run, Background, Guide, Drive), task list and Stop. Settings
 holds the model, the safety checker, API keys, voice, the confirmation
-countdown, Drive mode's consent, Private mode's monitor, launch at login
+countdown, Drive mode's consent, Background's monitor, launch at login
 and the theme.
 
 | Part | File | What it does |
 |---|---|---|
-| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change, logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
-| Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment |
-| Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json` |
+| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change and, once the disclosure is accepted, when it stopped by itself (after a wait that grows), logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
+| Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment. The same variables set on the PC itself are not passed on: the app's brain uses only the keys saved in the app |
+| Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json`. One that cannot be understood is kept as `settings.broken.json`, a box says so, and SkyNet starts with the defaults: the disclosure and every consent are asked again |
+| One SkyNet | `instance.rs` | A second start shows the first one's popover and ends, or says so when that one does not answer; one started while the old one quits (an update) waits for it |
+| Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
+| Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat) |
-| Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Private mode |
-| Confirm pill | `pill.rs` | Countdown with Cancel and Now; running out of time means no, hovering pauses |
+| Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
+| Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
 | Drive consent | `drive.rs` | Asked before Drive is first used; stored versioned in Settings, revocable there |
 | Onboarding | `onboarding.rs`, `accounts.rs` | First-run steps: what is sent, model and key (agents signed in on this PC, the Demo), voice, launch at login, a dry run |
 | Agent CLI check | `cli_trust.rs` | Decides which command-line tool a "signed in on this PC" card may start: only a native `.exe` that no one but this user, SYSTEM, Administrators or TrustedInstaller can change |
-| Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Launch at login | `login.rs` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; Settings shows what Windows does, a turning off in Task Manager > Startup apps included |
 | UI | `ui.rs`, `main.rs`, `icon.rs` | The Slint windows, the tray icon, placement and theme |
-| Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned; the Use and Cancel buttons under Live's question |
+| Popover text | `popover.rs` | What the popover's header and task list say, decided apart from the window: Ready, or Listening while the keys are down or Live is on and SkyNet is idle; a finished Dry-run task is Planned, with what it would do listed under the newest one; the Use and Cancel buttons under Live's question |
 
 | Light | Dark |
 |---|---|
@@ -41,11 +44,25 @@ saved in settings.json (`"theme"`) and every window, title bars included,
 changes at once. Every colour is a token of `ui.rs`' `Theme`, and all text
 meets WCAG AA contrast in both themes. Each control can be reached with Tab
 (a ring shows the focus) and used with Space or Enter, arrows move segmented
-controls and pickers, Enter is a dialog's default button and Esc closes it
+controls and the highlight in an open picker's list (Enter picks, Esc closes
+the list), Enter is a dialog's default button and Esc closes it
 (the confirm pill: Esc is Cancel, and no key ever confirms). Windows fit a
 768 px high screen at 150 %: they open no taller than the work area and
 scroll inside. `skynet --shots DIR` renders every window in both themes as
 opaque PNGs (how the pictures above were made); nothing is started or sent.
+
+**Changes while a task runs.** A session starts again only when something
+it uses changed (the theme, for one, changes nothing in it), and never ends
+a running task without a word (`changes.rs`). A changed model, a new key, a
+more powerful mode or another Background app waits until the task ends, and
+the popover says so; until then a new request, push to talk or Live is not
+sent. Stop ends the task, and the change applies then, even if the brain
+does not answer. What takes something away from SkyNet applies at once and
+ends the task, and the popover says that too: a less powerful mode (Drive,
+Background, Guide, Dry-run, in that order), Background without an app,
+confirmations turned on, a key in use removed, and Live's permission taken
+back while Live is on. Until the disclosure is accepted, any of these opens
+setup and connects nothing.
 
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
 `ui.rs` draws) in five steps: Welcome to SkyNet (Get started); What is sent,
@@ -58,7 +75,8 @@ I sign in to Windows, Try it, and Done, which opens the popover). Back goes
 to the step before; Esc or the close box asks "Leave setup?" (Keep going or
 Leave), and leaving before agreeing quits with nothing shared. Finishing
 stores `onboarding` (a version) in settings, so a later onboarding with new
-steps runs again; Settings > Run setup again starts it over. `skynet --shots
+steps runs again; Settings > Privacy > Run setup again starts it
+over, and changes only what you pick in it. `skynet --shots
 DIR` includes each step.
 
 The model step shows agents already **signed in on this PC** first
@@ -99,20 +117,22 @@ setup's model and voice steps) a key row sits right under the picker when
 that provider needs a key, and only then (`providers.rs`; a test walks every
 option of every picker, and a brain test checks the table against the env
 names the brain reads). With no key saved: a masked field with Show, Paste,
-**Test key** and Save. Test key is one GET of the provider's models list
+**Save key** and **Test key**; Save settings, and setup's Continue, save a
+pasted key too. Test key is one GET of the provider's models list
 over WinHTTP (8 s timeout, the key in its header only); the row shows the
 answer in plain words and app.log gets the provider and "accepted" or "not
-accepted", never the key. Test key and Save both check the key's shape first
+accepted", never the key. Test key and Save key both check the key's shape first
 (Gemini keys start with `AIza` or the newer `AQ.`, with at least 16 more
 characters; another provider's key on the wrong row is refused, except that
 the OpenAI-compatible server's row also takes an OpenAI project key,
-`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save
+`sk-proj-`, for a gateway that passes requests on to OpenAI), and Save key
 stores the key in Credential Manager. Once saved, the field goes away: the
 provider, a masked preview (a known prefix, dots and the last four
 characters, such as `gsk_••••••••3XHH` or `AQ.••••••••WXYZ`; only dots under
-12 characters), Saved ✓ (Tested ✓ after a test that worked), Replace, and
+12 characters), a tick and Saved (Tested after a test of that very key that
+worked), Replace, and
 Remove, which asks once more inline. A saved or removed key restarts the
-brain. In Settings > Models, while the Demo is both the saved and the shown
+brain (after a running task, unless the removed key is in use). In Settings > Models, while the Demo is both the saved and the shown
 planner, saving a provider's key also picks that provider's model ("Saved.
 ... is now the planner."); a key saved on the Voice pane changes no planner.
 Settings > Models also lists every
@@ -129,7 +149,7 @@ explains that instead and sends nothing.
 
 **Monitors.** On the whole screen SkyNet shares the monitor the pointer is
 on when a request starts (as the Mac app does), and stays on it until the
-next request. In Private mode, Settings > Private mode · Monitor lists
+next request. In Background, Settings > Safety > Background · Monitor lists
 "Follow the app" and every monitor by name, resolution and scale (for
 example `DELL P2419H · 1920 × 1080 · 100 %`). Follow the app shares the
 monitor showing most of the app's top window and moves with it, frame by
@@ -180,7 +200,8 @@ it exposes to UI Automation (see `../windows/README.md`).
 the model's boxes, circles, arrows, step badges, labels, cards, pen and
 highlighter ink and answer cards are drawn on a click-through layer over
 every monitor (Direct2D), never as input; one Esc clears them (`draw.event`).
-The companion (the SkyNet drop with its state) rides beside the pointer and
+The companion (the SkyNet logo with its state in words, "SkyNet" when it
+is ready) rides beside the pointer and
 flies to where a command acts. `skynet --overlay-demo` shows it for five
 seconds.
 
@@ -193,18 +214,24 @@ while Live is on and SkyNet is idle; otherwise it shows the current status
 sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
 held, or while Live is on; Settings > Voice picks it, and one that is
-unplugged falls back to the Windows default. With speech to text off
-(Settings > Voice empty, or None in setup) Ctrl+Space does not open the
-microphone: the popover says so and points to Settings > Voice
+unplugged falls back to the Windows default. **Test microphone** under the
+picker opens it for a few seconds and shows the level; nothing is sent. It does
+not start while push to talk or Live listens, and ends when one of them does
+or Settings closes (`voice::MicTest`). With speech to text off
+(No voice in Settings > Voice or in setup) Ctrl+Space does not open the
+microphone, and the popover says so and points to Settings > Voice
 (`voice::talk_blocked`). Speak replies (off by
 default) reads answers aloud with the voice Windows has (SAPI): no key,
-nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once.
+nothing leaves the PC. Ctrl+Space, Stop and Esc silence it at once. When the
+lock screen or a UAC prompt takes the keyboard while the keys are down, or
+after two minutes, the recording is dropped and nothing of it is sent
+(`hotkey::Hold`).
 
 | Part | File | What it does |
 |---|---|---|
 | Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass |
 | Voice | `voice.rs` | The tap gate, the microphone stream into the session, the microphone picker, what is spoken and when it stops |
-| Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter) and SAPI |
+| Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter; open only while there is something to play, on the default device of that moment) and SAPI |
 
 **Live.** The Live switch in the popover starts a spoken conversation:
 the microphone streams to the Live model (Settings > Voice > Live model:
@@ -232,8 +259,12 @@ stops its voice at once (the brain's `live.activity` with `interrupted`).
 Live ends with the switch, Stop, Esc twice, Quit, a brain restart (new
 settings) or a lost connection, and the microphone closes with it; a
 refusal (no key, a company not agreed to or not allowed) shows why and
-turns the switch back off. Push to talk waits while Live is on, and turning
-Live on ends a push to talk.
+turns the switch back off. Live also ends when the PC is locked or goes to
+sleep (`../windows/src/win/lockwatch.rs`) and after ten minutes in which
+nobody talked to it and nothing ran (the brain's `SKYNET_LIVE_IDLE_S`). A
+microphone that goes away is replaced by the Windows default (`voice::Steady`);
+with none left Live ends, and the popover says so. Push to talk waits while
+Live is on, and turning Live on ends a push to talk.
 
 *Asking first.* Live sends the microphone and the screen to a company
 (Google for Gemini Live, OpenAI for OpenAI Realtime), so the first time for
@@ -290,6 +321,8 @@ The real microphone is checked by an ignored test:
   words, the line, ok or not). Kept only on this PC in
   `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
   this session's unfinished ones, at most 300 actions each (`history.rs`).
+  A task whose session ended under it (a new session, a lost brain, SkyNet
+  closed) is *Stopped*.
   A Dry-run task that ran to its end is *Planned*, not Done, and its
   actions read as plans ("Would click", "Would type"), because nothing was
   clicked or typed; lines that type or press keys are masked as described
@@ -309,11 +342,13 @@ The real microphone is checked by an ignored test:
   the preferences you state ("remember that I use Teams") in
   `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a
   password is dropped. Each session gets a short summary with `memory.set`;
-  turning Memory off or clearing it (Settings > Memory and app notes, asks
-  first) sends an empty one. Tasks the model added are never remembered
+  turning Memory off or clearing it (Settings > Privacy > Memory and app
+  notes, asks first) sends an empty one. Tasks the model added are never remembered
   (`memory.rs`, `journal.rs`).
 - *Notes for one app*: pick a running app (named as Windows shows it, with
-  its executable when that differs), then add, edit or remove its notes.
+  its executable when that differs), then add, edit or remove its notes,
+  one at a time or all of them. When a change fails halfway, the notes are
+  put back as they were.
   The brain stores them (`app-notes.json`) and sends them only while
   SkyNet works in that app; the app runs `skynet-brain notes --json` for
   every change and never edits the file itself. Notes are keyed by the
@@ -321,28 +356,36 @@ The real microphone is checked by an ignored test:
   (`notes.rs`; the app list is `skynet-windows`' `apps.rs` and
   `win/desktop.rs`).
 
-**Updates.** Settings > Updates shows this version, when updates were last
+**Updates.** Settings > General > Updates shows this version, when updates were last
 checked and what was found, with "Check now", "Install and restart" and a
 daily check toggle (off by default). Same scheme as the Mac app and
 `src/skynet/update.py`: the GitHub releases of `Muminur/SkyNet` (drafts
 never, pre-releases only with `"update_prereleases": true` in
 settings.json), a newer `vX.Y.Z` release whose `skynet-update.json` is
 signed with Ed25519 by a key in `src/skynet/update_keys.json`, and its
-`windows-x64` MSI. Every request and redirect is HTTPS to a GitHub host
+`windows-x64` file, `SkyNet-Setup.exe`. A newer release without a signed
+manifest is named with its link, never offered. Every request and redirect is HTTPS to a GitHub host
 (WinHTTP, Windows' certificates and proxy), with only `Accept` and
 `User-Agent: SkyNet-update-check`. Nothing installs on its own: "Install
-and restart" downloads the MSI into `%LOCALAPPDATA%\SkyNet\Updates`, keeps
-it only if its size and SHA-256 match the signed manifest, checks the hash
-again, runs `msiexec /i <msi> /passive` (per user, no elevation) and quits
-SkyNet and its brain so the MSI can replace the files. Never while a task
-runs. The MSI does not start SkyNet again: open it from the Start menu
-once the installer's progress window closes (or at the next sign-in with
+and restart" downloads the setup into a new folder of its own in
+`%LOCALAPPDATA%\SkyNet\Updates`, keeps it only if its size and SHA-256 match
+the signed manifest, checks the hash again while no other program can change
+the file, runs `SkyNet-Setup.exe /passive /norestart InstallSpeechModel=1` (`0`
+when the setup's speech model is not installed; per user, no elevation) and
+quits SkyNet and its brain so the setup can replace the files. Never while a
+task runs. The setup does not start SkyNet again: open it from the Start menu
+once its progress window closes (or at the next sign-in with
 launch at login on). Older downloads are removed at the next start.
 `update.rs` decides everything (tested with a fake GitHub, offline);
-`update_win.rs` is WinHTTP, CNG SHA-256, msiexec and the card. Signatures
+`update_win.rs` is WinHTTP, CNG SHA-256, starting the setup and the card. Signatures
 are verified with Ed25519 (`ed25519-dalek`). `update_keys.json` has no
 public key yet, so until one ships the card says this build cannot verify
 updates and no update is offered.
+
+**Closing for an installer.** When the setup (through Windows' Restart
+Manager), a sign-out or a shutdown asks SkyNet to close, it does what Quit
+does, brain included (`endsession.rs`), so an upgrade over a running SkyNet
+can replace its files.
 
 ## Install
 
@@ -354,11 +397,12 @@ MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
 the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
-`SkyNet-Setup.exe` (about 22.5 MB) chains that MSI with the optional
+`SkyNet-Setup.exe` (about 23 MB) chains that MSI with the optional
 Parakeet v3 speech model (about 670 MB, downloaded and checked file by
-file), and `SkyNet-Setup-Offline.exe` (about 471 MB) carries the model
-inside (`packaging/windows/bundle.wxs`). Neither the setup programs nor
-the MSI are code-signed yet, so Windows SmartScreen may warn the first time;
+file); it is the one file a release has. `build-setup.ps1` can also build
+`SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
+(`packaging/windows/bundle.wxs`). Neither the setup programs nor the MSI are
+code-signed yet, so Windows SmartScreen may warn the first time;
 compare each file's SHA-256 with `SHA256SUMS.txt` from the same release.
 
 Build it with WiX v4 or later (the MSI is not signed yet):
@@ -419,10 +463,12 @@ Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
 
-No check on a real Windows PC has been made with this build: every real-PC
-result is from an earlier build (the installed app, on Windows 10) or from
-the repo's own test window on an earlier stage of the code (Windows 11). Not
-run on a real PC with this build: the installed app as a whole, the password
+On a real PC the 0.2.0 setup was only installed, started and looked through
+(Windows 11, by 2026-12-21; a newer build was installed on 2026-12-22 and its
+tray app not used). Every other real-PC result is from an earlier build (the
+installed app, on Windows 10) or from the repo's own test window on an
+earlier stage of the code (Windows 11). Not run on a real PC with this
+build: a request with a real model, the password
 question in the app's own pill (the tests answer it themselves), the Demo's
 refusal outside Dry-run and the offline try-out's Dry-run-only start (unit
 tests, and tests with a real brain for the refusal), Live against a real
