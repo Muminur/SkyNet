@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,7 +25,8 @@ pub enum Incoming {
 pub trait Transport {
     fn send_text(&mut self, text: String) -> Result<(), String>;
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String>;
-    /// None when nothing arrived within `timeout`, or when it was woken.
+    /// None when nothing arrived within `timeout`, or when it was woken: then
+    /// no message had reached this end when it looked last.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String>;
     /// What ends a `recv` early, for a transport that can be woken.
     fn waker(&self) -> Option<Waker> {
@@ -67,6 +69,13 @@ impl Inbox {
     fn change(&self, f: impl FnOnce(&mut Queue)) {
         f(&mut self.lock());
         self.changed.notify_all();
+    }
+
+    /// The first end is the one that counts.
+    fn end(&self, end: Result<(), String>) {
+        self.change(|q| {
+            q.end.get_or_insert(end);
+        });
     }
 
     fn recv(&self, timeout: Duration) -> Result<Option<Incoming>, String> {
@@ -113,20 +122,45 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
 /// Stop, Esc twice and Quit with it.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often the reader looks whether its client was dropped: on Windows
-/// `shutdown` does not end a read that waits. Messages never wait for this.
+/// How often a reader that waits looks whether its client was dropped: on
+/// Windows `shutdown` does not end a read that waits. Messages never wait for
+/// this.
 const DROPPED_CHECK: Duration = Duration::from_secs(1);
 
 /// A thread waits for the socket and fills the inbox, so `recv` can be woken.
 /// It holds the lock only to take what has arrived, never while it waits.
-/// It ends with the connection, or within `DROPPED_CHECK` of the drop.
+/// `recv` takes it itself before it says that there is nothing.
+/// It ends with the connection, or within about `DROPPED_CHECK` of the drop,
+/// and the connection with it, whether `shutdown` worked or not.
 pub struct WsTransport {
     ws: Arc<Mutex<WebSocket<TcpStream>>>,
-    socket: TcpStream,
+    dropped: Arc<AtomicBool>,
     inbox: Arc<Inbox>,
     /// A write ran out of time: part of a message may have gone out, so the
     /// brain can read nothing after it. The connection is lost, and why.
     lost: Option<String>,
+    /// `shutdown` does nothing, as when Windows refuses it.
+    #[cfg(test)]
+    no_shutdown: bool,
+    #[cfg(test)]
+    gate: Arc<Gate>,
+}
+
+/// Holds the reader up just before it waits for the socket, while a test has `shut`.
+#[cfg(test)]
+#[derive(Default)]
+struct Gate {
+    shut: Mutex<()>,
+    reader_is_here: AtomicBool,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn pass(&self) {
+        self.reader_is_here.store(true, Ordering::Release);
+        let _open = self.shut.lock().unwrap_or_else(|e| e.into_inner());
+        self.reader_is_here.store(false, Ordering::Release);
+    }
 }
 
 impl WsTransport {
@@ -140,17 +174,26 @@ impl WsTransport {
         // From here on only the reader waits for the socket.
         let socket = ws.get_ref().try_clone().map_err(|e| e.to_string())?;
         socket.set_read_timeout(Some(DROPPED_CHECK)).map_err(|e| e.to_string())?;
-        let peek = socket.try_clone().map_err(|e| e.to_string())?;
         let (ws, inbox) = (Arc::new(Mutex::new(ws)), Arc::new(Inbox::default()));
-        let (w, i) = (ws.clone(), inbox.clone());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (w, i, d) = (ws.clone(), inbox.clone(), dropped.clone());
+        #[cfg(test)]
+        let gate = Arc::new(Gate::default());
+        #[cfg(test)]
+        let g = gate.clone();
         std::thread::Builder::new()
             .name("skynet-ws-read".into())
             .spawn(move || {
-                let end = read_all(&w, &peek, &i);
-                i.change(|q| q.end = Some(end));
+                let before_wait = || {
+                    #[cfg(test)]
+                    g.pass();
+                };
+                if let Err(why) = read_all(&w, &socket, &i, &d, before_wait) {
+                    i.end(Err(why));
+                }
             })
             .map_err(|e| e.to_string())?;
-        Ok(WsTransport { ws, socket, inbox, lost: None })
+        Ok(WsTransport { ws, dropped, inbox, lost: None, #[cfg(test)] no_shutdown: false, #[cfg(test)] gate })
     }
 
     fn write(&mut self, m: Message) -> Result<(), String> {
@@ -171,8 +214,15 @@ impl WsTransport {
 
 impl Drop for WsTransport {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+        #[cfg(test)]
+        if self.no_shutdown {
+            return;
+        }
         // The brain sees the end at once, though the reader still has the socket.
-        let _ = self.socket.shutdown(Shutdown::Both);
+        // On the socket that connected: Windows can refuse it on a duplicate
+        // (10057, not connected) while the connection is up.
+        let _ = lock(&self.ws).get_ref().shutdown(Shutdown::Both);
     }
 }
 
@@ -180,30 +230,64 @@ fn lock(ws: &Mutex<WebSocket<TcpStream>>) -> MutexGuard<'_, WebSocket<TcpStream>
     ws.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Every message into the inbox until the connection ends: closed, or why not.
-fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox) -> Result<(), String> {
-    loop {
-        // All that is there first: one read of the socket may hold several messages.
-        let message = match read_now(ws) {
+/// The next message that has arrived whole, or the end of the connection, into
+/// the inbox, without waiting for one: false when there is none. The reader
+/// and `recv` both do this, so the lock is held until it is in the inbox:
+/// the messages keep their order.
+fn take(ws: &Mutex<WebSocket<TcpStream>>, inbox: &Inbox) -> bool {
+    let mut ws = lock(ws);
+    if inbox.lock().end.is_some() {
+        return false;
+    }
+    let end = loop {
+        let message = match read_now(&mut ws) {
             Ok(Some(Message::Text(t))) => Incoming::Text(t.as_str().to_string()),
             Ok(Some(Message::Binary(b))) => Incoming::Binary(b.to_vec()),
-            Ok(Some(Message::Close(_))) => return Ok(()),
+            Ok(Some(Message::Close(_))) => break Ok(()),
             Ok(Some(_)) => continue, // ping/pong: tungstenite answers on the next read
-            Ok(None) => match socket.peek(&mut [0]) {
-                Err(e) if !timed_out(&e) && e.kind() != ErrorKind::Interrupted => return Err(e.to_string()),
-                _ => continue, // something came, the end of the stream, or `DROPPED_CHECK`
-            },
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => return Ok(()),
-            Err(e) => return Err(e.to_string()),
+            Ok(None) => return false,
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break Ok(()),
+            Err(e) => break Err(e.to_string()),
         };
         inbox.change(|q| q.messages.push_back(message));
+        return true;
+    };
+    inbox.end(end);
+    true
+}
+
+/// Every message into the inbox until the client is dropped or the connection
+/// ends. An error: why the wait for the socket failed.
+fn read_all(
+    ws: &Mutex<WebSocket<TcpStream>>,
+    socket: &TcpStream,
+    inbox: &Inbox,
+    dropped: &AtomicBool,
+    before_wait: impl Fn(),
+) -> Result<(), String> {
+    while !dropped.load(Ordering::Acquire) {
+        // All that is there first: one read of the socket may hold several messages.
+        if take(ws, inbox) {
+            continue;
+        }
+        if inbox.lock().end.is_some() {
+            break;
+        }
+        before_wait();
+        // Until something comes, the end of the stream, or `DROPPED_CHECK`.
+        if let Err(e) = socket.peek(&mut [0])
+            && !timed_out(&e)
+            && e.kind() != ErrorKind::Interrupted
+        {
+            return Err(e.to_string());
+        }
     }
+    Ok(())
 }
 
 /// The next message that has arrived whole, without waiting for one. Writes
-/// wait again afterwards (up to `WRITE_TIMEOUT`): they need the same lock.
-fn read_now(ws: &Mutex<WebSocket<TcpStream>>) -> Result<Option<Message>, tungstenite::Error> {
-    let mut ws = lock(ws);
+/// wait again afterwards (up to `WRITE_TIMEOUT`): they need the lock held here.
+fn read_now(ws: &mut WebSocket<TcpStream>) -> Result<Option<Message>, tungstenite::Error> {
     ws.get_ref().set_nonblocking(true)?;
     let read = ws.read();
     ws.get_ref().set_nonblocking(false)?;
@@ -232,7 +316,16 @@ impl Transport for WsTransport {
         if let Some(why) = &self.lost {
             return Err(why.clone());
         }
-        self.inbox.recv(timeout)
+        if let Some(m) = self.inbox.recv(timeout)? {
+            return Ok(Some(m));
+        }
+        // The reader may not have run yet since a message came. The caller acts
+        // on None (a held-back command runs), and that message may be a stop.
+        // All of it: one read of the socket can bring in several messages, and
+        // the reader, waiting for the socket, would not know of the rest. This
+        // ends when nothing more has arrived: `take` never waits for data.
+        while take(&self.ws, &self.inbox) {}
+        self.inbox.recv(Duration::ZERO)
     }
     fn waker(&self) -> Option<Waker> {
         Some(Waker(self.inbox.clone()))
@@ -393,6 +486,16 @@ mod timeout_tests {
         assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Closed)), "and it stays closed");
     }
 
+    /// Windows can refuse a `shutdown` of a connection that is up.
+    #[test]
+    fn a_dropped_client_ends_the_connection_even_when_shutdown_fails() {
+        let (mut ws, mut brain) = connected();
+        ws.no_shutdown = true;
+        drop(ws);
+        brain.get_ref().set_read_timeout(Some(SOON)).unwrap();
+        assert!(!matches!(brain.read(), Err(tungstenite::Error::Io(e)) if timed_out(&e)), "the brain sees it go");
+    }
+
     #[test]
     fn a_dropped_client_ends_the_connection_and_its_reader() {
         let (ws, mut brain) = connected();
@@ -407,6 +510,57 @@ mod timeout_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(brain);
+    }
+
+    /// What has reached this PC is received, also when the reader's thread has
+    /// not run since: here it has ended.
+    #[test]
+    fn what_has_arrived_is_received_without_the_reader() {
+        let (mut ws, mut brain) = connected();
+        ws.dropped.store(true, Ordering::Release);
+        let begun = std::time::Instant::now();
+        while Arc::strong_count(&ws.ws) > 1 {
+            assert!(begun.elapsed() < SOON, "the reader goes on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        brain.send(Message::Ping(vec![1].into())).unwrap();
+        brain.send(Message::text("one")).unwrap();
+        brain.send(Message::text("two")).unwrap();
+        brain.close(None).unwrap();
+        let begun = std::time::Instant::now();
+        let mut got = vec![];
+        while got.len() < 4 {
+            assert!(begun.elapsed() < SOON, "only {got:?}");
+            got.extend(ws.recv(Duration::from_millis(1)).unwrap());
+        }
+        let text = |t: &str| Incoming::Text(t.into());
+        assert_eq!(got, [text("one"), text("two"), Incoming::Closed, Incoming::Closed]);
+    }
+
+    /// One read of the socket can bring in two messages. When `recv` does it
+    /// just before the reader waits, the reader waits on an empty socket: the
+    /// second message must not be left for it.
+    #[test]
+    fn a_message_that_came_with_another_does_not_wait_for_the_reader() {
+        let (mut ws, mut brain) = connected();
+        let gate = ws.gate.clone();
+        let _shut = gate.shut.lock().unwrap();
+        // The reader comes to the gate: it is there already, or this wakes it.
+        brain.send(Message::text("zero")).unwrap();
+        let begun = std::time::Instant::now();
+        while !gate.reader_is_here.load(Ordering::Acquire) {
+            assert!(begun.elapsed() < SOON, "the reader never waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ws.recv(Duration::from_millis(50)), Ok(Some(Incoming::Text("zero".into()))));
+        brain.write(Message::text("one")).unwrap();
+        brain.write(Message::text("two")).unwrap();
+        brain.flush().unwrap();
+        let one = (0..100).find_map(|_| ws.recv(Duration::from_millis(50)).unwrap());
+        assert_eq!(one, Some(Incoming::Text("one".into())));
+        let begun = std::time::Instant::now();
+        assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Text("two".into()))));
+        assert!(begun.elapsed() < SOON, "it came after {:?}", begun.elapsed());
     }
 
     #[test]

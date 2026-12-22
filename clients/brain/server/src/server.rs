@@ -5,6 +5,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -21,8 +22,9 @@ use crate::session::{DRY_RUN_ONLY, EventError, Hub, Out, Session};
 /// The biggest frame a client may send (a JPEG screenshot), as in Python.
 pub const MAX_MESSAGE: usize = 8 << 20;
 
-/// How long one write may wait for a client that does not read, before the
-/// connection counts as lost. Long: a client may be asking its user something.
+/// How long one write to the socket may wait for a client that does not read,
+/// before the connection counts as lost. A message can take several writes,
+/// each with this limit. Long: a client may be asking its user something.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a waiting connection looks whether the sender gave its client up:
@@ -192,16 +194,20 @@ fn connection_with(stream: TcpStream, cfg: Config, hub: Arc<Hub>, write_timeout:
     // On Windows each of the two handles has timeouts of its own: `socket` waits, `ws` writes.
     let _ = socket.set_read_timeout(Some(GONE_CHECK));
     let _ = ws.get_ref().set_write_timeout(Some(write_timeout));
-    let ws = Mutex::new(ws);
+    let (ws, gone) = (Mutex::new(ws), AtomicBool::new(false));
     std::thread::scope(|threads| {
         let sender = std::thread::Builder::new().name("skynet-send".into()).spawn_scoped(threads, || {
             // Nothing can be sent any more: `pump` stops waiting for the client.
-            let _gone = AtEnd(|| drop(socket.shutdown(Shutdown::Both)));
+            // The flag is enough, should Windows refuse the shutdown; that tells the client at once.
+            let _gone = AtEnd(|| {
+                gone.store(true, Ordering::Release);
+                let _ = lock(&ws).get_ref().shutdown(Shutdown::Both);
+            });
             send_all(&ws, rx);
         });
         let _end = AtEnd(|| drop(tx.send(Out::End))); // after what is queued by then
         match sender {
-            Ok(_) => pump(&ws, &socket, &session),
+            Ok(_) => pump(&ws, &socket, &session, &gone),
             Err(e) => eprintln!("skynet-brain: no thread for a connection: {e}"),
         }
         session.close();
@@ -229,10 +235,11 @@ fn send_all(ws: &Mutex<WebSocket<TcpStream>>, rx: Receiver<Out>) {
 
 /// Events until the connection is over. The wait for the next one is on the
 /// socket alone, without the lock, so the sender never waits for the client.
-fn pump(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, session: &Arc<Session>) {
+fn pump(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, session: &Arc<Session>, gone: &AtomicBool) {
     loop {
         // All that is there first: one read of the socket may hold several events.
         let result = match read_now(ws) {
+            Read::Idle if gone.load(Ordering::Acquire) => return,
             Read::Idle => match socket.peek(&mut [0]) {
                 Err(e) if !timed_out(&e) && e.kind() != ErrorKind::Interrupted => return,
                 _ => continue, // something came, the end of the stream, or GONE_CHECK
@@ -373,6 +380,26 @@ mod tests {
         }
         end.recv_timeout(LONG).expect("a write still waits for the client");
         drop(ws);
+    }
+
+    /// A client that is still there and says nothing, given up by the sender:
+    /// the connection ends though the socket was not shut down.
+    #[test]
+    fn a_connection_ends_when_the_sender_gives_up_even_when_shutdown_fails() {
+        let (_other, session, _end) = connected(LONG);
+        let listener = bind("127.0.0.1", 0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let brain = std::thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0).unwrap());
+        let _quiet = tungstenite::client::client(format!("ws://{addr}/"), TcpStream::connect(addr).unwrap()).unwrap();
+        let ws = brain.join().unwrap();
+        let socket = ws.get_ref().try_clone().unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (ended, end) = channel();
+        std::thread::spawn(move || {
+            pump(&Mutex::new(ws), &socket, &session, &AtomicBool::new(true));
+            let _ = ended.send(());
+        });
+        end.recv_timeout(Duration::from_secs(10)).expect("it still waits for the client");
     }
 
     #[test]

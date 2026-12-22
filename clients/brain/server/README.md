@@ -637,7 +637,8 @@ All offline; every URL is http://127.0.0.1.
   turn) are as in Python. The watch ends with its turn.
 - Each connection has two threads: one waits for the client's events, one
   sends what the session queues, in order and as soon as it is queued. A
-  client that does not read for 30 seconds counts as gone.
+  client that lets one write to the socket wait for 30 seconds counts as
+  gone (a big message can take several writes).
 - Frames: the JPEG header is read, not decoded (except for `inspect` and
   the frame guard). A pixel line planned on an
   older frame counts as stale whenever the newer picture differs.
