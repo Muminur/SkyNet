@@ -2259,7 +2259,8 @@ mod tests {
                 "live.state" => format!("live.state {}", d["on"]),
                 "live.transcript" => format!("live.transcript {} {} {}", d["role"], d["text"], d["final"]),
                 "computer.label.updated" => format!("label {}", d["label"]),
-                kind => kind.to_string(),
+                kind @ ("live.activity" | "say") => kind.to_string(),
+                _ => continue, // nothing the model said
             });
         }
         s.live_stop(false);
