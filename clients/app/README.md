@@ -213,7 +213,9 @@ while Live is on and SkyNet is idle; otherwise it shows the current status
 (Ready when nothing is running). A tap shorter than a quarter of a second
 sends nothing. The microphone (WASAPI,
 converted by Windows to PCM16 mono 24 kHz) is open only while the keys are
-held, or while Live is on; Settings > Voice picks it, and one that is
+held, or while Live is on; letting go sends what it heard up to that moment
+and then the end of the request, without waiting for the device to close.
+Settings > Voice picks it, and one that is
 unplugged falls back to the Windows default. **Test microphone** under the
 picker opens it for a few seconds and shows the level; nothing is sent. It does
 not start while push to talk or Live listens, and ends when one of them does

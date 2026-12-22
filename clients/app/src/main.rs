@@ -1280,6 +1280,10 @@ mod app {
         fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
             self.0.chunks.recv_timeout(wait)
         }
+
+        fn closer(&self) -> Option<Box<dyn Fn() + Send>> {
+            Some(Box::new(self.0.closer()))
+        }
     }
 
     /// Listen on the microphone chosen in Settings (an unplugged one: the
