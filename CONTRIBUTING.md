@@ -64,20 +64,27 @@ issue, never the whole job.
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
 that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
 `cargo update --workspace --offline --manifest-path clients/Cargo.toml`
-updates the lock), merge, and push the tag `vX.Y.Z`.
+updates the lock), merge, and push the tag `vX.Y.Z`. The tag must name a
+commit on `main`.
 `.github/workflows/release.yml` then builds three files:
 
 - `SkyNet-Setup.exe`, installed, run and removed on a clean Windows runner;
 - `SkyNet-macOS.dmg` for Apple silicon, mounted and its app's self-test run.
   It is unsigned: an ad-hoc signature, no Apple developer identity, not
-  notarized, so macOS blocks a downloaded copy until the user allows it;
+  notarized. macOS blocks a copy downloaded with a browser until the user
+  allows it. `docs/install.sh` says that the app is unsigned and removes the
+  quarantine flag itself, after the checksum matched, so its copy opens;
 - `SkyNet-linux-x86_64.AppImage`, started and used for two dry runs, one of
-  them on an empty virtual screen.
+  them on an empty virtual screen. Its Python packages come from the hash lock
+  `scripts/brain-lock-linux.txt` (`python3 scripts/dmg_brain.py lock`).
 
 The macOS and Linux files are previews, checked on GitHub's machines only and
 not on a real desktop. The three are published together with one
 `SHA256SUMS.txt` and a build provenance attestation, or not at all: a failed
-build or check of any of them stops the release. To try it all before there
+build or check of any of them stops the release. If the last job fails, run
+the failed jobs again: the release stays a hidden draft until every file is
+up. A run by hand publishes only when the tag itself is chosen under "Use
+workflow from" and "dry run" is off. To try it all before there
 is a tag, run the workflow by hand from the Actions tab with "dry run" on (the
 default): it publishes nothing and leaves the files on the run as the artifact
 `release`.
