@@ -1,7 +1,8 @@
 //! UI Automation on the bound target only: ElementFromHandleBuildCache on each
 //! of the target's top-level windows with one cache request (control view,
 //! subtree), then `uia::to_ax`. Field values are read afterwards for plain
-//! text fields only; a password field, and anything under one, is never read.
+//! text fields only, each asked right before whether it is a password field
+//! now; a password field, and anything under one, is never read.
 //!
 //! A Store app is read from its CoreWindow (winlist::owner), never from the
 //! frame host that draws every Store app.
@@ -24,6 +25,7 @@ use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, TargetBinding};
 use skynet_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
@@ -31,7 +33,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
     UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
     UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::core::BSTR;
 
@@ -156,6 +158,34 @@ struct Reader {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// Runs once, between the cached request and the first value read.
+    #[cfg(test)]
+    after_request: Option<Box<dyn FnOnce()>>,
+    /// Handles of the elements whose value was requested.
+    #[cfg(test)]
+    asked: Vec<usize>,
+}
+
+/// Whether an element is a password field, asked of the app now and not only
+/// of the tree read before (`cached`): a field can turn into one since. What
+/// cannot be read counts as one ([`uia::password_now`]). Asked before any
+/// value is, by a read and by an action.
+fn password_now(e: &IUIAutomationElement, cached: bool) -> bool {
+    // SAFETY: a property read on an element of this reader's client.
+    let live = unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()).ok();
+    uia::password_now(cached, live)
+}
+
+/// The value of a live element (ValuePattern.Value) in one call; None when
+/// it has no value pattern. Only after [`password_now`] said no.
+fn value_of(e: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: a property read on an element of this reader's client. `true`:
+    // no value pattern is answered as such, not as an empty text.
+    let v = unsafe { e.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true) }.ok()?;
+    if v.vt() != VT_BSTR {
+        return None;
+    }
+    BSTR::try_from(&v).ok().map(|v| v.to_string())
 }
 
 impl Reader {
@@ -178,6 +208,10 @@ impl Reader {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                #[cfg(test)]
+                after_request: None,
+                #[cfg(test)]
+                asked: Vec::new(),
             })
         }
     }
@@ -208,11 +242,13 @@ impl Reader {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password)
-                && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                && let Ok(v) = p.CurrentValue()
-            {
-                out.value = Some(uia::clip_value(&v.to_string()));
+            if uia::reads_value(control_type, is_password, under_password) {
+                out.is_password = password_now(e, is_password);
+                if !out.is_password {
+                    #[cfg(test)]
+                    self.asked.push(out.handle);
+                    out.value = value_of(e).map(|v| uia::clip_value(&v));
+                }
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
@@ -224,7 +260,7 @@ impl Reader {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || is_password, depth + 1)?;
+                        let child = self.read(&c, under_password || out.is_password, depth + 1)?;
                         out.children.push(child);
                     }
                 }
@@ -273,6 +309,8 @@ impl Reader {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        #[cfg(test)]
+        self.asked.clear();
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -290,6 +328,10 @@ impl Reader {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
+            #[cfg(test)]
+            if let Some(f) = self.after_request.take() {
+                f();
+            }
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
@@ -317,11 +359,8 @@ impl Reader {
         if matches!(action, AxAction::Insert(_)) {
             // Typing by element: the field's IsPassword as it is now, not as
             // the tree said when it was read (a field can turn into a
-            // password field since), read before anything else is. What
-            // cannot be read counts as a password field.
-            // SAFETY: a property read on a live element of the target.
-            let now = unsafe { live.CurrentIsPassword() }.map(|b| b.as_bool()).ok();
-            e.is_password = uia::password_now(e.is_password, now);
+            // password field since), read before anything else is.
+            e.is_password = password_now(&live, e.is_password);
         }
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
@@ -371,5 +410,224 @@ impl Reader {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, ChildStdout, Command, Stdio};
+    use windows::Win32::Foundation::{HWND, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, ES_PASSWORD, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLOSE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{HSTRING, w};
+
+    const SECRET: &str = "value-read-secret-9d2b";
+    const PLAIN: &str = "ordinary text \u{e9}\u{4e2d}";
+    /// Edit controls: an ordinary one, one that is a password field from the
+    /// start, and one (holding the secret too) that is not one yet.
+    const PLAIN_ID: i32 = 1;
+    const PASSWORD_ID: i32 = 2;
+    const TURNS_ID: i32 = 3;
+    const BUTTON_ID: i32 = 4;
+    /// EM_SETPASSWORDCHAR (Winuser.h).
+    const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+    /// Tells `window_process` that `TestWindow::open` started it.
+    const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
+
+    /// No test of its own: the test window's process, since UI Automation
+    /// reads the apps SkyNet works in from another process too. The window
+    /// is far off the screen and never activated. It ends with the test.
+    #[test]
+    #[ignore = "the process of the other tests' window"]
+    fn window_process() {
+        if std::env::var_os(WINDOW_ENV).is_none() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let _ = std::io::stdin().read(&mut [0u8]);
+            std::process::exit(0); // the test ended
+        });
+        // SAFETY: windows of this thread, of classes Windows registers, and their message loop.
+        unsafe {
+            let top = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("fields"),
+                WS_POPUP,
+                -30000,
+                -30000,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for (id, class, text, style) in [
+                (PLAIN_ID, w!("EDIT"), PLAIN, 0),
+                (PASSWORD_ID, w!("EDIT"), SECRET, ES_PASSWORD),
+                (TURNS_ID, w!("EDIT"), SECRET, 0),
+                (BUTTON_ID, w!("BUTTON"), "Button", 0),
+            ] {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    &HSTRING::from(text),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32),
+                    10,
+                    30 * id,
+                    200,
+                    24,
+                    Some(top),
+                    Some(HMENU(id as isize as *mut _)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            let _ = ShowWindow(top, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(top, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            println!("\nready={}", top.0 as isize);
+            std::io::stdout().flush().unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    struct TestWindow {
+        process: Child,
+        top: isize,
+        target: TargetBinding,
+        /// Kept open: the process still prints to it.
+        _out: BufReader<ChildStdout>,
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    impl TestWindow {
+        fn open() -> TestWindow {
+            crate::win::init().unwrap();
+            let mut process = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
+                .env(WINDOW_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut out = BufReader::new(process.stdout.take().unwrap());
+            let top = out
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|l| l.strip_prefix("ready=").and_then(|h| h.parse().ok()))
+                .expect("the window opened");
+            let pid = process.id();
+            let target = TargetBinding { pid, start_time: probe::start_time(pid).unwrap() };
+            TestWindow { process, top, target, _out: out }
+        }
+
+        fn control(&self, id: i32) -> HWND {
+            // SAFETY: a lookup in the test's own window.
+            unsafe { GetDlgItem(Some(probe::hwnd(self.top)), id) }.unwrap()
+        }
+
+        fn read(&self, reader: &mut Reader) -> Vec<AxNode> {
+            reader.tree(self.target, [-30000.0, -30000.0, 400.0, 300.0], [400, 300]).unwrap()
+        }
+
+        /// The live element of a control, and it as the last read stored it.
+        fn stored<'a>(&self, reader: &'a Reader, id: i32) -> (&'a IUIAutomationElement, &'a UiaElement) {
+            fn walk<'a>(e: &'a UiaElement, id: &str) -> Option<&'a UiaElement> {
+                if e.automation_id == id { Some(e) } else { e.children.iter().find_map(|c| walk(c, id)) }
+            }
+            let e = reader.last.iter().find_map(|e| walk(e, &id.to_string())).expect("the control was read");
+            (&reader.store[e.handle], e)
+        }
+    }
+
+    fn send(h: HWND, message: u32, wparam: usize) {
+        // SAFETY: a message without pointers to the test's own window; it answers before this returns.
+        unsafe { SendMessageW(h, message, Some(WPARAM(wparam)), None) };
+    }
+
+    #[test]
+    fn an_ordinary_field_keeps_its_value_and_a_password_field_is_never_asked() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN));
+        let password = window.stored(&reader, PASSWORD_ID).1;
+        assert!(password.is_password);
+        assert_eq!(password.value, None);
+        assert!(!reader.asked.contains(&password.handle));
+        // Not a password field here: this is the value the next test must not see.
+        assert_eq!(window.stored(&reader, TURNS_ID).1.value.as_deref(), Some(SECRET));
+    }
+
+    /// Between the cached request and its value read the field becomes a
+    /// password field (a show/hide toggle).
+    #[test]
+    fn a_field_that_turns_into_a_password_field_during_the_read_is_not_asked_for_its_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let field = window.control(TURNS_ID).0 as isize;
+        reader.after_request = Some(Box::new(move || send(probe::hwnd(field), EM_SETPASSWORDCHAR, '*' as usize)));
+        let nodes = window.read(&mut reader);
+        assert!(reader.after_request.is_none(), "it ran");
+        let (live, stored) = window.stored(&reader, TURNS_ID);
+        // SAFETY: a property read on a live element of the test's window.
+        assert!(unsafe { live.CurrentIsPassword() }.unwrap().as_bool(), "it is one now");
+        assert!(!reader.asked.contains(&stored.handle), "its value was requested");
+        assert_eq!(stored.value, None);
+        assert!(stored.is_password, "it counts as one from here on");
+        let out = format!("{nodes:?} {:?}", reader.last);
+        assert!(!out.contains(SECRET), "the secret is in the output");
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
+    }
+
+    #[test]
+    fn a_field_that_is_gone_before_its_value_is_read_has_none() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let field = window.control(TURNS_ID).0 as isize;
+        reader.after_request = Some(Box::new(move || send(probe::hwnd(field), WM_CLOSE, 0)));
+        let nodes = window.read(&mut reader);
+        // SAFETY: a plain query.
+        assert!(!unsafe { IsWindow(Some(probe::hwnd(field))) }.as_bool(), "it is gone");
+        let (live, stored) = window.stored(&reader, TURNS_ID);
+        // SAFETY: a property read on an element that is gone: an error.
+        assert!(unsafe { live.CurrentIsPassword() }.is_err(), "the live check fails");
+        assert!(!reader.asked.contains(&stored.handle), "its value was requested");
+        assert_eq!(stored.value, None);
+        assert!(stored.is_password, "unreadable: counts as one");
+        assert!(!format!("{nodes:?} {:?}", reader.last).contains(SECRET));
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
+    }
+
+    #[test]
+    fn an_element_without_a_value_pattern_has_no_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let (button, _) = window.stored(&reader, BUTTON_ID);
+        // SAFETY: a pattern query on a live element of the test's window.
+        let pattern = unsafe { button.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) };
+        assert!(pattern.is_err(), "a button has no value pattern");
+        assert_eq!(value_of(button), None);
+        // The same call on a field, so that None above is the button's answer.
+        assert_eq!(value_of(window.stored(&reader, PLAIN_ID).0).as_deref(), Some(PLAIN));
     }
 }
