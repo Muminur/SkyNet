@@ -1859,12 +1859,12 @@ impl Session {
                 return Err(self.live_failed(&backend, &e));
             }
         };
+        // Closes the agent, once the lock below is free, unless it is told on.
+        let _starting = crate::live::Starting(agent.clone());
         {
             let mut st = self.lock();
             if !st.live_starting.as_ref().is_some_and(|b| Arc::ptr_eq(b, &backend)) {
                 // Turned off while it connected: the client was told.
-                drop(st);
-                agent.close();
                 return Err(crate::cancel::STOPPED.into());
             }
             st.live_starting = None;
@@ -2181,14 +2181,17 @@ mod tests {
 
     /// A Live model that talks the moment it is connected. The session asks
     /// for its name to tell the client that Live is on: that waits until the
-    /// events were all handled, or for 300 ms when nobody takes them.
+    /// events were all handled, or for 300 ms when nobody takes them. Asked
+    /// for the first time while `broken`, it panics.
     struct Eager {
         events: Mutex<std::collections::VecDeque<crate::live_backends::LiveEvent>>,
         drained: AtomicBool,
+        broken: AtomicBool,
     }
 
     impl crate::live_backends::LiveBackend for Eager {
         fn name(&self) -> String {
+            assert!(!self.broken.swap(false, Ordering::SeqCst), "broken on purpose");
             let end = Instant::now() + Duration::from_millis(300);
             while !self.drained.load(Ordering::SeqCst) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
@@ -2243,7 +2246,7 @@ mod tests {
             LiveEvent::TurnComplete,
             LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "hi"}) },
         ];
-        let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false) });
+        let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false), broken: AtomicBool::new(false) });
         s.lock().live_starting = Some(backend.clone());
         s.live_connect(backend, false).unwrap();
         let mut seen = vec![];
@@ -2272,6 +2275,37 @@ mod tests {
                 "say",
             ]
         );
+    }
+
+    /// A start that ends before the client was told that Live is on leaves
+    /// no Live behind: nothing listens, no thread waits, and what the model
+    /// said is told nobody.
+    #[test]
+    fn a_live_that_is_never_told_on_is_closed() {
+        use crate::live_backends::LiveEvent;
+        for wanted in [true, false] {
+            let (s, rx) = session("fake:x", None, false);
+            let _ = rx.try_iter().count();
+            let events = Mutex::new([LiveEvent::TranscriptOut("Sure".into())].into());
+            let backend = Arc::new(Eager { events, drained: AtomicBool::new(false), broken: AtomicBool::new(wanted) });
+            // It panics on the way, or it was turned off while it connected.
+            s.lock().live_starting = wanted.then(|| backend.clone() as _);
+            let b = backend.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.live_connect(b, false)));
+            assert_eq!(r.is_err(), wanted);
+            assert!(s.lock().live.is_none(), "Live is still on");
+            assert_eq!(Arc::strong_count(&backend), 1, "a thread still runs");
+            let told: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|o| match o {
+                    Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                    _ => None,
+                })
+                .collect();
+            // An off that was asked for is told by the one who asked.
+            assert_eq!(told.len(), wanted as usize, "{told:?}");
+            assert!(told.iter().all(|m| m["type"] == "live.state" && m["data"]["on"] == false), "{told:?}");
+        }
     }
 
     #[test]

@@ -194,6 +194,21 @@ pub struct LiveAgent {
     loops: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// A started agent on its way to `told_on`. When that never comes (a return
+/// or a panic on the way), Live ends: it must not stay on without a word
+/// while the microphone and the screen go out. Dropped without the session's
+/// lock held.
+pub struct Starting(pub Arc<LiveAgent>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if !self.0.on.load(Ordering::SeqCst) {
+            self.0.s.live_ended(&self.0, CLOSED);
+            self.0.close(); // also when the session never had it
+        }
+    }
+}
+
 impl LiveAgent {
     pub fn new(s: Arc<Session>, backend: Arc<dyn LiveBackend>, resolver: Resolver, decider: Box<dyn Decider>, speak: bool) -> LiveAgent {
         LiveAgent {
