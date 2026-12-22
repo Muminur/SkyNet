@@ -218,6 +218,8 @@ impl ProcessProbe for WinProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows::core::{PCWSTR, w};
 
     #[test]
     fn a_live_process_has_a_stable_start_time_and_an_exited_one_has_none() {
@@ -238,14 +240,40 @@ mod tests {
         assert_eq!(start_time(0), None);
     }
 
+    /// A hidden top-level window of the test's own thread: nobody else can
+    /// close it, and it goes with the thread at the latest.
+    fn own_window(class: PCWSTR) -> HWND {
+        // SAFETY: a window of a class Windows itself registers, never shown.
+        unsafe { CreateWindowExW(Default::default(), class, None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }
+            .expect("a hidden window")
+    }
+
     #[test]
     fn an_ordinary_window_is_its_own_owner() {
-        for w in raw_windows()
-            .into_iter()
-            .filter(|w| w.class != winlist::FRAME_HOST_CLASS)
-            .take(20)
-        {
-            assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));
+        // The test's own windows: another program's may close between the
+        // list and the lookup.
+        for class in [w!("STATIC"), w!("BUTTON"), w!("EDIT")] {
+            let h = own_window(class);
+            let raw = h.0 as isize;
+            let listed = raw_windows().into_iter().find(|w| w.hwnd == raw).expect("a hidden window is listed too");
+            assert_eq!(listed.pid, std::process::id());
+            assert_eq!(owner_of(h), (listed.pid, listed.hwnd));
+            // SAFETY: this thread's own window.
+            unsafe { DestroyWindow(h) }.unwrap();
         }
+    }
+
+    #[test]
+    fn a_window_closed_since_the_list_was_read_belongs_to_no_process() {
+        let h = own_window(w!("STATIC"));
+        let raw = h.0 as isize;
+        assert!(raw_windows().iter().any(|w| w.hwnd == raw), "listed while it is there");
+        // SAFETY: this thread's own window.
+        unsafe { DestroyWindow(h) }.unwrap();
+        let (pid, _) = owner_of(h);
+        assert_eq!(pid, 0, "never the process it had");
+        assert_eq!((start_time(pid), image_path(pid)), (None, None), "so it matches no bound app, by instance or by name");
+        assert!(!raw_window(h).on_screen());
+        assert!(!raw_windows().iter().any(|w| w.hwnd == raw));
     }
 }
