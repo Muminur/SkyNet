@@ -1180,8 +1180,30 @@ fn client_state_never_names_another_app() {
 }
 
 #[test]
-fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
+fn a_dry_run_acknowledges_a_wait_without_waiting() {
+    let batch = json!({"cmds": [cmd("c1", "say \"a\""), cmd("c2", "wait 10000"), cmd("c3", "say \"b\"")]});
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    brain.say("computer.commands", batch.clone());
+    c.pump(T).unwrap();
+    let results = brain.expect("computer.command.results")["results"].clone();
+    let told: Vec<_> = results.as_array().unwrap().iter().map(|r| (r["cmd_id"].as_str().unwrap(), &r["ok"], &r["observed"])).collect();
+    let noop = json!({"via": "noop"});
+    assert_eq!(told, [("c1", &json!(true), &noop), ("c2", &json!(true), &noop), ("c3", &json!(true), &noop)]);
+
+    // Every other mode waits: what follows the wait is not run yet.
+    for (mode, private) in [(Mode::Guide, false), (Mode::Background, true), (Mode::Drive, false)] {
+        let (mut c, mut brain, _) = session(mode, private);
+        brain.say("computer.commands", batch.clone());
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("computer.command.results")["results"].as_array().unwrap().len(), 1, "{mode:?}");
+        c.pump(Duration::ZERO).unwrap();
+        assert!(brain.idle(), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
+    let (mut c, mut brain, _) = session(Mode::Guide, false);
     let ids = |v: Value| -> Vec<Value> {
         let results = v["results"].as_array().unwrap();
         results.iter().map(|r| r["cmd_id"].clone()).collect()

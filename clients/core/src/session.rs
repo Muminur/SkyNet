@@ -730,6 +730,7 @@ impl<T: Transport> Client<T> {
             }
             if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
+                && self.cfg.mode != Mode::DryRun // it plans only: the wait is acknowledged, not waited out
             {
                 let now = Instant::now();
                 if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
