@@ -136,6 +136,7 @@ def test_ci_builds_and_checks_the_macos_and_linux_downloads():
     # `make venv` first: without it the Swift tests against the brain skip.
     assert macos.index("run: make venv") < macos.index("run: make ci-swift")
     assert "uses: ./.github/actions/macos-dmg" in macos
+    assert "-m pytest -v -p no:cacheprovider tests/test_install_script.py" in macos
     for command in ("run: make check-linux", "run: make test-linux", "run: make e2e-linux"):
         assert command in linux, command
     assert "uses: ./.github/actions/linux-appimage" in linux
