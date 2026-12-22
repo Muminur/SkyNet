@@ -78,6 +78,7 @@ accessibility only),
 off after that long with nobody talking and nothing done; 0 never),
 `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
+`SKYNET_OPENROUTER_PROVIDERS` (comma-separated; see OpenRouter provider order below),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
 `SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
 `SKYNET_DEXTER_KEY`, `SKYNET_DEXTER_ALLOW_CLEARTEXT`,
@@ -103,6 +104,52 @@ line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<p
 (TypeSafe System One), `nemotron[:<model>]` (Nemotron Decision on your own
 server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
 text only, no key), `fake`.
+
+### OpenRouter provider order
+
+OpenRouter often has several companies that run the same model, and picks
+one for each request. To name the ones to try first, in order, put this in
+`~/.config/skynet/config.toml`:
+
+```toml
+openrouter_providers = ["google-ai-studio", "google-vertex/global"]
+```
+
+or set `SKYNET_OPENROUTER_PROVIDERS=google-ai-studio,google-vertex/global`
+(it replaces the file's list; empty means none). The brain the SkyNet app
+starts reads both; it is not a key of the app's `settings.json`. Restart
+SkyNet after a change.
+
+It is off by default, and then the request is what it always was. When set,
+every `openrouter:` chat request (the planner, and a `structured:openrouter:`
+decider) also carries `"provider": {"order": [...]}`. No other service is
+sent the list, nor is `jev:openrouter:`, which uses another endpoint. The
+names are OpenRouter's provider slugs: lower-case letters, digits and
+`/ _ . -`, at most 64 characters each and 10 in all. Anything else is left
+out, with a warning in the brain's log that says which entry it was. A
+`./skynet.toml` in the working directory cannot set it.
+
+What to know before you set it:
+
+- **It decides who sees your screen.** Google AI Studio and Google Vertex
+  are different services with their own data terms. Read them, and check
+  your privacy settings on openrouter.ai, first.
+- **It is a preference.** OpenRouter still goes to another provider when one
+  fails, but not when one is only slow.
+- **It may not be faster for you.** It was measured once: 12 calls on one
+  evening in December 2026, from one PC, with
+  `google/gemini-3.1-flash-lite`. The six that Vertex answered took 1.6 to
+  3.5 s (median 2.5 s), the six that AI Studio answered 1.1 to 1.5 s (median
+  1.4 s). Half of the Vertex calls were OpenRouter's own choice, and they
+  were the slow half: the three pinned to Vertex had a median of 1.8 s. Three
+  of the AI Studio calls used OpenRouter's dearer priority tier, which SkyNet
+  does not ask for; the other three took 1.1 to 1.5 s as well. The calls
+  allowed one provider only, instead of giving an order. Another hour,
+  place or model can turn out differently.
+
+To see who answered, turn on run logs (`--runs-dir`, or `log_sessions =
+true`): with OpenRouter, each `turn_done` record has the provider's name in
+`served_by`, next to its token counts.
 
 ### HTTPS
 
@@ -623,7 +670,12 @@ All offline; every URL is http://127.0.0.1.
 - Run logs: the `turn` record has no `context` (Python's leaves out
   private hints; this brain logs none), and timings have no app-response
   or feedback clocks (no screen-change watchers yet), so replay shows `-`
-  there. Token counts are null.
+  there. `input_tokens` and `output_tokens` are what a chat-completions
+  server reports at the end of its stream (`openrouter:`, `deepseek:`,
+  `vercel:`, local servers), and null for the other providers, for a server
+  that reports none and for a turn that ended early. `cached_tokens` (how
+  many of the input tokens came from the provider's cache) and `served_by`
+  (OpenRouter only) are there only when they were reported.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
   turn) are as in Python. The watch ends with its turn.
