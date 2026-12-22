@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import os
 import re
 import shutil
-import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -142,20 +139,28 @@ def test_the_downloads_have_the_names_the_installer_asks_for():
 
 def test_release_yml_releases_dist_only_after_the_check():
     job = JOBS["release"]
-    assert not re.search(r"(?<![\w/.-])assets/", job), "the release job must not use assets/"
-    check = job.index("python3 scripts/ci/release_files.py check dist")
-    sums = job.index("sha256sum --check --strict SHA256SUMS.txt")
-    for use in ("subject-path: dist/*", 'gh release upload "$TAG" dist/*', 'gh release create "$TAG" dist/*'):
-        assert check < sums < job.index(use), use
-    assert "path: dist" in job
-    # Published files are never replaced: it stops when the release has any.
-    assert "--clobber" not in job
-    look, refuse = job.index("gh release view"), job.index("$TAG already has files")
-    assert look < refuse < job.index('gh release upload "$TAG" dist/*')
-    # Never makes a tag: it releases one that is there, with its own notes.
-    assert "--verify-tag" in job and '--notes-file "docs/release-notes/$TAG.md"' in job
-    # The tag must still be the commit the builds took.
-    assert job.index('!= "$BUILT"') < job.index("actions/attest-build-provenance@")
+    assert "          name: release\n          path: dist\n" in job
+    # The tag is still the commit that was built; the files are the release's;
+    # GitHub can take them; only then an attestation, and only then publishing.
+    steps = (
+        '!= "$BUILT"',
+        "python3 scripts/ci/release_files.py check dist",
+        "sha256sum --check --strict SHA256SUMS.txt",
+        "python3 scripts/ci/release.py ready",
+        "subject-path: dist/*",
+        "python3 scripts/ci/release.py publish dist",
+    )
+    places = [job.index(step) for step in steps]
+    assert places == sorted(places)
+
+
+def test_release_yml_runs_from_the_commit_of_the_run():
+    """The attestation names the run's commit and ref, so the builds take that
+    commit; there is no input that could name another."""
+    assert "ref: ${{ github.sha }}\n          fetch-depth: 0\n" in JOBS["plan"]
+    assert "run: python3 scripts/ci/release.py plan" in JOBS["plan"]
+    inputs = WORKFLOW.split("    inputs:\n", 1)[1].split("  pull_request:\n", 1)[0]
+    assert re.findall(r"^      (\w+):", inputs, re.M) == ["dry_run"]
 
 
 def test_release_yml_publishes_all_builds_or_nothing():
@@ -166,7 +171,6 @@ def test_release_yml_publishes_all_builds_or_nothing():
     assert "    needs: [plan, setup, macos, linux]\n" in JOBS["gather"]
     assert "python3 scripts/ci/release_files.py gather parts dist" in JOBS["gather"]
     assert "    needs: [plan, gather]\n" in JOBS["release"]
-    assert "          name: release\n          path: dist\n" in JOBS["release"]
     # A status function would run a job although one it needs failed.
     for name in ("gather", "release"):
         assert not re.search(r"always\(\)|failure\(\)|cancelled\(\)", JOBS[name]), name
@@ -176,10 +180,9 @@ def test_release_yml_never_publishes_a_dry_run_or_a_pull_request():
     assert f"\n    if: {PUBLISHES}\n" in "\n" + JOBS["release"]
     assert f"PUBLISH: ${{{{ {PUBLISHES} }}}}" in JOBS["plan"]
     assert re.search(r"\n      dry_run:\n(?:        .*\n)*?        default: true\n", WORKFLOW)
-    assert 'versions.py --tag "$TAG"' in JOBS["plan"]
     for name, job in JOBS.items():
         if name != "release":
-            assert "gh release" not in job and "attest" not in job, name
+            assert "release.py publish" not in job and "attest" not in job, name
 
 
 def test_release_yml_uploads_only_what_the_smoke_test_ran():
@@ -227,7 +230,11 @@ def test_both_actions_build_check_then_upload():
 
 def test_the_macos_build_says_it_is_unsigned():
     action = (ROOT / ".github" / "actions" / "macos-dmg" / "action.yml").read_text(encoding="utf-8")
-    assert 'SKYNET_SIGN_ID: ""' in action and "SKYNET_EXPECT_SIGNATURE: adhoc" in action
+    assert 'SKYNET_SIGN_ID: ""' in action
+    # The step that runs the check asks for it, and the release uses that step.
+    (step,) = [s for s in action.split("\n    - ") if "make dmg-check" in s]
+    assert "\n        SKYNET_EXPECT_SIGNATURE: adhoc\n" in step and "\n      if:" not in step
+    assert "      - uses: ./.github/actions/macos-dmg" in JOBS["macos"]
     check = (ROOT / "scripts" / "check_dmg.sh").read_text(encoding="utf-8")
     assert "UNSIGNED BUILD" in check and "SKYNET_EXPECT_SIGNATURE" in check
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -241,54 +248,3 @@ def test_the_macos_build_says_it_is_unsigned():
         plan = dmg_brain.plan(env)
         assert (plan["mode"], plan["identity"], plan["notary"]) == ("adhoc", "", [])
         assert "ad-hoc" in plan["why"] and "notarization skipped" in plan["why"]
-
-
-# A stand-in for gh: logs each call, answers `release view` from the test.
-FAKE_GH = """\
-#!/bin/sh
-echo "$*" >> "$LOG"
-case "$*" in
-  *"--json assets"*) [ "$HAVE" != none ] || exit 1; printf '%s\\n' "$HAVE" ;;
-  *"--json isDraft"*) echo "$DRAFT" ;;
-  "release upload"*) exit "$UPLOAD" ;;
-esac
-"""
-
-
-@pytest.mark.skipif(os.name == "nt", reason="runs the workflow's bash script")
-@pytest.mark.parametrize(
-    "have, draft, upload, ok, calls",
-    [
-        ("none", "", 0, True, ["view", "create"]),
-        ("", "false", 0, True, ["view", "view", "edit --draft", "upload", "edit --draft=false"]),
-        ("", "true", 0, True, ["view", "view", "edit --draft", "upload"]),
-        # Half an upload stays hidden.
-        ("", "false", 1, False, ["view", "view", "edit --draft", "upload"]),
-        ("SkyNet-Setup.exe", "false", 0, False, ["view"]),
-    ],
-)
-def test_the_publish_step(tmp_path, have, draft, upload, ok, calls):
-    script = textwrap.dedent(JOBS["release"].split("      - name: Publish\n", 1)[1].split("        run: |\n", 1)[1])
-    gh = tmp_path / "bin" / "gh"
-    gh.parent.mkdir()
-    gh.write_text(FAKE_GH)
-    gh.chmod(0o755)
-    make(tmp_path / "dist", RELEASE)
-    env = dict(
-        os.environ,
-        PATH=f"{gh.parent}{os.pathsep}{os.environ['PATH']}",
-        TAG="v1.2.3",
-        LOG=str(tmp_path / "log"),
-        HAVE=have,
-        DRAFT=draft,
-        UPLOAD=str(upload),
-    )
-    # GitHub runs `run:` steps with bash -e.
-    done = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert (done.returncode == 0) == ok, done.stdout + done.stderr
-    log = (tmp_path / "log").read_text().splitlines()
-    short = [re.sub(r"^release (\w+) v1\.2\.3", r"\1", line) for line in log]
-    assert [s if s.startswith("edit") else s.split()[0] for s in short] == calls
-    for line in log:
-        if line.startswith(("release create", "release upload")):
-            assert all(f"dist/{name}" in line for name in release_files.ALLOWED)

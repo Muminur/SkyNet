@@ -1,13 +1,15 @@
-# A release: push a tag `vX.Y.Z` (or run this by hand for a tag that exists,
-# with "dry run" off). Four steps:
-#   plan     the tag, every version in the source and the release notes agree
+# A release: push a tag `vX.Y.Z` of a commit on main. (Or run this by hand:
+# choose the tag under "Use workflow from" and turn "dry run" off.) Four steps:
+#   plan     the tag is on main; it, every version in the source and the
+#            release notes agree; nothing is published for it yet
 #   builds   SkyNet-Setup.exe (installed, run and removed on a clean Windows
 #            runner), SkyNet-macOS.dmg (unsigned) and
 #            SkyNet-linux-x86_64.AppImage, each checked where it was built
 #   gather   all three files and one SHA256SUMS.txt, or nothing
 #   release  attests and publishes them, with docs/release-notes/<tag>.md
 # One failed build or check stops everything: there is no release with a
-# platform missing. Only the last job can write, and it builds nothing.
+# platform missing. Only the last job can write, and it builds nothing. If it
+# fails, run it again: scripts/ci/release.py takes up where it stopped.
 #
 # A dry run (by hand, the default) and a pull request that touches a download
 # do all of it except the last step: the files are left on the run as the
@@ -23,14 +25,10 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run: build and check the chosen branch, publish nothing"
+        description: "Dry run: build and check the chosen branch or tag, publish nothing"
         required: false
         default: true
         type: boolean
-      tag:
-        description: "With the dry run off: an existing tag to release, such as v0.2.0"
-        required: false
-        type: string
   pull_request:
     paths:
       - ".github/actions/**"
@@ -40,8 +38,10 @@ on:
       - "clients/linux/packaging/**"
       - "clients/scripts/build-msi.ps1"
       - "packaging/windows/**"
+      - "scripts/brain-lock*.txt"
       - "scripts/build_dmg.sh"
       - "scripts/check_dmg.sh"
+      - "scripts/ci/release.py"
       - "scripts/ci/release_files.py"
       - "scripts/ci/smoke-setup.ps1"
       - "scripts/ci/versions.py"
@@ -51,11 +51,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   plan:
@@ -69,31 +69,20 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       version: ${{ steps.plan.outputs.version }}
     steps:
+      # The whole history: a release must be on main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.PUBLISH == 'true' && format('refs/tags/{0}', env.TAG) || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       # The builds take this commit, so all three come from the same source
       # even if the tag moves meanwhile.
-      - name: Check that the tag, every version and the notes agree
+      - name: Check the tag, the versions, the notes and the release
         id: plan
-        run: |
-          if [ "$PUBLISH" = true ]; then
-            python3 scripts/ci/versions.py --tag "$TAG"
-          else
-            echo "Dry run: nothing will be published."
-            python3 scripts/ci/versions.py
-          fi
-          version=$(python3 scripts/ci/versions.py --print)
-          if [ ! -f "docs/release-notes/v$version.md" ]; then
-            echo "::error::no docs/release-notes/v$version.md"
-            exit 1
-          fi
-          {
-            echo "version=$version"
-            echo "commit=$(git rev-parse HEAD)"
-          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release.py plan
 
   setup:
     name: Build and try the setup
@@ -268,6 +257,12 @@ jobs:
           cd dist
           sha256sum --check --strict SHA256SUMS.txt
 
+      # Before the attestation: none for files that will not be published.
+      - name: Check that the release can take them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release.py ready
+
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
@@ -275,21 +270,4 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          # A published file is never replaced: people have checked its SHA-256.
-          # A release without files (a draft, or one whose upload failed) gets them.
-          if have=$(gh release view "$TAG" --json assets --jq '[.assets[].name] | join(" ")' 2> /dev/null); then
-            if [ -n "$have" ]; then
-              echo "::error::$TAG already has files: $have. Release a new version, or delete them first if nobody can have them."
-              exit 1
-            fi
-            # The files go up one by one: hide a public release until all of
-            # them are there. (`create` below does the same by itself.)
-            draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
-            gh release edit "$TAG" --draft
-            gh release upload "$TAG" dist/*
-            if [ "$draft" = false ]; then gh release edit "$TAG" --draft=false; fi
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "SkyNet $TAG" --notes-file "docs/release-notes/$TAG.md"
-          fi
+        run: python3 scripts/ci/release.py publish dist
