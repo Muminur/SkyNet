@@ -276,9 +276,10 @@ impl LiveAgent {
 
     /// The session told the client that Live is on.
     pub fn told_on(&self) {
+        self.set(&self.on);
+        // After it: this takes the session's lock too, and would hide that `set` does not.
         #[cfg(test)]
         self.label_at_on.lock().unwrap().clone_from(&self.s.lock().status);
-        self.set(&self.on);
     }
 
     /// Stop everything: the tools, the pumps, the backend. The microphone and
