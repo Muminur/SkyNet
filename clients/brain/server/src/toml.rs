@@ -3,7 +3,9 @@
 //! with bare, quoted and one-level dotted keys, basic and literal strings
 //! (single and multi-line), integers, floats, booleans, arrays (multi-line)
 //! and inline tables. Anything else (dates, nested table headers, arrays of
-//! tables) is an error, never silently misread. Tests: below and
+//! tables) is an error, never silently misread. An error names the line and
+//! never repeats what is on it: it goes to a log, and a key may have been
+//! pasted there. Tests: below and
 //! `tests/toml_parity.rs` (documents parsed by Python's `tomllib`).
 
 use serde_json::{Map, Number, Value};
@@ -42,10 +44,10 @@ pub fn parse(text: &str) -> R<Map<String, Value>> {
             p.end_line()?;
             match root.get(&name) {
                 Some(Value::Object(_)) | None => {}
-                Some(_) => return Err(p.err(&format!("{name} is defined twice"))),
+                Some(_) => return Err(p.err("a key is defined twice")),
             }
             if root.contains_key(&name) && root[&name].as_object().is_some_and(|m| m.contains_key("\u{0}header")) {
-                return Err(p.err(&format!("table [{name}] is defined twice")));
+                return Err(p.err("a table is defined twice"));
             }
             let entry = root.entry(name.clone()).or_insert_with(|| Value::Object(Map::new()));
             entry.as_object_mut().unwrap().insert("\u{0}header".into(), Value::Bool(true));
@@ -73,10 +75,10 @@ fn insert(target: &mut Map<String, Value>, keys: &[String], value: Value) -> Res
     let mut t = target;
     for k in path {
         let e = t.entry(k.clone()).or_insert_with(|| Value::Object(Map::new()));
-        t = e.as_object_mut().ok_or_else(|| format!("{k} is not a table"))?;
+        t = e.as_object_mut().ok_or_else(|| "a key before a dot is not a table".to_string())?;
     }
     if t.contains_key(last) {
-        return Err(format!("{last} is defined twice"));
+        return Err("a key is defined twice".to_string());
     }
     t.insert(last.clone(), value);
     Ok(())
@@ -254,7 +256,7 @@ impl P<'_> {
             }
             _ => {}
         }
-        let bad = || format!("line {}: not a value: {w:?}", self.line);
+        let bad = || self.err("not a value (text needs quotes)");
         if w.is_empty() || w.contains("__") || w.starts_with('_') || w.ends_with('_') {
             return Err(bad());
         }
@@ -445,5 +447,19 @@ openai = "MY_OPENAI_KEY"
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         assert_eq!(parse("a = -1_000\nb = 1e3\nc = '''x'y'''").unwrap()["a"], json!(-1000));
+    }
+
+    /// The brain prints these, and a key may have been pasted anywhere.
+    #[test]
+    fn an_error_names_the_line_and_never_what_is_on_it() {
+        for bad in [
+            "a = [madeupsecret0]", "a = madeupsecret0", "a = 0madeupsecret0", "a = 9madeupsecret0", "a = \"madeupsecret0", "a = 1 madeupsecret0",
+            "madeupsecret0", "madeupsecret0 = 1\nmadeupsecret0 = 2", "madeupsecret0 = 1\nmadeupsecret0.b = 2",
+            "[madeupsecret0]\n[madeupsecret0]", "madeupsecret0 = 1\n[madeupsecret0]", "a = { madeupsecret0 = 1, madeupsecret0 = 2 }",
+        ] {
+            let e = parse(&format!("\n{bad}")).unwrap_err();
+            assert!(!e.contains("madeupsecret"), "{bad:?}: {e}");
+            assert!(e.starts_with("line 2: ") || e.starts_with("line 3: "), "{bad:?}: {e}");
+        }
     }
 }
