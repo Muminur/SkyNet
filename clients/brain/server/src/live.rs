@@ -1191,11 +1191,10 @@ mod tests {
     #[test]
     fn on_and_stop_are_set_under_the_session_lock() {
         let (a, _rx) = agent();
-        let flags: [(&AtomicBool, fn(&LiveAgent)); 2] = [(&a.on, LiveAgent::told_on), (&a.stop, LiveAgent::close)];
-        for (flag, set) in flags {
+        let check = |flag: &AtomicBool, set: &(dyn Fn() + Sync)| {
             let st = a.s.lock();
             std::thread::scope(|sc| {
-                let t = sc.spawn(|| set(&a));
+                let t = sc.spawn(set);
                 let end = Instant::now() + Duration::from_millis(200);
                 while !flag.load(Ordering::SeqCst) && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1206,7 +1205,9 @@ mod tests {
                 assert!(!early, "set while somebody else held the lock");
             });
             assert!(flag.load(Ordering::SeqCst));
-        }
+        };
+        check(&a.on, &|| a.told_on());
+        check(&a.stop, &|| a.close());
     }
 
     #[test]
