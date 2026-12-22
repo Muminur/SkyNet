@@ -1,0 +1,53 @@
+# The Linux download, for ci.yml and release.yml: the same build and the same
+# check in both. Needs a checkout, an x86_64 Ubuntu 24.04 runner and
+# RUSTUP_TOOLCHAIN set to the Makefile's RUST_TOOLCHAIN.
+# It runs on GitHub's machine only, against an empty virtual screen; it says
+# nothing about a real desktop.
+name: Build and check the Linux AppImage
+description: SkyNet-linux-x86_64.AppImage, built, run and uploaded as the artifact "linux"
+
+runs:
+  using: composite
+  steps:
+    # libpipewire and clang build the Wayland capture; fuse3 and Xvfb are for
+    # the trial.
+    - name: Install the system packages
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libpipewire-0.3-dev clang libclang-dev pkg-config file fuse3 xvfb xauth
+
+    - name: Install Rust
+      shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+    - name: Build the AppImage
+      shell: bash
+      run: make appimage-linux
+
+    - name: Run it
+      shell: bash
+      env:
+        SKYNET_REQUIRE_ALL: "1" # fail instead of skipping a part
+      run: clients/linux/packaging/check-appimage.sh
+
+    # The name docs/install.sh downloads.
+    - name: Give it its release name and checksum
+      shell: bash
+      run: |
+        mkdir -p dist/linux
+        cp .scratch/appimage/SkyNet-x86_64.AppImage dist/linux/SkyNet-linux-x86_64.AppImage
+        cd dist/linux
+        sha256sum SkyNet-linux-x86_64.AppImage | tee SHA256SUMS.txt
+        ls -l
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: linux
+        path: |
+          dist/linux/SkyNet-linux-x86_64.AppImage
+          dist/linux/SHA256SUMS.txt
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7

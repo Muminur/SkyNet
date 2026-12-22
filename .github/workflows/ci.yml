@@ -94,6 +94,67 @@ jobs:
           read -ra packages <<< "$PACKAGES"
           cargo test --locked "${packages[@]}"
 
+  # The same build and check of the DMG as release.yml. (The local actions are
+  # named with ./ because actionlint does not know the newer $/ yet.)
+  macos:
+    name: macOS (lint, tests, DMG)
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      # Without .venv the Swift tests against the real brain are skipped.
+      - name: Install the brain
+        run: make venv
+
+      - name: Swift lint, build and tests
+        run: make ci-swift
+
+      - name: Build and check the DMG
+        uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]
+
+  # The same build and check of the AppImage as release.yml.
+  linux:
+    name: Linux (checks, tests, AppImage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      # What clients/linux/scripts/e2e.sh asks for.
+      - name: Install the virtual screen and the test windows' packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0
+
+      - name: Type-check the Linux client
+        run: make check-linux
+
+      - name: Tests of the Linux client and its core
+        run: make test-linux
+
+      - name: End to end on a virtual screen
+        run: make e2e-linux
+
+      - name: Build and check the AppImage
+        uses: ./.github/actions/linux-appimage # zizmor: ignore[self-repository]
+
   security:
     name: Security (secrets, dependencies, workflows)
     runs-on: ubuntu-24.04

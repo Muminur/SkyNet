@@ -132,8 +132,10 @@ check-windows:
 		"$$(rustup which --toolchain $(RUST_TOOLCHAIN) cargo)" check --locked --manifest-path $(CLIENTS) \
 		--workspace --all-targets --target $(WINDOWS_TARGET)
 
-test-linux:
-	cargo test --locked --manifest-path $(CLIENTS) -p skynet-linux
+# The Linux client and the core it runs on, with the core's end-to-end tests
+# against the real brain.
+test-linux: venv
+	SKYNET_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS) -p skynet-linux -p skynet-client-core
 
 check-linux:
 	$(RUSTUP) toolchain install $(RUST_TOOLCHAIN) --profile minimal --target $(LINUX_TARGET) --no-self-update
