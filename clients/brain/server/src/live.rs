@@ -245,10 +245,18 @@ impl LiveAgent {
         Ok(())
     }
 
+    /// Set `flag` under the session's lock, as `wait_until` reads it, and wake
+    /// the waiters. Never called with that lock held.
+    fn set(&self, flag: &AtomicBool) {
+        let st = self.s.lock();
+        flag.store(true, Ordering::SeqCst);
+        drop(st);
+        self.s.notify();
+    }
+
     /// The session told the client that Live is on.
     pub fn told_on(&self) {
-        self.on.store(true, Ordering::SeqCst);
-        self.s.notify();
+        self.set(&self.on);
     }
 
     /// Stop everything: the tools, the pumps, the backend. The microphone and
@@ -257,7 +265,7 @@ impl LiveAgent {
     /// that does not end (`CLOSE_WAIT`).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.stop.store(true, Ordering::SeqCst);
+        self.set(&self.stop);
         self.backend.close();
         lock(&self.audio_tx).take();
         let mut threads = self.cancel_tools();
@@ -1153,6 +1161,30 @@ mod tests {
             })
             .collect();
         assert_eq!(told, ["live.state"]);
+    }
+
+    /// `wait_until` looks at its flags under the session's lock: a flag set
+    /// without it could change between that look and the wait, and its notify
+    /// would wake nobody.
+    #[test]
+    fn on_and_stop_are_set_under_the_session_lock() {
+        let (a, _rx) = agent();
+        let flags: [(&AtomicBool, fn(&LiveAgent)); 2] = [(&a.on, LiveAgent::told_on), (&a.stop, LiveAgent::close)];
+        for (flag, set) in flags {
+            let st = a.s.lock();
+            std::thread::scope(|sc| {
+                let t = sc.spawn(|| set(&a));
+                let end = Instant::now() + Duration::from_millis(200);
+                while !flag.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let early = flag.load(Ordering::SeqCst);
+                drop(st);
+                t.join().unwrap();
+                assert!(!early, "set while somebody else held the lock");
+            });
+            assert!(flag.load(Ordering::SeqCst));
+        }
     }
 
     #[test]
