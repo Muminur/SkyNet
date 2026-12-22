@@ -142,6 +142,25 @@ pub struct WsTransport {
     /// `shutdown` does nothing, as when Windows refuses it.
     #[cfg(test)]
     no_shutdown: bool,
+    #[cfg(test)]
+    gate: Arc<Gate>,
+}
+
+/// Holds the reader up just before it waits for the socket, while a test has `shut`.
+#[cfg(test)]
+#[derive(Default)]
+struct Gate {
+    shut: Mutex<()>,
+    reader_is_here: AtomicBool,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn pass(&self) {
+        self.reader_is_here.store(true, Ordering::Release);
+        let _open = self.shut.lock().unwrap_or_else(|e| e.into_inner());
+        self.reader_is_here.store(false, Ordering::Release);
+    }
 }
 
 impl WsTransport {
@@ -158,15 +177,23 @@ impl WsTransport {
         let (ws, inbox) = (Arc::new(Mutex::new(ws)), Arc::new(Inbox::default()));
         let dropped = Arc::new(AtomicBool::new(false));
         let (w, i, d) = (ws.clone(), inbox.clone(), dropped.clone());
+        #[cfg(test)]
+        let gate = Arc::new(Gate::default());
+        #[cfg(test)]
+        let g = gate.clone();
         std::thread::Builder::new()
             .name("skynet-ws-read".into())
             .spawn(move || {
-                if let Err(why) = read_all(&w, &socket, &i, &d) {
+                let before_wait = || {
+                    #[cfg(test)]
+                    g.pass();
+                };
+                if let Err(why) = read_all(&w, &socket, &i, &d, before_wait) {
                     i.end(Err(why));
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(WsTransport { ws, dropped, inbox, lost: None, #[cfg(test)] no_shutdown: false })
+        Ok(WsTransport { ws, dropped, inbox, lost: None, #[cfg(test)] no_shutdown: false, #[cfg(test)] gate })
     }
 
     fn write(&mut self, m: Message) -> Result<(), String> {
@@ -231,7 +258,13 @@ fn take(ws: &Mutex<WebSocket<TcpStream>>, inbox: &Inbox) -> bool {
 
 /// Every message into the inbox until the client is dropped or the connection
 /// ends. An error: why the wait for the socket failed.
-fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox, dropped: &AtomicBool) -> Result<(), String> {
+fn read_all(
+    ws: &Mutex<WebSocket<TcpStream>>,
+    socket: &TcpStream,
+    inbox: &Inbox,
+    dropped: &AtomicBool,
+    before_wait: impl Fn(),
+) -> Result<(), String> {
     while !dropped.load(Ordering::Acquire) {
         // All that is there first: one read of the socket may hold several messages.
         if take(ws, inbox) {
@@ -240,6 +273,7 @@ fn read_all(ws: &Mutex<WebSocket<TcpStream>>, socket: &TcpStream, inbox: &Inbox,
         if inbox.lock().end.is_some() {
             break;
         }
+        before_wait();
         // Until something comes, the end of the stream, or `DROPPED_CHECK`.
         if let Err(e) = socket.peek(&mut [0])
             && !timed_out(&e)
@@ -287,7 +321,10 @@ impl Transport for WsTransport {
         }
         // The reader may not have run yet since a message came. The caller acts
         // on None (a held-back command runs), and that message may be a stop.
-        take(&self.ws, &self.inbox);
+        // All of it: one read of the socket can bring in several messages, and
+        // the reader, waiting for the socket, would not know of the rest. This
+        // ends when nothing more has arrived: `take` never waits for data.
+        while take(&self.ws, &self.inbox) {}
         self.inbox.recv(Duration::ZERO)
     }
     fn waker(&self) -> Option<Waker> {
@@ -498,6 +535,32 @@ mod timeout_tests {
         }
         let text = |t: &str| Incoming::Text(t.into());
         assert_eq!(got, [text("one"), text("two"), Incoming::Closed, Incoming::Closed]);
+    }
+
+    /// One read of the socket can bring in two messages. When `recv` does it
+    /// just before the reader waits, the reader waits on an empty socket: the
+    /// second message must not be left for it.
+    #[test]
+    fn a_message_that_came_with_another_does_not_wait_for_the_reader() {
+        let (mut ws, mut brain) = connected();
+        let gate = ws.gate.clone();
+        let _shut = gate.shut.lock().unwrap();
+        // The reader comes to the gate: it is there already, or this wakes it.
+        brain.send(Message::text("zero")).unwrap();
+        let begun = std::time::Instant::now();
+        while !gate.reader_is_here.load(Ordering::Acquire) {
+            assert!(begun.elapsed() < SOON, "the reader never waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ws.recv(Duration::from_millis(50)), Ok(Some(Incoming::Text("zero".into()))));
+        brain.write(Message::text("one")).unwrap();
+        brain.write(Message::text("two")).unwrap();
+        brain.flush().unwrap();
+        let one = (0..100).find_map(|_| ws.recv(Duration::from_millis(50)).unwrap());
+        assert_eq!(one, Some(Incoming::Text("one".into())));
+        let begun = std::time::Instant::now();
+        assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Text("two".into()))));
+        assert!(begun.elapsed() < SOON, "it came after {:?}", begun.elapsed());
     }
 
     #[test]
