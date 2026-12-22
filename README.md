@@ -5,10 +5,15 @@
   </picture>
 </p>
 
-<h3 align="center">You talk. It clicks.<br>An open-source desktop agent for Windows, in 100% Rust.</h3>
+<h3 align="center">You talk. It clicks.<br>An open-source desktop automation agent for Windows, written in Rust.</h3>
 
 <p align="center">
-  Ask in plain words, by voice or text. SkyNet looks at your screen, plans with the model <b>you</b> pick<br>
+  SkyNet is an AI desktop agent that controls your Windows PC by voice or text (computer use).<br>
+  Windows 10 and 11 have a released setup; the macOS app and the Linux client are built from source today.
+</p>
+
+<p align="center">
+  Ask in plain words. SkyNet looks at your screen, plans with the model <b>you</b> pick<br>
   (Claude, OpenAI, Gemini, OpenRouter, DeepSeek or a local model)<br>
   and clicks, types and points for you, with a safety gate on every single step.<br>
   The offline Demo needs no key and only shows a plan.

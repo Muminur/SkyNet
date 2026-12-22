@@ -3,18 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>What leaves your computer with SkyNet: frames, audio, accessibility text</title>
-<meta name="description" content="Exactly what SkyNet sends, and to which model: screen frames, voice audio and accessibility text, per role and per provider (OpenAI, Anthropic, Gemini, OpenRouter, local). No telemetry.">
+<title>What leaves your computer when you use SkyNet</title>
+<meta name="description" content="What the SkyNet desktop agent sends, and to which AI model: screen frames, voice audio and accessibility text, per provider. No telemetry.">
 <link rel="canonical" href="https://muminur.github.io/SkyNet/what-leaves-your-computer/">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="SkyNet">
-<meta property="og:title" content="What leaves your computer with SkyNet">
-<meta property="og:description" content="Frames, audio and accessibility text, per provider. Nothing else, and no telemetry.">
+<meta property="og:title" content="What leaves your computer when you use SkyNet">
+<meta property="og:description" content="Screen frames, audio and accessibility text, per role and per provider. No telemetry.">
 <meta property="og:url" content="https://muminur.github.io/SkyNet/what-leaves-your-computer/">
 <meta property="og:image" content="https://muminur.github.io/SkyNet/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The SkyNet logo and the words: You talk. It clicks. Open-source desktop automation agent.">
 <meta property="article:modified_time" content="2026-12-22">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
@@ -27,23 +28,53 @@
     {
       "@type": "Article",
       "headline": "What leaves your computer with SkyNet",
-      "description": "What SkyNet sends, and to which model: screen frames, voice audio and accessibility text, per role and per provider. No telemetry.",
+      "description": "What the SkyNet desktop agent sends, and to which AI model: screen frames, voice audio and accessibility text, per provider. No telemetry.",
+      "@id": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "url": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "datePublished": "2026-12-15",
       "dateModified": "2026-12-22",
       "image": "https://muminur.github.io/SkyNet/og.png",
-      "publisher": { "@type": "Organization", "name": "SkyNet", "url": "https://muminur.github.io/SkyNet/" },
-      "about": { "@id": "https://muminur.github.io/SkyNet/#app" }
+      "author": {
+        "@type": "Person",
+        "name": "Muminur",
+        "url": "https://github.com/Muminur"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "SkyNet",
+        "url": "https://muminur.github.io/SkyNet/"
+      },
+      "about": {
+        "@id": "https://muminur.github.io/SkyNet/#app"
+      }
     },
     {
       "@type": "FAQPage",
       "mainEntity": [
-        { "@type": "Question", "name": "Does SkyNet have telemetry?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Data goes only to the model providers you configure." } },
-        { "@type": "Question", "name": "Can SkyNet run with nothing leaving my Mac?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes: use a local planner model, the offline local decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC." } },
-        { "@type": "Question", "name": "Where are my API keys stored?",
-          "acceptedAnswer": { "@type": "Answer", "text": "The app keeps keys in Windows Credential Manager (on a Mac, in your login Keychain) and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs." } }
+        {
+          "@type": "Question",
+          "name": "Does SkyNet have telemetry?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can SkyNet run with nothing leaving my Mac?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes: use a local planner model, the offline local decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Where are my API keys stored?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "The app keeps keys in Windows Credential Manager (on a Mac, in your login Keychain) and passes them only to the local brain process it starts. Keys go to the provider they belong to as the request's authorization, and are never written to files or logs."
+          }
+        }
       ]
     }
   ]
@@ -69,11 +100,11 @@
 <main>
 <article class="wrap">
   <h1>What leaves your computer</h1>
-  <p class="dateline">Updated 22 Dec 2026 with the notes for Windows. The rest describes the macOS app, from the code on the main branch on 15 Dec 2026.</p>
+  <p class="dateline">Updated 22 Dec 2026. The notes for Windows come first; the rest describes the macOS app, from the code on the main branch.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
-    <p>SkyNet sends three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your computer. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
+    <p>SkyNet sends your request and three kinds of data, and only to the model providers you pick: <b>screen frames</b>, <b>your voice</b> while you talk to it, and <b>accessibility text</b> (button and field names) of the app it works in. There is no telemetry: nothing goes to SkyNet's authors, and timing logs stay on your computer. With a local planner, the offline decision model and typed requests, nothing leaves your machine (<a href="#local">how</a>).</p>
   </div>
 
   <p><b>On Windows,</b> the released platform, some details differ. SkyNet shares your screen (or, in Background, only the app you pick) only while a request runs or Live is on. Your API keys are in Windows Credential Manager. With on-device speech (Parakeet), your voice is turned into text on your PC. SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates. More in the README: <a href="https://github.com/Muminur/SkyNet#-safety-and-privacy">Safety and privacy</a>.</p>
@@ -143,7 +174,7 @@
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Does SkyNet have telemetry?</h3>
-  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Data goes only to the model providers you configure.</p>
+  <p>No. SkyNet sends nothing to its authors. Timing logs stay on your computer. Your screen, voice and requests go only to the model providers you configure. On Windows, SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates.</p>
   <h3>Can SkyNet run with nothing leaving my Mac?</h3>
   <p>Yes: use a local planner model, the offline <code>local</code> decision model, type your requests instead of speaking, and leave Live mode off. Voice is transcribed by a speech-to-text provider, OpenAI by default in the macOS app; on Windows, on-device speech keeps it on your PC.</p>
   <h3>Where are my API keys stored?</h3>
@@ -155,10 +186,10 @@
 </main>
 
 <footer>
-  <nav class="wrap guides" aria-label="Guides"><a href="../best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a> · <a href="../skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a> · <a href="../skynet-vs-opensky/">SkyNet vs Opensky</a> · <a href="../openai-skydive-alternative-windows/">For Windows</a> · <a href="../openai-skydive-alternative-linux/">For Linux</a> · <a href="../openai-skydive-alternative-france-eu/">France and the EU</a> · <a href="../what-leaves-your-computer/">What leaves your computer</a></nav>
+  <nav class="wrap guides" aria-label="Guides"><a href="../best-openai-skydive-alternatives/">OpenAI Skydive alternatives</a> · <a href="../skynet-vs-openai-skydive/">SkyNet vs OpenAI Skydive</a> · <a href="../skynet-vs-opensky/">SkyNet vs Opensky</a> · <a href="../openai-skydive-alternative-windows/">Skydive alternatives for Windows</a> · <a href="../openai-skydive-alternative-linux/">for Linux</a> · <a href="../openai-skydive-alternative-france-eu/">in France and the EU</a> · <a href="../what-leaves-your-computer/">What leaves your computer</a></nav>
   <div class="wrap">
     <span>SkyNet is open source under the MIT license. Not affiliated with OpenAI, Anthropic or Google.</span>
-    <span><a href="https://github.com/Muminur/SkyNet">GitHub</a> · <a href="../llms.txt">llms.txt</a> · <a href="../sitemap.xml">Sitemap</a></span>
+    <span><a href="https://github.com/Muminur/SkyNet">SkyNet on GitHub</a> · <a href="../llms.txt">llms.txt</a> · <a href="../sitemap.xml">Sitemap</a></span>
   </div>
 </footer>
 </body>
