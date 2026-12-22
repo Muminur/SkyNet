@@ -10,7 +10,7 @@ License: MIT
 
 - Free and open source (MIT). You pay only your own model API usage, or nothing with a local model.
 - Models: OpenAI, Anthropic, Google Gemini, OpenRouter, or local with Ollama or LM Studio. OpenAI Skydive works only with OpenAI's model and needs a ChatGPT Pro plan ($100+ a month) or a Business Premium seat.
-- Platforms: Windows 10 and 11 (x64) is the released platform: v0.2.0, a per-user setup, SkyNet-Setup.exe, not signed yet and with no in-app updates yet, from https://github.com/Muminur/SkyNet/releases/latest. Nobody has yet run a request with this version on a real Windows PC. macOS 14 or later on Apple silicon (Intel Macs are not supported): built from source, no download is released. Linux: a preview, built from source.
+- Platforms: Windows 10 and 11 (x64) is the released platform: v0.2.0, a per-user setup, SkyNet-Setup.exe, not signed yet and with no in-app updates yet, from https://github.com/Muminur/SkyNet/releases/latest. Its author has run version 0.2.0 on a real Windows 11 desktop and tested many tasks that it finished. macOS 14 or later on Apple silicon (Intel Macs are not supported): built from source, no download is released. Linux: a preview, built from source.
 - Background mode: acts inside an app without moving your mouse pointer, so you can keep working.
 - MCP server: other agents (Claude Code, Codex, Cursor) can drive it.
 - Safety: checks enforced in code on your computer, including a confirmation before sending messages, deleting, buying or paying. Press Esc twice to stop everything.

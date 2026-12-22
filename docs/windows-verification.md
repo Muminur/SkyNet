@@ -1,17 +1,18 @@
 # Windows app verification
 
 What was checked on SkyNet's native Windows app (`clients/app`, Rust and
-Slint 1.15.1, software renderer, winit backend) and how. With the 0.2.0
-setup, only installing and looking was done on a real PC (Windows 11, next
-section): no request has been run with a real model. Most rows were run on
+Slint 1.15.1, software renderer, winit backend) and how. SkyNet's author has
+run version 0.2.0 on a real Windows 11 desktop and tested many tasks that it
+finished (next section). That use was not recorded feature by feature, so the
+tables below do not count it. Most rows were run on
 earlier builds of this branch (the installed app, on Windows 10) and say so.
 The two sections dated 2026-12-19 say what was run on the repo's own test
 window that day (Windows 11, an earlier stage of the code), and what the
 real-desktop tests of the final code did when they were started again (every
-start stopped at a locked desktop, so they have not run), and the last
-section lists what has not been verified on a real PC at all. "The final
+start stopped at a locked desktop, so none of those starts ran them), and the
+last section lists what has not been confirmed on a real PC. "The final
 code" there means the code of 2026-12-20: it has changed since, and no
-real-desktop test was run on the later code.
+run of the real-desktop tests on the later code is on record.
 
 ## The 0.2.0 setup on Windows 11 (recorded 2026-12-21 and 2026-12-22)
 
@@ -21,9 +22,15 @@ real-desktop test was run on the later code.
   and lists.
 - **2026-12-22:** a setup built from commit 42304c1 was installed on a
   Windows 11 PC without a window. The installed files and the version were
-  checked, and `skynet --shots` drew its pictures. The tray app was not used.
+  checked, and `skynet --shots` drew its pictures. The tray app was not used
+  in that check.
+- **2026-12-22, the author's own use:** the author has run SkyNet on a
+  Windows 11 Pro desktop and tested many tasks that it finished. It was a
+  0.2.0 build of the same source as the published setup (one internal
+  variable name differs), installed with the per-user setup. Which models,
+  modes and features were used was not recorded.
 
-No request was run with a real model in either.
+The first two checks ran no request.
 
 ## UI
 
@@ -134,7 +141,7 @@ Groq tab.
 | On-device speech (Parakeet) | The installed brain transcribed a spoken request ("Open the start menu and search for notepad.") correctly: 0.87 s once warm. The first request after start took 27.7 s with no preload and 8.5 s with preload alone; with the preload also running one second of silence through the model, the first request took 1.17 s. Those timings are from an earlier build that could load the model in the background. The current build never preloads: the model is loaded by the first push to talk that needs it (`local_speech.rs`, `tests/speech_on_demand.rs`), so the first request after the brain starts is the slow one, as in the 27.7 s run. The time on the current build, and the memory a loaded model takes, were not measured | Pass (earlier build); first-request time on the current build not measured | brain answers |
 | Speech model download | Settings > Voice has a picker, a status line and a Download button. The first try failed with HTTP 404: the model repository's history had been rewritten upstream, so the pinned commit was gone. Re-pinned to the commit holding exactly the pinned files and SHA-256s (0cd69d3); the download then showed progress and finished in about 100 s: "Parakeet v3 is on this computer." | Pass (after fix) | `settings-voice.png` |
 | Spoken replies | Turned on, "say: SkyNet is ready" ran with SAPI voices present (David, Zira); sound not observable remotely | Pass (no error) | history |
-| Live | With the offline `fake:fixture` model: Live on shows "Listening and watching", off again cleanly. No Gemini or OpenAI key on this PC, so real Live was not run. The current build also asks before the first use of each company (Use or Cancel) and names who receives the microphone and screen; the question's rules and wording and the brain's refusal were tested in pieces (unit tests, a real brain against a fake model), not end to end, and never against a real Gemini or OpenAI account. The current build also starts that offline try-out in Dry-run only: in any other mode the switch stays off and the popover says to switch to Dry-run or choose a Live model (unit tests in `live.rs`; the brain's own refusal for a Demo session: `tests/demo_never_acts.rs`). That was not tried on a real PC | Pass (fake, earlier build); the Dry-run-only start, real Live and the question: not verified on a real PC | `live-on.png` |
+| Live | With the offline `fake:fixture` model: Live on shows "Listening and watching", off again cleanly. No Gemini or OpenAI key on this PC, so real Live was not run. The current build also asks before the first use of each company (Use or Cancel) and names who receives the microphone and screen; the question's rules and wording and the brain's refusal were tested in pieces (unit tests, a real brain against a fake model), not end to end, and never against a real Gemini or OpenAI account. The current build also starts that offline try-out in Dry-run only: in any other mode the switch stays off and the popover says to switch to Dry-run or choose a Live model (unit tests in `live.rs`; the brain's own refusal for a Demo session: `tests/demo_never_acts.rs`). That is not confirmed on a real PC | Pass (fake, earlier build); the Dry-run-only start, real Live and the question: not verified on a real PC | `live-on.png` |
 | History | List, search ("count"), detail with plain-words steps, Copy log (Mac format, tab and seconds), Replay in Dry-run (a new dry-run task) | Pass | `history.png`, `history-detail.png` |
 | Memory and app notes | Remembered tasks listed; running apps listed (Claude, FxSound, Notepad); a note added for Notepad and removed again, checked with `skynet-brain notes --json list` | Pass | `memory-notes-dark.png` |
 | Theme | Dark applied at once to every open window, title bars included; back to System turns everything light again, title bars too (fixed) | Pass | `settings-dark.png` |
@@ -308,10 +315,10 @@ What ran:
   final code. Each start took about 0.1 s and ended the same way: **1 passed
   and 22 failed**, every failure at the precondition "the desktop is locked;
   unlock it and run again". The one that passed
-  (`backends_are_made_again_on_a_new_thread`) does not use the desktop. So the
-  gated suite did **not** run on the final code: 22 of its 23 tests stopped at
-  that check, before any of them started the fixture. The two new tests have
-  never run on a desktop in any form. The other 20 passed only in the 21-test
+  (`backends_are_made_again_on_a_new_thread`) does not use the desktop. So none
+  of these starts ran the gated suite on the final code: 22 of its 23 tests stopped at
+  that check, before any of them started the fixture. No run of the two new
+  tests on a desktop is on record, in any form. The other 20 passed only in the 21-test
   run above, before the later changes to the focus check (the wait after UI
   Automation element actions, the budget of 8 s plus 200 ms for each later
   part of a typed text, at most 20 s) and to some of those tests. They need to
@@ -357,24 +364,24 @@ Limits that stand after this run:
   part, at most 20 s for all the checks of a line (the brain waits 30 s for a
   line's result): a text with very many parts stops part way as unchecked and
   says how many characters it typed (it was 8 s for the whole line). Neither
-  change has run on a real desktop.
+  change is confirmed on a real desktop.
 - UI Automation knows only what an app reports. An app that exposes no
   accessibility tree can look as if it had no password field. Only the
   fixture was run against this.
 
 ## Not verified on a real PC
 
-None of the following has been run on a real Windows PC with the current
-build. Where a test or an earlier build covers part of it, that is said.
+None of the following is confirmed on a real Windows PC with the current
+build. The author has used version 0.2.0 on a real Windows 11 desktop (the
+0.2.0 section above), but which of these that use touched was not recorded.
+Where a test or an earlier build covers part of an item, that is said.
 
-- **Requests in the installed app, with the current build.** It was only
-  installed, started and looked through (the 0.2.0 section above). The rows of
+- **Each feature one by one, with the current build.** The rows of
   "Features on a real PC" and of the single-file installer were run on an
   earlier build, on Windows 10 Home 19045, and the task rows with one model
-  (`anthropic:claude-haiku-5-5`): no run of another provider is on record.
+  (`anthropic:claude-haiku-5-5`): no row for another provider is on record.
   The logo section was checked on a build that is older than the current
-  tree too. On Windows 11 tasks were run only on the repo's own test window
-  (`skynet-fixture`), never through the installed app.
+  tree too.
 - **The password question in the tray app's own pill.** The tests that cover
   it answer the question themselves: the tray app's pill window was not
   involved (see the table above, "The real `skynet-brain.exe` and the real
@@ -384,11 +391,11 @@ build. Where a test or an earlier build covers part of it, that is said.
   brain and a scripted client
   (`clients/brain/server/tests/demo_never_acts.rs`,
   `clients/app/src/brain_pair.rs`), the Dry-run-only start by unit tests only
-  (`live.rs`). Neither was tried on a real PC.
+  (`live.rs`). Neither is confirmed on a real PC.
 - **Live against a real Gemini or OpenAI account.** The question SkyNet asks
   before the first use of each company (Use, Cancel), the restart that Use
   causes and whether Live starts after it, the withdrawal button and the
-  Allow switches were not run with a real key. Covered: the rules and wording
+  Allow switches are not confirmed with a real key. Covered: the rules and wording
   by unit tests, and the brain's refusal by a real brain against a fake model
   (`clients/app/src/brain_pair.rs`; those tests need this workspace's
   `skynet-brain.exe`, built after every brain source: with none, another
@@ -396,22 +403,22 @@ build. Where a test or an earlier build covers part of it, that is said.
   `SKYNET_REQUIRE_BRAIN=1` is set, which makes them fail). The offline
   try-out's Dry-run-only start is covered by unit tests only.
 - **A Gemini key that starts with `AQ.`, against Google.** SkyNet accepts
-  that shape (and `AIza`), checked by unit tests only. No such key was tried
-  against Google's servers.
+  that shape (and `AIza`), checked by unit tests only. No check of such a key
+  against Google's servers is on record.
 - **Esc twice and the Ctrl+Space hotkey on the current build.** Both were
   checked on an earlier build (Esc twice stopped a task in 0.65 s).
 - **Password fields in real apps:** real browsers, Microsoft Store (UWP)
   apps and WPF apps. Only a classic edit control with the password style and
-  a UI Automation search over the fixture were run.
+  a UI Automation search over the fixture are on record.
 - **Drive beyond its consent dialog.**
 - **The final tree's gated tests (`e2e_background.rs`).** Started 12 times
   (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
   nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on
-  a locked desktop (above), so the suite has not run on the final code. Never
-  run on a desktop in any form:
+  a locked desktop (above), so no full run on the final code is on record. No
+  run on a desktop is on record in any form for
   `a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there`
   and `a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field`.
-  Not run since the focus check changed (the wait after UI Automation element
+  Not confirmed since the focus check changed (the wait after UI Automation element
   actions, the budget of 8 s plus 200 ms for each later part of a typed
   text, at most 20 s): the other 20, including `type #N`, the unknown-focus
   and hung-UI-Automation tests and the real brain's question before typing
@@ -433,18 +440,18 @@ build. Where a test or an earlier build covers part of it, that is said.
   offline): last run on an earlier build, see above. Only the installs of the
   0.2.0 section were done since.
 - **Remove my data too** (`skynet.exe --remove-user-data`, the uninstall
-  page's checkbox): not run on a real PC, see the single-file installer table.
+  page's checkbox): not confirmed on a real PC, see the single-file installer table.
   Its folder removal and its conditions are unit-tested.
 - **A spoken request through a real microphone, and the first push to talk
   after the brain starts, on the current build** (the model loads then), and
   the memory a loaded model takes. On the earlier build the microphone did
-  not pick up audio played from the speakers, so a person speaking was never
-  tried ("real voice: owner to try" in the table above).
+  not pick up audio played from the speakers, so a person speaking is not
+  confirmed ("real voice: owner to try" in the table above).
 - **The popover's capped message banner and the Voice step's handlers in
-  setup:** not looked at on a real screen. A long message scrolls inside the
+  setup:** not confirmed on a real screen. A long message scrolls inside the
   banner (capped at 116 px, 72 px in a short window), and a question with
-  Use and Cancel under it is shown whole. Only offscreen pictures
-  (`skynet --shots`) were looked at: `popover-live-offer` (400 x 560) shows
+  Use and Cancel under it is shown whole. The pictures looked at
+  are offscreen ones (`skynet --shots`): `popover-live-offer` (400 x 560) shows
   the whole question, both buttons and the task list, and
   `popover-live-offer-short` (400 x 420) the whole question and both buttons,
   with the task list shrunk to a sliver.

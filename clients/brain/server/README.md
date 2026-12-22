@@ -399,8 +399,8 @@ out to be at a plain field going through the gate again, a `type #N` pill
 that never shows the text, and a Dry-run that keeps typed lines masked),
 `tests/client_pair.rs` (this brain
 against the real Rust client, with fake input), and the Windows client's
-`tests/e2e_background.rs`, which has not run in its final form on a real
-desktop (see `docs/windows-verification.md`).
+`tests/e2e_background.rs`, of which no run in its final form on a real
+desktop is on record (see `docs/windows-verification.md`).
 
 ## Layout
 

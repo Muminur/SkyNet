@@ -136,8 +136,8 @@ terminal running `skynet-windows`. The client says so before the first frame.
 Drive mode needs a consent UI the headless binary does not have, so
 `skynet-windows` refuses `--mode drive` today (TODO in
 `clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on a Windows desktop, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+any OS and, on a Windows desktop, by `tests/e2e_windows.rs`; none is
+confirmed on a real desktop yet.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -210,7 +210,7 @@ cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test 
 See `docs/windows-verification.md` for what was checked and the known
 limits.
 
-## What has run on real Windows, and what has not
+## What has run on real Windows, and what is not confirmed
 
 The real backends under `src/win/` run for real in the installed SkyNet app
 and in the gated tests against the fixture app. `docs/windows-verification.md`
@@ -227,17 +227,19 @@ has the dates, builds and results; in short:
   blocked by a locked desktop (twice on the evening of 2026-12-19 and once on
   2026-12-20, on slightly older code, and nine times on 2026-12-20, on the
   final code): each had 22 stop at the "desktop is locked" check and 1, which
-  does not need the desktop, pass. So the final tests have not run on a real
-  desktop: the two new ones in no form, and the other 20 only at that
+  does not need the desktop, pass. So no run of the final tests on a real
+  desktop is on record: the two new ones in no form, the other 20 only at that
   earlier stage, before the changes to the focus check since (the wait after
   element actions, the longer budget for long texts, at most 20 s) and to
   some of those tests.
 - On a Windows 11 PC the 0.2.0 setup was installed, started and looked
-  through (by 2026-12-21), and a newer build installed (2026-12-22). No request
-  was run with a real model: the task checks above are from earlier builds,
-  on Windows 10.
+  through (by 2026-12-21), and a newer build installed (2026-12-22).
+- SkyNet's author has run version 0.2.0 on a real Windows 11 desktop and
+  tested many tasks that it finished (2026-12-22). Which features that used
+  was not recorded; the task checks above are from earlier builds, on
+  Windows 10.
 
-Not run on a real PC: Drive beyond its consent dialog (SendInput, takeover by
+Not confirmed on a real PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
 monitors), password fields in real browsers, UWP and WPF apps, Esc twice and
 Ctrl+Space with the current build, Live against a real Gemini or OpenAI

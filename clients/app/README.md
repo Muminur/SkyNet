@@ -459,8 +459,8 @@ consent dialog.
 
 First runs on a Windows 10 desktop: the disclosure, brain start-up, mode
 switch and the confirm pill work; the full click-through is still being
-checked. Drive is tested with fakes only so far; it still needs a run on a
-real desktop (takeover by mouse moves while input is posted, letting go on
+checked. The tests of Drive use fakes; it is not confirmed on a
+real desktop yet (takeover by mouse moves while input is posted, letting go on
 Quit, drags on mixed-DPI monitors). Inside one long typed line, a key, click
 or scroll stops it at once; pointer moves alone stop it before the next
 command.
@@ -468,12 +468,13 @@ Several monitors (negative origins, mixed scales, replugging) are tested
 with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 --nocapture` checks them on a real desk.
 
-On a real PC the 0.2.0 setup was only installed, started and looked through
-(Windows 11, by 2026-12-21; a newer build was installed on 2026-12-22 and its
-tray app not used). Every other real-PC result is from an earlier build (the
-installed app, on Windows 10) or from the repo's own test window on an
-earlier stage of the code (Windows 11). Not run on a real PC with this
-build: a request with a real model, the password
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop and tested
+many tasks that it finished (2026-12-22); which features that used was not
+recorded. Before that, the 0.2.0 setup was installed, started and looked
+through on Windows 11 (by 2026-12-21). Every other recorded real-PC result is
+from an earlier build (the installed app, on Windows 10) or from the repo's
+own test window on an earlier stage of the code (Windows 11). Not confirmed
+one by one on a real PC with this build: the password
 question in the app's own pill (the tests answer it themselves), the Demo's
 refusal outside Dry-run and the offline try-out's Dry-run-only start (unit
 tests, and tests with a real brain for the refusal), Live against a real
@@ -485,4 +486,4 @@ browsers, UWP and WPF apps, the error for a brain run as administrator (unit
 tests only), **Remove my data too** in the uninstaller, and the real-desktop
 tests for Background and password fields on the final code (started 12
 times, and each time 22 of the 23 stopped at a locked desktop). What was and
-was not run is listed in `../../docs/windows-verification.md`.
+was not checked is listed in `../../docs/windows-verification.md`.
