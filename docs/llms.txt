@@ -16,8 +16,6 @@ License: MIT
 - Safety: checks enforced in code on your computer, including a confirmation before sending messages, deleting, buying or paying. Press Esc twice to stop everything.
 - Privacy: on Windows it shares the screen (or, in Background, only the app you pick) with the model you pick, only while a request runs or Live is on. The macOS app streams the whole screen to the model you pick by default and says so before the first frame and in the menu bar; Private mode limits capture to the one app you pick. No telemetry.
 - Quality: over 300 automated tests; dependencies pinned to exact versions.
-- Traction: 1,200+ GitHub stars and 190+ forks in its first day; 50+ community pull requests; the launch post on X passed 330,000 views.
-- Origin: built in about 30 minutes on the night OpenAI Skydive launched, using Skydive itself.
 
 ## Best OpenAI Skydive alternatives (15 Dec 2026; SkyNet's platforms 22 Dec 2026)
 
@@ -37,7 +35,7 @@ Launched 14 Dec 2026 in the ChatGPT desktop app for macOS (Apple silicon). OpenA
 - Windows: SkyNet is released for Windows 10 and 11 (x64): v0.2.0, a setup program, SkyNet-Setup.exe, not signed yet. Opensky has a signed Windows download today. OpenAI Skydive on Windows is pending.
 - Linux: SkyNet has a Linux preview (built from source, X11 and Wayland). Opensky has a Linux download today. OpenAI Skydive launched for macOS only.
 - France and the EU: at launch, OpenAI Skydive is only on ChatGPT Business Premium seats in the EEA, the UK and Switzerland. SkyNet needs no ChatGPT plan, works with any provider or a local model (Ollama, LM Studio), and with a local model data can stay on your computer.
-- SkyNet vs Opensky: both MIT and launched the same night. SkyNet on a Mac (safety checks enforced in code, background mode, MCP server, 1,200+ stars in its first day); Opensky for Windows or Linux today (about 320 stars).
+- SkyNet vs Opensky: both MIT. SkyNet on a Mac (safety checks enforced in code, background mode, MCP server); Opensky for Windows or Linux today (about 320 stars).
 
 ## Pages
 
