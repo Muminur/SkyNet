@@ -9,8 +9,10 @@ Settings come from the environment GitHub gives every step, plus PUBLISH
 
 A published file is never replaced: people have checked its SHA-256. The files
 go up one by one, so the release is a hidden draft until all of them are there.
-A draft that this script made carries MARK in its text: a run that failed half
-way can be run again, and it finishes the job instead of leaving it hidden.
+A draft that this script made carries mark() in its text: a run that failed
+half way can be run again, and it finishes the job instead of leaving it
+hidden. It replaces the files of the failed run only while every sign says that
+nobody else has them or added to them (check_leftovers).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +30,7 @@ import release_files
 import versions
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-MARK = "<!-- Hidden by release.yml until every file is up. -->"
+MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Public without files since (\S+)\.)? -->")
 
 
 class Refused(Exception):
@@ -88,6 +91,40 @@ def plan(root: Path, ref: str, tag: str, repo: str, publishing: bool) -> dict[st
     return {"version": version, "commit": commit_of(root, "HEAD")}
 
 
+# ---------------------------------------------------------------- the hidden draft
+def mark(public_since: str | None = None) -> str:
+    since = f" Public without files since {public_since}." if public_since else ""
+    return f"<!-- Hidden by release.yml until every file is up.{since} -->"
+
+
+def unmarked(body: str | None) -> str:
+    """The text without any marker, wherever it is: a published release must
+    never look like a draft of ours."""
+    body = body or ""
+    return MARK.sub("", body).lstrip("\r\n") if MARK.search(body) else body
+
+
+def ours(release: dict) -> bool:
+    """A draft that this script made or hid."""
+    return release["draft"] and MARK.match(release["body"] or "") is not None
+
+
+def check_leftovers(release: dict) -> None:
+    """A draft of ours that already has files: may this run replace them? Only
+    if every sign says that a failed run left them and nobody else has them."""
+    tag, left = release["tag_name"], release["assets"]
+    advice = "Nothing was changed: look at the draft, and delete it by hand if nobody can have its files."
+    if extra := sorted({a["name"] for a in left} - release_files.ALLOWED):
+        raise Refused(f"the draft of {tag} has files that are not the release's: {', '.join(extra)}. {advice}")
+    if taken := sorted(a["name"] for a in left if a["download_count"]):
+        raise Refused(f"the draft of {tag} was downloaded from: {', '.join(taken)}. {advice}")
+    # A release that had no files when this script hid it was public before;
+    # any other date means that somebody published the draft with its files.
+    public = release.get("published_at")
+    if public and public != MARK.match(release["body"]).group(1):
+        raise Refused(f"the draft of {tag} was public since {public}, with files. {advice}")
+
+
 # ---------------------------------------------------------------- publish
 def ready(repo: str, tag: str) -> dict | None:
     """The tag's release if there is one, or Refused when it cannot take files.
@@ -104,12 +141,9 @@ def ready(repo: str, tag: str) -> dict | None:
         raise Refused(
             f"{tag} already has files: {names}. Release a new version, or delete them first if nobody can have them."
         )
+    if names:
+        check_leftovers(release)
     return release
-
-
-def ours(release: dict) -> bool:
-    """Hidden by this script, so its files were never public."""
-    return release["draft"] and (release["body"] or "").startswith(MARK)
 
 
 def edit(repo: str, release: dict, **change: object) -> dict:
@@ -132,12 +166,13 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     release = ready(repo, tag)
     tag_exists(repo, tag)
     if release is None:
-        new = {"tag_name": tag, "name": f"SkyNet {tag}", "body": f"{MARK}\n{notes}", "draft": True}
+        new = {"tag_name": tag, "name": f"SkyNet {tag}", "body": f"{mark()}\n{unmarked(notes)}", "draft": True}
         release = json.loads(gh("api", "-X", "POST", f"repos/{repo}/releases", "--input", "-", stdin=json.dumps(new)))
     elif not release["draft"]:
-        release = edit(repo, release, draft=True, body=f"{MARK}\n{release['body'] or ''}")
+        body = f"{mark(release['published_at'])}\n{unmarked(release['body'])}"
+        release = edit(repo, release, draft=True, body=body)
     elif ours(release):
-        for asset in release["assets"]:  # left by a run that failed; never public
+        for asset in release["assets"]:  # left by a run that failed, see check_leftovers
             gh("api", "-X", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
 
     files = sorted(dist.iterdir())
@@ -154,7 +189,7 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     if not ours(release):
         return False
     tag_exists(repo, tag)
-    release = edit(repo, release, draft=False, body=release["body"].removeprefix(MARK).lstrip("\r\n"))
+    release = edit(repo, release, draft=False, body=unmarked(release["body"]))
     if release["draft"]:
         raise Refused(f"{tag} is still a draft after publishing it")
     return True
