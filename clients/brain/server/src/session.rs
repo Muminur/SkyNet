@@ -2249,6 +2249,10 @@ mod tests {
         let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false), broken: AtomicBool::new(false) });
         s.lock().live_starting = Some(backend.clone());
         s.live_connect(backend, false).unwrap();
+        // The label is sent within microseconds, so its place among the events
+        // below could be luck: it was out before the model's events were let go.
+        let agent = s.lock().live.clone().unwrap();
+        assert_eq!(*agent.label_at_on.lock().unwrap(), "Listening");
         let mut seen = vec![];
         // `say` runs on a thread of its own: read until both it and the state came.
         while !["say", "live.state"].iter().all(|k| seen.iter().any(|s: &String| s.starts_with(k))) {

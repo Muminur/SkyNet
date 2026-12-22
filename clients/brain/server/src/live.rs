@@ -192,6 +192,9 @@ pub struct LiveAgent {
     stop: Arc<AtomicBool>,
     audio_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
     loops: Mutex<Vec<JoinHandle<()>>>,
+    /// The session's label when `told_on` was called.
+    #[cfg(test)]
+    pub(crate) label_at_on: Mutex<String>,
 }
 
 /// A started agent on its way to `told_on`. When that never comes (a return
@@ -227,6 +230,8 @@ impl LiveAgent {
             stop: Arc::new(AtomicBool::new(false)),
             audio_tx: Mutex::new(None),
             loops: Mutex::new(vec![]),
+            #[cfg(test)]
+            label_at_on: Mutex::default(),
         }
     }
 
@@ -271,6 +276,8 @@ impl LiveAgent {
 
     /// The session told the client that Live is on.
     pub fn told_on(&self) {
+        #[cfg(test)]
+        self.label_at_on.lock().unwrap().clone_from(&self.s.lock().status);
         self.set(&self.on);
     }
 
