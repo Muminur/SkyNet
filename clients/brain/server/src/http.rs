@@ -220,9 +220,11 @@ fn request_stoppable(
     }
     // Bounded: a reader that falls behind slows the server down, as a socket does.
     let (tx, rx) = sync_channel::<Piece>(16);
+    let job = stop.clone();
     std::thread::Builder::new()
         .name("skynet-http".into())
         .spawn(move || {
+            let _job = job.map(crate::cancel::scope); // a stopped request is not sent again
             let headers: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             let mut resp = match request_here(&method, &url, &headers, body.as_deref(), timeout) {
                 Ok(r) => r,

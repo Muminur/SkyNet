@@ -67,7 +67,9 @@ pub fn send<R>(send: impl Fn(Duration) -> Result<R, ureq::Error>) -> Result<R, u
         e.kind(),
         ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
     ));
-    if lost && !sent.opened && !sent.answered { send(Duration::ZERO) } else { r }
+    // Not for a job that was stopped meanwhile (`cancel::scope`).
+    let wanted = !crate::cancel::is_set(&crate::cancel::current());
+    if lost && !sent.opened && !sent.answered && wanted { send(Duration::ZERO) } else { r }
 }
 
 /// ureq's own connector, noting for `send` what the connections do. ureq
@@ -243,6 +245,35 @@ mod tests {
         assert!(post(&s, "k", None).is_ok());
         assert_eq!(post(&s, "k", None), Ok((200, b"ok".to_vec())));
         assert_eq!((s.accepted(), s.requests().len()), (2, 3));
+    }
+
+    /// The job is stopped while its request waits on a kept connection, and
+    /// only then is the connection lost: nobody wants the request any more.
+    #[test]
+    fn a_stopped_request_is_not_sent_again() {
+        for stopped in [true, false] {
+            let s = serve(|n| {
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(600));
+                    return HANG_UP;
+                }
+                answer(OK)
+            });
+            assert!(post(&s, "k", None).is_ok());
+            let stop = Arc::new(AtomicBool::new(false));
+            let _job = crate::cancel::scope(stop.clone());
+            let requests = s.requests.clone();
+            std::thread::spawn(move || {
+                while requests.lock().unwrap().len() < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(stopped, Ordering::SeqCst);
+            });
+            let got = post(&s, "k", None);
+            std::thread::sleep(Duration::from_millis(1200));
+            let (want, sent) = if stopped { (Err("stopped".into()), 2) } else { (Ok((200, b"ok".to_vec())), 3) };
+            assert_eq!((got, s.requests().len()), (want, sent), "stopped: {stopped}");
+        }
     }
 
     #[test]
