@@ -162,7 +162,7 @@ check_linux_libraries() {
     exit !(h[1] + 0 > w[1] + 0 || (h[1] + 0 == w[1] + 0 && h[2] + 0 >= w[2] + 0))
   }' || fail "SkyNet needs glibc $MIN_GLIBC or newer (Ubuntu 24.04 or newer, for example), and this system has $glibc; nothing was installed"
   # ldconfig is often outside a user's PATH.
-  libs=$(PATH="$PATH:/usr/sbin:/sbin"; ldconfig -p 2>/dev/null) || libs=""
+  libs=$(env PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null) || libs=""
   case "$libs" in
     *libpipewire-0.3.so.0*) ;;
     *) fail "SkyNet needs the library libpipewire-0.3, which was not found (package libpipewire-0.3-0t64 on Ubuntu, pipewire-libs on Fedora); nothing was installed" ;;
