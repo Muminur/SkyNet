@@ -1,0 +1,73 @@
+# The macOS download, for ci.yml and release.yml: the same build and the same
+# check in both. Needs a checkout and an Apple silicon runner with Xcode.
+# UNSIGNED: an ad-hoc signature only. There is no developer identity, no
+# notarization and no secret here, and the check fails if that ever differs.
+# It runs on GitHub's machine only; it says nothing about a real desktop.
+name: Build and check the macOS DMG
+description: SkyNet-macOS.dmg, built, mounted, checked and uploaded as the artifact "macos"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      with:
+        python-version: "3.13"
+
+    - name: Show macOS, Xcode, the SDK and Swift
+      shell: bash
+      run: |
+        sw_vers
+        xcodebuild -version
+        xcrun --show-sdk-version
+        swift --version
+
+    # Empty on purpose: build_dmg.sh then takes its ad-hoc path.
+    - name: Build the DMG, unsigned
+      shell: bash
+      env:
+        SKYNET_SIGN_ID: ""
+        SKYNET_NOTARY_PROFILE: ""
+        SKYNET_NOTARY_KEY: ""
+        SKYNET_NOTARY_KEY_ID: ""
+        SKYNET_NOTARY_ISSUER: ""
+      run: make dmg
+
+    # Mounts it, checks the signature and the versions, and runs the app's own
+    # self-test: its bundled brain, the Demo model, one dry run, no permission.
+    - name: Mount it and run what is inside
+      shell: bash
+      env:
+        SKYNET_EXPECT_SIGNATURE: adhoc
+      run: |
+        SKYNET_EXPECT_VERSION=$(python3 scripts/ci/versions.py --print)
+        export SKYNET_EXPECT_VERSION
+        make dmg-check
+
+    - name: Keep the self-test's output when something failed
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: macos-logs
+        path: build/dmg/check
+        if-no-files-found: ignore
+        retention-days: 7
+
+    # The name docs/install.sh downloads.
+    - name: Give it its release name and checksum
+      shell: bash
+      run: |
+        mkdir -p dist/macos
+        cp dist/SkyNet.dmg dist/macos/SkyNet-macOS.dmg
+        cd dist/macos
+        shasum -a 256 SkyNet-macOS.dmg | tee SHA256SUMS.txt
+        ls -l
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: macos
+        path: |
+          dist/macos/SkyNet-macOS.dmg
+          dist/macos/SHA256SUMS.txt
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7

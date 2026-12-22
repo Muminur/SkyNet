@@ -132,8 +132,10 @@ check-windows:
 		"$$(rustup which --toolchain $(RUST_TOOLCHAIN) cargo)" check --locked --manifest-path $(CLIENTS) \
 		--workspace --all-targets --target $(WINDOWS_TARGET)
 
-test-linux:
-	cargo test --locked --manifest-path $(CLIENTS) -p skynet-linux
+# The Linux client and the core it runs on, with the core's end-to-end tests
+# against the real brain.
+test-linux: venv
+	SKYNET_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS) -p skynet-linux -p skynet-client-core
 
 check-linux:
 	$(RUSTUP) toolchain install $(RUST_TOOLCHAIN) --profile minimal --target $(LINUX_TARGET) --no-self-update
@@ -261,21 +263,22 @@ ci-secrets: tools-gitleaks
 	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
-# and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
+# and extras), the DMG's and the AppImage's hashed brain locks, the CI tools'
+# lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
 #
 # Each ignore names one advisory and why; any other advisory fails the gate.
 # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): a crash in Pillow's ImageMath integer
 # divide/modulo, which SkyNet does not call. No patched Pillow exists as of
 # 2026-12-22 (13.0.0 is the latest and is affected). Once a fixed release is
-# out, remove this ignore and bump the pin (pyproject.toml, and both brain
+# out, remove this ignore and bump the pin (pyproject.toml, and the brain
 # locks with scripts/dmg_brain.py lock).
 PIP_AUDIT_IGNORES := --ignore-vuln GHSA-rr9w-vmjp-9cg9
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --no-deps --disable-pip -r .scratch/ci/pins.txt
-	@if [ -f scripts/brain-lock.txt ]; then \
-		$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
+	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock.txt
+	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock-linux.txt
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 

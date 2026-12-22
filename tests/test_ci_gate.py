@@ -84,6 +84,29 @@ def test_local_actions_need_no_pin(gate, tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "step, expected",
+    [
+        ("- uses: actions/checkout@v7", "not pinned by full commit SHA"),
+        ("- continue-on-error: true", "continue-on-error"),
+        ("- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", None),
+    ],
+)
+def test_a_local_action_follows_the_same_rules(gate, tmp_path, step, expected):
+    """A step moved into a local action must not escape the pin."""
+    assert problems_of(gate, tmp_path, GOOD) == []
+    action = tmp_path / ".github" / "actions" / "x" / "action.yml"
+    action.parent.mkdir(parents=True)
+    action.write_text(f"name: x\nruns:\n  using: composite\n  steps:\n    {step}\n")
+    gate.ROOT = tmp_path
+    try:
+        problems = gate.workflows()
+    finally:
+        gate.ROOT = ROOT
+    assert len(problems) == (1 if expected else 0)
+    assert all(expected in p for p in problems)
+
+
 def test_the_repo_workflows_pass_the_policy(gate):
     assert gate.workflows() == []
 
@@ -104,6 +127,20 @@ def test_ci_gates_every_pull_request_and_main():
     crates = ("app", "windows", "client-core", "protocol", "gate", "lines", "brain")
     for crate in crates:
         assert re.search(rf"-p skynet-{crate}\b", text), crate
+
+
+def test_ci_builds_and_checks_the_macos_and_linux_downloads():
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    macos, linux = text.split("\n  macos:\n", 1)[1].split("\n  linux:\n", 1)
+    linux = linux.split("\n  security:\n", 1)[0]
+    # `make venv` first: without it the Swift tests against the brain skip.
+    assert macos.index("run: make venv") < macos.index("run: make ci-swift")
+    assert "uses: ./.github/actions/macos-dmg" in macos
+    assert "-m pytest -v -p no:cacheprovider tests/test_install_script.py" in macos
+    for command in ("run: make check-linux", "run: make test-linux", "run: make e2e-linux"):
+        assert command in linux, command
+    assert "uses: ./.github/actions/linux-appimage" in linux
+    assert "write" not in text.split("\npermissions:\n", 1)[1] and "secrets." not in text
 
 
 def test_every_python_dependency_is_pinned_exactly(gate, tmp_path):
