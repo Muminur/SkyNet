@@ -270,6 +270,7 @@ impl Iterator for ResponsesStream {
             let data = data.trim();
             if data == "[DONE]" {
                 self.done = true;
+                self.resp.finish();
                 return None;
             }
             let Ok(event) = serde_json::from_str::<Value>(data) else {
@@ -283,6 +284,7 @@ impl Iterator for ResponsesStream {
                 }
                 Some("response.completed") => {
                     self.done = true;
+                    self.resp.finish();
                     return None;
                 }
                 Some(kind @ ("error" | "response.failed" | "response.incomplete" | "response.refusal.done")) => {
@@ -320,6 +322,7 @@ impl Provider for OpenAIResponses {
         let mut resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
         if reasons && resp.status == 400 {
             body.as_object_mut().map(|b| b.remove("reasoning"));
+            let _ = resp.bytes(1 << 20); // to its end: the next request goes on the same connection
             resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
             self.plain = resp.is_success();
         }
@@ -782,6 +785,7 @@ impl Iterator for AnthropicStream {
                 }
                 Some("message_stop") => {
                     self.done = true;
+                    self.sse.finish();
                     return None;
                 }
                 _ => {}

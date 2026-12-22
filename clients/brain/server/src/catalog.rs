@@ -357,8 +357,9 @@ pub fn local(vendor: &str, cfg: &Config) -> Result<LocalList, LocalError> {
 
 pub fn fetch(url: &str) -> Result<Value, String> {
     let host = crate::config::parse_url(url).map(|u| u.host).unwrap_or_default();
-    let resp = http::get(url, &[("accept", "application/json".into())], Some(Duration::from_secs(15)))?;
+    let mut resp = http::get(url, &[("accept", "application/json".into())], Some(Duration::from_secs(15)))?;
     if resp.status >= 400 {
+        resp.finish(); // the models are asked at the same host
         return Err(format!("HTTP {} from {host}", resp.status));
     }
     let body = resp

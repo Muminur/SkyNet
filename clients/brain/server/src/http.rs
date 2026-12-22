@@ -22,8 +22,10 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// no timeout: longer than `READ_TIMEOUT`, since a reasoning model can think
 /// for minutes between its headers and its first words.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(180);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// The most `Response::finish` reads.
+const MAX_END_BYTES: u64 = 64 * 1024;
 
 pub const NO_TLS: &str = "https:// needs TLS, which this skynet-brain build does not have yet; use a local \
                           http:// model server, or a build with TLS";
@@ -55,6 +57,16 @@ impl Response {
             return Err(format!("reply from {} is larger than {max} bytes", self.host));
         }
         Ok(out)
+    }
+
+    /// Nobody needs the rest of this reply, which is only its end (after
+    /// `[DONE]`, say): read it on a thread of its own, so that its
+    /// connection serves the next call and this one waits for nothing.
+    pub fn finish(&mut self) {
+        let rest = std::mem::replace(&mut self.body, Box::new(std::io::empty()));
+        let _ = std::thread::Builder::new()
+            .name("skynet-http-end".into())
+            .spawn(move || std::io::copy(&mut rest.take(MAX_END_BYTES), &mut std::io::sink()));
     }
 
     /// Up to `max` bytes of the body; empty at the end.
@@ -283,6 +295,9 @@ fn request_here(
 ) -> Result<Response, String> {
     let u = parse_url(url).map_err(|_| "not a valid URL".to_string())?;
     match u.scheme.as_str() {
+        // The tests of the HTTPS client run it over plain HTTP on loopback.
+        #[cfg(all(test, feature = "tls"))]
+        "http" if u.path.starts_with("/ureq/") => return tls_request(method, url, headers, body, timeout, &u.host),
         "http" => {}
         "https" => return tls_request(method, url, headers, body, timeout, &u.host),
         _ => return Err("only http:// and https:// URLs".into()),
@@ -377,7 +392,31 @@ fn tls_request(
     Err(NO_TLS.into())
 }
 
-/// One HTTPS request through ureq (rustls on ring, Mozilla's roots).
+/// What belongs to one request and never to the shared client: its headers
+/// (the key is one), its timeouts, how long the connection it goes on may
+/// have been `idle`, and the proxy the environment names now.
+#[cfg(feature = "tls")]
+fn for_this_call<B>(
+    mut r: ureq::RequestBuilder<B>,
+    headers: &[(&str, String)],
+    timeout: Option<Duration>,
+    idle: Duration,
+) -> ureq::RequestBuilder<B> {
+    for (k, v) in headers {
+        r = r.header(*k, v.as_str());
+    }
+    r.config()
+        .proxy(ureq::Proxy::try_from_env())
+        .max_idle_age(idle)
+        .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
+        // Each read of the body too, or a server that goes silent mid-reply
+        // would hold its reader for ever.
+        .timeout_per_read(Some(timeout.unwrap_or(BODY_TIMEOUT)))
+        .build()
+}
+
+/// One HTTPS request through ureq (rustls on ring, Mozilla's roots), on a
+/// connection an earlier one left open when there is one.
 #[cfg(feature = "tls")]
 fn tls_request(
     method: &str,
@@ -387,29 +426,7 @@ fn tls_request(
     timeout: Option<Duration>,
     host: &str,
 ) -> Result<Response, String> {
-    use std::sync::OnceLock;
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    // ring has no post-quantum key exchange (rustls marks it deprecated for
-    // that); the provider that has it, aws-lc-rs, needs cmake and NASM.
-    #[allow(deprecated)]
-    let provider = PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())).clone();
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .user_agent(USER_AGENT)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
-        // Each read of the body too, or a server that goes silent mid-reply
-        // would hold its reader for ever.
-        .timeout_per_read(Some(timeout.unwrap_or(BODY_TIMEOUT)))
-        .timeout_per_write(Some(WRITE_TIMEOUT))
-        .build()
-        .into();
+    let agent = crate::keepalive::agent();
     let map = |e: ureq::Error| match e {
         ureq::Error::Timeout(_) => "timed out".to_string(),
         ureq::Error::Io(e) => io_err(e),
@@ -418,21 +435,10 @@ fn tls_request(
         other => format!("network error ({})", crate::redact::redact(&other.to_string(), &[])),
     };
     let resp = match method {
-        "GET" => {
-            let mut r = agent.get(url);
-            for (k, v) in headers {
-                r = r.header(*k, v.as_str());
-            }
-            r.call().map_err(map)?
-        }
-        _ => {
-            let mut r = agent.post(url);
-            for (k, v) in headers {
-                r = r.header(*k, v.as_str());
-            }
-            r.send(body.unwrap_or_default()).map_err(map)?
-        }
-    };
+        "GET" => crate::keepalive::send(|idle| for_this_call(agent.get(url), headers, timeout, idle).call()),
+        _ => crate::keepalive::send(|idle| for_this_call(agent.post(url), headers, timeout, idle).send(body.unwrap_or_default())),
+    }
+    .map_err(map)?;
     let status = resp.status().as_u16();
     let headers: Vec<(String, String)> = resp
         .headers()
@@ -466,6 +472,12 @@ impl Sse {
         }
     }
 
+    /// The last event came: no more are given, and the connection is kept.
+    pub fn finish(&mut self) {
+        self.ended = true;
+        self.resp.finish();
+    }
+
     /// The next `data:` payload, or None at an event boundary (an empty
     /// line, and once more at the end), mirroring `_sse_data`.
     fn data(&mut self) -> Result<Option<Option<String>>, String> {
@@ -483,7 +495,7 @@ impl Sse {
                     if let Some(d) = line.strip_prefix("data:") {
                         let d = d.trim();
                         if d == "[DONE]" {
-                            self.ended = true;
+                            self.finish();
                             return Ok(Some(None));
                         }
                         if !d.is_empty() {

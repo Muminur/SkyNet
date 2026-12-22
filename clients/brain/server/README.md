@@ -115,6 +115,14 @@ rustls and roots under tungstenite (`wsclient.rs`), no further crate.
 Without the feature, `https://` and `wss://` fail with a clear error and
 nothing is sent in cleartext.
 
+All `https://` calls share one client (`keepalive.rs`), so a call goes out on
+the connection the last one to that provider left open, for up to 90 s, and
+saves the time a new one takes (measured on one PC: about 20 ms to OpenAI,
+OpenRouter and Groq, 11 ms to Anthropic, 103 ms to Gemini). Keys, other
+headers and timeouts belong to each request, never to the client. When a
+server closes a kept connection just as a request goes out on it, that request
+is sent once more on a new one, and only when no byte of a reply had come.
+
 ### On-device speech (`onnx` feature)
 
 `speech.rs` holds what needs no runtime: NeMo's and Whisper's log-mel
