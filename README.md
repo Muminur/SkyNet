@@ -15,11 +15,12 @@
 </p>
 
 <p align="center">
-  <a href="#build-from-source"><img src="https://img.shields.io/badge/-build%20from%20source-f97316?style=for-the-badge" alt="Build from source"></a>
+  <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe"><img src="https://img.shields.io/badge/Download-SkyNet--Setup.exe-f97316?style=for-the-badge" alt="Download SkyNet-Setup.exe for Windows"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/100%25-Rust-B7410E?style=for-the-badge&logo=rust" alt="100% Rust">
 </p>
 <p align="center">
+  <a href="https://github.com/Muminur/SkyNet/releases/latest"><img src="https://img.shields.io/github/v/release/Muminur/SkyNet?style=flat-square&logo=github" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT"></a>
   <a href="https://github.com/Muminur/SkyNet/stargazers"><img src="https://img.shields.io/github/stars/Muminur/SkyNet?style=flat-square&logo=github&color=yellow" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/MCP-server-8b5cf6?style=flat-square" alt="MCP server">
@@ -34,12 +35,14 @@
 </p>
 
 <p align="center">
+  <a href="#-download-for-windows">Download</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-see-it-on-a-real-pc">Screenshots</a> ·
   <a href="#-four-modes-you-stay-in-charge">Modes</a> ·
   <a href="#-safety-and-privacy">Safety</a> ·
   <a href="#-use-any-model">Models</a> ·
+  <a href="#-build-from-source">Build from source</a> ·
   <a href="#-roadmap">Roadmap</a>
 </p>
 
@@ -55,6 +58,53 @@
 
 ---
 
+## 📥 Download for Windows
+
+### [Download SkyNet-Setup.exe](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe)
+
+Version 0.2.0, about 23 MB, for Windows 10 or 11 on x64. It is the only file you need. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest).
+
+1. **Download** `SkyNet-Setup.exe` with the link above.
+2. **Run it.** The setup is not signed yet, so Windows SmartScreen may show "Windows protected your PC". [Check the file](#check-the-download) first, then choose **More info** and **Run anyway**.
+3. **Install.** Choose **Install**, or **Options** first if you want to leave out on-device speech. Then choose **Launch SkyNet**. Its icon is in the system tray near the clock, and **SkyNet** is in the Start menu.
+4. **Set it up.** [Five short steps](#first-run-five-short-steps) show what is sent and to whom, and let you pick a model. Paste that provider's key, or pick **Demo**, which needs no key and only shows a plan. SkyNet starts in Dry-run: it plans, and clicks and types nothing.
+
+**What the setup does**
+
+- It installs SkyNet for your Windows account only, in `%LOCALAPPDATA%\Programs\SkyNet`. It needs no administrator rights and no Python.
+- It downloads the optional Parakeet v3 speech model (about 670 MB) from Hugging Face, so your voice can be turned into text on your PC. This is on by default. With it, the install needs about 1.3 GB of free space while it runs. If the download fails, SkyNet is still installed, and **Settings > Voice > Download** gets the model later.
+- It does not make SkyNet start when you sign in to Windows. You can turn that on in the last step of the first run, or in Settings.
+
+What was and was not tried on a real PC with this version is in the [release notes](docs/release-notes/v0.2.0.md#what-was-and-was-not-tried-on-a-real-pc). Nobody has yet run a request with this version on a real Windows PC.
+
+### Check the download
+
+In PowerShell, in the folder where you saved the file:
+
+```powershell
+Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256
+```
+
+Compare the hash with the line in [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) from the same release (capital or small letters do not matter). If they differ, do not run the file.
+
+The setup is built by GitHub Actions, and GitHub attests where it came from. With the [GitHub CLI](https://cli.github.com) you can check that too:
+
+```powershell
+gh attestation verify SkyNet-Setup.exe --repo Muminur/SkyNet
+```
+
+### Update, uninstall, install without a window
+
+- **Update:** SkyNet cannot update itself yet, because this version has no update key. Download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys.
+- **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good.
+- **Without a window:** this installs everything by default, the speech model included. Add `InstallSpeechModel=0` to leave the model out.
+
+  ```powershell
+  .\SkyNet-Setup.exe /quiet /norestart
+  ```
+
+To build SkyNet yourself, see [Build from source](#-build-from-source).
+
 ## 🪂 Why SkyNet
 
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
@@ -66,13 +116,19 @@
 
 ## 🚀 Quick start
 
-### Install (Windows 10 or 11, x64)
+[Download and install](#-download-for-windows) SkyNet first, then open it from the setup's last page or the Start menu.
 
-1. Download **`SkyNet-Setup.exe`** from the [latest release](https://github.com/Muminur/SkyNet/releases/latest). It is the only file you need; during setup it downloads the optional Parakeet v3 speech model (about 670 MB). If you built it yourself, open `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`).
-2. Setup is not signed yet, so Windows SmartScreen may warn. In PowerShell, open the folder you saved it in and run `Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256`. Compare the hash with the line in `SHA256SUMS.txt` from the same release, and stop if it differs.
-3. For a clean reinstall, quit SkyNet from the system tray, then open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10). Select **SkyNet > Uninstall**. Leave **Remove my data too** unchecked to keep settings, history and API keys. Checking it permanently deletes those data.
-4. Double-click the verified `.exe`. Choose **Options** to skip on-device speech if desired, then **Install**. Setup installs for your Windows account without administrator rights or Python.
-5. Click **Launch SkyNet** or open **SkyNet** from Start. Look for its icon in the system tray near the clock. If the model download failed, open **Settings > Voice > Download** in SkyNet.
+### First run: five short steps
+
+| Step | What happens |
+|---|---|
+| 1. Welcome to SkyNet | What SkyNet is, in one screen. **Get started**. |
+| 2. What is sent, and to whom | The disclosure, in plain words. Nothing is shared until you choose **I understand**. |
+| 3. Pick your model | OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq or Demo. Paste a key (stored in Credential Manager; Gemini keys start with `AIza` or `AQ.`), use an agent already signed in on this PC (a ChatGPT sign-in in Codex offers your ChatGPT plan), skip the key and add it later in Settings, or pick **Demo**: no key, no network. The Demo only shows a plan and never acts. |
+| 4. Talk to it | Speech to text: On this PC (Parakeet), Groq, OpenAI or Gemini in the cloud (with that provider's key), or No voice. Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> to talk. |
+| 5. All set | Start SkyNet when you sign in to Windows if you like, then **Try it**: a real dry run on your screen that plans and clicks nothing. **Done** opens the popover. |
+
+Then type a request and press Enter. Dry-run is the default, so the first thing you see is the plan, not a click.
 
 ### Background and Live
 
@@ -143,33 +199,6 @@
   key, and a Google AI Pro or Ultra subscription does not replace it. Provider
   charges may apply. Turn Live off to stop streaming. Ordinary push-to-talk
   still uses your selected speech to text.
-
-### First run: five short steps
-
-| Step | What happens |
-|---|---|
-| 1. Welcome to SkyNet | What SkyNet is, in one screen. **Get started**. |
-| 2. What is sent, and to whom | The disclosure, in plain words. Nothing is shared until you choose **I understand**. |
-| 3. Pick your model | OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Groq or Demo. Paste a key (stored in Credential Manager; Gemini keys start with `AIza` or `AQ.`), use an agent already signed in on this PC (a ChatGPT sign-in in Codex offers your ChatGPT plan), skip the key and add it later in Settings, or pick **Demo**: no key, no network. The Demo only shows a plan and never acts. |
-| 4. Talk to it | Speech to text: On this PC (Parakeet), Groq, OpenAI or Gemini in the cloud (with that provider's key), or No voice. Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> to talk. |
-| 5. All set | Start SkyNet when you sign in to Windows if you like, then **Try it**: a real dry run on your screen that plans and clicks nothing. **Done** opens the popover. |
-
-Then type a request and press Enter. Dry-run is the default, so the first thing you see is the plan, not a click.
-
-### Build from source
-
-Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 with `wix extension add -g WixToolset.Bal.wixext/5.0.2` and `wix extension add -g WixToolset.Util.wixext/5.0.2`).
-
-The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`) and a MinGW-w64 GCC, when you do not need on-device speech. Use the same command with `cargo +stable-x86_64-pc-windows-gnu build --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain`. This was verified on Windows 11.
-
-```powershell
-git clone https://github.com/Muminur/SkyNet; cd SkyNet
-cargo build --release --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain   # then run clients\target\release\skynet.exe
-powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Speech                      # optional: the MSI with on-device speech
-powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe, and SkyNet-Setup-Offline.exe with the model inside (-OnlineOnly leaves it out)
-```
-
-`skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
 
 ## 🧭 How it works
 
@@ -356,14 +385,31 @@ Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API
 <details>
 <summary><b>🍎 macOS and 🐧 Linux</b></summary>
 
-Windows is the focus of this release. The repository also holds:
+Windows is the focus of this release, and the only system it has a download for. The repository also holds two clients that you build yourself:
 
-- **macOS:** the original menu-bar app in Swift ([`app/`](app)) with the Python brain (`make app`, macOS 14+, Apple silicon).
+- **macOS:** the original menu-bar app in Swift ([`app/`](app)) with the Python brain (`make app`, macOS 14+, Apple silicon). `make dmg` builds a DMG by hand; none is released.
 - **Linux:** a Rust client preview, X11 and Wayland ([`clients/README.md`](clients/README.md)).
 
 Both connect to a brain over the same loopback protocol.
 
 </details>
+
+## 🔨 Build from source
+
+This is for developers. To use SkyNet on Windows, [download the setup](#-download-for-windows) instead. Tests, checks and the rules for changes: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 with `wix extension add -g WixToolset.Bal.wixext/5.0.2` and `wix extension add -g WixToolset.Util.wixext/5.0.2`).
+
+The app and the brain also build with the GNU toolchain (`x86_64-pc-windows-gnu`) and a MinGW-w64 GCC, when you do not need on-device speech. Use the same command with `cargo +stable-x86_64-pc-windows-gnu build --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain`. This was verified on Windows 11.
+
+```powershell
+git clone https://github.com/Muminur/SkyNet; cd SkyNet
+cargo build --release --locked --manifest-path clients/Cargo.toml -p skynet-app -p skynet-brain   # then run clients\target\release\skynet.exe
+powershell -ExecutionPolicy Bypass -File clients\scripts\build-msi.ps1 -Speech                      # optional: the MSI with on-device speech
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1                          # optional: SkyNet-Setup.exe, and SkyNet-Setup-Offline.exe with the model inside (-OnlineOnly leaves it out)
+```
+
+The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET_DIR`). `skynet.exe` finds `skynet-brain.exe` next to itself and starts it for you. Packaging details, signing and what an uninstall keeps: [`clients/app/installer/README.md`](clients/app/installer/README.md).
 
 ## ⚖️ SkyNet vs OpenAI Skydive
 
@@ -385,7 +431,7 @@ Both connect to a brain over the same loopback protocol.
 
 - [x] Native Windows tray app in Rust: popover, first-run setup, settings, history, memory and app notes, light and dark
 - [x] The whole brain in Rust (`skynet-brain`): planner and providers, safety gate, decision models, memory, voice, Live, MCP, CLI
-- [x] One per-user MSI: no admin rights, no Python
+- [x] One per-user setup, released as `SkyNet-Setup.exe`: no admin rights, no Python
 - [x] Dry-run, Background and the confirm pill, checked on a real Windows 10 PC (an earlier build); Background and the password-field checks were re-run on Windows 11 against the project's own test window, on an earlier stage of the code only. The 0.2.0 setup was installed on a Windows 11 PC by 2026-12-21, where the app started and its windows were looked through, and a newer build on 2026-12-22, but no request has been run with a real model on either. The real-desktop tests were last started on 2026-12-20, nine times, and stopped at a locked desktop each time. See [`docs/windows-verification.md`](docs/windows-verification.md)
 - [x] Esc twice and Stop, checked on a real PC (an earlier build)
 - [x] On-device speech (Parakeet) and spoken replies with Windows voices
@@ -400,7 +446,7 @@ Both connect to a brain over the same loopback protocol.
 
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
 - [ ] Requests in the installed app with this build and a real model, Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
-- [ ] Code-signed MSI and a public update key, so signed updates install in one click
+- [ ] Code-signed setup and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
 
 ## 🤝 Contributing
