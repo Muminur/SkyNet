@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -54,9 +55,18 @@ def test_the_prose_carries_no_number_of_its_own(report):
             assert not re.search(r"\d", step.title + step.what), step.title
 
 
+def test_the_windows_runs_are_complete_and_shown(report):
+    assert [p.name for p in (report.RUNS / "windows").iterdir()] == ["local-overhead.json"]
+    data = report.load("windows/local-overhead", report.RUNS)
+    for side in (data["before"], data["after"]):
+        assert side["cases"].keys() == report.WINDOWS_CASES.keys()
+        for i, mean in enumerate(side["mean"]):  # each run's number is the mean of its cases
+            assert mean == pytest.approx(sum(c[i] for c in side["cases"].values()) / len(side["cases"]), abs=0.1)
+        assert all(len(c) == len(side["mean"]) for c in side["cases"].values())
+
+
 def test_a_run_file_change_shows_on_the_page(report, tmp_path):
-    for p in report.RUNS.glob("*.json"):
-        (tmp_path / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+    shutil.copytree(report.RUNS, tmp_path, dirs_exist_ok=True)
     data = json.loads((tmp_path / "speed-baseline.json").read_text(encoding="utf-8"))
     data["date"] = "1999-01-01"
     for r in data["results"]["search"]:

@@ -1961,9 +1961,10 @@ impl Brain {
     }
 
     /// Start this turn's needs_replan watch (live modes, not Guide).
-    fn start_replan_watch(&self, frame: &Frame) -> Option<std::thread::JoinHandle<()>> {
+    fn start_replan_watch(&self, frame: &Frame, every: Duration) -> Option<ReplanWatch> {
         let shared = self.replan.clone()?;
         let decider = crate::decider::get_decider(&self.s.cfg.decider, &self.s.cfg).ok()?;
+        let (turn, ended) = std::sync::mpsc::channel();
         let job = ReplanJob {
             s: self.s.clone(),
             cancel: self.cancel.clone(),
@@ -1973,14 +1974,17 @@ impl Brain {
             base: frame.clone(),
             planned: self.table.clone(),
             decider,
+            every,
+            ended,
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("skynet-replan".into())
             .spawn(move || {
                 let _scope = crate::cancel::scope(job.cancel.clone());
                 job.run()
             })
-            .ok()
+            .ok()?;
+        Some(ReplanWatch { turn, thread })
     }
 
     /// One planner turn: (#commands, stopped early).
@@ -2032,7 +2036,7 @@ impl Brain {
         let mut parser =
             LineParser::new(Some(frame.width as i64), Some(frame.height as i64), &self.space, elements, cfg!(windows))
                 .map_err(TurnError::Model)?;
-        let watch = self.start_replan_watch(&frame);
+        let watch = self.start_replan_watch(&frame, REPLAN_EVERY);
         let mut provider = self.provider.take().ok_or(TurnError::Model("no planner".into()))?;
         let mut n = 0;
         let mut stopped = false;
@@ -2118,7 +2122,7 @@ impl Brain {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         }
         if let Some(w) = watch {
-            let _ = w.join();
+            w.end();
         }
         if let Some(r) = &self.replan {
             r.lock().unwrap_or_else(|e| e.into_inner()).stop = false;
@@ -2790,8 +2794,28 @@ struct ReplanJob {
     base: Frame,
     planned: Option<ElementTable>,
     decider: Box<dyn Decider>,
+    /// How often it looks for a new frame.
+    every: Duration,
+    /// Nothing is ever sent on it: it closes when the turn is over.
+    ended: std::sync::mpsc::Receiver<()>,
 }
 
+/// The running watch of one turn. Dropped without `end` (the turn failed
+/// early or panicked), its thread still ends, by itself.
+struct ReplanWatch {
+    turn: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ReplanWatch {
+    /// The turn is over: wake the watch if it waits, and wait for it to end.
+    fn end(self) {
+        drop(self.turn);
+        let _ = self.thread.join();
+    }
+}
+
+const REPLAN_EVERY: Duration = Duration::from_millis(100);
 const REPLAN_MIN_AREA: f64 = 0.02;
 
 impl ReplanJob {
@@ -2802,7 +2826,10 @@ impl ReplanJob {
     fn run(mut self) {
         let mut checked_seq = 0;
         loop {
-            std::thread::sleep(Duration::from_millis(100));
+            // Returns at once when the turn is over: `turn` joins this thread.
+            if self.ended.recv_timeout(self.every) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
             if self.cancel.load(Ordering::SeqCst) || self.lock().stop || self.lock().fired {
                 return;
             }
@@ -3562,6 +3589,25 @@ mod tests {
             assert_eq!(sent_lines(&rx), Vec::<String>::new(), "{mode}: nothing the Demo planned was sent");
             assert_eq!(r.status, "stopped", "{mode}: {r:?}");
         }
+    }
+
+    /// The end of a turn waits for the watch, so it must not sit out its pause.
+    #[test]
+    fn the_replan_watch_ends_with_the_turn_not_after_its_pause() {
+        let (s, _rx) = client_in("background");
+        let frame = crate::frames::tests::frame(1, 0.0, b"one", true);
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let b = Brain::new(s, None, decider, Arc::default());
+        let watch = b.start_replan_watch(&frame, Duration::from_secs(30)).expect("a watch in Background");
+        let start = Instant::now();
+        b.replan.as_ref().unwrap().lock().unwrap().stop = true; // as `turn` does first
+        watch.end();
+        assert!(start.elapsed() < Duration::from_secs(10), "it slept on for {:?}", start.elapsed());
+
+        // A turn that fails before its end drops the watch: no thread stays behind.
+        let ReplanWatch { turn, thread } = b.start_replan_watch(&frame, Duration::from_secs(30)).unwrap();
+        drop(turn);
+        assert!(crate::cancel::join_within(thread, Duration::from_secs(10)));
     }
 
     struct SlowPlanner(&'static str);

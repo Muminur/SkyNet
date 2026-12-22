@@ -1,6 +1,6 @@
 # Benchmarks
 
-How long SkyNet takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Everything here runs offline with no model, no network and no real input, so anyone can rerun it.
+How long SkyNet takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Everything here runs offline with no model, no network and no real input, so anyone can rerun it, except for the last section: what SkyNet itself adds to a task on Windows.
 
 ```sh
 make bench-speed                                   # the speed tables
@@ -235,3 +235,23 @@ A steady sound well below the speech, held for a while, now ends the request.
 - `scroll+fan` endpoint p50: none before, 820 ms now.
 - `scroll+fan` no end: 30/30 before, 0/30 now.
 - `trailing` cut off early: 0/30 before, 0/30 now.
+
+## Windows: what SkyNet itself adds to a task
+
+The time a task spends in the Windows app and the brain, from the request to the end of the task, without the time of the model. Lower is better. Recorded tasks are replayed through the app's real session loop and the real brain. The model, the Windows mouse and keyboard input and the reading of an app's elements are stand-ins replayed from recordings, so this is not the time of a whole task on a real desktop. The recordings show a real screen and are not published, so unlike the tables above this one cannot be rerun from the repository.
+
+5 runs before and 5 after, each case replayed 10 times per run. Intel Core i5-10500, Windows 11, 1920x1080, 2026-12-22. Commits eec7bf1 and 3275993. Raw: [`windows/local-overhead.json`](benchmarks/windows/local-overhead.json).
+
+| case | before (ms) | after (ms) | change (ms) |
+|---|---:|---:|---:|
+| `background-type-1turn`: Background, typing, one model call | 315 | 284 | -32 |
+| `background-type-3turns`: Background, typing, three model calls | 756 | 517 | -239 |
+| `background-type-3turns-slowtree`: the same in an app whose elements are slow to read | 1355 | 1136 | -220 |
+| `drive-notepad-3turns`: Drive, Notepad, three model calls | 641 | 331 | -310 |
+| `dryrun-notepad`: Dry-run, Notepad, with a planned wait | 948 | 27 | -921 |
+| `guide-format-menu`: Guide, pointing at a menu | 112 | 21 | -91 |
+| **mean of the cases** | 688 | 386 | -302 |
+
+What changed: the app and the brain now go on when something happens (a request, a message, the next frame being due, the end of a turn) instead of at their next look, and Dry-run no longer sits out a wait it only plans. That wait is most of the gain of `dryrun-notepad`, and a good part of the gain of the mean.
+
+The model still takes most of the time. A real call took about 1.8 s the same day (Gemini 3.1 Flash Lite through OpenRouter), roughly 80 to 90% of a step. With three such calls, `background-type-3turns` goes from about 6.2 s to 5.9 s, 4% less.
