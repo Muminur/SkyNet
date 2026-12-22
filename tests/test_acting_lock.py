@@ -18,13 +18,18 @@ from test_brain import make
 
 real_lock_path = acting.lock_path  # before the per-test fixture swaps it
 
+# A venv's python.exe on Windows only starts the real interpreter as a child:
+# killing it returns before that child, which holds the lock, has died.
+PYTHON = sys._base_executable if sys.platform == "win32" else sys.executable
+
 HOLDER = """
+import os
 import sys
 from pathlib import Path
 from skynet.safety import acting
 acting.lock_path = lambda: Path(sys.argv[1])
 with acting.acting():
-    print("held", flush=True)
+    print("held", os.getpid(), flush=True)
     sys.stdin.read()
 """
 
@@ -40,14 +45,15 @@ def test_a_second_holder_is_refused_and_the_lock_is_let_go():
 
 def test_another_process_holds_it_until_it_dies():
     holder = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, str(acting.lock_path())],
+        [PYTHON, "-c", HOLDER, str(acting.lock_path())],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )
     try:
-        assert holder.stdout.readline().strip() == "held"
+        # The process that is killed below is the one that holds the lock.
+        assert holder.stdout.readline().split() == ["held", str(holder.pid)]
         with pytest.raises(AgentActing):
             with acting.acting():
                 pass
