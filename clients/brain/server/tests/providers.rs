@@ -466,8 +466,7 @@ fn a_provider_order_is_never_sent_to_another_service() {
             ..Default::default()
         };
         run(&mut *skynet_brain::provider::get_provider("openai:m1", &cfg).unwrap()).unwrap();
-        let body = m.requests.lock().unwrap()[0].body.clone();
-        body
+        m.requests.lock().unwrap()[0].body.clone()
     };
     assert_eq!(openai(&order), openai(&[]));
     assert!(!openai(&order).contains("google-ai-studio"));
