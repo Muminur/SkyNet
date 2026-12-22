@@ -1,7 +1,7 @@
 """What release.yml decides and publishes. Stdlib and `gh` only.
 
     python3 scripts/ci/release.py plan             before any build: may this commit be released?
-    python3 scripts/ci/release.py ready            before the attestation: can the release take files?
+    python3 scripts/ci/release.py ready <dist>     before the attestation: can the release take these files?
     python3 scripts/ci/release.py publish <dist>   upload the checked files and make the release public
 
 Settings come from the environment GitHub gives every step, plus PUBLISH
@@ -126,9 +126,18 @@ def check_leftovers(release: dict) -> None:
 
 
 # ---------------------------------------------------------------- publish
-def ready(repo: str, tag: str) -> dict | None:
-    """The tag's release if there is one, or Refused when it cannot take files.
-    (Drafts are only listed for a token that can write.)"""
+def complete(release: dict, dist: Path) -> bool:
+    """Public with exactly the files in dist: an earlier run did it all, even if
+    it never got GitHub's last answer."""
+    up = sorted((a["name"], a["digest"]) for a in release["assets"] if a["digest"])
+    mine = sorted((f.name, f"sha256:{release_files.sha256(f)}") for f in dist.iterdir())
+    return not release["draft"] and len(up) == len(release["assets"]) and up == mine
+
+
+def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
+    """The tag's release if there is one, or Refused when it can neither take
+    the files in dist nor has them already. `plan` has no files yet. (Drafts are
+    only listed for a token that can write.)"""
     pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
     found = [r for page in pages for r in page if r["tag_name"] == tag]
     if len(found) > 1:
@@ -137,6 +146,8 @@ def ready(repo: str, tag: str) -> dict | None:
         return None
     release = found[0]
     names = ", ".join(a["name"] for a in release["assets"])
+    if dist and complete(release, dist):
+        return release
     if names and not ours(release):
         raise Refused(
             f"{tag} already has files: {names}. Release a new version, or delete them first if nobody can have them."
@@ -163,7 +174,9 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     maintainer made: that one is theirs to publish."""
     if bad := release_files.problems(dist):
         raise Refused("\n".join(bad))
-    release = ready(repo, tag)
+    release = ready(repo, tag, dist)
+    if release and complete(release, dist):
+        return True
     tag_exists(repo, tag)
     if release is None:
         new = {"tag_name": tag, "name": f"SkyNet {tag}", "body": f"{mark()}\n{unmarked(notes)}", "draft": True}
@@ -202,8 +215,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("plan")
-    sub.add_parser("ready")
-    sub.add_parser("publish").add_argument("dist", type=Path)
+    for name in ("ready", "publish"):
+        sub.add_parser(name).add_argument("dist", type=Path)
     args = ap.parse_args(argv)
     ref, tag, repo = (os.environ[k] for k in ("GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY"))
     try:
@@ -215,8 +228,8 @@ def main(argv: list[str] | None = None) -> int:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
                 f.writelines(f"{k}={v}\n" for k, v in out.items())
         elif args.cmd == "ready":
-            ready(repo, tag)
-            print(f"{tag} can take the files")
+            ready(repo, tag, args.dist)
+            print(f"{tag} can take the files, or has them already")
         else:
             notes = (ROOT / "docs" / "release-notes" / f"{tag}.md").read_text(encoding="utf-8")
             if publish(repo, tag, args.dist, notes):

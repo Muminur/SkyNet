@@ -82,8 +82,10 @@ The macOS and Linux files are previews, checked on GitHub's machines only and
 not on a real desktop. The three are published together with one
 `SHA256SUMS.txt` and a build provenance attestation, or not at all: a failed
 build or check of any of them stops the release. If the last job fails, run
-the failed jobs again: the release stays a hidden draft until every file is
-up. A run by hand publishes only when the tag itself is chosen under "Use
+the failed jobs again, not all of them: the release stays a hidden draft until
+every file is up. That run replaces the files of the failed one, but refuses
+if the draft was public, was downloaded from or has a file that is not the
+release's; then look at the draft and decide by hand. A run by hand publishes only when the tag itself is chosen under "Use
 workflow from" and "dry run" is off. To try it all before there
 is a tag, run the workflow by hand from the Actions tab with "dry run" on (the
 default): it publishes nothing and leaves the files on the run as the artifact

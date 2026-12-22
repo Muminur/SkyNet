@@ -273,9 +273,9 @@ def test_a_maintainers_draft_stays_one_and_the_run_says_so(hub, run, capsys):
 
 
 @pytest.mark.parametrize("draft", [False, True])
-def test_files_that_are_there_are_never_replaced(hub, run, draft, capsys):
+def test_files_that_are_there_are_never_replaced(hub, run, dist, draft, capsys):
     before = json.dumps(hub.add(draft=draft, files=["SkyNet-Setup.exe"]))
-    assert release.main(["ready"]) == 1  # what release.yml asks before the attestation
+    assert release.main(["ready", str(dist)]) == 1  # what release.yml asks before the attestation
     assert run() == 1
     assert "already has files: SkyNet-Setup.exe" in capsys.readouterr().out
     assert json.dumps(hub.releases[0]) == before
@@ -292,13 +292,13 @@ def half(hub, run):
 
 
 @pytest.fixture
-def refused(hub, run, capsys):
+def refused(hub, run, dist, capsys):
     """Refused before the attestation and when publishing, with nothing changed."""
 
     def check(why: str) -> None:
         before = json.dumps(hub.releases)
         capsys.readouterr()
-        for command in (lambda: release.main(["ready"]), run):
+        for command in (lambda: release.main(["ready", str(dist)]), run):
             assert command() == 1
             assert why in capsys.readouterr().out
         assert json.dumps(hub.releases) == before
@@ -356,6 +356,52 @@ def test_the_marker_never_reaches_a_public_release(hub, run, text):
     assert run() == 0
     assert "Hidden by release.yml" not in hub.releases[0]["body"]
     assert hub.releases[0]["body"].strip() == "New."
+
+
+@pytest.fixture
+def lost(hub, run):
+    """The release went public, but the answer to the last call was lost."""
+    answer = hub.answer
+
+    def lose(args, data):
+        out = answer(args, data)
+        if data and data.get("draft") is False:
+            raise release.Refused("gh api failed: connection reset")
+        return out
+
+    hub.answer = lose
+    assert run() == 1
+    hub.answer = answer
+    assert_public(hub, NOTES)
+    return hub.releases[0]
+
+
+def test_a_release_that_is_already_complete_is_green(hub, lost, dist, run):
+    before = json.dumps(lost)
+    assert release.main(["ready", str(dist)]) == 0
+    assert run() == 0
+    assert json.dumps(lost) == before
+
+
+def test_a_public_file_that_differs_by_one_byte_is_red(lost, dist, refused):
+    with (dist / "SkyNet-Setup.exe").open("r+b") as f:
+        f.write(b"s")  # the same size
+    sums = "".join(f"{files.sha256(dist / n)}  {n}\n" for n in files.INSTALLERS)
+    (dist / files.SUMS).write_text(sums, newline="\n")
+    refused("already has files")
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "no digest", "draft"])
+def test_only_an_exact_public_match_counts_as_complete(hub, lost, refused, change):
+    if change == "missing":
+        lost["assets"].pop()
+    elif change == "extra":
+        hub.attach(lost, "SkyNet-extra.zip", b"mine")
+    elif change == "no digest":
+        lost["assets"][0]["digest"] = None
+    else:
+        hub.by_hand(draft=True)
+    refused("already has files")
 
 
 def test_two_releases_for_one_tag_are_refused(hub, run):
