@@ -827,6 +827,43 @@ mod tests {
     }
 
     #[test]
+    fn typing_by_element_asks_no_value_of_a_field_that_turned_into_a_password_field() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let nodes = window.read(&mut reader);
+        mask(window.control(TURNS_ID));
+        assert_eq!(
+            window.insert(&mut reader, &nodes, TURNS_ID),
+            Err(SECURE_FIELD_ELEMENT.into())
+        );
+        assert!(reader.asked.is_empty(), "its value was requested");
+    }
+
+    /// The tree says neither is a password field; the live check of the outer
+    /// one says it is, and that goes for what is under it.
+    #[test]
+    fn nothing_under_a_field_that_turns_into_a_password_field_during_the_read_is_asked() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        assert_eq!(
+            window.stored(&reader, INNER_ID).1.value.as_deref(),
+            Some("inner"),
+            "it is read until then"
+        );
+        let outer = window.control(OUTER_ID).0 as isize;
+        reader.after_request = Some(Box::new(move || mask(probe::hwnd(outer))));
+        window.read(&mut reader);
+        assert!(window.stored(&reader, OUTER_ID).1.is_password);
+        let inner = window.stored(&reader, INNER_ID).1;
+        assert!(
+            !reader.asked.contains(&inner.handle),
+            "the value of the one inside was requested"
+        );
+        assert_eq!(inner.value, None);
+    }
+
+    #[test]
     fn an_element_without_a_value_pattern_has_no_value() {
         let window = TestWindow::open();
         let mut reader = Reader::new(true).unwrap();
