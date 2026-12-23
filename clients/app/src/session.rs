@@ -3790,6 +3790,21 @@ mod tests {
         format!("{GENERIC_STOP}: type \"{shown}\": {why}")
     }
 
+    /// What `path` holds now, empty when it is not there. Windows can refuse a
+    /// file for a moment after it was replaced ("Access is denied"): that is
+    /// not an empty file, so it is read again.
+    fn on_disk(path: &std::path::Path) -> String {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(text) => return text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+                Err(e) => assert!(Instant::now() < end, "{}: {e}", path.display()),
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn password_run_with(secret: &str, title: &str, answer: Answer, o: Opts) -> Left {
         let dir = std::env::temp_dir().join(format!("skynet-app-password-{}-{answer:?}-{}", std::process::id(), crate::history::now_ms()));
         if o.earlier {
@@ -3830,7 +3845,7 @@ mod tests {
         let notify: Notify = Arc::new(move |e| {
             j2.lock().unwrap().on_event(&e, crate::history::now_ms());
             for f in ["history.json", "memory.json"] {
-                f2.lock().unwrap().push(std::fs::read_to_string(d2.join(f)).unwrap_or_default());
+                f2.lock().unwrap().push(on_disk(&d2.join(f)));
             }
             s2.lock().unwrap().push(e);
         });
