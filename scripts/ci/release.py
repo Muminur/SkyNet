@@ -1,7 +1,7 @@
 """What release.yml decides and publishes. Stdlib and `gh` only.
 
     python3 scripts/ci/release.py plan             before any build: may this commit be released?
-    python3 scripts/ci/release.py ready            before the attestation: can the release take files?
+    python3 scripts/ci/release.py ready <dist>     before the attestation: can the release take these files?
     python3 scripts/ci/release.py publish <dist>   upload the checked files and make the release public
 
 Settings come from the environment GitHub gives every step, plus PUBLISH
@@ -9,8 +9,10 @@ Settings come from the environment GitHub gives every step, plus PUBLISH
 
 A published file is never replaced: people have checked its SHA-256. The files
 go up one by one, so the release is a hidden draft until all of them are there.
-A draft that this script made carries MARK in its text: a run that failed half
-way can be run again, and it finishes the job instead of leaving it hidden.
+A draft that this script made carries mark() in its text: a run that failed
+half way can be run again, and it finishes the job instead of leaving it
+hidden. It replaces the files of the failed run unless GitHub shows a sign that
+somebody has them or put them there (check_leftovers).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +30,9 @@ import release_files
 import versions
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-MARK = "<!-- Hidden by release.yml until every file is up. -->"
+MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Public without files since (\S+)\.)? -->")
+# Who GitHub says uploaded a file, when it was this workflow with its own token.
+UPLOADER = "github-actions[bot]"
 
 
 class Refused(Exception):
@@ -88,10 +93,60 @@ def plan(root: Path, ref: str, tag: str, repo: str, publishing: bool) -> dict[st
     return {"version": version, "commit": commit_of(root, "HEAD")}
 
 
+# ---------------------------------------------------------------- the hidden draft
+def mark(public_since: str | None = None) -> str:
+    since = f" Public without files since {public_since}." if public_since else ""
+    return f"<!-- Hidden by release.yml until every file is up.{since} -->"
+
+
+def unmarked(body: str | None) -> str:
+    """The text without any marker, wherever it is: a published release must
+    never look like a draft of ours."""
+    body = body or ""
+    return MARK.sub("", body).lstrip("\r\n") if MARK.search(body) else body
+
+
+def ours(release: dict) -> bool:
+    """A draft that this script made or hid."""
+    return release["draft"] and MARK.match(release["body"] or "") is not None
+
+
+def check_leftovers(release: dict) -> None:
+    """A draft of ours that already has files: may this run replace them? Not if
+    GitHub shows a sign that somebody has them or put them there."""
+    tag, left = release["tag_name"], release["assets"]
+    advice = (
+        "Nothing was changed. Look at the draft: publish it by hand as it is if its files are complete and right, "
+        "or delete it if nobody can have its files and run this again."
+    )
+    if extra := sorted({a["name"] for a in left} - release_files.ALLOWED):
+        raise Refused(f"the draft of {tag} has files that are not the release's: {', '.join(extra)}. {advice}")
+    by = {a["name"]: (a.get("uploader") or {}).get("login") or "unknown" for a in left}
+    if others := ", ".join(f"{name} (by {who})" for name, who in sorted(by.items()) if who != UPLOADER):
+        raise Refused(f"the draft of {tag} has files that were not uploaded by {UPLOADER}: {others}. {advice}")
+    if taken := sorted(a["name"] for a in left if a["download_count"]):
+        raise Refused(f"the draft of {tag} was downloaded from: {', '.join(taken)}. {advice}")
+    # Only if GitHub still shows that the draft was public: it may clear the date
+    # when a release is hidden again, and then the downloads above are the only
+    # sign. The date in the marker is fine: that release had no files yet.
+    public = release.get("published_at")
+    if public and public != MARK.match(release["body"]).group(1):
+        raise Refused(f"the draft of {tag} was public since {public}, with files. {advice}")
+
+
 # ---------------------------------------------------------------- publish
-def ready(repo: str, tag: str) -> dict | None:
-    """The tag's release if there is one, or Refused when it cannot take files.
-    (Drafts are only listed for a token that can write.)"""
+def complete(release: dict, dist: Path) -> bool:
+    """Public with exactly the files in dist: an earlier run did it all, even if
+    it never got GitHub's last answer."""
+    up = sorted((a["name"], a["digest"]) for a in release["assets"] if a["digest"])
+    mine = sorted((f.name, f"sha256:{release_files.sha256(f)}") for f in dist.iterdir())
+    return not release["draft"] and len(up) == len(release["assets"]) and up == mine
+
+
+def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
+    """The tag's release if there is one, or Refused when it can neither take
+    the files in dist nor has them already. `plan` has no files yet. (Drafts are
+    only listed for a token that can write.)"""
     pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
     found = [r for page in pages for r in page if r["tag_name"] == tag]
     if len(found) > 1:
@@ -100,16 +155,15 @@ def ready(repo: str, tag: str) -> dict | None:
         return None
     release = found[0]
     names = ", ".join(a["name"] for a in release["assets"])
+    if dist and complete(release, dist):
+        return release
     if names and not ours(release):
         raise Refused(
             f"{tag} already has files: {names}. Release a new version, or delete them first if nobody can have them."
         )
+    if names:
+        check_leftovers(release)
     return release
-
-
-def ours(release: dict) -> bool:
-    """Hidden by this script, so its files were never public."""
-    return release["draft"] and (release["body"] or "").startswith(MARK)
 
 
 def edit(repo: str, release: dict, **change: object) -> dict:
@@ -129,15 +183,18 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     maintainer made: that one is theirs to publish."""
     if bad := release_files.problems(dist):
         raise Refused("\n".join(bad))
-    release = ready(repo, tag)
+    release = ready(repo, tag, dist)
+    if release and complete(release, dist):
+        return True
     tag_exists(repo, tag)
     if release is None:
-        new = {"tag_name": tag, "name": f"SkyNet {tag}", "body": f"{MARK}\n{notes}", "draft": True}
+        new = {"tag_name": tag, "name": f"SkyNet {tag}", "body": f"{mark()}\n{unmarked(notes)}", "draft": True}
         release = json.loads(gh("api", "-X", "POST", f"repos/{repo}/releases", "--input", "-", stdin=json.dumps(new)))
     elif not release["draft"]:
-        release = edit(repo, release, draft=True, body=f"{MARK}\n{release['body'] or ''}")
+        body = f"{mark(release['published_at'])}\n{unmarked(release['body'])}"
+        release = edit(repo, release, draft=True, body=body)
     elif ours(release):
-        for asset in release["assets"]:  # left by a run that failed; never public
+        for asset in release["assets"]:  # left by a run that failed, see check_leftovers
             gh("api", "-X", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
 
     files = sorted(dist.iterdir())
@@ -147,14 +204,15 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     if set(up) != {f.name for f in files}:
         raise Refused(f"{tag} has {', '.join(sorted(up)) or 'no files'} after the upload; it stays hidden")
     for f in files:
-        digest = up[f.name].get("digest")
-        if up[f.name]["size"] != f.stat().st_size or digest not in (None, f"sha256:{release_files.sha256(f)}"):
-            raise Refused(f"{f.name} on GitHub is not the file that was uploaded; {tag} stays hidden")
+        if up[f.name].get("digest") != f"sha256:{release_files.sha256(f)}":
+            raise Refused(f"{f.name} on GitHub is not shown to be the file that was uploaded; {tag} stays hidden")
 
     if not ours(release):
         return False
     tag_exists(repo, tag)
-    release = edit(repo, release, draft=False, body=release["body"].removeprefix(MARK).lstrip("\r\n"))
+    # "legacy": GitHub picks the latest release by date and version, so an older
+    # version does not become the one that the download links lead to.
+    release = edit(repo, release, draft=False, body=unmarked(release["body"]), make_latest="legacy")
     if release["draft"]:
         raise Refused(f"{tag} is still a draft after publishing it")
     return True
@@ -165,8 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("plan")
-    sub.add_parser("ready")
-    sub.add_parser("publish").add_argument("dist", type=Path)
+    for name in ("ready", "publish"):
+        sub.add_parser(name).add_argument("dist", type=Path)
     args = ap.parse_args(argv)
     ref, tag, repo = (os.environ[k] for k in ("GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY"))
     try:
@@ -178,8 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
                 f.writelines(f"{k}={v}\n" for k, v in out.items())
         elif args.cmd == "ready":
-            ready(repo, tag)
-            print(f"{tag} can take the files")
+            ready(repo, tag, args.dist)
+            print(f"{tag} can take the files, or has them already")
         else:
             notes = (ROOT / "docs" / "release-notes" / f"{tag}.md").read_text(encoding="utf-8")
             if publish(repo, tag, args.dist, notes):

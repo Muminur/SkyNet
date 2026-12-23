@@ -146,7 +146,7 @@ def test_release_yml_releases_dist_only_after_the_check():
         '!= "$BUILT"',
         "python3 scripts/ci/release_files.py check dist",
         "sha256sum --check --strict SHA256SUMS.txt",
-        "python3 scripts/ci/release.py ready",
+        "python3 scripts/ci/release.py ready dist",
         "subject-path: dist/*",
         "python3 scripts/ci/release.py publish dist",
     )
