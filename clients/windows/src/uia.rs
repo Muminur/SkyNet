@@ -330,9 +330,9 @@ pub enum Look {
 /// A field inside a searched one is searched again, unless it is large: a
 /// field in it can have turned into a password field since. Inside a field
 /// that was not searched nothing is: fields nested in each other would each
-/// be, and Windows leaves out what is inside the later elements of a large
-/// tree (past some 500) while a search does not, so `inside` can be far too
-/// low there.
+/// be, and in a window made of more than some 500 child windows the tree that
+/// was read leaves out what is inside the later containers while a search
+/// does not, so `inside` can be far too low there.
 pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, inside: usize, time: Time) -> Look {
     match (time, above) {
         (Time::Up, _) => Look::Withhold,
@@ -347,6 +347,7 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
         (Time::Search, _) => Look::Withhold,
     }
 }
+
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
@@ -721,6 +722,7 @@ mod tests {
         assert!(!to_ax(&field, &|_| Some(99)).unread);
         assert!(table(&field).is_empty());
     }
+
     #[test]
     fn a_live_check_that_failed_is_no_answer_and_counts_as_a_password_field() {
         assert_eq!(live_answer(Err::<bool, _>("gone")), None);
@@ -793,6 +795,7 @@ mod tests {
             "the value is never in the cache request"
         );
     }
+
     #[test]
     fn background_refuses_focus_stealing_actions() {
         // #747: in Background mode, Focus and Press-on-a-field (which plans
