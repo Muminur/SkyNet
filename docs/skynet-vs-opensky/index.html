@@ -16,7 +16,7 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="The SkyNet logo and the words: You talk. It clicks. Open-source desktop automation agent.">
-<meta property="article:modified_time" content="2026-12-22">
+<meta property="article:modified_time" content="2026-12-23">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -32,7 +32,7 @@
       "@id": "https://muminur.github.io/SkyNet/skynet-vs-opensky/",
       "url": "https://muminur.github.io/SkyNet/skynet-vs-opensky/",
       "datePublished": "2026-12-16",
-      "dateModified": "2026-12-22",
+      "dateModified": "2026-12-23",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "author": {
         "@type": "Person",
@@ -81,7 +81,7 @@
           "name": "Does SkyNet run on Windows or Linux?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Windows 10 and 11 (x64) is the released platform: version 0.2.0, a setup that is not signed yet. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The Linux client is a preview that you build from source, and so is the macOS app. See Skydive alternatives for Windows and for Linux."
+            "text": "Windows 10 and 11 (x64) is the main platform: version 0.3.0, a setup that is not signed yet. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet. The Linux client (command line) and the macOS app (unsigned) are preview downloads, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop. See Skydive alternatives for Windows and for Linux."
           }
         },
         {
@@ -117,20 +117,20 @@
 <main>
 <article class="wrap">
   <h1>SkyNet vs Opensky</h1>
-  <p class="dateline">Updated 22 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts are as of 22 Dec 2026, with links to the sources.</p>
+  <p class="dateline">Updated 23 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts about other products are as of 22 Dec 2026, with links to the sources.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
-    <p>Both are free, MIT licensed desktop agents that you control by voice or text, with hosted or local models. <b>Opensky is further along as a download:</b> it has apps for macOS, Windows and Linux, signed on Mac and Windows, and it updates itself. <b>SkyNet is Windows first:</b> its setup is released but not signed yet and cannot update itself. In its author’s view, the reasons to try SkyNet are its Dry-run default on Windows, a Background mode that keeps to one app, its MCP server, and a Windows app written in Rust.</p>
+    <p>Both are free, MIT licensed desktop agents that you control by voice or text, with hosted or local models. <b>Opensky is further along as a download:</b> it has apps for macOS, Windows and Linux, signed on Mac and Windows, and it updates itself. <b>SkyNet is Windows first:</b> its Windows setup is not signed yet and cannot update itself, and its macOS and Linux downloads are previews that have not yet been run on a real desktop. In its author’s view, the reasons to try SkyNet are its Dry-run default on Windows, a Background mode that keeps to one app, its MCP server, and a Windows app written in Rust.</p>
   </div>
 
   <h2>Side by side</h2>
   <div class="table">
   <table>
-    <thead><tr><th></th><th>SkyNet 0.2.0</th><th>Opensky 0.9.9</th></tr></thead>
+    <thead><tr><th></th><th>SkyNet 0.3.0</th><th>Opensky 0.9.9</th></tr></thead>
     <tbody>
       <tr><th>License</th><td>MIT, open source</td><td>MIT, open source</td></tr>
-      <tr><th>Platforms</th><td>Windows 10 and 11 (x64): released, setup not signed yet; macOS 14 or later on Apple silicon and Linux: built from source</td><td>Downloads for macOS (Apple silicon), Windows (x64) and Linux (x64), signed on Mac and Windows</td></tr>
+      <tr><th>Platforms</th><td>Windows 10 and 11 (x64): setup, not signed yet; macOS 14 or later on Apple silicon (unsigned) and Linux (x86_64, command line): preview downloads, not yet run on a real desktop</td><td>Downloads for macOS (Apple silicon), Windows (x64) and Linux (x64), signed on Mac and Windows</td></tr>
       <tr><th>Updates</th><td>Not from the app yet: download and run the newer setup</td><td>Updates itself; you can turn that off</td></tr>
       <tr><th>Input</th><td>Voice or text</td><td>Voice or text</td></tr>
       <tr><th>Models</th><td>Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM); or a ChatGPT plan through the Codex command-line tool</td><td>ChatGPT sign-in; keys for OpenAI, Google, OpenRouter, Vercel AI Gateway, DeepSeek or TrustedRouter; Ollama, LM Studio, vLLM and other OpenAI-compatible servers; a local model on Mac and Windows</td></tr>
@@ -154,7 +154,7 @@
 
   <h2>Pick Opensky if</h2>
   <ul>
-    <li>You want a signed download for Mac or Windows, or a download for Linux.</li>
+    <li>You want a signed download for Mac or Windows, or an app for Linux rather than a command-line preview.</li>
     <li>You want an app that updates itself.</li>
     <li>You want to be asked before every click and keystroke: it has a setting for that.</li>
   </ul>
@@ -166,7 +166,7 @@
   <h3>Are SkyNet and Opensky both open source?</h3>
   <p>Yes. Both are MIT licensed.</p>
   <h3>Does SkyNet run on Windows or Linux?</h3>
-  <p>Windows 10 and 11 (x64) is the released platform: version 0.2.0, a setup that is not signed yet. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The Linux client is a preview that you build from source, and so is the macOS app. See <a href="../openai-skydive-alternative-windows/">Skydive alternatives for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
+  <p>Windows 10 and 11 (x64) is the main platform: version 0.3.0, a setup that is not signed yet. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet. The Linux client (command line) and the macOS app (unsigned) are preview downloads, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop. See <a href="../openai-skydive-alternative-windows/">Skydive alternatives for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
   <h3>How do SkyNet and Opensky handle risky actions?</h3>
   <p>SkyNet waits for your yes before sending, deleting, paying or entering a password, and pressing Esc twice stops everything. Opensky by default asks before a step that could pay, send, delete, move, record or run a command, and can be set to ask before every click and keystroke, or never (<a href="https://github.com/saadkamal/opensky/blob/v0.9.9/SECURITY.md#when-opensky-asks-first">its security notes</a>). Neither check can catch everything, so watch what an agent does.</p>
   </section>

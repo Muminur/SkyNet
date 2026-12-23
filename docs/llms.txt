@@ -1,6 +1,6 @@
 # SkyNet
 
-> SkyNet is a free, open-source (MIT) desktop automation agent for Windows 10 and 11. You ask by voice or text, and it sees the screen and clicks, types and scrolls in your apps (AI computer use) with the model you choose. macOS and Linux are built from source. Facts below are as of 22 Dec 2026.
+> SkyNet is a free, open-source (MIT) desktop automation agent for Windows 10 and 11, with preview downloads for macOS and Linux. You ask by voice or text, and it sees the screen and clicks, types and scrolls in your apps (AI computer use) with the model you choose. The previews were built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop. Facts about SkyNet are as of 23 Dec 2026, version 0.3.0.
 
 Repository: https://github.com/Muminur/SkyNet
 Website: https://muminur.github.io/SkyNet/
@@ -11,9 +11,10 @@ Based on: Freefall (MIT), https://github.com/walidboulanouar/freefall; its copyr
 
 - Price: Free. You pay your model provider for what you use, and nobody for a local model.
 - Models: Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM); or a ChatGPT plan through the Codex command-line tool.
-- Windows 10 and 11 (x64) is the released platform: version 0.2.0, a per-user setup, SkyNet-Setup.exe, not signed yet and with no in-app updates yet, from https://github.com/Muminur/SkyNet/releases/latest. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Not every feature has been confirmed on a real PC one by one: https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc
-- macOS 14 or later on Apple silicon: an app built from source; no download is released.
-- Linux (X11 and Wayland): a command-line preview built from source; no download is released.
+- Windows 10 and 11 (x64) is the main platform: version 0.3.0, a per-user setup, SkyNet-Setup.exe, not signed yet and with no in-app updates yet, from https://github.com/Muminur/SkyNet/releases/latest. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet, and not every feature has been confirmed on a real PC one by one: https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.3.0.md#what-was-and-was-not-checked
+- macOS 14 or later on Apple silicon: a preview download, SkyNet-macOS.dmg. Unsigned, so macOS blocks it until the user chooses Open Anyway in System Settings > Privacy & Security. Built and checked on GitHub's machines, not yet run on a real Mac desktop.
+- Linux (x86_64, X11 and Wayland): a preview download, SkyNet-linux-x86_64.AppImage, a command-line client with no window and no voice. It needs glibc 2.39 or newer and libpipewire-0.3. Built and checked on GitHub's machines, not yet run on a real Linux desktop.
+- Checking a download: SHA256SUMS.txt in the same release, or gh attestation verify <file> --repo Muminur/SkyNet.
 - Modes: Dry-run (the default on Windows; the macOS app starts in Background) shows the plan and clicks nothing; Background acts inside one app without moving the mouse pointer; Guide points and draws; Drive uses the real mouse and keyboard after you allow it.
 - MCP server: other agents (such as Claude Code, Codex and Cursor) can drive it.
 - Safety: sending, deleting, paying and entering a password wait for the user's yes, checked in code on the computer. Press Esc twice to stop everything.
@@ -22,7 +23,7 @@ Based on: Freefall (MIT), https://github.com/walidboulanouar/freefall; its copyr
 ## Compared with other products (as of 22 Dec 2026, written by SkyNet's author)
 
 - OpenAI Skydive: a feature of the ChatGPT desktop app for macOS 26 or later and, since 18 Dec 2026, Windows 10 and 11. OpenAI's models only. Included in ChatGPT Pro (not in the EEA, the UK or Switzerland) and Business Premium seats. Sources: https://help.openai.com/en/articles/20001745-using-skydive and https://openai.com/index/meet-skydive/
-- Opensky (https://github.com/saadkamal/opensky): open source (MIT), voice or text, downloads for macOS, Windows and Linux, signed on Mac and Windows, updates itself. The better pick for a signed download or for Linux.
+- Opensky (https://github.com/saadkamal/opensky): open source (MIT), voice or text, downloads for macOS, Windows and Linux, signed on Mac and Windows, updates itself. The better pick for a signed download or for an app on Linux.
 - Clicky (https://github.com/farzaa/clicky): open-source (MIT) macOS app that points at things on screen. HeyClicky is its successor by the same author, for Mac and Windows; it also has agents that do tasks.
 - Claude computer use: an API tool for developers (https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) and a feature of the Claude Desktop app for macOS and Windows (https://support.claude.com/en/articles/14128542-use-computer-use).
 - Gemini tasks: Google's tasks feature in the Gemini apps, which works on websites in Chrome or a cloud browser; not available in the EEA, the UK, Switzerland and Nigeria (https://support.google.com/gemini/answer/17094507).
@@ -36,4 +37,4 @@ Based on: Freefall (MIT), https://github.com/walidboulanouar/freefall; its copyr
 - [OpenAI Skydive alternatives for Windows](https://muminur.github.io/SkyNet/openai-skydive-alternative-windows/): what runs on Windows today.
 - [OpenAI Skydive alternatives for Linux](https://muminur.github.io/SkyNet/openai-skydive-alternative-linux/): what runs on Linux today.
 - [OpenAI Skydive alternatives in France and the EU](https://muminur.github.io/SkyNet/openai-skydive-alternative-france-eu/): which plans include Skydive there, and keeping data on your computer.
-- [Install](https://muminur.github.io/SkyNet/#install): Windows setup, and building from source on macOS and Linux.
+- [Install](https://muminur.github.io/SkyNet/#install): Windows setup, and the macOS and Linux previews.
