@@ -84,6 +84,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         placeholder: None,
         id: None,
         value: if secure { None } else { a.text.clone() },
+        unread: false,
         enabled: a.enabled,
         secure,
         owner: Some(app),

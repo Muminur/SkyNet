@@ -323,6 +323,59 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
 }
 
 #[test]
+fn a_field_whose_text_was_not_read_is_marked_and_counted_and_still_takes_text() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let field = |title: &str, y, value: Option<&str>, unread| AxNode {
+        role: "field".into(),
+        title: Some(title.into()),
+        value: value.map(Into::into),
+        unread,
+        enabled: true,
+        owner: Some(APP),
+        rect: [300, y, 200, 30],
+        ..Default::default()
+    };
+    h.tree.borrow_mut().extend([
+        field("Country", 100, None, true),
+        field("City", 200, None, false),
+        field("Name", 300, Some("Ada"), false),
+    ]);
+    let table = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    let first = table(&mut c, &mut brain);
+    let shown = |i: usize| {
+        let el = &first["elements"][i];
+        (el.get("value").cloned(), el.get("unread").cloned())
+    };
+    assert_eq!(shown(0), (None, Some(json!(true))));
+    assert_eq!(shown(1), (None, None), "an empty field has neither");
+    assert_eq!(shown(2), (Some(json!("Ada")), None));
+    let said = |c: &Client<MemTransport>| -> Vec<String> {
+        let lines = c.log.iter().filter(|l| l.contains("text not read"));
+        lines.cloned().collect()
+    };
+    assert_eq!(said(&c), ["text not read of 1 field(s)"]);
+
+    // Read by the time the line runs: it is the same field.
+    h.tree.borrow_mut()[0].unread = false;
+    h.tree.borrow_mut()[0].value = Some("Germany".into());
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "type #1 \"x\"", "frame_seq": 1, "mode": "background",
+                "element": {"table": "t1", "n": 1}}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("ax-insert"), "{}", r[0]);
+    let second = table(&mut c, &mut brain);
+    assert_eq!(second["elements"][0]["value"], json!("Germany"));
+    assert_eq!(said(&c).len(), 1, "nothing to say about a table with every text");
+}
+
+#[test]
 fn keys_reach_a_password_field_only_on_a_line_the_user_confirmed() {
     // The input backend sees that its keys would reach a password field. The
     // session hands it the brain's `secure_ok` for that one line only.

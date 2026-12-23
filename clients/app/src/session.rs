@@ -3806,7 +3806,11 @@ mod tests {
     }
 
     fn password_run_with(secret: &str, title: &str, answer: Answer, o: Opts) -> Left {
-        let dir = std::env::temp_dir().join(format!("skynet-app-password-{}-{answer:?}-{}", std::process::id(), crate::history::now_ms()));
+        // Its own folder: tests started in the same millisecond must not share
+        // one, since the first to end removes it.
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("skynet-app-password-{}-{answer:?}-{}-{n}", std::process::id(), crate::history::now_ms()));
         if o.earlier {
             // Another session, before this one: a Dry-run of the same request.
             let mut j = crate::journal::Journal::new(

@@ -297,6 +297,9 @@ pub struct AxElement {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// `Some(true)` for a field whose text was not read, so it may hold some; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<bool>,
     /// `Some(false)` for a disabled element; omitted when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -741,6 +744,35 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"live.state","data":{"on":false}}"#).unwrap(),
             BrainEvent::Other("live.state".into())
+        );
+    }
+
+    #[test]
+    fn an_element_says_that_its_text_was_not_read_only_when_it_was_not() {
+        let mut el = AxElement {
+            n: Some(1),
+            role: "field".into(),
+            title: Some("Name".into()),
+            value: Some("Jo".into()),
+            enabled: Some(false),
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+            ..Default::default()
+        };
+        // As it was before there was an `unread`.
+        assert_eq!(
+            serde_json::to_string(&el).unwrap(),
+            r#"{"n":1,"role":"field","title":"Name","value":"Jo","enabled":false,"x":1,"y":2,"w":3,"h":4}"#
+        );
+        let old: AxElement = serde_json::from_str(r#"{"role":"field","x":1,"y":2,"w":3,"h":4}"#).unwrap();
+        assert_eq!(old.unread, None);
+        el.value = None;
+        el.unread = Some(true);
+        assert_eq!(
+            serde_json::to_string(&el).unwrap(),
+            r#"{"n":1,"role":"field","title":"Name","unread":true,"enabled":false,"x":1,"y":2,"w":3,"h":4}"#
         );
     }
 
