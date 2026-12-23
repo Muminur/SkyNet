@@ -5,8 +5,6 @@
 //! COM apartment; dropping the handle stops it.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -28,6 +26,9 @@ pub const RATE: u32 = 24_000;
 
 /// The most opening a microphone may take.
 const MIC_START: Duration = Duration::from_secs(3);
+
+/// How much the microphone hears before it is handed on.
+const MIC_CHUNK: Duration = Duration::from_millis(40);
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -120,7 +121,7 @@ unsafe fn client(capture: bool, id: Option<&str>) -> windows::core::Result<IAudi
 /// The microphone while it lives: PCM16 24 kHz chunks of about 40 ms. The
 /// channel closes when the device goes away (unplugged, disabled).
 pub struct Mic {
-    stop: Arc<AtomicBool>,
+    stop: Sender<()>,
     pub chunks: Receiver<Vec<u8>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -135,10 +136,9 @@ impl Mic {
     /// not there: the default too).
     pub fn start_on(id: &str) -> Result<Mic, String> {
         let id = id.to_string();
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = channel();
         let (tx, rx) = channel();
         let (ready_tx, ready_rx) = channel();
-        let s = stop.clone();
         let thread = std::thread::Builder::new()
             .name("skynet-mic".into())
             .spawn(move || {
@@ -150,8 +150,7 @@ impl Mic {
                         let cap: IAudioCaptureClient = c.GetService()?;
                         c.Start()?;
                         let _ = ready_tx.send(Ok(()));
-                        while !s.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(40));
+                        let heard = || -> windows::core::Result<Vec<u8>> {
                             let mut chunk = vec![];
                             while cap.GetNextPacketSize()? > 0 {
                                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
@@ -164,10 +163,9 @@ impl Mic {
                                 }
                                 cap.ReleaseBuffer(frames)?;
                             }
-                            if !chunk.is_empty() && tx.send(chunk).is_err() {
-                                break;
-                            }
-                        }
+                            Ok(chunk)
+                        };
+                        pump(heard, &stopped, MIC_CHUNK, tx)?;
                         c.Stop()
                     })();
                     if let Err(e) = r {
@@ -181,19 +179,45 @@ impl Mic {
         match ready_rx.recv_timeout(MIC_START) {
             Ok(started) => started?,
             Err(_) => {
-                stop.store(true, Ordering::SeqCst); // it closes should it start after all
+                let _ = stop.send(()); // it closes should it start after all
                 return Err("the microphone did not start".into());
             }
         }
         Ok(Mic { stop, chunks: rx, thread: Some(thread) })
     }
+
+    /// Stops the microphone, from any thread: `chunks` gets what it heard up
+    /// to now and closes. Dropping the `Mic` waits until the device is let go.
+    pub fn closer(&self) -> impl Fn() + Send + use<> {
+        let stop = self.stop.clone();
+        move || {
+            let _ = stop.send(());
+        }
+    }
 }
 
 impl Drop for Mic {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.stop.send(());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Hands on what was `heard` about every `every`, and at once, for the last
+/// time, on `stop`; `out` then closes, before the device takes its time to.
+fn pump<E>(
+    mut heard: impl FnMut() -> Result<Vec<u8>, E>,
+    stop: &Receiver<()>,
+    every: Duration,
+    out: Sender<Vec<u8>>,
+) -> Result<(), E> {
+    loop {
+        let last = stop.recv_timeout(every) != Err(RecvTimeoutError::Timeout);
+        let chunk = heard()?;
+        if (!chunk.is_empty() && out.send(chunk).is_err()) || last {
+            return Ok(());
         }
     }
 }
@@ -406,5 +430,42 @@ impl Drop for Voice {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No real microphone: `pump` with a fake one.
+    #[test]
+    fn a_stopped_microphone_hands_on_its_last_words_at_once() {
+        let (stop, stopped) = channel();
+        let (tx, rx) = channel();
+        let mut n = 0u8;
+        let heard = move || {
+            n += 1;
+            Ok::<_, ()>(vec![n, 0])
+        };
+        let t = std::thread::spawn(move || pump(heard, &stopped, Duration::from_millis(700), tx));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(vec![1, 0]), "one at a time");
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        stop.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(vec![2, 0]), "heard since the last chunk");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected), "and no more");
+        assert!(t0.elapsed() < Duration::from_millis(300), "{:?}", t0.elapsed());
+        assert_eq!(t.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_microphone_that_goes_away_or_is_not_heard_ends() {
+        let (_stop, stopped) = channel();
+        let (tx, rx) = channel();
+        assert_eq!(pump(|| Err("unplugged"), &stopped, Duration::ZERO, tx), Err("unplugged"));
+        assert_eq!(rx.recv(), Err(std::sync::mpsc::RecvError));
+        let (tx, rx) = channel();
+        drop(rx);
+        assert_eq!(pump(|| Ok::<_, ()>(vec![1, 0]), &stopped, Duration::ZERO, tx), Ok(()));
     }
 }

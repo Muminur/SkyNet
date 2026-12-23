@@ -188,6 +188,22 @@ rustls and roots under tungstenite (`wsclient.rs`), no further crate.
 Without the feature, `https://` and `wss://` fail with a clear error and
 nothing is sent in cleartext.
 
+All `https://` calls share one client (`keepalive.rs`), so a call goes out on
+the connection the last one to that provider left open, for up to 30 s, and
+saves the time a new one takes: about 20 ms to OpenAI, OpenRouter and Groq,
+11 ms to Anthropic and 103 ms to Gemini in an earlier measurement on the
+development PC, which is not a result of this change. Keys, other
+headers and timeouts belong to each request, never to the client. When a
+server closes a kept connection just as a request goes out on it, that request
+is sent once more on a new one, and only when no byte of a reply had come and
+the task was not stopped. The server may have received the first copy too.
+
+A kept connection can also die without a word (a VPN is switched, a firewall
+forgets it). The next call on it then waits for its whole timeout and fails,
+which it would not have on a new connection: up to 60 s for the planner, 30 s
+for a decider or cloud speech. The call after it opens a new connection, so
+one such break costs one call (and any others under way at that moment).
+
 ### On-device speech (`onnx` feature)
 
 `speech.rs` holds what needs no runtime: NeMo's and Whisper's log-mel
