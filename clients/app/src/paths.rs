@@ -53,7 +53,7 @@ pub fn memory_file() -> PathBuf {
 }
 
 /// Write `text` through a temporary file in the same folder, so a crash
-/// never leaves half a file.
+/// never leaves half a file. A write that fails (a full disk) leaves none.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -62,9 +62,11 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    let saved = std::fs::write(&tmp, text)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| format!("cannot save {}: {e}", path.display())));
+    if saved.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot save {}: {e}", path.display())
-    })
+    }
+    saved
 }
