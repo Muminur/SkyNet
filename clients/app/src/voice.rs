@@ -15,8 +15,9 @@ use crate::session::{Cmd, Event};
 /// Shorter than this, Ctrl+Space was a tap: nothing is sent.
 pub const MIN_HOLD: Duration = Duration::from_millis(250);
 
-/// The most a microphone that was closed may take to hand over its last
-/// words; one that hangs does not hold the request back.
+/// The most a microphone that was closed may take for each chunk of its last
+/// words (not for all of them together); one that hangs hands over none, so it
+/// holds the request back this long once.
 const LAST_WORDS: Duration = Duration::from_millis(100);
 
 /// Shown instead of listening when speech to text is off.

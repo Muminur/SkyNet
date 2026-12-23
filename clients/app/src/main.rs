@@ -3640,7 +3640,7 @@ mod app {
         // First: a SkyNet started from here on waits for this one to end,
         // however long the rest takes.
         instance.leave();
-        TAKE_TALK.set(None); // and the recording it may hold
+        TAKE_TALK.set(None); // no key report is taken from here on
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }

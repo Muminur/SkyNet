@@ -117,8 +117,9 @@ nothing is sent in cleartext.
 
 All `https://` calls share one client (`keepalive.rs`), so a call goes out on
 the connection the last one to that provider left open, for up to 30 s, and
-saves the time a new one takes (measured on one PC: about 20 ms to OpenAI,
-OpenRouter and Groq, 11 ms to Anthropic, 103 ms to Gemini). Keys, other
+saves the time a new one takes: about 20 ms to OpenAI, OpenRouter and Groq,
+11 ms to Anthropic and 103 ms to Gemini in an earlier measurement on the
+development PC, which is not a result of this change. Keys, other
 headers and timeouts belong to each request, never to the client. When a
 server closes a kept connection just as a request goes out on it, that request
 is sent once more on a new one, and only when no byte of a reply had come and
