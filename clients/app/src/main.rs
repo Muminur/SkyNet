@@ -1788,6 +1788,9 @@ mod app {
         if let Some(note) = load_note {
             popover.set_message(lock(&kept).add(note).into());
         }
+        for note in panels::lock(&journal).take_notices() {
+            popover.set_message(lock(&kept).add(note).into());
+        }
         // When changed settings reach the session.
         let changes: Arc<Mutex<Changes>> = Arc::default();
         // The popover's tasks: this session's, and the finished ones before it.

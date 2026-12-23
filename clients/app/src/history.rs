@@ -4,12 +4,10 @@
 //! plus this session's unfinished ones; the window shows them a page at a
 //! time. Everything here is plain data and text, tested on any OS.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
-use crate::paths::write_atomic;
-
+/// The format `history.json` has.
+const VERSION: u32 = 1;
 /// Finished tasks kept (as on the Mac).
 pub const KEEP: usize = 200;
 /// Steps kept per task: a runaway task never grows the file without end.
@@ -257,20 +255,21 @@ impl History {
         changed
     }
 
-    /// The file's tasks; nothing for a missing or unreadable file (a broken
-    /// file is replaced on the next save, as on the Mac).
-    pub fn load(path: &Path) -> History {
-        let Ok(text) = std::fs::read_to_string(path) else { return History::default() };
-        match serde_json::from_str::<File>(text.trim_start_matches('\u{feff}')) {
-            Ok(f) => History { tasks: f.tasks },
-            Err(_) => History::default(),
-        }
+    /// `older`, what the file held, goes below what this run already has (the
+    /// file could not be read until now).
+    pub fn merge(&mut self, older: History) {
+        let finished = self.tasks.iter().filter(|t| t.finished()).count();
+        let new: Vec<TaskRecord> = older.tasks.into_iter().filter(|o| self.get(&o.id).is_none()).collect();
+        self.tasks.extend(new.into_iter().take(KEEP.saturating_sub(finished)));
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let f = File { version: 1, tasks: self.tasks.clone() };
-        let text = serde_json::to_string(&f).map_err(|e| e.to_string())?;
-        write_atomic(path, &text)
+    /// The text of `history.json` (`userfile.rs` reads and writes the file).
+    pub fn parse(text: &str) -> Result<History, String> {
+        crate::userfile::parse_json::<File>(text, VERSION.into(), "tasks").map(|f| History { tasks: f.tasks })
+    }
+
+    pub fn text(&self) -> Result<String, String> {
+        serde_json::to_string(&File { version: VERSION, tasks: self.tasks.clone() }).map_err(|e| e.to_string())
     }
 }
 
@@ -589,21 +588,36 @@ mod tests {
     }
 
     #[test]
-    fn file_round_trip_and_broken_files() {
-        let dir = std::env::temp_dir().join(format!("skynet-app-history-{}", std::process::id()));
-        let path = dir.join("history.json");
-        assert_eq!(History::load(&path), History::default(), "missing: empty");
+    fn text_round_trip_and_broken_text() {
         let mut h = History::default();
         h.update(&up("s", "1", "active", "Typé"), 5);
         h.record("s", step("c1", "press ctrl+s"));
         h.clock("s", "c1", 12.5);
-        h.save(&path).unwrap();
-        assert_eq!(History::load(&path), h);
-        std::fs::write(&path, "{nope").unwrap();
-        assert_eq!(History::load(&path), History::default(), "broken: empty");
-        std::fs::write(&path, "{\"version\": 1, \"tasks\": [{\"title\": \"older\", \"future\": 1}]}").unwrap();
-        assert_eq!(History::load(&path).tasks[0].title, "older", "older and newer files still load");
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(History::parse(&h.text().unwrap()), Ok(h));
+        for bad in ["{nope", "", "[]", "{}", "{\"version\": 2, \"tasks\": []}"] {
+            assert!(History::parse(bad).is_err(), "{bad:?} is an error, never an empty history");
+        }
+        let h = History::parse("{\"version\": 1, \"tasks\": [{\"title\": \"older\", \"future\": 1}]}").unwrap();
+        assert_eq!(h.tasks[0].title, "older", "fields missing or not known still load");
+    }
+
+    #[test]
+    fn a_file_read_late_goes_below_this_runs_tasks() {
+        let mut old = History::default();
+        for i in 0..KEEP {
+            old.update(&up("s1", &i.to_string(), "done", &format!("old {i}")), i as u64);
+        }
+        let mut h = History::default();
+        h.update(&up("s2", "1", "done", "new"), 900);
+        h.update(&up("s2", "2", "active", "running"), 901);
+        h.merge(old.clone());
+        assert_eq!(h.tasks.len(), KEEP + 1, "the newest {KEEP} and the running one");
+        let first: Vec<&str> = h.tasks.iter().take(3).map(|t| t.title.as_str()).collect();
+        assert_eq!(first, ["running", "new", "old 199"]);
+        assert_eq!(h.tasks.last().unwrap().title, "old 1", "the oldest aged out");
+        let before = h.clone();
+        h.merge(History { tasks: before.tasks[..5].to_vec() });
+        assert_eq!(h, before, "no task twice");
     }
 
     #[test]
