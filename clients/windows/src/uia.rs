@@ -330,8 +330,9 @@ pub enum Look {
 /// A field inside a searched one is searched again, unless it is large: a
 /// field in it can have turned into a password field since. Inside a field
 /// that was not searched nothing is: fields nested in each other would each
-/// be, and the tree that was read ends some 25 levels down while a search
-/// does not, so `inside` can be far too low there.
+/// be, and Windows leaves out what is inside the later elements of a large
+/// tree (past some 500) while a search does not, so `inside` can be far too
+/// low there.
 pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, inside: usize, time: Time) -> Look {
     match (time, above) {
         (Time::Up, _) => Look::Withhold,
