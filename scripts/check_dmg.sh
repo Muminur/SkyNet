@@ -11,6 +11,10 @@
 # a new run directory under build/dmg/check/ (SKYNET_CHECK_OUT to move it). Nothing is clicked or
 # typed, no permission is asked, no key is read, the user's settings and
 # history are untouched (see app/Sources/SkyNetApp/SelfTest.swift).
+#
+# Set by CI, so a wrong build fails instead of only being described:
+#   SKYNET_EXPECT_VERSION=X.Y.Z           the app and its brain are this version
+#   SKYNET_EXPECT_SIGNATURE=adhoc         no developer identity signed it
 set -eu
 # Resolved (pwd -P), as dmg_brain.py resolves the paths it builds from, so a
 # checkout reached through a symlink is still found by the leak check below.
@@ -33,13 +37,33 @@ APP="$MNT/SkyNet.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
 codesign --verify --strict --deep "$APP" || fail "the app's signature does not verify"
-echo "   signature ok: $(codesign -dv "$APP" 2>&1 | grep -E '^(Authority|Signature)=' | head -1)"
+SIGNATURE="$(codesign -dvv "$APP" 2>&1 | grep -E '^(Authority|Signature)=' | head -1)"
+echo "   signature intact: $SIGNATURE"
+if [ "$SIGNATURE" = "Signature=adhoc" ]; then
+  echo "   UNSIGNED BUILD: ad-hoc signature only, no Apple developer identity, not notarized."
+  echo "   Another Mac blocks a downloaded copy until its user allows it."
+fi
+if [ "${SKYNET_EXPECT_SIGNATURE:-}" = adhoc ] && [ "$SIGNATURE" != "Signature=adhoc" ]; then
+  fail "expected an ad-hoc signature, found: $SIGNATURE"
+fi
 echo "   runtime flags: $(codesign -dv "$APP" 2>&1 | grep -o 'flags=[^ ]*' | head -1)"
-if spctl --assess --type execute "$APP" 2>/dev/null; then
-  echo "   Gatekeeper: accepted"
+if VERDICT="$(spctl --assess --type execute --verbose=2 "$APP" 2>&1)"; then
+  if [ "$SIGNATURE" = "Signature=adhoc" ]; then
+    echo "   Gatekeeper: accepted on this machine only, whose checks are off or relaxed; other Macs block it"
+  else
+    echo "   Gatekeeper: accepted"
+  fi
 else
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
 fi
+printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
+VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
+BRAIN_VERSION="$(env -i HOME="$HOME" PATH="$CLEAN_PATH" "$PY" -I -B -m skynet.cli --version)" || fail "the bundled brain does not start"
+ARCHS="$(lipo -archs "$APP/Contents/MacOS/SkyNet")"
+echo "   version: app $VERSION, brain $BRAIN_VERSION, for macOS $(plutil -extract LSMinimumSystemVersion raw -o - "$APP/Contents/Info.plist") or newer, $ARCHS"
+[ "$VERSION" = "${SKYNET_EXPECT_VERSION:-$VERSION}" ] || fail "the app is $VERSION, expected $SKYNET_EXPECT_VERSION"
+[ "$ARCHS" = arm64 ] || fail "the app is built for $ARCHS, expected arm64"
+[ "$BRAIN_VERSION" = "skynet $VERSION" ] || fail "the app is $VERSION and its brain says $BRAIN_VERSION"
 
 echo "== no build paths inside the app (the build root anywhere, the home folder in our files)"
 [ -n "${HOME:-}" ] || fail "HOME is not set"

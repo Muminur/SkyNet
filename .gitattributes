@@ -1,0 +1,4 @@
+# Shell scripts run on Linux and macOS: a CRLF checkout on Windows would break
+# them there (WSL, or the AppImage's entry point).
+*.sh text eol=lf
+clients/linux/packaging/AppRun text eol=lf

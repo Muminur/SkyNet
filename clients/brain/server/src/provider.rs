@@ -78,6 +78,41 @@ fn plain<'a>(it: impl Iterator<Item = Result<String, String>> + Send + 'a) -> St
     Box::new(it.map(|r| r.map(Delta::from)))
 }
 
+/// What a reply said about itself; None is what it did not say.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Served {
+    /// The company OpenRouter sent the request to, by the name it gives it.
+    pub by: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Those of `input_tokens` that were read from the provider's cache.
+    pub cached_tokens: Option<u64>,
+}
+
+impl Served {
+    /// Keep what one event of a chat stream says; anything malformed is
+    /// passed over. `names_backend`: its `provider` field is who answered.
+    /// This runs on every event, before the text in it is handed on.
+    fn note(&mut self, ev: &Value, names_backend: bool) {
+        if names_backend
+            && let Some(name) = ev.get("provider").and_then(Value::as_str).map(str::trim)
+            && !name.is_empty()
+            && name.chars().count() <= 64
+            && self.by.as_deref() != Some(name)
+            && skynet_pycompat::text::is_printable(name)
+        {
+            self.by = Some(name.to_string());
+        }
+        let Some(usage) = ev.get("usage") else { return };
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+        if let (Some(input), Some(output)) = (count("prompt_tokens"), count("completion_tokens")) {
+            self.input_tokens = Some(input);
+            self.output_tokens = Some(output);
+            self.cached_tokens = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
+        }
+    }
+}
+
 pub trait Provider: Send {
     /// `openai:gpt-6-luna`, `fake:demo`.
     fn name(&self) -> &str;
@@ -87,6 +122,11 @@ pub trait Provider: Send {
     }
     /// The reply as text deltas, in order. An Err ends the reply.
     fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String>;
+    /// Who answered the last `stream`, and its token counts, where the
+    /// adapter reads them. Complete once the stream has been read to its end.
+    fn served(&self) -> Served {
+        Served::default()
+    }
 }
 
 /// A provider error message: scrubbed of keys like `ProviderError`.
@@ -426,6 +466,10 @@ pub struct ChatCompletions {
     think_off: bool,
     reasoning_effort: String,
     space: &'static str,
+    /// OpenRouter: the providers to try first (`Config::openrouter_providers`).
+    order: Vec<String>,
+    /// Its name as it came; `served()` scrubs it.
+    served: Served,
 }
 
 impl ChatCompletions {
@@ -469,6 +513,9 @@ impl ChatCompletions {
             Flavor::OpenRouter => {
                 p["reasoning"] = json!({"enabled": false});
                 p["usage"] = json!({"include": true});
+                if !self.order.is_empty() {
+                    p["provider"] = json!({"order": self.order});
+                }
             }
             Flavor::DeepSeek => p["thinking"] = json!({"type": "disabled"}),
             Flavor::Compatible | Flavor::Vercel | Flavor::Groq => {}
@@ -477,16 +524,19 @@ impl ChatCompletions {
     }
 }
 
-struct ChatStream {
+struct ChatStream<'a> {
     sse: Sse,
     vendor: String,
+    served: &'a mut Served,
+    /// OpenRouter: its `provider` field names who answered.
+    names_backend: bool,
     queue: std::collections::VecDeque<String>,
     done: bool,
     /// Vercel: streamed tool calls by index, (name, arguments).
     calls: Option<std::collections::BTreeMap<i64, (String, String)>>,
 }
 
-impl Iterator for ChatStream {
+impl Iterator for ChatStream<'_> {
     type Item = Result<String, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -514,6 +564,7 @@ impl Iterator for ChatStream {
                 }
                 Some(Ok(ev)) => ev,
             };
+            self.served.note(&ev, self.names_backend);
             if let Some(err) = ev.get("error") {
                 self.done = true;
                 let msg = match err {
@@ -641,7 +692,14 @@ impl Provider for ChatCompletions {
         self.space
     }
 
+    fn served(&self) -> Served {
+        let mut s = self.served.clone();
+        s.by = s.by.map(|name| redact(&name, &[]));
+        s
+    }
+
     fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+        self.served = Served::default();
         if self.base_url.is_empty() {
             return Err(format!("no base URL for {}", self.vendor));
         }
@@ -652,6 +710,8 @@ impl Provider for ChatCompletions {
         Ok(plain(ChatStream {
             sse,
             vendor: self.vendor.clone(),
+            served: &mut self.served,
+            names_backend: self.flavor == Flavor::OpenRouter,
             queue: Default::default(),
             done: false,
             calls: (self.flavor == Flavor::Vercel).then(Default::default),
@@ -1018,6 +1078,8 @@ impl ChatCompletions {
             think_off: think_off && flavor == Flavor::Compatible,
             reasoning_effort: if flavor == Flavor::Compatible { reasoning_effort.trim().into() } else { String::new() },
             space: if flavor == Flavor::DeepSeek { NORM1000 } else { model_space(model) },
+            order: vec![],
+            served: Served::default(),
         }
     }
 }
@@ -1131,6 +1193,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 model,
                 think_off: false,
                 reasoning_effort: String::new(),
+                order: if flavor == Flavor::OpenRouter { cfg.openrouter_providers.clone() } else { vec![] },
+                served: Served::default(),
             })
         }
         "groq" => Box::new(ChatCompletions {
@@ -1146,6 +1210,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             model,
             think_off: false,
             reasoning_effort: String::new(),
+            order: vec![],
+            served: Served::default(),
         }),
         "vercel" => Box::new(ChatCompletions {
             flavor: Flavor::Vercel,
@@ -1160,6 +1226,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             model,
             think_off: false,
             reasoning_effort: String::new(),
+            order: vec![],
+            served: Served::default(),
         }),
         _ => {
             // openai-compatible, ollama, lmstudio, vllm
@@ -1176,6 +1244,8 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 model,
                 think_off,
                 reasoning_effort: cfg.reasoning_effort.trim().to_string(),
+                order: vec![],
+                served: Served::default(),
             })
         }
     })
@@ -1232,6 +1302,17 @@ mod tests {
         assert_eq!(collect(&mut p, vec![]), "done\n");
         assert_eq!(collect(&mut p, vec![]), "done\n");
         assert!(scripted("fake:demo") && scripted(" FAKE:x") && !scripted("openai:gpt"));
+    }
+
+    /// Scrubbing takes milliseconds the first time and runs on no event of
+    /// the stream: only when somebody asks who answered.
+    #[test]
+    fn a_backend_name_is_scrubbed_when_asked_for_not_on_every_event() {
+        let odd = "sk-madeup0123456789";
+        let mut p = ChatCompletions::new("openrouter", "x/y", None, "http://127.0.0.1:9", false, "");
+        p.served.note(&json!({"provider": odd, "choices": []}), true);
+        assert_eq!(p.served.by.as_deref(), Some(odd), "kept as it came");
+        assert_eq!(p.served().by.as_deref(), Some("[redacted]"));
     }
 
     #[test]

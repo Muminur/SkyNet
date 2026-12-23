@@ -7,7 +7,8 @@
     python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
     python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
                                                    pinned by commit, read-only token by default,
-                                                   a timeout on every job, no continue-on-error
+                                                   a timeout on every job, no continue-on-error;
+                                                   the local actions' pins too
 
 Exit code 0 when the check passes, 1 with one line per problem otherwise.
 """
@@ -132,23 +133,33 @@ JOB_KEY = re.compile(r"^  ([A-Za-z_][\w-]*)\s*:(?:\s*(?:#.*)?)$")
 READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
 
 
-def workflow_problems(path: Path) -> list[str]:
+def step_problems(path: Path) -> list[str]:
+    """The rules that hold line by line, in a workflow and in a local action."""
     rel = path.relative_to(ROOT)
-    lines = path.read_text().splitlines()
     problems = []
-    top_perms: list[str] | None = None
-    jobs: dict[str, list[str]] = {}
-    section, job = None, None
-    for i, line in enumerate(lines, start=1):
-        if line.strip().startswith("#") or not line.strip():
+    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.strip().startswith("#"):
             continue
         if "pull_request_target" in line:
             problems.append(f"{rel}:{i}: pull_request_target is not allowed")
-        if re.match(r"^\s*continue-on-error:", line):
+        if re.match(r"^\s*(?:-\s+)?continue-on-error:", line):
             problems.append(f"{rel}:{i}: continue-on-error is not allowed (skip the one test instead)")
         m = USES.match(line)
         if m and not m.group(1).startswith("./") and not PINNED.match(m.group(1)):
             problems.append(f"{rel}:{i}: action not pinned by full commit SHA: {m.group(1)}")
+    return problems
+
+
+def workflow_problems(path: Path) -> list[str]:
+    rel = path.relative_to(ROOT)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    problems = step_problems(path)
+    top_perms: list[str] | None = None
+    jobs: dict[str, list[str]] = {}
+    section, job = None, None
+    for line in lines:
+        if line.strip().startswith("#") or not line.strip():
+            continue
         top = TOP_KEY.match(line)
         if top:
             section, job = top.group(1), None
@@ -184,6 +195,10 @@ def workflows() -> list[str]:
     problems = []
     for f in files:
         problems += workflow_problems(f)
+    # Local actions run in the workflows' jobs: the same rules, or a pin could
+    # be dodged by moving the step into one.
+    for f in sorted((ROOT / ".github" / "actions").rglob("action.y*ml")):
+        problems += step_problems(f)
     return problems
 
 

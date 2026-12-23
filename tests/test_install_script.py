@@ -21,6 +21,24 @@ SCRIPT = next((p for p in CANDIDATES if p.exists()), None)
 if SCRIPT is None:
     pytest.skip("install.sh not present", allow_module_level=True)
 
+
+def find_sh() -> str | None:
+    """`sh`, or on Windows the one that comes with Git, which is often not on PATH."""
+    if found := shutil.which("sh"):
+        return found
+    git = shutil.which("git") if os.name == "nt" else None
+    bundled = Path(git).resolve().parents[1] / "bin" / "sh.exe" if git else None
+    return str(bundled) if bundled and bundled.is_file() else None
+
+
+SH = find_sh()
+if SH is None:
+    pytest.skip("no sh here (on Windows it comes with Git)", allow_module_level=True)
+
+# Git's sh.exe on Windows puts its own tools first on PATH, before the stand-ins
+# of linux_system(). So PATH is set inside, and a second sh runs the script.
+START = 'PATH="$(cd "$1" && pwd):$PATH"; export PATH; exec sh "$2"'
+
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
 DMG = "SkyNet-macOS.dmg"
 APPIMAGE = "SkyNet-linux-x86_64.AppImage"
@@ -34,9 +52,27 @@ def write_sums(release: Path, entries: dict[str, str]) -> None:
     (release / "SHA256SUMS.txt").write_text("".join(f"{h}  {n}\n" for n, h in entries.items()), encoding="utf-8")
 
 
+PIPEWIRE = "\tlibpipewire-0.3.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpipewire-0.3.so.0"
+
+
+def linux_system(tmp_path: Path, glibc: str = "glibc 2.39", libs: str = PIPEWIRE) -> Path:
+    """What the script asks a Linux system, answered: `getconf` and `ldconfig`."""
+    tools = tmp_path / "system"
+    tools.mkdir(exist_ok=True)
+    answers = {"getconf": ("GNU_LIBC_VERSION", glibc), "ldconfig": ("-p", libs)}
+    for name, (asked, answer) in answers.items():
+        text = f"#!/bin/sh\n[ \"$*\" = {asked} ] || exit 2\n[ -n '{answer}' ] || exit 1\nprintf '%s\\n' '{answer}'\n"
+        (tools / name).write_text(text, encoding="utf-8", newline="\n")
+        (tools / name).chmod(0o755)
+    return tools
+
+
 def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.CompletedProcess:
     tmpdir = tmp_path / "t"
     tmpdir.mkdir(exist_ok=True)
+    system = tmp_path / "system"
+    if not system.exists():
+        linux_system(tmp_path)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
         "HOME": str(tmp_path / "home"),
@@ -46,7 +82,8 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
         "SKYNET_NO_OPEN": "1",
         **extra,
     }
-    return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+    command = [SH, "-c", START, "sh", str(system), str(SCRIPT)]
+    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 
 
 def leftovers(tmp_path: Path) -> list[Path]:
@@ -150,6 +187,15 @@ def test_good_hash_installs_the_app(tmp_path, mac_release):
     assert plistlib.loads(plist.read_bytes())["CFBundleVersion"] == "9.9"
     assert os.access(dest / "SkyNet.app" / "Contents" / "MacOS" / "SkyNet", os.X_OK)
     assert "Checksum OK" in r.stdout
+    # It says what this is before it does anything, and what it removes before removing it.
+    says = [
+        "unsigned preview: built and checked on GitHub's machines, not yet run on a real Mac desktop",
+        "Downloading",
+        "removing the download quarantine flag from",
+        "Installed",
+    ]
+    places = [r.stdout.index(text) for text in says]
+    assert places == sorted(places)
     assert not (dest / ".SkyNet.app.installing").exists()
     assert not mounted(tmp_path) and not leftovers(tmp_path)
 
@@ -209,6 +255,50 @@ def test_linux_good_hash_installs_the_appimage(tmp_path, linux_release):
     assert installed.read_bytes() == (linux_release / APPIMAGE).read_bytes()
     assert os.access(installed, os.X_OK)
     assert not leftovers(tmp_path)
+    preview = "a preview: built and checked on GitHub's machines, not yet run on a real Linux desktop"
+    assert r.stdout.index(preview) < r.stdout.index("Downloading")
+
+
+@pytest.mark.parametrize("glibc", ["glibc 2.39", "glibc 2.40", "glibc 2.100", "glibc 3.0"])
+def test_linux_new_enough_glibc_installs(tmp_path, linux_release, glibc):
+    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
+    linux_system(tmp_path, glibc=glibc)
+    r = run(tmp_path, linux_release, tmp_path / "bin", SKYNET_OS="Linux", SKYNET_ARCH="x86_64")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize(
+    "system, why",
+    [
+        (
+            {"glibc": "glibc 2.35"},
+            "needs glibc 2.39 or newer (Ubuntu 24.04 or newer, for example), and this system has 2.35",
+        ),
+        ({"glibc": "glibc 2.4"}, "this system has 2.4;"),
+        ({"glibc": ""}, "does not report a glibc"),  # musl
+        (
+            {"libs": "\tlibc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6"},
+            "needs the library libpipewire-0.3",
+        ),
+        ({"libs": ""}, "needs the library libpipewire-0.3"),
+    ],
+)
+def test_linux_where_the_client_cannot_start_is_refused(tmp_path, linux_release, system, why):
+    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
+    linux_system(tmp_path, **system)
+    dest = tmp_path / "bin"
+    r = run(tmp_path, linux_release, dest, SKYNET_OS="Linux", SKYNET_ARCH="x86_64")
+    assert r.returncode != 0 and why in r.stderr and "nothing was installed" in r.stderr
+    assert "Downloading" not in r.stdout and not dest.exists() and not leftovers(tmp_path)
+
+
+def test_the_quarantine_flag_is_removed_only_after_saying_so():
+    """The macOS run above needs a Mac; the order in the script does not."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    mac = text[text.index("install_macos() {") : text.index("install_linux() {")]
+    steps = ["unsigned preview", 'download_checked "$DMG_NAME"', 'say "This app is unsigned', "xattr -dr"]
+    places = [mac.index(step) for step in steps]
+    assert places == sorted(places)
 
 
 def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
@@ -236,5 +326,5 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     if "{{REPO_SLUG}}" not in SCRIPT.read_text(encoding="utf-8"):
         pytest.skip("rendered copy")
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "SKYNET_OS": "Linux"}
-    r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([SH, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "unrendered template" in r.stderr

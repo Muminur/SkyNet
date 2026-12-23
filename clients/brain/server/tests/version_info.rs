@@ -68,7 +68,9 @@ fn the_numeric_version_is_the_packages() {
     let exe = brain_exe();
     // VS_FIXEDFILEINFO: signature, structure version, then the file version
     // and the product version, each as two 32-bit halves (major.minor, patch.build).
-    let at = find(&exe, &0xFEEF_04BDu32.to_le_bytes()).expect("the fixed version block");
+    // In the version resource: the program's code may hold the same four bytes.
+    let resource = find(&exe, &utf16z("VS_VERSION_INFO")).expect("the version resource");
+    let at = resource + find(&exe[resource..], &0xFEEF_04BDu32.to_le_bytes()).expect("the fixed version block");
     let word = |i: usize| u32::from_le_bytes(exe[at + 4 * i..at + 4 * i + 4].try_into().unwrap());
     let mut parts = VERSION.split(['.', '-', '+']).map(|n| n.parse::<u32>().unwrap_or(0));
     let (major, minor, patch) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
