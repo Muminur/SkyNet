@@ -241,6 +241,81 @@ pub fn live_answer<E>(asked: Result<bool, E>) -> Option<bool> {
     asked.ok()
 }
 
+/// The answer for a field from the search for a password field inside it and
+/// its own IsPassword (`own`), for [`password_now`]. `search` is UI
+/// Automation's result: an element was found, or an HRESULT, which is no
+/// failure when nothing was found (a null result comes with S_OK). A search
+/// that failed is no answer, and the field's own must not stand in for it: a
+/// combo box says no for itself with a password field inside.
+pub fn field_answer(search: Result<(), i32>, own: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    match search {
+        Ok(()) => Some(true),
+        Err(code) if code >= 0 => own(),
+        Err(_) => None,
+    }
+}
+
+/// Bounds on the searches for password fields inside the fields of one read.
+/// A search walks everything inside its field in the app, and one element
+/// costs it about as much as it cost to read that element for the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// A field with at most this many elements inside is always searched.
+    pub small: usize,
+    /// The larger ones together may hold this share of the window's elements.
+    pub percent: usize,
+}
+
+/// An ordinary combo box holds two or three elements; one with its list open,
+/// or in a web page, as many as it has choices.
+pub const SEARCH_LIMITS: SearchLimits = SearchLimits { small: 25, percent: 10 };
+/// What a read did with the text field an element is inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Above {
+    /// There is none.
+    NoField,
+    /// It was searched and no password field was found, here neither.
+    Searched,
+    /// It holds too much to search.
+    Withheld,
+}
+
+/// What a read does about the value of a text field ([`look`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Search inside it, then ask the value if nothing says password.
+    Search,
+    /// The field around it was searched, and this one with it: only its own
+    /// IsPassword is asked again before the value.
+    Searched,
+    /// Ask the value only if nothing at all is inside it now.
+    Alone,
+    /// It is not searched, so its value is not asked for.
+    Withhold,
+}
+
+/// `inside`: how many elements the field holds in the tree that was read.
+/// `left`: how many the larger fields still to be searched in this read may
+/// hold; counted down here. `late`: so much of the read's time is gone that
+/// no search may start.
+///
+/// Inside a withheld field nothing is searched: fields nested in each other
+/// would each be, and the tree that was read ends some 25 levels down while a
+/// search does not, so `inside` can be far too low there.
+pub fn look(small: usize, left: &mut usize, above: Above, inside: usize, late: bool) -> Look {
+    match above {
+        _ if late => Look::Withhold,
+        Above::Searched => Look::Searched,
+        Above::Withheld if inside == 0 => Look::Alone,
+        Above::Withheld => Look::Withhold,
+        Above::NoField if inside <= small => Look::Search,
+        Above::NoField if inside <= *left => {
+            *left -= inside;
+            Look::Search
+        }
+        Above::NoField => Look::Withhold,
+    }
+}
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
@@ -252,7 +327,11 @@ pub fn password_now(cached: bool, live: Option<bool>) -> bool {
 /// Whether a field counts as a password field ([`password_now`]), and its
 /// value as the table holds it. `value` asks the app for it, and is called
 /// only when the field is not one: a password field is never asked.
-pub fn checked_value(cached: bool, live: Option<bool>, value: impl FnOnce() -> Option<String>) -> (bool, Option<String>) {
+pub fn checked_value(
+    cached: bool,
+    live: Option<bool>,
+    value: impl FnOnce() -> Option<String>,
+) -> (bool, Option<String>) {
     if password_now(cached, live) {
         return (true, None);
     }
@@ -364,7 +443,10 @@ mod tests {
         // UIA's control view puts a TitleBar (50037) under a classic window
         // with Minimize, Maximize and Close buttons: Background minimizes,
         // maximizes or closes the target with press #N on them.
-        let me = TargetBinding { pid: 10, start_time: 99 };
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
         let el = |control_type, name: &str, rect| UiaElement {
             control_type,
             name: name.into(),
@@ -531,22 +613,86 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_failed_never_reaches_the_fields_own_answer() {
+        // E_FAIL, UIA_E_TIMEOUT, UIA_E_ELEMENTNOTAVAILABLE, RPC_E_SERVERFAULT.
+        for code in [0x8000_4005u32, 0x8013_1505, 0x8004_0201, 0x8001_0105] {
+            let answer = field_answer(Err(code as i32), || {
+                panic!("{code:#x}: the field's own answer was asked")
+            });
+            assert_eq!(answer, None);
+            assert!(password_now(false, answer), "{code:#x}: the value would be read");
+        }
+        assert_eq!(field_answer(Ok(()), || panic!("asked after one was found")), Some(true));
+        // Nothing found: the field's own answer, whatever it is.
+        for own in [Some(false), Some(true), None] {
+            assert_eq!(field_answer(Err(0), || own), own);
+        }
+    }
+
+    #[test]
+    fn a_field_with_too_much_inside_is_not_searched_and_keeps_its_value_back() {
+        let mut left = 100;
+        let mut plain = |inside| (look(25, &mut left, Above::NoField, inside, false), left);
+        assert_eq!(plain(101), (Look::Withhold, 100), "what was not searched costs nothing");
+        assert_eq!(plain(60), (Look::Search, 40));
+        assert_eq!(plain(41), (Look::Withhold, 40), "more than is left");
+        assert_eq!(plain(40), (Look::Search, 0));
+        for inside in [0, 2, 25] {
+            assert_eq!(plain(inside), (Look::Search, 0), "an ordinary field always is");
+        }
+        assert_eq!(plain(26), (Look::Withhold, 0));
+    }
+
+    #[test]
+    fn a_field_inside_a_field_is_not_searched_for_itself() {
+        let mut left = 100;
+        assert_eq!(look(25, &mut left, Above::Searched, 60, false), Look::Searched);
+        assert_eq!(look(25, &mut left, Above::Withheld, 0, false), Look::Alone);
+        for inside in [1, 25, 60] {
+            assert_eq!(look(25, &mut left, Above::Withheld, inside, false), Look::Withhold);
+        }
+        assert_eq!(left, 100);
+    }
+
+    #[test]
+    fn late_in_a_read_no_field_is_searched_or_asked() {
+        for above in [Above::NoField, Above::Searched, Above::Withheld] {
+            assert_eq!(look(25, &mut 100, above, 0, true), Look::Withhold);
+        }
+    }
+    #[test]
     fn a_live_check_that_failed_is_no_answer_and_counts_as_a_password_field() {
         assert_eq!(live_answer(Err::<bool, _>("gone")), None);
         assert_eq!(live_answer(Ok::<_, &str>(true)), Some(true));
         assert_eq!(live_answer(Ok::<_, &str>(false)), Some(false));
         let failed = live_answer(Err::<bool, _>("gone"));
-        assert_eq!(checked_value(false, failed, || panic!("asked after a failed check")), (true, None));
+        assert_eq!(
+            checked_value(false, failed, || panic!("asked after a failed check")),
+            (true, None)
+        );
     }
 
     #[test]
     fn a_value_is_asked_for_only_when_the_live_check_says_no_password_field() {
-        for (cached, live) in [(false, Some(true)), (false, None), (true, Some(false)), (true, Some(true)), (true, None)] {
+        for (cached, live) in [
+            (false, Some(true)),
+            (false, None),
+            (true, Some(false)),
+            (true, Some(true)),
+            (true, None),
+        ] {
             let got = checked_value(cached, live, || panic!("asked with cached {cached}, live {live:?}"));
             assert_eq!(got, (true, None));
         }
-        assert_eq!(checked_value(false, Some(false), || Some("text".into())), (false, Some("text".into())));
-        assert_eq!(checked_value(false, Some(false), || None), (false, None), "no value pattern");
+        assert_eq!(
+            checked_value(false, Some(false), || Some("text".into())),
+            (false, Some("text".into()))
+        );
+        assert_eq!(
+            checked_value(false, Some(false), || None),
+            (false, None),
+            "no value pattern"
+        );
         let (_, long) = checked_value(false, Some(false), || Some("x".repeat(500)));
         assert_eq!(long.unwrap().len(), MAX_VALUE_CHARS);
     }
