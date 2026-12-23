@@ -35,6 +35,9 @@ pub const TEXT_KEYS: &[&str] = &[
 ];
 /// The open menu, popover, sheet or dialog an element sits in.
 pub const LAYERS: &[&str] = &["menu", "popover", "sheet", "dialog"];
+/// Where the text of a field would be, when the client did not read it
+/// (`unread`): without a word it would look empty.
+const UNREAD: &str = " (text not read)";
 
 /// `_clean_text`: one line of printable text, at most 200 characters, or
 /// None when empty or not a string. Format characters (zero-width space
@@ -90,6 +93,11 @@ pub struct ElementTable {
     pub truncated: bool,
 }
 
+/// The client did not read the text of this field: it may hold some.
+fn unread(el: &Map<String, Value>) -> bool {
+    el.get("unread") == Some(&Value::Bool(true))
+}
+
 fn get_int(el: &Map<String, Value>, k: &str) -> i64 {
     el.get(k).and_then(Value::as_i64).unwrap_or(0)
 }
@@ -136,6 +144,9 @@ impl ElementTable {
             {
                 line += &format!(" = {}", quote(prefix(value, PROMPT_VALUE_CHARS)));
             }
+            if unread(el) {
+                line += UNREAD;
+            }
             if el.get("enabled") == Some(&Value::Bool(false)) {
                 line += " (disabled)";
             }
@@ -155,7 +166,7 @@ impl ElementTable {
         for (_, el) in self.elements.iter().take(limit) {
             let name = element_name(&Value::Object(el.clone()));
             let value = el.get("value").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() && value.is_empty() {
+            if name.is_empty() && value.is_empty() && !unread(el) {
                 continue;
             }
             let mut s = if name.is_empty() {
@@ -165,6 +176,9 @@ impl ElementTable {
             };
             if !value.is_empty() && value != name {
                 s += &format!(" = {}", quote(prefix(value, PROMPT_VALUE_CHARS)));
+            }
+            if unread(el) {
+                s += UNREAD;
             }
             parts.push(s);
         }
@@ -221,6 +235,9 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
             if let Some(v) = clean_text(e.get(*k)) {
                 el.insert((*k).into(), Value::String(v));
             }
+        }
+        if unread(e) && !el.contains_key("value") {
+            el.insert("unread".into(), Value::Bool(true));
         }
         if e.get("enabled") == Some(&Value::Bool(false)) {
             el.insert("enabled".into(), Value::Bool(false));
@@ -331,6 +348,46 @@ mod tests {
         );
         assert_eq!(t.lines("norm1000", 1), vec!["#1 button \"Send\" @75,67".to_string()]);
         assert_eq!(t.state_text(40), "button \"Send\"; textfield = \"a b\"");
+    }
+
+    #[test]
+    fn a_field_whose_text_was_not_read_does_not_look_empty() {
+        let field = |n: i64, name: &str, more: Value| {
+            let mut el = obj(json!({"n": n, "role": "combobox", "title": name, "x": 0, "y": 0, "w": 20, "h": 10}));
+            el.extend(obj(more));
+            el
+        };
+        let t = parse_table(&obj(json!({
+            "table": "t1", "frame_seq": 3, "frame": [400, 300],
+            "elements": [
+                field(1, "Country", json!({"unread": true})),
+                field(2, "Country", json!({})),
+                field(3, "Country", json!({"value": "Germany"})),
+                field(4, "", json!({"unread": true, "enabled": false, "layer": "sheet"})),
+                field(5, "", json!({})),
+                // Only `true` says so, and never next to a text.
+                field(6, "Country", json!({"unread": "yes"})),
+                field(7, "Country", json!({"unread": true, "value": "Germany"})),
+            ],
+        })))
+        .unwrap();
+        assert_eq!(
+            t.lines("pixels", MAX_ELEMENTS),
+            vec![
+                "#1 combobox \"Country\" (text not read) @10,5",
+                "#2 combobox \"Country\" @10,5",
+                "#3 combobox \"Country\" = \"Germany\" @10,5",
+                "#4 combobox (text not read) (disabled) (in open sheet) @10,5",
+                "#5 combobox @10,5",
+                "#6 combobox \"Country\" @10,5",
+                "#7 combobox \"Country\" = \"Germany\" @10,5",
+            ]
+        );
+        assert_eq!(
+            t.state_text(40),
+            "combobox \"Country\" (text not read); combobox \"Country\"; combobox \"Country\" = \"Germany\"; \
+             combobox (text not read); combobox \"Country\"; combobox \"Country\" = \"Germany\""
+        );
     }
 
     #[test]

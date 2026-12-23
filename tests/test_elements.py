@@ -67,6 +67,33 @@ def test_live_and_planner_wait_on_the_same_store():
     asyncio.run(run())
 
 
+def test_a_field_whose_text_was_not_read_does_not_look_empty():
+    box = dict(role="combobox", x=0, y=0, w=20, h=10)
+    t = table(
+        dict(box, n=1, title="Country", unread=True),
+        dict(box, n=2, title="Country"),
+        dict(box, n=3, title="Country", value="Germany"),
+        dict(box, n=4, unread=True, enabled=False, layer="sheet"),
+        dict(box, n=5),
+        # Only true says so, and never next to a text.
+        dict(box, n=6, title="Country", unread="yes"),
+        dict(box, n=7, title="Country", unread=True, value="Germany"),
+    )
+    assert t.lines() == [
+        '#1 combobox "Country" (text not read) @10,5',
+        '#2 combobox "Country" @10,5',
+        '#3 combobox "Country" = "Germany" @10,5',
+        "#4 combobox (text not read) (disabled) (in open sheet) @10,5",
+        "#5 combobox @10,5",
+        '#6 combobox "Country" @10,5',
+        '#7 combobox "Country" = "Germany" @10,5',
+    ]
+    assert t.state_text() == (
+        'combobox "Country" (text not read); combobox "Country"; combobox "Country" = "Germany"; '
+        'combobox (text not read); combobox "Country"; combobox "Country" = "Germany"'
+    )
+
+
 # ----------------------------------------------------------------- grammar
 def test_element_lines_parse_against_the_table():
     t = table(FIELD, SEARCH, SEND)
