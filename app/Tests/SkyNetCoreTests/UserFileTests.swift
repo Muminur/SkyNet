@@ -125,6 +125,7 @@ import Testing
         try Data("{nope".utf8).write(to: dir.appendingPathComponent("memory.json"))
         let other = dir.appendingPathComponent("memory.json.unreadable-note")
         try Data("mine".utf8).write(to: other)
+        try Data("half".utf8).write(to: dir.appendingPathComponent(".memory.json.tmp"))
         let m = MemoryStore(directory: dir)
         #expect(m.leftOnDisk)  // so Settings lets the person clear it
         try m.clear()
@@ -143,11 +144,77 @@ import Testing
         #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new"])
     }
 
+    @Test func aHalfWrittenMemoryCountsAsLeft() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try Data("half".utf8).write(to: dir.appendingPathComponent(".memory.json.tmp"))
+        let m = MemoryStore(directory: dir)
+        #expect(m.leftOnDisk && m.contents.isEmpty)
+        try m.clear()
+        #expect(try fm.contentsOfDirectory(atPath: dir.path).isEmpty)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aLateMergeInSettingsIsSaved() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = try write(tasks: ["old"], in: dir)
+        try chmod(0, url)
+        let m = MemoryStore(directory: dir)
+        m.record(task: "new")
+        #expect(m.load().tasks.map(\.text) == ["new"])
+        #expect(m.trouble != nil)
+        try chmod(0o600, url)
+        #expect(m.load().tasks.map(\.text) == ["new", "old"])
+        #expect(m.trouble == nil)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "old"])
+    }
+
+    @Test func aFolderOthersCanChangeIsSaidOnce() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try chmod(0o777, dir)
+        let m = MemoryStore(directory: dir)
+        m.record(task: "one")
+        #expect(m.takeNotice()?.contains("chmod 700") == true)
+        m.record(task: "two")
+        #expect(m.takeNotice() == nil)
+        try chmod(0o700, dir)
+        #expect(m.load().tasks.count == 2)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["two", "one"])
+    }
+
+    @Test func aTestProcessNeverGetsTheUsersMemory() throws {
+        let folder = try #require(TestRun.folder)
+        #expect(MemoryStore.defaultDirectory.path.hasPrefix(folder.path))
+        #expect(MemoryStore.defaultDirectory != fm.homeDirectoryForCurrentUser.appendingPathComponent(".skynet"))
+    }
+
     // MARK: The file itself
+
+    @Test(.enabled(if: geteuid() != 0, "root renames in every folder"))
+    func aDamagedFileThatCannotBeRenamedIsLeftAlone() throws {
+        let dir = try scratch()
+        defer {
+            try? chmod(0o700, dir)
+            try? fm.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("n.json")
+        try Data("bad".utf8).write(to: url)
+        try chmod(0o500, dir)
+        let f = UserFile(url)
+        for _ in 0..<2 { #expect(throws: UserFileError.notSetAside) { try f.read { _ -> Int in throw Bad() } } }
+        #expect(throws: UserFileError.notRead) { try f.write { Issue.record("written over") } }
+        #expect(f.unread)
+        #expect(f.takeNotice()?.components(separatedBy: "could not rename it").count == 2)  // said once
+        #expect(f.takeNotice() == nil)
+        #expect(try Data(contentsOf: url) == Data("bad".utf8))
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["n.json"])
+    }
 
     struct Bad: Error {}
 
-    @Test func onlyTheNewestFiveCopiesAreKept() throws {
+    @Test func theOldestAndTheNewestFourCopiesAreKept() throws {
         let dir = try scratch()
         defer { try? fm.removeItem(at: dir) }
         let url = dir.appendingPathComponent("n.json")
@@ -160,7 +227,7 @@ import Testing
             #expect(!fm.fileExists(atPath: url.path))
         }
         let kept = try copies(dir, of: "n.json").filter { $0 != others[0] }
-        #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) } == (3..<8).map { "bad \($0)" })
+        #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) } == [0, 4, 5, 6, 7].map { "bad \($0)" })
         #expect(others.allSatisfy { fm.fileExists(atPath: $0.path) })
     }
 
@@ -199,7 +266,8 @@ import Testing
                 try UserFile.refuseNewer(data, than: 1)
                 return try JSONDecoder.memory.decode(MemoryStore.Contents.self, from: data)
             }
-            #expect(!f.logged.isEmpty && !f.logged.contains("hunter2"))
+            #expect(!f.logged.isEmpty)
+            for line in f.logged { #expect(!line.contains("hunter2") && !line.contains(NSHomeDirectory())) }
             #expect(f.takeNotice()?.contains("hunter2") == false)
         }
     }

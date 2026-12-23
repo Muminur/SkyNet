@@ -40,7 +40,18 @@ import Testing
     @Test func unreadableOrUnsafeSavedSettingsFallBack() {
         let d = freshDefaults()
         d.set(Data("not json".utf8), forKey: CompanionSettings.defaultsKey)
-        #expect(CompanionSettings.load(from: d) == CompanionSettings())
+        // Memory may have been off, so it stays off until turned on again.
+        var careful = CompanionSettings()
+        careful.memoryEnabled = false
+        #expect(CompanionSettings.load(from: d) == careful)
+        d.set("not data", forKey: CompanionSettings.defaultsKey)
+        #expect(CompanionSettings.load(from: d) == careful)
+        d.set(Data(#"{"memoryEnabled":"off"}"#.utf8), forKey: CompanionSettings.defaultsKey)
+        #expect(!CompanionSettings.load(from: d).memoryEnabled)
+        // Moving the talk shortcut at launch saves the settings: memory stays off there too.
+        d.set(Data("not json".utf8), forKey: CompanionSettings.defaultsKey)
+        #expect(CompanionSettings.load(from: d, symbolicHotKeys: nil, keyboardSources: 5).moved)
+        #expect(!CompanionSettings.load(from: d).memoryEnabled)
         // Older or tampered settings: a reserved talk key and a stop equal to it.
         let json = #"{"talk":{"keyCode":49,"modifiers":["cmd"]},"stop":{"keyCode":53,"modifiers":[]},"memoryEnabled":false}"#
         d.set(Data(json.utf8), forKey: CompanionSettings.defaultsKey)

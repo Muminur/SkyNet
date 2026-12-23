@@ -15,7 +15,7 @@ import Testing
     let store = try #require(UserDefaults(suiteName: suite))
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
-    let state = AppState(store: store)
+    let state = testAppState(store: store)
     state.keyIsSaved = { _ in true }
     state.chatgptSignIn = .missing
     state.status = .connected

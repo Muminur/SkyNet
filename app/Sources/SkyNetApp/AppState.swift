@@ -142,7 +142,7 @@ final class AppState: ObservableObject {
     static var store = UserDefaults.standard
     /// Where task memory lives; `--self-test` points it at its own folder.
     static var memoryDirectory = MemoryStore.defaultDirectory
-    static let shared = AppState(memory: MemoryStore(directory: memoryDirectory))
+    static let shared = AppState(memory: MemoryStore(directory: memoryDirectory), history: HistoryStore())
 
     @Published var mode: InputMode {
         didSet {
@@ -307,6 +307,9 @@ final class AppState: ObservableObject {
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
+    /// What happened to a history or memory file. Its own card, there until
+    /// dismissed: an answer or a reconnect never replaces it.
+    @Published var fileNotice: String?
     /// Tries the brain again by itself after the connection drops.
     let reconnectPolicy = ReconnectPolicy()
     /// The try in progress after a drop; 0 when connected or not recovering.
@@ -374,8 +377,25 @@ final class AppState: ObservableObject {
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
 
+    /// A saved choice: `absent` when there is none, `unknown` (the most careful
+    /// one) when it is there and cannot be understood.
+    static func saved<T: RawRepresentable>(_ key: String, in d: UserDefaults, absent: T, unknown: T) -> T where T.RawValue == String {
+        guard let raw = d.object(forKey: key) else { return absent }
+        guard let text = raw as? String else { return unknown }
+        return T(rawValue: text) ?? unknown
+    }
+
+    /// The model that transcribes on this Mac, "" for the cloud. A saved one
+    /// that this build does not know never turns into the cloud.
+    static func savedSpeechModel(in d: UserDefaults) -> String {
+        guard let raw = d.object(forKey: "speechModel") else { return "" }
+        if let id = raw as? String, id.isEmpty { return "" }
+        return LocalSpeechModel.named(raw as? String)?.id ?? LocalSpeechModel.defaultID
+    }
+
     /// `store`: where settings persist (default: `AppState.store`, read once here).
-    init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(), history: HistoryStore = HistoryStore(),
+    /// `memory` and `history` have no default, so no test opens the user's by accident.
+    init(store: UserDefaults = AppState.store, memory: MemoryStore, history: HistoryStore,
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs()) {
         self.defaults = store
         self.memory = memory
@@ -395,7 +415,7 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
+        mode = AppState.saved("mode", in: d, absent: .background, unknown: .dryRun)
         brainURL = d.string(forKey: "brainURL") ?? SkyNet.defaultBrainURL
         provider = d.string(forKey: "provider") ?? "OpenAI"
         model = d.string(forKey: "model") ?? "gpt-6-luna"
@@ -411,21 +431,21 @@ final class AppState: ObservableObject {
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
-        captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
+        captureMode = AppState.saved("captureMode", in: d, absent: .defaultMode, unknown: .app)
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
-        speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
+        speechModel = AppState.savedSpeechModel(in: d)
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
-        voiceLocal = d.bool(forKey: "voiceLocal")
+        voiceLocal = d.object(forKey: "voiceLocal").map { $0 as? Bool ?? true } ?? false
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
         voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
-        pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
+        pointerTolerance = AppState.saved("pointerTolerance", in: d, absent: .standard, unknown: .sensitive)
         tasks = history.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
@@ -1063,7 +1083,8 @@ final class AppState: ObservableObject {
 
     func remember(task: String) {
         memory.record(task: task)
-        sendMemory()
+        sendMemory()  // also when it could not be saved
+        tellAboutFiles()
     }
 
     /// The planner context for the brain: the memory when on, else "".
@@ -1071,29 +1092,40 @@ final class AppState: ObservableObject {
 
     func sendMemory() {
         guard status == .connected else { return }
-        session?.setMemory(memoryContext)
+        deliverMemory(memoryContext)
     }
 
+    /// Hands the context to the session; replaced in tests to see it.
+    lazy var deliverMemory: (String) -> Void = { [unowned self] in self.session?.setMemory($0) }
+
     func clearMemory() {
-        do { try memory.clear() } catch {
-            showProblem("SkyNet could not delete everything it remembered: \(error.localizedDescription)")
-        }
+        try? memory.clear()  // the notice names what could not be deleted
         sendMemory()
+        tellAboutFiles()
         objectWillChange.send()
     }
 
     /// What Settings lists: the memory, read again when it could not be before.
     func rememberedNow() -> MemoryStore.Contents {
+        let before = memory.contents
         let contents = memory.load()
+        if contents != before { sendMemory() }
         tellAboutFiles()
         return contents
     }
 
-    /// A history or memory file that could not be read, or was set aside:
-    /// said once, in the popover's card. (The log has it too.)
+    /// Trouble with the history or memory file: each said once, in the
+    /// popover's own card for it. (The log has it too.)
     func tellAboutFiles() {
-        let notes = [history.takeNotice(), memory.takeNotice()].compactMap { $0 }
-        if !notes.isEmpty { showProblem(notes.joined(separator: "\n")) }
+        let shown = fileNotice ?? ""
+        let new = [history.takeNotice(), memory.takeNotice()].compactMap { $0 }.filter { !shown.contains($0) }
+        if !new.isEmpty { fileNotice = ((shown.isEmpty ? [] : [shown]) + new).joined(separator: "\n") }
+    }
+
+    /// The last chance for what could not be saved in this run.
+    func saveBeforeQuit() {
+        if history.unsaved { saveHistory() }
+        _ = memory.load()
     }
 
     // MARK: - Task bookkeeping
@@ -1101,6 +1133,11 @@ final class AppState: ObservableObject {
     func saveHistory() {
         if let merged = history.save(tasks, session: brainSession) { tasks = merged }
         tellAboutFiles()
+    }
+
+    /// History opens: try again to read a file that could not be read.
+    func historyOpened() {
+        if history.unread { saveHistory() }
     }
 
     func taskUpdated(_ t: TaskUpdated) {
@@ -1166,11 +1203,18 @@ final class HistoryStore {
     /// Off for `--self-test`: its dry run never reads or joins the user's history.
     static var enabled = true
     static var userURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SkyNet/history.json")
+        (TestRun.folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+            .appendingPathComponent("SkyNet/history.json")
     }
 
     private let file: UserFile
     private let isUsers: Bool
+    /// The last save did not work: the file lacks some of this run's tasks.
+    private(set) var unsaved = false
+    /// The file is there, and what it holds could not be read so far.
+    var unread: Bool { file.unread }
+    /// Why the tasks it held are not shown, while that is so.
+    var trouble: String? { file.trouble }
     private var on: Bool { !isUsers || Self.enabled }
 
     /// `url`: nil for the user's own history; tests give their own file.
@@ -1197,14 +1241,16 @@ final class HistoryStore {
     func save(_ tasks: [TaskRecord], session: String?) -> [TaskRecord]? {
         guard on else { return nil }
         var merged: [TaskRecord]?
+        unsaved = true
         do {
             if let older = try read() { merged = TaskBook.merged(tasks, older: older, session: session) }
-            let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
             try file.write {
+                let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
                 try FileManager.default.createDirectory(at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: file.url, options: .atomic)
             }
-        } catch {}  // the tasks stay in memory and the next save tries again; `file` has the notice
+            unsaved = false
+        } catch {}  // the tasks stay in memory, the next save tries again, and `file` has a notice that says so
         return merged
     }
 

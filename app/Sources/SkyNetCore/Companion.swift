@@ -21,8 +21,12 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
     public static let defaultsKey = "companion"
 
     public static func load(from d: UserDefaults) -> CompanionSettings {
-        guard let data = d.data(forKey: defaultsKey) else { return CompanionSettings() }
-        return (try? JSONDecoder().decode(CompanionSettings.self, from: data)) ?? CompanionSettings()
+        guard let saved = d.object(forKey: defaultsKey) else { return CompanionSettings() }
+        if let data = saved as? Data, let s = try? JSONDecoder().decode(CompanionSettings.self, from: data) { return s }
+        // Something was chosen and cannot be understood: memory may have been off.
+        var careful = CompanionSettings()
+        careful.memoryEnabled = false
+        return careful
     }
 
     /// Set once the ⌃Space clash was handled on this Mac, so a user who then
@@ -61,7 +65,8 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         // an explicit "none" (null) stays none.
         open = c.contains(.open) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .open)) ?? nil : Shortcut.defaultOpen
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
-        memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
+        // On only when nothing was saved; a value that cannot be understood may have been "off".
+        memoryEnabled = c.contains(.memoryEnabled) ? (try? c.decode(Bool.self, forKey: .memoryEnabled)) ?? false : true
         // A saved shortcut that became unsafe (rules tightened) falls back.
         if !ShortcutRules.allowed(talk) { talk = Shortcut.defaultTalk }
         if let s = stop, !ShortcutRules.allowed(s, other: talk) { stop = nil }

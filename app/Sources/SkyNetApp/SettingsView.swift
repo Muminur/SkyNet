@@ -450,6 +450,12 @@ struct SettingsView: View {
     }
 
     @ViewState var memoryContents = MemoryStore.Contents()
+    @ViewState var memoryOnDisk = false
+
+    func refreshMemory() {
+        memoryContents = state.rememberedNow()
+        memoryOnDisk = state.memory.leftOnDisk
+    }
 
     var memorySection: some View {
         Section(header: FormHeader("Memory")) {
@@ -461,7 +467,7 @@ struct SettingsView: View {
                 }
             }
             if memoryContents.isEmpty {
-                Text("Nothing remembered yet.").font(T.callout).foregroundStyle(P.ink3)
+                Text(state.memory.trouble ?? "Nothing remembered yet.").font(T.callout).foregroundStyle(P.ink3)
             } else {
                 ForEach(memoryContents.preferences) { e in
                     LabeledContent("Preference") { Text(e.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
@@ -472,11 +478,11 @@ struct SettingsView: View {
             }
             Button("Clear memory") {
                 state.clearMemory()
-                memoryContents = state.rememberedNow()
+                refreshMemory()
             }
-            .disabled(memoryContents.isEmpty && !state.memory.leftOnDisk)
+            .disabled(memoryContents.isEmpty && !memoryOnDisk)
         }
-        .onAppear { memoryContents = state.rememberedNow() }
+        .onAppear { refreshMemory() }
     }
 
     /// Per-app notes (#143): the brain keeps them and sends an app's notes

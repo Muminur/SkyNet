@@ -111,8 +111,7 @@ enum OnboardingRender {
         // Settings in a throwaway suite, removed afterwards: the user's own are never read or written.
         guard let store = UserDefaults(suiteName: suite) else { return false }
         store.removePersistentDomain(forName: suite)
-        AppState.store = store
-        HistoryStore.enabled = false
+        Shots.isolateSettings(store: store)
         defer { store.removePersistentDomain(forName: suite) }
         let state = AppState.shared
         var ok = true

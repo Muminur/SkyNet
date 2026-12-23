@@ -11,11 +11,13 @@ enum Shots {
 
     /// Sample settings go to a throwaway suite. They used to go to the user's
     /// own settings: a shot of the dry-run page left the real install on the
-    /// Demo model, which plans and never acts.
+    /// Demo model, which plans and never acts. Their history and memory files
+    /// are never opened either: opening a damaged one renames it.
     static func isolateSettings(store given: UserDefaults? = nil) {
         guard let store = given ?? UserDefaults(suiteName: suite) else { exit(2) }
         if given == nil { store.removePersistentDomain(forName: suite) }
         AppState.store = store
+        AppState.memoryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("skynet-shots-\(UUID().uuidString)")
         HistoryStore.enabled = false
     }
 

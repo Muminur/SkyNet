@@ -67,6 +67,10 @@ struct PopoverView: View {
 
     private var activity: some View {
         VStack(spacing: 0) {
+            if let note = state.fileNotice {
+                Divider().overlay(P.hairline)
+                fileCard(note).padding(14)
+            }
             if let a = state.answer {
                 Divider().overlay(P.hairline)
                 answerCard(a).padding(14)
@@ -257,6 +261,18 @@ struct PopoverView: View {
         }
     }
 
+    /// What happened to the history or memory file, until dismissed.
+    func fileCard(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeader(text: "Saved files",
+                          trailing: AnyView(Button("Dismiss") { state.fileNotice = nil }.buttonStyle(LinkButton())))
+            Text(text).font(T.body).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
+    }
+
     /// The latest answer in words: copy it, or type it into the field you were in.
     func answerCard(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -338,7 +354,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 6) {
             SectionHeader(text: "Recent", trailing: AnyView(Button("See all", action: openHistory).buttonStyle(LinkButton())))
             if state.recent.isEmpty {
-                Text("Nothing yet. Ask for something above.").font(T.callout).foregroundStyle(P.ink2).frame(height: 26)
+                Text(state.history.unread ? "Earlier tasks cannot be read right now." : "Nothing yet. Ask for something above.").font(T.callout).foregroundStyle(P.ink2).frame(height: 26)
             }
             ForEach(state.recent) { t in
                 HStack(spacing: 8) {

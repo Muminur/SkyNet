@@ -10,8 +10,7 @@ import Testing
 
     /// A folder path inside the package build folder, not created yet.
     func scratch() -> URL {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent(".build/test-scratch/\(UUID().uuidString)")
+        testScratch()
     }
 
     func task(_ title: String, session: String = "old", state: String = "done") -> TaskRecord {
@@ -83,23 +82,130 @@ import Testing
         }
     }
 
-    /// The person sees it in the popover's "What happened" card, and the old
-    /// tasks come back into the list once the file can be read.
+    @Test func aTestProcessNeverGetsTheUsersHistory() throws {
+        let folder = try #require(TestRun.folder)
+        #expect(HistoryStore.userURL.path.hasPrefix(folder.path))
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root writes in every folder"))
+    func aSaveThatFailsIsSaidOnceAndTriedAgain() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer {
+            try? chmod(0o700, dir)
+            try? fm.removeItem(at: dir)
+        }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try chmod(0o500, dir)
+        let h = HistoryStore(url: url)
+        _ = h.save([task("a")], session: "old")
+        #expect(h.unsaved && !h.unread)
+        #expect(h.takeNotice()?.contains("cannot save") == true)
+        _ = h.save([task("a")], session: "old")
+        #expect(h.takeNotice() == nil)
+        try chmod(0o700, dir)
+        _ = h.save([task("a")], session: "old")
+        #expect(!h.unsaved)
+        #expect(HistoryStore(url: url).load() == [task("a")])
+    }
+
+    /// An app on `dir`'s history.json and memory/memory.json that takes itself
+    /// for connected; `sent` gets each memory context meant for the brain.
+    @MainActor func app(_ dir: URL, sent: @escaping (String) -> Void = { _ in }) -> AppState {
+        let state = testAppState(store: UserDefaults(suiteName: "skynet.tests.files.\(UUID().uuidString)")!, in: dir)
+        state.deliverMemory = sent
+        state.status = .connected
+        state.brainSession = "new"
+        return state
+    }
+
+    /// Both files with one old entry, unreadable. Returns their URLs.
+    func unreadable(in dir: URL) throws -> (history: URL, memory: URL) {
+        let url = dir.appendingPathComponent("history.json")
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        let m = MemoryStore(directory: dir.appendingPathComponent("memory"))
+        m.record(task: "old")
+        try chmod(0, url)
+        try chmod(0, m.url)
+        return (url, m.url)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func theNoticeStaysUntilDismissedAndLaterTroubleIsAdded() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        #expect(state.fileNotice?.contains("history.json") == true && state.fileNotice?.contains("memory.json") == true)
+        #expect(state.history.unread && state.history.trouble != nil)
+        state.showAnswer("The total is 120 EUR.")
+        state.showProblem("The network connection was lost.")
+        #expect(state.fileNotice?.contains("left as it is") == true)
+
+        // Readable now, and damaged: that is said when it is found.
+        state.fileNotice = nil
+        try chmod(0o600, files.history)
+        try Data("{nope".utf8).write(to: files.history)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        #expect(state.fileNotice?.contains("was kept as history.json.unreadable-") == true)
+        #expect(try copies(dir).count == 1)
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new"])
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func theBrainGetsTheMemoryWhateverTheFileDoes() throws {
+        let dir = scratch(), folder = dir.appendingPathComponent("memory")
+        defer {
+            try? chmod(0o700, folder)
+            try? fm.removeItem(at: dir)
+        }
+        let files = try unreadable(in: dir)
+        var sent: [String] = []
+        let state = app(dir) { sent.append($0) }
+        state.remember(task: "new")
+        #expect(sent == ["Recent tasks (newest first): new"])
+        // Settings opens and the file can be read: the brain gets both.
+        try chmod(0o600, files.memory)
+        #expect(state.rememberedNow().tasks.map(\.text) == ["new", "old"])
+        #expect(sent.last == "Recent tasks (newest first): new | old")
+        _ = state.rememberedNow()
+        #expect(sent.count == 2)  // nothing new, nothing sent
+
+        // The file cannot be deleted: the brain forgets, and the person learns which file is left.
+        state.fileNotice = nil
+        try chmod(0o500, folder)
+        state.clearMemory()
+        #expect(sent.count == 3 && sent.last == "")
+        #expect(state.fileNotice?.contains("could not delete") == true && state.fileNotice?.contains("memory.json") == true)
+        #expect(state.memory.leftOnDisk)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func quittingSavesWhatCouldNotBeSavedBefore() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        state.remember(task: "new")
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        try chmod(0o600, files.history)
+        try chmod(0o600, files.memory)
+        state.saveBeforeQuit()
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new", "old"])
+        #expect(MemoryStore(directory: dir.appendingPathComponent("memory")).contents.tasks.map(\.text) == ["new", "old"])
+    }
+
+    /// The person sees it in the popover's card for it, and the old tasks come
+    /// back into the list once the file can be read.
     @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
     func theAppSaysSoAndShowsTheOldTasksLater() throws {
         let dir = scratch(), url = dir.appendingPathComponent("history.json")
         defer { try? fm.removeItem(at: dir) }
         _ = HistoryStore(url: url).save([task("old")], session: "old")
         try chmod(0, url)
-        let suite = "io.github.muminur.skynet.app.history-tests"
-        let store = try #require(UserDefaults(suiteName: suite))
-        store.removePersistentDomain(forName: suite)
-        defer { store.removePersistentDomain(forName: suite) }
-
-        let state = AppState(store: store, memory: MemoryStore(directory: dir.appendingPathComponent("memory")),
-                             history: HistoryStore(url: url))
-        #expect(state.answerIsProblem && state.answer?.contains("history.json") == true)
-        state.brainSession = "new"
+        let state = app(dir)
+        #expect(state.fileNotice?.contains("history.json") == true)
+        state.historyOpened()
+        #expect(state.tasks.isEmpty && state.history.unread)
         try chmod(0o600, url)
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
         #expect(state.tasks.map(\.title) == ["new", "old"])

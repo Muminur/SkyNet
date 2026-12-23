@@ -9,6 +9,19 @@ public enum UserFileError: Error, Equatable {
     case notRead
     /// A newer SkyNet wrote it.
     case newer
+    /// Something `remove` should delete is still there.
+    case notRemoved
+}
+
+/// A test process never reaches the user's own files: the default places of
+/// History and Memory are in this folder there. Nil in the app.
+public enum TestRun {
+    public static let folder: URL? = {
+        let p = ProcessInfo.processInfo
+        let isTest = ["xctest", "swiftpm-testing-helper"].contains(p.processName) || NSClassFromString("XCTestCase") != nil
+            || p.arguments.contains { $0.hasSuffix(".xctest") || $0.contains(".xctest/") }
+        return isTest ? FileManager.default.temporaryDirectory.appendingPathComponent("skynet-tests-\(p.processIdentifier)") : nil
+    }()
 }
 
 /// A file the app loads, changes and writes back whole (History, Memory).
@@ -19,18 +32,28 @@ public enum UserFileError: Error, Equatable {
 /// One that reads but cannot be understood (cut short, damaged, from a newer
 /// SkyNet) is renamed, and only then is a new one started.
 public final class UserFile {
-    /// Renamed copies kept per file; the oldest go first.
+    /// Renamed copies kept per file: the oldest, which most likely holds the
+    /// most, and the newest four.
     public static let keepAside = 5
 
     public let url: URL
     /// What the file holds is known: it was read, or written by this run.
     /// Until then nothing is written over it.
     private var known = false
-    private var notice: String?
-    /// The last trouble logged, so a run of saves logs it once.
-    private(set) var logged = ""
+    /// It is there, and what it holds could not be read so far.
+    public private(set) var unread = false
+    /// Why what the file held is not shown, while that is so.
+    public private(set) var trouble: String?
+    private var notices: [String] = []
+    /// What was logged since the last save that worked: each cause once.
+    private(set) var logged: [String] = []
+    /// Other files with the same text, such as one half written: `remove` deletes them too.
+    private let leftovers: [URL]
 
-    public init(_ url: URL) { self.url = url }
+    public init(_ url: URL, leftovers: [URL] = []) {
+        self.url = url
+        self.leftovers = leftovers
+    }
 
     /// At start and before each save: what the file holds, the first time it
     /// can be read. Nil when that is known already or there is no file (any
@@ -42,10 +65,14 @@ public final class UserFile {
         do {
             data = try Data(contentsOf: url)
         } catch {
-            guard Self.isThere(url) else { return nil }
-            tell("cannot read \(url.path): \(error.localizedDescription)",
-                 notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as it is. "
-                    + "SkyNet tries again whenever there is something new to save in it.")
+            guard Self.isThere(url) else {
+                if unread { (unread, trouble) = (false, nil) }
+                return nil
+            }
+            unread = true
+            trouble = tell("cannot read \(shownPath): \(error.localizedDescription)",
+                           notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
+                               + "it is. SkyNet tries again whenever there is something new to save in it.")
             throw UserFileError.unreadable
         }
         let value: T
@@ -56,46 +83,61 @@ public final class UserFile {
             try setAside(error as? UserFileError == .newer ? "a newer SkyNet wrote it" : "it is not what SkyNet writes")
             return nil
         }
+        if unread { NSLog("SkyNet: %@ can be read again", shownPath) }
         known = true
-        if !logged.isEmpty { NSLog("SkyNet: %@ can be read again", url.path) }
+        (unread, trouble) = (false, nil)
         return value
     }
 
     /// Runs `replace`, which writes the file, after `read`: refused while the
     /// file holds something that was not read.
     public func write(_ replace: () throws -> Void) throws {
-        guard known || !Self.isThere(url) else { throw UserFileError.notRead }
-        try replace()
+        do {
+            guard known || !Self.isThere(url) else { throw UserFileError.notRead }
+            try replace()
+        } catch {
+            if !unread {  // else `read` said it
+                let why = error as? UserFileError == .notRead ? "it holds something SkyNet has not read" : error.localizedDescription
+                _ = tell("cannot save \(shownPath): \(why)",
+                         notice: "SkyNet cannot save \(shownPath) (\(why)). What is new is kept only until you quit. SkyNet tries again "
+                             + "whenever there is something new to save in it.")
+            }
+            throw error
+        }
         known = true
+        logged = []
     }
 
     /// The person asked to forget it: the file goes, and its renamed copies.
     public func remove() throws {
         known = true  // what it held is not wanted back, even when it cannot be removed now
-        var failed: Error?
-        var all = [url]
+        (unread, trouble) = (false, nil)
+        let folder = url.deletingLastPathComponent()
+        var all = [url] + leftovers
+        var left: [URL] = []
         do {
             all += try copies().map(\.url)
         } catch {
-            if Self.isThere(url.deletingLastPathComponent()) { failed = error }
+            if Self.isThere(folder) { left.append(folder) }  // there may be copies in it
         }
         for u in all {
-            do {
-                try FileManager.default.removeItem(at: u)
-            } catch {
-                if failed == nil, Self.isThere(u) { failed = error }
-            }
+            try? FileManager.default.removeItem(at: u)
+            if Self.isThere(u) { left.append(u) }
         }
-        if let failed { throw failed }
+        guard !left.isEmpty else { return }
+        let names = left.map(Self.shown).joined(separator: ", ")
+        logged = []  // said each time the person asks
+        _ = tell("cannot delete \(names)", notice: "SkyNet could not delete \(names). It is still on disk: delete it by hand.")
+        throw UserFileError.notRemoved
     }
 
     /// There is something for `remove` to delete.
-    public var leftOnDisk: Bool { Self.isThere(url) || (try? copies())?.isEmpty == false }
+    public var leftOnDisk: Bool { ([url] + leftovers).contains(where: Self.isThere) || (try? copies())?.isEmpty == false }
 
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? {
-        defer { notice = nil }
-        return notice
+        defer { notices = [] }
+        return notices.isEmpty ? nil : notices.joined(separator: "\n")
     }
 
     /// Throws `newer` when JSON `data` names a version above `version`.
@@ -112,13 +154,18 @@ public final class UserFile {
         return url.path.withCString { lstat($0, &info) == 0 || errno != ENOENT }
     }
 
-    private var shownPath: String { (url.path as NSString).abbreviatingWithTildeInPath }
+    /// Without the account name: `~/.skynet/memory.json`.
+    private static func shown(_ url: URL) -> String { (url.path as NSString).abbreviatingWithTildeInPath }
+    private var shownPath: String { Self.shown(url) }
 
-    private func tell(_ why: String, notice text: String) {
-        guard logged != why else { return }
-        logged = why
-        notice = text
-        NSLog("SkyNet: %@", why)
+    /// Logs `why` and keeps `text` for the person, once per cause. Returns `text`.
+    private func tell(_ why: String, notice text: String) -> String {
+        if !logged.contains(why) {
+            logged.append(why)
+            notices.append(text)
+            NSLog("SkyNet: %@", why)
+        }
+        return text
     }
 
     private var copyPrefix: String { url.lastPathComponent + ".unreadable-" }
@@ -144,13 +191,16 @@ public final class UserFile {
         do {
             try FileManager.default.moveItem(at: url, to: copy)
         } catch {
-            tell("cannot understand \(url.path) (\(why)), nor rename it: \(error.localizedDescription)",
-                 notice: "SkyNet cannot understand \(shownPath) and could not rename it. The file is left as it is, and nothing new "
-                    + "is saved in it until that works.")
+            unread = true
+            trouble = tell("cannot understand \(shownPath) (\(why)), nor rename it: \(error.localizedDescription)",
+                           notice: "SkyNet cannot understand \(shownPath) and could not rename it. The file is left as it is, and "
+                               + "nothing new is saved in it until that works.")
             throw UserFileError.notSetAside
         }
-        tell("\(url.path) renamed to \(copy.lastPathComponent): \(why)",
-             notice: "SkyNet could not understand \(shownPath), so it starts a new one. The old file was kept as \(copy.lastPathComponent).")
-        for old in older.dropLast(Self.keepAside - 1) { try? FileManager.default.removeItem(at: old.url) }
+        unread = false
+        trouble = tell("\(shownPath) renamed to \(copy.lastPathComponent): \(why)",
+                       notice: "SkyNet could not understand \(shownPath), so it starts a new one. The old file was kept as "
+                           + "\(copy.lastPathComponent).")
+        for old in older.dropFirst().dropLast(Self.keepAside - 2) { try? FileManager.default.removeItem(at: old.url) }
     }
 }

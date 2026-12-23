@@ -34,21 +34,25 @@ public final class MemoryStore {
     /// `memory.json`: never written over while it holds something unread.
     private let file: UserFile
     public private(set) var contents = Contents()
+    /// Something recorded is not in the file yet.
+    private var unsaved = false
 
     public static var defaultDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".skynet")
+        (TestRun.folder ?? FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(".skynet")
     }
+    /// The next file, while it is written.
+    private static func half(in directory: URL) -> URL { directory.appendingPathComponent(".memory.json.tmp") }
 
     public init(directory: URL = MemoryStore.defaultDirectory) {
         self.directory = directory
-        file = UserFile(directory.appendingPathComponent("memory.json"))
+        file = UserFile(directory.appendingPathComponent("memory.json"), leftovers: [Self.half(in: directory)])
         try? readFile(late: false)
     }
 
     /// What is remembered, with what the file holds when it could not be read
-    /// before and can be now.
+    /// before and can be now. What is not in the file yet is saved, or tried again.
     public func load() -> Contents {
-        try? readFile(late: true)
+        if unsaved { try? save() } else { try? readFile(late: true) }
         return contents
     }
 
@@ -81,6 +85,9 @@ public final class MemoryStore {
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? { file.takeNotice() }
 
+    /// Why what the file held is not in `contents`, while that is so.
+    public var trouble: String? { file.trouble }
+
     /// The file, or a copy of it set aside, is there to be cleared.
     public var leftOnDisk: Bool { file.leftOnDisk }
 
@@ -95,12 +102,14 @@ public final class MemoryStore {
             contents.preferences.insert(Entry(text: p, at: now), at: 0)
             contents.preferences = Array(contents.preferences.prefix(Self.maxPreferences))
         }
-        try? save()
+        unsaved = true
+        try? save()  // when it fails the notice says so; `contents` has it for this run
     }
 
     /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
         contents = Contents()
+        unsaved = false
         try file.remove()
     }
 
@@ -109,17 +118,18 @@ public final class MemoryStore {
     public func save() throws {
         try readFile(late: true)
         let fm = FileManager.default
-        if !fm.fileExists(atPath: directory.path) {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        let attrs = try fm.attributesOfItem(atPath: directory.path)
-        let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value
-        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
-        guard owner == getuid(), mode & 0o022 == 0 else { throw MemoryError.folderNotPrivate }
-        let data = try JSONEncoder.memory.encode(contents)
-        let tmp = directory.appendingPathComponent(".memory.json.tmp")
         try file.write {
+            if !fm.fileExists(atPath: directory.path) {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            let attrs = try fm.attributesOfItem(atPath: directory.path)
+            let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value
+            let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            guard owner == getuid(), mode & 0o022 == 0 else { throw MemoryError.folderNotPrivate }
+            let data = try JSONEncoder.memory.encode(contents)
+            let tmp = Self.half(in: directory)
             try? fm.removeItem(at: tmp)
+            defer { try? fm.removeItem(at: tmp) }  // nothing there once it took the file's place
             guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
                 throw MemoryError.writeFailed
             }
@@ -130,6 +140,7 @@ public final class MemoryStore {
             }
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+        unsaved = false
     }
 
     /// The short context the planner gets ("" when empty).
@@ -176,7 +187,16 @@ public final class MemoryStore {
     }
 }
 
-public enum MemoryError: Error, Equatable { case folderNotPrivate, writeFailed }
+public enum MemoryError: LocalizedError, Equatable {
+    case folderNotPrivate, writeFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .folderNotPrivate: return "its folder belongs to another user or can be changed by one: make it private with chmod 700"
+        case .writeFailed: return "the new file could not be written"
+        }
+    }
+}
 
 /// Which task updates go into memory: only tasks the user started (typed,
 /// spoken or re-activated), when they become active, with memory on and

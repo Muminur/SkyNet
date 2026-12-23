@@ -394,12 +394,14 @@ Windows is the focus of this release, and the only system it has a download for.
 
 - **macOS:** the original menu-bar app in Swift ([`app/`](app)) with the Python brain (`make app`, macOS 14+, Apple silicon). `make dmg` builds a DMG by hand; none is released.
   History is `~/Library/Application Support/SkyNet/history.json` and Memory is
-  `~/.skynet/memory.json`. SkyNet never writes over one that it cannot read:
-  what you do is kept until you quit, and every save tries to read the file
-  again first and then adds the new entries to it. A file that is damaged or
-  from a newer SkyNet is renamed to `<file>.unreadable-<time>` in the same
-  folder (the newest five are kept) and a new one is started. The popover
-  says so. **Clear memory** in Settings deletes Memory's renamed copies too;
+  `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
+  to read: every save, and quitting, tries to read the file again first and
+  then adds the new entries to it. If it stays unreadable until you quit, the
+  file is untouched and what you did in that run is lost. Once SkyNet has read
+  the file, each save replaces it, also when another program changed it since.
+  A file that is damaged or from a newer SkyNet is renamed to
+  `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
+  are kept) and a new one is started. The popover says so. **Clear memory** in Settings deletes Memory's renamed copies too;
   delete History's by hand.
 - **Linux:** a Rust client preview, X11 and Wayland ([`clients/README.md`](clients/README.md)).
 
