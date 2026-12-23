@@ -1,5 +1,22 @@
 import Foundation
 
+/// A saved setting this build cannot understand (damaged, or from a newer
+/// one), and what it uses instead. Never holds the saved value.
+public struct SettingFallback: Equatable, Sendable {
+    public let name: String
+    public let now: String
+    public init(name: String, now: String) {
+        self.name = name
+        self.now = now
+    }
+
+    public static func notice(_ all: [SettingFallback]) -> String? {
+        guard !all.isEmpty else { return nil }
+        return "SkyNet could not understand these saved settings, so it plays safe: "
+            + all.map { "\($0.name) (now \($0.now))" }.joined(separator: ", ") + ". Choose again to change them."
+    }
+}
+
 /// Companion settings: shortcuts, microphone, memory. Stored as one JSON
 /// value in UserDefaults so a new field never breaks older saved settings.
 /// Launch at login is not stored here: SMAppService is the source of truth.
@@ -21,8 +38,25 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
     public static let defaultsKey = "companion"
 
     public static func load(from d: UserDefaults) -> CompanionSettings {
-        guard let data = d.data(forKey: defaultsKey) else { return CompanionSettings() }
-        return (try? JSONDecoder().decode(CompanionSettings.self, from: data)) ?? CompanionSettings()
+        guard let saved = d.object(forKey: defaultsKey) else { return CompanionSettings() }
+        if let data = saved as? Data, let s = try? JSONDecoder().decode(CompanionSettings.self, from: data) { return s }
+        // Something was chosen and cannot be understood: memory may have been off.
+        var careful = CompanionSettings()
+        careful.memoryEnabled = false
+        return careful
+    }
+
+    /// What `load` replaces because it is saved and cannot be understood.
+    public static func fallbacks(in d: UserDefaults) -> [SettingFallback] {
+        guard let saved = d.object(forKey: defaultsKey) else { return [] }
+        let memory = SettingFallback(name: "Memory", now: "off")
+        guard let data = saved as? Data, (try? JSONDecoder().decode(CompanionSettings.self, from: data)) != nil else {
+            return [SettingFallback(name: "Shortcuts and microphone", now: "the defaults"), memory]
+        }
+        struct Known: Decodable { let memoryEnabled: Bool }
+        let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let unclear = fields?["memoryEnabled"] != nil && (try? JSONDecoder().decode(Known.self, from: data)) == nil
+        return unclear ? [memory] : []
     }
 
     /// Set once the ⌃Space clash was handled on this Mac, so a user who then
@@ -61,7 +95,8 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         // an explicit "none" (null) stays none.
         open = c.contains(.open) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .open)) ?? nil : Shortcut.defaultOpen
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
-        memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
+        // On only when nothing was saved; a value that cannot be understood may have been "off".
+        memoryEnabled = c.contains(.memoryEnabled) ? (try? c.decode(Bool.self, forKey: .memoryEnabled)) ?? false : true
         // A saved shortcut that became unsafe (rules tightened) falls back.
         if !ShortcutRules.allowed(talk) { talk = Shortcut.defaultTalk }
         if let s = stop, !ShortcutRules.allowed(s, other: talk) { stop = nil }

@@ -11,7 +11,7 @@ import Testing
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
-    let state = AppState(store: store)
+    let state = testAppState(store: store)
     #expect(!state.updateDaily)
     let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/SkyNet.app"), current: "0.2.0")
     u.dailyTick()
@@ -20,7 +20,7 @@ import Testing
 
     state.updateDaily = true
     #expect(store.bool(forKey: "updateDailyCheck"))
-    #expect(AppState(store: store).updateDaily)
+    #expect(testAppState(store: store).updateDaily)
     // Checked within the last day: the tick still waits.
     store.set(Date(), forKey: "updateLastCheck")
     u.dailyTick()
@@ -33,7 +33,7 @@ import Testing
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
-    let u = UpdateController(state: AppState(store: store), appURL: URL(fileURLWithPath: "/nonexistent/SkyNet.app"),
+    let u = UpdateController(state: testAppState(store: store), appURL: URL(fileURLWithPath: "/nonexistent/SkyNet.app"),
                              current: "0.2.0")
     #expect(u.menuTitle == "Check for Updates…" && u.menuEnabled)
 }

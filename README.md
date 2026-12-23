@@ -393,6 +393,22 @@ Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API
 Windows is the focus of this release, and the only system it has a download for. The repository also holds two clients that you build yourself:
 
 - **macOS:** the original menu-bar app in Swift ([`app/`](app)) with the Python brain (`make app`, macOS 14+, Apple silicon). `make dmg` builds a DMG by hand; none is released.
+  History is `~/Library/Application Support/SkyNet/history.json` and Memory is
+  `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
+  to read: every save, also the one at quit for what is not saved yet, reads
+  the file again first and adds the new entries to it. If it stays unreadable
+  until you quit, the file is untouched and what you did in that run is lost.
+  The same goes for an unreadable file that goes missing: it has 5 seconds to
+  come back, from the first try that finds it missing, and quitting before that
+  loses what is new. One that is away for longer, or was already away when
+  SkyNet started, counts as gone: a new file is started, and if the old one
+  comes back later, the next save replaces it.
+  Once SkyNet has read the file, each save replaces it, also when another
+  program changed it since.
+  A file that is damaged or from a newer SkyNet is renamed to
+  `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
+  are kept) and a new one is started. The popover says so. **Clear memory** in
+  Settings deletes Memory's renamed copies too; delete History's by hand.
 - **Linux:** a Rust client preview, X11 and Wayland ([`clients/README.md`](clients/README.md)).
 
 Both connect to a brain over the same loopback protocol.
