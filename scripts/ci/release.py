@@ -11,8 +11,8 @@ A published file is never replaced: people have checked its SHA-256. The files
 go up one by one, so the release is a hidden draft until all of them are there.
 A draft that this script made carries mark() in its text: a run that failed
 half way can be run again, and it finishes the job instead of leaving it
-hidden. It replaces the files of the failed run only while every sign says that
-nobody else has them or added to them (check_leftovers).
+hidden. It replaces the files of the failed run unless GitHub shows a sign that
+somebody has them or put them there (check_leftovers).
 """
 
 from __future__ import annotations
@@ -112,10 +112,13 @@ def ours(release: dict) -> bool:
 
 
 def check_leftovers(release: dict) -> None:
-    """A draft of ours that already has files: may this run replace them? Only
-    if every sign says that a failed run left them and nobody else has them."""
+    """A draft of ours that already has files: may this run replace them? Not if
+    GitHub shows a sign that somebody has them or put them there."""
     tag, left = release["tag_name"], release["assets"]
-    advice = "Nothing was changed: look at the draft, and delete it by hand if nobody can have its files."
+    advice = (
+        "Nothing was changed. Look at the draft: publish it by hand as it is if its files are complete and right, "
+        "or delete it if nobody can have its files and run this again."
+    )
     if extra := sorted({a["name"] for a in left} - release_files.ALLOWED):
         raise Refused(f"the draft of {tag} has files that are not the release's: {', '.join(extra)}. {advice}")
     by = {a["name"]: (a.get("uploader") or {}).get("login") or "unknown" for a in left}
@@ -123,8 +126,9 @@ def check_leftovers(release: dict) -> None:
         raise Refused(f"the draft of {tag} has files that were not uploaded by {UPLOADER}: {others}. {advice}")
     if taken := sorted(a["name"] for a in left if a["download_count"]):
         raise Refused(f"the draft of {tag} was downloaded from: {', '.join(taken)}. {advice}")
-    # A release that had no files when this script hid it was public before;
-    # any other date means that somebody published the draft with its files.
+    # Only if GitHub still shows that the draft was public: it may clear the date
+    # when a release is hidden again, and then the downloads above are the only
+    # sign. The date in the marker is fine: that release had no files yet.
     public = release.get("published_at")
     if public and public != MARK.match(release["body"]).group(1):
         raise Refused(f"the draft of {tag} was public since {public}, with files. {advice}")
