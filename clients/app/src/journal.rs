@@ -687,4 +687,36 @@ mod tests {
         assert!(trouble(&j).is_none() && !history.exists() && !memory.exists(), "nothing to save yet");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Unreadable at start, then moved away for a moment (a sync or restore
+    /// tool): with nothing to save, no try makes an empty file in its place,
+    /// and what comes back is read before anything is written.
+    #[test]
+    fn a_file_away_for_a_moment_is_never_replaced_by_an_empty_one() {
+        let (dir, history, memory) = earlier("away");
+        block([&history, &memory]);
+        let mut j = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+        for p in [&history, &memory] {
+            std::fs::remove_dir(p).unwrap(); // the real one is still "away"
+        }
+        let gone = |what: &str| assert!(!history.exists() && !memory.exists(), "{what} made a file");
+        j.retry(10_000);
+        gone("the timer");
+        j.retry(20_000);
+        gone("the timer, again");
+        j.forget_secret("hunter2x");
+        gone("a password");
+        j.on_event(&Event::Disconnected("gone".into()), 30_000);
+        gone("the session's end");
+        j.retry_now();
+        gone("closing");
+        for p in [&history, &memory] {
+            std::fs::rename(p.with_extension("away"), p).unwrap();
+        }
+        j.task(&up("new", "active", "open paint", Some("user")), 40_000);
+        let again = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+        assert_eq!(titles(&again), ["open paint", "I use Teams"]);
+        assert_eq!(remembered(&again.memory), ["open paint", "I use Teams"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
