@@ -350,6 +350,11 @@ The real microphone is checked by an ignored test:
   are saved. If it never works before SkyNet closes, that run's entries are
   lost, and a password learned in that run is not masked in the old file. A
   save that fails is tried again the same way.
+  A sync or restore tool may take such a file away and put it back: a new
+  one takes its place only when there is something to save and the file has
+  been gone for five seconds, and SkyNet goes on looking for it until then.
+  One that comes back later, over the new file, is replaced by the next save
+  without being read.
   A file that is damaged or from a newer SkyNet is renamed to
   `history.json.unreadable-<time>` (or `memory.json.unreadable-<time>`) and a
   new one is started. Five copies of each are kept: the oldest, which may be
@@ -357,8 +362,13 @@ The real microphone is checked by an ignored test:
   a file cannot be read or was set aside, and the History window says when
   earlier tasks cannot be read or new ones are not saved yet. Copies set aside
   stay as they were, so a password masked in History later is not masked in
-  them. Clearing Memory deletes Memory's copies, and names any file it could
-  not delete; delete History's by hand when you do not need them.
+  them; delete History's by hand when you do not need them. Clearing Memory
+  deletes `memory.json` and its copies. What it cannot delete is named in the
+  Memory window and tried again every five seconds and when SkyNet closes.
+  Clearing it while the file is away is final too: one that comes back is
+  replaced by the next save without being merged, on purpose, because you
+  asked to forget it (with no save before SkyNet closes, the next start
+  reads it).
 - *Memory* (Settings switch, on by default) keeps the tasks you start and
   the preferences you state ("remember that I use Teams") in
   `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a
