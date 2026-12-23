@@ -171,7 +171,7 @@ struct Reader {
 /// For [`uia::password_now`], before any value is asked for.
 fn live_password(e: &IUIAutomationElement) -> Option<bool> {
     // SAFETY: a property read on an element of this reader's client.
-    unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()).ok()
+    uia::live_answer(unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()))
 }
 
 /// The value of a live element (ValuePattern.Value) in one call; None when
@@ -611,8 +611,10 @@ mod tests {
         // SAFETY: a plain query.
         assert!(!unsafe { IsWindow(Some(probe::hwnd(field))) }.as_bool(), "it is gone");
         let (live, stored) = window.stored(&reader, TURNS_ID);
-        // (What an answer that fails means is tested on any system in `uia`.)
-        match live_password(live) {
+        // The raw call, not the check under test. (What a call that fails
+        // means is tested on any system in `uia`.)
+        // SAFETY: a property read on an element of the test's window.
+        match unsafe { live.CurrentIsPassword() }.map(|b| b.as_bool()).ok() {
             // Windows 11: an error.
             None => {
                 assert!(!reader.asked.contains(&stored.handle), "its value was requested");

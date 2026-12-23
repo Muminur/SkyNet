@@ -235,6 +235,12 @@ impl UiaAct {
     }
 }
 
+/// The app's answer to "is this a password field", for [`password_now`]: a
+/// call that failed is no answer, never "no".
+pub fn live_answer<E>(asked: Result<bool, E>) -> Option<bool> {
+    asked.ok()
+}
+
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
@@ -522,6 +528,15 @@ mod tests {
         field.patterns.value = true;
         field.is_password = password_now(field.is_password, Some(true));
         assert!(plan_act(&field, &AxAction::Insert("x".into()), None, false).is_err());
+    }
+
+    #[test]
+    fn a_live_check_that_failed_is_no_answer_and_counts_as_a_password_field() {
+        assert_eq!(live_answer(Err::<bool, _>("gone")), None);
+        assert_eq!(live_answer(Ok::<_, &str>(true)), Some(true));
+        assert_eq!(live_answer(Ok::<_, &str>(false)), Some(false));
+        let failed = live_answer(Err::<bool, _>("gone"));
+        assert_eq!(checked_value(false, failed, || panic!("asked after a failed check")), (true, None));
     }
 
     #[test]
