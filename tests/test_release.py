@@ -133,6 +133,7 @@ class FakeGitHub:
         self.ids = getattr(self, "ids", 100) + 1
         to["assets"].append(
             {"id": self.ids, "name": name, "size": len(data), "digest": digest, "state": state, "download_count": 0}
+            | {"uploader": {"login": "github-actions[bot]"}}  # as on v0.2.0, uploaded with the workflow's token
         )
 
     def by_hand(self, draft: bool) -> None:
@@ -322,6 +323,24 @@ def test_a_draft_that_people_downloaded_from_is_left_alone(half, refused):
 def test_a_file_a_maintainer_added_is_left_alone(hub, half, refused):
     hub.attach(half, "SkyNet-extra.zip", b"mine")
     refused("SkyNet-extra.zip")
+
+
+@pytest.mark.parametrize(
+    "uploader, who",
+    [
+        ({"uploader": {"login": "a-maintainer"}}, "a-maintainer"),
+        ({"uploader": {"login": "other-app[bot]"}}, "other-app[bot]"),
+        ({"uploader": None}, "unknown"),
+        ({}, "unknown"),
+    ],
+)
+def test_a_maintainers_own_build_under_a_release_name_is_left_alone(hub, half, refused, uploader, who):
+    """They removed the partial files and put up, say, a signed DMG."""
+    half["assets"].clear()
+    hub.attach(half, "SkyNet-macOS.dmg", b"signed")
+    del half["assets"][0]["uploader"]
+    half["assets"][0].update(uploader)
+    refused(f"not uploaded by github-actions[bot]: SkyNet-macOS.dmg (by {who})")
 
 
 def test_a_full_rebuild_replaces_what_the_failed_run_left(hub, half, dist, run):

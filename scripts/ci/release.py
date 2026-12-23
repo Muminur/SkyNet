@@ -31,6 +31,8 @@ import versions
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Public without files since (\S+)\.)? -->")
+# Who GitHub says uploaded a file, when it was this workflow with its own token.
+UPLOADER = "github-actions[bot]"
 
 
 class Refused(Exception):
@@ -116,6 +118,9 @@ def check_leftovers(release: dict) -> None:
     advice = "Nothing was changed: look at the draft, and delete it by hand if nobody can have its files."
     if extra := sorted({a["name"] for a in left} - release_files.ALLOWED):
         raise Refused(f"the draft of {tag} has files that are not the release's: {', '.join(extra)}. {advice}")
+    by = {a["name"]: (a.get("uploader") or {}).get("login") or "unknown" for a in left}
+    if others := ", ".join(f"{name} (by {who})" for name, who in sorted(by.items()) if who != UPLOADER):
+        raise Refused(f"the draft of {tag} has files that were not uploaded by {UPLOADER}: {others}. {advice}")
     if taken := sorted(a["name"] for a in left if a["download_count"]):
         raise Refused(f"the draft of {tag} was downloaded from: {', '.join(taken)}. {advice}")
     # A release that had no files when this script hid it was public before;
