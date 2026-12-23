@@ -60,9 +60,9 @@ import Testing
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
     store.set("OpenAI", forKey: "provider")  // an install from before, never touched voice
-    #expect(!AppState(store: store).voiceOn)
+    #expect(!testAppState(store: store).voiceOn)
     store.set(true, forKey: "voiceOn")  // someone who turned it on keeps it
-    #expect(AppState(store: store).voiceOn)
+    #expect(testAppState(store: store).voiceOn)
 }
 
 /// The Live model's voice follows Speak replies: off by default, on only for
@@ -73,9 +73,9 @@ import Testing
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
-    #expect(!AppState(store: store).liveVoice)
+    #expect(!testAppState(store: store).liveVoice)
     store.set(true, forKey: "voiceOn")
-    let on = AppState(store: store)
+    let on = testAppState(store: store)
     #expect(on.liveVoice)
     on.quietSessions = true
     #expect(!on.liveVoice)
@@ -91,7 +91,7 @@ import Testing
     defer { store.removePersistentDomain(forName: suite) }
     let marker = "injected-\(UUID().uuidString)"
     store.set(marker, forKey: "brainURL")
-    let state = AppState(store: store)
+    let state = testAppState(store: store)
     #expect(state.brainURL == marker)
     state.model = marker
     #expect(store.string(forKey: "model") == marker)
