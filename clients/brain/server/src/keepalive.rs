@@ -332,6 +332,53 @@ mod tests {
         }
     }
 
+    /// The same for push to talk, whether its transcription began in a pause
+    /// or once the talk keys were released: what the user stopped is not
+    /// uploaded a second time.
+    #[test]
+    fn a_stopped_recording_is_not_sent_again() {
+        // (stt_early, the keys were released, stopped, requests in all)
+        let want = [("off", true, false, 3), ("off", true, true, 2), ("on", false, true, 2), ("on", true, true, 2)];
+        let got = want.map(|(early, released, stopped, _)| {
+            let s = serve(|n| {
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(600));
+                    return HANG_UP;
+                }
+                answer(OK)
+            });
+            assert!(post(&s, "k", None).is_ok());
+            // Speech to text that needs no key, through the HTTPS client.
+            let mut cfg = crate::config::Config { stt: "whisper-local:x".into(), stt_early: early.into(), ..Default::default() };
+            cfg.base_urls.insert("whisper-local".into(), s.url.clone());
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let session = crate::session::Session::new(cfg, Default::default(), tx);
+            session.create(serde_json::json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+            // A microphone frame: kind 2, time, number, then PCM16: 0.3 s of sound, 0.4 s of silence.
+            let mut frame = vec![0u8; 13];
+            frame[0] = 2;
+            for i in 0..7200 {
+                frame.extend_from_slice(&(if i % 40 < 20 { 8000i16 } else { -8000 }).to_le_bytes());
+            }
+            frame.resize(frame.len() + 2 * 9600, 0);
+            session.receive_binary(&frame).unwrap();
+            if released {
+                session.receive_text(r#"{"type": "input.audio.end", "data": {}}"#).unwrap();
+            }
+            let sent = Instant::now();
+            while s.requests().len() < 2 {
+                assert!(sent.elapsed() < Duration::from_secs(10), "nothing was sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if stopped {
+                session.stop(true);
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            (early, released, stopped, s.requests().len())
+        });
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn a_request_is_sent_twice_at_most() {
         let s = serve(|n| if n == 0 { answer(OK) } else { HANG_UP });
