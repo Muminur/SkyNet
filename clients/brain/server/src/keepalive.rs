@@ -251,8 +251,10 @@ mod tests {
                         if close {
                             return;
                         }
-                        while c < deaf {
-                            std::thread::park();
+                        if c < deaf {
+                            loop {
+                                std::thread::park();
+                            }
                         }
                     }
                 });
