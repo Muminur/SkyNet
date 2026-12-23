@@ -43,9 +43,9 @@ public final class MemoryStore {
     /// The next file, while it is written.
     private static func half(in directory: URL) -> URL { directory.appendingPathComponent(".memory.json.tmp") }
 
-    public init(directory: URL = MemoryStore.defaultDirectory) {
+    public init(directory: URL = MemoryStore.defaultDirectory, now: @escaping () -> TimeInterval = UserFile.uptime) {
         self.directory = directory
-        file = UserFile(directory.appendingPathComponent("memory.json"), leftovers: [Self.half(in: directory)])
+        file = UserFile(directory.appendingPathComponent("memory.json"), leftovers: [Self.half(in: directory)], now: now)
         try? readFile(late: false)
     }
 
@@ -134,11 +134,7 @@ public final class MemoryStore {
             guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
                 throw MemoryError.writeFailed
             }
-            if fm.fileExists(atPath: url.path) {
-                _ = try fm.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try fm.moveItem(at: tmp, to: url)
-            }
+            try file.put(tmp)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
         unsaved = false

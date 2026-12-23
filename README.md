@@ -398,6 +398,11 @@ Windows is the focus of this release, and the only system it has a download for.
   to read: every save, also the one at quit for what is not saved yet, reads
   the file again first and adds the new entries to it. If it stays unreadable
   until you quit, the file is untouched and what you did in that run is lost.
+  The same goes for an unreadable file that goes missing: it has 5 seconds to
+  come back, from the first try that finds it missing, and quitting before that
+  loses what is new. One that is away for longer, or was already away when
+  SkyNet started, counts as gone: a new file is started, and if the old one
+  comes back later, the next save replaces it.
   Once SkyNet has read the file, each save replaces it, also when another
   program changed it since.
   A file that is damaged or from a newer SkyNet is renamed to

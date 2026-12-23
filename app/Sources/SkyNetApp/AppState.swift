@@ -1168,9 +1168,9 @@ final class AppState: ObservableObject {
         tellAboutFiles()
     }
 
-    /// History opens: try again to read a file that could not be read.
+    /// History opens: look again for a file that could not be read, or was not there.
     func historyOpened() {
-        if history.unread { saveHistory() }
+        if !history.known { saveHistory() }
     }
 
     func taskUpdated(_ t: TaskUpdated) {
@@ -1246,13 +1246,15 @@ final class HistoryStore {
     private(set) var unsaved = false
     /// The file is there, and what it holds could not be read so far.
     var unread: Bool { file.unread }
+    /// The file was read or written in this run.
+    var known: Bool { file.known }
     /// Why the tasks it held are not shown, while that is so.
     var trouble: String? { file.trouble }
     private var on: Bool { !isUsers || Self.enabled }
 
     /// `url`: nil for the user's own history; tests give their own file.
-    init(url: URL? = nil) {
-        file = UserFile(url ?? Self.userURL)
+    init(url: URL? = nil, now: @escaping () -> TimeInterval = UserFile.uptime) {
+        file = UserFile(url ?? Self.userURL, now: now)
         isUsers = url == nil
     }
 
@@ -1283,7 +1285,14 @@ final class HistoryStore {
             try file.write {
                 let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
                 try FileManager.default.createDirectory(at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: file.url, options: .atomic)
+                if file.known {
+                    try data.write(to: file.url, options: .atomic)
+                } else {
+                    let half = file.url.deletingLastPathComponent().appendingPathComponent(".\(file.url.lastPathComponent).tmp")
+                    defer { try? FileManager.default.removeItem(at: half) }  // nothing there once it took the file's place
+                    try data.write(to: half, options: .atomic)
+                    try file.put(half)
+                }
             }
             unsaved = false
         } catch {}  // the tasks stay in memory, the next save tries again, and `file` has a notice that says so

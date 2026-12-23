@@ -1,7 +1,7 @@
 import Foundation
 
 public enum UserFileError: Error, Equatable {
-    /// The file is there and cannot be read now.
+    /// The file is there and cannot be read now, or was and is away for a moment.
     case unreadable
     /// It cannot be understood, nor renamed.
     case notSetAside
@@ -34,19 +34,25 @@ public enum TestRun {
 /// Only a file that is not there counts as empty. One that is there and
 /// cannot be read (no permission, a sync tool, a disk error) may be a good
 /// one: it is never written over, and each save tries to read it again first.
+/// When such a file goes missing, a sync or restore tool may be swapping it:
+/// it counts as gone only once it has been missing for `goneAfter` seconds.
 /// One that reads but cannot be understood (cut short, damaged, from a newer
 /// SkyNet) is renamed, and only then is a new one started.
 public final class UserFile {
     /// Renamed copies kept per file: the oldest, which most likely holds the
     /// most, and the newest four.
     public static let keepAside = 5
+    /// Seconds, from the first try that finds an unread file missing.
+    public static let goneAfter: TimeInterval = 5
 
     public let url: URL
     /// What the file holds is known: it was read, or written by this run.
     /// Until then nothing is written over it.
-    private var known = false
-    /// It is there, and what it holds could not be read so far.
+    public private(set) var known = false
+    /// It is there (or was, a moment ago), and what it holds could not be read so far.
     public private(set) var unread = false
+    private var missingSince: TimeInterval?
+    private let now: () -> TimeInterval
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
     private enum Topic { case read, save, delete, setAside }
@@ -57,15 +63,19 @@ public final class UserFile {
     /// Other files with the same text, such as one half written: `remove` deletes them too.
     private let leftovers: [URL]
 
-    public init(_ url: URL, leftovers: [URL] = []) {
+    /// `now`: seconds on a clock that never goes back.
+    public init(_ url: URL, leftovers: [URL] = [], now: @escaping () -> TimeInterval = UserFile.uptime) {
         self.url = url
         self.leftovers = leftovers
+        self.now = now
     }
+
+    public static func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// At start and before each save: what the file holds, the first time it
     /// can be read. Nil when that is known already or there is no file (any
     /// more: one `decode` cannot understand is renamed here). An error means
-    /// the file is there and must not be written over.
+    /// the file is there, or may be back in a moment, and must not be written.
     public func read<T>(_ decode: (Data) throws -> T) throws -> T? {
         guard !known else { return nil }
         let data: Data
@@ -73,10 +83,18 @@ public final class UserFile {
             data = try Data(contentsOf: url)
         } catch {
             guard Self.isThere(url) else {
-                if unread { (unread, trouble) = (false, nil) }
+                if unread {
+                    let since = missingSince ?? now()
+                    missingSince = since
+                    if now() - since < Self.goneAfter { throw UserFileError.unreadable }
+                    NSLog("SkyNet: %@ is gone", shownPath)
+                    (unread, trouble, logged) = (false, nil, [])  // said again if it comes back unreadable
+                    over(.read)
+                }
                 return nil
             }
             unread = true
+            missingSince = nil
             trouble = tell(.read, "cannot read \(shownPath): \(error.localizedDescription)",
                            notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
                                + "it is. SkyNet tries again whenever there is something new to save in it.")
@@ -98,11 +116,16 @@ public final class UserFile {
     }
 
     /// Runs `replace`, which writes the file, after `read`: refused while the
-    /// file holds something that was not read.
+    /// file holds something that was not read. While it is not `known`,
+    /// `replace` must use `put`.
     public func write(_ replace: () throws -> Void) throws {
         do {
-            guard known || !Self.isThere(url) else { throw UserFileError.notRead }
-            try replace()
+            guard known || (!unread && !Self.isThere(url)) else { throw UserFileError.notRead }
+            do {
+                try replace()
+            } catch where !known && Self.isThere(url) {
+                throw UserFileError.notRead  // it appeared just now: the next save reads it
+            }
         } catch {
             if !unread {  // else `read` said it
                 let why = error as? UserFileError == .notRead ? "it holds something SkyNet has not read" : error.localizedDescription
@@ -115,6 +138,16 @@ public final class UserFile {
         known = true
         logged = []
         over(.read, .save)
+    }
+
+    /// Moves the finished `half` to the file's place. A file that was not read
+    /// is never replaced, also when it appeared after `read` found none.
+    public func put(_ half: URL) throws {
+        if known, FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: half)
+        } else {
+            try FileManager.default.moveItem(at: half, to: url)  // fails when there is one
+        }
     }
 
     /// The person asked to forget it: the file goes, and its renamed copies.

@@ -242,6 +242,57 @@ import Testing
     }
 
     struct Bad: Error {}
+    func bytes(_ d: Data) -> Data { d }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func theTimeAnUnreadFileIsMissingStartsAgainWhenItIsSeen() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json"), away = dir.appendingPathComponent("away")
+        try Data("old".utf8).write(to: url)
+        try chmod(0, url)
+        var time: TimeInterval = 100
+        let f = UserFile(url, now: { time })
+        let refused: () -> Void = {
+            #expect(throws: UserFileError.unreadable) { try f.read(bytes) }
+            #expect(throws: UserFileError.notRead) { try f.write { Issue.record("written") } }
+            #expect(f.unread)
+        }
+        refused()
+        try fm.moveItem(at: url, to: away)
+        time = 200  // counted from the first try that finds it missing
+        refused()
+        time = 203
+        try fm.moveItem(at: away, to: url)
+        refused()
+        try fm.moveItem(at: url, to: away)
+        time = 206
+        refused()
+        time = 210.9
+        refused()
+        time = 211
+        #expect(try f.read(bytes) == nil)
+        #expect(!f.unread && f.notice == nil)
+    }
+
+    @Test func aFileThatAppearsDuringTheFirstWriteIsNotReplaced() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json"), half = dir.appendingPathComponent("half")
+        let f = UserFile(url)
+        #expect(try f.read(bytes) == nil)
+        try Data("ours".utf8).write(to: half)
+        #expect(throws: UserFileError.notRead) {
+            try f.write {
+                try Data("theirs".utf8).write(to: url)
+                try f.put(half)
+            }
+        }
+        #expect(try f.read(bytes) == Data("theirs".utf8))  // so the next save has it
+        try f.write { try f.put(half) }
+        #expect(try Data(contentsOf: url) == Data("ours".utf8))
+        #expect(!fm.fileExists(atPath: half.path))
+    }
 
     @Test func theOldestAndTheNewestFourCopiesAreKept() throws {
         let dir = try scratch()

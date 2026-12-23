@@ -110,8 +110,9 @@ import Testing
 
     /// An app on `dir`'s history.json and memory/memory.json that takes itself
     /// for connected; `sent` gets each memory context meant for the brain.
-    @MainActor func app(_ dir: URL, sent: @escaping (String) -> Void = { _ in }) -> AppState {
-        let state = testAppState(store: UserDefaults(suiteName: "skynet.tests.files.\(UUID().uuidString)")!, in: dir)
+    @MainActor func app(_ dir: URL, sent: @escaping (String) -> Void = { _ in },
+                        now: @escaping () -> TimeInterval = UserFile.uptime) -> AppState {
+        let state = testAppState(store: UserDefaults(suiteName: "skynet.tests.files.\(UUID().uuidString)")!, in: dir, now: now)
         state.deliverMemory = sent
         state.status = .connected
         state.brainSession = "new"
@@ -175,6 +176,88 @@ import Testing
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
         #expect(HistoryStore(url: files.history).load().map(\.title) == ["new", "old"])
         #expect(state.rememberedNow().tasks.map(\.text) == ["old"])
+    }
+
+    /// Moves both files out of the way, as a sync tool does while it swaps them, or back.
+    func move(_ files: (history: URL, memory: URL), away: Bool) throws {
+        for url in [files.history, files.memory] {
+            let other = url.appendingPathExtension("away")
+            try fm.moveItem(at: away ? url : other, to: away ? other : url)
+        }
+    }
+
+    /// The same with something to save: no path writes a file in the place of
+    /// the unread ones, and their entries are there when they are back.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func unreadFilesThatAreAwayForAMomentAreNotReplaced() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        var time: TimeInterval = 100
+        let state = app(dir, now: { time })
+        try move(files, away: true)
+        state.remember(task: "new")
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        time += 4.9
+        for _ in 0..<9 {  // the time counts, not the number of tries
+            state.historyOpened()
+            _ = state.rememberedNow()
+            state.saveBeforeQuit()
+        }
+        #expect(!fm.fileExists(atPath: files.history.path) && !fm.fileExists(atPath: files.memory.path))
+        #expect(state.history.unsaved && state.memory.unsaved)
+        #expect(state.history.unread && state.history.trouble != nil && state.memory.trouble != nil)
+        #expect(state.savedDataNotice?.contains("history.json") == true && state.savedDataNotice?.contains("memory.json") == true)
+
+        try move(files, away: false)
+        try chmod(0o600, files.history)
+        try chmod(0o600, files.memory)
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "later"))
+        #expect(state.rememberedNow().tasks.map(\.text) == ["new", "old"])
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["later", "new", "old"])
+        #expect(MemoryStore(directory: files.memory.deletingLastPathComponent()).contents.tasks.map(\.text) == ["new", "old"])
+        #expect(state.savedDataNotice == nil)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func unreadFilesThatStayAwayCountAsGone() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        var time: TimeInterval = 100
+        let state = app(dir, now: { time })
+        try move(files, away: true)
+        state.remember(task: "new")
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        time += UserFile.goneAfter
+        state.saveBeforeQuit()
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new"])
+        #expect(MemoryStore(directory: files.memory.deletingLastPathComponent()).contents.tasks.map(\.text) == ["new"])
+        #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["history.json", "history.json.away", "memory"])
+    }
+
+    /// Nothing to save, away for long, then back: opening History finds it.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func openingHistoryFindsAFileThatCameBackLate() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        var time: TimeInterval = 100
+        let state = app(dir, now: { time })
+        try move(files, away: true)
+        state.historyOpened()
+        #expect(state.history.unread)
+        time += 60
+        state.historyOpened()
+        _ = state.rememberedNow()
+        #expect(!state.history.unread && state.history.trouble == nil)
+        #expect(state.savedDataNotice?.contains("history.json") != true)
+        try move(files, away: false)
+        state.historyOpened()
+        #expect(state.history.unread && state.savedDataNotice?.contains("history.json") == true)  // said again
+        try chmod(0o600, files.history)
+        state.historyOpened()
+        #expect(state.tasks.map(\.title) == ["old"] && state.savedDataNotice?.contains("history.json") != true)
     }
 
     /// Quitting leaves a file alone that it has nothing to add to: a damaged

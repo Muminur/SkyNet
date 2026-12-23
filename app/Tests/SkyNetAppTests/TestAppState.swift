@@ -12,9 +12,10 @@ func testScratch() -> URL {
 /// An AppState with its own history and memory files, never the user's: just
 /// opening a damaged one renames it. Nothing is created before a save.
 @MainActor
-func testAppState(store: UserDefaults, in folder: URL = testScratch()) -> AppState {
-    AppState(store: store, memory: MemoryStore(directory: folder.appendingPathComponent("memory")),
-             history: HistoryStore(url: folder.appendingPathComponent("history.json")))
+func testAppState(store: UserDefaults, in folder: URL = testScratch(),
+                  now: @escaping () -> TimeInterval = UserFile.uptime) -> AppState {
+    AppState(store: store, memory: MemoryStore(directory: folder.appendingPathComponent("memory"), now: now),
+             history: HistoryStore(url: folder.appendingPathComponent("history.json"), now: now))
 }
 
 /// A choice that is saved and cannot be understood never becomes a less
