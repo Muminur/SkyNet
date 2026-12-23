@@ -178,10 +178,9 @@ pub struct State {
     pub audio_overflow: bool,
     /// Transcribes in the pause before the talk keys are released.
     pub early: Option<crate::audio::EarlyTranscriber>,
-    /// The transcription of the last recording, while it runs.
-    pub transcription: Option<JoinHandle<()>>,
-    /// Bumped by a stop: a transcription from before it starts nothing.
-    pub audio_gen: u64,
+    /// The transcription of the last recording; a stop cancels it, and then
+    /// it starts nothing.
+    pub transcription: Option<Job>,
     pub last_error: Option<String>,
     last_jpeg: Option<(Arc<Vec<u8>>, u32, u32)>,
     /// Live mode, while it is on.
@@ -248,7 +247,6 @@ impl State {
             audio_overflow: false,
             early: None,
             transcription: None,
-            audio_gen: 0,
             last_error: None,
             last_jpeg: None,
             live: None,
@@ -1410,7 +1408,7 @@ impl Session {
             );
             return;
         }
-        if st.transcription.as_ref().is_some_and(|t| !t.is_finished()) {
+        if st.transcription.as_ref().is_some_and(|t| !t.handle.is_finished()) {
             drop_audio(&mut st); // never prepend it to the next utterance
             drop(st);
             self.error("audio_busy", "Still transcribing, try again");
@@ -1423,18 +1421,22 @@ impl Session {
         }
         let pcm = std::mem::take(&mut st.audio);
         let early = st.early.take();
-        let generation = st.audio_gen;
+        // One flag for the recording, whether its transcription began already or not.
+        let cancel = early.as_ref().map(|e| e.stop.clone()).unwrap_or_default();
+        let c = cancel.clone();
         let me = self.clone();
         st.transcription = std::thread::Builder::new()
             .name("skynet-listen".into())
-            .spawn(move || me.listen(pcm, early, generation))
-            .ok();
+            .spawn(move || me.listen(pcm, early, c))
+            .ok()
+            .map(|handle| Job { handle, cancel });
     }
 
     /// Transcribe and act on one recording (`Session.listen`).
-    fn listen(self: &Arc<Self>, pcm: Vec<u8>, early: Option<crate::audio::EarlyTranscriber>, generation: u64) {
+    fn listen(self: &Arc<Self>, pcm: Vec<u8>, early: Option<crate::audio::EarlyTranscriber>, cancel: Arc<AtomicBool>) {
         use crate::stt::SttError;
         let spec = self.cfg.stt.clone();
+        let scope = crate::cancel::scope(cancel.clone());
         let text = match early.and_then(|mut e| e.take()) {
             Some(t) => Ok(t),
             None if !crate::audio::heard_speech(&pcm, TALK_RATE) => Ok(String::new()),
@@ -1442,7 +1444,8 @@ impl Session {
                 .map_err(SttError::Other)
                 .and_then(|stt| stt.transcribe(&pcm, TALK_RATE)),
         };
-        if self.lock().audio_gen != generation {
+        drop(scope);
+        if cancel.load(Ordering::SeqCst) {
             return; // stopped meanwhile
         }
         let text = match text {
@@ -1504,7 +1507,9 @@ impl Session {
             st.stopping = true;
             drop_audio(&mut st);
             st.audio_overflow = false;
-            st.audio_gen += 1;
+            if let Some(t) = &st.transcription {
+                t.cancel.store(true, Ordering::SeqCst);
+            }
             st.fresh_after = Some(self.now());
             (st.job.take(), st.live.clone())
         };
