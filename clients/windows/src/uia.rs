@@ -235,12 +235,28 @@ impl UiaAct {
     }
 }
 
+/// The app's answer to "is this a password field", for [`password_now`]: a
+/// call that failed is no answer, never "no".
+pub fn live_answer<E>(asked: Result<bool, E>) -> Option<bool> {
+    asked.ok()
+}
+
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
 /// (a show/hide toggle); what cannot be read counts as one.
 pub fn password_now(cached: bool, live: Option<bool>) -> bool {
     cached || live.unwrap_or(true)
+}
+
+/// Whether a field counts as a password field ([`password_now`]), and its
+/// value as the table holds it. `value` asks the app for it, and is called
+/// only when the field is not one: a password field is never asked.
+pub fn checked_value(cached: bool, live: Option<bool>, value: impl FnOnce() -> Option<String>) -> (bool, Option<String>) {
+    if password_now(cached, live) {
+        return (true, None);
+    }
+    (false, value().map(|v| clip_value(&v)))
 }
 
 /// Pick the pattern for an action, without the pointer. `current` is the
@@ -512,6 +528,27 @@ mod tests {
         field.patterns.value = true;
         field.is_password = password_now(field.is_password, Some(true));
         assert!(plan_act(&field, &AxAction::Insert("x".into()), None, false).is_err());
+    }
+
+    #[test]
+    fn a_live_check_that_failed_is_no_answer_and_counts_as_a_password_field() {
+        assert_eq!(live_answer(Err::<bool, _>("gone")), None);
+        assert_eq!(live_answer(Ok::<_, &str>(true)), Some(true));
+        assert_eq!(live_answer(Ok::<_, &str>(false)), Some(false));
+        let failed = live_answer(Err::<bool, _>("gone"));
+        assert_eq!(checked_value(false, failed, || panic!("asked after a failed check")), (true, None));
+    }
+
+    #[test]
+    fn a_value_is_asked_for_only_when_the_live_check_says_no_password_field() {
+        for (cached, live) in [(false, Some(true)), (false, None), (true, Some(false)), (true, Some(true)), (true, None)] {
+            let got = checked_value(cached, live, || panic!("asked with cached {cached}, live {live:?}"));
+            assert_eq!(got, (true, None));
+        }
+        assert_eq!(checked_value(false, Some(false), || Some("text".into())), (false, Some("text".into())));
+        assert_eq!(checked_value(false, Some(false), || None), (false, None), "no value pattern");
+        let (_, long) = checked_value(false, Some(false), || Some("x".repeat(500)));
+        assert_eq!(long.unwrap().len(), MAX_VALUE_CHARS);
     }
 
     #[test]
