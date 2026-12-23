@@ -307,9 +307,13 @@ final class AppState: ObservableObject {
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
-    /// What happened to a history or memory file. Its own card, there until
-    /// dismissed: an answer or a reconnect never replaces it.
-    @Published var fileNotice: String?
+    /// Trouble with the history or memory file, and saved settings that could
+    /// not be understood. Its own card, there until dismissed or no longer
+    /// true: an answer or a reconnect never replaces it.
+    @Published private(set) var savedDataNotice: String?
+    private var settingsNotice: String?
+    /// Names of the saved settings that could not be understood at launch.
+    private var unknownSettings: [String] = []
     /// Tries the brain again by itself after the connection drops.
     let reconnectPolicy = ReconnectPolicy()
     /// The try in progress after a drop; 0 when connected or not recovering.
@@ -378,19 +382,23 @@ final class AppState: ObservableObject {
     var brainSession: String?
 
     /// A saved choice: `absent` when there is none, `unknown` (the most careful
-    /// one) when it is there and cannot be understood.
-    static func saved<T: RawRepresentable>(_ key: String, in d: UserDefaults, absent: T, unknown: T) -> T where T.RawValue == String {
+    /// one, then added to `fallbacks`) when it is there and cannot be understood.
+    static func saved<T: RawRepresentable>(_ key: String, in d: UserDefaults, absent: T, unknown: T, as fallback: SettingFallback,
+                                           fallbacks: inout [SettingFallback]) -> T where T.RawValue == String {
         guard let raw = d.object(forKey: key) else { return absent }
-        guard let text = raw as? String else { return unknown }
-        return T(rawValue: text) ?? unknown
+        if let text = raw as? String, let value = T(rawValue: text) { return value }
+        fallbacks.append(fallback)
+        return unknown
     }
 
     /// The model that transcribes on this Mac, "" for the cloud. A saved one
     /// that this build does not know never turns into the cloud.
-    static func savedSpeechModel(in d: UserDefaults) -> String {
+    static func savedSpeechModel(in d: UserDefaults, fallbacks: inout [SettingFallback]) -> String {
         guard let raw = d.object(forKey: "speechModel") else { return "" }
         if let id = raw as? String, id.isEmpty { return "" }
-        return LocalSpeechModel.named(raw as? String)?.id ?? LocalSpeechModel.defaultID
+        if let known = LocalSpeechModel.named(raw as? String) { return known.id }
+        fallbacks.append(.init(name: "Speech model", now: LocalSpeechModel.named(LocalSpeechModel.defaultID)?.name ?? "on this Mac"))
+        return LocalSpeechModel.defaultID
     }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
@@ -403,6 +411,7 @@ final class AppState: ObservableObject {
         self.loginItem = loginItem
         self.microphones = microphones
         let d = store
+        var fallbacks = CompanionSettings.fallbacks(in: d)  // before load, which may save
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
         // self-test settings keep the plain default.
@@ -415,7 +424,7 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = AppState.saved("mode", in: d, absent: .background, unknown: .dryRun)
+        mode = AppState.saved("mode", in: d, absent: .background, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
         brainURL = d.string(forKey: "brainURL") ?? SkyNet.defaultBrainURL
         provider = d.string(forKey: "provider") ?? "OpenAI"
         model = d.string(forKey: "model") ?? "gpt-6-luna"
@@ -431,21 +440,26 @@ final class AppState: ObservableObject {
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
-        captureMode = AppState.saved("captureMode", in: d, absent: .defaultMode, unknown: .app)
+        captureMode = AppState.saved("captureMode", in: d, absent: .defaultMode, unknown: .app,
+                                     as: .init(name: "Screen sharing", now: "Private mode: one app"), fallbacks: &fallbacks)
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
-        speechModel = AppState.savedSpeechModel(in: d)
+        speechModel = AppState.savedSpeechModel(in: d, fallbacks: &fallbacks)
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
-        voiceLocal = d.object(forKey: "voiceLocal").map { $0 as? Bool ?? true } ?? false
+        let savedLocal = d.object(forKey: "voiceLocal")
+        voiceLocal = savedLocal.map { $0 as? Bool ?? true } ?? false
+        if savedLocal != nil, !(savedLocal is Bool) { fallbacks.append(.init(name: "Voice stays on this Mac", now: "on")) }
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
-        voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        voiceEngine = AppState.saved("voiceEngine", in: d, absent: .system, unknown: .system,  // cloud is opt-in
+                                     as: .init(name: "Voice engine", now: "on this Mac"), fallbacks: &fallbacks)
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
-        pointerTolerance = AppState.saved("pointerTolerance", in: d, absent: .standard, unknown: .sensitive)
+        pointerTolerance = AppState.saved("pointerTolerance", in: d, absent: .standard, unknown: .sensitive,
+                                          as: .init(name: "Pointer tolerance", now: PointerTolerance.sensitive.title), fallbacks: &fallbacks)
         tasks = history.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
@@ -461,6 +475,15 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        // The saved values stay until the person picks others, so what was
+        // dismissed is remembered: not said again at every launch.
+        unknownSettings = fallbacks.map(\.name)
+        let told = d.stringArray(forKey: "unknownSettingsTold") ?? []
+        settingsNotice = SettingFallback.notice(fallbacks.filter { !told.contains($0.name) })
+        if !told.isEmpty { d.set(told.filter { unknownSettings.contains($0) }, forKey: "unknownSettingsTold") }
+        if !unknownSettings.isEmpty {
+            NSLog("SkyNet: saved settings not understood, careful choice used: %@", unknownSettings.joined(separator: ", "))
+        }
         tellAboutFiles()
     }
 
@@ -1114,18 +1137,28 @@ final class AppState: ObservableObject {
         return contents
     }
 
-    /// Trouble with the history or memory file: each said once, in the
-    /// popover's own card for it. (The log has it too.)
+    /// Shows what there is to say about the saved data now, in its own card.
+    /// (The log has it too.)
     func tellAboutFiles() {
-        let shown = fileNotice ?? ""
-        let new = [history.takeNotice(), memory.takeNotice()].compactMap { $0 }.filter { !shown.contains($0) }
-        if !new.isEmpty { fileNotice = ((shown.isEmpty ? [] : [shown]) + new).joined(separator: "\n") }
+        let all = [settingsNotice, history.notice, memory.notice].compactMap { $0 }
+        let text = all.isEmpty ? nil : all.joined(separator: "\n")
+        if text != savedDataNotice { savedDataNotice = text }
     }
 
-    /// The last chance for what could not be saved in this run.
+    /// "Dismiss" on that card: none of it is said again.
+    func dismissSavedDataNotice() {
+        if settingsNotice != nil { defaults.set(unknownSettings, forKey: "unknownSettingsTold") }
+        settingsNotice = nil
+        _ = history.takeNotice()
+        _ = memory.takeNotice()
+        tellAboutFiles()
+    }
+
+    /// The last chance for what could not be saved in this run. A file with
+    /// nothing to add to is not touched: no one would see what came of it.
     func saveBeforeQuit() {
         if history.unsaved { saveHistory() }
-        _ = memory.load()
+        if memory.unsaved { _ = memory.load() }
     }
 
     // MARK: - Task bookkeeping
@@ -1241,9 +1274,12 @@ final class HistoryStore {
     func save(_ tasks: [TaskRecord], session: String?) -> [TaskRecord]? {
         guard on else { return nil }
         var merged: [TaskRecord]?
-        unsaved = true
+        unsaved = !tasks.isEmpty
         do {
             if let older = try read() { merged = TaskBook.merged(tasks, older: older, session: session) }
+            // Never an empty file: one that is away for a moment would be
+            // replaced by the next save when it is back.
+            guard !(merged ?? tasks).isEmpty else { return merged }
             try file.write {
                 let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
                 try FileManager.default.createDirectory(at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1256,6 +1292,7 @@ final class HistoryStore {
 
     /// What the person should be told about the file, once.
     func takeNotice() -> String? { file.takeNotice() }
+    var notice: String? { file.notice }
 }
 
 /// Permission checks; none of these prompt.

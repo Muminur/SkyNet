@@ -67,9 +67,9 @@ struct PopoverView: View {
 
     private var activity: some View {
         VStack(spacing: 0) {
-            if let note = state.fileNotice {
+            if let note = state.savedDataNotice {
                 Divider().overlay(P.hairline)
-                fileCard(note).padding(14)
+                savedDataCard(note).padding(14)
             }
             if let a = state.answer {
                 Divider().overlay(P.hairline)
@@ -261,11 +261,11 @@ struct PopoverView: View {
         }
     }
 
-    /// What happened to the history or memory file, until dismissed.
-    func fileCard(_ text: String) -> some View {
+    /// What happened to the history, the memory or the saved settings.
+    func savedDataCard(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(text: "Saved files",
-                          trailing: AnyView(Button("Dismiss") { state.fileNotice = nil }.buttonStyle(LinkButton())))
+            SectionHeader(text: "Saved data",
+                          trailing: AnyView(Button("Dismiss") { state.dismissSavedDataNotice() }.buttonStyle(LinkButton())))
             Text(text).font(T.body).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

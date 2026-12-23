@@ -44,10 +44,12 @@ import Testing
         var careful = CompanionSettings()
         careful.memoryEnabled = false
         #expect(CompanionSettings.load(from: d) == careful)
+        #expect(CompanionSettings.fallbacks(in: d).map(\.name) == ["Shortcuts and microphone", "Memory"])
         d.set("not data", forKey: CompanionSettings.defaultsKey)
         #expect(CompanionSettings.load(from: d) == careful)
         d.set(Data(#"{"memoryEnabled":"off"}"#.utf8), forKey: CompanionSettings.defaultsKey)
         #expect(!CompanionSettings.load(from: d).memoryEnabled)
+        #expect(CompanionSettings.fallbacks(in: d).map(\.name) == ["Memory"])
         // Moving the talk shortcut at launch saves the settings: memory stays off there too.
         d.set(Data("not json".utf8), forKey: CompanionSettings.defaultsKey)
         #expect(CompanionSettings.load(from: d, symbolicHotKeys: nil, keyboardSources: 5).moved)
@@ -59,10 +61,12 @@ import Testing
         #expect(s.talk == .defaultTalk)
         #expect(s.stop == nil)
         #expect(!s.memoryEnabled)
+        #expect(CompanionSettings.fallbacks(in: d).isEmpty)  // off was chosen
         // A missing field keeps its default.
         d.set(Data(#"{"microphoneUID":"USB-1"}"#.utf8), forKey: CompanionSettings.defaultsKey)
         let m = CompanionSettings.load(from: d)
         #expect(m.microphoneUID == "USB-1" && m.talk == .defaultTalk && m.memoryEnabled)
+        #expect(CompanionSettings.fallbacks(in: d).isEmpty && CompanionSettings.fallbacks(in: freshDefaults()).isEmpty)
     }
 
     // MARK: Shortcut conflicts

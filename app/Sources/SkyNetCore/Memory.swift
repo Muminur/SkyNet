@@ -35,7 +35,7 @@ public final class MemoryStore {
     private let file: UserFile
     public private(set) var contents = Contents()
     /// Something recorded is not in the file yet.
-    private var unsaved = false
+    public private(set) var unsaved = false
 
     public static var defaultDirectory: URL {
         (TestRun.folder ?? FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(".skynet")
@@ -84,6 +84,7 @@ public final class MemoryStore {
 
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? { file.takeNotice() }
+    public var notice: String? { file.notice }
 
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }

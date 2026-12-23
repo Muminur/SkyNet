@@ -135,20 +135,81 @@ import Testing
         defer { try? fm.removeItem(at: dir) }
         let files = try unreadable(in: dir)
         let state = app(dir)
-        #expect(state.fileNotice?.contains("history.json") == true && state.fileNotice?.contains("memory.json") == true)
+        #expect(state.savedDataNotice?.contains("history.json") == true && state.savedDataNotice?.contains("memory.json") == true)
         #expect(state.history.unread && state.history.trouble != nil)
         state.showAnswer("The total is 120 EUR.")
         state.showProblem("The network connection was lost.")
-        #expect(state.fileNotice?.contains("left as it is") == true)
+        #expect(state.savedDataNotice?.contains("left as it is") == true)
 
         // Readable now, and damaged: that is said when it is found.
-        state.fileNotice = nil
+        state.dismissSavedDataNotice()
         try chmod(0o600, files.history)
         try Data("{nope".utf8).write(to: files.history)
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
-        #expect(state.fileNotice?.contains("was kept as history.json.unreadable-") == true)
+        #expect(state.savedDataNotice?.contains("was kept as history.json.unreadable-") == true)
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "later"))
+        #expect(state.savedDataNotice?.contains("was kept as") == true)  // a save that works does not take it away
         #expect(try copies(dir).count == 1)
-        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new"])
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["later", "new"])
+    }
+
+    /// Unreadable, then away for a moment (a sync or restore tool): opening
+    /// History or Settings, and quitting, put no empty file in its place.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func noEmptyFileIsWrittenWhileTheRealOneIsAway() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        state.historyOpened()  // a failed try, with nothing to save
+        #expect(!state.history.unsaved && !state.memory.unsaved)
+        for url in [files.history, files.memory] { try fm.moveItem(at: url, to: url.appendingPathExtension("away")) }
+        state.saveBeforeQuit()
+        state.historyOpened()
+        #expect(state.rememberedNow().isEmpty)
+        for url in [files.history, files.memory] {
+            #expect(!fm.fileExists(atPath: url.path))
+            try fm.moveItem(at: url.appendingPathExtension("away"), to: url)
+            try chmod(0o600, url)
+        }
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new", "old"])
+        #expect(state.rememberedNow().tasks.map(\.text) == ["old"])
+    }
+
+    /// Quitting leaves a file alone that it has nothing to add to: a damaged
+    /// one is found, and said, at the next start.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func quittingWithNothingNewTouchesNoFile() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        for url in [files.history, files.memory] {
+            try chmod(0o600, url)
+            try Data("{nope".utf8).write(to: url)
+        }
+        state.saveBeforeQuit()
+        for url in [files.history, files.memory] { #expect(try Data(contentsOf: url) == Data("{nope".utf8)) }
+        #expect(app(dir).savedDataNotice?.components(separatedBy: "was kept as").count == 3)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root writes in every folder")) @MainActor
+    func aNoticeGoesAwayOnceSavingWorks() throws {
+        let dir = scratch()
+        defer {
+            try? chmod(0o700, dir)
+            try? fm.removeItem(at: dir)
+        }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try chmod(0o500, dir)
+        let state = app(dir)
+        #expect(state.savedDataNotice == nil)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "new"))
+        #expect(state.savedDataNotice?.contains("cannot save") == true)
+        try chmod(0o700, dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        #expect(state.savedDataNotice == nil)
     }
 
     @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
@@ -171,11 +232,11 @@ import Testing
         #expect(sent.count == 2)  // nothing new, nothing sent
 
         // The file cannot be deleted: the brain forgets, and the person learns which file is left.
-        state.fileNotice = nil
+        state.dismissSavedDataNotice()
         try chmod(0o500, folder)
         state.clearMemory()
         #expect(sent.count == 3 && sent.last == "")
-        #expect(state.fileNotice?.contains("could not delete") == true && state.fileNotice?.contains("memory.json") == true)
+        #expect(state.savedDataNotice?.contains("could not delete") == true && state.savedDataNotice?.contains("memory.json") == true)
         #expect(state.memory.leftOnDisk)
     }
 
@@ -203,12 +264,13 @@ import Testing
         _ = HistoryStore(url: url).save([task("old")], session: "old")
         try chmod(0, url)
         let state = app(dir)
-        #expect(state.fileNotice?.contains("history.json") == true)
+        #expect(state.savedDataNotice?.contains("history.json") == true)
         state.historyOpened()
         #expect(state.tasks.isEmpty && state.history.unread)
         try chmod(0o600, url)
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
         #expect(state.tasks.map(\.title) == ["new", "old"])
+        #expect(state.savedDataNotice == nil)  // read and saved: no longer true
         #expect(HistoryStore(url: url).load().map(\.title) == ["new", "old"])
     }
 }

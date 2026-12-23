@@ -190,6 +190,35 @@ import Testing
         #expect(MemoryStore.defaultDirectory != fm.homeDirectoryForCurrentUser.appendingPathComponent(".skynet"))
     }
 
+    @Test func anAppBundleIsNeverATestProcess() {
+        let runner = URL(fileURLWithPath: "/Library/Developer/CommandLineTools/usr/libexec/swift/pm")
+        #expect(TestRun.isTest(bundle: runner, process: "swiftpm-testing-helper", xctest: false))
+        #expect(TestRun.isTest(bundle: runner, process: "xctest", xctest: false))
+        #expect(TestRun.isTest(bundle: runner, process: "other", xctest: true))
+        #expect(!TestRun.isTest(bundle: runner, process: "SkyNetApp", xctest: false))
+        for path in ["/Applications/SkyNet.app", "/tmp/a.xctest/SkyNet.app"] {
+            #expect(!TestRun.isTest(bundle: URL(fileURLWithPath: path), process: "xctest", xctest: true))
+        }
+    }
+
+    /// The file is unreadable, then away for a moment, then back.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func noEmptyMemoryIsWrittenWhileTheFileIsAway() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = try write(tasks: ["old"], in: dir), away = dir.appendingPathComponent("away")
+        try chmod(0, url)
+        let m = MemoryStore(directory: dir)
+        #expect(!m.unsaved)
+        try fm.moveItem(at: url, to: away)
+        #expect(m.load().isEmpty)
+        #expect(!fm.fileExists(atPath: url.path))
+        try fm.moveItem(at: away, to: url)
+        try chmod(0o600, url)
+        m.record(task: "new")
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "old"])
+    }
+
     // MARK: The file itself
 
     @Test(.enabled(if: geteuid() != 0, "root renames in every folder"))

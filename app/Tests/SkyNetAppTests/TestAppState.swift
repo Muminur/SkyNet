@@ -27,6 +27,7 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch()) -> AppSta
     let fresh = testAppState(store: store)
     #expect(fresh.mode == .background && fresh.captureMode == .screen && fresh.pointerTolerance == .standard)
     #expect(!fresh.voiceLocal && fresh.speechModel.isEmpty && fresh.companion.memoryEnabled)
+    #expect(fresh.savedDataNotice == nil)
 
     for key in ["mode", "captureMode", "pointerTolerance", "speechModel", "voiceLocal", "voiceOn", "voiceEngine", "confirmRisky"] {
         store.set("from-a-newer-build", forKey: key)
@@ -37,6 +38,19 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch()) -> AppSta
     #expect(s.voiceLocal && s.speechModel == LocalSpeechModel.defaultID)
     #expect(!s.voiceOn && s.voiceEngine == .system && s.confirmRisky)
     #expect(!s.companion.memoryEnabled)
+    // Said once, with what is used now and never the saved value.
+    #expect(s.savedDataNotice == "SkyNet could not understand these saved settings, so it plays safe: "
+        + "Shortcuts and microphone (now the defaults), Memory (now off), Mode (now Dry run), "
+        + "Screen sharing (now Private mode: one app), Speech model (now Parakeet v3), Voice stays on this Mac (now on), "
+        + "Voice engine (now on this Mac), Pointer tolerance (now Sensitive). Choose again to change them.")
+    s.dismissSavedDataNotice()
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "a task"))
+    #expect(s.savedDataNotice == nil)
+    #expect(testAppState(store: store).savedDataNotice == nil)  // nor at the next launch
+    store.set("guide", forKey: "mode")
+    #expect(testAppState(store: store).savedDataNotice == nil)
+    store.set("from-a-newer-build", forKey: "mode")  // it was fine in between: said again, alone
+    #expect(testAppState(store: store).savedDataNotice?.contains("safe: Mode (now Dry run). Choose") == true)
 
     store.set("", forKey: "speechModel")  // the cloud, picked by the user
     store.set(false, forKey: "voiceLocal")
