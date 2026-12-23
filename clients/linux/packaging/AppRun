@@ -5,6 +5,7 @@
 #                                      none is running, then the client
 #   SkyNet.AppImage brain [flags]    run only the brain (loopback)
 #   SkyNet.AppImage client [flags]   run only the client
+#   SkyNet.AppImage --version        the version, then exit
 #
 # Client flags: skynet-linux --help. Dry-run is the default mode; full
 # screen is the default capture, --private NAME binds one app instead.
@@ -25,6 +26,7 @@ listening() {
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; exec "$CLIENT" "$@" ;;
+  --version) exec "$PY" -I -m skynet.cli --version ;;
 esac
 
 if listening; then

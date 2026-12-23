@@ -6,8 +6,8 @@
 #
 # Linux x86_64 only. Needs: cargo (pinned toolchain), libpipewire-0.3-dev and
 # clang (unless --no-pipewire), curl, sha256sum, tar, file. Every download is
-# pinned and checked against its SHA-256 before use; the brain's Python
-# dependencies are the exact pins in pyproject.toml, wheels only.
+# pinned and checked against its SHA-256 before use, the brain's Python
+# dependencies too (scripts/brain-lock-linux.txt, wheels only).
 #
 # Output: .scratch/appimage/SkyNet-x86_64.AppImage
 set -euo pipefail
@@ -68,9 +68,28 @@ install -m 0644 "$ROOT/assets/brand/skynet-mark.svg" "$APPDIR/skynet.svg"
 echo "3/6 standalone CPython"
 tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
 
-echo "4/6 brain and its pinned dependencies (wheels only)"
-"$APPDIR/python/bin/python3" -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile \
-  --only-binary ':all:' --no-binary skynet "$ROOT"
+echo "4/6 brain and its hash-locked dependencies (wheels only)"
+PY="$APPDIR/python/bin/python3"
+LOCK="$ROOT/scripts/brain-lock-linux.txt"
+PIPWORK="$OUT/pip"
+rm -rf "$PIPWORK"
+mkdir -p "$PIPWORK/project"
+"$PY" -I "$ROOT/scripts/dmg_brain.py" check-lock --target linux
+# No pip configuration of this machine: --isolated drops PIP_* and the user's
+# file, PIP_CONFIG_FILE the system's.
+export PIP_CONFIG_FILE=/dev/null
+PIP_INSTALL=("$PY" -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --no-compile --no-deps)
+"${PIP_INSTALL[@]}" --require-hashes --only-binary ':all:' --index-url https://pypi.org/simple \
+  --report "$PIPWORK/report.json" -r "$LOCK"
+"$PY" -I "$ROOT/scripts/dmg_brain.py" check-report --target linux --report "$PIPWORK/report.json"
+# The brain itself: offline, with the setuptools the lock just installed, from
+# a clean copy (setuptools writes build/ next to pyproject.toml).
+cp -R "$ROOT/src" "$ROOT/pyproject.toml" "$ROOT/README.md" "$ROOT/LICENSE" "$PIPWORK/project/"
+rm -rf "$PIPWORK"/project/src/*.egg-info
+"${PIP_INSTALL[@]}" --no-index --no-build-isolation "$PIPWORK/project"
+"$PY" -I -m pip check
+# Only the build needed it.
+"$PY" -I -m pip --isolated uninstall --yes setuptools
 # No microphone package, no tests, no caches in the image.
 find "$APPDIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # pip records where a local project came from (direct_url.json holds the

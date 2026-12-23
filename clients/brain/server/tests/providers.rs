@@ -11,7 +11,7 @@ use common::{Reply, error, serve, sse};
 use serde_json::{Value, json};
 use skynet_brain::decider::{Decider, StructuredDecider, risk, step_done, structured_payload, target};
 use skynet_brain::provider::{
-    Anthropic, ChatCompletions, Gemini, Image, Message, OpenAIResponses, Provider, Request, anthropic_payload,
+    Anthropic, ChatCompletions, Gemini, Image, Message, OpenAIResponses, Provider, Request, Served, anthropic_payload,
     chat_payload, default_thinking, gemini_payload, model_space, responses_inputs,
 };
 
@@ -383,4 +383,149 @@ fn models_that_think_first_are_asked_to_be_quick() {
     let sent: Vec<Value> = m.requests.lock().unwrap().iter().map(|r| r.json()["reasoning"].clone()).collect();
     assert_eq!(sent, [json!({"effort": "low"}), json!({"effort": "low"}), Value::Null, Value::Null]);
     assert!(skynet_brain::Config::default().max_tokens >= 4000, "room to think and still answer");
+}
+
+/// The request body `spec` really sends, as text, with `openrouter_providers`
+/// set to `order`.
+fn sent_body(spec: &str, order: &[&str]) -> String {
+    let m = serve(vec![sse(&[json!({"choices": [{"delta": {"content": "done\n"}}]})], true)]);
+    let (vendor, _) = spec.split_once(':').unwrap();
+    let cfg = skynet_brain::Config {
+        base_urls: [(vendor.to_string(), format!("{}/v1", m.base))].into_iter().collect(),
+        // Cargo sets this for every test run; the mock server ignores the key.
+        key_envs: [(vendor.to_string(), vec!["CARGO_PKG_NAME".to_string()])].into_iter().collect(),
+        openrouter_providers: order.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    let mut p = skynet_brain::provider::get_provider(spec, &cfg).unwrap();
+    assert_eq!(run(&mut *p).unwrap(), "done\n");
+    let r = m.requests.lock().unwrap();
+    assert_eq!(r.len(), 1);
+    r[0].body.clone()
+}
+
+/// What each OpenAI-compatible provider is sent when nothing is configured,
+/// byte for byte: `extra` is what sorts between `model` and `stream`.
+fn default_body(model: &str, limit: &str, extra: &str, tail: &str) -> String {
+    format!(
+        "{{\"{limit}\":600,\"messages\":[{{\"content\":\"SYS\",\"role\":\"system\"}},{{\"content\":[{{\"image_url\":\
+         {{\"url\":\"data:image/jpeg;base64,{}\"}},\"type\":\"image_url\"}},{{\"text\":\"do it\",\"type\":\"text\"}}],\
+         \"role\":\"user\"}}],\"model\":\"{model}\",{extra}\"stream\":true,{tail}}}",
+        image().b64()
+    )
+}
+
+const OPENROUTER_EXTRA: &str = "\"reasoning\":{\"enabled\":false},";
+const OPENROUTER_TAIL: &str = "\"stream_options\":{\"include_usage\":true},\"temperature\":0.2,\"usage\":{\"include\":true}";
+
+#[test]
+fn with_no_provider_order_the_openrouter_body_is_unchanged() {
+    assert_eq!(
+        sent_body("openrouter:google/gemini-3.1-flash-lite", &[]),
+        default_body("google/gemini-3.1-flash-lite", "max_tokens", OPENROUTER_EXTRA, OPENROUTER_TAIL)
+    );
+}
+
+#[test]
+fn a_provider_order_is_sent_to_openrouter_in_order_and_nothing_else_changes() {
+    let with = |list: &str| format!("\"provider\":{{\"order\":[{list}]}},{OPENROUTER_EXTRA}");
+    let spec = "openrouter:google/gemini-3.1-flash-lite";
+    for (order, list) in [
+        (["google-ai-studio", "google-vertex/global"], "\"google-ai-studio\",\"google-vertex/global\""),
+        (["google-vertex/global", "google-ai-studio"], "\"google-vertex/global\",\"google-ai-studio\""),
+    ] {
+        assert_eq!(
+            sent_body(spec, &order),
+            default_body("google/gemini-3.1-flash-lite", "max_tokens", &with(list), OPENROUTER_TAIL)
+        );
+    }
+}
+
+#[test]
+fn a_provider_order_is_never_sent_to_another_service() {
+    let order = ["google-ai-studio", "google-vertex/global"];
+    let plain = "\"stream_options\":{\"include_usage\":true},\"temperature\":0.2";
+    assert_eq!(sent_body("groq:m1", &order), default_body("m1", "max_completion_tokens", "", "\"temperature\":0.2"));
+    assert_eq!(
+        sent_body("ollama:m1", &order),
+        default_body("m1", "max_tokens", "", plain).replace("\"stream\":true", "\"reasoning_effort\":\"none\",\"stream\":true")
+            .replace("\"temperature\":0.2", "\"temperature\":0.2,\"think\":false")
+    );
+    for spec in ["lmstudio:m1", "vllm:m1", "openai-compatible:m1", "vercel:m1"] {
+        assert_eq!(sent_body(spec, &order), default_body("m1", "max_tokens", "", plain), "{spec}");
+    }
+    let deepseek = format!("{plain},\"thinking\":{{\"type\":\"disabled\"}}");
+    assert_eq!(sent_body("deepseek:m1", &order), default_body("m1", "max_tokens", "", &deepseek));
+    // OpenAI's own adapter does not share the builder: the same body with and without the setting.
+    let openai = |order: &[&str]| {
+        let m = serve(vec![sse(&[json!({"type": "response.completed"})], false)]);
+        let cfg = skynet_brain::Config {
+            base_urls: [("openai".to_string(), format!("{}/v1", m.base))].into_iter().collect(),
+            key_envs: [("openai".to_string(), vec!["CARGO_PKG_NAME".to_string()])].into_iter().collect(),
+            openrouter_providers: order.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        run(&mut *skynet_brain::provider::get_provider("openai:m1", &cfg).unwrap()).unwrap();
+        m.requests.lock().unwrap()[0].body.clone()
+    };
+    assert_eq!(openai(&order), openai(&[]));
+    assert!(!openai(&order).contains("google-ai-studio"));
+}
+
+/// What a stream says about who answered and how much it read and wrote, in
+/// the shape OpenRouter sends: `provider` on every event, the counts on the last.
+#[test]
+fn the_backend_and_token_counts_of_a_reply_are_kept() {
+    let text = |t: &str| json!({"provider": "Made Up Cloud", "choices": [{"index": 0, "delta": {"content": t}}], "usage": null});
+    let last = |provider: Value, usage: Value| json!({"provider": provider, "choices": [], "usage": usage});
+    let good = json!({"prompt_tokens": 2100, "completion_tokens": 31, "cost": 0.0004,
+                      "prompt_tokens_details": {"cached_tokens": 1900}, "completion_tokens_details": {"reasoning_tokens": 0}});
+    let m = serve(vec![
+        sse(&[text("wait 1\n"), text("done\n"), last(json!("Made Up Cloud"), good.clone())], true),
+        // Nothing of the last reply is left when the next one says nothing.
+        sse(&[json!({"choices": [{"delta": {"content": "wait 1\ndone\n"}}]})], true),
+        // Malformed: the text is the same and nothing is recorded.
+        sse(&[json!({"provider": 7, "choices": [{"delta": {"content": "wait 1\ndone\n"}}], "usage": "many"})], true),
+        sse(
+            &[
+                json!({"provider": "x".repeat(65), "choices": [{"delta": {"content": "wait 1\n"}}]}),
+                json!({"provider": "a\nb", "choices": [{"delta": {"content": "done\n"}}]}),
+                last(json!(" "), json!({"prompt_tokens": -5, "completion_tokens": 3})),
+                last(json!(null), json!({"prompt_tokens": 5})),
+            ],
+            true,
+        ),
+        // Counts with no (or a bad) cached count: that one alone stays unknown.
+        sse(
+            &[
+                json!({"choices": [{"delta": {"content": "wait 1\ndone\n"}}]}),
+                last(json!("Made Up Cloud"), json!({"prompt_tokens": 5, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": "2"}})),
+            ],
+            true,
+        ),
+    ]);
+    let base = format!("{}/v1", m.base);
+    let served = |by: Option<&str>, input, output, cached| Served {
+        by: by.map(str::to_string),
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+    };
+    let mut p = ChatCompletions::new("openrouter", "x/y", Some(KEY.into()), &base, false, "");
+    assert_eq!(p.served(), Served::default());
+    for want in [
+        served(Some("Made Up Cloud"), Some(2100), Some(31), Some(1900)),
+        Served::default(),
+        Served::default(),
+        Served::default(),
+        served(Some("Made Up Cloud"), Some(5), Some(0), None),
+    ] {
+        assert_eq!(run(&mut p).unwrap(), "wait 1\ndone\n");
+        assert_eq!(p.served(), want);
+    }
+    // Another server's own `provider` field means nothing here; its counts do.
+    let m = serve(vec![sse(&[text("done\n"), last(json!("Made Up Cloud"), good)], true)]);
+    let mut local = ChatCompletions::new("vllm", "m1", None, &format!("{}/v1", m.base), false, "");
+    assert_eq!(run(&mut local).unwrap(), "done\n");
+    assert_eq!(local.served(), served(None, Some(2100), Some(31), Some(1900)));
 }
