@@ -506,7 +506,8 @@ mod tests {
     #[test]
     fn a_hanging_cli_times_out_without_holding_up_the_others() {
         let mut f = Fake::default().with("codex", None).with("claude", None).with("agy", Some((0, "")));
-        f.delay.insert("agy", Duration::from_millis(20));
+        // Long enough for the others to start meanwhile on a busy machine.
+        f.delay.insert("agy", Duration::from_millis(500));
         let f = Arc::new(f);
         // A wide timeout: a busy machine must not time out the answering one.
         let found = detect(f.clone(), Duration::from_millis(1500), Duration::from_millis(2000));

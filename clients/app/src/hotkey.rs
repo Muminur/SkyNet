@@ -315,7 +315,8 @@ mod tests {
         };
         key(true, 0.0);
         assert!(listening.recv_timeout(Duration::from_secs(5)).is_ok(), "nobody took the keys going down");
-        std::thread::sleep(MIN_HOLD);
+        // Well past a tap, whenever the listening thread got to start its clock.
+        std::thread::sleep(MIN_HOLD + Duration::from_millis(500));
         let t0 = Instant::now();
         key(false, 1.0);
         assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Audio(_))), "what was heard comes first");

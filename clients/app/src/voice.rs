@@ -480,6 +480,10 @@ mod tests {
         assert_eq!(g.end(MIN_HOLD), Some(vec![vec![1, 0]]), "long enough, no chunk since: the rest goes out");
     }
 
+    /// A hold well past a tap: on a busy PC the listening thread, which has the
+    /// clock, may start much later than the test asks it to.
+    const HOLD: Duration = Duration::from_millis(750);
+
     fn drain(rx: &Receiver<Cmd>) -> Vec<String> {
         let mut seen = vec![];
         while let Ok(c) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -498,7 +502,7 @@ mod tests {
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         mic.send(vec![2, 0]).unwrap();
         std::thread::sleep(50 * MS);
         mic.send(vec![3, 0]).unwrap();
@@ -544,7 +548,7 @@ mod tests {
             let _ = closed.recv();
             let _ = mic.send(vec![2, 0]); // heard since the last chunk
         });
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         let t0 = Instant::now();
         let keys_up = std::thread::spawn(move || l.finish());
         let mut seen = vec![];
@@ -565,7 +569,7 @@ mod tests {
         let (out, cmds) = channel();
         let l = Listening::start(FakeMic { chunks, close, slow: Duration::ZERO }, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         let t0 = Instant::now();
         assert!(l.finish());
         assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
@@ -587,7 +591,7 @@ mod tests {
         let (mic, chunks) = channel();
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         l.cancel();
         let _ = mic.send(vec![1, 0]);
         assert!(!drain(&cmds).contains(&"end".to_string()), "Stop is not a request");
@@ -599,7 +603,7 @@ mod tests {
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         drop(mic);
         std::thread::sleep(50 * MS);
         assert!(l.finish());
