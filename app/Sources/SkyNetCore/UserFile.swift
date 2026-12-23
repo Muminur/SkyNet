@@ -51,7 +51,11 @@ public final class UserFile {
     public private(set) var known = false
     /// It is there (or was, a moment ago), and what it holds could not be read so far.
     public private(set) var unread = false
+    /// When a try first found it missing after it was unread, until it is seen again.
     private var missingSince: TimeInterval?
+    /// `remove` was asked for while the file was away: what comes back in
+    /// this run is not wanted either.
+    public private(set) var forgotten = false
     private let now: () -> TimeInterval
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
@@ -81,6 +85,7 @@ public final class UserFile {
         let data: Data
         do {
             data = try Data(contentsOf: url)
+            missingSince = nil
         } catch {
             guard Self.isThere(url) else {
                 if unread {
@@ -136,24 +141,46 @@ public final class UserFile {
             throw error
         }
         known = true
+        missingSince = nil
         logged = []
         over(.read, .save)
+        for u in leftovers { try? FileManager.default.removeItem(at: u) }  // from a run that ended while it wrote
     }
 
     /// Moves the finished `half` to the file's place. A file that was not read
     /// is never replaced, also when it appeared after `read` found none.
     public func put(_ half: URL) throws {
-        if known, FileManager.default.fileExists(atPath: url.path) {
+        if !known {
+            try Self.moveNew(half, to: url)
+        } else if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: half)
         } else {
-            try FileManager.default.moveItem(at: half, to: url)  // fails when there is one
+            try FileManager.default.moveItem(at: half, to: url)
+        }
+    }
+
+    /// Renames in one step that fails when `to` is there. `moveItem` looks
+    /// first and then renames, which replaces a file that appears in between;
+    /// it is used only on a volume that cannot do the one step.
+    static func moveNew(_ from: URL, to: URL) throws {
+        let failed = from.path.withCString { f -> Int32 in
+            to.path.withCString { t -> Int32 in renamex_np(f, t, UInt32(RENAME_EXCL)) == 0 ? 0 : errno }
+        }
+        switch failed {
+        case 0: return
+        case EEXIST: throw UserFileError.notRead
+        case ENOTSUP: try FileManager.default.moveItem(at: from, to: to)
+        default: throw NSError(domain: NSPOSIXErrorDomain, code: Int(failed))
         }
     }
 
     /// The person asked to forget it: the file goes, and its renamed copies.
+    /// One that is away for a moment is `forgotten`, and the notice says so.
     public func remove() throws {
+        let away = (unread || missingSince != nil) && !Self.isThere(url)
+        if away { forgotten = true }
         known = true  // what it held is not wanted back, even when it cannot be removed now
-        (unread, trouble) = (false, nil)
+        (unread, trouble, missingSince) = (false, nil, nil)
         over(.read, .save, .delete)
         let folder = url.deletingLastPathComponent()
         var all = [url] + leftovers
@@ -167,6 +194,12 @@ public final class UserFile {
             try? FileManager.default.removeItem(at: u)
             if Self.isThere(u) { left.append(u) }
         }
+        if away {
+            logged = []
+            _ = tell(.delete, "\(shownPath) is missing, so it was not deleted",
+                     notice: "SkyNet cannot find \(shownPath) right now, so there was nothing to delete. SkyNet removes it if it "
+                         + "comes back before you quit. If it comes back later, delete it by hand.")
+        }
         guard !left.isEmpty else {
             over(.setAside)  // the copies it names are gone too
             return
@@ -177,8 +210,16 @@ public final class UserFile {
         throw UserFileError.notRemoved
     }
 
-    /// There is something for `remove` to delete.
-    public var leftOnDisk: Bool { ([url] + leftovers).contains(where: Self.isThere) || (try? copies())?.isEmpty == false }
+    /// Deletes a `forgotten` file that came back. Only while this run has
+    /// nothing in the file itself; else a save replaces what came back.
+    public func removeForgotten() throws {
+        if forgotten, isOnDisk { try remove() }
+    }
+
+    private var isOnDisk: Bool { ([url] + leftovers).contains(where: Self.isThere) || (try? copies())?.isEmpty == false }
+
+    /// There is something for `remove` to delete, or may be again in a moment.
+    public var leftOnDisk: Bool { unread || isOnDisk }
 
     /// What the person should be told about the file now. That it cannot be
     /// read or saved goes away once that works; the rest stays until taken.
@@ -236,12 +277,11 @@ public final class UserFile {
     /// `history.json` becomes `history.json.unreadable-<ms since 1970>`.
     private func setAside(_ why: String) throws {
         let older = (try? copies()) ?? []
-        // After every copy there is, so the order holds. (moveItem never
-        // replaces a file.)
+        // After every copy there is, so the order holds.
         let stamp = max(UInt64(Date().timeIntervalSince1970 * 1000), older.last.map { $0.stamp + 1 } ?? 0)
         let copy = url.deletingLastPathComponent().appendingPathComponent(copyPrefix + String(stamp))
         do {
-            try FileManager.default.moveItem(at: url, to: copy)
+            try Self.moveNew(url, to: copy)
         } catch {
             unread = true
             trouble = tell(.read, "cannot understand \(shownPath) (\(why)), nor rename it: \(error.localizedDescription)",

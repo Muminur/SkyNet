@@ -408,7 +408,10 @@ Windows is the focus of this release, and the only system it has a download for.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
-  Settings deletes Memory's renamed copies too; delete History's by hand.
+  Settings deletes Memory's renamed copies too; delete History's by hand. A
+  Memory file that is away for a moment when you clear it is removed if it is
+  back when you open Settings or quit. If it comes back after that, delete it
+  by hand.
 - **Linux:** a Rust client preview, X11 and Wayland ([`clients/README.md`](clients/README.md)).
 
 Both connect to a brain over the same loopback protocol.

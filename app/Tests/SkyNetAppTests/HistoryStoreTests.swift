@@ -85,6 +85,8 @@ import Testing
     @Test func aTestProcessNeverGetsTheUsersHistory() throws {
         let folder = try #require(TestRun.folder)
         #expect(HistoryStore.userURL.path.hasPrefix(folder.path))
+        // `enabled` (off in screenshot modes) is for the user's history only.
+        #expect(HistoryStore().isUsers && !HistoryStore(url: scratch()).isUsers)
     }
 
     @Test(.enabled(if: geteuid() != 0, "root writes in every folder"))
@@ -258,6 +260,34 @@ import Testing
         try chmod(0o600, files.history)
         state.historyOpened()
         #expect(state.tasks.map(\.title) == ["old"] && state.savedDataNotice?.contains("history.json") != true)
+    }
+
+    @Test func aHalfWrittenHistoryIsDeletedByTheNextSave() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        _ = HistoryStore(url: url).save([task("a")], session: "old")
+        try Data("half".utf8).write(to: dir.appendingPathComponent(".history.json.tmp"))
+        let h = HistoryStore(url: url)
+        #expect(h.save(h.load(), session: "old") == nil)
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["history.json"])
+        #expect(HistoryStore(url: url).load() == [task("a")])
+    }
+
+    /// Cleared while the file was away, and nothing new recorded: quitting
+    /// deletes it when it is back.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func quittingDeletesAClearedMemoryThatCameBack() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        try move(files, away: true)
+        state.clearMemory()
+        #expect(state.savedDataNotice?.contains("comes back") == true)
+        try move(files, away: false)  // still unreadable
+        state.saveBeforeQuit()
+        #expect(!fm.fileExists(atPath: files.memory.path))
+        #expect(fm.fileExists(atPath: files.history.path))
     }
 
     /// Quitting leaves a file alone that it has nothing to add to: a damaged
