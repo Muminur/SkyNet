@@ -210,6 +210,8 @@ pub struct AxNode {
     pub placeholder: Option<String>,
     pub id: Option<String>,
     pub value: Option<String>,
+    /// A text field whose text was not read: it may hold some.
+    pub unread: bool,
     pub enabled: bool,
     /// Password or other protected text: never listed, nor anything under it.
     pub secure: bool,
@@ -268,6 +270,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             placeholder: n.placeholder.clone(),
             id: n.id.clone(),
             value: n.value.clone(),
+            unread: (n.unread && n.value.is_none()).then_some(true),
             enabled: (!n.enabled).then_some(false),
             x: n.rect[0],
             y: n.rect[1],

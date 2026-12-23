@@ -36,6 +36,9 @@ TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor",
 # client lists those elements first; the prompt marks them, so the model
 # targets what is on top instead of a control behind it with the same name.
 LAYERS = ("menu", "popover", "sheet", "dialog")
+# Where the text of a field would be, when the client did not read it
+# (`unread`): without a word it would look empty.
+UNREAD = " (text not read)"
 ACTIONABLE = {
     "AXButton",
     "AXCheckBox",
@@ -121,6 +124,8 @@ class ElementTable:
             value = el.get("value")
             if value and value != name:
                 line += " = " + quote(value[:PROMPT_VALUE_CHARS])
+            if el.get("unread"):
+                line += UNREAD
             if el.get("enabled") is False:
                 line += " (disabled)"
             if el.get("layer"):
@@ -133,11 +138,13 @@ class ElementTable:
         parts = []
         for el in list(self.elements.values())[:limit]:
             name, value = element_name(el), el.get("value")
-            if not (name or value):
+            if not (name or value or el.get("unread")):
                 continue
             s = f"{element_role(el)} {quote(name[:40])}" if name else element_role(el)
             if value and value != name:
                 s += f" = {quote(value[:PROMPT_VALUE_CHARS])}"
+            if el.get("unread"):
+                s += UNREAD
             parts.append(s)
         return "; ".join(parts)
 
@@ -174,6 +181,8 @@ def parse_table(data: dict) -> ElementTable:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v
+        if e.get("unread") is True and "value" not in el:
+            el["unread"] = True
         if e.get("enabled") is False:
             el["enabled"] = False
         if e.get("layer") in LAYERS:

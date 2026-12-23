@@ -19,21 +19,23 @@
 //! the session, Stop and Esc twice with it, for as long as it hangs.
 
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, TargetBinding};
 use skynet_client_core::protocol::AxElement;
+#[cfg(test)]
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::core::BSTR;
@@ -41,7 +43,7 @@ use windows::core::BSTR;
 use super::input::nothing_found;
 use super::probe;
 use crate::bounded::{Claim, bounded};
-use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
+use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -65,6 +67,14 @@ const MAX_DEPTH: usize = 40;
 /// be in progress before it: all three stay inside the brain's 30 s wait.
 const TREE_DEADLINE: Duration = Duration::from_secs(8);
 const ACT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// No field is searched for a password field once a read has taken this long.
+/// A search walks about what the request for the tree just did at most, so one
+/// that starts in the first half of the time ends in it.
+const SEARCH_UNTIL: Duration = Duration::from_secs(TREE_DEADLINE.as_secs() / 2);
+/// And from here on no field is asked for its value: until then one with
+/// nothing inside still is, which takes a few calls.
+const STEP_UNTIL: Duration = Duration::from_secs(TREE_DEADLINE.as_secs() * 3 / 4);
 
 /// Reads and actions that may run at once, those past their deadline
 /// included (they end when the app answers): past it, the next fail at once.
@@ -161,12 +171,32 @@ struct Reader {
     password: IUIAutomationCondition,
     /// A search with it sees every element, also those the control view leaves out.
     raw: IUIAutomationCacheRequest,
+    /// Steps through every element, as `raw` searches them.
+    any: IUIAutomationTreeWalker,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    limits: SearchLimits,
+    /// The time now; a test sets its own.
+    now: Box<dyn Fn() -> Instant + Send>,
+    /// When the read in progress began, and [`uia::look`]'s `left` for it.
+    began: Instant,
+    left: usize,
+    /// Handles of the fields searched for a password field inside.
+    #[cfg(test)]
+    searches: Vec<usize>,
+    /// Every element searched, also those beside the list of a combo box.
+    #[cfg(test)]
+    searched: std::cell::RefCell<Vec<IUIAutomationElement>>,
     /// Runs once, between the cached request and the first value read.
     #[cfg(test)]
     after_request: Option<Box<dyn FnOnce()>>,
+    /// Runs once, right after the field with this automation id was searched.
+    #[cfg(test)]
+    after_search: Option<AfterSearch>,
+    /// The calls that fail, whatever the app answers.
+    #[cfg(test)]
+    failing: Option<Failing>,
     /// Runs once, in `type #N`, once the field's other properties were asked.
     #[cfg(test)]
     before_value: Option<Box<dyn FnOnce()>>,
@@ -187,7 +217,104 @@ fn value_of(e: &IUIAutomationElement) -> Option<String> {
     BSTR::try_from(&v).ok().map(|v| v.to_string())
 }
 
+/// The element's own IsPassword, asked of the app now; None when it cannot be.
+fn own_password(e: &IUIAutomationElement) -> Option<bool> {
+    // SAFETY: a property read on an element of this reader's client.
+    uia::live_answer(unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()))
+}
+
+#[cfg(test)]
+type AfterSearch = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failing {
+    Searches,
+    Steps,
+    /// Only those to a further child, not the one to the first.
+    NextSteps,
+    ControlTypes,
+    CachedReads,
+}
+
+/// What a search, or a step to another element, came to: the element, None
+/// when there is none (the bindings make an error of that), or the failure.
+fn found<T>(asked: windows::core::Result<T>) -> windows::core::Result<Option<T>> {
+    match asked {
+        Ok(one) => Ok(Some(one)),
+        Err(none) if nothing_found(&none) => Ok(None),
+        Err(failed) => Err(failed),
+    }
+}
+
+fn is_list(control_type: i32) -> bool {
+    matches!(control_type, control::LIST | control::LIST_ITEM)
+}
+
 impl Reader {
+    /// The elements right under `e` in the cached tree, no more than `most`; None
+    /// when they cannot be read. No call to the app.
+    fn cached_children(&self, e: &IUIAutomationElement, most: usize) -> Option<Vec<IUIAutomationElement>> {
+        // SAFETY: cached reads on an element of this reader's client.
+        unsafe {
+            let children = e.GetCachedChildren();
+            #[cfg(test)]
+            let children = self.or_fail(Failing::CachedReads, children);
+            let Some(children) = found(children).ok()? else {
+                return Some(Vec::new());
+            };
+            let count = children.Length().ok()?;
+            (0..count).take(most).map(|i| children.GetElement(i).ok()).collect()
+        }
+    }
+
+    /// Whether the cached tree shows a password field under `e`; yes when it
+    /// cannot be read. No call to the app.
+    fn cached_password_inside(&self, e: &IUIAutomationElement) -> bool {
+        let Some(children) = self.cached_children(e, usize::MAX) else {
+            return true;
+        };
+        // SAFETY: a cached read on an element of this reader's client.
+        children
+            .iter()
+            .any(|c| unsafe { c.CachedIsPassword() }.map_or(true, |b| b.as_bool()) || self.cached_password_inside(c))
+    }
+
+    /// [`Reader::count_inside`] without what is inside the lists right under `e`.
+    fn count_around_lists(&self, e: &IUIAutomationElement, most: usize) -> usize {
+        let Some(children) = self.cached_children(e, most + 1) else {
+            return most + 1;
+        };
+        let mut count = 0;
+        for child in &children {
+            count += 1;
+            if count > most {
+                break;
+            }
+            // SAFETY: a cached read on an element of this reader's client.
+            if !is_list(unsafe { child.CachedControlType() }.map_or(0, |t| t.0)) {
+                count += self.count_inside(child, most - count);
+            }
+        }
+        count
+    }
+
+    /// How many elements the cached tree holds under `e`, counted to one past
+    /// `most`; past it too when that cannot be read. No call to the app.
+    fn count_inside(&self, e: &IUIAutomationElement, most: usize) -> usize {
+        let Some(children) = self.cached_children(e, most + 1) else {
+            return most + 1;
+        };
+        let mut count = 0;
+        for child in &children {
+            if count > most {
+                break;
+            }
+            count += 1 + self.count_inside(child, most - count);
+        }
+        count
+    }
+
     /// Whether the field is a password field, or holds one, asked of the app
     /// now and not taken from the tree read before (a field can turn into a
     /// password field since); None when it cannot be asked. For
@@ -195,17 +322,80 @@ impl Reader {
     ///
     /// What is inside counts because a field can answer with the text of one
     /// in it: an editable combo box gives the text of its edit, masked or
-    /// not, and is no password field itself.
+    /// not, and is no password field itself. The search walks everything
+    /// inside: a read of the whole tree bounds it ([`uia::look`]).
     fn live_password(&self, e: &IUIAutomationElement) -> Option<bool> {
-        // SAFETY: one search (IsPassword only, it stops at the first) and one
-        // property read on an element of this reader's client.
-        uia::live_answer(unsafe {
-            match e.FindFirstBuildCache(TreeScope_Descendants, &self.password, &self.raw) {
-                Ok(_) => Ok(true),
-                Err(none) if nothing_found(&none) => e.CurrentIsPassword().map(|b| b.as_bool()),
-                Err(failed) => Err(failed),
+        #[cfg(test)]
+        self.searched.borrow_mut().push(e.clone());
+        // SAFETY: a search (IsPassword only, it stops at the first) on an
+        // element of this reader's client.
+        let search = unsafe { e.FindFirstBuildCache(TreeScope_Descendants, &self.password, &self.raw) };
+        #[cfg(test)]
+        let search = self.or_fail(Failing::Searches, search);
+        uia::field_answer(found(search), || own_password(e))
+    }
+
+    #[cfg(test)]
+    fn or_fail<T>(&self, call: Failing, asked: windows::core::Result<T>) -> windows::core::Result<T> {
+        if self.failing == Some(call) {
+            Err(E_FAIL.into())
+        } else {
+            asked
+        }
+    }
+
+    /// The first element inside `e` now, also one the control view leaves out.
+    fn first_inside(&self, e: &IUIAutomationElement) -> windows::core::Result<Option<IUIAutomationElement>> {
+        // SAFETY: a step from an element of this reader's client.
+        let step = unsafe { self.any.GetFirstChildElement(e) };
+        #[cfg(test)]
+        let step = self.or_fail(Failing::Steps, step);
+        found(step)
+    }
+
+    /// The element after `e` under the same parent now.
+    fn next_to(&self, e: &IUIAutomationElement) -> windows::core::Result<Option<IUIAutomationElement>> {
+        // SAFETY: as above.
+        let step = unsafe { self.any.GetNextSiblingElement(e) };
+        #[cfg(test)]
+        let step = self.or_fail(Failing::NextSteps, self.or_fail(Failing::Steps, step));
+        found(step)
+    }
+
+    /// [`Reader::live_password`] for a combo box with a list too long to
+    /// search: everything the tree that was read shows inside is looked at,
+    /// and what is beside the list is searched now, but not the list, nor an
+    /// entry of it. With too much beside the list as well it is not searched:
+    /// `Look::Withhold`, and its own answer.
+    fn password_around_lists(&self, e: &IUIAutomationElement) -> (Look, Option<bool>) {
+        let checked = |answer| (Look::AroundLists, answer);
+        if self.cached_password_inside(e) {
+            return checked(Some(true));
+        }
+        if self.count_around_lists(e, self.limits.small) <= self.limits.small {
+            let mut next = self.first_inside(e);
+            for _ in 0..=self.limits.small {
+                let child = match next {
+                    Ok(Some(child)) => child,
+                    Ok(None) => return checked(own_password(e)),
+                    Err(_) => return checked(None),
+                };
+                // SAFETY: a property read on an element of this reader's client.
+                let control_type = unsafe { child.CurrentControlType() };
+                #[cfg(test)]
+                let control_type = self.or_fail(Failing::ControlTypes, control_type);
+                let password = match control_type {
+                    Ok(t) if is_list(t.0) => own_password(&child),
+                    Ok(_) => self.live_password(&child),
+                    Err(_) => None,
+                };
+                if uia::password_now(false, password) {
+                    return checked(password);
+                }
+                next = self.next_to(&child);
             }
-        })
+        }
+        (Look::Withhold, own_password(e))
     }
 
     fn new(background: bool) -> Result<Reader, String> {
@@ -227,16 +417,30 @@ impl Reader {
             let raw = uia.CreateCacheRequest().map_err(err("cache request"))?;
             raw.SetTreeFilter(&uia.RawViewCondition().map_err(err("raw view"))?)
                 .map_err(err("tree filter"))?;
+            let any = uia.RawViewWalker().map_err(err("raw view"))?;
             Ok(Reader {
                 background,
                 uia,
                 cache,
                 password,
                 raw,
+                any,
                 store: Vec::new(),
                 last: Vec::new(),
+                limits: uia::SEARCH_LIMITS,
+                now: Box::new(Instant::now),
+                began: Instant::now(),
+                left: 0,
+                #[cfg(test)]
+                searches: Vec::new(),
+                #[cfg(test)]
+                searched: Default::default(),
                 #[cfg(test)]
                 after_request: None,
+                #[cfg(test)]
+                after_search: None,
+                #[cfg(test)]
+                failing: None,
                 #[cfg(test)]
                 before_value: None,
                 #[cfg(test)]
@@ -246,7 +450,14 @@ impl Reader {
     }
 
     /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
+    /// `above`: what was done with the text field around it.
+    fn read(
+        &mut self,
+        e: &IUIAutomationElement,
+        under_password: bool,
+        mut above: Above,
+        depth: usize,
+    ) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
@@ -272,11 +483,49 @@ impl Reader {
             };
             self.store.push(e.clone());
             if uia::reads_value(control_type, is_password, under_password) {
-                (out.is_password, out.value) = uia::checked_value(is_password, self.live_password(e), || {
+                let inside = match above {
+                    Above::NoField => self.count_inside(e, self.limits.small.max(self.left)),
+                    Above::Searched => self.count_inside(e, self.limits.small),
+                    Above::Withheld => self.count_inside(e, 0),
+                };
+                let time = Time::after((self.now)() - self.began, SEARCH_UNTIL, STEP_UNTIL);
+                let combo_box = control_type == control::COMBO_BOX;
+                let look = uia::look(self.limits.small, &mut self.left, above, combo_box, inside, time);
+                let (look, live) = match look {
+                    Look::Search => {
+                        #[cfg(test)]
+                        self.searches.push(out.handle);
+                        (look, self.live_password(e))
+                    }
+                    Look::AroundLists => self.password_around_lists(e),
+                    Look::Alone => match self.first_inside(e) {
+                        Ok(Some(_)) => (Look::Withhold, own_password(e)),
+                        none => (look, uia::field_answer(none, || own_password(e))),
+                    },
+                    Look::Withhold => (look, own_password(e)),
+                };
+                #[cfg(test)]
+                if self
+                    .after_search
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == out.automation_id)
+                    && let Some((_, f)) = self.after_search.take()
+                {
+                    f();
+                }
+                above = match look {
+                    Look::Search | Look::AroundLists => Above::Searched,
+                    Look::Alone | Look::Withhold => Above::Withheld,
+                };
+                (out.is_password, out.value) = uia::checked_value(is_password, live, || {
+                    if look == Look::Withhold {
+                        return None;
+                    }
                     #[cfg(test)]
                     self.asked.push(out.handle);
                     value_of(e)
                 });
+                out.unread = look == Look::Withhold && !out.is_password;
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
@@ -288,7 +537,7 @@ impl Reader {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || out.is_password, depth + 1)?;
+                        let child = self.read(&c, under_password || out.is_password, above, depth + 1)?;
                         out.children.push(child);
                     }
                 }
@@ -337,6 +586,12 @@ impl Reader {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.began = (self.now)();
+        self.left = 0;
+        #[cfg(test)]
+        self.searches.clear();
+        #[cfg(test)]
+        self.searched.borrow_mut().clear();
         #[cfg(test)]
         self.asked.clear();
         if probe::start_time(target.pid) != Some(target.start_time) {
@@ -360,7 +615,8 @@ impl Reader {
             if let Some(f) = self.after_request.take() {
                 f();
             }
-            let mut e = self.read(&root, false, 0)?;
+            self.left += self.count_inside(&root, MAX_NODES) * self.limits.percent / 100;
+            let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
@@ -454,12 +710,14 @@ mod tests {
     use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::sync::{Mutex, MutexGuard};
-    use windows::Win32::Foundation::{HWND, WPARAM};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CBS_DROPDOWN, CreateWindowExW, DispatchMessageW, ES_PASSWORD, GW_CHILD, GetDlgItem, GetMessageW, GetWindow,
-        HMENU, HWND_BOTTOM, IsWindow, MSG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-        SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_CHILD, WS_EX_NOACTIVATE,
+        CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
+        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
+        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, w};
@@ -479,6 +737,12 @@ mod tests {
     /// An edit control with another one in it, neither masked.
     const OUTER_ID: i32 = 7;
     const INNER_ID: i32 = 8;
+    /// A combo box with its list always open, empty at first.
+    const LIST_COMBO_ID: i32 = 9;
+    /// Combo boxes with LONG choices: one with an edit, and one without.
+    const LONG_COMBO_ID: i32 = 10;
+    const LONG_LIST_ID: i32 = 11;
+    const LONG: usize = 40;
     /// EM_SETPASSWORDCHAR (Winuser.h).
     const EM_SETPASSWORDCHAR: u32 = 0x00CC;
     /// Tells `window_process` that `TestWindow::open` started it.
@@ -523,11 +787,14 @@ mod tests {
                 (COMBO_ID, w!("COMBOBOX"), "", CBS_DROPDOWN),
                 (OUTER_ID, w!("EDIT"), "outer", 0),
                 (INNER_ID, w!("EDIT"), "inner", 0),
+                (LIST_COMBO_ID, w!("COMBOBOX"), "", CBS_SIMPLE | CBS_OWNERDRAWFIXED),
+                (LONG_COMBO_ID, w!("COMBOBOX"), "", CBS_SIMPLE),
+                (LONG_LIST_ID, w!("COMBOBOX"), "", CBS_DROPDOWNLIST),
             ] {
                 let (parent, x, y, width) = if id == INNER_ID {
                     (GetDlgItem(Some(top), OUTER_ID).unwrap(), 100, 0, 80)
                 } else {
-                    (top, 10, 30 * id, 200)
+                    (top, 10 + 210 * (id / 10), 30 * (id % 10), 170)
                 };
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -545,7 +812,15 @@ mod tests {
                 )
                 .unwrap();
             }
-            for (id, text) in [(MASKED_COMBO_ID, SECRET), (COMBO_ID, PLAIN)] {
+            for id in [LONG_COMBO_ID, LONG_LIST_ID] {
+                let h = GetDlgItem(Some(top), id).unwrap();
+                for i in 0..LONG {
+                    let choice = HSTRING::from(format!("choice {i}"));
+                    SendMessageW(h, CB_ADDSTRING, None, Some(LPARAM(choice.as_ptr() as isize)));
+                }
+                send(h, CB_SETCURSEL, 3);
+            }
+            for (id, text) in [(MASKED_COMBO_ID, SECRET), (COMBO_ID, PLAIN), (LONG_COMBO_ID, PLAIN)] {
                 let edit = edit_inside(GetDlgItem(Some(top), id).unwrap());
                 SetWindowTextW(edit, &HSTRING::from(text)).unwrap();
                 if id == MASKED_COMBO_ID {
@@ -676,10 +951,10 @@ mod tests {
         }
     }
 
-    /// The control inside another one (an editable combo box has one: its edit).
+    /// The edit control inside another control.
     fn edit_inside(h: HWND) -> HWND {
         // SAFETY: a lookup in the test's own window.
-        unsafe { GetWindow(h, GW_CHILD) }.unwrap()
+        unsafe { FindWindowExW(Some(h), None, w!("EDIT"), None) }.unwrap()
     }
 
     /// Makes an edit control a password field.
@@ -885,6 +1160,338 @@ mod tests {
         );
         assert!(reader.before_value.is_none(), "it ran");
         assert!(reader.asked.is_empty(), "its value was requested");
+    }
+
+    /// A field over the limit is listed without its text. One plain field
+    /// after it keeps its own, and `type #N`, which searches this one field
+    /// whatever it holds, still works.
+    #[test]
+    fn a_field_with_too_much_inside_is_listed_without_a_search_or_its_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        // The combo box holds two: its edit and its button.
+        reader.limits = SearchLimits { small: 1, percent: 0 };
+        let nodes = window.read(&mut reader);
+        let combo = window.stored(&reader, COMBO_ID).1;
+        assert!(!reader.searches.contains(&combo.handle), "it was searched");
+        assert!(!reader.asked.contains(&combo.handle), "its value was requested");
+        assert_eq!(combo.value, None);
+        assert!(!combo.is_password, "it is still listed");
+        let listed = node(&nodes, &COMBO_ID.to_string()).unwrap();
+        assert!(listed.unread, "and does not look empty");
+        assert!(!node(&nodes, &PLAIN_ID.to_string()).unwrap().unread);
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN));
+        let handle = combo.handle;
+        assert_eq!(
+            window.insert(&mut reader, &nodes, COMBO_ID),
+            Err(NOT_ACTED.into()),
+            "it takes text"
+        );
+        assert_eq!(reader.asked, [handle]);
+        mask(edit_inside(window.control(COMBO_ID)));
+        assert_eq!(
+            window.insert(&mut reader, &nodes, COMBO_ID),
+            Err(SECURE_FIELD_ELEMENT.into())
+        );
+        assert!(reader.asked.is_empty(), "its value was requested");
+    }
+
+    /// With the limits SkyNet ships with: 40 choices in a small window.
+    #[test]
+    fn a_combo_box_with_a_list_that_grew_long_is_not_searched_and_still_read() {
+        let window = TestWindow::open();
+        let h = window.control(LIST_COMBO_ID);
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let combo = window.stored(&reader, LIST_COMBO_ID).1;
+        assert!(reader.searches.contains(&combo.handle) && reader.asked.contains(&combo.handle));
+        for _ in 0..40 {
+            // Of no text: a list that keeps numbers only.
+            send(h, CB_ADDSTRING, 0);
+        }
+        window.read(&mut reader);
+        let combo = window.stored(&reader, LIST_COMBO_ID).1;
+        assert!(!reader.searches.contains(&combo.handle), "it was searched");
+        assert!(reader.asked.contains(&combo.handle) && !combo.unread);
+    }
+
+    /// With the limits SkyNet ships with.
+    #[test]
+    fn a_combo_box_with_a_long_list_keeps_its_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let nodes = window.read(&mut reader);
+        let (live, combo) = window.stored(&reader, LONG_COMBO_ID);
+        assert!(reader.count_inside(live, 100) > LONG, "the list is in the tree");
+        assert!(!reader.searches.contains(&combo.handle), "it was searched");
+        // The one without an edit shows its choices only while it is open.
+        for (id, text) in [(LONG_COMBO_ID, PLAIN), (LONG_LIST_ID, "choice 3")] {
+            assert_eq!(window.stored(&reader, id).1.value.as_deref(), Some(text));
+            assert!(!node(&nodes, &id.to_string()).unwrap().unread);
+        }
+    }
+
+    #[test]
+    fn a_combo_box_with_a_long_list_and_a_password_field_is_not_asked_for_its_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let refused = |reader: &mut Reader, when| {
+            let nodes = window.read(reader);
+            let combo = window.stored(reader, LONG_COMBO_ID).1;
+            assert!(!reader.searches.contains(&combo.handle), "it was searched");
+            assert!(
+                !reader.asked.contains(&combo.handle),
+                "masked {when} the read: its value was requested"
+            );
+            assert!(combo.is_password && combo.value.is_none());
+            assert!(node(&nodes, &LONG_COMBO_ID.to_string()).unwrap().secure);
+        };
+        let edit = edit_inside(window.control(LONG_COMBO_ID)).0 as isize;
+        reader.after_request = Some(Box::new(move || mask(probe::hwnd(edit))));
+        refused(&mut reader, "during");
+        refused(&mut reader, "before");
+    }
+
+    /// The list itself is not searched, but the tree that was read shows what is in it.
+    #[test]
+    fn a_password_field_in_a_long_list_when_the_tree_was_read_is_seen() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        // SAFETY: windows of the test's own process.
+        unsafe {
+            let list = FindWindowExW(Some(window.control(LONG_COMBO_ID)), None, w!("COMBOLBOX"), None).unwrap();
+            SetParent(window.control(PASSWORD_ID), Some(list)).unwrap();
+        }
+        window.read(&mut reader);
+        let combo = window.stored(&reader, LONG_COMBO_ID).1;
+        assert!(!reader.searches.contains(&combo.handle), "it was searched");
+        assert!(!reader.asked.contains(&combo.handle), "its value was requested");
+        assert!(combo.is_password);
+    }
+
+    /// The outer field is searched while the combo box in it holds no password
+    /// field; its edit turns into one before the combo box's own turn.
+    #[test]
+    fn a_combo_box_in_a_searched_field_is_searched_again() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let combo = window.control(COMBO_ID);
+        // SAFETY: both are windows of the test's own process.
+        unsafe { SetParent(combo, Some(window.control(OUTER_ID))) }.unwrap();
+        window.read(&mut reader);
+        assert_eq!(
+            window.stored(&reader, COMBO_ID).1.value.as_deref(),
+            Some(PLAIN),
+            "it is read until then"
+        );
+        let edit = edit_inside(combo).0 as isize;
+        reader.after_search = Some(("7", Box::new(move || mask(probe::hwnd(edit)))));
+        window.read(&mut reader);
+        assert!(reader.after_search.is_none(), "it ran");
+        let (outer, combo) = (window.stored(&reader, OUTER_ID).1, window.stored(&reader, COMBO_ID).1);
+        assert!(reader.searches.contains(&outer.handle) && !outer.is_password);
+        assert!(!reader.asked.contains(&combo.handle), "its value was requested");
+        assert!(combo.is_password && combo.value.is_none(), "it counts as one");
+    }
+
+    /// The field's own answer is no: only the failure keeps the value back.
+    #[test]
+    fn a_search_that_fails_lets_no_value_through() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        reader.failing = Some(Failing::Searches);
+        window.read(&mut reader);
+        assert!(!reader.searches.is_empty());
+        assert!(reader.asked.is_empty(), "a value was requested");
+        assert!(window.stored(&reader, PLAIN_ID).1.is_password, "it counts as one");
+        // A combo box with a long list: the search of its edit.
+        assert!(window.stored(&reader, LONG_COMBO_ID).1.is_password);
+    }
+
+    #[test]
+    fn a_step_that_fails_lets_no_value_through() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        for (limits, id) in [
+            (uia::SEARCH_LIMITS, LONG_COMBO_ID),
+            // In a field that is not searched, with nothing inside itself.
+            (SearchLimits { small: 0, percent: 0 }, INNER_ID),
+        ] {
+            reader.limits = limits;
+            for failing in [None, Some(Failing::Steps)] {
+                reader.failing = failing;
+                window.read(&mut reader);
+                let field = window.stored(&reader, id).1;
+                assert_eq!(
+                    reader.asked.contains(&field.handle),
+                    failing.is_none(),
+                    "{id}, {failing:?}"
+                );
+                assert_eq!(field.is_password, failing.is_some());
+            }
+        }
+    }
+
+    /// The edit is masked during the read and comes after the list, so only
+    /// the failure on the way to it can tell that something was missed.
+    fn a_masked_edit_after_the_list_is_not_reached(failing: Failing) {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let (live, combo) = window.stored(&reader, LONG_COMBO_ID);
+        assert!(reader.asked.contains(&combo.handle), "it is read until then");
+        let first = reader.first_inside(live).unwrap().unwrap();
+        // SAFETY: a property read on a live element of the test's window.
+        assert!(
+            is_list(unsafe { first.CurrentControlType() }.unwrap().0),
+            "the edit is not the first child"
+        );
+        let edit = edit_inside(window.control(LONG_COMBO_ID)).0 as isize;
+        reader.after_request = Some(Box::new(move || mask(probe::hwnd(edit))));
+        reader.failing = Some(failing);
+        window.read(&mut reader);
+        let combo = window.stored(&reader, LONG_COMBO_ID).1;
+        assert!(!reader.asked.contains(&combo.handle), "its value was requested");
+        assert!(combo.is_password && combo.value.is_none(), "it counts as one");
+    }
+
+    #[test]
+    fn a_failed_step_past_the_list_is_not_the_end_of_the_children() {
+        a_masked_edit_after_the_list_is_not_reached(Failing::NextSteps);
+    }
+
+    #[test]
+    fn a_child_of_unknown_type_is_not_taken_for_one_without_a_password() {
+        a_masked_edit_after_the_list_is_not_reached(Failing::ControlTypes);
+    }
+
+    #[test]
+    fn beside_a_long_list_the_edit_is_searched_and_the_list_is_not() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let live = window.stored(&reader, LONG_COMBO_ID).0.clone();
+        reader.searched.borrow_mut().clear();
+        assert_eq!(reader.password_around_lists(&live), (Look::AroundLists, Some(false)));
+        // SAFETY: property reads on live elements of the test's window.
+        let types = reader
+            .searched
+            .borrow()
+            .iter()
+            .map(|e| unsafe { e.CurrentControlType() }.unwrap().0)
+            .collect::<Vec<_>>();
+        assert_eq!(types, [control::EDIT]);
+    }
+
+    /// With the limits SkyNet ships with: another combo box, its list grown
+    /// long, inside the edit.
+    #[test]
+    fn a_combo_box_with_too_much_beside_its_long_list_keeps_its_value_back() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let combo = window.stored(&reader, LONG_COMBO_ID).1;
+        assert!(reader.asked.contains(&combo.handle), "it is read until then");
+        let other = window.control(LIST_COMBO_ID);
+        for _ in 0..LONG {
+            send(other, CB_ADDSTRING, 0);
+        }
+        // SAFETY: windows of the test's own process.
+        unsafe { SetParent(other, Some(edit_inside(window.control(LONG_COMBO_ID)))) }.unwrap();
+        let nodes = window.read(&mut reader);
+        let (live, combo) = window.stored(&reader, LONG_COMBO_ID);
+        assert!(reader.count_around_lists(live, 25) > 25);
+        assert!(!reader.asked.contains(&combo.handle), "its value was requested");
+        let listed = node(&nodes, &LONG_COMBO_ID.to_string()).unwrap();
+        assert!(listed.unread && !listed.secure, "listed, and does not look empty");
+    }
+    /// What cannot be counted is too much to search, not nothing.
+    #[test]
+    fn a_tree_that_cannot_be_counted_is_not_searched() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        reader.failing = Some(Failing::CachedReads);
+        let nodes = window.read(&mut reader);
+        assert!(reader.searches.is_empty(), "a field was searched");
+        assert!(reader.asked.is_empty(), "a value was requested");
+        assert!(node(&nodes, &PLAIN_ID.to_string()).unwrap().unread);
+        // A combo box is looked through for a password field, and this one cannot be.
+        assert!(node(&nodes, &COMBO_ID.to_string()).unwrap().secure);
+    }
+
+    #[test]
+    fn a_field_in_a_field_is_read_with_the_outer_one_searched_or_not() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let (outer, inner) = (window.stored(&reader, OUTER_ID).1, window.stored(&reader, INNER_ID).1);
+        assert!(reader.searches.contains(&outer.handle));
+        assert!(reader.searches.contains(&inner.handle));
+        assert_eq!(outer.value.as_deref(), Some("outer"));
+        assert_eq!(inner.value.as_deref(), Some("inner"), "both keep their text");
+        // The outer one not searched: the inner one neither. It has nothing
+        // inside, which one step shows, so it keeps its text all the same.
+        reader.limits = SearchLimits { small: 0, percent: 0 };
+        window.read(&mut reader);
+        let (outer, inner) = (window.stored(&reader, OUTER_ID).1, window.stored(&reader, INNER_ID).1);
+        for field in [outer, inner] {
+            assert!(
+                !reader.searches.contains(&field.handle),
+                "one inside a withheld field was searched"
+            );
+        }
+        assert_eq!(outer.value, None);
+        assert_eq!(inner.value.as_deref(), Some("inner"));
+        // Another control in the inner one since the tree was requested.
+        let (into, moved) = (
+            window.control(OUTER_ID).0 as isize,
+            window.control(BUTTON_ID).0 as isize,
+        );
+        reader.after_request = Some(Box::new(move || {
+            let inner = edit_inside(probe::hwnd(into));
+            // SAFETY: both are windows of the test's own process.
+            unsafe { SetParent(probe::hwnd(moved), Some(inner)) }.unwrap();
+        }));
+        window.read(&mut reader);
+        let inner = window.stored(&reader, INNER_ID).1;
+        assert!(
+            !reader.asked.contains(&inner.handle),
+            "asked with something inside that was not searched"
+        );
+    }
+
+    #[test]
+    fn late_in_a_read_no_field_is_searched_and_later_no_value_is_asked() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let ms = Arc::new(AtomicU64::new(0));
+        let clock = ms.clone();
+        let start = Instant::now(); // stands still but for what the test adds
+        reader.now = Box::new(move || start + Duration::from_millis(clock.load(Relaxed)));
+        let mut read_at = |gone| {
+            ms.store(0, Relaxed);
+            let ms = ms.clone();
+            reader.after_request = Some(Box::new(move || ms.store(gone, Relaxed)));
+            let nodes = window.read(&mut reader);
+            let field = |id| {
+                let field = window.stored(&reader, id).1;
+                assert_eq!(field.value.is_some(), reader.asked.contains(&field.handle));
+                assert_eq!(node(&nodes, &id.to_string()).unwrap().unread, field.unread);
+                (field.value.is_some(), field.unread)
+            };
+            let fields = [PLAIN_ID, INNER_ID, COMBO_ID, OUTER_ID, LONG_COMBO_ID].map(field);
+            assert!(node(&nodes, &PASSWORD_ID.to_string()).unwrap().secure);
+            (fields, reader.searches.len(), reader.asked.len())
+        };
+        const READ: (bool, bool) = (true, false);
+        const UNREAD: (bool, bool) = (false, true);
+        let (fields, searches, _) = read_at(3_999);
+        assert_eq!(fields, [READ; 5]);
+        assert!(searches > 0);
+        // PLAIN, TURNS, INNER and the edits of three combo boxes have nothing inside.
+        assert_eq!(read_at(4_000), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
+        assert_eq!(read_at(5_999), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
+        assert_eq!(read_at(6_000), ([UNREAD; 5], 0, 0));
     }
 
     #[test]

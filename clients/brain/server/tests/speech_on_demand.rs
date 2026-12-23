@@ -14,14 +14,14 @@ mod common;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{Reply, serve as serve_http};
 use serde_json::{Value, json};
 use skynet_brain::Config;
 use skynet_brain::local_speech::{self, Engine, Loaded, LocalModel, LocalTranscription};
-use skynet_brain::session::Hub;
+use skynet_brain::session::{Hub, Out, Session};
 use skynet_brain::stt::{Stt, SttError};
 use tungstenite::{Message, WebSocket};
 
@@ -485,6 +485,99 @@ fn a_load_that_fails_reaches_the_person_as_a_speech_error_and_the_session_goes_o
     *engine.fails.lock().unwrap() = None;
     r.talk(2.0);
     assert_eq!(r.task().0["data"]["title"], SAID);
+}
+
+/// A model that says it is at work, then gives `said` only once the other end
+/// of `hold` is gone: like the real one, it cannot be interrupted.
+#[derive(Clone)]
+struct Held {
+    at_work: mpsc::Sender<()>,
+    hold: Arc<Mutex<mpsc::Receiver<()>>>,
+    said: Result<String, String>,
+}
+
+impl Loaded for Held {
+    fn transcribe(&mut self, _wave: &[f32], _language: Option<&str>) -> Result<String, String> {
+        let _ = self.at_work.send(());
+        let _ = self.hold.lock().unwrap().recv();
+        self.said.clone()
+    }
+}
+
+/// `Held` as an engine (an engine is shared between threads, a model is not).
+struct Holding(Mutex<Held>);
+
+impl Engine for Holding {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn installed(&self, _m: &LocalModel) -> bool {
+        true
+    }
+
+    fn load(&self, _m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+        Ok(Box::new(self.0.lock().unwrap().clone()))
+    }
+}
+
+/// On-device speech runs on after a stop and still gives its text (or fails):
+/// neither may start a task or tell the client anything, whether the
+/// transcription began in a pause or once the talk keys were released.
+#[test]
+fn a_transcript_that_comes_after_a_stop_starts_nothing() {
+    let mut wrong = vec![];
+    for early in ["on", "off"] {
+        for said in [Ok(SAID.to_string()), Err("broken on purpose".to_string())] {
+            for stopped in [true, false] {
+                let case = format!("early: {early}, {said:?}, stopped: {stopped}");
+                let (at_work, working) = mpsc::channel();
+                let (release, hold) = mpsc::channel();
+                let held = Held { at_work, hold: Arc::new(Mutex::new(hold)), said: said.clone() };
+                let _on = local_speech::use_engine(Arc::new(Holding(Mutex::new(held))));
+                let (tx, sent) = mpsc::channel();
+                let s = Session::new(Config { stt_early: early.into(), ..config("parakeet:v3") }, Arc::new(Hub::default()), tx);
+                s.create(json!({"client": "test/0.1", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+
+                // Speech, then a pause; the transcription is at work before the stop.
+                let begun = || working.recv_timeout(Duration::from_secs(10)).expect("no transcription began");
+                let mut talk = vec![0; 13];
+                talk[0] = 2;
+                talk.extend(pcm(1.0, 24_000));
+                talk.resize(talk.len() + 24_000, 0);
+                s.receive_binary(&talk).unwrap();
+                if early == "on" {
+                    begun();
+                }
+                s.receive_text(r#"{"type": "input.audio.end", "data": {}}"#).unwrap();
+                if early == "off" {
+                    begun();
+                }
+                if stopped {
+                    s.stop(true);
+                }
+                let _ = sent.try_iter().count(); // what came before the transcript
+                drop(release);
+                let listening = s.lock().transcription.take().expect("a transcription");
+                listening.handle.join().unwrap();
+
+                // What it starts, it starts before it ends: nothing to wait for.
+                let tasks: Vec<String> = s.lock().tasks.list().into_iter().map(|t| t.title).collect();
+                let told: Vec<Out> = sent.try_iter().collect();
+                if stopped {
+                    if !tasks.is_empty() || !told.is_empty() || s.lock().job.is_some() {
+                        wrong.push(format!("{case}: {tasks:?}, {told:?}"));
+                    }
+                } else if said.is_ok() {
+                    assert_eq!(tasks, [SAID], "{case}");
+                } else {
+                    assert!(told.iter().any(|o| matches!(o, Out::Text(t) if t.contains("broken on purpose"))), "{case}: {told:?}");
+                }
+                s.close();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

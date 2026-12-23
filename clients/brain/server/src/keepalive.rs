@@ -22,8 +22,9 @@ use crate::http::{CONNECT_TIMEOUT, USER_AGENT, WRITE_TIMEOUT};
 /// likelier it died without a word, and that costs a call its whole timeout.
 pub const IDLE: Duration = Duration::from_secs(30);
 
-/// The services with a connection that fell silent (`origin`): the others
-/// kept to them may be as dead, so the next call takes none of them.
+/// The services that fell silent (`origin`): a wait for them ran out of time
+/// or was given up. Every connection kept to them may be dead, so the next
+/// call takes none of them.
 static SILENT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 fn silent() -> MutexGuard<'static, BTreeSet<String>> {
@@ -33,6 +34,15 @@ fn silent() -> MutexGuard<'static, BTreeSet<String>> {
 /// What ureq keeps connections by: scheme, host and port.
 fn origin(url: &Uri) -> String {
     format!("{:?} {:?}", url.scheme(), url.authority())
+}
+
+/// A request to `url` was stopped before its reply began. Nobody can tell
+/// whether the service was only slow or its connections are dead: one new
+/// connection costs far less than a call that waits on a dead one.
+pub fn gave_up(url: &str) {
+    if let Ok(u) = url.parse() {
+        silent().insert(origin(&u));
+    }
 }
 
 pub fn agent() -> &'static ureq::Agent {
@@ -109,21 +119,29 @@ impl Connector for Watch {
 #[derive(Debug)]
 struct Watched(Box<dyn Transport>, String);
 
+impl Watched {
+    /// Passes `r` on, noting a service that did not take or send a byte in time.
+    fn noted<T>(&self, r: Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+        if matches!(r, Err(ureq::Error::Timeout(_))) {
+            silent().insert(self.1.clone());
+        }
+        r
+    }
+}
+
 impl Transport for Watched {
     fn buffers(&mut self) -> &mut dyn Buffers {
         self.0.buffers()
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        let sent = self.0.transmit_output(amount, timeout);
+        self.noted(sent)
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let came = self.0.await_input(timeout).inspect_err(|e| {
-            if matches!(e, ureq::Error::Timeout(_)) {
-                silent().insert(self.1.clone());
-            }
-        })?;
+        let came = self.0.await_input(timeout);
+        let came = self.noted(came)?;
         if came {
             SENT.set(Sent { answered: true, ..SENT.get() });
         }
@@ -202,6 +220,12 @@ mod tests {
 
     /// `act(c, n)`: the same, for the n-th request, which came on connection `c`.
     fn serve_by(act: impl Fn(usize, usize) -> Act + Send + Sync + 'static) -> Server {
+        serve_deaf(0, act)
+    }
+
+    /// The same, but the first `deaf` connections are read no further after
+    /// one request, and stay open.
+    fn serve_deaf(deaf: usize, act: impl Fn(usize, usize) -> Act + Send + Sync + 'static) -> Server {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/ureq", l.local_addr().unwrap().port());
         let (accepted, requests, act) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])), Arc::new(act));
@@ -226,6 +250,11 @@ mod tests {
                         }
                         if close {
                             return;
+                        }
+                        if c < deaf {
+                            loop {
+                                std::thread::park();
+                            }
                         }
                     }
                 });
@@ -303,6 +332,53 @@ mod tests {
             let (want, sent) = if stopped { (Err("stopped".into()), 2) } else { (Ok((200, b"ok".to_vec())), 3) };
             assert_eq!((got, s.requests().len()), (want, sent), "stopped: {stopped}");
         }
+    }
+
+    /// The same for push to talk, whether its transcription began in a pause
+    /// or once the talk keys were released: what the user stopped is not
+    /// uploaded a second time.
+    #[test]
+    fn a_stopped_recording_is_not_sent_again() {
+        // (stt_early, the keys were released, stopped, requests in all)
+        let want = [("off", true, false, 3), ("off", true, true, 2), ("on", false, true, 2), ("on", true, true, 2)];
+        let got = want.map(|(early, released, stopped, _)| {
+            let s = serve(|n| {
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(600));
+                    return HANG_UP;
+                }
+                answer(OK)
+            });
+            assert!(post(&s, "k", None).is_ok());
+            // Speech to text that needs no key, through the HTTPS client.
+            let mut cfg = crate::config::Config { stt: "whisper-local:x".into(), stt_early: early.into(), ..Default::default() };
+            cfg.base_urls.insert("whisper-local".into(), s.url.clone());
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let session = crate::session::Session::new(cfg, Default::default(), tx);
+            session.create(serde_json::json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+            // A microphone frame: kind 2, time, number, then PCM16: 0.3 s of sound, 0.4 s of silence.
+            let mut frame = vec![0u8; 13];
+            frame[0] = 2;
+            for i in 0..7200 {
+                frame.extend_from_slice(&(if i % 40 < 20 { 8000i16 } else { -8000 }).to_le_bytes());
+            }
+            frame.resize(frame.len() + 2 * 9600, 0);
+            session.receive_binary(&frame).unwrap();
+            if released {
+                session.receive_text(r#"{"type": "input.audio.end", "data": {}}"#).unwrap();
+            }
+            let sent = Instant::now();
+            while s.requests().len() < 2 {
+                assert!(sent.elapsed() < Duration::from_secs(10), "nothing was sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if stopped {
+                session.stop(true);
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            (early, released, stopped, s.requests().len())
+        });
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -386,6 +462,74 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }
 
+    /// `n` calls at once, which `s` answers after 500 ms: `n` kept connections.
+    fn keep_open(s: &Server, n: usize) {
+        std::thread::scope(|t| {
+            for _ in 0..n {
+                t.spawn(|| assert!(post(s, "k", None).is_ok()));
+            }
+        });
+        assert_eq!(s.accepted(), n);
+    }
+
+    /// The same dead connections, but the user stops the first call long
+    /// before its timeout: the next one is not to find out all over again.
+    #[test]
+    fn a_call_stopped_before_its_reply_leaves_no_dead_connection_to_the_next() {
+        let s = serve_by(|c, n| {
+            if n < 3 {
+                std::thread::sleep(Duration::from_millis(500)); // three at a time: three connections
+            } else if c < 3 {
+                return Act(vec![], false);
+            }
+            answer(OK)
+        });
+        keep_open(&s, 3);
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let _job = crate::cancel::scope(stop.clone());
+            let requests = s.requests.clone();
+            std::thread::spawn(move || {
+                while requests.lock().unwrap().len() < 4 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            // Its own timeout comes long after this test.
+            assert_eq!(post(&s, "k", Some(Duration::from_secs(60))), Err("stopped".into()));
+        }
+        for _ in 0..2 {
+            assert_eq!(post(&s, "k", Some(Duration::from_secs(2))), Ok((200, b"ok".to_vec())));
+        }
+        assert_eq!((s.accepted(), s.requests().len()), (4, 6), "one new connection, kept again");
+    }
+
+    /// A screenshot goes out on a dead connection: it fills what the system
+    /// takes, and the call ends at its write limit, before any wait for a
+    /// reply. That limit is far below `IDLE` here, so it is not the age of the
+    /// other connection that keeps the next call off it.
+    #[test]
+    fn a_timeout_while_sending_leaves_no_dead_connection_to_the_next() {
+        let s = serve_deaf(2, |_, n| {
+            if n < 2 {
+                std::thread::sleep(Duration::from_millis(500)); // two at a time: two connections
+            }
+            answer(OK)
+        });
+        keep_open(&s, 2);
+        let (url, big) = (format!("{}/x", s.url), vec![b' '; 32 << 20]);
+        let r = super::send(&url, |idle| {
+            let post = super::agent().post(&url).config().max_idle_age(idle).timeout_per_write(Some(Duration::from_millis(300)));
+            post.build().send(&big[..])
+        });
+        assert!(matches!(r, Err(ureq::Error::Timeout(_))), "{r:?}");
+        assert_eq!(s.accepted(), 2, "it went out on a kept connection");
+        for _ in 0..2 {
+            assert_eq!(post(&s, "k", Some(Duration::from_secs(2))), Ok((200, b"ok".to_vec())));
+        }
+        assert_eq!((s.accepted(), s.requests().len()), (3, 4), "one new connection, kept again");
+    }
+
     /// The way to the service died without a word (a VPN switched, a firewall
     /// forgot the connections): all that were kept are dead, and only the
     /// first call finds out by waiting.
@@ -401,12 +545,7 @@ mod tests {
                 }
                 answer(OK)
             });
-            std::thread::scope(|t| {
-                for _ in 0..3 {
-                    t.spawn(|| assert!(post(&s, "k", None).is_ok()));
-                }
-            });
-            assert_eq!(s.accepted(), 3);
+            keep_open(&s, 3);
             assert_eq!(post(&s, "k", WAIT), Err("timed out".into()));
             assert_eq!(post(&s, "k", WAIT), Ok((200, b"ok".to_vec())), "the next call");
             assert_eq!(post(&s, "k", WAIT), Ok((200, b"ok".to_vec())), "and the one after it");
