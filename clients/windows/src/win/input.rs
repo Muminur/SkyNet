@@ -227,7 +227,7 @@ fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: boo
 /// null result, which the bindings turn into an error whose code is S_OK (a
 /// failure's code is negative). The two must never be taken for each other:
 /// "nothing found" is an answer, a failure is not ([`secure::Scan::Failed`]).
-fn nothing_found(e: &windows::core::Error) -> bool {
+pub(super) fn nothing_found(e: &windows::core::Error) -> bool {
     e.code().is_ok()
 }
 
