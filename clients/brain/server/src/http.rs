@@ -221,6 +221,8 @@ fn request_stoppable(
     // Bounded: a reader that falls behind slows the server down, as a socket does.
     let (tx, rx) = sync_channel::<Piece>(16);
     let job = stop.clone();
+    #[cfg(feature = "tls")]
+    let service = url.clone();
     std::thread::Builder::new()
         .name("skynet-http".into())
         .spawn(move || {
@@ -257,7 +259,11 @@ fn request_stoppable(
             Ok(Response { status, headers, host, body: Box::new(BufReader::new(body)) })
         }
         Ok(Some(Piece::Head(Err(e)))) => Err(e),
-        Ok(None) => Err(crate::cancel::STOPPED.into()),
+        Ok(None) => {
+            #[cfg(feature = "tls")]
+            crate::keepalive::gave_up(&service);
+            Err(crate::cancel::STOPPED.into())
+        }
         Ok(Some(Piece::Body(_))) | Err(_) => Err("network error (the request ended early)".into()),
     }
 }

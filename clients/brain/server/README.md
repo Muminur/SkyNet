@@ -196,13 +196,21 @@ development PC, which is not a result of this change. Keys, other
 headers and timeouts belong to each request, never to the client. When a
 server closes a kept connection just as a request goes out on it, that request
 is sent once more on a new one, and only when no byte of a reply had come and
-the task was not stopped. The server may have received the first copy too.
+the task or the voice recording it belongs to was not stopped. The server may
+have received the first copy too, and a stop that comes once the second copy
+is on its way cannot recall it.
 
 A kept connection can also die without a word (a VPN is switched, a firewall
 forgets it). The next call on it then waits for its whole timeout and fails,
 which it would not have on a new connection: up to 60 s for the planner, 30 s
-for a decider or cloud speech. The call after it opens a new connection, so
-one such break costs one call (and any others under way at that moment).
+for a decider or cloud speech. Once a call ran out of time, sending or
+waiting, or was stopped before its reply began, the next call to that provider
+opens a new connection. So one such break costs one call, and also each other
+call that went out on a kept connection before that moment. A call stopped in
+the middle of its reply gives no such sign until its own timeout has passed.
+Stopping a call to a provider that was only slow costs the next call the time
+of a new connection, and one more call may pay it too when the stopped request
+runs out of time later.
 
 ### On-device speech (`onnx` feature)
 

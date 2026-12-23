@@ -212,7 +212,7 @@ user's data, so a reinstall picks up where it left off, unless asked to
 | Kept | Where | To remove it by hand |
 |---|---|---|
 | Settings and one-time choices | `%APPDATA%\SkyNet` | delete the folder |
-| The brain's log, history and memory | `%LOCALAPPDATA%\SkyNet` (`Logs`, `history.json`, `memory.json`) | delete the folder |
+| The brain's log, history and memory | `%LOCALAPPDATA%\SkyNet` (`Logs`, `history.json`, `memory.json`, and copies of these two that could not be used, `*.json.unreadable-<time>`) | delete the folder |
 | A speech model downloaded in Settings (not by the setup) | `%USERPROFILE%\.skynet\models` | delete the folder |
 | API keys | Windows Credential Manager, `SkyNet/<ENV NAME>` | Control Panel > Credential Manager > Windows Credentials, remove each `SkyNet/...` entry |
 
