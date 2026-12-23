@@ -239,6 +239,8 @@ has the dates, builds and results; in short:
   tasks that it finished (2026-12-22). Which features that used
   was not recorded; the task checks above are from earlier builds, on
   Windows 10.
+- The code that is new in 0.3.0 has not been run on a real desktop with real
+  apps, a real microphone or real providers.
 
 Not confirmed on a real PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
@@ -254,8 +256,8 @@ This section describes the older developer package of the headless client
 with the Python brain. It is not what users install: SkyNet itself, the tray
 app and the Rust `skynet-brain.exe`, ships as `SkyNet-Setup.exe`, around the
 MSI built by `clients/scripts/build-msi.ps1` (see the repository README and
-`../app/installer/README.md`). CI builds and publishes only that; nothing
-builds this older package or runs its install check any more.
+`../app/installer/README.md`). Of the Windows packages, CI
+builds and publishes only that; nothing builds this older package or runs its install check any more.
 
 `packaging/build-msi.ps1` builds `SkyNet-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows

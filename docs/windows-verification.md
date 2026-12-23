@@ -34,6 +34,10 @@ run of the real-desktop tests on the later code is on record.
 
 The first two checks ran no request.
 
+The code that is new in 0.3.0 has not been run on a real desktop with real
+apps, a real microphone or real providers: only the automated tests and the
+replay benchmark in `BENCHMARKS.md` have run it.
+
 ## UI
 
 Every window was rendered with `skynet --shots assets/windows` (offscreen
