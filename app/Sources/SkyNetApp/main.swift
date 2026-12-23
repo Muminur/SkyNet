@@ -305,7 +305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
-        state.session?.close()
+        state.session?.close()  // first: a save can hang on a network disk
+        state.saveBeforeQuit()
         state.brain.stop()  // only stops a brain this app started
     }
 

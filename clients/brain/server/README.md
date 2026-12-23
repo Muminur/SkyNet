@@ -47,7 +47,8 @@ closes (tests).
 
 ## Configuration
 
-`~/.config/skynet/config.toml` (same keys as Python's config file), then
+`~/.config/skynet/config.toml` (the keys of Python's config file, and
+`openrouter_providers`, which the Python brain ignores), then
 `./skynet.toml` in the working directory (which may not set keys,
 endpoints, the model, the decider or safety settings: those keys are
 dropped with a warning), then SKYNET_* environment variables, then flags;
@@ -78,6 +79,7 @@ accessibility only),
 off after that long with nobody talking and nothing done; 0 never),
 `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
+`SKYNET_OPENROUTER_PROVIDERS` (comma-separated; see OpenRouter provider order below),
 `SKYNET_CODEX_BIN` and `SKYNET_CODEX_EFFORT` (the ChatGPT plan),
 `SKYNET_POINTER` (`dexter` or `dexter:ws://host:port/ws`), `SKYNET_DEXTER_URL`,
 `SKYNET_DEXTER_KEY`, `SKYNET_DEXTER_ALLOW_CLEARTEXT`,
@@ -104,6 +106,77 @@ line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<p
 server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
 text only, no key), `fake`.
 
+### OpenRouter provider order
+
+OpenRouter often has several companies that run the same model, and picks
+one for each request. To name the ones to try first, in order, put this line
+in the config file: `%USERPROFILE%\.config\skynet\config.toml` on Windows,
+`~/.config/skynet/config.toml` elsewhere. Neither the folder nor the file is
+there until you make it.
+
+```toml
+openrouter_providers = ["google-ai-studio", "google-vertex/global"]
+```
+
+Put it above the first `[table]` line, if the file has any. Below `[keys]`
+or `[ollama]` it belongs to that table: the config is refused and the brain
+does not start.
+
+The variable `SKYNET_OPENROUTER_PROVIDERS=google-ai-studio,google-vertex/global`
+does the same. It replaces the file's list, and an empty one means none. The
+SkyNet app hands its own environment on to its brain (all but the providers'
+API keys), so for the app set it as a user environment variable in Windows.
+Either way, quit SkyNet from the tray and start it again from the Start
+menu. It is not a key of the app's `settings.json`.
+
+It is off by default, and then the request is what it always was. When set,
+every `openrouter:` chat request (the planner, and a `structured:openrouter:`
+decider) also carries `"provider": {"order": [...]}`. Nothing else is sent
+the list: not another service, not `jev:openrouter:`, which uses another
+endpoint, and not an `openai-compatible:` provider pointed at openrouter.ai.
+
+The names are OpenRouter's provider slugs: lower-case letters, digits and
+`/ _ . -`, at most 64 characters each and 10 in all. A repeat is dropped.
+Anything else, and anything that looks like a key, is left out with a
+warning that says which entry it was and not what it held. The app's brain
+writes it to `%LOCALAPPDATA%\SkyNet\Logs\brain.log`. A `./skynet.toml` in the
+working directory cannot set the list.
+
+What to know before you set it:
+
+- **It decides who sees your screen.** Google AI Studio and Google Vertex
+  are different services with their own data terms. Read them, and check
+  your privacy settings on openrouter.ai, first.
+- **It is a preference.** In two real calls, one for each order, the first
+  name in the list answered. OpenRouter's documentation says the next one is
+  used when a provider fails; that was not seen happening here. A provider
+  that is only slow is not passed over.
+- **It may give no gain.** AI Studio was often faster than Vertex in a small
+  test: 14 calls over two sessions in December 2026, from one PC, with
+  `google/gemini-3.1-flash-lite`. The median was 1.4 s for the seven calls
+  AI Studio answered and 2.3 s for the seven Vertex answered. Three things
+  make that gap look bigger than it is. The first call after a pause was
+  slow on either (2.3 to 3.5 s), and two of those three fell to Vertex. In
+  the first session, the three calls pinned to Vertex had a median of 1.8 s;
+  the three slower ones were OpenRouter's own choice. And three of the AI
+  Studio calls used OpenRouter's dearer priority tier, which SkyNet does not
+  ask for (three others in that session, without it, took 1.1 to 1.5 s).
+  Another hour, place or model can turn out differently.
+
+To see who answered, turn on run logs, and give them a folder by its full
+path (without one, `runs` is made in whatever folder the app was started
+in). Write your user folder out, since `%USERPROFILE%` is not filled in
+here. These lines go above the first `[table]` too:
+
+```toml
+log_sessions = true
+runs_dir = '<your user folder>\skynet-runs'
+```
+
+Each `turn_done` record then has `served_by` next to its token counts. It is
+the name OpenRouter shows, not the slug: `google-ai-studio` answers as
+`"Google AI Studio"`, and `google-vertex` as `"Google"`. Run logs hold what
+was typed (except into password fields), so turn them off when you are done.
 ### HTTPS
 
 `http://` (local model servers, the tests) runs on std alone. `https://`
@@ -114,6 +187,22 @@ Redirects are never followed. Live mode's `wss://` sockets use the same
 rustls and roots under tungstenite (`wsclient.rs`), no further crate.
 Without the feature, `https://` and `wss://` fail with a clear error and
 nothing is sent in cleartext.
+
+All `https://` calls share one client (`keepalive.rs`), so a call goes out on
+the connection the last one to that provider left open, for up to 30 s, and
+saves the time a new one takes: about 20 ms to OpenAI, OpenRouter and Groq,
+11 ms to Anthropic and 103 ms to Gemini in an earlier measurement on the
+development PC, which is not a result of this change. Keys, other
+headers and timeouts belong to each request, never to the client. When a
+server closes a kept connection just as a request goes out on it, that request
+is sent once more on a new one, and only when no byte of a reply had come and
+the task was not stopped. The server may have received the first copy too.
+
+A kept connection can also die without a word (a VPN is switched, a firewall
+forgets it). The next call on it then waits for its whole timeout and fails,
+which it would not have on a new connection: up to 60 s for the planner, 30 s
+for a decider or cloud speech. The call after it opens a new connection, so
+one such break costs one call (and any others under way at that moment).
 
 ### On-device speech (`onnx` feature)
 
@@ -623,7 +712,12 @@ All offline; every URL is http://127.0.0.1.
 - Run logs: the `turn` record has no `context` (Python's leaves out
   private hints; this brain logs none), and timings have no app-response
   or feedback clocks (no screen-change watchers yet), so replay shows `-`
-  there. Token counts are null.
+  there. `input_tokens` and `output_tokens` are what a chat-completions
+  server reports at the end of its stream (`openrouter:`, `deepseek:`,
+  `vercel:`, local servers), and null for the other providers, for a server
+  that reports none and for a turn that ended early. `cached_tokens` (how
+  many of the input tokens came from the provider's cache) and `served_by`
+  (`openrouter:` only) are there only when they were reported.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
   turn) are as in Python. The watch ends with its turn.

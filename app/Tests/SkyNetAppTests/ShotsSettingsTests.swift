@@ -14,8 +14,8 @@ private final class MemoryDefaults: UserDefaults {
 /// Regression: `--shot onboarding-try` set the Demo model in the user's own
 /// settings, so the real install kept planning without ever acting.
 @Test func shotsNeverWriteTheUsersSettings() {
-    let before = (AppState.store, HistoryStore.enabled)
-    defer { (AppState.store, HistoryStore.enabled) = before }
+    let before = (AppState.store, HistoryStore.enabled, AppState.memoryDirectory)
+    defer { (AppState.store, HistoryStore.enabled, AppState.memoryDirectory) = before }
     let marker = "shots-isolation-\(UUID().uuidString)"
 
     // A shot's own store is a named throwaway suite, never the standard settings.
@@ -25,6 +25,7 @@ private final class MemoryDefaults: UserDefaults {
     Shots.isolateSettings(store: MemoryDefaults())
     #expect(AppState.store !== UserDefaults.standard)
     #expect(HistoryStore.enabled == false)
+    #expect(AppState.memoryDirectory.lastPathComponent.hasPrefix("skynet-shots-"))
 
     // What a shot sets (provider Demo) lands in that store only.
     AppState.store.set("Demo", forKey: marker)

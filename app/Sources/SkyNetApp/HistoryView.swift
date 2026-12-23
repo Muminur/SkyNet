@@ -21,6 +21,11 @@ struct HistoryView: View {
         return term.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(term) }
     }
 
+    /// What the empty view says. `trouble`: why saved tasks are not shown.
+    static func emptyText(query: String, trouble: String?) -> String {
+        searchTerm(query).isEmpty ? trouble ?? "No tasks yet" : "No tasks match your search"
+    }
+
     var groups: [(String, [TaskRecord])] {
         let cal = Calendar.current
         var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []
@@ -43,6 +48,9 @@ struct HistoryView: View {
                         ForEach(g.1) { t in row(t).tag(t.id) }
                     }
                 }
+                if !state.tasks.isEmpty, state.history.unread, let why = state.history.trouble {
+                    Text(why).font(T.caption).foregroundStyle(P.ink2)
+                }
             }
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
             .navigationSplitViewColumnWidth(230)
@@ -50,12 +58,14 @@ struct HistoryView: View {
             if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
                 detail(t)
             } else {
-                Text(Self.searchTerm(query).isEmpty ? "No tasks yet" : "No tasks match your search").font(T.body).foregroundStyle(P.ink2)
+                Text(Self.emptyText(query: query, trouble: state.history.trouble)).font(T.body).foregroundStyle(P.ink2)
+                    .multilineTextAlignment(.center).padding(20)
             }
         }
         .tint(P.canopy)
         .frame(width: 780, height: 520)
         .onAppear {
+            state.historyOpened()
             if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }
         }
     }

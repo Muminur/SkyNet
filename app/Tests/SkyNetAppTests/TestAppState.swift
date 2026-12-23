@@ -1,0 +1,61 @@
+import Foundation
+import SkyNetCore
+import Testing
+@testable import SkyNetApp
+
+/// A new folder path inside the package build folder, not created yet.
+func testScratch() -> URL {
+    URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent(".build/test-scratch/\(UUID().uuidString)")
+}
+
+/// An AppState with its own history and memory files, never the user's: just
+/// opening a damaged one renames it. Nothing is created before a save.
+@MainActor
+func testAppState(store: UserDefaults, in folder: URL = testScratch(),
+                  now: @escaping () -> TimeInterval = UserFile.uptime) -> AppState {
+    AppState(store: store, memory: MemoryStore(directory: folder.appendingPathComponent("memory"), now: now),
+             history: HistoryStore(url: folder.appendingPathComponent("history.json"), now: now))
+}
+
+/// A choice that is saved and cannot be understood never becomes a less
+/// private or less careful one than the user may have picked.
+@MainActor
+@Test func savedChoicesThatCannotBeUnderstoodFallBackToTheCarefulOne() throws {
+    let suite = "skynet.tests.careful.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let fresh = testAppState(store: store)
+    #expect(fresh.mode == .background && fresh.captureMode == .screen && fresh.pointerTolerance == .standard)
+    #expect(!fresh.voiceLocal && fresh.speechModel.isEmpty && fresh.companion.memoryEnabled)
+    #expect(fresh.savedDataNotice == nil)
+
+    for key in ["mode", "captureMode", "pointerTolerance", "speechModel", "voiceLocal", "voiceOn", "voiceEngine", "confirmRisky"] {
+        store.set("from-a-newer-build", forKey: key)
+    }
+    store.set(Data("not json".utf8), forKey: CompanionSettings.defaultsKey)
+    let s = testAppState(store: store)
+    #expect(s.mode == .dryRun && s.captureMode == .app && s.pointerTolerance == .sensitive)
+    #expect(s.voiceLocal && s.speechModel == LocalSpeechModel.defaultID)
+    #expect(!s.voiceOn && s.voiceEngine == .system && s.confirmRisky)
+    #expect(!s.companion.memoryEnabled)
+    // Said once, with what is used now and never the saved value.
+    #expect(s.savedDataNotice == "SkyNet could not understand these saved settings, so it plays safe: "
+        + "Shortcuts and microphone (now the defaults), Memory (now off), Mode (now Dry run), "
+        + "Screen sharing (now Private mode: one app), Speech model (now Parakeet v3), Voice stays on this Mac (now on), "
+        + "Voice engine (now on this Mac), Pointer tolerance (now Sensitive). Choose again to change them.")
+    s.dismissSavedDataNotice()
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "a task"))
+    #expect(s.savedDataNotice == nil)
+    #expect(testAppState(store: store).savedDataNotice == nil)  // nor at the next launch
+    store.set("guide", forKey: "mode")
+    #expect(testAppState(store: store).savedDataNotice == nil)
+    store.set("from-a-newer-build", forKey: "mode")  // it was fine in between: said again, alone
+    #expect(testAppState(store: store).savedDataNotice?.contains("safe: Mode (now Dry run). Choose") == true)
+
+    store.set("", forKey: "speechModel")  // the cloud, picked by the user
+    store.set(false, forKey: "voiceLocal")
+    store.set("guide", forKey: "mode")
+    let chosen = testAppState(store: store)
+    #expect(chosen.speechModel.isEmpty && !chosen.voiceLocal && chosen.mode == .guide)
+}

@@ -15,6 +15,11 @@ use crate::session::{Cmd, Event};
 /// Shorter than this, Ctrl+Space was a tap: nothing is sent.
 pub const MIN_HOLD: Duration = Duration::from_millis(250);
 
+/// The most a microphone that was closed may take for each chunk of its last
+/// words (not for all of them together); one that hangs hands over none, so it
+/// holds the request back this long once.
+const LAST_WORDS: Duration = Duration::from_millis(100);
+
 /// Shown instead of listening when speech to text is off.
 pub const VOICE_OFF: &str =
     "Voice is off, so SkyNet is not listening. Turn on speech to text in Settings > Voice, then hold Ctrl+Space to talk.";
@@ -53,6 +58,12 @@ impl Gate {
 /// Where microphone chunks come from: the real microphone, or a fake.
 pub trait Chunks: Send + 'static {
     fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError>;
+
+    /// Closes the source, from any thread: `recv` then gives what was heard
+    /// up to that moment and `Disconnected`. None: it cannot be told.
+    fn closer(&self) -> Option<Box<dyn Fn() + Send>> {
+        None
+    }
 }
 
 impl Chunks for Receiver<Vec<u8>> {
@@ -66,6 +77,7 @@ impl Chunks for Receiver<Vec<u8>> {
 /// microphone closed) when the thread ends.
 pub struct Listening {
     end: Sender<bool>,
+    close: Option<Box<dyn Fn() + Send>>,
     thread: Option<JoinHandle<bool>>,
 }
 
@@ -74,6 +86,9 @@ impl Listening {
     /// Live's open stream.
     pub fn start(mut source: impl Chunks, out: Sender<Cmd>, talk: bool) -> Result<Listening, String> {
         let (end, ended) = channel::<bool>();
+        let close = source.closer();
+        // What a source that was closed still says, and then that it is over.
+        let last = if close.is_some() { LAST_WORDS } else { Duration::ZERO };
         let thread = std::thread::Builder::new()
             .name("skynet-listen".into())
             .spawn(move || {
@@ -104,28 +119,31 @@ impl Listening {
                     return false;
                 }
                 // What the microphone already heard, then the end.
-                while let Ok(pcm) = source.recv(Duration::ZERO) {
+                while let Ok(pcm) = source.recv(last) {
                     if !pass(&mut gate, pcm) {
                         return false;
                     }
                 }
-                drop(source);
                 if !talk {
                     return true;
                 }
+                // The microphone closes after the end is on its way, not before.
                 match gate.end(start.elapsed()) {
                     Some(rest) => send(rest) && out.send(Cmd::AudioEnd).is_ok(),
                     None => false,
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Listening { end, thread: Some(thread) })
+        Ok(Listening { end, close, thread: Some(thread) })
     }
 
     /// The keys came up (or Live went off): what was heard goes out, then
     /// the end. False when nothing went to the brain (a tap, no session).
     pub fn finish(mut self) -> bool {
         let _ = self.end.send(true);
+        if let Some(close) = &self.close {
+            close();
+        }
         self.thread.take().is_some_and(|t| t.join().unwrap_or(false))
     }
 
@@ -463,6 +481,10 @@ mod tests {
         assert_eq!(g.end(MIN_HOLD), Some(vec![vec![1, 0]]), "long enough, no chunk since: the rest goes out");
     }
 
+    /// A hold well past a tap: on a busy PC the listening thread, which has the
+    /// clock, may start much later than the test asks it to.
+    const HOLD: Duration = Duration::from_millis(750);
+
     fn drain(rx: &Receiver<Cmd>) -> Vec<String> {
         let mut seen = vec![];
         while let Ok(c) = rx.recv_timeout(Duration::from_millis(500)) {
@@ -481,12 +503,78 @@ mod tests {
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         mic.send(vec![2, 0]).unwrap();
         std::thread::sleep(50 * MS);
         mic.send(vec![3, 0]).unwrap();
         assert!(l.finish(), "a hold reaches the brain");
         assert_eq!(drain(&cmds), ["audio 1", "audio 2", "audio 3", "end"]);
+    }
+
+    /// A microphone that keeps what it hears until it is closed, and takes
+    /// `slow` to go away.
+    struct FakeMic {
+        chunks: Receiver<Vec<u8>>,
+        close: Sender<()>,
+        slow: Duration,
+    }
+
+    impl Chunks for FakeMic {
+        fn recv(&mut self, wait: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+            self.chunks.recv_timeout(wait)
+        }
+
+        fn closer(&self) -> Option<Box<dyn Fn() + Send>> {
+            let close = self.close.clone();
+            Some(Box::new(move || {
+                let _ = close.send(());
+            }))
+        }
+    }
+
+    impl Drop for FakeMic {
+        fn drop(&mut self) {
+            std::thread::sleep(self.slow);
+        }
+    }
+
+    #[test]
+    fn the_last_words_go_out_and_the_end_waits_for_no_closing_microphone() {
+        let (mic, chunks) = channel();
+        let (close, closed) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(FakeMic { chunks, close, slow: 600 * MS }, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::spawn(move || {
+            let _ = closed.recv();
+            let _ = mic.send(vec![2, 0]); // heard since the last chunk
+        });
+        std::thread::sleep(HOLD);
+        let t0 = Instant::now();
+        let keys_up = std::thread::spawn(move || l.finish());
+        let mut seen = vec![];
+        while !matches!(seen.last(), Some(Cmd::AudioEnd)) {
+            seen.push(cmds.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        let took = t0.elapsed();
+        let audio: Vec<u8> = seen.iter().filter_map(|c| if let Cmd::Audio(pcm) = c { Some(pcm[0]) } else { None }).collect();
+        assert_eq!((audio, seen.len()), (vec![1, 2], 3), "all of it, then the end");
+        assert!(took < 300 * MS, "the end came {took:?} after the keys came up");
+        assert!(keys_up.join().unwrap());
+    }
+
+    #[test]
+    fn a_microphone_that_hangs_does_not_hold_the_end_back() {
+        let (mic, chunks) = channel();
+        let (close, _never) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(FakeMic { chunks, close, slow: Duration::ZERO }, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::sleep(HOLD);
+        let t0 = Instant::now();
+        assert!(l.finish());
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_eq!(drain(&cmds), ["audio 1", "end"]);
     }
 
     #[test]
@@ -504,7 +592,7 @@ mod tests {
         let (mic, chunks) = channel();
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         l.cancel();
         let _ = mic.send(vec![1, 0]);
         assert!(!drain(&cmds).contains(&"end".to_string()), "Stop is not a request");
@@ -516,7 +604,7 @@ mod tests {
         let (out, cmds) = channel();
         let l = Listening::start(chunks, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
-        std::thread::sleep(MIN_HOLD + 50 * MS);
+        std::thread::sleep(HOLD);
         drop(mic);
         std::thread::sleep(50 * MS);
         assert!(l.finish());

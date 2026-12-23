@@ -50,6 +50,7 @@ pub mod ui;
 pub mod update;
 #[cfg(windows)]
 pub mod update_win;
+pub mod userfile;
 pub mod voice;
 
 pub use settings::Settings;
