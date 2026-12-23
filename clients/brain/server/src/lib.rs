@@ -36,6 +36,8 @@ pub mod image;
 pub mod ids;
 pub mod instant;
 pub mod jpeg;
+#[cfg(feature = "tls")]
+mod keepalive;
 pub mod live;
 pub mod live_backends;
 pub mod live_resolve;

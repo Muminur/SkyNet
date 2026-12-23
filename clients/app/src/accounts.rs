@@ -468,9 +468,11 @@ mod tests {
         }
     }
 
+    /// For probes that answer at once: `detect` returns when all have, so a
+    /// long limit costs nothing and a busy machine does not run into it.
     fn run(f: Fake) -> (Vec<(Cli, Account)>, Vec<String>) {
         let f = Arc::new(f);
-        let found = detect(f.clone(), Duration::from_millis(200), Duration::from_millis(500));
+        let found = detect(f.clone(), Duration::from_secs(10), Duration::from_secs(10));
         let mut ran = f.ran.lock().unwrap().clone();
         ran.sort();
         (found, ran)
@@ -506,7 +508,8 @@ mod tests {
     #[test]
     fn a_hanging_cli_times_out_without_holding_up_the_others() {
         let mut f = Fake::default().with("codex", None).with("claude", None).with("agy", Some((0, "")));
-        f.delay.insert("agy", Duration::from_millis(20));
+        // Long enough for the others to start meanwhile on a busy machine.
+        f.delay.insert("agy", Duration::from_millis(500));
         let f = Arc::new(f);
         // A wide timeout: a busy machine must not time out the answering one.
         let found = detect(f.clone(), Duration::from_millis(1500), Duration::from_millis(2000));
@@ -528,7 +531,7 @@ mod tests {
         let mut f = Fake::default().with("agy", Some((0, "")));
         f.delay.insert("agy", Duration::from_secs(3));
         let start = Instant::now();
-        let (found, _) = run(f);
+        let found = detect(Arc::new(f), Duration::from_millis(200), Duration::from_millis(500));
         assert_eq!(found[2], (Cli::Antigravity, Account::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(2), "detect never waits on a stuck probe");
     }
