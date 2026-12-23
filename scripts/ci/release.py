@@ -200,9 +200,8 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
     if set(up) != {f.name for f in files}:
         raise Refused(f"{tag} has {', '.join(sorted(up)) or 'no files'} after the upload; it stays hidden")
     for f in files:
-        digest = up[f.name].get("digest")
-        if up[f.name]["size"] != f.stat().st_size or digest not in (None, f"sha256:{release_files.sha256(f)}"):
-            raise Refused(f"{f.name} on GitHub is not the file that was uploaded; {tag} stays hidden")
+        if up[f.name].get("digest") != f"sha256:{release_files.sha256(f)}":
+            raise Refused(f"{f.name} on GitHub is not shown to be the file that was uploaded; {tag} stays hidden")
 
     if not ours(release):
         return False

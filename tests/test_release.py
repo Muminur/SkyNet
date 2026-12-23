@@ -115,6 +115,7 @@ class FakeGitHub:
         self.fail_after: int | None = None
         self.seen_public: list[list[str]] = []
         self.damage = False
+        self.no_digest = False
 
     def add(self, *, draft: bool = False, body: str | None = "Mine.", files: list[str] = ()) -> dict:
         new = {"id": len(self.releases) + 1, "tag_name": TAG, "draft": draft, "body": body, "assets": []}
@@ -193,6 +194,8 @@ class FakeGitHub:
                 self.attach(target, path.name, b"", state="starter")
                 raise release.Refused("gh release upload failed: HTTP 500")
             self.attach(target, path.name, b"?" * path.stat().st_size if self.damage else path.read_bytes())
+            if self.no_digest:
+                target["assets"][-1]["digest"] = None
             self.look()
 
 
@@ -375,6 +378,17 @@ def test_the_marker_never_reaches_a_public_release(hub, run, text):
     assert run() == 0
     assert "Hidden by release.yml" not in hub.releases[0]["body"]
     assert hub.releases[0]["body"].strip() == "New."
+
+
+def test_a_file_without_a_digest_is_not_published(hub, run, capsys):
+    """Its size alone does not prove that it is the file that was checked."""
+    hub.no_digest = True
+    assert run() == 1
+    assert "stays hidden" in capsys.readouterr().out
+    assert hub.releases[0]["draft"] and not hub.seen_public
+    hub.no_digest = False
+    assert run() == 0
+    assert_public(hub, NOTES)
 
 
 @pytest.fixture
