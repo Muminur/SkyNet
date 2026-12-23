@@ -15,6 +15,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::history::{self, History};
 use crate::journal::Journal;
 use crate::notes::{self, Answer, Choice, Runner, RunningApp};
+use crate::userfile::Trouble;
 use crate::ui::{HistoryRow, HistoryWindow, MemoryWindow, NoteApp, StepRow, Theme};
 
 pub const HISTORY_TITLE: &str = "SkyNet History";
@@ -60,6 +61,8 @@ pub struct HistoryModel {
     pub detail: Option<Detail>,
     pub empty_text: String,
 }
+
+const NO_TASKS: &str = "No tasks yet";
 
 /// What the History window shows for `query`, `page` and the selected task:
 /// that task when it is on the page, else the newest finished one there,
@@ -114,7 +117,7 @@ pub fn history_model(
     let count = |n: usize| if n == 1 { "1 task".to_string() } else { format!("{n} tasks") };
     let page_label =
         if p.pages > 1 { format!("Page {} of {} · {}", p.page + 1, p.pages, count(p.total)) } else { count(p.total) };
-    let empty_text = if !query.trim().is_empty() { "No tasks match your search" } else { "No tasks yet" };
+    let empty_text = if !query.trim().is_empty() { "No tasks match your search" } else { NO_TASKS };
     HistoryModel {
         rows,
         page: p.page,
@@ -123,6 +126,23 @@ pub fn history_model(
         has_older: p.page + 1 < p.pages,
         detail,
         empty_text: empty_text.into(),
+    }
+}
+
+impl HistoryModel {
+    /// Says what is wrong with `history.json`: earlier tasks that cannot be
+    /// read are no "No tasks yet".
+    pub fn with_trouble(mut self, trouble: Option<&Trouble>) -> HistoryModel {
+        let Some(trouble) = trouble else { return self };
+        let (none, some) = match trouble {
+            Trouble::Unread(_) => ("Earlier tasks cannot be read right now", "earlier ones cannot be read now"),
+            Trouble::Unsaved(_) => ("History cannot be saved right now", "not saved yet"),
+        };
+        if self.empty_text == NO_TASKS {
+            self.empty_text = none.into();
+        }
+        self.page_label = format!("{} · {some}", self.page_label);
+        self
     }
 }
 
@@ -190,6 +210,10 @@ pub struct Hooks {
     pub utc_offset_s: Box<dyn Fn() -> i64>,
     /// Hands `memory.set` text to the session.
     pub send_memory: Box<dyn Fn(String)>,
+    /// Tells the person something about their files (`Journal::take_notices`).
+    pub tell: Box<dyn Fn(String)>,
+    /// Takes that back: it no longer holds.
+    pub untell: Box<dyn Fn(String)>,
     /// Hands a History replay's request to the session.
     pub replay: Box<dyn Fn(String)>,
     /// Puts text on the clipboard.
@@ -310,7 +334,7 @@ impl Panels {
             let j = lock(&self.journal);
             let v = self.view.borrow();
             let (now, offset) = (history::now_ms(), (self.hooks.utc_offset_s)());
-            history_model(&j.history, &v.query, v.page, v.selected.as_deref(), now, offset)
+            history_model(&j.history, &v.query, v.page, v.selected.as_deref(), now, offset).with_trouble(j.history_trouble())
         };
         {
             let mut v = self.view.borrow_mut();
@@ -364,7 +388,7 @@ impl Panels {
         w.set_memory_on(j.memory_on);
         w.set_preferences(texts(&j.memory.contents.preferences));
         w.set_remembered(texts(&j.memory.contents.tasks));
-        w.set_memory_status(j.problem.clone().unwrap_or_default().into());
+        w.set_memory_status(j.memory_trouble().unwrap_or_default().into());
     }
 
     /// Runs `plan` (then lists) off the UI thread; with `apps`, also reads
@@ -504,10 +528,7 @@ impl Panels {
             self.memory.on_clear_memory(move || {
                 let Some(p) = me() else { return };
                 let cleared = lock(&p.journal).clear_memory();
-                match cleared {
-                    Ok(text) => (p.hooks.send_memory)(text),
-                    Err(e) => lock(&p.journal).problem = Some(e),
-                }
+                (p.hooks.send_memory)(cleared);
                 p.fill_memory();
             });
         }
@@ -593,10 +614,21 @@ impl Panels {
                 }
             });
         }
-        // Open windows follow the journal (new tasks, steps, memory).
+        // Files that could not be read or saved are tried again here (nothing
+        // is read or written while there are none), what became of them is
+        // told, and open windows follow the journal (new tasks, steps, memory).
         self._timer.start(slint::TimerMode::Repeated, Duration::from_millis(700), move || {
             let Some(p) = me() else { return };
-            let serial = lock(&p.journal).serial;
+            let (serial, memory, solved, notices) = {
+                let mut j = lock(&p.journal);
+                let memory = j.retry(history::now_ms());
+                (j.serial, memory, j.take_solved(), j.take_notices())
+            };
+            if let Some(text) = memory {
+                (p.hooks.send_memory)(text);
+            }
+            solved.into_iter().for_each(|n| (p.hooks.untell)(n));
+            notices.into_iter().for_each(|n| (p.hooks.tell)(n));
             let drawn = p.view.borrow().drawn;
             if p.history.window().is_visible() && drawn.0 != serial {
                 p.fill_history();
@@ -675,6 +707,21 @@ mod tests {
         let none = history_model(&h, "zzz", 0, Some(&running), T, 0);
         assert_eq!((none.rows.len(), none.detail, none.empty_text.as_str()), (0, None, "No tasks match your search"));
         assert_eq!(none.page_label, "0 tasks");
+    }
+
+    #[test]
+    fn history_says_that_its_file_cannot_be_read() {
+        let unread = Trouble::Unread("held".into());
+        let mut h = History::default();
+        let empty = history_model(&h, "", 0, None, T, 0);
+        assert_eq!(empty.clone().with_trouble(None), empty);
+        assert_eq!(empty.with_trouble(Some(&unread)).empty_text, "Earlier tasks cannot be read right now");
+        h.update(&up("1", "done", "save it"), T);
+        let shown = |t: &Trouble| history_model(&h, "", 0, None, T, 0).with_trouble(Some(t)).page_label;
+        assert_eq!(shown(&unread), "1 task · earlier ones cannot be read now");
+        assert_eq!(shown(&Trouble::Unsaved("full".into())), "1 task · not saved yet");
+        let none = history_model(&h, "zzz", 0, None, T, 0).with_trouble(Some(&unread));
+        assert_eq!(none.empty_text, "No tasks match your search");
     }
 
     #[test]

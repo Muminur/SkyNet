@@ -14,7 +14,7 @@ and the theme.
 | One SkyNet | `instance.rs` | A second start shows the first one's popover and ends, or says so when that one does not answer; one started while the old one quits (an update) waits for it |
 | Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
-| History, Memory, notes | `history.rs`, `memory.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
+| History, Memory, notes | `history.rs`, `memory.rs`, `userfile.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
 | Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
 | Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
@@ -340,6 +340,35 @@ The real microphone is checked by an ignored test:
   time as the Mac copies it (`click 712 116<TAB>0.42 s`; the time
   is the command's clocks from `clock.report`, 0.00 s when none came)
   (`panels.rs`, `session.rs`).
+- *A history or memory file SkyNet cannot use* is never written over
+  (`userfile.rs`); only a file that is not there counts as empty (a link to
+  a file that is not there does not). At start a file another program holds
+  is waited for, up to 0.8 s each. If it still cannot be read (held, no
+  permission), what you do is kept for this run and memory still goes to the
+  planner. SkyNet tries again before every save, every five seconds and when
+  it closes; once it works, the old entries go below the new ones and both
+  are saved. If it never works before SkyNet closes, that run's entries are
+  lost, and a password learned in that run is not masked in the old file. A
+  save that fails is tried again the same way.
+  A sync or restore tool may take such a file away and put it back: a new
+  one takes its place only when there is something to save and the file has
+  been gone for five seconds, and SkyNet goes on looking for it until then.
+  One that comes back later, over the new file, is replaced by the next save
+  without being read.
+  A file that is damaged or from a newer SkyNet is renamed to
+  `history.json.unreadable-<time>` (or `memory.json.unreadable-<time>`) and a
+  new one is started. Five copies of each are kept: the oldest, which may be
+  the only full one, and the newest four. The popover and `app.log` say when
+  a file cannot be read or was set aside, and the History window says when
+  earlier tasks cannot be read or new ones are not saved yet. Copies set aside
+  stay as they were, so a password masked in History later is not masked in
+  them; delete History's by hand when you do not need them. Clearing Memory
+  deletes `memory.json` and its copies. What it cannot delete is named in the
+  Memory window and tried again every five seconds and when SkyNet closes.
+  Clearing it while the file is away is final too: one that comes back is
+  replaced by the next save without being merged, on purpose, because you
+  asked to forget it (with no save before SkyNet closes, the next start
+  reads it).
 - *Memory* (Settings switch, on by default) keeps the tasks you start and
   the preferences you state ("remember that I use Teams") in
   `%LOCALAPPDATA%\SkyNet\memory.json`; anything that looks like a key or a

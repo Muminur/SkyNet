@@ -4,12 +4,14 @@
 //! planner prompt for the model the user chose (`memory.set`). Settings
 //! turns it on or off; the Memory window shows it and clears it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths::write_atomic;
+use crate::userfile::UserFile;
 
+/// The format `memory.json` has.
+const VERSION: u32 = 1;
 pub const MAX_TASKS: usize = 12;
 pub const MAX_PREFERENCES: usize = 12;
 pub const MAX_ENTRY_CHARS: usize = 200;
@@ -34,7 +36,7 @@ pub struct Contents {
 
 impl Default for Contents {
     fn default() -> Self {
-        Contents { version: 1, tasks: vec![], preferences: vec![] }
+        Contents { version: VERSION, tasks: vec![], preferences: vec![] }
     }
 }
 
@@ -45,18 +47,29 @@ impl Contents {
 }
 
 pub struct MemoryStore {
-    pub path: PathBuf,
+    /// `memory.json`: never written over while it holds something unread.
+    pub file: UserFile,
     pub contents: Contents,
 }
 
 impl MemoryStore {
-    /// The store at `path`, read now (missing or broken: empty).
+    /// The store at `path`, read now (empty when there is no file, and until
+    /// one that cannot be read now can be: `file` has the notice).
     pub fn open(path: &Path) -> MemoryStore {
-        let contents = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
-        MemoryStore { path: path.to_path_buf(), contents }
+        let mut m = MemoryStore { file: UserFile::new(path), contents: Contents::default() };
+        let _ = m.read();
+        m
+    }
+
+    /// Unless it is known: what the file holds goes below what this run
+    /// remembered. True when it was read now.
+    fn read(&mut self) -> Result<bool, String> {
+        let parse = |t: &str| crate::userfile::parse_json::<Contents>(t, VERSION.into(), "tasks");
+        let Some(mut older) = self.file.read(parse)? else { return Ok(false) };
+        mask(&mut older, &self.file.take_secrets());
+        merge(&mut self.contents.tasks, older.tasks, MAX_TASKS);
+        merge(&mut self.contents.preferences, older.preferences, MAX_PREFERENCES);
+        Ok(true)
     }
 
     /// Record a task the user asked for, and the preference it states, if any.
@@ -102,35 +115,52 @@ impl MemoryStore {
     /// `secret` (a password entry's text) masked in every task and
     /// preference kept; saved when anything changed. True then.
     pub fn scrub(&mut self, secret: &str) -> Result<bool, String> {
-        let secrets = [secret.to_string()];
-        let mut changed = false;
-        for e in self.contents.tasks.iter_mut().chain(self.contents.preferences.iter_mut()) {
-            let new = crate::session::scrubbed(&e.text, &secrets);
-            if new != e.text {
-                e.text = new;
-                changed = true;
-            }
-        }
-        if changed {
+        let read = self.read();
+        self.file.secret(secret);
+        let changed = mask(&mut self.contents, &[secret.to_string()]);
+        // What was read now had the passwords from before masked: saved too.
+        if changed || read == Ok(true) {
             self.save()?;
+            return Ok(true);
         }
-        Ok(changed)
+        read
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&self.contents).map_err(|e| e.to_string())?;
-        write_atomic(&self.path, &text)
-    }
-
-    /// Forget everything: the file goes too.
-    pub fn clear(&mut self) -> Result<(), String> {
-        self.contents = Contents::default();
-        match std::fs::remove_file(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("cannot remove {}: {e}", self.path.display()))
+    /// Reads, saves and clears again after trouble. True when it was saved.
+    pub fn retry(&mut self) -> Result<bool, String> {
+        if self.file.uncleared().is_some() {
+            if self.contents.is_empty() {
+                self.clear();
+                return Ok(false);
             }
-            _ => Ok(()),
+            // What is remembered since goes over the file by the save below.
+            if self.file.trouble().is_none() {
+                self.file.remove_copies();
+            }
         }
+        // An empty memory is saved too when the file is known: what was
+        // dropped from it is still in there.
+        let unsaved = self.file.known() && self.file.trouble().is_some();
+        let read = self.read()?;
+        // Nothing to save over a file that was not read: none is made.
+        if read || unsaved || (!self.file.known() && !self.contents.is_empty()) {
+            self.save()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.read()?;
+        let text = serde_json::to_string_pretty(&self.contents).map_err(|e| e.to_string())?;
+        self.file.write(&text)
+    }
+
+    /// Forget everything: the file goes too, and any copy of it set aside.
+    /// What cannot be deleted now (`UserFile::uncleared`) `retry` deletes.
+    pub fn clear(&mut self) {
+        self.contents = Contents::default();
+        self.file.remove();
     }
 
     /// The short context the planner gets ("" when empty).
@@ -143,6 +173,29 @@ fn remember(list: &mut Vec<Entry>, text: String, at_ms: u64, max: usize) {
     list.retain(|e| e.text.to_lowercase() != text.to_lowercase());
     list.insert(0, Entry { text, at_ms });
     list.truncate(max);
+}
+
+/// `older` entries below the ones in `list`, without repeats.
+fn merge(list: &mut Vec<Entry>, older: Vec<Entry>, max: usize) {
+    for e in older {
+        if !list.iter().any(|n| n.text.to_lowercase() == e.text.to_lowercase()) {
+            list.push(e);
+        }
+    }
+    list.truncate(max);
+}
+
+/// `secrets` masked in every entry. True when anything changed.
+fn mask(c: &mut Contents, secrets: &[String]) -> bool {
+    let mut changed = false;
+    for e in c.tasks.iter_mut().chain(c.preferences.iter_mut()) {
+        let new = crate::session::scrubbed(&e.text, secrets);
+        if new != e.text {
+            e.text = new;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn context(c: &Contents) -> String {
@@ -205,6 +258,7 @@ pub fn remembers(origin: Option<&str>, state: &str, memory_on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("skynet-app-memory-{name}-{}", std::process::id())).join("memory.json")
@@ -233,10 +287,10 @@ mod tests {
         }
         assert_eq!(m.contents.tasks.len(), MAX_TASKS);
         assert_eq!(m.contents.tasks[0].text, "task 19");
-        m.clear().unwrap();
+        m.clear();
         assert!(m.contents.is_empty() && !path.exists());
         assert!(MemoryStore::open(&path).contents.is_empty());
-        m.clear().unwrap(); // twice is fine
+        m.clear(); // twice is fine
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
