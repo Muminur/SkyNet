@@ -6,18 +6,46 @@
 //! damaged, from a newer SkyNet) is set aside under another name, and only
 //! then is a new one started.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::paths::write_atomic;
 
-/// Copies set aside that are kept per file; the oldest go first.
+/// Copies set aside that are kept per file: the oldest, which may be the only
+/// full one, and the newest others.
 pub const KEEP_ASIDE: usize = 5;
+
+/// A file held for a moment (a virus scanner at sign-in) is waited for the
+/// first time it is read, up to this often.
+const WAITS: u32 = 4;
+const WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 200 });
+
+/// What is wrong with the file right now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trouble {
+    /// It is there and what it holds is not known.
+    Unread(String),
+    /// What this run has is not in it yet.
+    Unsaved(String),
+}
+
+impl Trouble {
+    pub fn why(&self) -> &str {
+        match self {
+            Trouble::Unread(why) | Trouble::Unsaved(why) => why,
+        }
+    }
+}
 
 pub struct UserFile {
     path: PathBuf,
     /// What the file holds is known: it was read, or written by this run.
     /// Until then nothing is written over it.
     known: bool,
+    trouble: Option<Trouble>,
+    /// Waits left for the first read; none after it.
+    waits: u32,
     /// Password entries learned while it was not: masked in what it turns
     /// out to hold.
     secrets: Vec<String>,
@@ -29,11 +57,24 @@ pub struct UserFile {
 
 impl UserFile {
     pub fn new(path: &Path) -> UserFile {
-        UserFile { path: path.to_path_buf(), known: false, secrets: vec![], notice: None, logged: String::new() }
+        UserFile {
+            path: path.to_path_buf(),
+            known: false,
+            trouble: None,
+            waits: WAITS,
+            secrets: vec![],
+            notice: None,
+            logged: String::new(),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Until this is None again, reading and saving are worth another try.
+    pub fn trouble(&self) -> Option<&Trouble> {
+        self.trouble.as_ref()
     }
 
     /// Before a save, and at start: what the file holds, the first time it
@@ -41,19 +82,48 @@ impl UserFile {
     /// more: one that cannot be understood is set aside here). An error means
     /// the file is there and must not be written over.
     pub fn read<T>(&mut self, parse: impl Fn(&str) -> Result<T, String>) -> Result<Option<T>, String> {
+        self.read_waiting(parse, &mut || std::thread::sleep(WAIT))
+    }
+
+    fn read_waiting<T>(
+        &mut self,
+        parse: impl Fn(&str) -> Result<T, String>,
+        wait: &mut dyn FnMut(),
+    ) -> Result<Option<T>, String> {
         if self.known {
             return Ok(None);
         }
-        let bytes = match std::fs::read(&self.path) {
+        let mut waits = std::mem::take(&mut self.waits);
+        let read = loop {
+            match std::fs::read(&self.path) {
+                Err(e) if waits > 0 && held(&e) => {
+                    waits -= 1;
+                    wait();
+                }
+                r => break r,
+            }
+        };
+        let found = self.understand(read, parse);
+        self.trouble = found.as_ref().err().map(|why| Trouble::Unread(why.clone()));
+        found
+    }
+
+    fn understand<T>(
+        &mut self,
+        read: std::io::Result<Vec<u8>>,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let bytes = match read {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // (A link to a file that is not there is there itself.)
+            Err(e) if e.kind() == ErrorKind::NotFound && !self.exists() => return Ok(None),
             Err(e) => {
                 let why = format!("cannot read {}: {e}", self.path.display());
                 self.tell(
                     &why,
                     format!(
                         "SkyNet cannot read {} right now ({e}), so what it holds is not shown. The file is left as it \
-                         is. SkyNet tries again whenever there is something new to save in it.",
+                         is, and SkyNet keeps trying to read it.",
                         self.path.display()
                     ),
                 );
@@ -88,33 +158,40 @@ impl UserFile {
     /// Replace the file, after `read`: refused while it holds something that
     /// was not read.
     pub fn write(&mut self, text: &str) -> Result<(), String> {
-        if !self.known {
-            match std::fs::symlink_metadata(&self.path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(format!("{} was not read yet, so it is not written over", self.path.display())),
-            }
+        if !self.known && self.exists() {
+            let why = format!("{} was not read yet, so it is not written over", self.path.display());
+            self.trouble = Some(Trouble::Unread(why.clone()));
+            return Err(why);
         }
-        write_atomic(&self.path, text)?;
-        self.known = true;
-        self.secrets.clear();
-        Ok(())
+        let saved = write_atomic(&self.path, text);
+        self.trouble = saved.as_ref().err().map(|why| Trouble::Unsaved(why.clone()));
+        if saved.is_ok() {
+            self.known = true;
+            self.secrets.clear();
+        }
+        saved
+    }
+
+    /// Something is at the path, or may be.
+    fn exists(&self) -> bool {
+        !matches!(std::fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound)
     }
 
     /// The person asked to forget it: the file goes, and the copies set aside.
+    /// The error names every one that is still there.
     pub fn remove(&mut self) -> Result<(), String> {
         // Whatever it held is not wanted back, even when it cannot be removed now.
         self.known = true;
+        self.trouble = None;
         self.secrets.clear();
-        let mut failed = None;
+        let mut left = vec![];
         for p in std::iter::once(self.path.clone()).chain(self.aside().into_iter().map(|(_, p)| p)) {
             match std::fs::remove_file(&p) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    failed.get_or_insert(format!("cannot remove {}: {e}", p.display()));
-                }
+                Err(e) if e.kind() != ErrorKind::NotFound => left.push(format!("{} ({e})", p.display())),
                 _ => {}
             }
         }
-        failed.map_or(Ok(()), Err)
+        if left.is_empty() { Ok(()) } else { Err(format!("Still on this PC, could not be deleted: {}", left.join(", "))) }
     }
 
     /// What the person should be told about the file, once.
@@ -160,7 +237,7 @@ impl UserFile {
                 &why,
                 format!(
                     "SkyNet cannot understand {} and could not set it aside ({e}). The file is left as it is, and \
-                     nothing new is saved in it until that works.",
+                     nothing new is saved in it until that works. SkyNet keeps trying.",
                     self.path.display()
                 ),
             );
@@ -175,11 +252,19 @@ impl UserFile {
             ),
         );
         let extra = (older.len() + 1).saturating_sub(KEEP_ASIDE);
-        for (_, p) in older.drain(..extra) {
+        for (_, p) in older.drain(..).skip(1).take(extra) {
             let _ = std::fs::remove_file(p);
         }
         Ok(())
     }
+}
+
+/// Another program has it open, which may pass in a moment. No permission may
+/// not, and is not waited for.
+fn held(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+        || matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
 /// Reads what the app wrote: JSON of at most `version` that has `field`. The
@@ -212,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn a_few_copies_set_aside_are_kept_the_newest_ones() {
+    fn the_oldest_copy_set_aside_and_the_newest_others_are_kept() {
         let dir = temp("bounded");
         let path = dir.join("n.json");
         // Not copies of this file: never touched.
@@ -226,8 +311,10 @@ mod tests {
             assert!(f.take_notice().unwrap().contains("was kept as"));
             assert!(!path.exists());
             let kept: Vec<String> = f.aside().iter().map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
-            let first = (i + 1).saturating_sub(KEEP_ASIDE);
-            assert_eq!(kept, (first..=i).map(|n| format!("bad {n}")).collect::<Vec<_>>());
+            let newest = (i + 2).saturating_sub(KEEP_ASIDE).max(1);
+            let expected: Vec<String> =
+                std::iter::once(0).chain(newest..=i).map(|n| format!("bad {n}")).collect();
+            assert_eq!(kept, expected);
         }
         assert!(dir.join("n.json.unreadable-note").exists() && dir.join("m.json.unreadable-1").exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -253,6 +340,69 @@ mod tests {
         assert_eq!(f.read(number), Ok(None), "known from now on");
         f.write("8").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "8");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A scanner that holds the file for a moment at the start is waited for;
+    /// afterwards, and for any other error, nothing waits.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_waited_for_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("moment");
+        let path = dir.join("n.json");
+        std::fs::write(&path, "7").unwrap();
+        let hold = || Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+        let (mut held, mut waits) = (hold(), 0);
+        let mut f = UserFile::new(&path);
+        let read = f.read_waiting(number, &mut || {
+            waits += 1;
+            if waits == 2 {
+                held = None;
+            }
+        });
+        assert_eq!((read, waits, f.take_notice()), (Ok(Some(7)), 2, None), "read, and nothing to tell");
+        // Held on: given up after a few waits, and later reads never wait.
+        let _held = hold();
+        let (mut f, mut waits) = (UserFile::new(&path), 0);
+        assert!(f.read_waiting(number, &mut || waits += 1).is_err());
+        assert_eq!(waits, WAITS);
+        assert!(f.read_waiting(number, &mut || panic!("a save never waits")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_forbidden_file_is_not_waited_for() {
+        let dir = temp("no-wait");
+        let mut none = || panic!("waited");
+        assert_eq!(UserFile::new(&dir.join("n.json")).read_waiting(number, &mut none), Ok(None));
+        assert!(UserFile::new(&dir).read_waiting(number, &mut none).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A link whose target is gone (a folder kept elsewhere) is no first
+    /// start: said, and never replaced. Reading it says "not found" while the
+    /// link is there (Windows: links need rights, so a folder stands in).
+    #[test]
+    fn a_link_to_a_missing_file_is_unreadable() {
+        let dir = temp("link");
+        let path = dir.join("n.json");
+        std::fs::create_dir(&path).unwrap();
+        let not_found = || Err(ErrorKind::NotFound.into());
+        let mut f = UserFile::new(&path);
+        assert!(f.understand(not_found(), number).is_err());
+        assert!(f.take_notice().is_some() && f.write("1").is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(f.understand(not_found(), number), Ok(None), "nothing there: a first start");
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.json");
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let mut f = UserFile::new(&path);
+            assert!(f.read(number).is_err() && f.write("1").is_err());
+            std::fs::write(&target, "7").unwrap();
+            assert_eq!((f.read(number), f.trouble()), (Ok(Some(7)), None));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

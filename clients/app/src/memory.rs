@@ -121,8 +121,20 @@ impl MemoryStore {
         // What was read now had the passwords from before masked: saved too.
         if changed || read == Ok(true) {
             self.save()?;
+            return Ok(true);
         }
-        Ok(read? || changed)
+        read
+    }
+
+    /// Reads and saves again after trouble. True when it was saved.
+    pub fn retry(&mut self) -> Result<bool, String> {
+        let read = self.read()?;
+        // Nothing to save: no file is made for it.
+        if read || !self.contents.is_empty() {
+            self.save()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
