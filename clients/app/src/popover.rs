@@ -74,10 +74,20 @@ impl Kept {
         self.0.join("\n")
     }
 
+    /// `note` no longer holds: the next connection does not say it again.
+    pub fn forget(&mut self, note: &str) {
+        self.0.retain(|n| n != note);
+    }
+
     /// The new session is there: what the popover says now ("" for nothing).
     pub fn connected(&mut self) -> String {
         std::mem::take(&mut self.0).join("\n")
     }
+}
+
+/// The popover's message without `note`, which no longer holds.
+pub fn without(said: &str, note: &str) -> String {
+    said.lines().filter(|l| *l != note).collect::<Vec<_>>().join("\n")
 }
 
 /// A choice that applies now but could not be saved.
@@ -547,6 +557,16 @@ mod tests {
         k.add("The talk shortcut is unavailable.");
         assert_eq!(k.connected(), both);
         assert_eq!(k.connected(), "", "a later connection clears the message as before");
+    }
+
+    #[test]
+    fn a_note_that_no_longer_holds_is_not_said_again() {
+        let mut k = Kept::default();
+        k.add("Cannot read it right now.");
+        let said = k.add("The show/hide shortcut is not valid.");
+        k.forget("Cannot read it right now.");
+        assert_eq!(without(&said, "Cannot read it right now."), "The show/hide shortcut is not valid.");
+        assert_eq!(k.connected(), "The show/hide shortcut is not valid.");
     }
 
     #[test]

@@ -25,8 +25,6 @@ pub struct Journal {
     remembered: HashMap<String, String>,
     /// Bumped on every change, so an open window knows to redraw.
     pub serial: u64,
-    /// What "Clear memory" could not delete, until it could.
-    not_cleared: Option<String>,
     /// When `retry` last tried, in ms.
     tried_ms: u64,
     /// A task of the current session is running (History's Replay waits).
@@ -44,7 +42,6 @@ impl Journal {
             history_file: history_path.as_deref().map(UserFile::new),
             remembered: HashMap::new(),
             serial: 0,
-            not_cleared: None,
             tried_ms: 0,
             busy: false,
         };
@@ -75,16 +72,22 @@ impl Journal {
     }
 
     /// What is wrong with `memory.json`, for the Memory window.
-    pub fn memory_trouble(&self) -> Option<&str> {
-        self.not_cleared.as_deref().or(self.memory.file.trouble().map(Trouble::why))
+    pub fn memory_trouble(&self) -> Option<String> {
+        let f = &self.memory.file;
+        let all: Vec<&str> = f.trouble().map(Trouble::why).into_iter().chain(f.uncleared()).collect();
+        (!all.is_empty()).then(|| all.join("\n"))
     }
 
-    /// On a timer: reads, merges and saves what could not be read or saved
+    fn history_pending(&self) -> bool {
+        self.history_file.as_ref().is_some_and(UserFile::pending)
+    }
+
+    /// On a timer: reads, merges, saves and clears what could not be
     /// before, at most every `RETRY_MS`. Touches no file while nothing is
     /// wrong. Returns the new `memory.set` text when memory changed.
     pub fn retry(&mut self, now_ms: u64) -> Option<String> {
-        let trouble = self.history_trouble().is_some() || self.memory.file.trouble().is_some();
-        if !trouble || now_ms.abs_diff(self.tried_ms) < RETRY_MS {
+        let pending = self.history_pending() || self.memory.file.pending();
+        if !pending || now_ms.abs_diff(self.tried_ms) < RETRY_MS {
             return None;
         }
         self.tried_ms = now_ms;
@@ -93,15 +96,18 @@ impl Journal {
 
     /// `retry` without the wait, for when SkyNet closes.
     pub fn retry_now(&mut self) -> Option<String> {
-        if self.history_trouble().is_some() {
+        if self.history_pending() {
+            let before = self.history_trouble().cloned();
             match self.read_history() {
+                Ok(read) if read || !self.history.tasks.is_empty() => self.save_history(),
                 // Nothing to save: no file is made for it.
-                Ok(false) if self.history.tasks.is_empty() => self.serial += 1,
-                Ok(_) => self.save_history(),
-                Err(_) => {}
+                _ if self.history_trouble() != before.as_ref() => self.serial += 1,
+                _ => {}
             }
         }
-        self.memory.file.trouble()?;
+        if !self.memory.file.pending() {
+            return None;
+        }
         self.memory_change(MemoryStore::retry)
     }
 
@@ -109,10 +115,10 @@ impl Journal {
     /// what is remembered, saved or not (`memory_trouble` says so): a file
     /// that cannot be used keeps nothing from the planner.
     fn memory_change(&mut self, change: impl FnOnce(&mut MemoryStore) -> Result<bool, String>) -> Option<String> {
-        let (before, trouble) = (self.memory.contents.clone(), self.memory.file.trouble().cloned());
+        let (before, trouble) = (self.memory.contents.clone(), self.memory_trouble());
         let _ = change(&mut self.memory);
         let changed = self.memory.contents != before;
-        if changed || self.memory.file.trouble() != trouble.as_ref() {
+        if changed || self.memory_trouble() != trouble {
             self.serial += 1;
         }
         changed.then(|| self.context())
@@ -123,6 +129,13 @@ impl Journal {
     pub fn take_notices(&mut self) -> Vec<String> {
         let history = self.history_file.as_mut().and_then(UserFile::take_notice);
         history.into_iter().chain(self.memory.file.take_notice()).collect()
+    }
+
+    /// Notices of `take_notices` that no longer hold.
+    pub fn take_solved(&mut self) -> Vec<String> {
+        let mut solved = self.history_file.as_mut().map(UserFile::take_solved).unwrap_or_default();
+        solved.append(&mut self.memory.file.take_solved());
+        solved
     }
 
     /// The planner context to send: the memory when on, else "".
@@ -167,10 +180,10 @@ impl Journal {
 
     /// Forget everything remembered; the `memory.set` text that clears it. It
     /// is to be sent even when a file could not be deleted (`memory_trouble`
-    /// names it then).
+    /// names it then, and `retry` goes on trying).
     pub fn clear_memory(&mut self) -> String {
         self.serial += 1;
-        self.not_cleared = self.memory.clear().err();
+        self.memory.clear();
         self.context()
     }
 
@@ -245,6 +258,8 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::userfile::{AWAY, testclock};
+    use std::time::Duration;
 
     fn up(id: &str, state: &str, title: &str, origin: Option<&str>) -> TaskUpdate {
         TaskUpdate {
@@ -369,8 +384,8 @@ mod tests {
         (dir, history, memory)
     }
 
-    fn trouble(j: &Journal) -> Option<&str> {
-        j.history_trouble().map(Trouble::why).or(j.memory_trouble())
+    fn trouble(j: &Journal) -> Option<String> {
+        j.history_trouble().map(|t| t.why().to_string()).or(j.memory_trouble())
     }
 
     /// The files are there and cannot be read: a folder in their place gives
@@ -718,5 +733,185 @@ mod tests {
         assert_eq!(titles(&again), ["open paint", "I use Teams"]);
         assert_eq!(remembered(&again.memory), ["open paint", "I use Teams"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `start` on files that cannot be read and are then gone: a sync or
+    /// restore tool swaps them.
+    fn start_away(history: &std::path::Path, memory: &std::path::Path) -> Journal {
+        block([history, memory]);
+        let j = Journal::new(Some(history.to_path_buf()), MemoryStore::open(memory), true);
+        for p in [history, memory] {
+            std::fs::remove_dir(p).unwrap();
+        }
+        j
+    }
+
+    /// The tool puts them back.
+    fn put_back(files: [&std::path::Path; 2]) {
+        for p in files {
+            std::fs::rename(p.with_extension("away"), p).unwrap();
+        }
+    }
+
+    /// Away for a moment while this run has something to save: no save, no
+    /// timer and no quit starts a new file that the tool's one meets.
+    #[test]
+    fn a_file_away_for_a_moment_is_not_replaced_by_this_runs_entries() {
+        let (dir, history, memory) = earlier("away-entry");
+        let mut j = start_away(&history, &memory);
+        j.task(&up("new", "active", "open paint", Some("user")), 50);
+        let step = Step { cmd_id: "c".into(), line: "wait 1".into(), ok: true, error: None, ms: None };
+        for n in 0..100 {
+            j.step("s_1", Step { cmd_id: n.to_string(), ..step.clone() });
+        }
+        testclock::pass(AWAY - Duration::from_millis(1));
+        j.retry(10_000);
+        j.retry_now();
+        assert!(!history.exists() && !memory.exists(), "by time, not by tries");
+        assert!(matches!(j.history_trouble(), Some(Trouble::Unread(_))) && j.memory_trouble().is_some());
+        put_back([&history, &memory]);
+        j.retry(20_000);
+        assert_eq!(trouble(&j), None);
+        j.task(&up("new", "done", "open paint", Some("user")), 60);
+        let again = Journal::new(Some(history), MemoryStore::open(&memory), true);
+        assert_eq!(titles(&again), ["open paint", "I use Teams"]);
+        assert_eq!(remembered(&again.memory), ["open paint", "I use Teams"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Gone for good: this run's entries are saved in a new file.
+    #[test]
+    fn a_file_that_stays_away_is_started_anew() {
+        let (dir, history, memory) = earlier("gone");
+        let mut j = start_away(&history, &memory);
+        j.task(&up("new", "active", "open paint", Some("user")), 50);
+        testclock::pass(AWAY);
+        j.retry(10_000);
+        assert_eq!(trouble(&j), None);
+        let again = Journal::new(Some(history), MemoryStore::open(&memory), true);
+        assert_eq!((titles(&again), remembered(&again.memory)), (vec!["open paint"], vec!["open paint"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With nothing to save the timer goes on looking for the file, however
+    /// long it was away: it is shown again, and a password leaves it.
+    #[test]
+    fn a_file_that_comes_back_is_read_without_another_event() {
+        for long in [false, true] {
+            let (dir, history, memory) = earlier(&format!("back-{long}"));
+            let mut j = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+            j.task(&up("2", "active", "log in with hunter2x", Some("user")), 3);
+            drop(j);
+            let mut j = start_away(&history, &memory);
+            j.forget_secret("hunter2x");
+            j.retry(10_000);
+            assert!(matches!(j.history_trouble(), Some(Trouble::Unread(_))), "a moment is not gone");
+            if long {
+                testclock::pass(AWAY);
+                j.retry(20_000);
+                assert_eq!(trouble(&j), None);
+                assert!(!history.exists() && !memory.exists(), "nothing to save");
+            }
+            put_back([&history, &memory]);
+            j.retry(30_000);
+            assert_eq!((titles(&j).len(), remembered(&j.memory).len()), (2, 2));
+            for p in [&history, &memory] {
+                let text = std::fs::read_to_string(p).unwrap();
+                assert!(text.contains("log in with") && !text.contains("hunter2x"), "{text}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// "Clear memory" while the file is held is finished by the timer or at
+    /// quit: nothing old is there at the next start.
+    #[test]
+    fn clearing_a_held_memory_is_made_up_for() {
+        for (quits, unread) in [(false, false), (true, false), (false, true)] {
+            let (dir, history, memory) = earlier(&format!("clear-later-{quits}-{unread}"));
+            let copy = dir.join("memory.json.unreadable-5");
+            std::fs::write(&copy, "{nope").unwrap();
+            let open = || Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+            let mut j = if unread {
+                block([&history, &memory]);
+                open()
+            } else {
+                let j = open();
+                block([&history, &memory]);
+                j
+            };
+            assert_eq!(j.clear_memory(), "");
+            assert!(j.memory_trouble().is_some_and(|t| t.contains("memory.json (")), "{:?}", j.memory_trouble());
+            unblock([&history, &memory]);
+            let sent = if quits { j.retry_now() } else { j.retry(10_000) };
+            assert_eq!((sent, j.memory_trouble()), (None, None));
+            assert!(!memory.exists() && !copy.exists(), "deleted, not written empty");
+            assert_eq!(MemoryStore::open(&memory).context(), "");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Once a save replaced the file that could not be deleted, only what is
+    /// really still there is named, and newer trouble is not hidden.
+    #[test]
+    fn what_was_not_cleared_is_said_only_while_it_is_there() {
+        let (dir, history, memory) = earlier("clear-said");
+        let copy = dir.join("memory.json.unreadable-5");
+        std::fs::create_dir(&copy).unwrap();
+        let mut j = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+        block([&history, &memory]);
+        j.clear_memory();
+        j.task(&up("1", "active", "open paint", Some("user")), 50);
+        let said = j.memory_trouble().unwrap();
+        assert!(said.contains("cannot save") && said.contains("memory.json ("), "both: {said}");
+        unblock([&history, &memory]);
+        j.retry(10_000);
+        assert_eq!(remembered(&MemoryStore::open(&memory)), ["open paint"], "the old ones are gone");
+        let said = j.memory_trouble().unwrap();
+        assert!(said.contains("unreadable-5") && !said.contains("memory.json ("), "{said}");
+        std::fs::remove_dir(&copy).unwrap();
+        j.retry(20_000);
+        assert_eq!(j.memory_trouble(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The last entry is dropped while the file is held: a retry saves that.
+    #[test]
+    fn an_entry_dropped_during_trouble_leaves_the_file() {
+        let dir = temp("dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (history, memory) = (dir.join("history.json"), dir.join("memory.json"));
+        let mut j = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+        j.task(&up("1", "active", "open abc", Some("user")), 1);
+        block([&history, &memory]);
+        assert_eq!(j.task(&up("1", "active", "my password", Some("user")), 2).as_deref(), Some(""));
+        unblock([&history, &memory]);
+        assert!(std::fs::read_to_string(&memory).unwrap().contains("open abc"));
+        j.retry(10_000);
+        assert_eq!(j.memory_trouble(), None);
+        assert!(!std::fs::read_to_string(&memory).unwrap().contains("open abc"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What was told is taken back once it no longer holds, and not told at
+    /// all when it was over before that.
+    #[test]
+    fn a_notice_is_taken_back_once_its_cause_is_gone() {
+        let (dir, history, memory) = earlier("solved");
+        let mut j = start_unreadable(&history, &memory);
+        let told = j.take_notices();
+        assert_eq!((told.len(), j.take_solved().len()), (2, 0));
+        j.retry(10_000);
+        assert_eq!((j.take_solved(), j.take_notices().len()), (told, 0));
+        let mut j = start_unreadable(&history, &memory);
+        j.retry(10_000);
+        assert_eq!((j.take_notices().len(), j.take_solved().len()), (0, 0));
+        // "Kept as ..." stays true.
+        std::fs::write(&history, "{nope").unwrap();
+        let mut j = Journal::new(Some(history.clone()), MemoryStore::open(&memory), true);
+        assert_eq!(j.take_notices().len(), 1);
+        j.task(&up("1", "active", "open paint", Some("user")), 50);
+        assert!(j.take_solved().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -212,6 +212,8 @@ pub struct Hooks {
     pub send_memory: Box<dyn Fn(String)>,
     /// Tells the person something about their files (`Journal::take_notices`).
     pub tell: Box<dyn Fn(String)>,
+    /// Takes that back: it no longer holds.
+    pub untell: Box<dyn Fn(String)>,
     /// Hands a History replay's request to the session.
     pub replay: Box<dyn Fn(String)>,
     /// Puts text on the clipboard.
@@ -617,14 +619,15 @@ impl Panels {
         // told, and open windows follow the journal (new tasks, steps, memory).
         self._timer.start(slint::TimerMode::Repeated, Duration::from_millis(700), move || {
             let Some(p) = me() else { return };
-            let (serial, memory, notices) = {
+            let (serial, memory, solved, notices) = {
                 let mut j = lock(&p.journal);
                 let memory = j.retry(history::now_ms());
-                (j.serial, memory, j.take_notices())
+                (j.serial, memory, j.take_solved(), j.take_notices())
             };
             if let Some(text) = memory {
                 (p.hooks.send_memory)(text);
             }
+            solved.into_iter().for_each(|n| (p.hooks.untell)(n));
             notices.into_iter().for_each(|n| (p.hooks.tell)(n));
             let drawn = p.view.borrow().drawn;
             if p.history.window().is_visible() && drawn.0 != serial {

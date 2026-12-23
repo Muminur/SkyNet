@@ -1967,6 +1967,15 @@ mod app {
                     }
                 })
             },
+            untell: {
+                let (pw, kept) = (popover.as_weak(), kept.clone());
+                Box::new(move |note| {
+                    lock(&kept).forget(&note);
+                    if let Some(p) = pw.upgrade() {
+                        p.set_message(popover::without(&p.get_message(), &note).into());
+                    }
+                })
+            },
             replay: {
                 let cmds = cmds.clone();
                 Box::new(move |text| {

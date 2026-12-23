@@ -126,11 +126,24 @@ impl MemoryStore {
         read
     }
 
-    /// Reads and saves again after trouble. True when it was saved.
+    /// Reads, saves and clears again after trouble. True when it was saved.
     pub fn retry(&mut self) -> Result<bool, String> {
+        if self.file.uncleared().is_some() {
+            if self.contents.is_empty() {
+                self.clear();
+                return Ok(false);
+            }
+            // What is remembered since goes over the file by the save below.
+            if self.file.trouble().is_none() {
+                self.file.remove_copies();
+            }
+        }
+        // An empty memory is saved too when the file is known: what was
+        // dropped from it is still in there.
+        let unsaved = self.file.known() && self.file.trouble().is_some();
         let read = self.read()?;
-        // Nothing to save: no file is made for it.
-        if read || !self.contents.is_empty() {
+        // Nothing to save over a file that was not read: none is made.
+        if read || unsaved || (!self.file.known() && !self.contents.is_empty()) {
             self.save()?;
             return Ok(true);
         }
@@ -144,9 +157,10 @@ impl MemoryStore {
     }
 
     /// Forget everything: the file goes too, and any copy of it set aside.
-    pub fn clear(&mut self) -> Result<(), String> {
+    /// What cannot be deleted now (`UserFile::uncleared`) `retry` deletes.
+    pub fn clear(&mut self) {
         self.contents = Contents::default();
-        self.file.remove()
+        self.file.remove();
     }
 
     /// The short context the planner gets ("" when empty).
@@ -273,10 +287,10 @@ mod tests {
         }
         assert_eq!(m.contents.tasks.len(), MAX_TASKS);
         assert_eq!(m.contents.tasks[0].text, "task 19");
-        m.clear().unwrap();
+        m.clear();
         assert!(m.contents.is_empty() && !path.exists());
         assert!(MemoryStore::open(&path).contents.is_empty());
-        m.clear().unwrap(); // twice is fine
+        m.clear(); // twice is fine
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
