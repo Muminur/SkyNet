@@ -190,7 +190,7 @@ struct Reader {
     after_request: Option<Box<dyn FnOnce()>>,
     /// Runs once, right after the field with this automation id was searched.
     #[cfg(test)]
-    after_search: Option<(&'static str, Box<dyn FnOnce()>)>,
+    after_search: Option<AfterSearch>,
     /// The calls that fail, whatever the app answers.
     #[cfg(test)]
     failing: Option<Failing>,
@@ -219,6 +219,9 @@ fn own_password(e: &IUIAutomationElement) -> Option<bool> {
     // SAFETY: a property read on an element of this reader's client.
     uia::live_answer(unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()))
 }
+
+#[cfg(test)]
+type AfterSearch = (&'static str, Box<dyn FnOnce()>);
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
