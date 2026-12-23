@@ -353,6 +353,8 @@ The real microphone is checked by an ignored test:
   A sync or restore tool may take such a file away and put it back: a new
   one takes its place only when there is something to save and the file has
   been gone for five seconds, and SkyNet goes on looking for it until then.
+  A file that was simply missing at start gets no such wait: the first save
+  makes a new one.
   One that comes back later, over the new file, is replaced by the next save
   without being read.
   A file that is damaged or from a newer SkyNet is renamed to

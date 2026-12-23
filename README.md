@@ -78,7 +78,7 @@
 
 These links lead to the latest release, 0.3.0. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. The new code in 0.3.0 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
 
 ### 🪟 Download for Windows
 

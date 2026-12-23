@@ -163,7 +163,7 @@
   <ul>
     <li><b>Telemetry.</b> There is none. Timing logs are written locally under <code>runs/</code>.</li>
     <li><b>Your API keys,</b> except to the provider they belong to. The app stores them in your login Keychain and hands them only to the local brain process it starts. They are never written to files or logs, and provider errors that echo a key back are scrubbed.</li>
-    <li><b>Password field values.</b> They are never read from the accessibility tree.</li>
+    <li><b>Password field values.</b> SkyNet does not request the value of a field that the system reports as a password field. <a href="https://github.com/Muminur/SkyNet/blob/main/SECURITY.md#what-the-project-guarantees">The gaps that remain</a> are listed in the security policy.</li>
   </ul>
 
   <h2 id="local">Keep everything on your Mac</h2>
