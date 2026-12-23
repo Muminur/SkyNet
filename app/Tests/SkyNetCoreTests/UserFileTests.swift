@@ -1,0 +1,206 @@
+import Foundation
+import Testing
+@testable import SkyNetCore
+
+/// A memory file that cannot be read is never written over, and one that
+/// cannot be understood is set aside. Only temp folders, never ~/.skynet.
+@Suite struct UserFileTests {
+    let fm = FileManager.default
+
+    /// A new private folder inside the package build folder, never /tmp.
+    func scratch() throws -> URL {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent(".build/test-scratch/\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    func chmod(_ mode: Int, _ url: URL) throws {
+        try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+
+    func copies(_ dir: URL, of name: String = "memory.json") throws -> [URL] {
+        try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(name + ".unreadable-") }.sorted()
+            .map { dir.appendingPathComponent($0) }
+    }
+
+    /// memory.json with these tasks (newest first) and preferences.
+    func write(tasks: [String], preferences: [String] = [], in dir: URL) throws -> URL {
+        var c = MemoryStore.Contents()
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        c.tasks = tasks.map { .init(text: $0, at: at) }
+        c.preferences = preferences.map { .init(text: $0, at: at) }
+        let url = dir.appendingPathComponent("memory.json")
+        try JSONEncoder.memory.encode(c).write(to: url)
+        return url
+    }
+
+    // MARK: Memory
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func anUnreadableMemoryIsLeftAloneThenMerged() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = try write(tasks: (0..<11).map { "old \($0)" }, preferences: ["I use Arc"], in: dir)
+        let before = try Data(contentsOf: url)
+        try chmod(0, url)
+
+        let m = MemoryStore(directory: dir)
+        #expect(m.contents.isEmpty)
+        #expect(m.takeNotice()?.contains("left as it is") == true)
+        m.record(task: "new 1")
+        m.record(task: "OLD 0")
+        #expect(m.contents.tasks.map(\.text) == ["OLD 0", "new 1"])  // kept for this run
+        #expect(throws: UserFileError.unreadable) { try m.save() }
+        #expect(m.takeNotice() == nil)  // said once
+
+        try chmod(0o600, url)
+        #expect(try Data(contentsOf: url) == before)
+        #expect(try copies(dir).isEmpty)  // it may be a good file: not moved either
+
+        m.record(task: "new 2")
+        // This run's first, then the file's; no repeats; the oldest over the cap goes.
+        let want = ["new 2", "OLD 0", "new 1"] + (1..<10).map { "old \($0)" }
+        #expect(want.count == MemoryStore.maxTasks)
+        #expect(m.contents.tasks.map(\.text) == want)
+        let again = MemoryStore(directory: dir)
+        #expect(again.contents.tasks.map(\.text) == want)
+        #expect(again.contents.preferences.map(\.text) == ["I use Arc"])
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func secretsAreMaskedInAMemoryReadLate() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = try write(tasks: ["paste sk-proj-abcdefgh0123456789 into the field", "my password is hunter2", "open Safari"], in: dir)
+        try chmod(0, url)
+        let m = MemoryStore(directory: dir)
+        try chmod(0o600, url)
+        m.record(task: "new")
+        #expect(m.contents.tasks.map(\.text) == ["new", "paste into the field", "open Safari"])
+        let saved = try String(contentsOf: url, encoding: .utf8)
+        #expect(!saved.contains("sk-proj") && !saved.contains("hunter2"))
+    }
+
+    @Test func aMemoryThatCannotBeUnderstoodIsSetAside() throws {
+        let bad: [Data] = [
+            Data(#"{"version": 1, "preferences": [], "tasks": [{"text": "cut sho"#.utf8),
+            Data(),
+            Data([0xFF, 0xFE, 0x00]),
+            Data(#"{"version": 2, "preferences": [], "tasks": []}"#.utf8),
+            Data(#"{"entries": []}"#.utf8),
+        ]
+        for (i, bytes) in bad.enumerated() {
+            let dir = try scratch()
+            defer { try? fm.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("memory.json")
+            try bytes.write(to: url)
+            let m = MemoryStore(directory: dir)
+            #expect(m.contents.isEmpty)
+            #expect(m.takeNotice()?.contains("was kept as memory.json.unreadable-") == true, "case \(i)")
+            m.record(task: "new")
+            let kept = try copies(dir)
+            #expect(kept.count == 1, "case \(i)")
+            #expect(try kept.first.map { try Data(contentsOf: $0) } == bytes, "case \(i): as it was")
+            #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new"])
+        }
+    }
+
+    @Test func aMissingMemoryIsEmpty() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        for folder in [dir, dir.appendingPathComponent("not/there")] {
+            let m = MemoryStore(directory: folder)
+            #expect(m.contents.isEmpty && m.takeNotice() == nil && !m.leftOnDisk)
+            try m.clear()
+            m.record(task: "new")
+            #expect(MemoryStore(directory: folder).contents.tasks.map(\.text) == ["new"])
+            #expect(try copies(folder).isEmpty)
+        }
+    }
+
+    @Test func clearingMemoryRemovesTheCopiesToo() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try Data("{nope".utf8).write(to: dir.appendingPathComponent("memory.json"))
+        let other = dir.appendingPathComponent("memory.json.unreadable-note")
+        try Data("mine".utf8).write(to: other)
+        let m = MemoryStore(directory: dir)
+        #expect(m.leftOnDisk)  // so Settings lets the person clear it
+        try m.clear()
+        #expect(!m.leftOnDisk)
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == [other.lastPathComponent])
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aClearedMemoryThatWasUnreadNeverComesBack() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try chmod(0, try write(tasks: ["old"], in: dir))
+        let m = MemoryStore(directory: dir)
+        try m.clear()
+        m.record(task: "new")
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new"])
+    }
+
+    // MARK: The file itself
+
+    struct Bad: Error {}
+
+    @Test func onlyTheNewestFiveCopiesAreKept() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        // Not copies of this file: never touched.
+        let others = ["n.json.unreadable-note", "m.json.unreadable-1"].map { dir.appendingPathComponent($0) }
+        for o in others { try Data("mine".utf8).write(to: o) }
+        for i in 0..<8 {
+            try Data("bad \(i)".utf8).write(to: url)
+            #expect(try UserFile(url).read { _ -> Int in throw Bad() } == nil)
+            #expect(!fm.fileExists(atPath: url.path))
+        }
+        let kept = try copies(dir, of: "n.json").filter { $0 != others[0] }
+        #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) } == (3..<8).map { "bad \($0)" })
+        #expect(others.allSatisfy { fm.fileExists(atPath: $0.path) })
+    }
+
+    @Test func nothingUnreadIsWrittenOver() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        let text = { (d: Data) in String(decoding: d, as: UTF8.self) }
+        let f = UserFile(url)
+        #expect(try f.read(text) == nil)
+        // It appears after all (a sync tool puts it back).
+        try Data("theirs".utf8).write(to: url)
+        #expect(throws: UserFileError.notRead) { try f.write { try Data("ours".utf8).write(to: url) } }
+        #expect(try f.read(text) == "theirs")
+        #expect(try f.read(text) == nil)  // known from now on
+        try f.write { try Data("ours".utf8).write(to: url) }
+        #expect(try String(contentsOf: url, encoding: .utf8) == "ours")
+
+        // A link to a file on a disk that is not connected is not a missing file.
+        let link = dir.appendingPathComponent("link.json")
+        try fm.createSymbolicLink(at: link, withDestinationURL: dir.appendingPathComponent("away.json"))
+        let l = UserFile(link)
+        #expect(throws: UserFileError.unreadable) { try l.read(text) }
+        #expect(l.takeNotice()?.contains("left as it is") == true)
+        #expect(throws: UserFileError.notRead) { try l.write {} }
+    }
+
+    @Test func theLogAndTheNoticeNeverQuoteTheFile() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        for text in [#"{"version": 1, "tasks": "hunter2"}"#, "hunter2", #"{"version": 9, "tasks": ["hunter2"]}"#] {
+            try Data(text.utf8).write(to: url)
+            let f = UserFile(url)
+            _ = try f.read { data -> MemoryStore.Contents in
+                try UserFile.refuseNewer(data, than: 1)
+                return try JSONDecoder.memory.decode(MemoryStore.Contents.self, from: data)
+            }
+            #expect(!f.logged.isEmpty && !f.logged.contains("hunter2"))
+            #expect(f.takeNotice()?.contains("hunter2") == false)
+        }
+    }
+}

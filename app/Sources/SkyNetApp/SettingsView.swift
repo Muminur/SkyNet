@@ -472,11 +472,11 @@ struct SettingsView: View {
             }
             Button("Clear memory") {
                 state.clearMemory()
-                memoryContents = state.memory.load()
+                memoryContents = state.rememberedNow()
             }
-            .disabled(memoryContents.isEmpty)
+            .disabled(memoryContents.isEmpty && !state.memory.leftOnDisk)
         }
-        .onAppear { memoryContents = state.memory.load() }
+        .onAppear { memoryContents = state.rememberedNow() }
     }
 
     /// Per-app notes (#143): the brain keeps them and sends an app's notes

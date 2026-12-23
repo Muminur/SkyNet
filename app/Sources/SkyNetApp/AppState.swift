@@ -83,6 +83,13 @@ enum TaskBook {
         }
     }
 
+    /// `older`, what history.json held, goes below `tasks`: the file could
+    /// not be read until now.
+    static func merged(_ tasks: [TaskRecord], older: [TaskRecord], session: String?) -> [TaskRecord] {
+        let ids = Set(tasks.map(\.id))
+        return retainingHistory(tasks + older.filter { !ids.contains($0.id) }, session: session)
+    }
+
     /// The active task of this session (never a stale record from history).
     static func activeIndex(session: String?, in tasks: [TaskRecord]) -> Int? {
         let prefix = run(session: session, task: "")
@@ -306,6 +313,7 @@ final class AppState: ObservableObject {
     private(set) var reconnectAttempt = 0
     private var reconnectWork: DispatchWorkItem?
     let memory: MemoryStore
+    let history: HistoryStore
     let loginItem: LaunchAtLogin
     let microphones: AudioInputListing
     var pasteboard: PasteboardWriting = SystemPasteboard()
@@ -367,10 +375,11 @@ final class AppState: ObservableObject {
     var brainSession: String?
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
-    init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
+    init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(), history: HistoryStore = HistoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs()) {
         self.defaults = store
         self.memory = memory
+        self.history = history
         self.loginItem = loginItem
         self.microphones = microphones
         let d = store
@@ -417,7 +426,7 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
-        tasks = HistoryStore.load()
+        tasks = history.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -432,6 +441,7 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        tellAboutFiles()
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -1065,12 +1075,33 @@ final class AppState: ObservableObject {
     }
 
     func clearMemory() {
-        try? memory.clear()
+        do { try memory.clear() } catch {
+            showProblem("SkyNet could not delete everything it remembered: \(error.localizedDescription)")
+        }
         sendMemory()
         objectWillChange.send()
     }
 
+    /// What Settings lists: the memory, read again when it could not be before.
+    func rememberedNow() -> MemoryStore.Contents {
+        let contents = memory.load()
+        tellAboutFiles()
+        return contents
+    }
+
+    /// A history or memory file that could not be read, or was set aside:
+    /// said once, in the popover's card. (The log has it too.)
+    func tellAboutFiles() {
+        let notes = [history.takeNotice(), memory.takeNotice()].compactMap { $0 }
+        if !notes.isEmpty { showProblem(notes.joined(separator: "\n")) }
+    }
+
     // MARK: - Task bookkeeping
+
+    func saveHistory() {
+        if let merged = history.save(tasks, session: brainSession) { tasks = merged }
+        tellAboutFiles()
+    }
 
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
@@ -1079,7 +1110,7 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
         demoProgress(t)
     }
 
@@ -1097,7 +1128,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
     }
 }
 
@@ -1129,22 +1160,56 @@ extension Step {
     }
 }
 
-enum HistoryStore {
+/// history.json: a list of task records, newest first. Never written over
+/// while it holds something unread (`UserFile`).
+final class HistoryStore {
     /// Off for `--self-test`: its dry run never reads or joins the user's history.
     static var enabled = true
-    static var url: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SkyNet")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("history.json")
+    static var userURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("SkyNet/history.json")
     }
-    static func load() -> [TaskRecord] {
-        guard enabled, let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+
+    private let file: UserFile
+    private let isUsers: Bool
+    private var on: Bool { !isUsers || Self.enabled }
+
+    /// `url`: nil for the user's own history; tests give their own file.
+    init(url: URL? = nil) {
+        file = UserFile(url ?? Self.userURL)
+        isUsers = url == nil
     }
-    static func save(_ t: [TaskRecord], session: String?) {
-        guard enabled else { return }
-        if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: url, options: .atomic) }
+
+    private func read() throws -> [TaskRecord]? {
+        try file.read { data -> [TaskRecord] in
+            try UserFile.refuseNewer(data, than: 0)  // the list has no version; a format that names one is newer
+            return try JSONDecoder().decode([TaskRecord].self, from: data)
+        }
     }
+
+    /// The saved tasks; none while the file cannot be read.
+    func load() -> [TaskRecord] {
+        guard on else { return [] }
+        return (try? read()) ?? []
+    }
+
+    /// Saves `tasks`. When the file could not be read before and can be now,
+    /// its tasks go below these, and the merged list is returned to show.
+    func save(_ tasks: [TaskRecord], session: String?) -> [TaskRecord]? {
+        guard on else { return nil }
+        var merged: [TaskRecord]?
+        do {
+            if let older = try read() { merged = TaskBook.merged(tasks, older: older, session: session) }
+            let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
+            try file.write {
+                try FileManager.default.createDirectory(at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: file.url, options: .atomic)
+            }
+        } catch {}  // the tasks stay in memory and the next save tries again; `file` has the notice
+        return merged
+    }
+
+    /// What the person should be told about the file, once.
+    func takeNotice() -> String? { file.takeNotice() }
 }
 
 /// Permission checks; none of these prompt.

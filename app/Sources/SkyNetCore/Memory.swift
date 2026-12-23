@@ -30,7 +30,9 @@ public final class MemoryStore {
     public static let maxContextChars = 1_500
 
     public let directory: URL
-    public var url: URL { directory.appendingPathComponent("memory.json") }
+    public var url: URL { file.url }
+    /// `memory.json`: never written over while it holds something unread.
+    private let file: UserFile
     public private(set) var contents = Contents()
 
     public static var defaultDirectory: URL {
@@ -39,13 +41,48 @@ public final class MemoryStore {
 
     public init(directory: URL = MemoryStore.defaultDirectory) {
         self.directory = directory
-        contents = load()
+        file = UserFile(directory.appendingPathComponent("memory.json"))
+        try? readFile(late: false)
     }
 
+    /// What is remembered, with what the file holds when it could not be read
+    /// before and can be now.
     public func load() -> Contents {
-        guard let d = try? Data(contentsOf: url) else { return Contents() }
-        return (try? JSONDecoder.memory.decode(Contents.self, from: d)) ?? Contents()
+        try? readFile(late: true)
+        return contents
     }
+
+    /// Unless it is known: what the file holds goes below what this run
+    /// remembered. `late`: not at start, so the entries pass `clean` again
+    /// like everything this run added.
+    private func readFile(late: Bool) throws {
+        let read = try file.read { data -> Contents in
+            try UserFile.refuseNewer(data, than: Contents().version)
+            return try JSONDecoder.memory.decode(Contents.self, from: data)
+        }
+        guard let older = read else { return }
+        contents.tasks = Self.merged(contents.tasks, older: older.tasks, late: late, cap: Self.maxTasks)
+        contents.preferences = Self.merged(contents.preferences, older: older.preferences, late: late, cap: Self.maxPreferences)
+    }
+
+    /// `older` entries below `new`, without repeats.
+    private static func merged(_ new: [Entry], older: [Entry], late: Bool, cap: Int) -> [Entry] {
+        var all = new
+        for var e in older {
+            if late {
+                guard let t = clean(e.text) else { continue }
+                e.text = t
+            }
+            if !all.contains(where: { $0.text.caseInsensitiveCompare(e.text) == .orderedSame }) { all.append(e) }
+        }
+        return Array(all.prefix(cap))
+    }
+
+    /// What the person should be told about the file, once.
+    public func takeNotice() -> String? { file.takeNotice() }
+
+    /// The file, or a copy of it set aside, is there to be cleared.
+    public var leftOnDisk: Bool { file.leftOnDisk }
 
     /// Record a task the user asked for, plus the preference it states, if any.
     public func record(task: String, at now: Date = Date()) {
@@ -61,13 +98,16 @@ public final class MemoryStore {
         try? save()
     }
 
+    /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
         contents = Contents()
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        try file.remove()
     }
 
-    /// Write with 0600 in a 0700 folder; refuses a folder another user owns or can write.
+    /// Write with 0600 in a 0700 folder; refuses a folder another user owns or
+    /// can write, and a file that is there and could not be read.
     public func save() throws {
+        try readFile(late: true)
         let fm = FileManager.default
         if !fm.fileExists(atPath: directory.path) {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -78,16 +118,18 @@ public final class MemoryStore {
         guard owner == getuid(), mode & 0o022 == 0 else { throw MemoryError.folderNotPrivate }
         let data = try JSONEncoder.memory.encode(contents)
         let tmp = directory.appendingPathComponent(".memory.json.tmp")
-        try? fm.removeItem(at: tmp)
-        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw MemoryError.writeFailed
+        try file.write {
+            try? fm.removeItem(at: tmp)
+            guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw MemoryError.writeFailed
+            }
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: url)
+            }
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try fm.moveItem(at: tmp, to: url)
-        }
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     /// The short context the planner gets ("" when empty).
