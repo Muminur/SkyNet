@@ -167,6 +167,9 @@ struct Reader {
     /// Runs once, between the cached request and the first value read.
     #[cfg(test)]
     after_request: Option<Box<dyn FnOnce()>>,
+    /// Runs once, in `type #N`, once the field's other properties were asked.
+    #[cfg(test)]
+    before_value: Option<Box<dyn FnOnce()>>,
     /// Handles of the elements whose value was requested.
     #[cfg(test)]
     asked: Vec<usize>,
@@ -234,6 +237,8 @@ impl Reader {
                 last: Vec::new(),
                 #[cfg(test)]
                 after_request: None,
+                #[cfg(test)]
+                before_value: None,
                 #[cfg(test)]
                 asked: Vec::new(),
             })
@@ -379,32 +384,36 @@ impl Reader {
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
         e.patterns = Self::patterns(&live);
+        // The current text, to append to. The password check comes last, right
+        // before the value: anything asked in between is time for the field to
+        // turn into a password field. One that is gets no further than
+        // plan_act, which refuses it before anything is written.
+        let mut current = None;
         if matches!(action, AxAction::Insert(_)) {
-            // Typing by element: the field's IsPassword as it is now, not as
-            // the tree said when it was read (a field can turn into a
-            // password field since), read before anything else is.
-            e.is_password = uia::password_now(e.is_password, self.live_password(&live));
-        }
-        // The current text, to append to (never read for a password field:
-        // plan_act refuses those before anything is read or written).
-        let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
-            // SAFETY: ValuePattern on a live, non-password element of the target.
+            // SAFETY: ValuePattern on a live element of the target; its value
+            // only when it is no password field.
             unsafe {
                 let p = live
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .ok();
-                if let Some(p) = &p
-                    && p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
-                {
-                    return Err("bad_command: the field is read-only".into());
-                }
+                let read_only = p
+                    .as_ref()
+                    .is_some_and(|p| p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true));
                 #[cfg(test)]
-                self.asked.push(e.handle);
-                p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
+                if let Some(f) = self.before_value.take() {
+                    f();
+                }
+                e.is_password = uia::password_now(e.is_password, self.live_password(&live));
+                if !e.is_password {
+                    if read_only {
+                        return Err("bad_command: the field is read-only".into());
+                    }
+                    #[cfg(test)]
+                    self.asked.push(e.handle);
+                    current = p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string());
+                }
             }
-        } else {
-            None
-        };
+        }
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         if !claim.begin() {
             return Err(NOT_ACTED.into());
@@ -861,6 +870,21 @@ mod tests {
             "the value of the one inside was requested"
         );
         assert_eq!(inner.value, None);
+    }
+
+    #[test]
+    fn typing_by_element_makes_the_password_check_last_before_the_value() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let nodes = window.read(&mut reader);
+        let field = window.control(TURNS_ID).0 as isize;
+        reader.before_value = Some(Box::new(move || mask(probe::hwnd(field))));
+        assert_eq!(
+            window.insert(&mut reader, &nodes, TURNS_ID),
+            Err(SECURE_FIELD_ELEMENT.into())
+        );
+        assert!(reader.before_value.is_none(), "it ran");
+        assert!(reader.asked.is_empty(), "its value was requested");
     }
 
     #[test]
