@@ -71,7 +71,7 @@
 | System | File | State |
 |---|---|---|
 | **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 24 MB) | The main version. Not signed yet. |
-| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 151 MB) | **Preview**, unsigned |
+| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 145 MB) | **Preview**, unsigned |
 | **Linux**, x86_64, glibc 2.39 or newer | [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage) (about 78 MB) | **Preview**, command line only |
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
