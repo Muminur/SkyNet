@@ -15,7 +15,7 @@ building yourself:
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | about 23 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup.exe` | about 24 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
 | `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:

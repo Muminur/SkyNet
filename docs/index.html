@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyNet: open-source desktop automation agent for Windows</title>
-<meta name="description" content="Open-source AI desktop agent for Windows 10 and 11. Ask by voice or text: it sees the screen, clicks and types in your apps, with the model you pick.">
+<meta name="description" content="Open-source AI desktop agent for Windows, with macOS and Linux previews. It sees the screen, clicks and types in your apps, with the model you pick.">
 <link rel="canonical" href="https://muminur.github.io/SkyNet/">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SkyNet">
 <meta property="og:title" content="SkyNet: open-source desktop automation agent for Windows">
-<meta property="og:description" content="You talk. It clicks. SkyNet sees the screen and acts in your Windows apps, with the model you pick. Free, MIT.">
+<meta property="og:description" content="You talk. It clicks. SkyNet sees the screen and acts in your apps, with the model you pick. For Windows, with macOS and Linux previews. Free, MIT.">
 <meta property="og:url" content="https://muminur.github.io/SkyNet/">
 <meta property="og:image" content="https://muminur.github.io/SkyNet/og.png">
 <meta property="og:image:width" content="1200">
@@ -28,16 +28,20 @@
       "@type": "SoftwareApplication",
       "@id": "https://muminur.github.io/SkyNet/#app",
       "name": "SkyNet",
-      "description": "Open-source desktop automation agent for Windows. You ask by voice or text, and it sees the screen and clicks, types and scrolls in your apps (AI computer use) with the model you choose: Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM).",
+      "description": "Open-source desktop automation agent for Windows, with preview downloads for macOS and Linux that have not yet been run on a real desktop. You ask by voice or text, and it sees the screen and clicks, types and scrolls in your apps (AI computer use) with the model you choose: Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM).",
       "url": "https://muminur.github.io/SkyNet/",
       "sameAs": [
         "https://github.com/Muminur/SkyNet"
       ],
-      "downloadUrl": "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe",
-      "softwareVersion": "0.2.0",
+      "downloadUrl": [
+        "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe",
+        "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg",
+        "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage"
+      ],
+      "softwareVersion": "0.3.0",
       "releaseNotes": "https://github.com/Muminur/SkyNet/releases/latest",
       "applicationCategory": "UtilitiesApplication",
-      "operatingSystem": "Windows 10 (x64), Windows 11 (x64)",
+      "operatingSystem": "Windows 10 (x64), Windows 11 (x64), macOS 14 or later (Apple silicon, preview), Linux (x86_64, preview)",
       "license": "https://opensource.org/licenses/MIT",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "isAccessibleForFree": true,
@@ -57,7 +61,7 @@
         "Press Esc twice to stop everything",
         "No telemetry"
       ],
-      "dateModified": "2026-12-22"
+      "dateModified": "2026-12-24"
     },
     {
       "@type": "SoftwareSourceCode",
@@ -102,10 +106,11 @@
 
 <main>
   <section class="hero wrap">
-    <h1>Open-source desktop automation agent for Windows</h1>
+    <h1>Open-source desktop automation agent for Windows, with macOS and Linux previews</h1>
     <p class="lede">You talk. It clicks. Ask by voice or text, and SkyNet sees the screen and clicks, types and scrolls in your apps, with the AI model you choose.</p>
     <a class="btn" href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download for Windows</a>
-    <p class="stars">Version 0.2.0, free and MIT licensed. <a href="https://github.com/Muminur/SkyNet">Source code on GitHub</a></p>
+    <p class="stars">Also as a preview: <a href="#macos">macOS</a> and <a href="#linux">Linux</a>, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</p>
+    <p class="stars">Version 0.3.0, free and MIT licensed. <a href="https://github.com/Muminur/SkyNet">Source code on GitHub</a></p>
     <div class="hero-media">
       <img src="assets/skynet-popover.png" alt="The SkyNet popover: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, and a list of tasks with their state." width="500" height="700" loading="eager">
     </div>
@@ -114,9 +119,13 @@
   <section class="wrap">
     <h2 id="install">Install</h2>
     <h3>Windows 10 or 11 (x64)</h3>
-    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download SkyNet-Setup.exe</a> (version 0.2.0, about 23 MB) and run it. It installs for your Windows account only, with no administrator rights. The setup is not signed yet, so Windows SmartScreen may show &quot;Windows protected your PC&quot;: <a href="https://github.com/Muminur/SkyNet#-download-for-windows">check the file and install it step by step</a>. It cannot update itself yet: download and run the newer setup. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished (<a href="https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc">what was checked</a>).</p>
-    <h3>macOS 14 or later, built from source</h3>
-    <p>No macOS download is released. You need macOS 14 or later on Apple silicon, the Command Line Tools and Python 3.11+ (or <a href="https://docs.astral.sh/uv/">uv</a>). Xcode is not needed.</p>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download SkyNet-Setup.exe</a> (version 0.3.0, about 24 MB) and run it. It installs for your Windows account only, with no administrator rights. The setup is not signed yet, so Windows SmartScreen may show &quot;Windows protected your PC&quot;: <a href="https://github.com/Muminur/SkyNet#-download-for-windows">check the file and install it step by step</a>. It cannot update itself yet: download and run the newer setup. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet (<a href="https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.3.0.md#what-was-and-was-not-checked">what was checked</a>).</p>
+    <h3 id="macos">macOS 14 or later (preview)</h3>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg">Download SkyNet-macOS.dmg</a> (Apple silicon only, about 151 MB). <b>Preview: built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</b> The app is unsigned and Apple has not checked it, so macOS blocks it the first time. <a href="https://github.com/Muminur/SkyNet#check-the-download">Check the file first</a>. Then try to open it once, then open System Settings &gt; Privacy &amp; Security, scroll down and click <b>Open Anyway</b> (<a href="https://github.com/Muminur/SkyNet#-download-for-macos-preview">step by step</a>). On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.</p>
+    <p>Or let a script do it, in Terminal:</p>
+<pre><code>curl -fsSL https://muminur.github.io/SkyNet/install.sh | sh</code></pre>
+    <p>The <a href="install.sh">script</a> downloads the same file, checks it against the release’s SHA256SUMS.txt, copies SkyNet to Applications, removes the download quarantine flag from the app so that macOS does not block it, and opens it. It never uses sudo.</p>
+    <p>To build it yourself, you need macOS 14 or later on Apple silicon, the Command Line Tools and Python 3.11+ (or <a href="https://docs.astral.sh/uv/">uv</a>). Xcode is not needed.</p>
 <pre><code><span class="c"># 1. Command Line Tools, if you do not have them</span>
 xcode-select --install
 
@@ -127,9 +136,11 @@ make app
 
 <span class="c"># 3. Open it</span>
 open app/build/SkyNet.app</code></pre>
-    <p>Onboarding asks for three macOS permissions, lets you pick a model and paste its key (saved in your login Keychain), then runs a dry run that shows where it would click and clicks nothing. No key yet? Pick <b>Demo</b>, a scripted model that needs no key and no network.</p>
-    <h3>Linux, built from source</h3>
-    <p>The Linux client is a command-line preview for X11 and Wayland. No Linux download is released: <a href="https://github.com/Muminur/SkyNet/blob/main/clients/README.md">how to build it</a>.</p>
+    <p>Either way, onboarding asks for three macOS permissions, lets you pick a model and paste its key (saved in your login Keychain), then runs a dry run that shows where it would click and clicks nothing. No key yet? Pick <b>Demo</b>, a scripted model that needs no key and no network.</p>
+    <h3 id="linux">Linux (preview)</h3>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage">Download SkyNet-linux-x86_64.AppImage</a> (x86_64, about 78 MB). <b>Preview: built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</b> It is a command-line client for X11 and Wayland, with no window and no voice. The Linux client cannot ask you anything: a step that needs your yes is refused. It needs glibc 2.39 or newer (Ubuntu 24.04 or newer, for example) and the system library libpipewire-0.3. Make it executable with <code>chmod +x</code>, then run it (<a href="https://github.com/Muminur/SkyNet#-download-for-linux-preview">step by step</a>). The script above also works on Linux: it checks the file and puts it in <code>~/.local/bin/skynet</code>. <a href="https://github.com/Muminur/SkyNet/blob/main/clients/README.md">Options, and how to build it</a>.</p>
+    <h3>Check a download</h3>
+    <p>Every release has a <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>, and GitHub attests where the files came from: <a href="https://github.com/Muminur/SkyNet#check-the-download">how to check both</a>.</p>
 
     <h2>What SkyNet does</h2>
     <ul>

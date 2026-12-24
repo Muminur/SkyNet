@@ -353,6 +353,8 @@ The real microphone is checked by an ignored test:
   A sync or restore tool may take such a file away and put it back: a new
   one takes its place only when there is something to save and the file has
   been gone for five seconds, and SkyNet goes on looking for it until then.
+  A file that was simply missing at start gets no such wait: the first save
+  makes a new one.
   One that comes back later, over the new file, is replaced by the next save
   without being read.
   A file that is damaged or from a newer SkyNet is renamed to
@@ -433,10 +435,10 @@ MSI upgrades in place. Uninstalling (Settings > Apps) removes the program,
 the shortcut and the launch at login item, and keeps the settings
 (`%APPDATA%\SkyNet`), the log and the API keys in Credential Manager.
 
-`SkyNet-Setup.exe` (about 23 MB) chains that MSI with the optional
+`SkyNet-Setup.exe` (about 24 MB) chains that MSI with the optional
 Parakeet v3 speech model (about 670 MB, downloaded and checked file by
-file); it is the one file a release has. `build-setup.ps1` can also build
-`SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
+file); it is the one Windows file a release has. `build-setup.ps1` can also
+build `SkyNet-Setup-Offline.exe` (about 471 MB), which carries the model inside
 (`packaging/windows/bundle.wxs`). Neither the setup programs nor the MSI are
 code-signed yet, so Windows SmartScreen may warn the first time;
 compare each file's SHA-256 with `SHA256SUMS.txt` from the same release.
@@ -502,8 +504,9 @@ with fakes; `cargo test -p skynet-windows --test capture_check -- --ignored
 SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models
 from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks
 that it finished (2026-12-22); which features that used was not
-recorded. Before that, the 0.2.0 setup was installed, started and looked
-through on Windows 11 (by 2026-12-21). Every other recorded real-PC result is
+recorded. The code that is new in 0.3.0 has not been run with real apps, a
+real microphone or real providers. Before the author's own run, the 0.2.0
+setup was installed, started and looked through on Windows 11 (by 2026-12-21). Every other recorded real-PC result is
 from an earlier build (the installed app, on Windows 10) or from the repo's
 own test window on an earlier stage of the code (Windows 11). Not confirmed
 one by one on a real PC with this build: the password
