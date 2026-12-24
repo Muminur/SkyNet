@@ -32,7 +32,7 @@
       "@id": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "url": "https://muminur.github.io/SkyNet/what-leaves-your-computer/",
       "datePublished": "2026-12-16",
-      "dateModified": "2026-12-23",
+      "dateModified": "2026-12-24",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "author": {
         "@type": "Person",
@@ -100,7 +100,7 @@
 <main>
 <article class="wrap">
   <h1>What leaves your computer</h1>
-  <p class="dateline">Updated 23 Dec 2026. The notes for Windows come first; the rest describes the macOS app, from the code on the main branch.</p>
+  <p class="dateline">Updated 24 Dec 2026. The notes for Windows come first; the rest describes the macOS app, from the code on the main branch.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
@@ -108,6 +108,8 @@
   </div>
 
   <p><b>On Windows,</b> the main platform, some details differ. SkyNet shares your screen (or, in Background, only the app you pick) only while a request runs or Live is on. Your API keys are in Windows Credential Manager. With on-device speech (Parakeet), your voice is turned into text on your PC. SkyNet also connects to Hugging Face when it downloads a speech model, and to GitHub when you check for updates. More in the README: <a href="https://github.com/Muminur/SkyNet#-safety-and-privacy">Safety and privacy</a>.</p>
+
+  <p><b>On Linux,</b> the command-line client (a preview) shares the whole screen by default while it runs, or only one app with <code>--private NAME</code>.</p>
 
   <h2>The three kinds of data</h2>
 

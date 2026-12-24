@@ -45,7 +45,7 @@ flags below. The model and the keys come from environment variables
 [the repository README](../README.md#-download-for-linux-preview).
 
 ```
-skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N] [--seconds N]
 ```
 
 | Part | X11 | Wayland |
