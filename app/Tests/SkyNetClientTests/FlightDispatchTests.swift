@@ -28,23 +28,34 @@ import Testing
         return (s, overlay)
     }
 
+    /// What ran on the main queue, in order.
+    final class Order { var seen: [String] = [] }
+
     @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
         let (s, overlay) = session()
         overlay.model.advance(pointer: .zero)
         var done: [(line: String, out: ExecOutcome, flying: Bool, at: Double)] = []
-        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now)) }
+        let order = Order()
+        s.events.commandDone = { c, out in
+            done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now))
+            order.seen.append("click")
+        }
 
         let ready = BuddyModel.now
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         s.pump()
+        // The probe takes the click's own way (the executor queue, then the main
+        // queue) right behind it. Both queues keep their order, so a click that
+        // nothing holds back is done first, however slow the machine is.
+        s.work.async { DispatchQueue.main.async { order.seen.append("probe") } }
         // With Reduce Motion on, the companion jumps there and a click used to wait 150 ms.
         let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? ready + 0.15
         // No frame step runs here, so a click held for the landing would never come.
-        await waitUntil { !done.isEmpty }
+        await waitUntil(30) { order.seen.contains("probe") }
+        #expect(order.seen == ["click", "probe"], "the click must not wait for the landing or a timer")
         let first = try #require(done.first)
         #expect(first.out.ok && first.out.via == "dry-run")
         #expect(first.flying || Theme.Motion.reduce)
-        #expect(first.at < lands, "acted \(Int((first.at - ready) * 1000)) ms after ready; the flight lands at \(Int((lands - ready) * 1000)) ms")
         #expect(first.out.planned.filter { $0.kind == .mouseDown }.count == 1)
         #expect(s.executor.postedCount == 0)
         print("flight dispatch: ready 0 ms, done \(Int((first.at - ready) * 1000)) ms, lands \(Int((lands - ready) * 1000)) ms")
