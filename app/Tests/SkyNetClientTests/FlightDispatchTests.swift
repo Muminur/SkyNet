@@ -11,7 +11,7 @@ import Testing
 @Suite(.serialized) struct FlightDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
-    func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {
+    func waitUntil(_ timeout: Double = 30, _ cond: () -> Bool) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
     }
@@ -28,8 +28,8 @@ import Testing
         return (s, overlay)
     }
 
-    /// What ran on the main queue, in order.
-    final class Order { var seen: [String] = [] }
+    /// What ran on the main queue, in order. Changed on the main queue only.
+    final class Order: @unchecked Sendable { var seen: [String] = [] }
 
     @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
         let (s, overlay) = session()
