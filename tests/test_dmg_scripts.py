@@ -30,7 +30,12 @@ if SH is None:
 
 # Git's sh.exe on Windows puts its own tools first on PATH, before the stand-ins.
 # So PATH is set inside, and a second sh runs the script.
-START = 'cd "$1"; PATH="$(pwd)/tools:$PATH"; LOG="$(pwd)/log"; export PATH LOG; exec sh "scripts/$2"'
+START = """
+cd "$1"
+PATH="$(pwd)/tools:$PATH"; LOG="$(pwd)/log"; TMPDIR="$(pwd)/$3"
+export PATH LOG TMPDIR
+exec sh "scripts/$2"
+"""
 
 TOOLS = {
     # Call N of `hdiutil VERB` fails when log/VERB.N is there: its exit status,
@@ -52,6 +57,7 @@ if [ -f "$LOG/$verb.$n" ]; then
   exit "$(head -n 1 "$LOG/$verb.$n")"
 fi
 echo "chatter of $verb" | say
+[ ! -f "$LOG/temp-vanishes" ] || rm -rf "$TMPDIR"
 """,
     "sleep": 'echo "$1" >> "$LOG/sleeps"',
     "uname": 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac',
@@ -72,6 +78,8 @@ class Tree:
         self.root = root
         self.log = root / "log"
         self.log.mkdir()
+        self.temp = root / "temp"
+        self.temp.mkdir()
         self.image = root / "dist" / "SkyNet.dmg"
         shutil.copytree(ROOT / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         for name, text in TOOLS.items():
@@ -88,9 +96,9 @@ class Tree:
     def fail(self, verb: str, call: int, status: int, says: str) -> None:
         self.write(f"log/{verb}.{call}", f"{status}\n{says}\n")
 
-    def run(self, script: str) -> subprocess.CompletedProcess:
+    def run(self, script: str, temp: str = "temp") -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SKYNET_")}
-        command = [SH, "-c", START, "sh", str(self.root), script]
+        command = [SH, "-c", START, "sh", str(self.root), script, temp]
         return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
 
     def lines(self, name: str) -> list[str]:
@@ -115,7 +123,7 @@ def test_a_build_that_works_calls_create_once_and_stays_quiet(tree):
     assert create.endswith("/dist/SkyNet.dmg") and " -fs APFS -format ULMO -ov " in create
     assert "==> Built " in done.stdout
     assert "chatter" not in done.stdout + done.stderr and "hdiutil" not in done.stdout + done.stderr
-    assert tree.lines("sleeps") == []
+    assert tree.lines("sleeps") == [] and list(tree.temp.iterdir()) == []
 
 
 def test_create_is_tried_again_while_the_disk_is_busy(tree):
@@ -168,6 +176,14 @@ def test_a_helper_left_running_does_not_hold_up_the_failure(tree):
     assert not (tree.log / "late").exists(), "the script waited for the helper"
 
 
+def test_no_temporary_file_is_a_clear_failure(tree):
+    done = tree.run("build_dmg.sh", temp="missing")
+    assert done.returncode == 1
+    assert "hdiutil create was not run: no temporary file in " in done.stderr
+    assert "unbound" not in done.stderr and "not set" not in done.stderr
+    assert tree.lines("calls") == [] and tree.lines("sleeps") == []
+
+
 def test_a_failed_verify_is_never_tried_again(tree):
     # Not even with the words that make `create` try again.
     tree.fail("verify", 1, 1, "hdiutil: verify failed - Resource busy")
@@ -199,3 +215,12 @@ def test_the_check_says_why_it_could_not_unmount(tree):
     assert "couldn't unmount" in done.stderr and "couldn't eject" in done.stderr
     assert "chatter" not in done.stdout + done.stderr
     assert [" -force " in c for c in tree.calls("detach")] == [False, True]
+
+
+def test_the_check_unmounts_without_a_temporary_file(tree):
+    tree.write("dist/SkyNet.dmg", "image\n")
+    tree.write("log/temp-vanishes", "")
+    done = tree.run("check_dmg.sh")
+    assert done.returncode == 1 and "FAIL: no bundled brain" in done.stderr
+    assert "hdiutil detach was not run: no temporary file in " in done.stderr
+    assert [" -force " in c for c in tree.calls("detach")] == [True]

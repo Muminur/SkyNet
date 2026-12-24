@@ -116,9 +116,10 @@ jobs:
       - name: Swift lint, build and tests
         run: make ci-swift
 
-      # Only a Mac can run its tests with a real DMG.
-      - name: Tests of the one-line installer
-        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py
+      # Only a Mac can run the installer's tests with a real DMG, and the DMG
+      # scripts' tests with the /bin/sh those scripts run in.
+      - name: Tests of the one-line installer and the DMG scripts
+        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py tests/test_dmg_scripts.py
 
       - name: Build and check the DMG
         uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]

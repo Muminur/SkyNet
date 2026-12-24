@@ -46,6 +46,7 @@ on:
       - "scripts/ci/smoke-setup.ps1"
       - "scripts/ci/versions.py"
       - "scripts/dmg_brain.py"
+      - "scripts/hdiutil.sh"
 
 permissions:
   contents: read

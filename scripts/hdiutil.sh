@@ -6,9 +6,13 @@
 run_hdiutil() {  # verb and arguments
   # A file, not $(...): hdiutil's helper process can outlive it and would keep
   # a pipe open, and this script waiting.
-  hdiutil_log="$(mktemp "${TMPDIR:-/tmp}/skynet-hdiutil.XXXXXX")" || return 1
-  hdiutil_status=0
+  hdiutil_status=1
   hdiutil_busy=0
+  hdiutil_log="$(mktemp "${TMPDIR:-/tmp}/skynet-hdiutil.XXXXXX")" || {
+    echo "hdiutil $1 was not run: no temporary file in ${TMPDIR:-/tmp}" >&2
+    return 1
+  }
+  hdiutil_status=0
   hdiutil "$@" >"$hdiutil_log" 2>&1 || hdiutil_status=$?
   if [ "$hdiutil_status" != 0 ]; then
     if grep -q "Resource busy" "$hdiutil_log"; then hdiutil_busy=1; fi
