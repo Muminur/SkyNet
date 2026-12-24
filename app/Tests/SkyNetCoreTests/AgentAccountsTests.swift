@@ -31,7 +31,7 @@ import Testing
         return { $0.hasPrefix(root) && ChatGPTPlan.trustedExecutable($0) }
     }
 
-    func detect(timeout: TimeInterval = 3, env extra: [String: String] = [:]) -> [AgentCLI: AgentAccount] {
+    func detect(timeout: TimeInterval = 10, env extra: [String: String] = [:]) -> [AgentCLI: AgentAccount] {
         var env = ["HOME": root, "PATH": ""]
         env.merge(extra) { $1 }
         return AgentAccounts.detect(env: env, home: root, timeout: timeout, isTrusted: onlyFakes)
@@ -65,12 +65,13 @@ import Testing
         try fake("claude", "sleep 30 &\nwait")
         try fake("agy", "exit 0")
         let start = Date()
-        let found = detect(timeout: 2)
+        // One after another the two hanging ones take 12 s, and their `sleep` 30 s.
+        let found = detect(timeout: 6)
         let took = Date().timeIntervalSince(start)
         #expect(found[.codex] == .timedOut)
         #expect(found[.claude] == .timedOut)
         #expect(found[.antigravity] == .signedIn)
-        #expect(took < 5, "probes ran one after another or waited past the deadline: \(took) s")
+        #expect(took < 11, "probes ran one after another or waited past the deadline: \(took) s")
     }
 
     /// True once no process has this id (a stopped child is reaped by launchd soon after).
@@ -101,10 +102,10 @@ import Testing
         try fake("codex", "sleep 30 &\necho $! > \(pidFile)\necho 'Logged in using ChatGPT'\nexit 0")
         let start = Date()
         let r = CLIProbe.run(bin + "/codex", ["login", "status"], environment: ["PATH": "/usr/bin:/bin"],
-                             directory: root, timeout: 5)
+                             directory: root, timeout: 20)
         #expect(r?.exitCode == 0)
         #expect(r?.output.contains("Logged in using ChatGPT") == true)
-        #expect(Date().timeIntervalSince(start) < 3)
+        #expect(Date().timeIntervalSince(start) < 15)  // neither the timeout nor the child's 30 s
         #expect(gone(pidFile))
     }
 

@@ -211,10 +211,11 @@ import Testing
         // Dry-run plans the scroll as OS events without posting any.
         let e = Executor(mode: .dryRun)
         let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 48, scale: 2))
-        let t0 = Date()
         let out = e.execute(CommandParser.parse("scroll 64 48 0 360")!.command!, mapping: m)
         #expect(out.ok && out.planned.contains { $0.kind == .scroll && $0.dy == -9 })
-        #expect(Date().timeIntervalSince(t0) < 0.05)
+        // Instant: the plan has no pause, and its events are only recorded.
+        #expect(!out.planned.contains { $0.kind == .sleep })
+        #expect((e.poster as? RecordingPoster)?.log.count == out.planned.count)
     }
 
     @Test func takeoverUsesTheToleranceInDriveAndDryRunOnly() {
