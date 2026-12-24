@@ -44,6 +44,11 @@ schema is `owner_token` (see below).
 3. `make test-protocol`. A new optional field keeps v1; removing or renaming a
    field, or changing what a field means, needs v2 at a new path.
 
+The client and the brain must be the same version: the Rust brain rejects
+fields it does not know, so one from 0.2.0 or before refuses every element
+table that carries the `unread` marker (`bad_event`). A newer brain accepts an
+older client.
+
 ## Rules every client keeps
 
 - Dry-run is the default mode: plan every event, post nothing.

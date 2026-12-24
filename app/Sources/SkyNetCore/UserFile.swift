@@ -169,7 +169,7 @@ public final class UserFile {
         switch failed {
         case 0: return
         case EEXIST: throw UserFileError.notRead
-        case ENOTSUP: try FileManager.default.moveItem(at: from, to: to)
+        case ENOTSUP, EINVAL: try FileManager.default.moveItem(at: from, to: to)
         default: throw NSError(domain: NSPOSIXErrorDomain, code: Int(failed))
         }
     }

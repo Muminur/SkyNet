@@ -3,6 +3,7 @@
 //! `audio/early.py`): levels, silence, noise tags, stop words, resampling,
 //! WAV, the energy VAD and early transcription.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -384,6 +385,8 @@ pub struct EarlyTranscriber {
     valid: bool,
     task: Option<JoinHandle<Result<String, SttError>>>,
     rest: Vec<u8>,
+    /// Set once nobody wants the recording any more: its transcription ends.
+    pub stop: Arc<AtomicBool>,
 }
 
 impl EarlyTranscriber {
@@ -406,6 +409,7 @@ impl EarlyTranscriber {
             valid: false,
             task: None,
             rest: vec![],
+            stop: Arc::default(),
         }
     }
 
@@ -452,10 +456,13 @@ impl EarlyTranscriber {
         let idle = self.task.as_ref().is_none_or(JoinHandle::is_finished);
         if self.heard && self.silent * 1000 >= self.pause_ms * self.rate as u64 && !self.valid && idle {
             let pcm = audio();
-            let (stt, rate) = (self.stt.clone(), self.rate);
+            let (stt, rate, stop) = (self.stt.clone(), self.rate, self.stop.clone());
             self.valid = true;
             self.started += 1;
-            self.task = Some(std::thread::spawn(move || stt.transcribe(&pcm, rate)));
+            self.task = Some(std::thread::spawn(move || {
+                let _scope = crate::cancel::scope(stop);
+                stt.transcribe(&pcm, rate)
+            }));
         }
     }
 
@@ -480,6 +487,7 @@ impl EarlyTranscriber {
 
     /// Drop any early run (the recording was discarded).
     pub fn cancel(&mut self) {
+        std::mem::take(&mut self.stop).store(true, Ordering::SeqCst);
         self.task = None;
         self.valid = false;
     }

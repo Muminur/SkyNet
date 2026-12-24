@@ -4062,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-brain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fancy-regex",
  "ort",
@@ -4097,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-client-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-gate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fancy-regex",
  "regex",
@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-lines"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "skynet-pycompat",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jpeg-encoder",
  "pipewire",
@@ -4140,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4148,14 +4148,14 @@ dependencies = [
 
 [[package]]
 name = "skynet-pycompat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fancy-regex",
 ]
 
 [[package]]
 name = "skynet-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "skynet-client-core",
  "windows 0.62.2",

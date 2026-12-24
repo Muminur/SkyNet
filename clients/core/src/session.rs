@@ -498,6 +498,10 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        let unread = elements.iter().filter(|e| e.unread == Some(true)).count();
+        if unread > 0 {
+            self.log.push(format!("text not read of {unread} field(s)"));
+        }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));

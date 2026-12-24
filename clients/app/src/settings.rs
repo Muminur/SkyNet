@@ -132,39 +132,44 @@ impl Settings {
     /// recorded as their choice (`live_chosen`), and the note says which one
     /// is selected.
     pub fn load_noting(path: &Path) -> Result<(Settings, Option<String>), String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let cannot = |e: serde_json::Error| format!("cannot read {}: {e}", path.display());
-                let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(cannot)?;
-                let migrate = v.get("live_agreed").is_none();
-                let mut s: Settings = serde_json::from_value(v).map_err(cannot)?;
-                if migrate {
-                    // A file from before Live asked per company: only a company
-                    // whose Live permission the person turned on counts as agreed.
-                    for c in [crate::live::Company::Gemini, crate::live::Company::OpenAi] {
-                        if c.allowed(&s) {
-                            s.agree_live(c);
-                        }
-                    }
-                }
-                let named = s.live_provider.trim().to_string();
-                let unsupported = !named.is_empty() && crate::live::provider(&named) != named;
-                let mut s = s.clamped();
-                let note = unsupported.then(|| {
-                    s.live_chosen = Some(false);
-                    let named: String = named.chars().take(60).collect();
-                    let label = crate::live::Company::of(&s.live_provider).map_or("The offline try-out", |c| c.label());
-                    format!(
-                        "The Live model in settings.json ({named}) is not supported. {label} ({}) is selected; choose \
-                         another in Settings > Voice.",
-                        s.live_provider
-                    )
-                });
-                Ok((s, note))
-            }
+        match std::fs::read(path) {
+            Ok(bytes) => Settings::understand(path, &bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Settings::default(), None)),
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
         }
+    }
+
+    /// `load_noting` for what was read from `path`: an error is about what
+    /// the file says, never about reading it.
+    fn understand(path: &Path, bytes: &[u8]) -> Result<(Settings, Option<String>), String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let cannot = |e: serde_json::Error| format!("cannot read {}: {e}", path.display());
+        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(cannot)?;
+        let migrate = v.get("live_agreed").is_none();
+        let mut s: Settings = serde_json::from_value(v).map_err(cannot)?;
+        if migrate {
+            // A file from before Live asked per company: only a company
+            // whose Live permission the person turned on counts as agreed.
+            for c in [crate::live::Company::Gemini, crate::live::Company::OpenAi] {
+                if c.allowed(&s) {
+                    s.agree_live(c);
+                }
+            }
+        }
+        let named = s.live_provider.trim().to_string();
+        let unsupported = !named.is_empty() && crate::live::provider(&named) != named;
+        let mut s = s.clamped();
+        let note = unsupported.then(|| {
+            s.live_chosen = Some(false);
+            let named: String = named.chars().take(60).collect();
+            let label = crate::live::Company::of(&s.live_provider).map_or("The offline try-out", |c| c.label());
+            format!(
+                "The Live model in settings.json ({named}) is not supported. {label} ({}) is selected; choose \
+                 another in Settings > Voice.",
+                s.live_provider
+            )
+        });
+        Ok((s, note))
     }
 
     /// `load_noting` for the start of the app: a file that cannot be
@@ -176,17 +181,22 @@ impl Settings {
     pub fn load_or_set_aside(path: &Path) -> Result<(Settings, Option<String>, Option<String>), String> {
         // Another program (a backup, a virus scanner) may hold it for a moment.
         let mut tries = 0;
-        while let Err(e) = std::fs::read(path) {
-            tries += 1;
-            if e.kind() == std::io::ErrorKind::NotFound {
-                break;
-            }
-            if tries == 5 {
-                return Err(format!("cannot read {}: {e}", path.display()));
+        let bytes = loop {
+            match std::fs::read(path) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Settings::default(), None, None)),
+                Err(e) => {
+                    tries += 1;
+                    if tries == 5 {
+                        return Err(format!("cannot read {}: {e}", path.display()));
+                    }
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        let why = match Settings::load_noting(path) {
+        };
+        // What was read, not the file again: it may be held by now, and a good
+        // file must never be taken for a broken one.
+        let why = match Settings::understand(path, &bytes) {
             Ok((s, note)) => return Ok((s, note, None)),
             Err(why) => why,
         };

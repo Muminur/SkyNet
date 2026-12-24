@@ -1797,6 +1797,7 @@ mod app {
         let memory_on = settings.borrow().memory;
         let memory = MemoryStore::open(&paths::memory_file());
         let journal = Arc::new(Mutex::new(Journal::new(Some(paths::history_file()), memory, memory_on)));
+        let journal_end = journal.clone();
         let (journal_feed, memory_cmds) = (journal.clone(), cmds.clone());
         let weak = popover.as_weak();
         let rp = replies.clone();
@@ -1806,6 +1807,9 @@ mod app {
         // the connection that follows, and with it.
         let kept: Arc<Mutex<popover::Kept>> = Arc::default();
         if let Some(note) = load_note {
+            popover.set_message(lock(&kept).add(note).into());
+        }
+        for note in panels::lock(&journal).take_notices() {
             popover.set_message(lock(&kept).add(note).into());
         }
         // When changed settings reach the session.
@@ -1950,6 +1954,26 @@ mod app {
                 let cmds = cmds.clone();
                 Box::new(move |text| {
                     let _ = cmds.send(Cmd::Memory(text));
+                })
+            },
+            tell: {
+                let (pw, kept) = (popover.as_weak(), kept.clone());
+                Box::new(move |note| {
+                    // Kept too: the next connection must not wipe it unread.
+                    lock(&kept).add(note.clone());
+                    if let Some(p) = pw.upgrade() {
+                        let said = p.get_message();
+                        p.set_message(if said.is_empty() { note } else { format!("{said}\n{note}") }.into());
+                    }
+                })
+            },
+            untell: {
+                let (pw, kept) = (popover.as_weak(), kept.clone());
+                Box::new(move |note| {
+                    lock(&kept).forget(&note);
+                    if let Some(p) = pw.upgrade() {
+                        p.set_message(popover::without(&p.get_message(), &note).into());
+                    }
                 })
             },
             replay: {
@@ -3653,6 +3677,9 @@ mod app {
         while !session_thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // The session's last events are in: a file that could not be read or
+        // saved gets its last try.
+        panels::lock(&journal_end).retry_now();
         // Not while the brain is still being started (up to 20 s, with the
         // supervisor locked): the job object ends it with this process.
         match sup.try_lock() {

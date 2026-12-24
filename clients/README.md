@@ -11,7 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (publishes nothing)
 make build-clients      # release binaries
 ```
 
@@ -37,8 +37,15 @@ consent flow, so the headless binaries refuse it).
 
 ## Linux client
 
+A release has it as `SkyNet-linux-x86_64.AppImage`, a preview: built and checked
+on GitHub's machines, not yet run on a real Linux desktop. The AppImage starts
+its own brain on 127.0.0.1:8765 unless one already runs there, and takes the
+flags below. The model and the keys come from environment variables
+(`SKYNET_PROVIDER`, `SKYNET_DECIDER`, `OPENROUTER_API_KEY`, ...). How to get it:
+[the repository README](../README.md#-download-for-linux-preview).
+
 ```
-skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N] [--seconds N]
 ```
 
 | Part | X11 | Wayland |

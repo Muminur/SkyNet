@@ -5,11 +5,12 @@
   </picture>
 </p>
 
-<h3 align="center">You talk. It clicks.<br>An open-source desktop automation agent for Windows, written in Rust.</h3>
+<h3 align="center">You talk. It clicks.<br>An open-source desktop automation agent for Windows, written in Rust, with macOS and Linux previews.</h3>
 
 <p align="center">
-  SkyNet is an AI desktop agent that controls your Windows PC by voice or text (computer use).<br>
-  Windows 10 and 11 have a released setup; the macOS app and the Linux client are built from source today.
+  SkyNet is an AI desktop agent that controls your PC by voice or text (computer use).<br>
+  Windows 10 and 11 are the main platform. macOS and Linux have <a href="#-download">preview downloads</a>,<br>
+  built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.
 </p>
 
 <p align="center">
@@ -22,6 +23,8 @@
 <p align="center">
   <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe"><img src="https://img.shields.io/badge/Download-SkyNet--Setup.exe-f97316?style=for-the-badge" alt="Download SkyNet-Setup.exe for Windows"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/macOS-preview-555555?style=for-the-badge&logo=apple" alt="macOS: preview">
+  <img src="https://img.shields.io/badge/Linux-preview-555555?style=for-the-badge&logo=linux&logoColor=white" alt="Linux: preview">
   <img src="https://img.shields.io/badge/Rust-B7410E?style=for-the-badge&logo=rust" alt="Written in Rust">
 </p>
 <p align="center">
@@ -29,7 +32,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT"></a>
   <a href="https://github.com/Muminur/SkyNet/stargazers"><img src="https://img.shields.io/github/stars/Muminur/SkyNet?style=flat-square&logo=github&color=yellow" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/MCP-server-8b5cf6?style=flat-square" alt="MCP server">
-  <img src="https://img.shields.io/badge/no%20Python-no%20admin-0ea5e9?style=flat-square" alt="No Python, no admin rights">
+  <img src="https://img.shields.io/badge/Windows%20setup-no%20Python%2C%20no%20admin-0ea5e9?style=flat-square" alt="Windows setup: no Python, no admin rights">
   <a href="https://github.com/sponsors/Muminur"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white" alt="Sponsor SkyNet"></a>
 </p>
 
@@ -40,7 +43,7 @@
 </p>
 
 <p align="center">
-  <a href="#-download-for-windows">Download</a> ·
+  <a href="#-download">Download</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-see-it-on-a-real-pc">Screenshots</a> ·
@@ -63,13 +66,23 @@
 
 ---
 
-## 📥 Download for Windows
+## 📥 Download
 
-### [Download SkyNet-Setup.exe](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe)
+| System | File | State |
+|---|---|---|
+| **Windows** 10 or 11, x64 | [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe) (about 24 MB) | The main version. Not signed yet. |
+| **macOS** 14 or later, Apple silicon only | [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg) (about 151 MB) | **Preview**, unsigned |
+| **Linux**, x86_64, glibc 2.39 or newer | [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage) (about 78 MB) | **Preview**, command line only |
 
-Version 0.2.0, about 23 MB, for Windows 10 or 11 on x64. It is the only file you need. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest).
+**macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
 
-1. **Download** `SkyNet-Setup.exe` with the link above.
+These links lead to the latest release, 0.3.0. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
+
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. The new code in 0.3.0 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+
+### 🪟 Download for Windows
+
+1. **Download** [`SkyNet-Setup.exe`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe). It is the only file you need.
 2. **Run it.** The setup is not signed yet, so Windows SmartScreen may show "Windows protected your PC". [Check the file](#check-the-download) first, then choose **More info** and **Run anyway**.
 3. **Install.** Choose **Install**, or **Options** first if you want to leave out on-device speech. Then choose **Launch SkyNet**. Its icon is in the system tray near the clock, and **SkyNet** is in the Start menu.
 4. **Set it up.** [Five short steps](#first-run-five-short-steps) show what is sent and to whom, and let you pick a model. Paste that provider's key, or pick **Demo**, which needs no key and only shows a plan. SkyNet starts in Dry-run: it plans, and clicks and types nothing.
@@ -80,25 +93,52 @@ Version 0.2.0, about 23 MB, for Windows 10 or 11 on x64. It is the only file you
 - It downloads the optional Parakeet v3 speech model (about 670 MB) from Hugging Face, so your voice can be turned into text on your PC. This is on by default. With it, the install needs about 1.3 GB of free space while it runs. If the download fails, SkyNet is still installed, and **Settings > Voice > Download** gets the model later.
 - It does not make SkyNet start when you sign in to Windows. You can turn that on in the last step of the first run, or in Settings.
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. What was and was not checked one by one is in the [release notes](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+### 🍎 Download for macOS (preview)
+
+You need macOS 14 or later on Apple silicon. The app is unsigned and Apple has not checked it, so macOS blocks it the first time. [Check the file](#check-the-download) first, then:
+
+1. **Download** [`SkyNet-macOS.dmg`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg), open it and drag **SkyNet** to **Applications**.
+2. **Try to open SkyNet.** macOS says that it cannot check the app. Close that message, and do not move the app to the Trash.
+3. **Allow it.** Open **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about SkyNet. If the button is not there, try to open SkyNet again first.
+4. **Confirm** that you want to open it. macOS may ask for your password. After that it opens like any other app.
+
+Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.** Choose Dry-run in the app if you only want to see a plan.
+
+### 🐧 Download for Linux (preview)
+
+This is a command-line client for X11 and Wayland, with no window and no voice. You need glibc 2.39 or newer (Ubuntu 24.04 or newer, for example) and the system library `libpipewire-0.3` (package `libpipewire-0.3-0t64` on Ubuntu, `pipewire-libs` on Fedora). Download [`SkyNet-linux-x86_64.AppImage`](https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage), [check it](#check-the-download), then:
+
+```sh
+chmod +x SkyNet-linux-x86_64.AppImage
+SKYNET_PROVIDER=fake:demo SKYNET_DECIDER=local ./SkyNet-linux-x86_64.AppImage --text "show me a dry run"
+```
+
+This runs the scripted Demo model, which needs no key and clicks nothing. Dry-run is the default. Without FUSE, put `APPIMAGE_EXTRACT_AND_RUN=1` in front of the command. Options and limits: [`clients/README.md`](clients/README.md#linux-client).
+
+On Wayland, your desktop first asks to share the screen. That path has never been run, so it may fail; an X11 session is the one that was tested, on a virtual screen.
+
+The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
 
 ### Check the download
 
-In PowerShell, in the folder where you saved the file:
+Compare the SHA-256 of your file with its line in [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) from the same release (capital or small letters do not matter). If they differ, do not open the file. Run the line for your system in the folder where you saved the file:
 
 ```powershell
-Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256
+Get-FileHash .\SkyNet-Setup.exe -Algorithm SHA256    # Windows, in PowerShell
 ```
 
-Compare the hash with the line in [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) from the same release (capital or small letters do not matter). If they differ, do not run the file.
+```sh
+shasum -a 256 SkyNet-macOS.dmg                       # macOS
+sha256sum SkyNet-linux-x86_64.AppImage               # Linux
+```
 
-The setup is built by GitHub Actions, and GitHub attests where it came from. With the [GitHub CLI](https://cli.github.com) you can check that too:
+GitHub Actions builds the files, and GitHub attests where they came from. With the [GitHub CLI](https://cli.github.com) you can check that too, for any of them:
 
-```powershell
+```sh
 gh attestation verify SkyNet-Setup.exe --repo Muminur/SkyNet
 ```
 
-### Update, uninstall, install without a window
+### Update, uninstall, install without a window (Windows)
 
 - **Update:** SkyNet cannot update itself yet, because this version has no update key. Download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys.
 - **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good.
@@ -112,8 +152,10 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 
 ## 🪂 Why SkyNet
 
+This section and the ones below describe the Windows app. The macOS and Linux previews [differ](#macos-and-linux).
+
 - **🎙️ Talk, it clicks.** Hold <kbd>Ctrl</kbd>+<kbd>Space</kbd> anywhere and say it, or type in the popover. A dry run with Claude Haiku planned *"Open the Start menu and find Notepad"* (`press win`, `type "notepad"`, `wait`, `done`) in about **2 seconds**.
-- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 23 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
+- **🦀 Small, native, written in Rust.** Two programs: `skynet.exe` (about 18 MB) and `skynet-brain.exe` (about 27 MB with on-device speech). One setup of about 24 MB (`SkyNet-Setup.exe`, per user), **no admin rights, no Python**, nothing else to install; it fetches the on-device speech model for you, or leaves it out if you untick it.
 - **🫥 Works without stealing your mouse.** Background mode acts inside one app through UI Automation and posted messages. Your pointer stays where it is and you keep working. One known limit: typing into a field by its element number (`type #N`) goes through UI Automation and can bring that app to the front.
 - **🔒 Your voice stays on your PC.** On-device speech (Parakeet, a one-click download in Settings): a spoken request became text in about **0.9 s** once the model was loaded, on a 4-core laptop. The model is loaded into memory by the first push to talk that needs it, not when SkyNet starts, so that first request is slower (27.7 s in one early measurement on that laptop, not repeated on this build; [details](docs/windows-verification.md)).
 - **🛡️ Safety in code, not in a prompt.** Every command passes a safety gate. Sending, deleting, paying and passwords wait for a confirm pill, and waiting it out means no. **Esc twice** or Stop ends a running task (about **0.6 s** on a real PC, with an earlier build).
@@ -121,7 +163,7 @@ To build SkyNet yourself, see [Build from source](#-build-from-source).
 
 ## 🚀 Quick start
 
-[Download and install](#-download-for-windows) SkyNet first, then open it from the setup's last page or the Start menu.
+On Windows, [download and install](#-download-for-windows) SkyNet first, then open it from the setup's last page or the Start menu.
 
 ### First run: five short steps
 
@@ -309,7 +351,7 @@ Confirmations and **Esc twice** work the same in every mode.
 And the rest:
 
 - **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it.
-- **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before each read, also for a field inside an editable combo box, and a check that fails counts as a password field. Such a field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. Two more gaps remain: a field that turns into a password field in the instant between the check and the read can still be read, and so can a secret that an app puts in the name or help text of a control.
+- **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before it reads a field's text, also for a password field inside that field (an editable combo box holds one), and a check that fails counts as a password field. Such a field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. More gaps remain: a field that turns into a password field in the instant between the check and the read can still be read, and so can a secret that an app puts in the name or help text of a control. A password field inside another field can be missed when it does not answer Windows, which may then skip it without saying so. The list of a combo box with many choices is not searched again right before the read, so a password field inside that list can be missed when it appeared or was masked after SkyNet listed the window's controls, when Windows does not count it as a control, or when Windows left it out of the controls of a window made of more than some 500 child windows. Any other field that holds too much to check quickly, and most fields that hold something once a window has taken four seconds to read, is shown to the model as "text not read".
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s.
 - **Your input wins in Drive.** Moving the mouse, a click or a key press takes over.
@@ -387,12 +429,11 @@ Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API
 
 </details>
 
-<details>
-<summary><b>🍎 macOS and 🐧 Linux</b></summary>
+### macOS and Linux
 
-Windows is the focus of this release, and the only system it has a download for. The repository also holds two clients that you build yourself:
+Windows is the main platform. The other two are previews, built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop:
 
-- **macOS:** the original menu-bar app in Swift ([`app/`](app)) with the Python brain (`make app`, macOS 14+, Apple silicon). `make dmg` builds a DMG by hand; none is released.
+- **macOS:** the original menu-bar app in Swift ([`app/`](app)), for macOS 14 or later on Apple silicon. [Download the DMG](#-download-for-macos-preview), or build the app with `make app` and the DMG with `make dmg`.
   History is `~/Library/Application Support/SkyNet/history.json` and Memory is
   `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
   to read: every save, also the one at quit for what is not saved yet, reads
@@ -408,19 +449,18 @@ Windows is the focus of this release, and the only system it has a download for.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
-  Settings deletes Memory's renamed copies too; delete History's by hand. A
-  Memory file that is away for a moment when you clear it is removed if it is
-  back when you open Settings or quit. If it comes back after that, delete it
-  by hand.
-- **Linux:** a Rust client preview, X11 and Wayland ([`clients/README.md`](clients/README.md)).
+  Settings deletes Memory's renamed copies too; delete History's by hand.
+  Not in the 0.3.0 download, only in a build from source: if SkyNet could not
+  read the Memory file in this run and the file is missing when you clear
+  Memory, it is removed if it is back when you open Settings or quit. If it
+  comes back later, or SkyNet crashes before you quit, delete it by hand.
+- **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
-Both connect to a brain over the same loopback protocol.
-
-</details>
+Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.
 
 ## 🔨 Build from source
 
-This is for developers. To use SkyNet on Windows, [download the setup](#-download-for-windows) instead. Tests, checks and the rules for changes: [CONTRIBUTING.md](CONTRIBUTING.md).
+This is for developers. To use SkyNet, [download it](#-download) instead. The steps below are for Windows; for the other systems see [macOS and Linux](#macos-and-linux). Tests, checks and the rules for changes: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Needs [Rust](https://rustup.rs) (MSVC toolchain for on-device speech) and, for the MSI, WiX v4 or later (for `SkyNet-Setup.exe`: WiX 5 with `wix extension add -g WixToolset.Bal.wixext/5.0.2` and `wix extension add -g WixToolset.Util.wixext/5.0.2`).
 
@@ -465,12 +505,15 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [x] Guide drawings on a real desktop (circle, arrow, answer card)
 - [x] Speech model download from Settings > Voice; the model loads on the first push to talk
 - [x] The app reconnects to its brain by itself
+- [x] Preview downloads for macOS (DMG, unsigned) and Linux (AppImage), built and checked on GitHub's machines
 
 **Next**
 
+- [ ] Version 0.3.0's new code run on a real Windows desktop with real apps, a real microphone and real providers
+- [ ] The macOS and Linux previews run on a real Mac and a real Linux desktop
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
 - [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
-- [ ] Code-signed setup and a public update key, so signed updates install in one click
+- [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click
 - [ ] More providers, decision models and MCP tools
 
 ## 🤝 Contributing

@@ -16,7 +16,7 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="The SkyNet logo and the words: You talk. It clicks. Open-source desktop automation agent.">
-<meta property="article:modified_time" content="2026-12-22">
+<meta property="article:modified_time" content="2026-12-23">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://muminur.github.io/SkyNet/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -32,7 +32,7 @@
       "@id": "https://muminur.github.io/SkyNet/skynet-vs-openai-skydive/",
       "url": "https://muminur.github.io/SkyNet/skynet-vs-openai-skydive/",
       "datePublished": "2026-12-16",
-      "dateModified": "2026-12-22",
+      "dateModified": "2026-12-23",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "author": {
         "@type": "Person",
@@ -88,7 +88,7 @@
           "name": "Does SkyNet run on Windows?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. Windows 10 and 11 (x64) is the released platform: version 0.2.0, a setup that is not signed yet (releases). Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. On macOS and Linux you build SkyNet from source."
+            "text": "Yes. Windows 10 and 11 (x64) is the main platform: version 0.3.0, a setup that is not signed yet (releases). Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet. macOS and Linux have preview downloads, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop."
           }
         },
         {
@@ -124,7 +124,7 @@
 <main>
 <article class="wrap">
   <h1>SkyNet vs OpenAI Skydive</h1>
-  <p class="dateline">Updated 22 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts are as of 22 Dec 2026, with links to the sources.</p>
+  <p class="dateline">Updated 23 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts about other products are as of 22 Dec 2026, with links to the sources.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
@@ -140,7 +140,7 @@
       <tr><th>License</th><td>MIT, open source</td><td>Not open source</td></tr>
       <tr><th>Models</th><td>Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, or a local model (Ollama, LM Studio, vLLM)</td><td>OpenAI’s</td></tr>
       <tr><th>Price</th><td>Free; you pay your model provider for what you use, and nobody for a local model</td><td>Part of ChatGPT Pro (from $100 a month, <a href="https://chatgpt.com/pricing">pricing</a>) or a Business Premium seat; a limited trial, for Plus users outside the EEA, the UK and Switzerland and for Standard Business users, ends on 2 January 2027 (<a href="https://help.openai.com/en/articles/20001745-using-skydive">help page</a>)</td></tr>
-      <tr><th>Platforms</th><td>Windows 10 and 11 (x64): released, setup not signed yet; macOS 14 or later on Apple silicon and Linux: built from source</td><td>macOS 26 or later; Windows 10 (version 2004 or later) and Windows 11 (<a href="https://learn.chatgpt.com/docs/features/skydive">requirements</a>); on Windows since 18 Dec 2026 (<a href="https://openai.com/index/meet-skydive/">announcement</a>)</td></tr>
+      <tr><th>Platforms</th><td>Windows 10 and 11 (x64): setup, not signed yet; macOS 14 or later on Apple silicon (unsigned) and Linux (x86_64, command line): preview downloads, not yet run on a real desktop</td><td>macOS 26 or later; Windows 10 (version 2004 or later) and Windows 11 (<a href="https://learn.chatgpt.com/docs/features/skydive">requirements</a>); on Windows since 18 Dec 2026 (<a href="https://openai.com/index/meet-skydive/">announcement</a>)</td></tr>
       <tr><th>EEA, UK, Switzerland</th><td>No ChatGPT plan or seat needed</td><td>Business Premium seats; not in Pro there (<a href="https://help.openai.com/en/articles/20001745-using-skydive">help page</a>)</td></tr>
       <tr><th>Your pointer</th><td>Background mode acts inside one app and does not move it; Drive mode does</td><td>Can take control of the pointer; moving your mouse can pause it (<a href="https://help.openai.com/en/articles/20001745-using-skydive">help page</a>)</td></tr>
       <tr><th>Asks before risky steps</th><td>Before sending, deleting, paying or entering a password, checked in code on your computer</td><td>Pauses for your review before steps such as sending a message or permanently deleting files (<a href="https://openai.com/index/meet-skydive/">announcement</a>)</td></tr>
@@ -165,13 +165,13 @@
 
   <h2>Reasons to pick Skydive</h2>
   <ul>
-    <li><b>Less to set up.</b> It is inside the ChatGPT desktop app. SkyNet’s Windows setup is not signed yet and cannot update itself, and on macOS and Linux you build it from source.</li>
+    <li><b>Less to set up.</b> It is inside the ChatGPT desktop app. SkyNet’s Windows setup is not signed yet and cannot update itself, and its macOS (unsigned) and Linux downloads are previews.</li>
     <li><b>One account.</b> With ChatGPT Pro or Business Premium there is no API key to manage.</li>
     <li><b>Live video.</b> It works from live video of your screen. Outside its Live mode, SkyNet works from pictures of the screen, one turn at a time.</li>
   </ul>
 
   <h2>Try SkyNet</h2>
-  <p>On Windows 10 or 11 (x64), download and run <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">SkyNet-Setup.exe</a> (version 0.2.0, not signed yet). On macOS 14 or later, <a href="../#install">build it from source</a>.</p>
+  <p>On Windows 10 or 11 (x64), download and run <a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">SkyNet-Setup.exe</a> (version 0.3.0, not signed yet). For macOS 14 or later on Apple silicon there is an <a href="../#macos">unsigned preview</a>, not yet run on a real Mac desktop.</p>
 
   <section class="faq">
   <h2>FAQ</h2>
@@ -184,7 +184,7 @@
   <h3>Does OpenAI Skydive run on Windows?</h3>
   <p>Yes, since 18 Dec 2026, in the ChatGPT desktop app (<a href="https://openai.com/index/meet-skydive/">OpenAI’s announcement</a>). At its launch on 14 Dec 2026 it was for macOS only.</p>
   <h3>Does SkyNet run on Windows?</h3>
-  <p>Yes. Windows 10 and 11 (x64) is the released platform: version 0.2.0, a setup that is not signed yet (<a href="https://github.com/Muminur/SkyNet/releases">releases</a>). Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. On macOS and Linux you build SkyNet from source.</p>
+  <p>Yes. Windows 10 and 11 (x64) is the main platform: version 0.3.0, a setup that is not signed yet (<a href="https://github.com/Muminur/SkyNet/releases">releases</a>). Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet. macOS and Linux have preview downloads, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</p>
   <h3>Does SkyNet work in the EU?</h3>
   <p>Yes. SkyNet has no region rule of its own. It runs on your computer and talks to the model provider you choose, whose own availability applies.</p>
   </section>

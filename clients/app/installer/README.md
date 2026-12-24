@@ -15,7 +15,7 @@ building yourself:
 
 | File | Size | What it does |
 |---|---|---|
-| `SkyNet-Setup.exe` | about 23 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
+| `SkyNet-Setup.exe` | about 24 MB | Installs SkyNet, then downloads the on-device speech model (Parakeet v3, about 670 MB) from its pinned Hugging Face revision. Burn checks every file's size and hash before the model's MSI may use it. |
 | `SkyNet-Setup-Offline.exe` | about 471 MB | The same, with the model inside: nothing is downloaded. For PCs without internet. |
 
 What a setup installs:
@@ -212,7 +212,7 @@ user's data, so a reinstall picks up where it left off, unless asked to
 | Kept | Where | To remove it by hand |
 |---|---|---|
 | Settings and one-time choices | `%APPDATA%\SkyNet` | delete the folder |
-| The brain's log, history and memory | `%LOCALAPPDATA%\SkyNet` (`Logs`, `history.json`, `memory.json`) | delete the folder |
+| The brain's log, history and memory | `%LOCALAPPDATA%\SkyNet` (`Logs`, `history.json`, `memory.json`, and copies of these two that could not be used, `*.json.unreadable-<time>`) | delete the folder |
 | A speech model downloaded in Settings (not by the setup) | `%USERPROFILE%\.skynet\models` | delete the folder |
 | API keys | Windows Credential Manager, `SkyNet/<ENV NAME>` | Control Panel > Credential Manager > Windows Credentials, remove each `SkyNet/...` entry |
 
