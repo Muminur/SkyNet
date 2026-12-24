@@ -32,7 +32,7 @@
       "@id": "https://muminur.github.io/SkyNet/skynet-vs-opensky/",
       "url": "https://muminur.github.io/SkyNet/skynet-vs-opensky/",
       "datePublished": "2026-12-16",
-      "dateModified": "2026-12-23",
+      "dateModified": "2026-12-24",
       "image": "https://muminur.github.io/SkyNet/og.png",
       "author": {
         "@type": "Person",
@@ -89,7 +89,7 @@
           "name": "How do SkyNet and Opensky handle risky actions?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "SkyNet waits for your yes before sending, deleting, paying or entering a password, and pressing Esc twice stops everything. Opensky by default asks before a step that could pay, send, delete, move, record or run a command, and can be set to ask before every click and keystroke, or never (its security notes). Neither check can catch everything, so watch what an agent does."
+            "text": "SkyNet waits for your yes before sending, deleting, paying or entering a password, and pressing Esc twice stops everything. SkyNet’s Linux client cannot ask you anything: a step that needs your yes is refused. Opensky by default asks before a step that could pay, send, delete, move, record or run a command, and can be set to ask before every click and keystroke, or never (its security notes). Neither check can catch everything, so watch what an agent does."
           }
         }
       ]
@@ -117,7 +117,7 @@
 <main>
 <article class="wrap">
   <h1>SkyNet vs Opensky</h1>
-  <p class="dateline">Updated 23 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts about other products are as of 22 Dec 2026, with links to the sources.</p>
+  <p class="dateline">Updated 24 Dec 2026. This page is written by SkyNet’s author about their own project, so read the opinions with that in mind. The facts about other products are as of 22 Dec 2026, with links to the sources.</p>
 
   <div class="verdict">
     <strong>Short answer</strong>
@@ -168,7 +168,7 @@
   <h3>Does SkyNet run on Windows or Linux?</h3>
   <p>Windows 10 and 11 (x64) is the main platform: version 0.3.0, a setup that is not signed yet. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet. The Linux client (command line) and the macOS app (unsigned) are preview downloads, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop. See <a href="../openai-skydive-alternative-windows/">Skydive alternatives for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
   <h3>How do SkyNet and Opensky handle risky actions?</h3>
-  <p>SkyNet waits for your yes before sending, deleting, paying or entering a password, and pressing Esc twice stops everything. Opensky by default asks before a step that could pay, send, delete, move, record or run a command, and can be set to ask before every click and keystroke, or never (<a href="https://github.com/saadkamal/opensky/blob/v0.9.9/SECURITY.md#when-opensky-asks-first">its security notes</a>). Neither check can catch everything, so watch what an agent does.</p>
+  <p>SkyNet waits for your yes before sending, deleting, paying or entering a password, and pressing Esc twice stops everything. SkyNet’s Linux client cannot ask you anything: a step that needs your yes is refused. Opensky by default asks before a step that could pay, send, delete, move, record or run a command, and can be set to ask before every click and keystroke, or never (<a href="https://github.com/saadkamal/opensky/blob/v0.9.9/SECURITY.md#when-opensky-asks-first">its security notes</a>). Neither check can catch everything, so watch what an agent does.</p>
   </section>
 
   <div class="cta">
