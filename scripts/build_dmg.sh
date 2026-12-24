@@ -34,6 +34,7 @@ done
 
 step() { printf '\n==> %s\n' "$1"; }
 fail() { printf '\nerror: %s\n' "$1" >&2; exit 1; }
+. "$ROOT/scripts/hdiutil.sh"
 START=$(date +%s)
 
 [ "$(uname -s)" = Darwin ] || fail "the DMG is built on macOS"
@@ -110,7 +111,7 @@ rm -rf "$ROOTDIR" "$DMG"
 mkdir -p "$ROOTDIR"
 ditto "$APP" "$ROOTDIR/SkyNet.app"
 ln -s /Applications "$ROOTDIR/Applications"
-hdiutil create -quiet -volname SkyNet -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
+create_image "$DMG" -volname SkyNet -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov
 rm -rf "$ROOTDIR"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
@@ -122,7 +123,7 @@ if [ "$MODE" = notarize ]; then
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature --verbose "$DMG"
 fi
-hdiutil verify -quiet "$DMG"
+run_hdiutil verify "$DMG"
 ( cd "$DIST" && shasum -a 256 SkyNet.dmg > SHA256SUMS )
 
 # ---------------------------------------------------------------- done

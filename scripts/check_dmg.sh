@@ -25,14 +25,15 @@ MNT="$ROOT/build/dmg/mnt"
 CLEAN_PATH=/bin:/sbin
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+. "$ROOT/scripts/hdiutil.sh"
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
 mkdir -p "$OUTPUT_ROOT" "$MNT"
 OUT="$(mktemp -d "$OUTPUT_ROOT/run.XXXXXX")"
 echo "== self-test output: $OUT"
 
 echo "== mount $DMG (read-only)"
-hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
-trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true' EXIT INT TERM
+run_hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
+trap 'run_hdiutil detach "$MNT" || run_hdiutil detach -force "$MNT" || true' EXIT INT TERM
 APP="$MNT/SkyNet.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
