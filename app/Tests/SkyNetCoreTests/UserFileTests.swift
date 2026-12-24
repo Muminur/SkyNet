@@ -275,6 +275,100 @@ import Testing
         #expect(!f.unread && f.notice == nil)
     }
 
+    /// Missing, back but damaged where nothing can be renamed, missing again:
+    /// it was seen, so the time starts again.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func theTimeStartsAgainWhenTheFileIsSeenDamaged() throws {
+        let dir = try scratch()
+        defer {
+            try? chmod(0o700, dir)
+            try? fm.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("n.json"), away = dir.appendingPathComponent("away")
+        try Data("bad".utf8).write(to: url)
+        try chmod(0, url)
+        var time: TimeInterval = 100
+        let f = UserFile(url, now: { time })
+        let damaged: (Data) throws -> Data = { _ in throw Bad() }
+        #expect(throws: UserFileError.unreadable) { try f.read(damaged) }
+        try fm.moveItem(at: url, to: away)
+        #expect(throws: UserFileError.unreadable) { try f.read(damaged) }
+
+        time = 103
+        try chmod(0o600, away)
+        try fm.moveItem(at: away, to: url)
+        try chmod(0o500, dir)
+        #expect(throws: UserFileError.notSetAside) { try f.read(damaged) }
+
+        time = 106
+        try chmod(0o700, dir)
+        try fm.moveItem(at: url, to: away)
+        #expect(throws: UserFileError.unreadable) { try f.read(damaged) }
+        time = 111
+        #expect(try f.read(damaged) == nil)
+    }
+
+    @Test func aMoveToANewNameNeverReplaces() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let from = dir.appendingPathComponent("from"), to = dir.appendingPathComponent("to")
+        try Data("ours".utf8).write(to: from)
+        try Data("theirs".utf8).write(to: to)
+        #expect(throws: UserFileError.notRead) { try UserFile.moveNew(from, to: to) }
+        #expect(try Data(contentsOf: to) == Data("theirs".utf8))
+        #expect(try Data(contentsOf: from) == Data("ours".utf8))
+        try fm.removeItem(at: to)
+        try UserFile.moveNew(from, to: to)
+        #expect(try Data(contentsOf: to) == Data("ours".utf8))
+        #expect(!fm.fileExists(atPath: from.path))
+        #expect(throws: (any Error).self) { try UserFile.moveNew(from, to: dir.appendingPathComponent("other")) }  // no source
+    }
+
+    /// Memory unreadable and away for a moment while the person clears it.
+    func clearedWhileAway(in dir: URL) throws -> (memory: MemoryStore, file: URL, away: URL) {
+        let url = try write(tasks: ["old"], in: dir), away = dir.appendingPathComponent("away")
+        try chmod(0, url)
+        let m = MemoryStore(directory: dir)
+        try fm.moveItem(at: url, to: away)
+        #expect(m.leftOnDisk)  // so Settings lets the person clear it
+        try m.clear()
+        #expect(m.notice?.contains("comes back") == true && !m.leftOnDisk && m.needsLoadAtQuit)
+        try chmod(0o600, away)
+        return (m, url, away)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aClearedMemoryThatComesBackIsDeleted() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let (m, url, away) = try clearedWhileAway(in: dir)
+        #expect(m.load().isEmpty)
+        try fm.moveItem(at: away, to: url)
+        #expect(m.load().isEmpty)
+        #expect(!fm.fileExists(atPath: url.path) && m.notice == nil)
+        #expect(MemoryStore(directory: dir).contents.isEmpty)
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aClearedMemoryThatComesBackOverANewOneIsReplaced() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let (m, url, away) = try clearedWhileAway(in: dir)
+        m.record(task: "new")
+        try fm.removeItem(at: url)
+        try fm.moveItem(at: away, to: url)
+        #expect(m.load().tasks.map(\.text) == ["new"])
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new"])
+    }
+
+    @Test func aHalfWrittenMemoryIsDeletedByTheNextSave() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try Data("half".utf8).write(to: dir.appendingPathComponent(".memory.json.tmp"))
+        MemoryStore(directory: dir).record(task: "new")
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["memory.json"])
+    }
+
     @Test func aFileThatAppearsDuringTheFirstWriteIsNotReplaced() throws {
         let dir = try scratch()
         defer { try? fm.removeItem(at: dir) }

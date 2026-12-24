@@ -52,9 +52,18 @@ public final class MemoryStore {
     /// What is remembered, with what the file holds when it could not be read
     /// before and can be now. What is not in the file yet is saved, or tried again.
     public func load() -> Contents {
-        if unsaved { try? save() } else { try? readFile(late: true) }
+        if file.forgotten, contents.isEmpty {
+            try? file.removeForgotten()  // the notice names what could not be deleted
+        } else if unsaved || file.forgotten {  // forgotten: what came back may be in the file's place
+            try? save()
+        } else {
+            try? readFile(late: true)
+        }
         return contents
     }
+
+    /// Quitting has something to do: save, or remove a cleared file that came back.
+    public var needsLoadAtQuit: Bool { unsaved || file.forgotten }
 
     /// Unless it is known: what the file holds goes below what this run
     /// remembered. `late`: not at start, so the entries pass `clean` again

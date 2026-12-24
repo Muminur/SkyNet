@@ -59,3 +59,21 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch(),
     let chosen = testAppState(store: store)
     #expect(chosen.speechModel.isEmpty && !chosen.voiceLocal && chosen.mode == .guide)
 }
+
+/// Another change saves over a setting that was not understood before the
+/// person has seen the card: it is still said, until dismissed.
+@MainActor
+@Test func aSettingThatFellBackIsSaidUntilDismissed() throws {
+    let suite = "skynet.tests.unseen.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set("from-a-newer-build", forKey: "mode")
+    #expect(testAppState(store: store).savedDataNotice?.contains("Mode (now Dry run)") == true)
+    store.set("dry-run", forKey: "mode")
+    store.set("from-a-newer-build", forKey: "captureMode")
+    let s = testAppState(store: store)
+    #expect(s.savedDataNotice?.contains("Screen sharing (now Private mode: one app)") == true)
+    #expect(s.savedDataNotice?.contains("At an earlier start SkyNet could not understand these saved settings and played safe: Mode.") == true)
+    s.dismissSavedDataNotice()
+    #expect(testAppState(store: store).savedDataNotice == nil)
+}

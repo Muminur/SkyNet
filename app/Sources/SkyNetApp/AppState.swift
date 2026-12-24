@@ -479,7 +479,13 @@ final class AppState: ObservableObject {
         // dismissed is remembered: not said again at every launch.
         unknownSettings = fallbacks.map(\.name)
         let told = d.stringArray(forKey: "unknownSettingsTold") ?? []
-        settingsNotice = SettingFallback.notice(fallbacks.filter { !told.contains($0.name) })
+        let new = fallbacks.filter { !told.contains($0.name) }
+        // Understood again (another change saved over it) before the person
+        // dismissed the card: still said, without what is used now.
+        let earlier = (d.stringArray(forKey: "unknownSettingsUnseen") ?? []).filter { !unknownSettings.contains($0) }
+        let lines = [SettingFallback.notice(new), SettingFallback.earlierNotice(earlier)].compactMap { $0 }
+        settingsNotice = lines.isEmpty ? nil : lines.joined(separator: "\n")
+        if settingsNotice != nil { d.set(new.map(\.name) + earlier, forKey: "unknownSettingsUnseen") }
         if !told.isEmpty { d.set(told.filter { unknownSettings.contains($0) }, forKey: "unknownSettingsTold") }
         if !unknownSettings.isEmpty {
             NSLog("SkyNet: saved settings not understood, careful choice used: %@", unknownSettings.joined(separator: ", "))
@@ -1147,7 +1153,10 @@ final class AppState: ObservableObject {
 
     /// "Dismiss" on that card: none of it is said again.
     func dismissSavedDataNotice() {
-        if settingsNotice != nil { defaults.set(unknownSettings, forKey: "unknownSettingsTold") }
+        if settingsNotice != nil {
+            defaults.set(unknownSettings, forKey: "unknownSettingsTold")
+            defaults.removeObject(forKey: "unknownSettingsUnseen")
+        }
         settingsNotice = nil
         _ = history.takeNotice()
         _ = memory.takeNotice()
@@ -1158,7 +1167,7 @@ final class AppState: ObservableObject {
     /// nothing to add to is not touched: no one would see what came of it.
     func saveBeforeQuit() {
         if history.unsaved { saveHistory() }
-        if memory.unsaved { _ = memory.load() }
+        if memory.needsLoadAtQuit { _ = memory.load() }
     }
 
     // MARK: - Task bookkeeping
@@ -1241,7 +1250,7 @@ final class HistoryStore {
     }
 
     private let file: UserFile
-    private let isUsers: Bool
+    let isUsers: Bool
     /// The last save did not work: the file lacks some of this run's tasks.
     private(set) var unsaved = false
     /// The file is there, and what it holds could not be read so far.
@@ -1254,8 +1263,14 @@ final class HistoryStore {
 
     /// `url`: nil for the user's own history; tests give their own file.
     init(url: URL? = nil, now: @escaping () -> TimeInterval = UserFile.uptime) {
-        file = UserFile(url ?? Self.userURL, now: now)
         isUsers = url == nil
+        let place = url ?? Self.userURL
+        file = UserFile(place, leftovers: [Self.half(of: place)], now: now)
+    }
+
+    /// The first file, while it is written.
+    private static func half(of url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp")
     }
 
     private func read() throws -> [TaskRecord]? {
@@ -1288,7 +1303,7 @@ final class HistoryStore {
                 if file.known {
                     try data.write(to: file.url, options: .atomic)
                 } else {
-                    let half = file.url.deletingLastPathComponent().appendingPathComponent(".\(file.url.lastPathComponent).tmp")
+                    let half = Self.half(of: file.url)
                     defer { try? FileManager.default.removeItem(at: half) }  // nothing there once it took the file's place
                     try data.write(to: half, options: .atomic)
                     try file.put(half)

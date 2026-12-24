@@ -15,6 +15,13 @@ public struct SettingFallback: Equatable, Sendable {
         return "SkyNet could not understand these saved settings, so it plays safe: "
             + all.map { "\($0.name) (now \($0.now))" }.joined(separator: ", ") + ". Choose again to change them."
     }
+
+    /// The same for an earlier start, when the settings are fine now.
+    public static func earlierNotice(_ names: [String]) -> String? {
+        guard !names.isEmpty else { return nil }
+        return "At an earlier start SkyNet could not understand these saved settings and played safe: "
+            + names.joined(separator: ", ") + ". Check them in Settings."
+    }
 }
 
 /// Companion settings: shortcuts, microphone, memory. Stored as one JSON

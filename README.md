@@ -450,6 +450,10 @@ Windows is the main platform. The other two are previews, built and checked on G
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
   Settings deletes Memory's renamed copies too; delete History's by hand.
+  Not in the 0.3.0 download, only in a build from source: if SkyNet could not
+  read the Memory file in this run and the file is missing when you clear
+  Memory, it is removed if it is back when you open Settings or quit. If it
+  comes back later, or SkyNet crashes before you quit, delete it by hand.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
 Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.
