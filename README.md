@@ -117,7 +117,7 @@ This runs the scripted Demo model, which needs no key and clicks nothing. Dry-ru
 
 On Wayland, your desktop first asks to share the screen. That path has never been run, so it may fail; an X11 session is the one that was tested, on a virtual screen.
 
-It shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
+The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
 
 ### Check the download
 
