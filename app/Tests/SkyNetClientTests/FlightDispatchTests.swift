@@ -182,6 +182,7 @@ import Testing
         s.pump()
         #expect(!overlay.model.previewing)
         await waitUntil { done == 1 }
+        #expect(done == 1)
         land(overlay.model)
         if !Theme.Motion.reduce { #expect(ripples.points == [want]) }
         #expect(s.executor.postedCount == 0)  // dry-run
