@@ -397,6 +397,10 @@ Limits:
   Live off and on.
 - In a room with constant noise, a Gemini call that comes before its words
   is refused. Say it again.
+- When Gemini does not report the start of speech, a call from before the
+  stop can in rare cases still run. It has to arrive late, in a pause of
+  your new sentence of at least the end-of-speech time (300 ms by default).
+  The safety checks still apply to it.
 - Typing starts a normal task but does not wake Live.
 - Nothing here was tried with a real Live service or microphone.
 
