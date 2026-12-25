@@ -117,7 +117,7 @@ RAW_TOLERANCE_PX = 16
 STOPPED = {"ok": False, "error": "stopped by the user"}
 SHUT = {"ok": False, "error": "stopped by the user: call no tool until the user says something new"}
 # How long a call after a stop waits for the words it may belong to, in seconds
-# (_words_count).
+# (_may_wait).
 PARK_S = 3.0
 # From here on after a stop, words count without a voice: a microphone can be
 # too quiet for `voiced`.
@@ -294,6 +294,7 @@ class LiveAgent:
         self.stopped_t = 0.0  # when the newest stop came, on the session's clock
         self.waiting = False  # stopped, and the user has said nothing new since
         self.heard = False  # the microphone heard a voice since the stop
+        self.voice_t = 0.0  # when it last did
         self.tells_speech = False  # this model tells when the user starts to speak
         # Calls that wait for the user's words, oldest first, each with when it
         # came: Gemini promises no order between the two.
@@ -371,8 +372,8 @@ class LiveAgent:
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
-        if self.waiting and not self.heard:
-            self.heard = voiced(pcm)
+        if self.waiting and voiced(pcm):
+            self.heard, self.voice_t = True, self.s.clock.now()
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -529,6 +530,7 @@ class LiveAgent:
             # Discard the partial reply before either turn_complete or the next reply arrives.
             self.agent_text = ""
             self.metrics.interrupts += 1
+            await self._drop_parked(0.0)  # its calls are cut off with it
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
@@ -548,6 +550,14 @@ class LiveAgent:
         and after a new voice (or long after the stop: QUIET_S)."""
         return not self.tells_speech and (self.heard or self.s.clock.now() - self.stopped_t >= QUIET_S)
 
+    def _may_wait(self) -> bool:
+        """Whether a call that comes now may be about words that are still to
+        come. Not while the user speaks: the model answers a sentence only
+        after `live_silence_ms` without a voice, so that call is about an
+        older one."""
+        quiet_s = self.s.clock.now() - self.voice_t
+        return self._words_count() and (not self.heard or quiet_s >= self.s.cfg.live_silence_ms / 1000)
+
     async def _call(self, ev: LiveEvent, arrived: int) -> None:
         """Start a call of the model, unless it ran before or a stop holds it
         back. `arrived`: as in _on_event."""
@@ -563,7 +573,7 @@ class LiveAgent:
             return
         old = arrived != self.stops
         if (old or self.waiting) and not _only_stops(ev):
-            if not old and self._words_count():
+            if not old and self._may_wait():
                 # Its words may still come: they take it from here (_events
                 # when they do not).
                 self.trace.append({"t": t, "parked_call": ev.name})

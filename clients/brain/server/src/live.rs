@@ -52,7 +52,7 @@ const STOPPED: &str = "stopped by the user";
 /// or it would only try again.
 const SHUT: &str = "stopped by the user: call no tool until the user says something new";
 /// How long a call after a stop waits for the words it may belong to, in
-/// seconds (`Halt::words_count`).
+/// seconds (`Halt::may_wait`).
 const PARK_S: f64 = 3.0;
 /// From here on after a stop, words count without a voice: a microphone can
 /// be too quiet for `voiced`.
@@ -194,6 +194,8 @@ struct Halt {
     waiting: bool,
     /// The microphone heard a voice since the stop.
     heard: bool,
+    /// When it last did.
+    voice_t: f64,
     /// This model tells when the user starts to speak (`Activity`).
     tells_speech: bool,
 }
@@ -220,6 +222,13 @@ impl Halt {
     /// after it: `QUIET_S`).
     fn words_count(&self, now: f64) -> bool {
         !self.tells_speech && self.passed == self.stops && (self.heard || now - self.stopped_t >= QUIET_S)
+    }
+
+    /// A call that comes now may be about words that are still to come. Not
+    /// while the user speaks: the model answers a sentence only after
+    /// `silence_s` without a voice, so that call is about an older one.
+    fn may_wait(&self, now: f64, silence_s: f64) -> bool {
+        self.words_count(now) && (!self.heard || now - self.voice_t >= silence_s)
     }
 
     fn words(&mut self, now: f64) {
@@ -324,6 +333,9 @@ pub struct LiveAgent {
     /// Runs on a call's thread before its tool begins.
     #[cfg(test)]
     before_tool: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once the words have come and before the calls they start.
+    #[cfg(test)]
+    before_parked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A started agent on its way to `told_on`. When that never comes (a return
@@ -363,6 +375,8 @@ impl LiveAgent {
             label_at_on: Mutex::default(),
             #[cfg(test)]
             before_tool: Mutex::default(),
+            #[cfg(test)]
+            before_parked: Mutex::default(),
         }
     }
 
@@ -481,14 +495,15 @@ impl LiveAgent {
         self.cancel_tools()
     }
 
-
     /// Client mic PCM16 24 kHz. Never blocks the receive loop.
     pub fn feed_audio(&self, pcm: &[u8]) {
         {
             // Here and not on the audio thread: a stop comes on this one.
+            let now = self.s.now();
             let mut inner = self.inner();
-            if inner.halt.waiting && !inner.halt.heard {
-                inner.halt.heard = voiced(pcm, 0.01);
+            if inner.halt.waiting && voiced(pcm, 0.01) {
+                inner.halt.heard = true;
+                inner.halt.voice_t = now;
             }
         }
         if let Some(tx) = lock(&self.audio_tx).as_ref() {
@@ -676,6 +691,10 @@ impl LiveAgent {
                     inner.trace.push(json!({"t": t, "user": tail(&user, 200)}));
                     (user, calls)
                 };
+                #[cfg(test)]
+                if let Some(hook) = { lock(&self.before_parked).take() } {
+                    hook();
+                }
                 // Like calls that come now: a stop meanwhile holds them back.
                 for p in calls {
                     self.take_call(p.call_id, p.name, p.args);
@@ -714,11 +733,13 @@ impl LiveAgent {
                 s.emit("live.activity", json!({"who": "user", "active": active}));
             }
             LiveEvent::Interrupted => {
-                {
+                let cut_off = {
                     let mut inner = self.inner();
                     inner.agent_text.clear(); // the partial reply is gone
                     inner.metrics.interrupts += 1;
-                }
+                    inner.drop_parked(SHUT, |_| true) // and so are its calls
+                };
+                self.send_dropped(cut_off);
                 s.emit("live.activity", json!({"who": "agent", "active": false, "interrupted": true}));
             }
             LiveEvent::TurnComplete => {
@@ -768,7 +789,7 @@ impl LiveAgent {
             }
         }
         if inner.halt.shut() && !only_stops(&name, &args) {
-            if inner.halt.words_count(now) {
+            if inner.halt.may_wait(now, f64::from(self.s.cfg.live_silence_ms) / 1000.0) {
                 // Its words may still come: they take it from here (`turn`
                 // when they do not).
                 inner.trace.push(json!({"t": t, "parked_call": name}));
@@ -858,6 +879,7 @@ impl LiveAgent {
             self.inner().metrics.errors.push(cut(&format!("tool reply: {e}"), 200));
         }
     }
+
     /// Err is a tool error (`bad arguments: ...`, a failure).
     fn run_tool(self: &Arc<Self>, name: &str, args: &Value, cancel: &Arc<AtomicBool>) -> Result<Value, String> {
         let empty = serde_json::Map::new();
@@ -1737,14 +1759,67 @@ mod tests {
     /// call `c1` came before the words it is about.
     fn parked() -> Stage {
         let st = Stage::new();
-        st.a.s.clock.set(100.0);
+        st.a.s.clock.set(99.0);
         st.a.s.stop(true);
+        st.a.s.clock.set(99.5);
         st.a.feed_audio(&loud());
+        st.a.s.clock.set(100.0);
         st.call_say("c1");
         st.step();
         assert_eq!(st.ran(), NONE);
         assert_eq!(st.cancelled(), NONE, "it waits for the words");
         st
+    }
+
+    /// "Click Send", stop, "no, open the calendar": the call for the first
+    /// comes while the user says the second, and never waits for its words.
+    #[test]
+    fn a_call_that_comes_while_the_user_speaks_is_older_than_that() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        st.a.s.stop(true);
+        for t in [100.2, 100.5] {
+            st.a.s.clock.set(t);
+            st.a.feed_audio(&loud());
+        }
+        st.a.s.clock.set(100.6);
+        st.a.feed_audio(&[0; 960]);
+        st.call_say("click Send");
+        st.step();
+        st.words();
+        st.at(101.0);
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["click Send"]);
+        st.nothing_left();
+    }
+
+    /// The model's turn was cut off, and the call was part of it.
+    #[test]
+    fn an_interrupted_turn_takes_the_call_that_waits_with_it() {
+        let st = parked();
+        st.say(LiveEvent::Interrupted);
+        st.words();
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"]);
+        assert_eq!(*lock(&st.m.quiet), ["c1"]);
+        st.at(200.0);
+        assert_eq!(st.cancelled(), NONE, "answered once");
+        st.nothing_left();
+    }
+
+    /// The words have come, and the stop finds the call neither waiting nor
+    /// running.
+    #[test]
+    fn a_stop_between_the_words_and_the_calls_they_start_is_not_missed() {
+        let st = parked();
+        let s = st.a.s.clone();
+        *lock(&st.a.before_parked) = Some(Box::new(move || s.stop(true)));
+        st.words();
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"]);
+        st.nothing_left();
     }
 
     #[test]
@@ -1981,6 +2056,7 @@ mod tests {
         assert!(st.a.inner().runs.is_empty(), "a watcher runs");
         st.a.s.stop(false);
     }
+
     #[test]
     fn stopping_twice_or_with_nothing_to_stop_leaves_nothing_behind() {
         let st = Stage::new();

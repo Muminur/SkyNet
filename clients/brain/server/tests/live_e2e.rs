@@ -720,6 +720,8 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
             ("SKYNET_DASHSCOPE_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
             ("SKYNET_GEMINI_BASE_URL", format!("http://127.0.0.1:{port}/v1beta")),
             ("SKYNET_LIVE_PROVIDER", provider.into()),
+            // The mock calls right after the first sound: no pause before it.
+            ("SKYNET_LIVE_SILENCE_MS", if who == "gemini, words only" { "0" } else { "300" }.into()),
         ]);
         let mut r = Raw::connect(&b, json!([]));
         r.send("live.start", json!({}));

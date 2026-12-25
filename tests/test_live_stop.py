@@ -211,12 +211,46 @@ async def park(st):
     """The user has stopped and spoken again, and the model's call `c1` came
     before the words it is about."""
     st.deaf()
-    st.at(100.0)
+    st.at(99.0)
     await st.s.stop()
+    st.at(99.5)
     st.hear(tone(0.04))
+    st.at(100.0)
     st.says(say("c1"))
     await st.settle()
     assert st.ran == [] and st.cancelled() == []  # it waits for the words
+
+
+@staged
+async def test_a_call_that_comes_while_the_user_speaks_is_older_than_that(st):
+    """The user says "click Send", stops, "no, open the calendar": the call for the first
+    comes while the user says the second, and never waits for its words."""
+    st.deaf()
+    st.at(100.0)
+    await st.s.stop()
+    for t in (100.2, 100.5):
+        st.at(t)
+        st.hear(tone(0.04))
+    st.at(100.6)
+    st.hear(silence(0.04))
+    st.says(say("click Send"))
+    await st.settle()
+    st.says(WORDS)
+    st.at(101.0)
+    await st.settle()
+    assert st.ran == [] and st.cancelled() == ["click Send"]
+
+
+@staged
+async def test_an_interrupted_turn_takes_the_call_that_waits_with_it(st):
+    """The model's turn was cut off, and the call was part of it."""
+    await park(st)
+    st.says(LiveEvent("interrupted"), WORDS)
+    await st.settle()
+    assert st.ran == [] and st.cancelled() == ["c1"] and st.quiet == ["c1"]
+    st.at(200.0)
+    await st.settle()
+    assert st.answers == []  # answered once
 
 
 @staged
