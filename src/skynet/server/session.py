@@ -680,8 +680,6 @@ class Session:
                     raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                if self.live is not None and not replay and not required and d["text"].strip():
-                    self.live.typed()  # after a stop, Live may act again
                 await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
@@ -1385,7 +1383,7 @@ class Session:
 
     async def stop(self, notify=True, user=True):
         """Stop what runs. Live stays on, and its model may act again once the
-        user says or types something new; user=False (the Live model's own
+        user says something new; user=False (the Live model's own
         `task stop`): at once, as the user has just asked for something."""
         self.stopping = True
         try:

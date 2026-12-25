@@ -116,7 +116,8 @@ class GeminiLiveBackend:
     async def send_text(self, text: str) -> None:
         await self.session.send_text(text)
 
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+    async def send_tool_result(self, call_id: str, name: str, result: dict, reply: bool = True) -> None:
+        # `reply` changes nothing: there is no separate request for a reply.
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])
 
     async def events(self) -> AsyncIterator[LiveEvent]:
