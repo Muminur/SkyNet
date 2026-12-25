@@ -1381,7 +1381,10 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, user=True):
+        """Stop what runs. Live stays on, and its model may act again once the
+        user says something new; user=False (the Live model's own
+        `task stop`): at once, as the user has just asked for something."""
         self.stopping = True
         try:
             cancelled = []
@@ -1390,7 +1393,7 @@ class Session:
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
-                cancelled += self.live.cancel_tools()
+                cancelled += self.live.cancel_tools(user=user)
             self.fresh_after = self.clock.now()
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():

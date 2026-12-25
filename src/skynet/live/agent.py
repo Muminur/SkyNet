@@ -112,6 +112,29 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+# The answer to a call a stop cancelled, and to one that came too late: that
+# says what the model may do now, or it would only try again.
+STOPPED = {"ok": False, "error": "stopped by the user"}
+SHUT = {"ok": False, "error": "stopped by the user: call no tool until the user says something new"}
+# How long a call after a stop waits for the words it may belong to, in seconds
+# (_may_wait).
+PARK_S = 3.0
+# From here on after a stop, words count without a voice: a microphone can be
+# too quiet for `voiced`.
+QUIET_S = 10.0
+
+
+def _only_stops(ev: LiveEvent) -> bool:
+    """`task stop` and nothing more: it only stops things, so it runs while no
+    other call may. `text` is in the tool's schema, and `stop` ignores it."""
+    a = ev.args
+    return (
+        ev.name == "task"
+        and isinstance(a, dict)
+        and a.get("op") == "stop"
+        and set(a) <= {"op", "text"}
+        and isinstance(a.get("text", ""), str)
+    )
 
 
 @dataclass
@@ -259,10 +282,30 @@ class LiveAgent:
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
+        # Calls whose task has not begun, and those of them a stop dropped.
+        self._unbegun: set[asyncio.Task | None] = set()
+        self._dropped: set[asyncio.Task | None] = set()
+        # Stop means stop (cancel_tools(user=True)): no call runs until the
+        # user says something new. `inbox` holds what the backend said with
+        # the number of stops there had been when it arrived, so an old event
+        # that was not looked at yet is not taken for a new one.
+        self.inbox: asyncio.Queue[tuple[int, LiveEvent]] = asyncio.Queue()
+        self.stops = 0
+        self.stopped_t = 0.0  # when the newest stop came, on the session's clock
+        self.waiting = False  # stopped, and the user has said nothing new since
+        self.heard = False  # the microphone heard a voice since the stop
+        self.voice_t = 0.0  # when it last did
+        self.tells_speech = False  # this model tells when the user starts to speak
+        # Calls that wait for the user's words, oldest first, each with when it
+        # came: Gemini promises no order between the two.
+        self._parked: list[tuple[float, LiveEvent]] = []
+        self.look_s = 0.1  # how often the events loop looks at them meanwhile
+        self._sending: set[asyncio.Task] = set()
         # Answers to finished calls by id (the newest 64): a call the
         # server delivers again, after a reconnect, gets its answer again
         # and never runs a second time.
         self._answered: dict[str, dict] = {}
+        self._quiet: set[str] = set()  # those of them a stop dropped (_drop)
         self.repeated_calls = 0
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
@@ -280,6 +323,7 @@ class LiveAgent:
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
+            asyncio.create_task(self._read()),
         ]
 
     async def close(self) -> None:
@@ -292,19 +336,44 @@ class LiveAgent:
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
-    def cancel_tools(self) -> list[asyncio.Task]:
+    def cancel_tools(self, user: bool = False) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
         until they have let go of the session. The calling task is left
         alone: `task stop` is itself a tool and has to finish Session.stop
-        and send its reply."""
+        and send its reply. `user`: the user pressed stop, so no other call
+        runs until they say something new."""
+        if user:
+            self.stops += 1
+            self.stopped_t = self.s.clock.now()
+            self.waiting, self.heard = True, False
         caller = asyncio.current_task()
         cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
         for t in cancelled:
-            t.cancel()
+            if t in self._unbegun:
+                # A task cancelled before it begins never runs a line, so the
+                # model would get no answer: _tool gives it and does no more.
+                self._dropped.add(t)
+            else:
+                t.cancel()
+        parked, self._parked = self._parked, []
+        if parked and not self.closed:  # closed: nobody is left to answer
+            for _, ev in parked:
+                self._note(ev, STOPPED, dropped=True)
+
+            async def answer() -> None:
+                for _, ev in parked:
+                    await self._send(ev, STOPPED, dropped=True)
+
+            sending = asyncio.create_task(answer())
+            self._sending.add(sending)
+            sending.add_done_callback(self._sending.discard)
+            cancelled.append(sending)
         return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        if self.waiting and voiced(pcm):
+            self.heard, self.voice_t = True, self.s.clock.now()
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -376,10 +445,32 @@ class LiveAgent:
             buf.getvalue(), x1 - x0, y1 - y0, f.t, seq=f.seq, meta=dict(f.meta, crop=[x0, y0, x1 - x0, y1 - y0])
         ), note
 
-    async def _events(self) -> None:
+    async def _read(self) -> None:
+        """Note when each event arrived, whatever the one before it waits for."""
         async for ev in self.backend.events():
+            self.inbox.put_nowait((self.stops, ev))
+
+    async def _next(self) -> tuple[int, LiveEvent] | None:
+        """What the backend said next; None: nothing for `look_s`, and calls
+        are waiting for the user's words."""
+        if not self._parked:
+            return await self.inbox.get()
+        try:
+            async with asyncio.timeout(self.look_s):
+                return await self.inbox.get()
+        except TimeoutError:
+            return None
+
+    async def _events(self) -> None:
+        while True:
+            said = await self._next()
+            # First: words that come after the limit start none of these.
+            await self._drop_parked(PARK_S)
+            if said is None:
+                continue
+            arrived, ev = said
             try:
-                await self._on_event(ev)
+                await self._on_event(ev, arrived)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -389,32 +480,12 @@ class LiveAgent:
                     await self.s.live_stop(disconnected=True)
                 return
 
-    async def _on_event(self, ev: LiveEvent) -> None:
+    async def _on_event(self, ev: LiveEvent, arrived: int | None = None) -> None:
+        """`arrived`: the number of stops there had been then (None: now)."""
         s = self.s
+        old = arrived is not None and arrived != self.stops
         if ev.kind == "tool_call":
-            if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
-                # The same call again (a reconnect that resends it): never a
-                # second click. A running call answers when it finishes.
-                self.repeated_calls += 1
-                self.trace.append({"t": round(s.clock.now(), 3), "repeated_call": ev.name})
-                if ev.call_id in self._answered:
-                    await self._reply(ev, self._answered[ev.call_id])
-                return
-            t = asyncio.create_task(self._tool(ev))
-            self.tasks.add(t)
-            if ev.call_id:
-                self._tool_tasks[ev.call_id] = t
-
-            def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
-                self.tasks.discard(task)
-                if cid:
-                    self._cancelled_calls.discard(cid)
-                    # Cancelled before it answered: still never run again.
-                    self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
-                    if self._tool_tasks.get(cid) is task:
-                        self._tool_tasks.pop(cid, None)
-
-            t.add_done_callback(_done)
+            await self._call(ev, self.stops if arrived is None else arrived)
         elif ev.kind == "tool_cancel":
             for cid in ev.args.get("ids") or ():
                 cid_str = str(cid)
@@ -422,7 +493,18 @@ class LiveAgent:
                 if task is not None and not task.done():
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
+                for _, call in self._parked:
+                    if call.call_id == cid_str:
+                        # No answer, and never run when it is delivered again.
+                        self._note(call, {"ok": False, "error": "cancelled"}, dropped=True)
+                self._parked = [(t, call) for t, call in self._parked if call.call_id != cid_str]
         elif ev.kind == "transcript_in":
+            if not old and self._words_count():
+                self.waiting = False
+                # Like calls that come now: a stop meanwhile holds them back.
+                now, (parked, self._parked) = self.stops, (self._parked, [])
+                for _, call in parked:
+                    await self._call(call, now)
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
@@ -436,12 +518,19 @@ class LiveAgent:
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
+                self.tells_speech = True
+                if not old:
+                    self.waiting = False
                 self.user_text = ""
+                # This model does tell: what it called before this speech is
+                # not about it.
+                await self._drop_parked(0.0)
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
             self.agent_text = ""
             self.metrics.interrupts += 1
+            await self._drop_parked(0.0)  # its calls are cut off with it
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
@@ -454,7 +543,80 @@ class LiveAgent:
             self.metrics.errors.append(ev.text[:200])
 
     # ------------------------------------------------------------------- tools
+    def _words_count(self) -> bool:
+        """Whether words of the user would count as new. Words of an older
+        sentence can come long after a stop (their order is not guaranteed):
+        they count only from a model that has never told when speech starts,
+        and after a new voice (or long after the stop: QUIET_S)."""
+        return not self.tells_speech and (self.heard or self.s.clock.now() - self.stopped_t >= QUIET_S)
+
+    def _may_wait(self) -> bool:
+        """Whether a call that comes now may be about words that are still to
+        come. Not while the user speaks: the model answers a sentence only
+        after `live_silence_ms` without a voice, so that call is about an
+        older one."""
+        quiet_s = self.s.clock.now() - self.voice_t
+        return self._words_count() and (not self.heard or quiet_s >= self.s.cfg.live_silence_ms / 1000)
+
+    async def _call(self, ev: LiveEvent, arrived: int) -> None:
+        """Start a call of the model, unless it ran before or a stop holds it
+        back. `arrived`: as in _on_event."""
+        t = round(self.s.clock.now(), 3)
+        parked = any(p.call_id == ev.call_id for _, p in self._parked)
+        if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered or parked):
+            # The same call again (a reconnect that resends it): never a
+            # second click. A running call answers when it finishes.
+            self.repeated_calls += 1
+            self.trace.append({"t": t, "repeated_call": ev.name})
+            if ev.call_id in self._answered:
+                await self._reply(ev, self._answered[ev.call_id], dropped=ev.call_id in self._quiet)
+            return
+        old = arrived != self.stops
+        if (old or self.waiting) and not _only_stops(ev):
+            if not old and self._may_wait():
+                # Its words may still come: they take it from here (_events
+                # when they do not).
+                self.trace.append({"t": t, "parked_call": ev.name})
+                self._parked.append((self.s.clock.now(), ev))
+                return
+            self.trace.append({"t": t, "stopped_call": ev.name})
+            await self._reply(ev, SHUT, dropped=True)
+            return
+        task = asyncio.create_task(self._tool(ev))
+        self.tasks.add(task)
+        self._unbegun.add(task)
+        if ev.call_id:
+            self._tool_tasks[ev.call_id] = task
+
+        def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
+            self.tasks.discard(task)
+            self._unbegun.discard(task)
+            self._dropped.discard(task)
+            if cid:
+                self._cancelled_calls.discard(cid)
+                # Cancelled before it answered: still never run again.
+                self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
+                if self._tool_tasks.get(cid) is task:
+                    self._tool_tasks.pop(cid, None)
+
+        task.add_done_callback(_done)
+
+    async def _drop_parked(self, age_s: float) -> None:
+        """Refuse the calls that have been parked for `age_s`."""
+        now = self.s.clock.now()
+        out = [ev for t, ev in self._parked if now - t >= age_s]
+        self._parked = [(t, ev) for t, ev in self._parked if now - t < age_s]
+        for ev in out:
+            self._note(ev, SHUT, dropped=True)
+        for ev in out:
+            await self._send(ev, SHUT, dropped=True)
+
     async def _tool(self, ev: LiveEvent) -> None:
+        task = asyncio.current_task()
+        self._unbegun.discard(task)
+        if task in self._dropped:
+            await self._reply(ev, STOPPED, dropped=True)
+            return
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {
@@ -471,8 +633,7 @@ class LiveAgent:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
                 raise
-            result = {"ok": False, "error": "stopped by the user"}
-            await self._reply(ev, result)
+            await self._reply(ev, STOPPED)
             raise
         except TypeError as exc:
             result = {"ok": False, "error": f"bad arguments: {exc}"[:200]}
@@ -488,13 +649,29 @@ class LiveAgent:
         )
         await self._reply(ev, result)
 
-    async def _reply(self, ev: LiveEvent, result: dict) -> None:
-        if ev.call_id:
-            self._answered[ev.call_id] = result
-            while len(self._answered) > 64:
-                self._answered.pop(next(iter(self._answered)))
+    async def _reply(self, ev: LiveEvent, result: dict, dropped: bool = False) -> None:
+        """`dropped`: a stop kept the call from running, so the model gets its
+        answer and is not asked to go on."""
+        self._note(ev, result, dropped)
+        await self._send(ev, result, dropped)
+
+    def _note(self, ev: LiveEvent, result: dict, dropped: bool) -> None:
+        """Note the answer to a call, for when it is delivered again."""
+        if not ev.call_id:
+            return
+        self._answered[ev.call_id] = result
+        if dropped:
+            self._quiet.add(ev.call_id)
+        while len(self._answered) > 64:
+            self._answered.pop(next(iter(self._answered)))
+        self._quiet &= self._answered.keys()
+
+    async def _send(self, ev: LiveEvent, result: dict, dropped: bool) -> None:
         try:
-            await self.backend.send_tool_result(ev.call_id, ev.name, result)
+            if dropped:
+                await self.backend.send_tool_result(ev.call_id, ev.name, result, reply=False)
+            else:
+                await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
@@ -664,7 +841,7 @@ class LiveAgent:
             await s.publish_tasks()
             return {"ok": True, "task_id": t.id}
         if op == "stop":
-            await s.stop()
+            await s.stop(user=False)
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
