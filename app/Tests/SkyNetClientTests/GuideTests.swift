@@ -139,11 +139,11 @@ final class FakeSink: PCMSink {
         #expect(ClientSession.mark(for: .click(x: 1, y: 1, button: .left, count: 1), mapping: m) == nil)
     }
 
-    @Test func companionLandsHoldsAndInkFades() {
+    @Test func companionLandsHoldsAndInkFades() throws {
         let b = BuddyModel()
         let target = CGPoint(x: 640, y: 300)
         b.point(to: target, hold: 3)
-        let t0 = BuddyModel.now
+        let t0 = try #require(b.holdUntil) - 3  // the model's own time of landing, not the time it is here
         b.advance(pointer: .zero, now: t0 + 1.3)  // the flight is over
         #expect(abs(b.pose.tip.x - 640) < 0.5 && abs(b.pose.tip.y - 300) < 0.5)
         b.advance(pointer: .zero, now: t0 + 2.5)  // held: does not follow the pointer to 0,0
@@ -223,22 +223,33 @@ final class FakeSink: PCMSink {
 
     // MARK: Cloud voice, streamed
 
-    /// A fetch that yields `chunks` one by one, waiting `gap` between them.
-    static func slowFetch(_ chunks: [Data], gap: UInt64 = 40_000_000, requests: Box<[URLRequest]>) -> OpenAISpeech.Fetch {
-        { req in
-            requests.value.append(req)
-            return AsyncThrowingStream { c in
-                let t = Task {
-                    for ch in chunks {
-                        try? await Task.sleep(nanoseconds: gap)
-                        if Task.isCancelled { break }
-                        c.yield(ch)
-                    }
-                    c.finish()
+    /// Downloads the test feeds by hand: a chunk arrives when the test sends
+    /// it, never after a time.
+    final class HandFedFetch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _requests: [URLRequest] = []
+        private var _cancelled = 0
+        private var newest: AsyncThrowingStream<Data, Error>.Continuation?
+        var requests: [URLRequest] { lock.withLock { _requests } }
+        /// Downloads stopped before their end.
+        var cancelled: Int { lock.withLock { _cancelled } }
+
+        func fetch(_ request: URLRequest) -> AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { c in
+                c.onTermination = { [weak self] end in
+                    if case .cancelled = end { self?.countCancelled() }
                 }
-                c.onTermination = { _ in t.cancel() }
+                lock.withLock {
+                    _requests.append(request)
+                    newest = c
+                }
             }
         }
+
+        private func countCancelled() { lock.withLock { _cancelled += 1 } }
+        /// To the newest download; one that was cancelled drops it.
+        func send(_ chunk: Data) { lock.withLock { newest }?.yield(chunk) }
+        func finish() { lock.withLock { newest }?.finish() }
     }
 
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
@@ -250,17 +261,20 @@ final class FakeSink: PCMSink {
 
     @Test func cloudVoiceStreamsAndStartsOnTheFirstChunk() async throws {
         let sink = FakeSink()
-        let reqs = Box<[URLRequest]>([])
+        let download = HandFedFetch()
         let chunk = Data(repeating: 1, count: 4_800)
-        let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink,
-                               fetch: Self.slowFetch([chunk, chunk, chunk, Data([1, 2, 3])], requests: reqs))
+        let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink, fetch: download.fetch)
         tts.speak("Search is at the top.")
+        await waitUntil { download.requests.count == 1 }
+        download.send(chunk)
         await waitUntil { !sink.chunks.isEmpty }
-        // Playing before the stream is done: only the first chunk so far.
-        #expect(sink.chunks.count < 4)
+        // Playing before the stream is done: the rest is not even sent yet.
+        #expect(sink.chunks.map(\.count) == [4_800])
+        for rest in [chunk, chunk, Data([1, 2, 3])] { download.send(rest) }
+        download.finish()
         await waitUntil { sink.chunks.count == 4 }
         #expect(sink.chunks.map(\.count) == [4_800, 4_800, 4_800, 2])  // the odd tail byte is dropped
-        let req = try #require(reqs.value.first)
+        let req = try #require(download.requests.first)
         #expect(req.url == OpenAISpeech.endpoint && req.httpMethod == "POST")
         #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-123")
         let body = try JSONSerialization.jsonObject(with: try #require(req.httpBody)) as? [String: Any]
@@ -271,22 +285,28 @@ final class FakeSink: PCMSink {
 
     @Test func stopCancelsCloudPlayback() async {
         let sink = FakeSink()
-        let reqs = Box<[URLRequest]>([])
-        let chunk = Data(repeating: 1, count: 4_800)
-        let tts = OpenAISpeech(key: "k", sink: sink, fetch: Self.slowFetch(Array(repeating: chunk, count: 20), requests: reqs))
+        let download = HandFedFetch()
+        func chunk(_ byte: UInt8) -> Data { Data(repeating: byte, count: 4_800) }
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: download.fetch)
         tts.speak("one long line")
         tts.speak("a second line that must never play")
+        await waitUntil { download.requests.count == 1 }
+        download.send(chunk(1))
         await waitUntil { !sink.chunks.isEmpty }
         tts.stop()
-        let played = sink.chunks.count
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        #expect(sink.chunks.count == played && played < 20)  // nothing more after stop
         #expect(sink.flushes == 1)  // what was scheduled is dropped
-        #expect(reqs.value.count == 1)  // the queued line was never fetched
+        download.send(chunk(2))  // the long line's next chunk, too late
+        await waitUntil { download.cancelled == 1 }
+        #expect(download.cancelled == 1, "stop must end the download")
         // It speaks again after a stop.
         tts.speak("again")
-        await waitUntil { reqs.value.count == 2 }
-        #expect(reqs.value.count == 2)
+        await waitUntil { download.requests.count == 2 }
+        download.send(chunk(3))
+        await waitUntil { sink.chunks.contains(chunk(3)) }
+        // Nothing of the stopped line after stop, and the queued line was never fetched.
+        #expect(sink.chunks == [chunk(1), chunk(3)])
+        #expect(download.requests.count == 2)
+        #expect(download.requests.last?.httpBody.map { String(decoding: $0, as: UTF8.self) }?.contains("again") == true)
         tts.stop()
     }
 

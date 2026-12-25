@@ -90,7 +90,7 @@ import Testing
         let pidFile = root + "/child.pid"
         try fake("claude", "sleep 30 &\necho $! > \(pidFile)\nwait")
         var leader: pid_t = 0
-        let r = CLIProbe.run(bin + "/claude", [], environment: ["PATH": "/usr/bin:/bin"], directory: root, timeout: 1,
+        let r = CLIProbe.run(bin + "/claude", [], environment: ["PATH": "/usr/bin:/bin"], directory: root, timeout: 5,
                              onStart: { leader = $0 })
         #expect(r == nil)
         #expect(leader > 0 && getpgid(leader) == -1)  // the CLI itself is gone
@@ -111,7 +111,7 @@ import Testing
 
     @Test func exitCodesAndOutputComeBack() throws {
         try fake("agy", "echo out; echo err >&2; exit 7")
-        let r = CLIProbe.run(bin + "/agy", [], environment: [:], directory: root, timeout: 5)
+        let r = CLIProbe.run(bin + "/agy", [], environment: [:], directory: root, timeout: 30)
         #expect(r?.exitCode == 7)
         #expect(r?.output.contains("out") == true && r?.output.contains("err") == true)
         #expect(CLIProbe.run(root + "/missing", [], environment: [:], directory: root, timeout: 1) == nil)

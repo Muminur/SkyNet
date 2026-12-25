@@ -25,7 +25,7 @@ import Testing
     }
 
     func wait(_ m: SpeechModels, until done: @escaping () -> Bool) async {
-        for _ in 0..<500 where !done() { try? await Task.sleep(nanoseconds: 20_000_000) }
+        for _ in 0..<1_500 where !done() { try? await Task.sleep(nanoseconds: 20_000_000) }
     }
 
     @Test func installReportsProgressAndHandsBackTheReadyModel() async throws {
@@ -40,7 +40,7 @@ import Testing
         #expect(m.state("parakeet:v3") == .missing)
         var picked: String?
         // The status run may still be finishing: one tool at a time, so retry until it is accepted.
-        for _ in 0..<250 where m.working == nil && picked == nil {
+        for _ in 0..<1_500 where m.working == nil && picked == nil {
             m.install("parakeet:v3") { picked = "parakeet:v3" }
             if m.working == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
         }

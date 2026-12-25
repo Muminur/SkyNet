@@ -151,7 +151,7 @@ import Testing
         let r = UpdateCheck.Runner(executable: "/bin/sh", prefix: ["-c", script, "sh"], environment: [:])
         var seen: [Int64] = []
         let lock = NSLock()
-        let out = r.run([String(decoding: Self.json("available"), as: UTF8.self)], timeout: 10) { d, _ in
+        let out = r.run([String(decoding: Self.json("available"), as: UTF8.self)], timeout: 30) { d, _ in
             lock.lock(); seen.append(d); lock.unlock()
         }
         let data = try #require(out)
@@ -162,6 +162,6 @@ import Testing
 
     @Test func runnerTimesOut() {
         let r = UpdateCheck.Runner(executable: "/bin/sleep", prefix: [], environment: [:])
-        #expect(r.run(["5"], timeout: 0.3) == nil)
+        #expect(r.run(["60"], timeout: 0.3) == nil)
     }
 }

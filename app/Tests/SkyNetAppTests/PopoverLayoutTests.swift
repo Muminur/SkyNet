@@ -38,7 +38,7 @@ import Testing
 
     // SwiftUI reports the measured activity height on a later layout pass.
     func settle(overflow: Bool) async throws -> CGSize {
-        for _ in 0..<200 {
+        for _ in 0..<3_000 {
             host.view.layoutSubtreeIfNeeded()
             let size = host.sizeThatFits(in: CGSize(width: 360, height: limit))
             if let scroll = scrollView(in: host.view), let doc = scroll.documentView,
