@@ -45,7 +45,7 @@ TOOLS = {
     "hdiutil": """
 verb="$1"
 printf '%s\\n' "$*" >> "$LOG/calls"
-n="$(grep -c "^$verb " "$LOG/calls")"
+n="$(grep -c -E "^$verb( |\\$)" "$LOG/calls")"
 for last in "$@"; do :; done
 say() { case " $args " in *" -quiet "*) ;; *) cat ;; esac; }
 args="$*"
@@ -67,7 +67,9 @@ fi
     "sleep": 'echo "$1" >> "$LOG/sleeps"',
     "uname": 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac',
     # The build helper (dmg_brain.py): an unsigned build, nothing to stage.
-    "python3.13": 'case "$*" in *"--field mode") echo adhoc ;; *"--field why") echo "a test" ;; esac',
+    "python3.13": 'case "$*" in *"--field mode") echo adhoc ;; *"--field why") echo "a test" ;; esac\n'
+    # The fake GitHub of e2e_update.sh: says its port (the last argument) if log/serves is there.
+    'case "$*" in *" serve "*) for last in "$@"; do :; done; [ ! -f "$LOG/serves" ] || echo 1 > "$last" ;; esac',
     "ditto": 'cp -R "$1" "$2"',
     "ln": ":",
     "strip": ":",
@@ -281,3 +283,36 @@ def test_the_update_check_unmounts_without_a_temporary_file(e2e):
     assert done.returncode == 1
     assert "hdiutil detach was not run: no temporary file in " in done.stderr
     assert e2e.calls("detach") == ["detach /dev/disk9 -force"]
+
+
+@pytest.fixture
+def e2e_end(e2e) -> Tree:
+    """The same script without its middle: the fixtures, then the last check.
+    The update steps between them need the real app's updater."""
+    text = (e2e.root / E2E).read_text(encoding="utf-8")
+    start, rest = text.split("# ------------------------------------------------------------- tamper cases\n")
+    end = rest.split('ok "rolled back to 0.2.0"\n')[1]
+    e2e.write(E2E, start + end)
+    e2e.write("log/serves", "")
+    return e2e
+
+
+def test_the_update_check_ends_with_no_image_attached(e2e_end):
+    done = e2e_end.run(E2E)
+    assert done.returncode == 0, done.stderr
+    assert "no disk image left attached" in done.stdout and "PASS 1 checks" in done.stdout
+
+
+def test_the_update_check_names_an_image_left_attached(e2e_end):
+    e2e_end.write("log/attached", "")
+    done = e2e_end.run(E2E)
+    assert done.returncode == 1 and "PASS" not in done.stdout
+    assert "FAIL disk images left attached: /dev/disk9" in done.stderr
+
+
+def test_the_update_check_does_not_pass_when_it_cannot_list_the_images(e2e_end):
+    e2e_end.fail("info", 1, 1, "hdiutil: info failed - Resource busy")
+    done = e2e_end.run(E2E)
+    assert done.returncode == 1 and "PASS" not in done.stdout
+    assert "FAIL could not list the disk images" in done.stderr
+    assert "info failed - Resource busy" in done.stderr
