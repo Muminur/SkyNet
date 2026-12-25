@@ -34,9 +34,10 @@ run of the real-desktop tests on the later code is on record.
 
 The first two checks ran no request.
 
-The code that is new in 0.3.0 has not been run on a real desktop with real
-apps, a real microphone or real providers. Only the automated tests, the
-replay benchmark in `BENCHMARKS.md` and the release workflow have run it. The
+The code that is new in 0.3.0 and 0.3.1 has not been run on a real desktop
+with real apps, a real microphone or real providers. Only the automated tests
+and the release workflow have run it, and for 0.3.0 also the replay benchmark
+in `BENCHMARKS.md`, which was not run again for 0.3.1. The
 workflow installs the setup on a clean Windows Server machine and starts both
 programs there without a window.
 

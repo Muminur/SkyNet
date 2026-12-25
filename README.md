@@ -76,9 +76,9 @@
 
 **macOS and Linux are a preview: built and checked on GitHub's machines, not yet run on a real Mac or Linux desktop.**
 
-These links lead to the latest release, 0.3.0. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
+These links lead to the latest release, 0.3.1. [Release notes and all files](https://github.com/Muminur/SkyNet/releases/latest) · [`SHA256SUMS.txt`](https://github.com/Muminur/SkyNet/releases/latest/download/SHA256SUMS.txt) · [Check the download](#check-the-download)
 
-SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. The new code in 0.3.0 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
+SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. Version 0.3.0 fixes two faults of 0.2.0: it could request the text of a masked field inside an editable combo box, and it could overwrite a history or memory file that it could not read. In 0.3.1, a stop in Live also drops the actions that had not started yet. The new code in 0.3.0 and 0.3.1 passed the automated tests, but has not been run with real apps, a real microphone or real providers yet. What was and was not checked: [0.3.1](docs/release-notes/v0.3.1.md#what-was-and-was-not-checked), [0.3.0](docs/release-notes/v0.3.0.md#what-was-and-was-not-checked), [0.2.0](docs/release-notes/v0.2.0.md#what-was-and-was-not-checked-on-a-real-pc).
 
 ### 🪟 Download for Windows
 
@@ -450,10 +450,10 @@ Windows is the main platform. The other two are previews, built and checked on G
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
   Settings deletes Memory's renamed copies too; delete History's by hand.
-  Not in the 0.3.0 download, only in a build from source: if SkyNet could not
-  read the Memory file in this run and the file is missing when you clear
-  Memory, it is removed if it is back when you open Settings or quit. If it
-  comes back later, or SkyNet crashes before you quit, delete it by hand.
+  If SkyNet could not read the Memory file in this run and the file is
+  missing when you clear Memory, it is removed if it is back when you open
+  Settings or quit. If it comes back later, or SkyNet crashes before you
+  quit, delete it by hand.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
 Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.
@@ -509,7 +509,7 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 
 **Next**
 
-- [ ] Version 0.3.0's new code run on a real Windows desktop with real apps, a real microphone and real providers
+- [ ] The new code in 0.3.0 and 0.3.1 run on a real Windows desktop with real apps, a real microphone and real providers
 - [ ] The macOS and Linux previews run on a real Mac and a real Linux desktop
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
 - [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
