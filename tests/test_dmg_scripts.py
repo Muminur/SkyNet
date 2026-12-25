@@ -7,6 +7,7 @@ real one, prints nothing with -quiet. No Mac, no network, nothing outside tmp_pa
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,7 @@ if [ "$verb" = create ]; then
   echo image > "$last"
 fi
 if [ -f "$LOG/$verb.$n" ]; then
-  [ ! -f "$LOG/helper" ] || { /bin/sleep 20; echo late > "$LOG/late"; } &
+  [ ! -f "$LOG/helper" ] || { read -r late < "$LOG/helper"; /bin/sleep 20; echo late > "$LOG/$late"; } &
   tail -n +2 "$LOG/$verb.$n" | say >&2
   exit "$(head -n 1 "$LOG/$verb.$n")"
 fi
@@ -169,11 +170,14 @@ def test_a_failure_without_a_word_is_still_named(tree):
 
 def test_a_helper_left_running_does_not_hold_up_the_failure(tree):
     """hdiutil's helper process can outlive it, with hdiutil's output still open."""
-    tree.write("log/helper", "")
+    # A name of its own: the helper of an earlier run with the same --basetemp
+    # still runs, and writes into this folder.
+    late = f"late-{uuid.uuid4().hex}"
+    tree.write("log/helper", f"{late}\n")
     tree.fail("create", 1, 1, "hdiutil: create failed - image not recognized")
     done = tree.run("build_dmg.sh")
     assert done.returncode == 1 and "image not recognized" in done.stderr
-    assert not (tree.log / "late").exists(), "the script waited for the helper"
+    assert not (tree.log / late).exists(), "the script waited for the helper"
 
 
 def test_no_temporary_file_is_a_clear_failure(tree):
