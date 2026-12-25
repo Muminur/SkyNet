@@ -15,6 +15,10 @@
 //!
 //! Threads: one reads the backend's events, one paces frames, one feeds
 //! audio, and each tool call runs on its own, cancellable by a stop.
+//!
+//! Stop means stop (`stop_calls`): a call that had not started never runs,
+//! nor does one that comes later, until the user says or types something new
+//! (`Halt`). Both are answered, so the model does not wait for them.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +46,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Outcome words that mean a line did not run.
 const ACT_FAIL: &[&str] = &["denied", "error", "skipped", "busy", "refused"];
 use crate::session::BUSY;
+/// The answer to a call a stop cancelled.
+const STOPPED: &str = "stopped by the user";
+/// The answer to a call that came too late: it says what the model may do now,
+/// or it would only try again.
+const SHUT: &str = "stopped by the user: call no tool until the user says something new";
 
 /// The Live prompt for the brain's own OS.
 pub fn live_prompt() -> &'static str {
@@ -149,8 +158,51 @@ struct ToolRun {
     handle: Option<JoinHandle<()>>,
 }
 
+/// What a stop holds back. The backend puts a mark behind what had arrived
+/// when the stop came (`LiveBackend::mark_stop`), so an old event the loop
+/// has not looked at yet is not taken for a new one.
+#[derive(Default)]
+struct Halt {
+    /// Stops so far, and the newest whose mark the events loop has passed.
+    stops: u64,
+    passed: u64,
+    /// Stopped, and the user has said or typed nothing new since.
+    waiting: bool,
+    /// The microphone heard a voice since the stop.
+    heard: bool,
+    /// This model tells when the user starts to speak (`Activity`).
+    tells_speech: bool,
+}
+
+impl Halt {
+    /// No call may start: the next one is from before a stop, or the user
+    /// has asked for nothing since.
+    fn shut(&self) -> bool {
+        self.waiting || self.passed != self.stops
+    }
+
+    /// The user starts to speak. Only a start after the stop is new input: the
+    /// words of an older sentence can come long after it (a transcript has
+    /// no guaranteed order), and so can the end of it.
+    fn speech(&mut self) {
+        self.tells_speech = true;
+        if self.passed == self.stops {
+            self.waiting = false;
+        }
+    }
+
+    /// Words of the user. They count only from a model that has never told
+    /// when speech starts, and only after a voice since the stop.
+    fn words(&mut self) {
+        if !self.tells_speech && self.heard && self.passed == self.stops {
+            self.waiting = false;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    halt: Halt,
     last_voice_t: f64,
     last_tool_t: f64,
     last_act_t: Option<f64>,
@@ -195,6 +247,9 @@ pub struct LiveAgent {
     /// The session's label when `told_on` was called.
     #[cfg(test)]
     pub(crate) label_at_on: Mutex<String>,
+    /// Runs on a call's thread before its tool begins.
+    #[cfg(test)]
+    before_tool: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A started agent on its way to `told_on`. When that never comes (a return
@@ -232,6 +287,8 @@ impl LiveAgent {
             loops: Mutex::new(vec![]),
             #[cfg(test)]
             label_at_on: Mutex::default(),
+            #[cfg(test)]
+            before_tool: Mutex::default(),
         }
     }
 
@@ -323,8 +380,36 @@ impl LiveAgent {
         out
     }
 
+    /// The user pressed stop: cancel the running calls (`cancel_tools`) and
+    /// start no other until the user says or types something new.
+    pub fn stop_calls(&self) -> Vec<JoinHandle<()>> {
+        {
+            // Under the lock a call starts under: it either runs by now, and
+            // is cancelled below, or finds this and never runs.
+            let mut inner = self.inner();
+            let h = &mut inner.halt;
+            h.stops += 1;
+            h.waiting = true;
+            h.heard = false;
+            self.backend.mark_stop(h.stops);
+        }
+        self.cancel_tools()
+    }
+
+    /// The user typed something new.
+    pub fn typed(&self) {
+        self.inner().halt.waiting = false;
+    }
+
     /// Client mic PCM16 24 kHz. Never blocks the receive loop.
     pub fn feed_audio(&self, pcm: &[u8]) {
+        {
+            // Here and not on the audio thread: a stop comes on this one.
+            let mut inner = self.inner();
+            if inner.halt.waiting && !inner.halt.heard {
+                inner.halt.heard = voiced(pcm, 0.01);
+            }
+        }
         if let Some(tx) = lock(&self.audio_tx).as_ref() {
             let _ = tx.try_send(pcm.to_vec());
         }
@@ -462,7 +547,10 @@ impl LiveAgent {
     fn on_event(self: &Arc<Self>, ev: LiveEvent) {
         let s = &self.s;
         let t = (s.now() * 1000.0).round() / 1000.0;
-        if !matches!(ev, LiveEvent::Usage(_) | LiveEvent::Error(_) | LiveEvent::Closed | LiveEvent::ToolCancel(_)) {
+        if !matches!(
+            ev,
+            LiveEvent::Usage(_) | LiveEvent::Error(_) | LiveEvent::Closed | LiveEvent::ToolCancel(_) | LiveEvent::StopMark(_)
+        ) {
             self.used();
         }
         match ev {
@@ -487,6 +575,12 @@ impl LiveAgent {
                         }
                         return;
                     }
+                }
+                if inner.halt.shut() {
+                    inner.trace.push(json!({"t": t, "stopped_call": name}));
+                    drop(inner);
+                    self.reply(&call_id, &name, json!({"ok": false, "error": SHUT}));
+                    return;
                 }
                 inner.next_run += 1;
                 let id = inner.next_run;
@@ -520,6 +614,7 @@ impl LiveAgent {
             LiveEvent::TranscriptIn { text, last } => {
                 let user = {
                     let mut inner = self.inner();
+                    inner.halt.words();
                     inner.user_text = if last { text } else { format!("{}{text}", inner.user_text) };
                     let user = inner.user_text.clone();
                     inner.trace.push(json!({"t": t, "user": tail(&user, 200)}));
@@ -546,6 +641,7 @@ impl LiveAgent {
                     inner.metrics.speech_events.push((s.now(), active));
                     inner.trace.push(json!({"t": t, "vad": if active { "start" } else { "end" }}));
                     if active {
+                        inner.halt.speech();
                         inner.user_text.clear();
                     }
                 }
@@ -573,21 +669,32 @@ impl LiveAgent {
                 inner.last_error = Some(e);
             }
             LiveEvent::Closed => {}
+            LiveEvent::StopMark(n) => self.inner().halt.passed = n,
         }
     }
 
     // ------------------------------------------------------------ tools
 
     fn tool(self: Arc<Self>, id: u64, call_id: &str, name: &str, args: Value, cancel: Arc<AtomicBool>) {
+        #[cfg(test)]
+        if let Some(hook) = { lock(&self.before_tool).take() } {
+            hook();
+        }
         let t0 = self.s.now();
-        self.inner().last_tool_t = t0;
-        let result = match self.run_tool(name, &args, &cancel) {
-            Ok(r) => r,
-            Err(e) => json!({"ok": false, "error": cut(&e, 200)}),
+        // Under the lock a stop takes: a call cancelled by now never runs.
+        let begun = {
+            let mut inner = self.inner();
+            inner.last_tool_t = t0;
+            !cancel.load(Ordering::SeqCst)
+        };
+        let result = match begun.then(|| self.run_tool(name, &args, &cancel)) {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => json!({"ok": false, "error": cut(&e, 200)}),
+            None => Value::Null, // replaced below
         };
         let cancelled = cancel.load(Ordering::SeqCst);
         let silent = cancelled && self.inner().cancelled_calls.remove(call_id);
-        let result = if cancelled { json!({"ok": false, "error": "stopped by the user"}) } else { result };
+        let result = if cancelled { json!({"ok": false, "error": STOPPED}) } else { result };
         let done = self.s.now();
         {
             let mut inner = self.inner();
@@ -665,7 +772,7 @@ impl LiveAgent {
                 self.s.emit("say", json!({"text": cut(&text("text", "")?, 300)}));
                 Ok(json!({"ok": true}))
             }
-            _ => self.tool_task(&text("op", "status")?, &text("text", "")?),
+            _ => self.tool_task(&text("op", "status")?, &text("text", "")?, cancel),
         }
     }
 
@@ -875,7 +982,7 @@ impl LiveAgent {
         Ok(json!({"ok": true, "answer": if p >= 0.5 { "yes" } else { "no" }, "probability": (p * 100.0).round() / 100.0}))
     }
 
-    fn tool_task(self: &Arc<Self>, op: &str, text: &str) -> Result<Value, String> {
+    fn tool_task(self: &Arc<Self>, op: &str, text: &str, stopped: &AtomicBool) -> Result<Value, String> {
         let s = &self.s;
         match op {
             "delegate" => {
@@ -894,6 +1001,9 @@ impl LiveAgent {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let c = cancel.clone();
                 let mut inner = self.inner();
+                if stopped.load(Ordering::SeqCst) {
+                    return Err(STOPPED.into()); // the stop has ended the task
+                }
                 inner.next_run += 1;
                 let n = inner.next_run;
                 let watcher = std::thread::Builder::new()
@@ -914,7 +1024,7 @@ impl LiveAgent {
                 Ok(json!({"ok": true, "task_id": t.id}))
             }
             "stop" => {
-                s.stop(true);
+                s.stop_for_live();
                 Ok(json!({"ok": true}))
             }
             _ => {
@@ -1148,6 +1258,7 @@ mod tests {
             Some(LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "too late"}) })
         }
         fn close(&self) {}
+        fn mark_stop(&self, _n: u64) {}
     }
 
     /// The events thread has taken a tool call when Live is turned off, and
@@ -1216,5 +1327,387 @@ mod tests {
         assert_eq!(lines_arg(Some(&json!("a\n\n b"))).unwrap(), ["a", " b"]);
         assert!(lines_arg(Some(&json!([1]))).is_err());
         assert_eq!(tail("abcdef", 2), "ef");
+    }
+
+    /// A Live model the test speaks for: what it says waits in `said` until
+    /// `step` hands it to the agent, and `answers` are the replies it got.
+    #[derive(Default)]
+    struct Model {
+        said: Mutex<VecDeque<LiveEvent>>,
+        answers: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl LiveBackend for Model {
+        fn name(&self) -> String {
+            "model:x".into()
+        }
+        fn model(&self) -> String {
+            "x".into()
+        }
+        fn max_fps(&self) -> f64 {
+            1.0
+        }
+        fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_tool_result(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
+            lock(&self.answers).push((call_id.into(), result.clone()));
+            Ok(())
+        }
+        fn next_event(&self, _timeout: Duration) -> Option<LiveEvent> {
+            lock(&self.said).pop_front()
+        }
+        fn close(&self) {}
+        fn mark_stop(&self, n: u64) {
+            lock(&self.said).push_back(LiveEvent::StopMark(n));
+        }
+    }
+
+    /// Live on with a `Model`, and no pump: the test takes every step itself.
+    struct Stage {
+        a: Arc<LiveAgent>,
+        m: Arc<Model>,
+        rx: Receiver<crate::session::Out>,
+    }
+
+    /// Longer than any step takes; only a test that failed waits for it.
+    const LONG: Duration = Duration::from_secs(20);
+
+    impl Stage {
+        fn new() -> Stage {
+            Stage::with(|_| ())
+        }
+
+        fn with(set: impl FnOnce(&mut LiveAgent)) -> Stage {
+            let (mut a, rx) = agent();
+            let m = Arc::new(Model::default());
+            let own = Arc::get_mut(&mut a).unwrap();
+            own.backend = m.clone();
+            set(own);
+            a.s.lock().live = Some(a.clone());
+            let _ = rx.try_iter().count();
+            Stage { a, m, rx }
+        }
+
+        fn say(&self, ev: LiveEvent) {
+            lock(&self.m.said).push_back(ev);
+        }
+
+        fn call(&self, id: &str, name: &str, args: Value) {
+            self.say(LiveEvent::ToolCall { call_id: id.into(), name: name.into(), args });
+        }
+
+        /// A `say` whose text is its id: what ran is seen at the client.
+        fn call_say(&self, id: &str) {
+            self.call(id, "say", json!({"text": id}));
+        }
+
+        /// The events loop goes on: everything that waits is handled, and the
+        /// tools it started have ended.
+        fn step(&self) {
+            while let Some(ev) = self.m.next_event(Duration::ZERO) {
+                self.a.on_event(ev);
+            }
+            let started: Vec<JoinHandle<()>> = self.a.inner().runs.values_mut().filter_map(|r| r.handle.take()).collect();
+            for h in started {
+                h.join().unwrap();
+            }
+        }
+
+        /// The texts of the `say` tools that ran.
+        fn ran(&self) -> Vec<String> {
+            self.told().into_iter().filter(|m| m["type"] == "say").map(|m| m["data"]["text"].as_str().unwrap().into()).collect()
+        }
+
+        fn told(&self) -> Vec<Value> {
+            self.rx.try_iter().filter_map(message).collect()
+        }
+
+        /// The ids answered since the last look; each one a stop's answer.
+        fn cancelled(&self) -> Vec<String> {
+            let answers = std::mem::take(&mut *lock(&self.m.answers));
+            for (id, r) in &answers {
+                assert_eq!(r["ok"], false, "{id}: {r}");
+                assert!(r["error"].as_str().unwrap().starts_with("stopped by the user"), "{id}: {r}");
+            }
+            answers.into_iter().map(|(id, _)| id).collect()
+        }
+
+        /// Nothing runs, and nobody else holds the agent but the session.
+        fn nothing_left(&self) {
+            assert!(self.a.inner().runs.is_empty(), "a tool still counts as running");
+            assert_eq!(Arc::strong_count(&self.a), 2, "a thread still runs");
+            assert!(!self.a.s.lock().turn_busy());
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            self.a.s.lock().live = None; // the session and the agent hold each other
+        }
+    }
+
+    fn message(o: crate::session::Out) -> Option<Value> {
+        match o {
+            crate::session::Out::Text(t) => serde_json::from_str(&t).ok(),
+            _ => None,
+        }
+    }
+
+    fn loud() -> Vec<u8> {
+        (0..480).flat_map(|i| (if i % 2 == 0 { 9000i16 } else { -9000 }).to_le_bytes()).collect()
+    }
+
+    const NONE: [&str; 0] = [];
+
+    #[test]
+    fn a_stop_drops_the_call_that_waits() {
+        let st = Stage::new();
+        st.call_say("c1");
+        st.a.s.stop(true);
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"]);
+        assert!(st.a.s.lock().live.is_some(), "Live stays on");
+        st.nothing_left();
+    }
+
+    #[test]
+    fn a_stop_cancels_the_running_call_and_drops_the_waiting_one() {
+        let st = Stage::new();
+        // It runs until the client acknowledges its key, which never happens.
+        st.call("c1", "act", json!({"lines": ["press enter"]}));
+        st.a.on_event(st.m.next_event(Duration::ZERO).unwrap());
+        while message(st.rx.recv_timeout(LONG).unwrap()).is_none_or(|m| m["type"] != "computer.commands") {}
+        st.call("c2", "act", json!({"lines": ["wait 1"]}));
+        st.call_say("c3");
+        st.a.s.stop(true);
+        assert_eq!(st.cancelled(), ["c1"], "as before");
+        // A frame newer than the stop: nothing but the stop holds c2 back.
+        let mut media = vec![1u8];
+        media.extend(9.0f64.to_be_bytes());
+        media.extend(2u32.to_be_bytes());
+        media.extend_from_slice(include_bytes!("../../../core/fixtures/frame.jpg"));
+        st.a.s.receive_binary(&media).unwrap();
+        st.step();
+        let ran: Vec<Value> = st.a.tool_calls().iter().map(|c| c["args"].clone()).collect();
+        assert_eq!(ran, [json!({"lines": ["press enter"]})]);
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c2", "c3"]);
+        st.nothing_left();
+    }
+
+    #[test]
+    fn after_a_stop_no_call_runs_until_the_user_speaks() {
+        let st = Stage::new();
+        st.say(LiveEvent::Activity(true));
+        st.say(LiveEvent::Activity(false));
+        st.step();
+        st.a.s.stop(true);
+        st.a.feed_audio(&loud());
+        st.call_say("late");
+        // None of these is the user saying something new: the words of what
+        // they said before the stop, its end, the model talking.
+        st.say(LiveEvent::TranscriptIn { text: "click send".into(), last: true });
+        st.say(LiveEvent::Activity(false));
+        st.say(LiveEvent::TranscriptOut("Sure".into()));
+        st.say(LiveEvent::Interrupted);
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("again");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["late", "again"]);
+        st.say(LiveEvent::Activity(true));
+        st.call_say("new");
+        st.step();
+        assert_eq!(st.ran(), ["new"]);
+        assert_eq!(*lock(&st.m.answers), [("new".to_string(), json!({"ok": true}))]);
+        // The dropped call, delivered again, is answered and still never runs.
+        lock(&st.m.answers).clear();
+        st.call_say("late");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["late"]);
+        st.nothing_left();
+    }
+
+    /// Speech that arrived before the stop and was not looked at yet is not
+    /// new, and new speech does not bring an old call back.
+    #[test]
+    fn what_waited_at_the_stop_is_not_new_input() {
+        let st = Stage::new();
+        st.say(LiveEvent::Activity(true));
+        st.call_say("old");
+        st.a.s.stop(true);
+        st.call_say("late");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["old", "late"]);
+
+        st.call_say("old2");
+        st.a.s.stop(true);
+        st.say(LiveEvent::Activity(true));
+        st.call_say("new");
+        st.step();
+        assert_eq!(st.ran(), ["new"]);
+        assert_eq!(lock(&st.m.answers)[0].0, "old2");
+    }
+
+    /// A model that never tells when speech starts: its transcript counts,
+    /// once the microphone has heard a voice after the stop.
+    #[test]
+    fn without_speech_signals_a_transcript_counts_with_a_voice_after_the_stop() {
+        let st = Stage::new();
+        let words = || LiveEvent::TranscriptIn { text: "click send".into(), last: false };
+        st.a.feed_audio(&loud());
+        st.a.s.stop(true);
+        st.a.feed_audio(&[0; 960]);
+        st.say(words());
+        st.call_say("late");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["late"]);
+        st.a.feed_audio(&loud());
+        st.call_say("still");
+        st.step();
+        assert_eq!(st.ran(), NONE, "a noise alone is no request");
+        assert_eq!(st.cancelled(), ["still"]);
+        st.say(words());
+        st.call_say("new");
+        st.step();
+        assert_eq!(st.ran(), ["new"]);
+    }
+
+    #[test]
+    fn typing_something_new_lets_live_act_again() {
+        let typed = |text: &str, replay: bool| {
+            json!({"type": "input.text.append", "id": "evt_1", "session": null, "ts": 0.0,
+                   "data": {"text": text, "replay": replay}})
+            .to_string()
+        };
+        let st = Stage::new();
+        st.a.s.stop(true);
+        // Neither an empty line nor a History replay is something new.
+        let _ = st.a.s.receive_text(&typed(" ", false));
+        let _ = st.a.s.receive_text(&typed("scroll down", true));
+        st.call_say("late");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["late"]);
+        st.call_say("old");
+        st.a.s.stop(true);
+        let _ = st.a.s.receive_text(&typed("scroll down", false));
+        st.call_say("new");
+        st.step();
+        assert_eq!(st.ran(), ["new"]);
+        assert_eq!(st.m.answers.lock().unwrap()[0].0, "old", "it was sent before the stop");
+        st.a.s.stop(true);
+        st.nothing_left();
+    }
+
+    #[test]
+    fn stopping_twice_or_with_nothing_to_stop_leaves_nothing_behind() {
+        let st = Stage::new();
+        st.a.s.stop(true);
+        st.a.s.stop(true);
+        st.step();
+        assert_eq!(st.cancelled(), NONE, "nothing to answer");
+        st.call_say("c1");
+        st.a.s.stop(true);
+        st.a.s.stop(true);
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"], "answered once");
+        // One new input is enough after any number of stops.
+        st.say(LiveEvent::Activity(true));
+        st.call_say("c2");
+        st.step();
+        let told = st.told();
+        assert!(told.iter().any(|m| m["type"] == "say") && !told.iter().any(|m| m["type"] == "error"), "{told:?}");
+        st.nothing_left();
+        st.a.s.live_stop(false);
+        assert_eq!(Arc::strong_count(&st.a), 1);
+    }
+
+    /// The events loop has taken the call and not looked at it when the stop
+    /// comes.
+    #[test]
+    fn a_stop_between_taking_a_call_and_starting_it_is_not_missed() {
+        let st = Stage::new();
+        st.call_say("c1");
+        let taken = st.m.next_event(Duration::ZERO).unwrap();
+        st.a.s.stop(true);
+        st.a.on_event(taken);
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"]);
+        st.nothing_left();
+    }
+
+    /// The call has its thread, which has not begun the tool when the stop
+    /// comes: `before_tool` holds it there.
+    #[test]
+    fn a_stop_between_the_thread_and_the_tool_is_not_missed() {
+        for (name, args) in [("say", json!({"text": "c1"})), ("task", json!({"op": "add", "text": "later"}))] {
+            let (here, at) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let st = Stage::with(|a| {
+                a.before_tool = Mutex::new(Some(Box::new(move || {
+                    here.send(()).unwrap();
+                    let _ = wait.recv();
+                })));
+            });
+            st.call("c1", name, args);
+            st.a.on_event(st.m.next_event(Duration::ZERO).unwrap());
+            at.recv_timeout(LONG).unwrap();
+            let flag = st.a.inner().runs.values().next().unwrap().cancel.clone();
+            let s = st.a.s.clone();
+            let stop = std::thread::spawn(move || s.stop(true));
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::yield_now(); // the stop has not got to this call yet
+            }
+            go.send(()).unwrap();
+            stop.join().unwrap();
+            st.step();
+            assert_eq!(st.ran(), NONE);
+            assert!(st.a.s.lock().tasks.list().is_empty(), "{name} ran");
+            assert_eq!(st.cancelled(), ["c1"]);
+            st.nothing_left();
+        }
+    }
+
+    /// A stopped Live call that is about to hand over a task starts none,
+    /// however late it gets there.
+    #[test]
+    fn a_stopped_thread_starts_no_task() {
+        let (a, _rx) = agent();
+        let flag = Arc::new(AtomicBool::new(true));
+        let _scope = crate::cancel::scope(flag.clone());
+        assert!(a.s.start("scroll down", false).is_err());
+        assert!(a.s.lock().tasks.list().is_empty());
+        flag.store(false, Ordering::SeqCst);
+        assert!(a.s.start("scroll down", false).is_ok());
+        a.s.stop(false);
+    }
+
+    /// `task stop` is the model's own tool: the user has just asked for
+    /// something, so what the model does next still runs.
+    #[test]
+    fn the_models_own_task_stop_does_not_shut_it_out() {
+        let st = Stage::new();
+        st.call("c1", "task", json!({"op": "stop"}));
+        st.step();
+        st.call_say("c2");
+        st.step();
+        assert_eq!(st.ran(), ["c2"]);
     }
 }

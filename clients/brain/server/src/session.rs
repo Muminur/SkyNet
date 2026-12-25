@@ -838,7 +838,14 @@ impl Session {
                 {
                     return Err("unknown routine".into());
                 }
-                self.start(&t.text, t.replay != Some(true))?;
+                let user = t.replay != Some(true);
+                if user && t.routine_only != Some(true) && !t.text.trim().is_empty() {
+                    let live = self.lock().live.clone();
+                    if let Some(live) = live {
+                        live.typed();
+                    }
+                }
+                self.start(&t.text, user)?;
             }
             ClientEvent::ClientState(_) => {
                 let mut st = self.lock();
@@ -974,6 +981,11 @@ impl Session {
     fn idle(&self, st: &State) -> Result<(), EventError> {
         if st.turn_busy() {
             return Err("busy, stop the active task first".into());
+        }
+        // A stopped job (a Live tool that hands over a task) starts nothing,
+        // however late it gets here.
+        if crate::cancel::is_set(&crate::cancel::current()) {
+            return Err(crate::cancel::STOPPED.into());
         }
         if self.guard_tripped() {
             return Err("the frame guard tripped: this session runs no more tasks".into());
@@ -1294,6 +1306,7 @@ impl Session {
         decider: Option<&str>,
     ) -> Result<(), EventError> {
         let mut st = self.lock();
+        self.idle(&st)?; // again, under the lock the task starts under
         let decider = crate::decider::get_decider(decider.unwrap_or(&self.cfg.decider), &self.cfg)?;
         let id = self.hub.task_id();
         let t = st.tasks.add(id, text, true);
@@ -1499,9 +1512,20 @@ impl Session {
     }
 
     /// Stop the running task (Esc twice, a stop, a nack): cancel its job
-    /// and the Live tools (all but the one calling), mark it stopped, and
-    /// say Paused.
+    /// and the Live tools, mark it stopped, and say Paused. Live stays on, and
+    /// its model may act again once the user says or types something new.
     pub fn stop(&self, notify: bool) {
+        self.stop_all(notify, |live| live.stop_calls());
+    }
+
+    /// The Live model's own `task stop`: the same for what runs (but the tool
+    /// calling), and its next call may run. The user has just asked for it
+    /// ("stop that and open the mail").
+    pub fn stop_for_live(&self) {
+        self.stop_all(true, |live| live.cancel_tools());
+    }
+
+    fn stop_all(&self, notify: bool, stop_live: impl Fn(&crate::live::LiveAgent) -> Vec<std::thread::JoinHandle<()>>) {
         let (job, live) = {
             let mut st = self.lock();
             st.stopping = true;
@@ -1511,11 +1535,13 @@ impl Session {
                 t.cancel.store(true, Ordering::SeqCst);
             }
             st.fresh_after = Some(self.now());
+            // What was said while Live connects was said before the stop.
+            st.live_early.clear();
             (st.job.take(), st.live.clone())
         };
         // Cancel all before waiting, so nothing sends another command while
         // the others let go of the turn.
-        let tools = live.map(|l| l.cancel_tools()).unwrap_or_default();
+        let tools = live.map(|l| stop_live(&l)).unwrap_or_default();
         if let Some(job) = &job {
             job.cancel.store(true, Ordering::SeqCst);
         }
@@ -2235,6 +2261,7 @@ mod tests {
             next
         }
         fn close(&self) {}
+        fn mark_stop(&self, _n: u64) {}
     }
 
     /// Whatever a model says while Live starts, the client hears first that

@@ -622,6 +622,111 @@ fn openai_realtime_session_update_function_calls_and_transcripts() {
     mock.join().unwrap();
 }
 
+/// A plain stop with Live on: the model's calls are answered as stopped and
+/// never run, until it tells that the user speaks again. Over the wire, for
+/// each way a model tells that.
+#[test]
+fn after_a_plain_stop_a_live_call_waits_for_the_user() {
+    for (who, provider) in [
+        ("openai", "openai-realtime:x"),
+        ("qwen", "qwen:x"),
+        ("gemini", "gemini-live:x"),
+        ("gemini, words only", "gemini-live:x"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stopped, on_stop) = std::sync::mpsc::channel::<()>();
+        let (answered, on_answer) = std::sync::mpsc::channel::<()>();
+        let (done, all_done) = std::sync::mpsc::channel::<()>();
+        let mock = std::thread::spawn(move || {
+            let gemini = who.starts_with("gemini");
+            let speech = || match who {
+                "gemini" => json!({"voiceActivity": {"type": "ACTIVITY_START"}}),
+                "gemini, words only" => json!({"serverContent": {"inputTranscription": {"text": "say it"}}}),
+                _ => json!({"type": "input_audio_buffer.speech_started"}),
+            };
+            let words = || match gemini {
+                true => json!({"serverContent": {"inputTranscription": {"text": "say it"}}}),
+                false => json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "say it"}),
+            };
+            let call = |id: &str| {
+                let args = json!({"text": id});
+                match who {
+                    "openai" => json!({"type": "response.output_item.done", "item": {"type": "function_call",
+                        "status": "completed", "call_id": id, "name": "say", "arguments": args.to_string()}}),
+                    "qwen" => json!({"type": "response.function_call_arguments.done", "call_id": id, "name": "say",
+                        "arguments": args.to_string()}),
+                    _ => json!({"toolCall": {"functionCalls": [{"id": id, "name": "say", "args": args}]}}),
+                }
+            };
+            // The answer to call `id`, in the form this provider reads.
+            let answer = |ws: &mut WebSocket<TcpStream>, id: &str| -> Value {
+                let mut got = vec![];
+                if gemini {
+                    let v = read_until(ws, &mut got, |v| v.get("toolResponse").is_some());
+                    let r = &v["toolResponse"]["functionResponses"][0];
+                    assert_eq!((&r["id"], &r["name"]), (&json!(id), &json!("say")));
+                    r["response"].clone()
+                } else {
+                    let v = read_until(ws, &mut got, |v| v["item"]["type"] == "function_call_output");
+                    assert_eq!(v["item"]["call_id"], id);
+                    read_until(ws, &mut got, |v| v["type"] == "response.create"); // it may go on
+                    serde_json::from_str(v["item"]["output"].as_str().unwrap()).unwrap()
+                }
+            };
+            let (mut ws, _, _) = accept(&listener);
+            if gemini {
+                read_json(&mut ws);
+                send(&mut ws, json!({"setupComplete": {}}));
+            } else {
+                read_json(&mut ws);
+                take_session(&mut ws);
+            }
+            send(&mut ws, speech());
+            on_stop.recv().unwrap();
+            // What was said before the stop, in words that come after it.
+            send(&mut ws, words());
+            send(&mut ws, call("late"));
+            let r = answer(&mut ws, "late");
+            assert_eq!(r["ok"], false, "{who}: {r}");
+            assert!(r["error"].as_str().unwrap().starts_with("stopped by the user"), "{who}: {r}");
+            answered.send(()).unwrap();
+            // The user speaks: the microphone comes in, and the model tells.
+            let mut got = vec![];
+            read_until(&mut ws, &mut got, |v| {
+                v["type"] == "input_audio_buffer.append" || v["realtimeInput"].get("audio").is_some()
+            });
+            send(&mut ws, speech());
+            send(&mut ws, call("new"));
+            assert_eq!(answer(&mut ws, "new"), json!({"ok": true}), "{who}");
+            let _ = all_done.recv();
+        });
+        let b = brain(&[
+            ("OPENAI_API_KEY", "sk-test-realtime-0123456789".into()),
+            ("DASHSCOPE_API_KEY", "sk-test-realtime-0123456789".into()),
+            ("GEMINI_API_KEY", "gm-test-key-0123456789".into()),
+            ("SKYNET_OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("SKYNET_DASHSCOPE_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("SKYNET_GEMINI_BASE_URL", format!("http://127.0.0.1:{port}/v1beta")),
+            ("SKYNET_LIVE_PROVIDER", provider.into()),
+        ]);
+        let mut r = Raw::connect(&b, json!([]));
+        r.send("live.start", json!({}));
+        let on = r.until(|m| m["type"] == "live.state").unwrap();
+        assert_eq!(on["data"]["on"], true, "{who}: {on}");
+        r.until(|m| m["type"] == "live.activity" || m["type"] == "live.transcript").unwrap();
+        r.send("computer.input.nack", json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+        r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused").unwrap();
+        stopped.send(()).unwrap();
+        on_answer.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|e| panic!("{who}: {e}"));
+        r.talk(0.1, true);
+        let said = r.until(|m| m["type"] == "say").unwrap();
+        assert_eq!(said["data"]["text"], "new", "{who}");
+        assert!(r.seen.iter().all(|m| m["type"] != "live.state" || m["data"]["on"] == true), "{who}: Live stays on");
+        done.send(()).unwrap();
+        mock.join().unwrap();
+    }
+}
 // ---------------------------------------------------------------- Live with speech on this computer
 
 const OPENAI_LIVE: &str = "openai-realtime:gpt-realtime-2.1";
