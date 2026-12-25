@@ -50,10 +50,14 @@ fail() {
 # what it said. (Its -quiet hides the reason of a failure too.)
 run_hdiutil() {
   hdiutil_status=0
-  hdiutil "$@" >"$TMP/hdiutil.log" 2>&1 || hdiutil_status=$?
+  hdiutil_log="$TMP/hdiutil.log"
+  # Without a log it must still run, or the image stays mounted. (In a subshell:
+  # a failed redirect on `:` can end the shell.)
+  (: >"$hdiutil_log") 2>/dev/null || hdiutil_log=/dev/null
+  hdiutil "$@" >"$hdiutil_log" 2>&1 || hdiutil_status=$?
   [ "$hdiutil_status" -ne 0 ] || return 0
   printf 'hdiutil %s failed, exit status %s. The command: hdiutil %s\n' "$1" "$hdiutil_status" "$*" >&2
-  sed 's/^/    /' "$TMP/hdiutil.log" >&2
+  sed 's/^/    /' "$hdiutil_log" >&2
   return "$hdiutil_status"
 }
 

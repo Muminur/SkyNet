@@ -315,6 +315,18 @@ def test_macos_install_says_why_the_image_stays_mounted(tmp_path, fake_mac_relea
     assert hdiutil_calls(tools) == ["attach", "detach", "detach"] and not leftovers(tmp_path)
 
 
+def test_macos_install_unmounts_without_a_log_file(tmp_path, fake_mac_release):
+    tools = mac_system(tmp_path)
+    # After the copy a folder is where the log was, so it cannot be written.
+    log_gone = 'cp -R "$1" "$2"; log="$(dirname "$(dirname "$1")")/hdiutil.log"; rm -f "$log"; mkdir "$log"'
+    (tools / "ditto").write_text(f"#!/bin/sh\n{log_gone}\n", encoding="utf-8", newline="\n")
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
+    assert r.returncode == 0 and (dest / "SkyNet.app" / "app").exists(), r.stdout + r.stderr
+    assert hdiutil_calls(tools) == ["attach", "detach"] and r.stderr == ""
+    assert not leftovers(tmp_path)
+
+
 def test_macos_install_says_why_a_wrong_image_stays_mounted(tmp_path, fake_mac_release):
     mac_system(tmp_path, app=False, detach="hdiutil: couldn't unmount - Resource busy")
     dest = tmp_path / "Apps"
