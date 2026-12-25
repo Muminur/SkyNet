@@ -151,6 +151,9 @@ def test_a_live_tool_call_delivered_again_runs_once():
     agent.backend = Backend()
     agent.tasks = set()
     agent._tool_tasks, agent._cancelled_calls, agent._answered = {}, set(), {}
+    agent._unbegun, agent._dropped = set(), set()
+    agent.stops, agent.waiting = 0, False
+    agent._parked, agent._quiet = [], set()
     agent.repeated_calls = 0
     agent.trace = []
 

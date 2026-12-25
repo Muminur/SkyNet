@@ -87,7 +87,7 @@ class FakeLiveBackend:
         await self.q.put(LiveEvent("transcript_out", text="ok"))
         await self.q.put(LiveEvent("turn_complete"))
 
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+    async def send_tool_result(self, call_id: str, name: str, result: dict, reply: bool = True) -> None:
         self.results.append((name, result))
         await self.q.put(LiveEvent("usage", usage=Usage()))
 

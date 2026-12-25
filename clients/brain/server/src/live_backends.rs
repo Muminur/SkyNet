@@ -82,6 +82,9 @@ pub enum LiveEvent {
     Usage(Usage),
     Error(String),
     Closed,
+    /// Not the provider's: mark_stop put it here. What comes before it had
+    /// arrived when the user pressed stop, what comes after it had not.
+    StopMark(u64),
 }
 
 pub trait LiveBackend: Send + Sync {
@@ -97,9 +100,17 @@ pub trait LiveBackend: Send + Sync {
     fn send_frame(&self, frame: &Frame, note: &str) -> Result<bool, String>;
     fn send_text(&self, text: &str) -> Result<(), String>;
     fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String>;
+    /// The answer to a call that a stop dropped: like `send_tool_result`, but
+    /// the model is not asked to go on. It waits for the user.
+    fn drop_tool_call(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
+        self.send_tool_result(call_id, name, result)
+    }
     /// The next event, or None after `timeout`.
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent>;
     fn close(&self);
+    /// The user pressed stop: put `StopMark(n)` behind every event that has
+    /// arrived. Never blocks.
+    fn mark_stop(&self, n: u64);
     /// Seconds since the last message went out (the 120 s idle close).
     fn idle_s(&self) -> f64 {
         0.0
@@ -311,6 +322,10 @@ impl LiveBackend for FakeBackend {
         let _ = self.tx.send(LiveEvent::Closed);
     }
 
+    fn mark_stop(&self, n: u64) {
+        let _ = self.tx.send(LiveEvent::StopMark(n));
+    }
+
     fn frames_sent(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -410,6 +425,8 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 struct Link {
     out: Arc<Mutex<Outbox>>,
     events: Mutex<Receiver<LiveEvent>>,
+    /// The other end of `events`, for `mark_stop`.
+    marks: Mutex<Sender<LiveEvent>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     closing: Arc<AtomicBool>,
     last_send: Arc<Mutex<Instant>>,
@@ -418,10 +435,11 @@ struct Link {
 
 impl Link {
     fn idle() -> Link {
-        let (_, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         Link {
             out: Arc::default(),
             events: Mutex::new(rx),
+            marks: Mutex::new(tx),
             thread: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             last_send: Arc::new(Mutex::new(Instant::now())),
@@ -434,6 +452,7 @@ impl Link {
         let (ev_tx, ev_rx) = mpsc::channel::<LiveEvent>();
         lock(&self.out).open = true;
         *lock(&self.events) = ev_rx;
+        *lock(&self.marks) = ev_tx.clone();
         let out = self.out.clone();
         let closing = self.closing.clone();
         let last_send = self.last_send.clone();
@@ -521,6 +540,10 @@ impl Link {
 
     fn next(&self, timeout: Duration) -> Option<LiveEvent> {
         lock(&self.events).recv_timeout(timeout).ok()
+    }
+
+    fn mark_stop(&self, n: u64) {
+        let _ = lock(&self.marks).send(LiveEvent::StopMark(n));
     }
 
     fn close(&self) {
@@ -1083,6 +1106,10 @@ impl LiveBackend for GeminiBackend {
         self.link.close();
     }
 
+    fn mark_stop(&self, n: u64) {
+        self.link.mark_stop(n);
+    }
+
     fn idle_s(&self) -> f64 {
         self.link.idle_s()
     }
@@ -1473,11 +1500,16 @@ impl LiveBackend for RealtimeBackend {
         self.link.send(&json!({"type": "response.create"}))
     }
 
-    fn send_tool_result(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
+    fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
+        self.drop_tool_call(call_id, name, result)?;
+        self.link.send(&json!({"type": "response.create"}))
+    }
+
+    /// The output alone: the next speech starts a reply (server VAD).
+    fn drop_tool_call(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
         let output = crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(result));
         self.link.send(&json!({"type": "conversation.item.create",
-            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))?;
-        self.link.send(&json!({"type": "response.create"}))
+            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))
     }
 
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent> {
@@ -1486,6 +1518,10 @@ impl LiveBackend for RealtimeBackend {
 
     fn close(&self) {
         self.link.close();
+    }
+
+    fn mark_stop(&self, n: u64) {
+        self.link.mark_stop(n);
     }
 
     fn idle_s(&self) -> f64 {

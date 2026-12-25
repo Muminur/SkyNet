@@ -359,8 +359,46 @@ decider, then the grounder if there is one, see `SKYNET_GROUNDER`), `check`
 (a yes/no to the decider on a frame taken after the last action), `say`,
 `draw` and `task` (delegate/add/status/stop). A batch holds the one acting
 turn and goes through the gate, the mode and the acting lock like an
-Insert; a stop cancels every running tool. A call the provider delivers
-again after a reconnect is answered from memory, never run twice.
+Insert. A call the provider delivers again after a reconnect is answered
+from memory, never run twice.
+
+Stop means stop. A stop that does not end Live (`computer.input.nack` with
+scope `user-input`, `skynet_stop` over MCP) cancels every running tool, and
+Live stays on. A call that was waiting then never runs, and neither does one
+that comes later, until the user says something new. The model is
+told `stopped by the user` for each of them, so it does not wait, and
+OpenAI and Qwen are not asked for another reply (no `response.create`). New
+input is:
+
+- speech that starts after the stop, as the provider reports it
+  (`speech_started` from OpenAI and Qwen, `voiceActivity` from Gemini). The
+  words of a sentence said before the stop do not count, however late they
+  come;
+- from a model that has never reported that speech starts: words it hears,
+  once the microphone has picked up a voice after the stop, or once 10
+  seconds have passed since the stop. A call that comes before those words
+  waits up to 3 seconds for them, but only if the microphone has been quiet
+  for the end-of-speech time (`SKYNET_LIVE_SILENCE_MS`, 300 ms by default),
+  and is refused if they do not come or the model's turn is cut off. A call
+  that comes while the user is still speaking belongs to something older and
+  is refused.
+
+The model's own `task stop` ("stop that and open the mail") cancels what
+runs in the same way, but its next call may run at once. It is also the one
+call that runs while the others are refused, and they still are after it.
+
+Limits:
+
+- A request you were already speaking when the stop came is refused. Say it
+  again.
+- When Gemini does not report the start of speech, SkyNet waits up to 3
+  seconds for your words before it lets a new call act. If Live keeps
+  refusing after a stop, speak again about 10 seconds after it, or turn
+  Live off and on.
+- In a room with constant noise, a Gemini call that comes before its words
+  is refused. Say it again.
+- Typing starts a normal task but does not wake Live.
+- Nothing here was tried with a real Live service or microphone.
 
 Backends: `gemini-live:` (setup, tool calls, session resumption across
 `goAway` and drops), `openai-realtime:` (server VAD, `input_image` items,
@@ -379,7 +417,8 @@ one (`safety/egress.py`).
 
 Live connects on a thread of its own, so a stop or `live.stop` gets through
 while a server does not answer; the microphone meanwhile (ten seconds at
-most) goes to the model once it is there. OpenAI Realtime counts as on when
+most, and only what came after the last stop) goes to the model once it is
+there. OpenAI Realtime counts as on when
 it has taken the session, so a wrong key or no credit is a refusal with the
 provider's words. Audio and screenshots that wait longer than ten seconds
 for a slow connection are dropped, and nothing more goes out once Live is
