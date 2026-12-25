@@ -365,21 +365,34 @@ from memory, never run twice.
 Stop means stop. A stop that does not end Live (`computer.input.nack` with
 scope `user-input`, `skynet_stop` over MCP) cancels every running tool, and
 Live stays on. A call that was waiting then never runs, and neither does one
-that comes later, until the user says or types something new. The model is
-told `stopped by the user` for each of them, so it does not wait. New input
-is:
+that comes later, until the user says something new. The model is
+told `stopped by the user` for each of them, so it does not wait, and
+OpenAI and Qwen are not asked for another reply (no `response.create`). New
+input is:
 
 - speech that starts after the stop, as the provider reports it
   (`speech_started` from OpenAI and Qwen, `voiceActivity` from Gemini). The
   words of a sentence said before the stop do not count, however late they
   come;
 - from a model that has never reported that speech starts: words it hears,
-  once the microphone has picked up a voice after the stop;
-- a request typed in the app (a History replay or a routine's Run button is
-  not one).
+  once the microphone has picked up a voice after the stop, or once 10
+  seconds have passed since the stop. A call that comes before those words
+  waits up to 3 seconds for them, and is refused if they do not come.
 
 The model's own `task stop` ("stop that and open the mail") cancels what
-runs in the same way, but its next call may run at once.
+runs in the same way, but its next call may run at once. It is also the one
+call that runs while the others are refused, and they still are after it.
+
+Limits:
+
+- A request you were already speaking when the stop came is refused. Say it
+  again.
+- When Gemini does not report the start of speech, SkyNet waits up to 3
+  seconds for your words before it lets a new call act. If Live keeps
+  refusing after a stop, speak again about 10 seconds after it, or turn
+  Live off and on.
+- Typing starts a normal task but does not wake Live.
+- Nothing here was tried with a real Live service or microphone.
 
 Backends: `gemini-live:` (setup, tool calls, session resumption across
 `goAway` and drops), `openai-realtime:` (server VAD, `input_image` items,
