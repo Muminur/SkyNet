@@ -182,6 +182,7 @@ import Testing
         s.pump()
         #expect(!overlay.model.previewing)
         await waitUntil { done == 1 }
+        #expect(done == 1)
         land(overlay.model)
         if !Theme.Motion.reduce { #expect(ripples.points == [want]) }
         #expect(s.executor.postedCount == 0)  // dry-run
@@ -224,6 +225,22 @@ import Testing
         (s.simulation.poster as? RecordingPoster)?.log.map(\.0) ?? []
     }
 
+    /// Takes the session to the executor queue, where only `generation` (behind a lock) is read.
+    final class Held: @unchecked Sendable {
+        let session: ClientSession
+        init(_ s: ClientSession) { session = s }
+    }
+
+    /// Keep the executor queue busy until a stop has cancelled what is queued
+    /// behind this. (A stop does that first and then waits for this queue.)
+    func holdExecutorUntilStopped(_ s: ClientSession) {
+        let held = Held(s), before = s.generation
+        s.work.async {
+            let end = Date().addingTimeInterval(30)
+            while held.session.generation == before && Date() < end { usleep(1_000) }
+        }
+    }
+
     /// The user stops while the approved click still waits on the executor
     /// queue: the click itself never runs, not just its result.
     @MainActor @Test func stopWhileTheActionIsQueuedPostsNothing() async throws {
@@ -231,12 +248,9 @@ import Testing
         overlay.model.advance(pointer: .zero)
         var done = 0
         s.events.commandDone = { _, _ in done += 1 }
-        // Hold the executor queue so the stop arrives before the click runs.
-        let gate = DispatchSemaphore(value: 0)
-        s.work.async { gate.wait() }
+        holdExecutorUntilStopped(s)  // so the stop arrives before the click runs
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         s.pump()
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
         s.userStop()  // waits on the executor queue, so the queued click runs after the stop
         overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)  // the flight lands
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -261,11 +275,9 @@ import Testing
             overlay.model.advance(pointer: .zero)
             var done = 0
             s.events.commandDone = { _, _ in done += 1 }
-            let gate = DispatchSemaphore(value: 0)
-            s.work.async { gate.wait() }
+            holdExecutorUntilStopped(s)
             s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
             s.pump()
-            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
             stop(s)
             overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)
             try await Task.sleep(nanoseconds: 100_000_000)

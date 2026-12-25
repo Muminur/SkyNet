@@ -3,7 +3,9 @@
 //! `Muminur/SkyNet`, a release manifest `skynet-update.json` signed with
 //! Ed25519 by a key that is not on GitHub, the public keys shipped in this
 //! build (`src/skynet/update_keys.json`), and the SHA-256 of the setup
-//! program, `SkyNet-Setup.exe`: the one file a release has and people install.
+//! program, `SkyNet-Setup.exe`. A release also has `SkyNet-macOS.dmg`,
+//! `SkyNet-linux-x86_64.AppImage` and `SHA256SUMS.txt`; this app downloads
+//! the setup only, by its exact name (`SETUP_NAME`).
 //!
 //! Nothing here runs on its own: a check happens when the user clicks
 //! "Check now" or, once they turn it on, at most once a day; an install only

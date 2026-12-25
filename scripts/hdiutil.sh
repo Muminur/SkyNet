@@ -1,7 +1,8 @@
 # shellcheck shell=sh
-# hdiutil for build_dmg.sh and check_dmg.sh, which source this file. Quiet when
-# it works. When it fails: the command, its exit status and what it said, on
-# stderr. (Never `hdiutil -quiet`: that hides the reason of a failure too.)
+# hdiutil for build_dmg.sh, check_dmg.sh and app/scripts/e2e_update.sh, which
+# source this file. Quiet when it works. When it fails: the command, its exit
+# status and what it said, on stderr. (Never `hdiutil -quiet`: that hides the
+# reason of a failure too.)
 
 run_hdiutil() {  # verb and arguments
   # A file, not $(...): hdiutil's helper process can outlive it and would keep

@@ -18,7 +18,7 @@ import Testing
     @Test func boundTargetThatExitedReadsNoApp() throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        p.arguments = ["5"]
+        p.arguments = ["60"]
         try p.run()
         let id = try #require(ProcessIdentity.of(p.processIdentifier))
         // A command-line process is no NSRunningApplication, so nil is fine

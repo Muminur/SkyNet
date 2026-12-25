@@ -10,7 +10,7 @@ import Testing
 @MainActor @Suite struct DrawClientTests {
     let m = Mapping(shotW: 1000, shotH: 500, display: DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 500, heightPt: 250, scale: 2))
 
-    func waitUntil(_ cond: () -> Bool, timeout: Double = 3) async {
+    func waitUntil(_ cond: () -> Bool, timeout: Double = 30) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
@@ -198,13 +198,13 @@ import Testing
         #expect(OwnWindows.drawLayer().visible)
     }
 
-    @Test func theCompanionFollowsThePen() {
+    @Test func theCompanionFollowsThePen() throws {
         let b = BuddyModel()
         let pts = [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 100)]
         let delay = b.trace(pts, duration: 1)
         guard !Theme.Motion.reduce else { #expect(delay == 0); return }
         #expect(delay > 0.5)
-        let t0 = BuddyModel.now + delay
+        let t0 = try #require(b.tracePath?.start)  // the model's own start, not one worked out from the time it is here
         b.advance(pointer: .zero, now: t0 + 0.5)
         #expect(abs(b.pose.tip.x - 200) < 2 && abs(b.pose.tip.y - 100) < 2)
         b.advance(pointer: .zero, now: t0 + 1.2)

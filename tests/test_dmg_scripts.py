@@ -1,4 +1,4 @@
-"""scripts/build_dmg.sh and scripts/check_dmg.sh say why hdiutil failed.
+"""build_dmg.sh and check_dmg.sh (scripts/) and app/scripts/e2e_update.sh say why hdiutil failed.
 
 Runs the real scripts in a throwaway tree, with stand-ins for the Mac's tools
 first on PATH. The stand-in hdiutil fails as each test tells it to and, like the
@@ -7,12 +7,14 @@ real one, prints nothing with -quiet. No Mac, no network, nothing outside tmp_pa
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 BUSY = "hdiutil: create failed - Resource busy"
+E2E = "app/scripts/e2e_update.sh"
 
 
 def find_sh() -> str | None:
@@ -34,7 +36,7 @@ START = """
 cd "$1"
 PATH="$(pwd)/tools:$PATH"; LOG="$(pwd)/log"; TMPDIR="$(pwd)/$3"
 export PATH LOG TMPDIR
-exec sh "scripts/$2"
+exec sh "$2"
 """
 
 TOOLS = {
@@ -43,7 +45,7 @@ TOOLS = {
     "hdiutil": """
 verb="$1"
 printf '%s\\n' "$*" >> "$LOG/calls"
-n="$(grep -c "^$verb " "$LOG/calls")"
+n="$(grep -c -E "^$verb( |\\$)" "$LOG/calls")"
 for last in "$@"; do :; done
 say() { case " $args " in *" -quiet "*) ;; *) cat ;; esac; }
 args="$*"
@@ -52,22 +54,29 @@ if [ "$verb" = create ]; then
   echo image > "$last"
 fi
 if [ -f "$LOG/$verb.$n" ]; then
-  [ ! -f "$LOG/helper" ] || { /bin/sleep 20; echo late > "$LOG/late"; } &
+  [ ! -f "$LOG/helper" ] || { read -r late < "$LOG/helper"; /bin/sleep 20; echo late > "$LOG/$late"; } &
   tail -n +2 "$LOG/$verb.$n" | say >&2
   exit "$(head -n 1 "$LOG/$verb.$n")"
 fi
 echo "chatter of $verb" | say
+if [ "$verb" = info ] && [ -f "$LOG/attached" ]; then
+  printf 'image-path      : %s/.scratch/e2e-update/x.dmg\\n/dev/disk9\\tGUID_partition_scheme\\n' "$(pwd)"
+fi
 [ ! -f "$LOG/temp-vanishes" ] || rm -rf "$TMPDIR"
 """,
     "sleep": 'echo "$1" >> "$LOG/sleeps"',
     "uname": 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac',
     # The build helper (dmg_brain.py): an unsigned build, nothing to stage.
-    "python3.13": 'case "$*" in *"--field mode") echo adhoc ;; *"--field why") echo "a test" ;; esac',
+    "python3.13": 'case "$*" in *"--field mode") echo adhoc ;; *"--field why") echo "a test" ;; esac\n'
+    # The fake GitHub of e2e_update.sh: says its port (the last argument) if log/serves is there.
+    'case "$*" in *" serve "*) for last in "$@"; do :; done; [ ! -f "$LOG/serves" ] || echo 1 > "$last" ;; esac',
     "ditto": 'cp -R "$1" "$2"',
     "ln": ":",
     "strip": ":",
     "shasum": 'echo "0000  $3"',
     "swift": ":",
+    "plutil": ":",
+    "codesign": ":",
 }
 
 
@@ -98,6 +107,8 @@ class Tree:
 
     def run(self, script: str, temp: str = "temp") -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SKYNET_")}
+        env["PYTHON"] = "tools/python3.13"  # for e2e_update.sh
+        script = script if "/" in script else f"scripts/{script}"
         command = [SH, "-c", START, "sh", str(self.root), script, temp]
         return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
 
@@ -169,11 +180,14 @@ def test_a_failure_without_a_word_is_still_named(tree):
 
 def test_a_helper_left_running_does_not_hold_up_the_failure(tree):
     """hdiutil's helper process can outlive it, with hdiutil's output still open."""
-    tree.write("log/helper", "")
+    # A name of its own: the helper of an earlier run with the same --basetemp
+    # still runs, and writes into this folder.
+    late = f"late-{uuid.uuid4().hex}"
+    tree.write("log/helper", f"{late}\n")
     tree.fail("create", 1, 1, "hdiutil: create failed - image not recognized")
     done = tree.run("build_dmg.sh")
     assert done.returncode == 1 and "image not recognized" in done.stderr
-    assert not (tree.log / "late").exists(), "the script waited for the helper"
+    assert not (tree.log / late).exists(), "the script waited for the helper"
 
 
 def test_no_temporary_file_is_a_clear_failure(tree):
@@ -224,3 +238,81 @@ def test_the_check_unmounts_without_a_temporary_file(tree):
     assert done.returncode == 1 and "FAIL: no bundled brain" in done.stderr
     assert "hdiutil detach was not run: no temporary file in " in done.stderr
     assert [" -force " in c for c in tree.calls("detach")] == [True]
+
+
+@pytest.fixture
+def e2e(tree) -> Tree:
+    """The updater's end-to-end script, with the stand-ins in place of /usr/bin.
+    Its fake GitHub never starts here, so a run ends there at the latest."""
+    text = (ROOT / E2E).read_text(encoding="utf-8")
+    tree.write(E2E, text.replace("/usr/bin/", ""))
+    return tree
+
+
+def test_the_update_check_says_why_it_could_not_create_its_image(e2e):
+    e2e.fail("create", 1, 28, "hdiutil: create failed - No space left on device")
+    done = e2e.run(E2E)
+    assert done.returncode == 28
+    assert len(e2e.calls("create")) == 1 and e2e.lines("sleeps") == [], "it must not be tried again"
+    assert "No space left on device" in done.stderr
+    assert "hdiutil create" in done.stderr and "exit status 28" in done.stderr
+
+
+def test_the_update_check_is_quiet_while_hdiutil_works(e2e):
+    e2e.write("log/attached", "")
+    done = e2e.run(E2E)
+    assert done.returncode == 1 and "fake GitHub did not start" in done.stderr
+    assert len(e2e.calls("detach")) == 1
+    assert "chatter" not in done.stdout + done.stderr and "hdiutil" not in done.stdout + done.stderr
+    assert list(e2e.temp.iterdir()) == []
+
+
+def test_the_update_check_says_why_it_could_not_unmount(e2e):
+    e2e.write("log/attached", "")
+    e2e.fail("detach", 1, 16, "hdiutil: couldn't eject - Resource busy")
+    done = e2e.run(E2E)
+    assert done.returncode == 1 and "fake GitHub did not start" in done.stderr
+    assert len(e2e.calls("detach")) == 1
+    assert "couldn't eject" in done.stderr and "exit status 16" in done.stderr
+
+
+def test_the_update_check_unmounts_without_a_temporary_file(e2e):
+    e2e.write("log/attached", "")
+    e2e.write("log/temp-vanishes", "")
+    done = e2e.run(E2E)
+    assert done.returncode == 1
+    assert "hdiutil detach was not run: no temporary file in " in done.stderr
+    assert e2e.calls("detach") == ["detach /dev/disk9 -force"]
+
+
+@pytest.fixture
+def e2e_end(e2e) -> Tree:
+    """The same script without its middle: the fixtures, then the last check.
+    The update steps between them need the real app's updater."""
+    text = (e2e.root / E2E).read_text(encoding="utf-8")
+    start, rest = text.split("# ------------------------------------------------------------- tamper cases\n")
+    end = rest.split('ok "rolled back to 0.2.0"\n')[1]
+    e2e.write(E2E, start + end)
+    e2e.write("log/serves", "")
+    return e2e
+
+
+def test_the_update_check_ends_with_no_image_attached(e2e_end):
+    done = e2e_end.run(E2E)
+    assert done.returncode == 0, done.stderr
+    assert "no disk image left attached" in done.stdout and "PASS 1 checks" in done.stdout
+
+
+def test_the_update_check_names_an_image_left_attached(e2e_end):
+    e2e_end.write("log/attached", "")
+    done = e2e_end.run(E2E)
+    assert done.returncode == 1 and "PASS" not in done.stdout
+    assert "FAIL disk images left attached: /dev/disk9" in done.stderr
+
+
+def test_the_update_check_does_not_pass_when_it_cannot_list_the_images(e2e_end):
+    e2e_end.fail("info", 1, 1, "hdiutil: info failed - Resource busy")
+    done = e2e_end.run(E2E)
+    assert done.returncode == 1 and "PASS" not in done.stdout
+    assert "FAIL could not list the disk images" in done.stderr
+    assert "info failed - Resource busy" in done.stderr

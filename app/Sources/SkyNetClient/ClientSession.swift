@@ -136,7 +136,8 @@ public final class ClientSession {
     /// Changes on every stop. A command checks it on the executor queue right
     /// before it runs, and `halt` changes it before it waits on that queue,
     /// so a command still queued when the user stops never posts input.
-    private var generation: UUID {
+    /// Readable so tests can tell when a stop has got that far.
+    private(set) var generation: UUID {
         get { generationLock.withLock { _generation } }
         set { generationLock.withLock { _generation = newValue } }
     }

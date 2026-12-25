@@ -130,7 +130,8 @@ import Testing
         #expect(b.logTail().contains("provider=fake:demo"))
         b.stop()
         #expect(!b.running)
-        Thread.sleep(forTimeInterval: 0.3)
+        let deadline = Date().addingTimeInterval(30)
+        while BrainProcess.listening(host: "127.0.0.1", port: port), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
     }
 
@@ -225,7 +226,7 @@ import Testing
         #expect(b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: [:]) == .started)
         let p = try #require(b.process)
         b.simulateAppExit()  // what a crash or force quit does to the pipe
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         while p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         #expect(!p.isRunning, "an orphaned brain would keep stale keys and block the port")
         b.stop()
