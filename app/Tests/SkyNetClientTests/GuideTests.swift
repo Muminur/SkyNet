@@ -142,8 +142,12 @@ final class FakeSink: PCMSink {
     @Test func companionLandsHoldsAndInkFades() throws {
         let b = BuddyModel()
         let target = CGPoint(x: 640, y: 300)
+        let before = BuddyModel.now
         b.point(to: target, hold: 3)
-        let t0 = try #require(b.holdUntil) - 3  // the model's own time of landing, not the time it is here
+        // The model's own time of landing, not the time it is here (Reduce Motion: no flight).
+        let t0 = b.flight.map { $0.startTime + $0.duration } ?? before
+        let heldUntil = try #require(b.holdUntil)
+        #expect(heldUntil > t0 + 2.999, "held for 3 s after the landing")
         b.advance(pointer: .zero, now: t0 + 1.3)  // the flight is over
         #expect(abs(b.pose.tip.x - 640) < 0.5 && abs(b.pose.tip.y - 300) < 0.5)
         b.advance(pointer: .zero, now: t0 + 2.5)  // held: does not follow the pointer to 0,0
