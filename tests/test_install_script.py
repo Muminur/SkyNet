@@ -306,6 +306,9 @@ def test_macos_install_says_why_the_image_did_not_open(tmp_path, fake_mac_releas
 
 def test_macos_install_says_why_the_image_stays_mounted(tmp_path, fake_mac_release):
     """Said, but the app is installed all the same."""
+    # Exit 0 only because the stand-in's mount point is a plain folder. On a real
+    # mount that stays, `rm` cannot remove the temporary folder, and the script
+    # ends with status 1 after "Installed", as it did before it said why.
     tools = mac_system(tmp_path, detach="hdiutil: couldn't unmount - Resource busy")
     dest = tmp_path / "Apps"
     r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
