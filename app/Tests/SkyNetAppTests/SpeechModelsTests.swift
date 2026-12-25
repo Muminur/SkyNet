@@ -61,7 +61,7 @@ import Testing
     }
 
     @Test func cancelStopsTheToolAndTheModelIsMissing() async throws {
-        let m = try models(#"echo "progress 0.1"; exec sleep 30"#)
+        let m = try models(#"echo "progress 0.1"; exec sleep 60"#)
         var picked = false
         m.install("whisper:turbo") { picked = true }
         await wait(m) { m.state("whisper:turbo") == .downloading(0.1) }
