@@ -78,6 +78,7 @@ def mac_system(tmp_path: Path, app: bool = True, **fails: str) -> Path:
 here="$(dirname "$0")"; verb="$1"; args="$*"
 echo "$args" >> "$here/calls"
 say() { case " $args " in *" -quiet "*) ;; *) cat ;; esac; }
+case "$args" in *" -force "*) [ ! -f "$here/force-works" ] || exit 0 ;; esac
 if [ -f "$here/$verb.fails" ]; then say < "$here/$verb.fails" >&2; exit 16; fi
 echo "chatter of $verb" | say
 [ "$verb" = attach ] || exit 0
@@ -311,8 +312,18 @@ def test_macos_install_says_why_the_image_stays_mounted(tmp_path, fake_mac_relea
     assert r.returncode == 0, r.stdout + r.stderr
     assert (dest / "SkyNet.app" / "app").exists() and "Installed" in r.stdout
     assert r.stderr.count("couldn't unmount - Resource busy") == 2 and "exit status 16" in r.stderr
-    assert "hdiutil detach -force" in r.stderr
+    assert "hdiutil detach -force" in r.stderr and "Unmounted by force" not in r.stderr
     assert hdiutil_calls(tools) == ["attach", "detach", "detach"] and not leftovers(tmp_path)
+
+
+def test_macos_install_says_when_it_unmounted_by_force(tmp_path, fake_mac_release):
+    tools = mac_system(tmp_path, detach="hdiutil: couldn't unmount - Resource busy")
+    (tools / "force-works").write_text("", encoding="utf-8")
+    r = run(tmp_path, fake_mac_release, tmp_path / "Apps", SKYNET_OS="Darwin")
+    assert r.returncode == 0 and "Installed" in r.stdout, r.stdout + r.stderr
+    assert hdiutil_calls(tools) == ["attach", "detach", "detach"]
+    assert r.stderr.count("couldn't unmount - Resource busy") == 1
+    assert r.stderr.splitlines()[-1] == "Unmounted by force."
 
 
 def test_macos_install_unmounts_without_a_log_file(tmp_path, fake_mac_release):

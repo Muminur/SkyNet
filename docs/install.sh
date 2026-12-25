@@ -62,7 +62,9 @@ run_hdiutil() {
 }
 
 unmount() {
-  run_hdiutil detach "$MNT" || run_hdiutil detach -force "$MNT" || true
+  run_hdiutil detach "$MNT" \
+    || { run_hdiutil detach -force "$MNT" && echo "Unmounted by force." >&2; } \
+    || true
   MNT=""
 }
 
