@@ -100,6 +100,11 @@ pub trait LiveBackend: Send + Sync {
     fn send_frame(&self, frame: &Frame, note: &str) -> Result<bool, String>;
     fn send_text(&self, text: &str) -> Result<(), String>;
     fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String>;
+    /// The answer to a call that a stop dropped: like `send_tool_result`, but
+    /// the model is not asked to go on. It waits for the user.
+    fn drop_tool_call(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
+        self.send_tool_result(call_id, name, result)
+    }
     /// The next event, or None after `timeout`.
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent>;
     fn close(&self);
@@ -1495,11 +1500,16 @@ impl LiveBackend for RealtimeBackend {
         self.link.send(&json!({"type": "response.create"}))
     }
 
-    fn send_tool_result(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
+    fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
+        self.drop_tool_call(call_id, name, result)?;
+        self.link.send(&json!({"type": "response.create"}))
+    }
+
+    /// The output alone: the next speech starts a reply (server VAD).
+    fn drop_tool_call(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
         let output = crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(result));
         self.link.send(&json!({"type": "conversation.item.create",
-            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))?;
-        self.link.send(&json!({"type": "response.create"}))
+            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))
     }
 
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent> {

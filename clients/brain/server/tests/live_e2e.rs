@@ -660,7 +660,8 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
                 }
             };
             // The answer to call `id`, in the form this provider reads.
-            let answer = |ws: &mut WebSocket<TcpStream>, id: &str| -> Value {
+            // Only one that ran asks OpenAI and Qwen for another reply.
+            let answer = |ws: &mut WebSocket<TcpStream>, id: &str, ran: bool| -> Value {
                 let mut got = vec![];
                 if gemini {
                     let v = read_until(ws, &mut got, |v| v.get("toolResponse").is_some());
@@ -670,7 +671,10 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
                 } else {
                     let v = read_until(ws, &mut got, |v| v["item"]["type"] == "function_call_output");
                     assert_eq!(v["item"]["call_id"], id);
-                    read_until(ws, &mut got, |v| v["type"] == "response.create"); // it may go on
+                    assert!(!got.iter().any(|v| v["type"] == "response.create"), "{who}: {got:?}");
+                    if ran {
+                        read_until(ws, &mut got, |v| v["type"] == "response.create");
+                    }
                     serde_json::from_str(v["item"]["output"].as_str().unwrap()).unwrap()
                 }
             };
@@ -687,7 +691,7 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
             // What was said before the stop, in words that come after it.
             send(&mut ws, words());
             send(&mut ws, call("late"));
-            let r = answer(&mut ws, "late");
+            let r = answer(&mut ws, "late", false);
             assert_eq!(r["ok"], false, "{who}: {r}");
             assert!(r["error"].as_str().unwrap().starts_with("stopped by the user"), "{who}: {r}");
             answered.send(()).unwrap();
@@ -696,9 +700,16 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
             read_until(&mut ws, &mut got, |v| {
                 v["type"] == "input_audio_buffer.append" || v["realtimeInput"].get("audio").is_some()
             });
-            send(&mut ws, speech());
-            send(&mut ws, call("new"));
-            assert_eq!(answer(&mut ws, "new"), json!({"ok": true}), "{who}");
+            assert!(!got.iter().any(|v| v["type"] == "response.create"), "{who}: asked to go on after a refusal");
+            if who == "gemini, words only" {
+                // No order is promised: the call can come before its words.
+                send(&mut ws, call("new"));
+                send(&mut ws, speech());
+            } else {
+                send(&mut ws, speech());
+                send(&mut ws, call("new"));
+            }
+            assert_eq!(answer(&mut ws, "new", true), json!({"ok": true}), "{who}");
             let _ = all_done.recv();
         });
         let b = brain(&[

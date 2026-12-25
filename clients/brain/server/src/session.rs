@@ -838,14 +838,7 @@ impl Session {
                 {
                     return Err("unknown routine".into());
                 }
-                let user = t.replay != Some(true);
-                if user && t.routine_only != Some(true) && !t.text.trim().is_empty() {
-                    let live = self.lock().live.clone();
-                    if let Some(live) = live {
-                        live.typed();
-                    }
-                }
-                self.start(&t.text, user)?;
+                self.start(&t.text, t.replay != Some(true))?;
             }
             ClientEvent::ClientState(_) => {
                 let mut st = self.lock();
@@ -1513,7 +1506,7 @@ impl Session {
 
     /// Stop the running task (Esc twice, a stop, a nack): cancel its job
     /// and the Live tools, mark it stopped, and say Paused. Live stays on, and
-    /// its model may act again once the user says or types something new.
+    /// its model may act again once the user says something new.
     pub fn stop(&self, notify: bool) {
         self.stop_all(notify, |live| live.stop_calls());
     }
@@ -2154,6 +2147,32 @@ mod tests {
         s.create(create).unwrap();
         assert_eq!(s.lock().owner, owner);
         (s, rx)
+    }
+
+    /// A stop between the first look and the start of an instant command.
+    #[test]
+    fn an_instant_command_looks_again_before_it_starts() {
+        let (s, _rx) = session("fake:x", None, false);
+        let intent = s.instant_for("scroll down").unwrap();
+        s.lock().stopping = true;
+        assert!(s.start_instant("scroll down", intent, true, None).is_err());
+        let st = s.lock();
+        assert!(st.tasks.list().is_empty() && st.job.is_none());
+    }
+
+    #[test]
+    fn a_stop_drops_what_was_said_while_live_connects() {
+        let (s, _rx) = session("fake:x", None, false);
+        s.lock().live_starting = Some(Arc::new(crate::live_backends::FakeBackend::new("t", None, 300)));
+        let mut pcm = vec![2u8];
+        pcm.extend([0; 12]);
+        pcm.extend([1; 960]);
+        s.receive_binary(&pcm).unwrap();
+        assert_eq!(s.lock().live_early.len(), 960);
+        s.stop(true);
+        assert!(s.lock().live_early.is_empty());
+        s.receive_binary(&pcm).unwrap();
+        assert_eq!(s.lock().live_early.len(), 960, "what comes after it is kept");
     }
 
     /// The live.state events sent so far.
