@@ -364,11 +364,11 @@ from memory, never run twice.
 
 Stop means stop. A stop that does not end Live (`computer.input.nack` with
 scope `user-input`, `skynet_stop` over MCP) cancels every running tool, and
-Live stays on. A call that was waiting then never runs, and neither does one
+Live stays on. A call that was waiting then does not run, and neither does one
 that comes later, until the user says something new. The model is
 told `stopped by the user` for each of them, so it does not wait, and
-OpenAI and Qwen are not asked for another reply (no `response.create`). New
-input is:
+OpenAI and Qwen are not asked for another reply (no `response.create`). The
+rare exceptions are under Limits below. New input is:
 
 - speech that starts after the stop, as the provider reports it
   (`speech_started` from OpenAI and Qwen, `voiceActivity` from Gemini). The
@@ -397,6 +397,11 @@ Limits:
   Live off and on.
 - In a room with constant noise, a Gemini call that comes before its words
   is refused. Say it again.
+- In rare cases a call from before the stop can still run: when it arrives
+  only after new speech or new words were noticed; when Gemini does not
+  report the start of speech and the call comes in a pause (300 ms by
+  default) before the new words; or when old words or an old start of speech
+  arrive late and count as new. The safety checks still apply to it.
 - Typing starts a normal task but does not wake Live.
 - Nothing here was tried with a real Live service or microphone.
 

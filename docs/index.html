@@ -38,7 +38,7 @@
         "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg",
         "https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-linux-x86_64.AppImage"
       ],
-      "softwareVersion": "0.3.0",
+      "softwareVersion": "0.3.1",
       "releaseNotes": "https://github.com/Muminur/SkyNet/releases/latest",
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "Windows 10 (x64), Windows 11 (x64), macOS 14 or later (Apple silicon, preview), Linux (x86_64, preview)",
@@ -61,7 +61,7 @@
         "Press Esc twice to stop everything",
         "No telemetry"
       ],
-      "dateModified": "2026-12-24"
+      "dateModified": "2026-12-25"
     },
     {
       "@type": "SoftwareSourceCode",
@@ -110,7 +110,7 @@
     <p class="lede">You talk. It clicks. Ask by voice or text, and SkyNet sees the screen and clicks, types and scrolls in your apps, with the AI model you choose.</p>
     <a class="btn" href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download for Windows</a>
     <p class="stars">Also as a preview: <a href="#macos">macOS</a> and <a href="#linux">Linux</a>, built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</p>
-    <p class="stars">Version 0.3.0, free and MIT licensed. <a href="https://github.com/Muminur/SkyNet">Source code on GitHub</a></p>
+    <p class="stars">Version 0.3.1, free and MIT licensed. <a href="https://github.com/Muminur/SkyNet">Source code on GitHub</a></p>
     <div class="hero-media">
       <img src="assets/skynet-popover.png" alt="The SkyNet popover: an ask field (Ask SkyNet, or hold Ctrl+Space to talk), the mode switch with Dry-run, Background, Guide and Drive, and a list of tasks with their state." width="500" height="700" loading="eager">
     </div>
@@ -119,9 +119,9 @@
   <section class="wrap">
     <h2 id="install">Install</h2>
     <h3>Windows 10 or 11 (x64)</h3>
-    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download SkyNet-Setup.exe</a> (version 0.3.0, about 24 MB) and run it. It installs for your Windows account only, with no administrator rights. The setup is not signed yet, so Windows SmartScreen may show &quot;Windows protected your PC&quot;: <a href="https://github.com/Muminur/SkyNet#-download-for-windows">check the file and install it step by step</a>. It cannot update itself yet: download and run the newer setup. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 has not been run with real apps or real providers yet (<a href="https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.3.0.md#what-was-and-was-not-checked">what was checked</a>).</p>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-Setup.exe">Download SkyNet-Setup.exe</a> (version 0.3.1, about 24 MB) and run it. It installs for your Windows account only, with no administrator rights. The setup is not signed yet, so Windows SmartScreen may show &quot;Windows protected your PC&quot;: <a href="https://github.com/Muminur/SkyNet#-download-for-windows">check the file and install it step by step</a>. It cannot update itself yet: download and run the newer setup. Its author has run version 0.2.0 on a real Windows 11 desktop with models from Anthropic, OpenAI, OpenRouter, Gemini and Groq, and tested many tasks that it finished. The new code in 0.3.0 and 0.3.1 has not been run with real apps or real providers yet (<a href="https://github.com/Muminur/SkyNet/blob/main/docs/release-notes/v0.3.1.md#what-was-and-was-not-checked">what was checked</a>).</p>
     <h3 id="macos">macOS 14 or later (preview)</h3>
-    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg">Download SkyNet-macOS.dmg</a> (Apple silicon only, about 145 MB). <b>Preview: built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</b> The app is unsigned and Apple has not checked it, so macOS blocks it the first time. <a href="https://github.com/Muminur/SkyNet#check-the-download">Check the file first</a>. Then try to open it once, then open System Settings &gt; Privacy &amp; Security, scroll down and click <b>Open Anyway</b> (<a href="https://github.com/Muminur/SkyNet#-download-for-macos-preview">step by step</a>). On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.</p>
+    <p><a href="https://github.com/Muminur/SkyNet/releases/latest/download/SkyNet-macOS.dmg">Download SkyNet-macOS.dmg</a> (Apple silicon only, about 150 MB). <b>Preview: built and checked on GitHub’s machines, not yet run on a real Mac or Linux desktop.</b> The app is unsigned and Apple has not checked it, so macOS blocks it the first time. <a href="https://github.com/Muminur/SkyNet#check-the-download">Check the file first</a>. Then try to open it once, then open System Settings &gt; Privacy &amp; Security, scroll down and click <b>Open Anyway</b> (<a href="https://github.com/Muminur/SkyNet#-download-for-macos-preview">step by step</a>). On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.</p>
     <p>Or let a script do it, in Terminal:</p>
 <pre><code>curl -fsSL https://muminur.github.io/SkyNet/install.sh | sh</code></pre>
     <p>The <a href="install.sh">script</a> downloads the same file, checks it against the release’s SHA256SUMS.txt, copies SkyNet to Applications, removes the download quarantine flag from the app so that macOS does not block it, and opens it. It never uses sudo.</p>

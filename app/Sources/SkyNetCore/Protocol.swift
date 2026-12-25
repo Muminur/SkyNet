@@ -683,7 +683,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum SkyNet {
-    public static let version = "0.3.0"
+    public static let version = "0.3.1"
     public static let clientName = "SkyNet.app/0.2"
     /// Value put in kCGEventSourceUserData on every event SkyNet posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

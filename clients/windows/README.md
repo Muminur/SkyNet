@@ -246,8 +246,8 @@ has the dates, builds and results; in short:
   tasks that it finished (2026-12-22). Which features that used
   was not recorded; the task checks above are from earlier builds, on
   Windows 10.
-- The code that is new in 0.3.0 has not been run on a real desktop with real
-  apps, a real microphone or real providers.
+- The code that is new in 0.3.0 and 0.3.1 has not been run on a real desktop
+  with real apps, a real microphone or real providers.
 
 Not confirmed on a real PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
