@@ -377,7 +377,11 @@ input is:
 - from a model that has never reported that speech starts: words it hears,
   once the microphone has picked up a voice after the stop, or once 10
   seconds have passed since the stop. A call that comes before those words
-  waits up to 3 seconds for them, and is refused if they do not come.
+  waits up to 3 seconds for them, but only if the microphone has been quiet
+  for the end-of-speech time (`SKYNET_LIVE_SILENCE_MS`, 300 ms by default),
+  and is refused if they do not come or the model's turn is cut off. A call
+  that comes while the user is still speaking belongs to something older and
+  is refused.
 
 The model's own `task stop` ("stop that and open the mail") cancels what
 runs in the same way, but its next call may run at once. It is also the one
@@ -391,6 +395,8 @@ Limits:
   seconds for your words before it lets a new call act. If Live keeps
   refusing after a stop, speak again about 10 seconds after it, or turn
   Live off and on.
+- In a room with constant noise, a Gemini call that comes before its words
+  is refused. Say it again.
 - Typing starts a normal task but does not wake Live.
 - Nothing here was tried with a real Live service or microphone.
 
