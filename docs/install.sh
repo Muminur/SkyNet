@@ -46,10 +46,24 @@ fail() {
   exit 1
 }
 
+# hdiutil, quiet when it works. When it fails: the command, its exit status and
+# what it said. (Its -quiet hides the reason of a failure too.)
+run_hdiutil() {
+  hdiutil_status=0
+  hdiutil "$@" >"$TMP/hdiutil.log" 2>&1 || hdiutil_status=$?
+  [ "$hdiutil_status" -ne 0 ] || return 0
+  printf 'hdiutil %s failed, exit status %s. The command: hdiutil %s\n' "$1" "$hdiutil_status" "$*" >&2
+  sed 's/^/    /' "$TMP/hdiutil.log" >&2
+  return "$hdiutil_status"
+}
+
+unmount() {
+  run_hdiutil detach "$MNT" || run_hdiutil detach -force "$MNT" || true
+  MNT=""
+}
+
 cleanup() {
-  if [ -n "$MNT" ]; then
-    hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
-  fi
+  if [ -n "$MNT" ]; then unmount; fi
   if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
@@ -123,8 +137,10 @@ install_macos() {
 
   MNT="$TMP/mnt"
   mkdir "$MNT"
-  hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$MNT" "$TMP/$DMG_NAME" \
-    || fail "could not open $DMG_NAME"
+  run_hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$TMP/$DMG_NAME" || {
+    unmount 2>/dev/null # there is nothing to unmount, as a rule
+    fail "could not open $DMG_NAME"
+  }
   [ -d "$MNT/SkyNet.app" ] || fail "SkyNet.app is not in $DMG_NAME"
 
   mkdir -p "$DEST" || fail "cannot create $DEST"
@@ -132,8 +148,7 @@ install_macos() {
   STAGE="$DEST/.SkyNet.app.installing"
   rm -rf "$STAGE"
   ditto "$MNT/SkyNet.app" "$STAGE" || fail "could not copy SkyNet.app to $DEST"
-  hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
-  MNT=""
+  unmount
 
   if [ -e "$DEST/SkyNet.app" ]; then
     rm -rf "$DEST/SkyNet.app" || fail "could not replace $DEST/SkyNet.app"

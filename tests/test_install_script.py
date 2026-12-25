@@ -67,6 +67,35 @@ def linux_system(tmp_path: Path, glibc: str = "glibc 2.39", libs: str = PIPEWIRE
     return tools
 
 
+def mac_system(tmp_path: Path, app: bool = True, **fails: str) -> Path:
+    """The Mac's tools, answered: `hdiutil VERB` fails with the words given for
+    that verb and, like the real one, prints nothing with -quiet. The image it
+    mounts has SkyNet.app in it, unless `app` is off."""
+    tools = linux_system(tmp_path)
+    for verb, words in fails.items():
+        (tools / f"{verb}.fails").write_text(words + "\n", encoding="utf-8", newline="\n")
+    hdiutil = """
+here="$(dirname "$0")"; verb="$1"; args="$*"
+echo "$args" >> "$here/calls"
+say() { case " $args " in *" -quiet "*) ;; *) cat ;; esac; }
+if [ -f "$here/$verb.fails" ]; then say < "$here/$verb.fails" >&2; exit 16; fi
+echo "chatter of $verb" | say
+[ "$verb" = attach ] || exit 0
+while [ "$1" != -mountpoint ]; do shift; done
+"""
+    texts = {
+        "hdiutil": hdiutil + ('mkdir "$2/SkyNet.app"; echo new > "$2/SkyNet.app/app"' if app else ":"),
+        "sw_vers": "echo 15.0",
+        "ditto": 'cp -R "$1" "$2"',
+        "xattr": ":",
+        "pgrep": "exit 1",
+    }
+    for name, text in texts.items():
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n", encoding="utf-8", newline="\n")
+        (tools / name).chmod(0o755)
+    return tools
+
+
 def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.CompletedProcess:
     tmpdir = tmp_path / "t"
     tmpdir.mkdir(exist_ok=True)
@@ -235,6 +264,64 @@ def test_bad_hash_keeps_the_existing_install(tmp_path, mac_release):
     r = run(tmp_path, mac_release, dest)
     assert r.returncode != 0 and "checksum mismatch" in r.stderr
     assert keep.exists() and sorted(p.name for p in dest.iterdir()) == ["SkyNet.app"]
+
+
+@pytest.fixture
+def fake_mac_release(tmp_path):
+    """For the stand-ins of mac_system(): the DMG only has to match its checksum."""
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / DMG).write_bytes(b"fake image\n")
+    write_sums(release, {DMG: sha256(release / DMG)})
+    return release
+
+
+def hdiutil_calls(tools: Path) -> list[str]:
+    return [call.split()[0] for call in (tools / "calls").read_text(encoding="utf-8").splitlines()]
+
+
+def test_macos_install_is_quiet_while_hdiutil_works(tmp_path, fake_mac_release):
+    tools = mac_system(tmp_path)
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (dest / "SkyNet.app" / "app").exists() and "Installed" in r.stdout
+    assert r.stderr == "" and "chatter" not in r.stdout and "hdiutil" not in r.stdout
+    assert hdiutil_calls(tools) == ["attach", "detach"] and not leftovers(tmp_path)
+
+
+def test_macos_install_says_why_the_image_did_not_open(tmp_path, fake_mac_release):
+    tools = mac_system(tmp_path, attach="hdiutil: attach failed - no mountable file systems", detach="no such volume")
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
+    assert r.returncode == 1
+    assert "attach failed - no mountable file systems" in r.stderr
+    assert "hdiutil attach" in r.stderr and "exit status 16" in r.stderr
+    assert r.stderr.splitlines()[-1] == f"error: could not open {DMG}"
+    assert hdiutil_calls(tools).count("attach") == 1, "it must not be tried again"
+    assert "detach" not in r.stderr, "nothing was mounted, so that is not worth a word"
+    assert not dest.exists() and not leftovers(tmp_path)
+
+
+def test_macos_install_says_why_the_image_stays_mounted(tmp_path, fake_mac_release):
+    """Said, but the app is installed all the same."""
+    tools = mac_system(tmp_path, detach="hdiutil: couldn't unmount - Resource busy")
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (dest / "SkyNet.app" / "app").exists() and "Installed" in r.stdout
+    assert r.stderr.count("couldn't unmount - Resource busy") == 2 and "exit status 16" in r.stderr
+    assert "hdiutil detach -force" in r.stderr
+    assert hdiutil_calls(tools) == ["attach", "detach", "detach"] and not leftovers(tmp_path)
+
+
+def test_macos_install_says_why_a_wrong_image_stays_mounted(tmp_path, fake_mac_release):
+    mac_system(tmp_path, app=False, detach="hdiutil: couldn't unmount - Resource busy")
+    dest = tmp_path / "Apps"
+    r = run(tmp_path, fake_mac_release, dest, SKYNET_OS="Darwin")
+    assert r.returncode == 1 and f"SkyNet.app is not in {DMG}" in r.stderr
+    assert "couldn't unmount - Resource busy" in r.stderr
+    assert not dest.exists() and not leftovers(tmp_path)
 
 
 def test_missing_release_fails(tmp_path):

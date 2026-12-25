@@ -18,6 +18,7 @@ APPS="$W/Applications"
 APP="$APPS/SkyNet.app"
 PROFILE="$W/profile"
 ID="io.github.muminur.skynet.app.e2e-stub"
+. "$ROOT/scripts/hdiutil.sh"
 
 [ -x "$PY" ] || { echo "missing $PY: run make venv" >&2; exit 2; }
 if [ ! -x "$SKYNET_CLIENT" ]; then swift build --package-path "$ROOT/app" --product skynet-client >/dev/null; fi
@@ -30,7 +31,8 @@ our_images() {
 }
 cleanup() {
   [ -n "${SERVER:-}" ] && kill "$SERVER" 2>/dev/null || true
-  for d in $(our_images); do /usr/bin/hdiutil detach "$d" -force -quiet 2>/dev/null || true; done
+  # The last one: no temporary file ($hdiutil_log is empty), so the first was not run.
+  for d in $(our_images); do run_hdiutil detach "$d" -force || [ -n "$hdiutil_log" ] || /usr/bin/hdiutil detach "$d" -force || true; done
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -56,7 +58,7 @@ make_app() {  # make_app DIR VERSION
 # ------------------------------------------------------------------ fixtures
 make_app "$APP" 0.2.0
 make_app "$W/v3/SkyNet.app" 0.3.0
-/usr/bin/hdiutil create -quiet -volname SkyNet -srcfolder "$W/v3" -format UDZO -ov "$W/SkyNet-macOS.dmg"
+run_hdiutil create -volname SkyNet -srcfolder "$W/v3" -format UDZO -ov "$W/SkyNet-macOS.dmg"
 "$PY" -I "$FAKE" keygen --private "$W/key.b64" --public "$W/keys.json"
 "$PY" -I "$FAKE" release --dir "$W/feed" --version 0.3.0 --asset "macos-arm64=$W/SkyNet-macOS.dmg" --key "$W/key.b64" >/dev/null
 REL="$W/feed/v0.3.0"

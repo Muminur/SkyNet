@@ -1,4 +1,4 @@
-"""scripts/build_dmg.sh and scripts/check_dmg.sh say why hdiutil failed.
+"""build_dmg.sh and check_dmg.sh (scripts/) and app/scripts/e2e_update.sh say why hdiutil failed.
 
 Runs the real scripts in a throwaway tree, with stand-ins for the Mac's tools
 first on PATH. The stand-in hdiutil fails as each test tells it to and, like the
@@ -14,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 BUSY = "hdiutil: create failed - Resource busy"
+E2E = "app/scripts/e2e_update.sh"
 
 
 def find_sh() -> str | None:
@@ -35,7 +36,7 @@ START = """
 cd "$1"
 PATH="$(pwd)/tools:$PATH"; LOG="$(pwd)/log"; TMPDIR="$(pwd)/$3"
 export PATH LOG TMPDIR
-exec sh "scripts/$2"
+exec sh "$2"
 """
 
 TOOLS = {
@@ -58,6 +59,9 @@ if [ -f "$LOG/$verb.$n" ]; then
   exit "$(head -n 1 "$LOG/$verb.$n")"
 fi
 echo "chatter of $verb" | say
+if [ "$verb" = info ] && [ -f "$LOG/attached" ]; then
+  printf 'image-path      : %s/.scratch/e2e-update/x.dmg\\n/dev/disk9\\tGUID_partition_scheme\\n' "$(pwd)"
+fi
 [ ! -f "$LOG/temp-vanishes" ] || rm -rf "$TMPDIR"
 """,
     "sleep": 'echo "$1" >> "$LOG/sleeps"',
@@ -69,6 +73,8 @@ echo "chatter of $verb" | say
     "strip": ":",
     "shasum": 'echo "0000  $3"',
     "swift": ":",
+    "plutil": ":",
+    "codesign": ":",
 }
 
 
@@ -99,6 +105,8 @@ class Tree:
 
     def run(self, script: str, temp: str = "temp") -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SKYNET_")}
+        env["PYTHON"] = "tools/python3.13"  # for e2e_update.sh
+        script = script if "/" in script else f"scripts/{script}"
         command = [SH, "-c", START, "sh", str(self.root), script, temp]
         return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
 
@@ -228,3 +236,48 @@ def test_the_check_unmounts_without_a_temporary_file(tree):
     assert done.returncode == 1 and "FAIL: no bundled brain" in done.stderr
     assert "hdiutil detach was not run: no temporary file in " in done.stderr
     assert [" -force " in c for c in tree.calls("detach")] == [True]
+
+
+@pytest.fixture
+def e2e(tree) -> Tree:
+    """The updater's end-to-end script, with the stand-ins in place of /usr/bin.
+    Its fake GitHub never starts here, so a run ends there at the latest."""
+    text = (ROOT / E2E).read_text(encoding="utf-8")
+    tree.write(E2E, text.replace("/usr/bin/", ""))
+    return tree
+
+
+def test_the_update_check_says_why_it_could_not_create_its_image(e2e):
+    e2e.fail("create", 1, 28, "hdiutil: create failed - No space left on device")
+    done = e2e.run(E2E)
+    assert done.returncode == 28
+    assert len(e2e.calls("create")) == 1 and e2e.lines("sleeps") == [], "it must not be tried again"
+    assert "No space left on device" in done.stderr
+    assert "hdiutil create" in done.stderr and "exit status 28" in done.stderr
+
+
+def test_the_update_check_is_quiet_while_hdiutil_works(e2e):
+    e2e.write("log/attached", "")
+    done = e2e.run(E2E)
+    assert done.returncode == 1 and "fake GitHub did not start" in done.stderr
+    assert len(e2e.calls("detach")) == 1
+    assert "chatter" not in done.stdout + done.stderr and "hdiutil" not in done.stdout + done.stderr
+    assert list(e2e.temp.iterdir()) == []
+
+
+def test_the_update_check_says_why_it_could_not_unmount(e2e):
+    e2e.write("log/attached", "")
+    e2e.fail("detach", 1, 16, "hdiutil: couldn't eject - Resource busy")
+    done = e2e.run(E2E)
+    assert done.returncode == 1 and "fake GitHub did not start" in done.stderr
+    assert len(e2e.calls("detach")) == 1
+    assert "couldn't eject" in done.stderr and "exit status 16" in done.stderr
+
+
+def test_the_update_check_unmounts_without_a_temporary_file(e2e):
+    e2e.write("log/attached", "")
+    e2e.write("log/temp-vanishes", "")
+    done = e2e.run(E2E)
+    assert done.returncode == 1
+    assert "hdiutil detach was not run: no temporary file in " in done.stderr
+    assert e2e.calls("detach") == ["detach /dev/disk9 -force"]
