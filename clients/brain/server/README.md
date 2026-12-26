@@ -370,6 +370,9 @@ answer waits up to one second for a frame taken after the action, and that
 frame goes out first, so the model sees what it did. OpenAI and Qwen run one
 response at a time: every answer goes out at once, and the next response is
 asked for once, when the running one is done and all its calls are answered.
+A request that is refused because another response runs is made again after that
+one. One that fails otherwise, or has not begun after 10 seconds, is made again
+up to three times.
 
 Stop means stop. A stop that does not end Live (`computer.input.nack` with
 scope `user-input`, `skynet_stop` over MCP) cancels every running tool, and
@@ -378,7 +381,7 @@ that comes later, until the user says something new. The model is
 told `stopped by the user` for each of them, so it does not wait, and
 OpenAI and Qwen are not asked for another reply (no `response.create`).
 A response of theirs that runs or was asked for before the stop is cancelled
-(`response.cancel`), and its calls never run. A model that still calls 20 tools
+(`response.cancel`), and its calls do not run. A model that still calls 20 tools
 in a row is turned off, and `live.state` says why. The
 rare exceptions are under Limits below. New input is:
 
@@ -421,6 +424,13 @@ Limits:
   report the start of speech and the call comes in a pause (300 ms by
   default) before the new words; or when old words or an old start of speech
   arrive late and count as new. The safety checks still apply to it.
+- The same can happen in one case with OpenAI and Qwen: the server had noticed
+  that you were speaking just before the stop, and its message about that came
+  just after. The answer to that speech then counts as new.
+- What you type right after a stop may not be acted on by Gemini when it takes
+  the stopped call and your text together: until a turn of the model has ended
+  or 10 seconds have passed, its calls may still be about what you stopped.
+  Type it again.
 - "Stop" and another action in one Gemini message, while calls are refused:
   the stop runs and the action does not. Say it again.
 - Nothing here was tried with a real Live service or microphone.

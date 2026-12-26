@@ -257,8 +257,11 @@ struct Halt {
     calling: bool,
     /// That turn is from before the stop: what it calls is no new request.
     old_turn: bool,
-    /// When the user last said something the model has not answered yet.
-    said_t: Option<f64>,
+    /// It was cut off, and the end of it may still come.
+    cut: bool,
+    /// When the model last got something it owes a turn for: words of the
+    /// user, or the answer to a call (also "stopped").
+    owed_t: Option<f64>,
     typed: Typed,
     /// Calls refused since the stop.
     refused: u32,
@@ -317,8 +320,12 @@ impl Halt {
     /// The model speaks or calls a tool. (Not its transcript: Gemini sends that
     /// on its own, in no promised order.)
     fn output(&mut self, call: bool, now: f64) {
+        if !self.mid_turn && matches!(self.typed, Typed::Sent(_)) && self.replies(now) {
+            self.typed = Typed::Reply;
+        }
         self.mid_turn = true;
         self.calling = call;
+        self.cut = false;
         // Nobody has asked for anything since the stop: it is an older turn.
         if self.waiting && !self.heard && !self.replies(now) {
             self.old_turn = true;
@@ -327,15 +334,19 @@ impl Halt {
 
     /// The model's turn is over, or was cut off.
     fn turn_end(&mut self, cut_off: bool) {
+        // Right after a call: the model goes on with its answer.
+        let goes_on = self.mid_turn && self.calling && !cut_off;
         match self.typed {
             Typed::Sent(_) => self.typed = Typed::Reply,
-            // After a call the reply goes on with its result.
-            Typed::Reply if self.mid_turn && (cut_off || !self.calling) => self.typed = Typed::No,
+            Typed::Reply if !goes_on && (cut_off || !self.cut) => self.typed = Typed::No,
             _ => {}
+        }
+        if !goes_on {
+            self.owed_t = None;
         }
         self.mid_turn = false;
         self.old_turn = false;
-        self.said_t = None;
+        self.cut = cut_off;
     }
 
     /// The events from here on came after stop `n`.
@@ -347,8 +358,8 @@ impl Halt {
     /// The events from here on came after the words typed after stop `n`.
     fn typed(&mut self, n: u64, now: f64) {
         if n == self.stops {
-            let older = self.mid_turn || self.said_t.is_some_and(|t| now - t < QUIET_S);
-            self.typed = if older { Typed::Sent(now) } else { Typed::Reply };
+            let owed = self.owed_t.is_some_and(|t| now - t < QUIET_S) && !self.replies(now);
+            self.typed = if self.mid_turn || owed { Typed::Sent(now) } else { Typed::Reply };
         }
     }
 
@@ -927,7 +938,10 @@ impl LiveAgent {
             let mut inner = self.inner();
             let shut = inner.halt.shut(now);
             match ev {
-                LiveEvent::TranscriptOut(_) => shut,
+                LiveEvent::TranscriptOut(_) => {
+                    inner.halt.cut = false;
+                    shut
+                }
                 LiveEvent::AudioOut(_) => {
                     inner.halt.output(false, now);
                     shut
@@ -978,7 +992,7 @@ impl LiveAgent {
                 let (user, calls) = {
                     let mut inner = self.inner();
                     if !inner.halt.waiting {
-                        inner.halt.said_t = Some(now);
+                        inner.halt.owed_t = Some(now);
                     }
                     inner.halt.words(now);
                     let calls = if inner.halt.shut(now) { vec![] } else { std::mem::take(&mut inner.parked) };
@@ -1018,7 +1032,7 @@ impl LiveAgent {
                     note(&mut inner.metrics.speech_events, (now, active));
                     note(&mut inner.trace, json!({"t": t, "vad": if active { "start" } else { "end" }}));
                     if active {
-                        inner.halt.said_t = Some(now);
+                        inner.halt.owed_t = Some(now);
                         inner.halt.speech();
                         inner.user_text.clear();
                         // This model does tell: what it called before this
@@ -1218,6 +1232,7 @@ impl LiveAgent {
     }
 
     fn send(&self, call_id: &str, name: &str, result: &Value, dropped: bool) {
+        self.inner().halt.owed_t = Some(self.s.now());
         let sent = match dropped {
             true => self.backend.drop_tool_call(call_id, name, result),
             false => self.backend.send_tool_result(call_id, name, result),
@@ -2457,6 +2472,89 @@ mod tests {
         assert!(st.a.typed("scroll right", 1));
         assert_eq!(*lock(&st.m.typed), NONE);
         st.nothing_left();
+    }
+
+    /// Gemini's answer to "stopped by the user" may be a turn of its own.
+    #[test]
+    fn typed_words_wait_for_the_reaction_to_a_stopped_call() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        st.call("c1", "act", json!({"lines": ["press enter"]}));
+        st.say(LiveEvent::TurnComplete);
+        st.hand_over();
+        while message(st.rx.recv_timeout(LONG).unwrap()).is_none_or(|m| m["type"] != "computer.commands") {}
+        st.a.s.stop(true);
+        type_text(&st, "scroll down");
+        st.call_say("reaction");
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("reply");
+        st.step();
+        assert_eq!(st.ran(), ["reply"]);
+        lock(&st.m.answers).retain(|(id, _)| id != "reply");
+        assert_eq!(st.cancelled(), ["c1", "reaction"]);
+        // The words go on with a reply that is allowed already.
+        st.say(LiveEvent::TurnComplete);
+        st.step();
+        type_text(&st, "and up");
+        st.call_say("reply2");
+        st.step();
+        assert_eq!(st.ran(), ["reply2"]);
+        // A call refused at once: the end of its own turn comes after the answer.
+        st.a.s.stop(true);
+        st.call_say("late");
+        st.say(LiveEvent::TurnComplete);
+        st.step();
+        type_text(&st, "scroll left");
+        st.call_say("reaction2");
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("reply3");
+        st.step();
+        assert_eq!(st.ran(), ["reply3"]);
+        // Long after it no reaction is to come.
+        st.a.s.stop(true);
+        st.call_say("late2");
+        st.say(LiveEvent::TurnComplete);
+        st.step();
+        st.a.s.clock.set(111.0);
+        type_text(&st, "scroll right");
+        st.call_say("reply4");
+        st.step();
+        assert_eq!(st.ran(), ["reply4"]);
+    }
+
+    /// Nothing at all, its words alone, and nothing after a call's own end.
+    #[test]
+    fn the_reply_to_typed_words_ends_whatever_was_in_it() {
+        let text = || LiveEvent::TranscriptOut("Done".into());
+        for i in 0..4 {
+            let st = Stage::new();
+            st.a.s.stop(true);
+            type_text(&st, "scroll down");
+            if i >= 2 {
+                st.call_say("reply");
+                st.say(LiveEvent::TurnComplete);
+            }
+            if i % 2 == 1 {
+                st.say(text());
+            }
+            st.say(LiveEvent::TurnComplete);
+            st.step();
+            assert_eq!(st.ran().len(), i / 2);
+            st.call_say("more");
+            st.step();
+            assert_eq!(st.ran(), NONE, "{i}");
+        }
+        // The end of the turn the words cut off is not the end of the reply.
+        let st = Stage::new();
+        st.say(LiveEvent::AudioOut(vec![1]));
+        st.step();
+        st.a.s.stop(true);
+        type_text(&st, "scroll down");
+        st.say(LiveEvent::Interrupted);
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("reply");
+        st.step();
+        assert_eq!(st.ran(), ["reply"]);
     }
 
     #[test]

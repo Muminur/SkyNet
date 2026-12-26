@@ -50,6 +50,8 @@ ASK_WAIT_S = 10.0  # an asked-for response that has not started after this never
 # The server answers speech by itself (server VAD). It has not, this long after
 # the speech ended: SkyNet may ask again.
 VAD_WAIT_S = 3.0
+# A request that failed is made again this often, after 1, 2 and 4 seconds.
+MAX_RETRIES = 3
 
 
 @dataclass
@@ -57,6 +59,16 @@ class _Reply:
     id: str
     batch: int
     old: bool
+
+
+@dataclass
+class _Ask:
+    """A request for a response, with what it is for."""
+
+    tag: str
+    stops: int
+    t: float
+    wants: dict[str, float]
 
 
 class Turns:
@@ -68,7 +80,8 @@ class Turns:
     and all its calls are answered. The server's own id of each response also
     tells what a user stop is about."""
 
-    def __init__(self) -> None:
+    def __init__(self, tagless: bool = False) -> None:
+        self.tagless = tagless  # this server may leave the metadata out (Qwen)
         self.stops = 0
         self.silent = False  # the user has not spoken since the newest stop
         self.replies: list[_Reply] = []  # the newest ones, oldest first
@@ -81,8 +94,11 @@ class Turns:
         # What the model has not reacted to yet (a response whose calls were
         # answered, a text), and since when.
         self.wants: dict[str, float] = {}
-        self.ask: tuple[str, int, float] | None = None  # the request not yet begun: tag, stops, when
+        self.ask: _Ask | None = None  # the request not yet begun
         self.asks = 0
+        self.doing: dict[str, float] = {}  # what the running response is to answer
+        self.tries = 0  # requests that failed in a row, and when the next may go out
+        self.hold_t = 0.0
 
     def created(self, resp: dict[str, Any], now: float) -> str | None:
         """A response starts. Returns its id when it belongs to something from
@@ -93,10 +109,13 @@ class Turns:
         stops = None
         if isinstance(tag, str) and tag.split("-")[0].isdigit():
             stops = int(tag.split("-")[0])
-        elif self.ask and "metadata" not in resp and now - self.ask[2] < ASK_WAIT_S:
-            stops = self.ask[1]  # a server that gives no metadata back at all
+        elif self.tagless and self.ask and "metadata" not in resp and now - self.ask.t < ASK_WAIT_S:
+            stops = self.ask.stops
         old = self.silent if stops is None else stops != self.stops
+        self.doing = {}
         if stops is not None:
+            if self.ask and not old:
+                self.doing = self.ask.wants
             self.ask = None
         else:
             if not old and (self.speaking or self.spoke_t is not None):
@@ -104,6 +123,8 @@ class Turns:
                 seen = now if self.spoke_t is None else self.spoke_t
                 open_ = set(self.calls.values())
                 self.wants = {k: t for k, t in self.wants.items() if t > seen or k in open_}
+                if self.ask:
+                    self.ask.wants = {k: t for k, t in self.ask.wants.items() if t > seen}
             self.speaking, self.spoke_t = False, None
         self.batch += 1
         self.loose = None
@@ -118,6 +139,8 @@ class Turns:
             if r.id == rid:
                 if not r.old:
                     self.calls[call_id] = rid
+                    if rid == self.active:
+                        self.doing = {}  # its answer asks for the next one
                 return r.batch, "old" if r.old else "new"
         self.speaking, self.spoke_t = False, None  # the server answers
         if self.loose is None:
@@ -126,10 +149,25 @@ class Turns:
         self.calls[call_id] = f"?{self.loose}"
         return self.loose, ""
 
-    def done(self, rid: str) -> None:
+    def done(self, rid: str, failed: bool = False, now: float = 0.0) -> None:
         if self.active is not None and (self.active == rid or not self.active or not rid):
             self.active = None
+            doing, self.doing = self.doing, {}
+            if failed and doing:
+                self._again(doing, now)
+            elif not failed:
+                self.tries = 0
         self.loose = None
+
+    def _again(self, wants: dict[str, float], now: float | None) -> None:
+        """The request for these failed: they are asked for once more, after a
+        while (`now` None: at once), unless that failed too often."""
+        self.tries += 1
+        if self.tries > MAX_RETRIES:
+            self.tries = 0
+            return
+        self.hold_t = 0.0 if now is None else now + 2.0 ** (self.tries - 1)
+        self.wants = {**wants, **self.wants}
 
     def speech(self, active: bool, now: float) -> None:
         if active:
@@ -151,6 +189,7 @@ class Turns:
         self.stops, self.silent, self.loose = n, True, None
         self.calls.clear()
         self.wants.clear()
+        self.doing, self.tries, self.hold_t = {}, 0, 0.0
         for r in self.replies:
             r.old = True
         return self.active
@@ -162,33 +201,40 @@ class Turns:
             return True  # it ended just before its cancel came
         if code == "conversation_already_has_active_response" or "already has an active response" in words:
             # The server had just started one by itself: ask after that one.
-            if self.ask and self.ask[1] == self.stops:
-                self.wants["again"] = now
+            if self.ask and self.ask.stops == self.stops:
+                self.wants = {**self.ask.wants, **self.wants}
             self.ask = None
             self.active = self.active or ""
             return True
-        if self.ask and err.get("event_id") == self.ask[0]:
-            self.ask = None
+        if self.ask and err.get("event_id") == self.ask.tag:
+            ask, self.ask = self.ask, None
+            if ask.stops == self.stops:
+                self._again(ask.wants, now)
         return False
 
     def due(self, now: float) -> str | None:
         """The tag of a request for a response, when one is due."""
         if (
             self.active is not None
-            or (self.ask and now - self.ask[2] < ASK_WAIT_S)
+            or (self.ask and now - self.ask.t < ASK_WAIT_S)
+            or now < self.hold_t
             or self.speaking
             or (self.spoke_t is not None and now - self.spoke_t < VAD_WAIT_S)
         ):
             return None
+        if self.ask:  # it never began
+            ask, self.ask = self.ask, None
+            if ask.stops == self.stops:
+                self._again(ask.wants, None)
         open_ = set(self.calls.values())
-        ready = self.wants.keys() - open_
+        ready = {k: t for k, t in self.wants.items() if k not in open_}
         if not ready:
             return None
         self.wants = {k: t for k, t in self.wants.items() if k in open_}
         self.spoke_t = None
         self.asks += 1
         tag = f"{self.stops}-{self.asks}"
-        self.ask = (tag, self.stops, now)
+        self.ask = _Ask(tag, self.stops, now, ready)
         return tag
 
 
@@ -199,6 +245,7 @@ class OpenAIRealtimeBackend:
     keep_images = 2
     vendor = "openai"
     takes_text = True
+    response_ids = True
     function_call_event = "response.output_item.done"
 
     def __init__(
@@ -229,7 +276,7 @@ class OpenAIRealtimeBackend:
         self.frames_sent = 0
         self.reconnects = 0
         self._last_audio = 0
-        self.turns = Turns()
+        self.turns = Turns(tagless=self.vendor == "qwen")
         self._cancels: set[asyncio.Task] = set()
 
     def url(self) -> str:
@@ -270,7 +317,7 @@ class OpenAIRealtimeBackend:
             proxy=ws_proxy(url),
         )
         self._ws = await self._cm.__aenter__()
-        self.turns = Turns()
+        self.turns = Turns(tagless=self.vendor == "qwen")
         await self._send(self.session_update(system, tools))
         self._images.clear()
         self._crops_since_full = 0
@@ -420,7 +467,7 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("tool_call", call_id=cid, name=ev.get("name", ""), args=args, batch=batch, asked=asked)
             elif kind == "response.done":
                 resp = ev.get("response") or {}
-                self.turns.done(str(resp.get("id") or ""))
+                self.turns.done(str(resp.get("id") or ""), resp.get("status") == "failed", now)
                 if resp.get("status") == "cancelled":
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):

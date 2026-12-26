@@ -348,7 +348,10 @@ class LiveAgent:
         self.mid_turn = False  # the model has begun a turn that has not ended
         self.calling = False  # and its newest word in it was a call
         self.old_turn = False  # that turn is from before the stop
-        self.said_t: float | None = None  # when the user last said something not answered yet
+        self.cut = False  # it was cut off, and the end of it may still come
+        # When the model last got something it owes a turn for: words of the
+        # user, or the answer to a call (also "stopped").
+        self.owed_t: float | None = None
         # Words the user typed after a stop, for a model without response ids:
         # they let through the calls of its reply to them, and no others. None,
         # when they were sent while an older turn is still to end, or "reply".
@@ -613,20 +616,29 @@ class LiveAgent:
             self.passed, self.old_turn = self.stops, self.mid_turn
         # (Not transcript_out: Gemini sends it on its own, in no promised order.)
         if ev.kind in ("audio_out", "tool_call"):
-            self.mid_turn, self.calling = True, ev.kind == "tool_call"
+            if isinstance(self.typing, float) and not self.mid_turn and self._replies():
+                self.typing = "reply"
+            self.mid_turn, self.calling, self.cut = True, ev.kind == "tool_call", False
             if self.waiting and not self.heard and not self._replies():
                 # Nobody has asked for anything since the stop: it is an older turn.
                 self.old_turn = True
+        elif ev.kind == "transcript_out":
+            self.cut = False
         elif ev.kind in ("turn_complete", "interrupted"):
+            cut_off = ev.kind == "interrupted"
+            # Right after a call: the model goes on with its answer.
+            goes_on = self.mid_turn and self.calling and not cut_off
             if isinstance(self.typing, float):
                 self.typing = "reply"
-            elif self.typing and self.mid_turn and (ev.kind == "interrupted" or not self.calling):
-                self.typing = None  # (after a call the reply goes on with its result)
-            self.mid_turn = self.old_turn = False
-            self.said_t = None
+            elif not goes_on and (cut_off or not self.cut):
+                self.typing = None
+            if not goes_on:
+                self.owed_t = None
+            self.mid_turn, self.old_turn, self.cut = False, False, cut_off
         if ev.kind == "typed":
             if not old:
-                older = self.mid_turn or (self.said_t is not None and now - self.said_t < QUIET_S)
+                owed = self.owed_t is not None and now - self.owed_t < QUIET_S and not self._replies()
+                older = self.mid_turn or owed
                 self.typing = float(now) if older else "reply"
         elif ev.kind == "tool_call":
             await self._call(ev, self.stops if arrived is None else arrived)
@@ -645,7 +657,7 @@ class LiveAgent:
                 self._parked = [(t, call) for t, call in self._parked if call.call_id != cid_str]
         elif ev.kind == "transcript_in":
             if not self.waiting:
-                self.said_t = now
+                self.owed_t = now
             if not old and self._words_count():
                 self.waiting = False
             if not old and self._parked and not self._shut():
@@ -666,7 +678,7 @@ class LiveAgent:
             _keep(self.metrics.speech_events, (now, ev.active))
             _keep(self.trace, {"t": round(now, 3), "vad": "start" if ev.active else "end"})
             if ev.active:
-                self.tells_speech, self.said_t = True, now
+                self.tells_speech, self.owed_t = True, now
                 if not old:
                     self.waiting = self.old_turn = False
                 self.user_text = ""
@@ -726,7 +738,8 @@ class LiveAgent:
         except Exception as exc:
             _keep(self.metrics.errors, f"typed: {exc}"[:200])
             return stops != self.stops
-        self.inbox.put_nowait((stops, LiveEvent("typed")))
+        if not getattr(self.backend, "response_ids", False):  # else they tell which calls are the reply's
+            self.inbox.put_nowait((stops, LiveEvent("typed")))
         _keep(self.trace, {"t": round(self.s.clock.now(), 3), "typed": text[-200:]})
         await self.s.emit("live.transcript", role="user", text=text[-400:], final=True)
         return True
@@ -916,6 +929,7 @@ class LiveAgent:
         self._quiet &= self._answered.keys()
 
     async def _send(self, ev: LiveEvent, result: dict, dropped: bool) -> None:
+        self.owed_t = self.s.clock.now()
         try:
             if dropped:
                 await self.backend.send_tool_result(ev.call_id, ev.name, result, reply=False)

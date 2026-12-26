@@ -1267,11 +1267,25 @@ const ASK_WAIT: Duration = Duration::from_secs(10);
 /// The server answers speech by itself (server VAD). It has not, this long
 /// after the speech ended: SkyNet may ask again.
 const VAD_WAIT: Duration = Duration::from_secs(3);
+/// A request that failed is made again this often, after 1, 2 and 4 seconds.
+const MAX_RETRIES: u32 = 3;
 
 struct Reply {
     id: String,
     batch: u64,
     old: bool,
+}
+
+/// What the model has not reacted to yet: a response whose calls were
+/// answered, or a text; and since when.
+type Wants = HashMap<String, Instant>;
+
+/// A request for a response, with what it is for.
+struct Ask {
+    tag: String,
+    stops: u64,
+    at: Instant,
+    wants: Wants,
 }
 
 /// The responses of a Realtime session. Only one may run at a time: a
@@ -1281,6 +1295,8 @@ struct Reply {
 /// The server's own id of each response also tells what a user stop is about.
 #[derive(Default)]
 struct Turns {
+    /// This server may leave the metadata out (Qwen).
+    tagless: bool,
     /// The newest stop, and whether the user has not spoken since.
     stops: u64,
     silent: bool,
@@ -1295,12 +1311,15 @@ struct Turns {
     speech: Option<Option<Instant>>,
     /// Unanswered calls, and the response each is of.
     calls: HashMap<String, String>,
-    /// What the model has not reacted to yet: a response whose calls were
-    /// answered, or a text; and since when.
-    wants: HashMap<String, Instant>,
-    /// The request sent and not yet begun: its tag, the stops then, when.
-    ask: Option<(String, u64, Instant)>,
+    wants: Wants,
+    /// The request sent and not yet begun.
+    ask: Option<Ask>,
     asks: u64,
+    /// What the running response is to answer.
+    doing: Wants,
+    /// Requests that failed in a row, and when the next may go out.
+    tries: u32,
+    hold: Option<Instant>,
 }
 
 impl Turns {
@@ -1311,19 +1330,26 @@ impl Turns {
         let tag = resp.get("metadata").and_then(|m| m.get(TAG)).and_then(Value::as_str);
         let ours = match (tag, &self.ask) {
             (Some(tag), _) => tag.split('-').next().and_then(|n| n.parse().ok()),
-            // A server that gives no metadata back at all: it is the one asked for.
-            (None, Some((_, stops, at))) if !resp.contains_key("metadata") && now.saturating_duration_since(*at) < ASK_WAIT => Some(*stops),
+            (None, Some(a)) if self.tagless && !resp.contains_key("metadata") && now.saturating_duration_since(a.at) < ASK_WAIT => {
+                Some(a.stops)
+            }
             _ => None,
         };
         let old = ours.map_or(self.silent, |stops| stops != self.stops);
+        self.doing.clear();
         if ours.is_some() {
-            self.ask = None;
+            if let Some(a) = self.ask.take().filter(|_| !old) {
+                self.doing = a.wants;
+            }
         } else {
             if !old && let Some(ended) = self.speech {
                 // The answer to that speech has seen what was sent before it ended.
                 let seen = ended.unwrap_or(now);
                 let calls = &self.calls;
                 self.wants.retain(|k, at| *at > seen || calls.values().any(|r| r == k));
+                if let Some(a) = &mut self.ask {
+                    a.wants.retain(|_, at| *at > seen);
+                }
             }
             self.speech = None;
         }
@@ -1343,6 +1369,9 @@ impl Turns {
         if let Some(r) = self.replies.iter().rev().find(|r| r.id == id) {
             let (batch, old) = (r.batch, r.old);
             if !old {
+                if self.active.as_ref() == Some(&id) {
+                    self.doing.clear(); // its answer asks for the next one
+                }
                 self.calls.insert(call_id.into(), id);
             }
             return (batch, if old { Asked::Old } else { Asked::New });
@@ -1356,11 +1385,35 @@ impl Turns {
         (batch, Asked::Unknown)
     }
 
-    fn done(&mut self, id: &str) {
+    fn done(&mut self, id: &str, failed: bool, now: Instant) {
         if self.active.as_ref().is_some_and(|a| a == id || a.is_empty() || id.is_empty()) {
             self.active = None;
+            let doing = std::mem::take(&mut self.doing);
+            if failed && !doing.is_empty() {
+                self.again(doing, Some(now));
+            } else if !failed {
+                self.tries = 0;
+            }
         }
         self.loose = None;
+    }
+
+    fn want(&mut self, wants: Wants) {
+        for (k, at) in wants {
+            self.wants.entry(k).or_insert(at);
+        }
+    }
+
+    /// The request for these failed: they are asked for once more, after a
+    /// while (`now` None: at once), unless that failed too often.
+    fn again(&mut self, wants: Wants, now: Option<Instant>) {
+        self.tries += 1;
+        if self.tries > MAX_RETRIES {
+            self.tries = 0;
+            return;
+        }
+        self.hold = now.map(|t| t + Duration::from_secs(1 << (self.tries - 1)));
+        self.want(wants);
     }
 
     fn speech(&mut self, active: bool, now: Instant) {
@@ -1392,6 +1445,9 @@ impl Turns {
         self.loose = None;
         self.calls.clear();
         self.wants.clear();
+        self.doing.clear();
+        self.tries = 0;
+        self.hold = None;
         for r in &mut self.replies {
             r.old = true;
         }
@@ -1407,14 +1463,16 @@ impl Turns {
         }
         if code == "conversation_already_has_active_response" || words.contains("already has an active response") {
             // The server had just started one by itself: ask after that one.
-            if self.ask.take().is_some_and(|(_, stops, _)| stops == self.stops) {
-                self.wants.insert("again".into(), now);
+            if let Some(a) = self.ask.take().filter(|a| a.stops == self.stops) {
+                self.want(a.wants);
             }
             self.active.get_or_insert_default();
             return true;
         }
-        if self.ask.as_ref().is_some_and(|(tag, ..)| err.get("event_id").and_then(Value::as_str) == Some(tag)) {
-            self.ask = None;
+        if let Some(a) = self.ask.take_if(|a| err.get("event_id").and_then(Value::as_str) == Some(&a.tag))
+            && a.stops == self.stops
+        {
+            self.again(a.wants, Some(now));
         }
         false
     }
@@ -1423,21 +1481,26 @@ impl Turns {
     fn due(&mut self, now: Instant) -> Option<String> {
         let since = |t: Instant| now.saturating_duration_since(t);
         if self.active.is_some()
-            || self.ask.as_ref().is_some_and(|(_, _, at)| since(*at) < ASK_WAIT)
+            || self.ask.as_ref().is_some_and(|a| since(a.at) < ASK_WAIT)
+            || self.hold.is_some_and(|t| now < t)
             || self.speech.is_some_and(|ended| ended.is_none_or(|t| since(t) < VAD_WAIT))
         {
             return None;
         }
+        if let Some(a) = self.ask.take().filter(|a| a.stops == self.stops) {
+            self.again(a.wants, None); // it never began
+        }
         let calls = &self.calls;
-        let before = self.wants.len();
-        self.wants.retain(|k, _| calls.values().any(|r| r == k));
-        if self.wants.len() == before {
+        let (open, ready): (Wants, Wants) =
+            std::mem::take(&mut self.wants).into_iter().partition(|(k, _)| calls.values().any(|r| r == k));
+        self.wants = open;
+        if ready.is_empty() {
             return None;
         }
         self.speech = None;
         self.asks += 1;
         let tag = format!("{}-{}", self.stops, self.asks);
-        self.ask = Some((tag.clone(), self.stops, now));
+        self.ask = Some(Ask { tag: tag.clone(), stops: self.stops, at: now, wants: ready });
         Some(tag)
     }
 }
@@ -1471,7 +1534,11 @@ impl Proto for RealtimeProto {
                     lock(&self.out).push(now, Kind::Must, cancel_message(self.vendor, &id).to_string());
                 }
             }
-            "response.done" => turns.done(&part("response").get("id").map(s).unwrap_or_default()),
+            "response.done" => {
+                let resp = part("response");
+                let failed = resp.get("status").and_then(Value::as_str) == Some("failed");
+                turns.done(&resp.get("id").map(s).unwrap_or_default(), failed, now);
+            }
             "input_audio_buffer.speech_started" => turns.speech(true, now),
             "input_audio_buffer.speech_stopped" => turns.speech(false, now),
             "error" if turns.error(part("error"), now) => return,
@@ -1753,7 +1820,7 @@ impl LiveBackend for RealtimeBackend {
         let mut ws = WsClient::connect_until(&self.url(), &headers, Some(self.link.closing.clone())).map_err(scrub)?;
         ws.send_text(self.session_update(system, tools).to_string()).map_err(scrub)?;
         let first = self.accepted(&mut ws)?;
-        *lock(&self.turns) = Turns::default();
+        *lock(&self.turns) = Turns { tagless: self.vendor == RealtimeVendor::Qwen, ..Turns::default() };
         let proto = RealtimeProto {
             vendor: self.vendor,
             key: self.key.clone(),
@@ -2059,7 +2126,7 @@ mod tests {
         t.answered("c1", true, t0);
         assert_eq!(t.due(t0), None, "r1 still runs");
         assert_eq!(t.call("r1", "c2"), (1, Asked::New));
-        t.done("r1");
+        t.done("r1", false, t0);
         assert_eq!(t.due(t0), None, "c2 has no answer");
         t.answered("c2", true, t0);
         let tag = t.due(t0).unwrap();
@@ -2069,7 +2136,7 @@ mod tests {
         t.created(&obj(json!({"id": "r2", "metadata": {TAG: tag}})), t0);
         assert_eq!(t.call("r2", "c3"), (2, Asked::New));
         t.answered("c3", false, t0);
-        t.done("r2");
+        t.done("r2", false, t0);
         assert!(t.due(t0).is_some(), "the text");
         // A server that never starts it does not silence Live for good.
         t.text(t0);
@@ -2087,14 +2154,14 @@ mod tests {
         t.call("r1", "c1");
         t.call("r1", "c2");
         t.speech(true, t0);
-        t.done("r1");
+        t.done("r1", false, t0);
         t.answered("c1", true, at(t0, 10));
         t.answered("c2", true, at(t0, 10));
         assert_eq!(t.due(at(t0, 20)), None, "the user speaks");
         t.speech(false, at(t0, 500));
         assert_eq!(t.due(at(t0, 510)), None, "the server is about to answer");
         t.created(&obj(json!({"id": "r2", "metadata": null})), at(t0, 520));
-        t.done("r2");
+        t.done("r2", false, t0);
         assert_eq!(t.due(at(t0, 530)), None);
         // It does not answer after all: the result is not forgotten.
         t.call("r2", "c3");
@@ -2114,15 +2181,92 @@ mod tests {
         let busy = obj(json!({"code": "conversation_already_has_active_response", "message": "Conversation already has an active response"}));
         assert!(t.error(&busy, t0));
         assert_eq!(t.due(t0), None);
-        t.done("whatever ran");
+        t.done("whatever ran", false, t0);
         assert!(t.due(t0).is_some());
-        assert!(!t.error(&obj(json!({"code": "server_error"})), t0));
         assert!(t.error(&obj(json!({"code": "response_cancel_not_active"})), t0));
         // Not after a stop: what it was for is off.
         assert_eq!(t.stop(1), None);
         assert!(t.error(&busy, t0));
-        t.done("");
+        t.done("", false, t0);
         assert_eq!(t.due(t0), None);
+    }
+
+    /// Refused, never begun, or begun and failed: asked for again, not at once
+    /// and not for good, also when nothing new is wanted meanwhile.
+    #[test]
+    fn a_request_that_fails_is_made_again_a_few_times() {
+        let t0 = Instant::now();
+        let fail = |t: &mut Turns, how: &str, ms: u64| {
+            let tag = t.ask.as_ref().unwrap().tag.clone();
+            match how {
+                "refused" => assert!(!t.error(&obj(json!({"code": "server_error", "event_id": tag})), at(t0, ms))),
+                "failed" => {
+                    t.created(&obj(json!({"id": "r", "metadata": {TAG: tag}})), at(t0, ms));
+                    t.done("r", true, at(t0, ms));
+                }
+                _ => return ms + 10_000,
+            }
+            ms
+        };
+        for how in ["refused", "silent", "failed"] {
+            let (mut t, mut ms, mut asked) = (Turns::default(), 0, 0);
+            t.created(&obj(json!({"id": "r1", "metadata": null})), t0);
+            t.call("r1", "c1");
+            t.answered("c1", true, t0);
+            t.done("r1", false, t0);
+            while t.due(at(t0, ms)).is_some() {
+                asked += 1;
+                ms = fail(&mut t, how, ms);
+                if how != "silent" && asked <= MAX_RETRIES {
+                    assert_eq!(t.due(at(t0, ms)), None, "{how}: at once");
+                }
+                ms += 60_000;
+            }
+            assert_eq!(asked, 1 + MAX_RETRIES, "{how}");
+            t.text(at(t0, ms));
+            assert!(t.due(at(t0, ms)).is_some(), "{how}: it goes on with what is new");
+            // One that works ends the count, and nothing is asked for twice.
+            ms = fail(&mut t, how, ms) + 60_000;
+            let tag = t.due(at(t0, ms)).unwrap();
+            t.created(&obj(json!({"id": "r2", "metadata": {TAG: tag}})), at(t0, ms));
+            t.done("r2", false, at(t0, ms));
+            assert_eq!((t.due(at(t0, ms + 60_000)), t.tries), (None, 0), "{how}");
+            // What a stop came after is off.
+            t.text(at(t0, ms));
+            assert!(t.due(at(t0, ms)).is_some());
+            t.stop(1);
+            ms = fail(&mut t, how, ms) + 60_000;
+            assert_eq!(t.due(at(t0, ms)), None, "{how}");
+        }
+    }
+
+    #[test]
+    fn the_answer_to_speech_also_answers_a_request_that_was_refused() {
+        let t0 = Instant::now();
+        let mut t = Turns::default();
+        t.text(t0);
+        t.speech(false, at(t0, 1_000));
+        assert!(t.due(at(t0, 4_000)).is_some());
+        t.speech(true, at(t0, 4_100));
+        t.speech(false, at(t0, 5_000));
+        t.created(&obj(json!({"id": "r1", "metadata": null})), at(t0, 5_100));
+        let busy = obj(json!({"code": "conversation_already_has_active_response"}));
+        assert!(t.error(&busy, at(t0, 5_200)));
+        t.done("r1", false, at(t0, 5_300));
+        assert_eq!(t.due(at(t0, 60_000)), None);
+    }
+
+    #[test]
+    fn only_qwen_may_leave_the_metadata_out() {
+        let t0 = Instant::now();
+        for tagless in [false, true] {
+            let mut t = Turns { tagless, ..Turns::default() };
+            t.stop(1);
+            t.text(t0);
+            assert!(t.due(t0).is_some());
+            let old = t.created(&obj(json!({"id": "r1"})), t0);
+            assert_eq!(old.is_some(), !tagless);
+        }
     }
 
     /// A user stop: the running response is cancelled, one that was on its way
@@ -2137,24 +2281,24 @@ mod tests {
         t.answered("c1", true, t0);
         assert_eq!(t.stop(1).as_deref(), Some("r1"));
         t.answered("c2", true, t0);
-        t.done("r1");
+        t.done("r1", false, t0);
         assert_eq!(t.due(at(t0, 60_000)), None, "a held request outlives the stop");
         // The answer to words from before the stop.
         assert_eq!(t.created(&obj(json!({"id": "r2", "metadata": null})), t0).as_deref(), Some("r2"));
         assert_eq!(t.call("r2", "c3").1, Asked::Old);
-        t.done("r2");
+        t.done("r2", false, t0);
         t.speech(true, t0);
         assert_eq!(t.call("r1", "c4").1, Asked::Old, "also once the user speaks");
         assert_eq!(t.created(&obj(json!({"id": "r3", "metadata": null})), t0), None);
         assert_eq!(t.call("r3", "c5").1, Asked::New);
         t.answered("c5", true, t0);
-        t.done("r3");
+        t.done("r3", false, t0);
         // Asked for, and a stop comes before it begins.
         let tag = t.due(t0).unwrap();
         assert_eq!(t.stop(2), None);
         assert_eq!(t.created(&obj(json!({"id": "r4", "metadata": {TAG: tag}})), t0).as_deref(), Some("r4"));
         assert_eq!(t.call("r4", "c6").1, Asked::Old);
-        t.done("r4");
+        t.done("r4", false, t0);
         // Typed words: only the reply asked for them is new, and what follows it.
         t.text(t0);
         let tag = t.due(t0).unwrap();

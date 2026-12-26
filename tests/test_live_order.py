@@ -13,7 +13,9 @@ from skynet.live import agent as live_agent
 from skynet.live import openai
 from skynet.live.agent import KEEP, MAX_REFUSED, NOT_RUN, STOPPED
 from skynet.live.base import LiveEvent
-from skynet.live.openai import TAG, OpenAIRealtimeBackend, Turns
+from skynet.live.gemini import GeminiLiveBackend
+from skynet.live.openai import MAX_RETRIES, TAG, OpenAIRealtimeBackend, Turns
+from skynet.live.qwen import QwenOmniBackend
 from skynet.types import Frame
 from test_live import tone
 from test_live_stop import SPEECH, say, staged
@@ -61,8 +63,35 @@ async def test_calls_run_in_the_order_the_model_gave_them(st):
 
 
 @staged
+async def test_a_call_waits_for_the_one_before_it_whatever_it_is(st):
+    # Neither `say` nor `check` takes the lock of `act`: only the order holds them back.
+    async def check(question):
+        st.ran.append(question)
+        return {"ok": True}
+
+    st.agent.tool_check = check
+    st.says(call("c1", "act", {"lines": ["press enter"]}, 1), talk("c2", 1), call("c3", "check", {"question": "c3"}, 2))
+    cmd = await st.commands.get()
+    await quiet_loop()
+    assert st.ran == [] and st.answers == []
+    acknowledge(st, cmd)
+    await asyncio.gather(*st.agent.tasks)
+    assert st.ran == ["c2", "c3"] and st.answers[0][0] == "c1"
+
+
+@staged
 async def test_a_failed_call_takes_the_rest_of_its_turn_with_it(st):
+    fails = asyncio.Event()
+
+    async def act(lines):
+        await fails.wait()
+        return {"ok": False, "error": "no such button"}
+
+    st.agent.tool_act = act
     st.says(call("c1", "act", {"lines": ["click 5 5"]}, 1), talk("c2", 1), talk("c3", 2))
+    await quiet_loop()
+    assert st.ran == ["c3"]  # c2 does not go ahead of an action that may still fail
+    fails.set()
     await st.settle()
     assert st.ran == ["c3"]
     assert dict(st.answers)["c2"] == NOT_RUN and st.quiet == []
@@ -157,9 +186,97 @@ async def test_typing_after_a_stop_wakes_live_for_the_reply(st):
     assert typed == [] and st.s.status == "Paused"
 
 
+def takes_text(st):
+    async def send_text(text):
+        pass
+
+    st.agent.backend.takes_text, st.agent.backend.send_text = True, send_text
+
+
+@staged
+async def test_typed_words_wait_for_the_reaction_to_a_stopped_call(st):
+    """Gemini's answer to "stopped by the user" may be a turn of its own."""
+    takes_text(st)
+    st.at(100.0)
+    st.says(call("c1", "act", {"lines": ["press enter"]}, 1), DONE)
+    await st.commands.get()
+    await quiet_loop()
+    await st.s.stop()
+    await type_text(st, "scroll down")
+    st.says(say("reaction"), DONE, say("reply"))
+    await st.settle()
+    assert st.ran == ["reply"]
+    st.answers.remove(("reply", {"ok": True}))
+    assert st.cancelled() == ["c1", "reaction"]
+    # The words go on with a reply that is allowed already.
+    st.says(DONE)
+    await type_text(st, "and up")
+    st.says(say("reply2"))
+    await st.settle()
+    assert st.ran == ["reply", "reply2"]
+    # A call refused at once: the end of its own turn comes after the answer.
+    st.answers.clear()
+    await st.s.stop()
+    st.says(say("late"), DONE)
+    await st.settle()
+    await type_text(st, "scroll left")
+    st.says(say("reaction2"), DONE, say("reply3"))
+    await st.settle()
+    assert st.ran == ["reply", "reply2", "reply3"]
+    # Long after it no reaction is to come.
+    await st.s.stop()
+    st.says(say("late2"), DONE)
+    await st.settle()
+    st.at(111.0)
+    await type_text(st, "scroll right")
+    st.says(say("reply4"))
+    await st.settle()
+    assert st.ran == ["reply", "reply2", "reply3", "reply4"]
+
+
+@staged
+async def test_the_reply_to_typed_words_ends_whatever_was_in_it(st):
+    takes_text(st)
+    audio, text = LiveEvent("audio_out", audio=b"x"), LiveEvent("transcript_out", text="Done")
+    # Nothing at all, its words alone, and nothing after a call's own end.
+    for i, reply in enumerate(([], [text], [say("c"), DONE], [say("d"), DONE, text])):
+        await st.s.stop()
+        st.agent.owed_t = None
+        await type_text(st, "scroll down")
+        st.says(*reply, DONE)
+        await st.settle()
+        st.answers.clear()
+        st.says(say(f"more{i}"))
+        await st.settle()
+        assert st.cancelled() == [f"more{i}"], reply
+        st.says(DONE)
+        await st.settle()
+    assert st.ran == ["c", "d"]
+    # The end of the turn the words cut off is not the end of the reply.
+    st.says(audio)
+    await st.settle()
+    await st.s.stop()
+    await type_text(st, "scroll down")
+    st.says(LiveEvent("interrupted"), DONE, say("reply"))
+    await st.settle()
+    assert st.ran == ["c", "d", "reply"]
+
+
+@staged
+async def test_a_backend_with_response_ids_needs_no_gate_for_typed_words(st):
+    assert OpenAIRealtimeBackend.response_ids and not getattr(GeminiLiveBackend, "response_ids", False)
+    takes_text(st)
+    st.agent.backend.response_ids = True
+    await st.s.stop()
+    await type_text(st, "scroll down")
+    st.says(talk("unannounced"), talk("reply", asked="new"))
+    await st.settle()
+    assert st.ran == ["reply"]
+
+
 @staged
 async def test_a_noise_before_a_stop_is_no_older_request(st):
-    st.agent.backend.takes_text = True
+    takes_text(st)  # (the fake model answers a text by itself)
     st.deaf()
     st.at(100.0)
     st.hear(tone(0.04))
@@ -322,11 +439,76 @@ def test_a_refused_request_is_made_again_after_the_running_response():
     assert t.error(BUSY, 0) and t.due(0) is None
     t.done("whatever ran")
     assert t.due(0)
-    assert not t.error({"code": "server_error"}, 0)
     assert t.stop(1) is None
     assert t.error(BUSY, 0)
     t.done("")
     assert t.due(0) is None  # what it was for is off
+
+
+def failing(t, how, now):
+    """The request `t` just made fails: refused, never begun, or begun and failed."""
+    if how == "refused":
+        assert not t.error({"code": "server_error", "event_id": t.ask.tag}, now)
+    elif how == "failed":
+        t.created({"id": "r", "metadata": {TAG: t.ask.tag}}, now)
+        t.done("r", True, now)
+    else:
+        now += openai.ASK_WAIT_S
+    return now
+
+
+def test_a_request_that_fails_is_made_again_a_few_times():
+    for how in ("refused", "silent", "failed"):
+        t, now, tags = Turns(), 0.0, set()
+        t.created({"id": "r1", "metadata": None}, 0)
+        t.call("r1", "c1")
+        t.answered("c1", True, 0)
+        t.done("r1")
+        while (tag := t.due(now)) is not None:  # and nothing new is wanted meanwhile
+            tags.add(tag)
+            now = failing(t, how, now)
+            if how != "silent" and len(tags) <= MAX_RETRIES:
+                assert t.due(now) is None, how  # not at once
+            now += 60
+        assert len(tags) == 1 + MAX_RETRIES, how
+        t.text(now)  # and it goes on with what is new
+        assert t.due(now), how
+
+        # One that works ends the count, and nothing is asked for twice.
+        now = failing(t, how, now) + 60
+        t.created({"id": "r2", "metadata": {TAG: t.due(now)}}, now)
+        t.done("r2")
+        assert t.due(now + 60) is None and t.tries == 0, how
+
+        # What a stop came after is off.
+        t.text(now)
+        assert t.due(now)
+        t.stop(1)
+        assert t.due(failing(t, how, now) + 60) is None, how
+
+
+def test_the_answer_to_speech_also_answers_a_request_that_was_refused():
+    t = Turns()
+    t.text(0)
+    t.speech(False, 1)
+    assert t.due(4)
+    t.speech(True, 4.1)
+    t.speech(False, 5)
+    t.created({"id": "r1", "metadata": None}, 5.1)
+    assert t.error(BUSY, 5.2)
+    t.done("r1")
+    assert t.due(60) is None
+
+
+def test_only_qwen_may_leave_the_metadata_out():
+    assert OpenAIRealtimeBackend(api_key="k").turns.tagless is False
+    assert QwenOmniBackend(api_key="k").turns.tagless is True
+    for tagless in (False, True):
+        t = Turns(tagless)
+        t.stop(1)
+        t.text(0)
+        assert t.due(0)
+        assert t.created({"id": "r1"}, 0) == (None if tagless else "r1")
 
 
 def test_a_stop_ages_every_response_asked_for_before_it():

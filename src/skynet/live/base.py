@@ -99,6 +99,7 @@ class LiveBackend(Protocol):
 
     # Optional:
     #   takes_text = True: what the user types after a stop may go to `send_text`
+    #   response_ids = True: its calls tell which response they are of (`asked`)
     #   async send_frame_now(frame, note): send_frame past the rate cap
     #   mark_stop(n): the user pressed stop, the n-th time
     def events(self) -> AsyncIterator[LiveEvent]: ...
