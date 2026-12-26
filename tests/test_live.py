@@ -6,6 +6,7 @@ import base64
 import json
 import math
 import re
+from contextlib import asynccontextmanager
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -24,6 +25,10 @@ from skynet.live.openai import usage_from as oa_usage
 from skynet.live.qwen import QwenOmniBackend
 from skynet.server.session import Session
 from skynet.types import Frame
+
+from test_server import client as server_client
+from test_server import frame as server_frame
+from test_server import send as server_send
 
 FIXTURE = [
     dict(role="AXStaticText", value="Fixture", x=907, y=526, w=54, h=20),
@@ -1325,3 +1330,179 @@ def test_the_prompts_scroll_example_is_in_pixels():
 
     amounts = re.findall(r'scroll @"target" (-?\d+) (-?\d+)', LIVE_PROMPT)
     assert amounts == [("0", "360")]
+
+
+# ------------------------------------------------ Live connects off the connection's read loop
+def slow_connect(monkeypatch):
+    """A Live server that does not answer until `go` is set."""
+    started, go, closed = asyncio.Event(), asyncio.Event(), []
+    close = FakeLiveBackend.close
+
+    async def connect(self, *_):
+        started.set()
+        await go.wait()
+
+    async def closing(self):
+        closed.append(self)
+        await close(self)
+
+    monkeypatch.setattr(FakeLiveBackend, "connect", connect)
+    monkeypatch.setattr(FakeLiveBackend, "close", closing)
+    return started, go, closed
+
+
+@asynccontextmanager
+async def connecting(monkeypatch):
+    started, go, closed = slow_connect(monkeypatch)
+    async with asyncio.timeout(10), server_client("background") as (ws, s):
+        await server_send(ws, "live.start", provider="fake:fixture")
+        await started.wait()
+        yield ws, s, go, closed
+
+
+async def live_state(ws):
+    return await server_event(ws, "live.state")
+
+
+async def server_event(ws, kind, **fields):
+    while True:
+        e = json.loads(await ws.recv())
+        if e["type"] == kind and fields.items() <= e["data"].items():
+            return e["data"]
+
+
+def test_stop_acknowledgements_and_frames_get_through_while_live_connects(monkeypatch):
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, go, _):
+            work = asyncio.create_task(s.call("act", lines=["scroll 10 10 0 40"]))
+            cmd = (await server_event(ws, "computer.commands"))["cmds"][0]
+            await server_send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+            assert (await work)[-1].endswith("(ok)")
+            await ws.send(server_frame(18))
+            await s.ring.wait_for(lambda f: f.seq == 18, 5)
+            await server_send(ws, "computer.input.nack", scope="user-input", cmd_ids=[], released=[])
+            await server_event(ws, "computer.label.updated", label="Paused")
+            assert s.live is None
+            go.set()  # a plain stop leaves Live connecting, as it leaves Live on
+            assert (await live_state(ws))["on"] is True
+            assert s.live is not None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("off", ["live.stop", "escape"])
+def test_turning_live_off_ends_its_connection(monkeypatch, off):
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, go, closed):
+            await server_send(ws, "live.start", provider="fake:fixture")  # connecting already: no second one
+            if off == "live.stop":
+                await server_send(ws, "live.stop")
+            else:
+                await server_send(ws, "computer.input.nack", scope="escape", cmd_ids=[], released=[])
+            assert await live_state(ws) == {"on": False, "provider": "fake:fixture"}
+            while s.live_tasks:
+                await asyncio.sleep(0.01)
+            assert len(closed) == 1 and s.live is None and s.live_starting is None
+            go.set()
+            await server_send(ws, "live.start", provider="fake:fixture")
+            assert (await live_state(ws))["on"] is True
+
+    asyncio.run(run())
+
+
+def test_live_start_then_stop_in_one_go_stays_off(monkeypatch):
+    async def run():
+        slow_connect(monkeypatch)
+        async with asyncio.timeout(10), server_client() as (ws, s):
+            await server_send(ws, "live.start", provider="fake:fixture")
+            await server_send(ws, "live.stop")
+            assert (await live_state(ws))["on"] is False
+            assert s.live is None and s.live_starting is None
+
+    asyncio.run(run())
+
+
+def test_a_slow_goodbye_of_live_does_not_hold_up_a_stop(monkeypatch):
+    # The app's Stop sends live.stop and then a nack.
+    async def run():
+        bye = asyncio.Event()
+        monkeypatch.setattr(FakeLiveBackend, "close", lambda self: bye.wait())
+        async with asyncio.timeout(10), server_client("background", target_app="FixtureApp") as (ws, s):
+            await server_send(ws, "live.start", provider="fake:fixture")
+            await live_state(ws)
+            work = asyncio.create_task(s.call("act", lines=["scroll 10 10 0 40"]))
+            await server_event(ws, "computer.commands")
+            await server_send(ws, "live.stop")
+            await server_send(ws, "computer.input.nack", scope="escape", cmd_ids=[], released=[])
+            await server_event(ws, "computer.label.updated", label="Paused")
+            with pytest.raises(ValueError, match="interrupted"):
+                await work
+            assert s.live is None and s.live_tasks
+            bye.set()
+            assert (await live_state(ws))["on"] is False
+
+    asyncio.run(run())
+
+
+def test_the_apps_stop_reports_paused_once_lives_own_action_has_let_go(monkeypatch):
+    async def run():
+        async with asyncio.timeout(10), server_client("background", target_app="FixtureApp") as (ws, s):
+            await server_send(ws, "live.start", provider="fake:fixture")
+            await live_state(ws)
+            act = LiveEvent("tool_call", call_id="c1", name="act", args={"lines": ["press tab", "press enter"]})
+            s.live.backend.q.put_nowait(act)
+            await server_event(ws, "computer.commands")
+            assert s.acting
+            await server_send(ws, "live.stop")
+            await server_send(ws, "computer.input.nack", scope="escape", cmd_ids=[], released=[])
+            await server_event(ws, "computer.label.updated", label="Paused")
+            assert not s.turn_busy() and not s.pending
+            await asyncio.sleep(0.05)
+            assert s.status == "Paused"  # nothing of the action comes after it
+
+    asyncio.run(run())
+
+
+def test_a_client_that_leaves_while_live_connects_leaves_nothing_behind(monkeypatch):
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, _, closed):
+            await ws.close()
+            while s.live_tasks:
+                await asyncio.sleep(0.01)
+            assert len(closed) == 1 and s.live is None
+
+    asyncio.run(run())
+
+
+def test_a_failed_live_connection_is_told_and_can_be_tried_again(monkeypatch):
+    async def run():
+        connect = AsyncMock(side_effect=[OSError("no route"), None])
+        monkeypatch.setattr(FakeLiveBackend, "connect", connect)
+        async with asyncio.timeout(10), server_client() as (ws, s):
+            await server_send(ws, "live.start", provider="fake:fixture")
+            told = await live_state(ws)
+            assert told["on"] is False and "no route" in told["error"]
+            await server_send(ws, "live.start", provider="fake:fixture")
+            assert (await live_state(ws))["on"] is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_what_is_said_while_live_connects_goes_to_live_unless_stopped(monkeypatch, stopped):
+    # Never into the push to talk buffer: that one is transcribed.
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, go, _):
+            await ws.send(bytes([2]) + b"\0" * 12 + tone(0.2))
+            await ws.send(server_frame(18))
+            await s.ring.wait_for(lambda f: f.seq == 18, 5)
+            assert not s.audio and s.early is None and len(s.live_early) == len(tone(0.2))
+            if stopped:
+                await server_send(ws, "computer.input.nack", scope="user-input", cmd_ids=[], released=[])
+                await server_event(ws, "computer.label.updated", label="Paused")
+            go.set()
+            assert (await live_state(ws))["on"] is True
+            await asyncio.sleep(0.05)
+            assert s.live.metrics.audio_s == pytest.approx(0.0 if stopped else 0.2)
+
+    asyncio.run(run())

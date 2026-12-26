@@ -9,11 +9,12 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
 
 from PIL import Image
+from websockets.exceptions import ConnectionClosed
 
 from .. import draw, instant
 from ..app_notes import AppNotes
@@ -211,6 +212,31 @@ def failure_note(result, message: str) -> str:
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
+# Speech kept for Live while it connects: the last 10 s (24 kHz PCM16).
+MAX_LIVE_EARLY = 10 * 2 * 24000
+
+# Events handled the moment they arrive, even while a stop is still finishing:
+# the stop itself may wait for them (the acknowledgement of the move that lets
+# go of a held button), and withdrawn consent must count at once. They start
+# nothing. Everything else waits for the stop, in the order it came.
+AT_ONCE = {
+    "media.frame.meta",
+    "client.state",
+    "computer.command.results",
+    "confirm.reply",
+    "ax.result",
+    "ax.elements",
+}
+
+
+def at_once(msg) -> bool:
+    if isinstance(msg, bytes):
+        return msg[:1] == b"\x01"  # a frame; speech keeps its place before input.audio.end
+    try:
+        return json.loads(msg)["type"] in AT_ONCE
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return True  # receive() says what is wrong with it
+
 
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
@@ -269,6 +295,20 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        # Live while it connects: the task doing it, named after its backend.
+        # The tasks of every start (this one, and older ones still closing),
+        # and what the user said meanwhile, for the model once it is there.
+        self.live_starting: asyncio.Task | None = None
+        self.live_tasks: set[asyncio.Task] = set()
+        self.live_early = bytearray()
+        # Work that waits for a job to end (a stop) runs in one worker, in order,
+        # so a connection's read loop never waits for it (accept, _later).
+        # Without a read loop (tests, benches) it runs inline.
+        self.connected = False
+        self._queue: deque = deque()
+        self._worker: asyncio.Task | None = None
+        # The running task's asyncio.Timeout, so an open question can pause it.
+        self.time_limit: asyncio.Timeout | None = None
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         # What the client's frames show: "screen" (the whole display, the
@@ -464,6 +504,12 @@ class Session:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
             return
+        if kind == 2 and self.live_starting is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.live_early += payload
+            del self.live_early[:-MAX_LIVE_EARLY]
+            return
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
@@ -606,6 +652,85 @@ class Session:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit("error", code="audio", message=failure or _transcription_error(self.cfg.stt, exc))
 
+    async def accept(self, msg):
+        """One message from the connection's read loop. The loop goes on
+        reading while a stop finishes or Live connects: both may need what the
+        client sends next, and Stop has to get through."""
+        self.connected = True
+        if self._worker is not None and not at_once(msg):
+            self._queue.append(lambda: self.receive(msg))
+        else:
+            await self._told(lambda: self.receive(msg))
+
+    async def _told(self, work):
+        """Run `work`; what it refuses goes to the client as an error."""
+        try:
+            await work()
+        except DryRunOnly as exc:
+            await self.emit("error", code="dry_run_only", message=str(exc))
+        except MissingKey as exc:
+            await self.emit("error", code="missing_key", message=str(exc))
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+            OverflowError,
+            SyntaxError,
+            struct.error,
+            OSError,
+        ):
+            await self.emit("error", code="bad_event", message="Invalid event or busy session")
+
+    async def _later(self, work):
+        """Run `work` after what waits already, off the read loop."""
+        if not self.connected or asyncio.current_task() is self._worker:
+            await work()
+            return
+        self._queue.append(work)
+        if self._worker is None:
+            self._worker = asyncio.create_task(self._work())
+        # Let it begin: a stop cancels what runs before the next message is read.
+        await asyncio.sleep(0)
+
+    async def _work(self):
+        try:
+            while self._queue:
+                await self._told(self._queue.popleft())
+        except ConnectionClosed:
+            self._queue.clear()  # the read loop ends too, and closes the session
+        except Exception as exc:
+            # As in the read loop: an unexpected error ends the connection.
+            self._queue.clear()
+            log(f"session failed: {error_text(exc)}")
+            await self.ws.close(1011, "internal error")
+        finally:
+            self._worker = None
+
+    async def _interrupted(self, scope):
+        await self.stop()
+        if scope == "escape":
+            await self._aside(self.live_stop)  # Esc twice ends the live session too
+
+    async def _leave_drive(self):
+        await self.stop()
+        self.mode = "dry-run"
+
+    async def _task_event(self, kind, key):
+        if self.current == key or (kind == "task.activate" and self.job and not self.job.done()):
+            await self.stop()
+        if kind == "task.activate":
+            # Re-activation keeps the task's origin: a model-added task stays "model".
+            await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
+        else:
+            self.tasks.done(key)
+            if kind == "task.dismiss":
+                self.stopped.add(key)
+            else:
+                self.stopped.discard(key)
+            await self.publish_tasks()
+
     async def receive(self, msg):
         if isinstance(msg, bytes):
             self.media(msg)
@@ -694,8 +819,7 @@ class Session:
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
-                        await self.stop()
-                        self.mode = "dry-run"
+                        await self._later(self._leave_drive)
             case "computer.command.results":
                 for r in d["results"]:
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
@@ -704,9 +828,7 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
-                if d.get("scope") == "escape":
-                    await self.live_stop()  # Esc twice ends the live session too
+                await self._later(lambda: self._interrupted(d.get("scope")))
             case "routines.set":
                 if "routines" not in self.capabilities:
                     raise ValueError("routines unavailable")
@@ -723,12 +845,9 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
-                # The client already has a live.state with the reason; keep the
-                # session open so it can retry. Direct callers (bench) still get it.
-                with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                await self._live_event(d.get("provider"), d.get("speak") is True)
             case "live.stop":
-                await self.live_stop()
+                await self._aside(self.live_stop)
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
@@ -741,18 +860,7 @@ class Session:
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
                     raise ValueError("unknown task")
-                if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
-                    await self.stop()
-                if event["type"] == "task.activate":
-                    # Re-activation keeps the task's origin: a model-added task stays "model".
-                    await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
-                else:
-                    self.tasks.done(key)
-                    if event["type"] == "task.dismiss":
-                        self.stopped.add(key)
-                    else:
-                        self.stopped.discard(key)
-                    await self.publish_tasks()
+                await self._later(lambda: self._task_event(event["type"], key))
             case _:
                 raise ValueError("unknown event")
 
@@ -992,6 +1100,37 @@ class Session:
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
 
+    @asynccontextmanager
+    async def _limited(self):
+        """The task's time limit (max_seconds), without the time the user
+        takes to answer a question (time_paused). TimeoutError past it."""
+        async with asyncio.timeout(self.cfg.max_seconds) as limit:
+            self.time_limit = limit
+            try:
+                yield
+            finally:
+                self.time_limit = None
+
+    @contextmanager
+    def time_paused(self):
+        """The running task's clocks stand still: this session's and the
+        planner's own (Brain._run)."""
+        limit, b = self.time_limit, self.planning
+        if limit is None or limit.when() is None:
+            yield  # no limit (MCP act, Live act, Insert), or paused already
+            return
+        loop = asyncio.get_running_loop()
+        asked, ends = loop.time(), limit.when()
+        limit.reschedule(None)
+        try:
+            yield
+        finally:
+            waited = loop.time() - asked
+            if self.time_limit is limit:
+                limit.reschedule(ends + waited)
+            if b is not None:
+                b.cfg.max_seconds += waited
+
     async def _cancelled_job(self, t):
         # Closing Live can cancel a job through its delegate watcher.
         # Explicit Stop and session shutdown already finish it in stop().
@@ -1009,7 +1148,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with self._limited():
                 await self.fresh()
                 self.planning = b
                 try:
@@ -1120,7 +1259,7 @@ class Session:
         b = None
         status = "stopped"
         try:
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with self._limited():
                 await self.fresh()
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
@@ -1195,10 +1334,48 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
+    async def _live_event(self, provider, speak):
+        """`live.start`. `live.stop` and closing end it while it connects."""
+
+        async def start():
+            # The client already has a live.state with the reason; keep the
+            # session open so it can retry. Direct callers (bench) still get it.
+            with suppress(LiveStartError):
+                await self.live_start(provider, speak=speak)
+
+        await self._aside(start)
+
+    async def _aside(self, work):
+        """Start or end Live in a task of its own: a server that does not
+        answer can take a minute to connect and seconds to say goodbye, and
+        neither the read loop nor a stop may wait for that."""
+
+        async def alone():
+            try:
+                await self._told(work)
+            except ConnectionClosed:
+                pass
+            except Exception as exc:
+                log(f"live mode failed: {error_text(exc)}")
+
+        if not self.connected:
+            await work()
+            return
+        self._track_live(asyncio.create_task(alone()))
+        # Until it waits for the server: self.live and live_starting are set
+        # by then, so what the client sends next finds Live as it left it.
+        await asyncio.sleep(0)
+
+    def _track_live(self, task):
+        self.live_tasks.add(task)
+        task.add_done_callback(self.live_tasks.discard)
+        return task
+
     async def live_start(self, provider=None, speak=False):
+        """Start Live and wait until it is on, or was turned off meanwhile."""
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
-        if self.live is not None or self.guard_tripped():
+        if self.live is not None or self.live_starting is not None or self.guard_tripped():
             return
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
@@ -1237,19 +1414,56 @@ class Session:
             elements = self.elements if self.target_app and not self.local else None
             resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
             agent = LiveAgent(self, backend, resolver, decider, speak=speak)
-            await agent.start()
         except Exception as exc:
-            # Say why (no key, a dead proxy) instead of a bare "cannot start".
-            # redact() scrubs URL credentials and the proxy passwords in use.
-            reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
-            print(f"Live startup failed: {reason}", file=sys.stderr, flush=True)
             if backend is not None:
                 with suppress(Exception):  # keep the original startup error
                     await backend.close()
-            name = backend.name if backend is not None else spec
-            await self.emit("live.state", on=False, provider=redact(name), error=reason)
-            raise LiveStartError(reason) from None
+            await self._live_failed(backend.name if backend is not None else spec, exc)
+        self.live_early.clear()
+        self.live_starting = asyncio.create_task(self._live_connect(agent), name=backend.name)
+        self._track_live(self.live_starting)
+        try:
+            await self.live_starting
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            # Turned off while it connected: live_stop told the client.
+
+    async def _live_failed(self, name, exc):
+        # Say why (no key, a dead proxy) instead of a bare "cannot start".
+        # redact() scrubs URL credentials and the proxy passwords in use.
+        reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+        log(f"Live startup failed: {reason}")
+        await self.emit("live.state", on=False, provider=redact(name), error=reason)
+        raise LiveStartError(reason) from None
+
+    async def _live_connect(self, agent):
+        """The task of live_starting: connect, then Live is on. When it is no
+        longer live_starting, Live was turned off and the client knows."""
+        me, backend = asyncio.current_task(), agent.backend
+        try:
+            await agent.start()
+        except BaseException as exc:
+            with suppress(Exception):  # keep the original startup error
+                await backend.close()
+            wanted = self.live_starting is me
+            if wanted:
+                self.live_starting = None
+                self.live_early.clear()
+            if not isinstance(exc, Exception):
+                raise
+            if wanted:
+                await self._live_failed(backend.name, exc)
+            return
+        if self.live_starting is not me:
+            await agent.close()
+            return
+        self.live_starting = None
         self.live = agent
+        # What was said meanwhile, before anything newer.
+        early, self.live_early = bytes(self.live_early), bytearray()
+        for i in range(0, len(early), 4800):
+            agent.feed_audio(early[i : i + 4800])
         self.drop_audio()
         self.audio_overflow = False
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
@@ -1258,14 +1472,21 @@ class Session:
             await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
+        """End Live, or its start while it still connects."""
         agent, self.live = self.live, None
+        starting, self.live_starting = self.live_starting, None
+        self.live_early.clear()
+        if starting is not None:
+            starting.cancel()  # _live_connect closes the backend
+            if notify:
+                await self.emit("live.state", on=False, provider=starting.get_name())
         if agent is None:
             return
         try:
             await agent.close()
         finally:
             # A replacement may have started while the old backend was closing.
-            if notify and self.live is None:
+            if notify and self.live is None and self.live_starting is None:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
@@ -1391,6 +1612,7 @@ class Session:
             cancelled = []
             self.drop_audio()
             self.audio_overflow = False
+            self.live_early.clear()  # said before the stop
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
@@ -1416,6 +1638,12 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    async def _end_live(self):
+        try:
+            await self.live_stop(notify=False)
+        finally:
+            await asyncio.gather(*self.live_tasks, return_exceptions=True)
+
     async def close(self):
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
@@ -1423,12 +1651,15 @@ class Session:
             cleanup.callback(self.tasks.close)
             if self.capture:
                 cleanup.callback(self.capture.stop)
-            cleanup.push_async_callback(self.live_stop, notify=False)
+            cleanup.push_async_callback(self._end_live)
+            cleanup.push_async_callback(self.stop, False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):
                     await self.warming
-            await self.stop(False)
+            self._queue.clear()  # what still waited for a stop starts nothing any more
+            if self._worker is not None:
+                await asyncio.wait({self._worker})
 
     async def call(self, op, **args):
         if self.local and op == "run_task":

@@ -20,6 +20,21 @@ spec.loader.exec_module(release)
 files = release.release_files
 
 REPO, TAG, NOTES = "o/r", "v1.2.3", "What is new.\n"
+CI = """name: ci
+on: {push: {branches: [main]}}
+jobs:
+  python:
+    name: Python (lint, tests)
+    steps:
+      - name: Lint
+
+  # Said about the next job.
+  rust-windows:
+    name: "Rust on Windows"
+    steps:
+      - name: Tests
+"""
+CI_JOBS = ["Python (lint, tests)", "Rust on Windows"]
 
 
 # ---------------------------------------------------------------- which run may release
@@ -35,6 +50,9 @@ def repo(tmp_path, monkeypatch):
     notes = root / "docs" / "release-notes" / f"{TAG}.md"
     notes.parent.mkdir(parents=True)
     notes.write_text(NOTES)
+    workflow = root / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(CI)
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "core.hooksPath", "none")
     git(root, "add", ".")
@@ -77,6 +95,22 @@ def test_a_tag_that_is_not_on_main_is_refused(repo):
         plan(repo)
 
 
+def test_a_commit_of_a_merged_branch_is_refused(repo):
+    """Its checks are green, but they tried it together with main as it was then."""
+    git(repo, "checkout", "-q", "-b", "work")
+    git(repo, "commit", "-qm", "work", "--allow-empty")
+    git(repo, "tag", "-f", TAG)
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request", "work")
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    git(repo, "checkout", "-q", "--detach", TAG)
+    with pytest.raises(release.Refused, match="merged branch"):
+        plan(repo)
+    git(repo, "tag", "-f", TAG, "main")
+    git(repo, "checkout", "-q", "--detach", TAG)
+    assert plan(repo)["version"] == "1.2.3"
+
+
 def test_without_main_nothing_is_released(repo):
     """A shallow checkout must not read as "on main"."""
     git(repo, "update-ref", "-d", "refs/remotes/origin/main")
@@ -98,10 +132,135 @@ def test_the_version_and_the_notes_must_fit(repo, monkeypatch):
         plan(repo, publishing=False)
 
 
+def test_the_jobs_of_the_real_ci_are_found():
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    # A new job in ci.yml belongs here too: a release then waits for it.
+    assert release.ci_jobs(text) == [
+        "Python (lint, types, tests)",
+        "Rust on Windows (clippy, tests)",
+        "macOS (lint, tests, DMG)",
+        "Linux (checks, tests, AppImage)",
+        "Security (secrets, dependencies, workflows)",
+    ]
+    assert release.ci_jobs(CI) == CI_JOBS
+    assert release.ci_jobs("name: ci\njobs:\n  plain:\n    runs-on: x\n") == ["plain"]  # GitHub shows its id
+
+
+def test_a_ci_job_with_a_comment_is_required_too():
+    text = CI + "\n  fuzz: # nightly parser checks\n  # Said inside it.\n    name: Fuzz # slow\n    steps: []\n"
+    assert release.ci_jobs(text) == [*CI_JOBS, "Fuzz"]
+    assert release.ci_jobs(text + "\nenv: # after the jobs\n  A: b c\n") == [*CI_JOBS, "Fuzz"]
+
+
+@pytest.mark.parametrize(
+    "line", ["  'fuzz':", "  fuzz: {runs-on: x}", "  ? fuzz", "  fuzz: &anchor", " fuzz:", "  <<: *x"]
+)
+def test_a_ci_job_that_cannot_be_read_stops_the_release(line):
+    """Never skipped: the release would go on without that job."""
+    with pytest.raises(release.Refused, match="cannot read the job"):
+        release.ci_jobs(f"{CI}\n{line}\n    name: Fuzz\n")
+
+
+def test_ci_jobs_indented_another_way_stop_the_release():
+    with pytest.raises(release.Refused, match="cannot read the job"):
+        release.ci_jobs("name: ci\njobs:\n    fuzz:\n        name: Fuzz\n")
+
+
+@pytest.mark.parametrize(
+    "status, conclusion, said",
+    [
+        ("completed", "failure", "Rust on Windows: failure"),
+        ("completed", "cancelled", "Rust on Windows: cancelled"),
+        ("completed", "skipped", "Rust on Windows: skipped"),
+        ("in_progress", None, "Rust on Windows: in_progress"),
+        ("queued", None, "Rust on Windows: queued"),
+    ],
+)
+def test_a_commit_whose_ci_is_not_green_is_refused(repo, status, conclusion, said):
+    release.gh.checks[1].update(status=status, conclusion=conclusion)
+    with pytest.raises(release.Refused, match=said) as why:
+        plan(repo)
+    assert "Python" not in str(why.value), "only what is not green is named"
+
+
+def test_a_ci_job_that_never_ran_is_refused(repo):
+    release.gh.checks.pop()
+    with pytest.raises(release.Refused, match="Rust on Windows: did not run"):
+        plan(repo)
+    release.gh.checks.clear()
+    with pytest.raises(release.Refused, match=r"Python \(lint, tests\): did not run"):
+        plan(repo)
+
+
+def test_another_apps_check_with_the_name_of_a_ci_job_does_not_count(repo):
+    release.gh.checks[1]["app"] = {"slug": "other-app"}
+    with pytest.raises(release.Refused, match="Rust on Windows: did not run"):
+        plan(repo)
+
+
+def test_other_checks_of_the_commit_do_not_matter(repo):
+    """This very run is one of them, and it is not finished."""
+    release.gh.check("Check the tag, the versions and the notes", "in_progress", None)
+    release.gh.check("deploy", conclusion="failure")
+    assert plan(repo)["version"] == "1.2.3"
+
+
+def test_every_run_of_a_ci_job_must_be_green(repo):
+    release.gh.check("Rust on Windows", conclusion="failure")
+    with pytest.raises(release.Refused, match="Rust on Windows: failure"):
+        plan(repo)
+
+
+def test_a_ci_without_jobs_is_not_read_as_green(repo, monkeypatch):
+    monkeypatch.setattr(release, "ci_jobs", lambda text: [])
+    with pytest.raises(release.Refused, match="no jobs"):
+        plan(repo)
+
+
 def test_a_published_tag_stops_before_the_builds(repo):
     release.gh.add(files=["SkyNet-Setup.exe"])
     with pytest.raises(release.Refused, match="already has files: SkyNet-Setup.exe"):
         plan(repo)
+
+
+# ---------------------------------------------------------------- the release that the upgrade test starts from
+def published(tag: str, **change: object) -> dict:
+    setup = {"name": "SkyNet-Setup.exe", "digest": "sha256:" + tag[1:].replace(".", "").rjust(64, "0")}
+    return {"tag_name": tag, "draft": False, "prerelease": False, "body": "", "assets": [setup]} | change
+
+
+def test_the_newest_older_release_is_found_by_its_version(hub):
+    """v1.10.0 is newer than v1.9.0, whatever order GitHub lists them in."""
+    hub.releases = [published(t) for t in ("v1.9.0", "v2.0.0", "v1.10.0", "v0.3.1", "v1.11.0")]
+    assert release.previous(REPO, "1.11.0") == {"previous": "1.10.0", "previous_sha256": "1100".rjust(64, "0")}
+
+
+def test_a_release_that_nobody_could_have_installed_does_not_count(hub):
+    hub.releases = [
+        published("v1.0.0"),
+        published("v1.0.1", assets=[]),
+        published("v1.0.2", draft=True),
+        published("v1.0.3", prerelease=True),
+        published("nightly"),
+    ]
+    assert release.previous(REPO, "1.2.3")["previous"] == "1.0.0"
+
+
+def test_without_an_older_setup_or_its_checksum_the_run_stops(hub):
+    with pytest.raises(release.Refused, match="no release before 1.2.3"):
+        release.previous(REPO, "1.2.3")
+    hub.releases = [published("v1.0.0", assets=[{"name": "SkyNet-Setup.exe", "digest": None}])]
+    with pytest.raises(release.Refused, match="no SHA-256"):
+        release.previous(REPO, "1.2.3")
+
+
+def test_previous_writes_what_the_setup_job_reads(hub, run, tmp_path, monkeypatch):
+    out = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(release.versions, "found", lambda root: {"clients/Cargo.toml": "1.2.3"})
+    hub.releases = [published("v1.0.0")]
+    assert release.main(["previous"]) == 0
+    assert out.read_text() == f"previous=1.0.0\nprevious_sha256={'100'.rjust(64, '0')}\n"
 
 
 # ---------------------------------------------------------------- publishing
@@ -116,6 +275,13 @@ class FakeGitHub:
         self.seen_public: list[list[str]] = []
         self.damage = False
         self.no_digest = False
+        self.checks: list[dict] = []
+        for name in CI_JOBS:
+            self.check(name)
+
+    def check(self, name: str, status: str = "completed", conclusion: str | None = "success") -> None:
+        app = {"slug": "github-actions"}
+        self.checks.append({"name": name, "status": status, "conclusion": conclusion, "app": app})
 
     def add(self, *, draft: bool = False, body: str | None = "Mine.", files: list[str] = ()) -> dict:
         new = {"id": len(self.releases) + 1, "tag_name": TAG, "draft": draft, "body": body, "assets": []}
@@ -165,6 +331,10 @@ class FakeGitHub:
             if path.removeprefix("git/ref/tags/") not in self.tags:
                 raise release.Refused("gh api failed: HTTP 404")
             return {}
+        if path.startswith("commits/"):
+            assert "--paginate" in args and "--slurp" in args
+            assert path.split("?")[0].removeprefix("commits/").removesuffix("/check-runs").isalnum()
+            return [{"check_runs": self.checks[:1]}, {"check_runs": self.checks[1:]}]
         if path.startswith("releases?"):
             assert "--paginate" in args and "--slurp" in args
             return [[{"tag_name": "v0.0.1", "draft": False, "body": "", "assets": []}], self.releases]

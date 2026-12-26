@@ -22,7 +22,10 @@
   while the files do, so a new SkyNet bundle finds the model already
   installed and does not download it again. When the model changes (new
   files or revision), or anything else in this package, give it a new
-  ProductCode and raise Version. build-setup.ps1 gives every build of the
+  ProductCode and raise Version; then also add
+  Schedule="afterInstallInitialize" to MajorUpgrade (as in skynet.wxs), so a
+  failed upgrade keeps the old model. Not before: MajorUpgrade does nothing
+  while the ProductCode stays. build-setup.ps1 gives every build of the
   same package the same package code, so a newer setup can repair a model
   that an older one installed.
 -->

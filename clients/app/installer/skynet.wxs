@@ -37,8 +37,11 @@
     <SummaryInformation Description="SkyNet for Windows" />
 
     <!-- Same-version builds replace each other too, so a rebuilt MSI never
-         installs a second SkyNet beside the first. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of SkyNet is already installed." />
+         installs a second SkyNet beside the first. The older version is
+         removed inside this install's transaction (after InstallInitialize):
+         an upgrade that fails or is cancelled brings it back. WiX's default,
+         afterInstallValidate, removes it before, for good. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of SkyNet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Apps & features: the SkyNet mark, a link, no Modify (there is nothing to choose). -->

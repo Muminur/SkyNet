@@ -14,6 +14,7 @@ from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
+WAIT_SLICE_S = 0.05  # how often a `wait` looks whether the user stopped it
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 
 
@@ -78,7 +79,7 @@ class Executor:
 
     async def _post_events(self, res: ExecResult) -> None:
         prev: OSEvent | None = None
-        count = self.user_event_count if self.live and res.command.verb == "type" else None
+        count = self.user_event_count if self.live and res.command.verb in ("type", "wait") else None
         before = count() if count is not None else 0
         posted = 0
         for index, ev in enumerate(res.events, 1):
@@ -86,7 +87,22 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if ev.kind == "sleep":
-                await asyncio.sleep(ev.ms / 1000.0)
+                # In slices: a stop or a takeover must not leave a held key or
+                # button down until the end of a long `wait`.
+                loop = asyncio.get_running_loop()
+                end = loop.time() + ev.ms / 1000.0
+                while True:
+                    await asyncio.sleep(max(0.0, min(WAIT_SLICE_S, end - loop.time())))
+                    if self.killswitch.stopped or loop.time() >= end:
+                        break
+                    if count is not None and count() != before:
+                        break
+                if self.killswitch.stopped:
+                    res.error = "stopped by kill switch"
+                    break
+                if count is not None and count() != before:
+                    res.error = "wait interrupted by user input"
+                    break
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
