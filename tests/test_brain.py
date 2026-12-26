@@ -1,16 +1,21 @@
 import asyncio
+import re
+from pathlib import Path
 from unittest.mock import patch
 
 from skynet.act.ax import AXElement
-from skynet.act.executor import Executor
+from skynet.act.executor import Executor, ExecResult
 from skynet.act.quartz import DryRunBackend
 from skynet.brain import Brain, BrainConfig, timing_table
+from skynet.brain.loop import DONE_TURNS, QUIET_LEAST_S, TALK_STUCK, TALK_TURNS, UNSEEN_DONE
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
 from skynet.decide.fake import FakeDecider
+from skynet.decide.local import LocalDecider
 from skynet.providers.fake import FakeProvider
 from skynet.safety.gate import SafetyGate
 from skynet.safety.killswitch import KillSwitch
+from skynet.server.dispatch import RECOVERY_HINTS, STALE_HINT
 from skynet.types import DisplayGeometry, Frame
 
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
@@ -186,7 +191,9 @@ def clicks(backend):
 def test_early_step_done_ends_task_before_the_next_turn_acts():
     # The model would click again; step_done already sees the task complete.
     scripts = ["click 10 10\n", 'click 20 20\ndone "x"\n']
-    decider = FakeDecider({"risk": 0, "step_done": 0.9}, delay_s=0.05)
+    # Longer than the pause before a turn (QUIET_S): a quicker answer ends the
+    # task without the second model call.
+    decider = FakeDecider({"risk": 0, "step_done": 0.9}, delay_s=0.7)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("t"))
@@ -196,6 +203,14 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
     assert len(provider.calls) == 2
     assert len(clicks(backend)) == 1
     assert [t.command for t in result.timings] == ["click 10 10"]
+
+
+def test_a_quick_early_step_done_saves_the_next_model_call():
+    brain, provider, backend, _ = make(["click 10 10\n", "click 20 20\n"], app_response_timeout_s=0.05)
+    brain.cfg.dry_run = False
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done" and result.turns == 1
+    assert len(provider.calls) == 1 and len(clicks(backend)) == 1
 
 
 def test_early_step_done_below_threshold_lets_the_turn_act():
@@ -727,6 +742,155 @@ def test_a_whole_question_stays_one_when_the_user_moves_the_mouse():
     brain._turn = then_mouse
     result = asyncio.run(brain.run("log in"))
     assert result.status == "asked" and len(provider.calls) == 1
+
+
+def test_a_whole_question_stays_one_when_the_screen_changes_just_after_it():
+    brain, provider, _, _ = make(['say "Which account?"\n', 'done "ok"\n'], dry_run=False, replan_check=False)
+    turn = brain._turn
+
+    async def then_replan(n):
+        ended = await turn(n)
+        brain.interrupt("needs_replan")
+        return ended
+
+    brain._turn = then_replan
+    result = asyncio.run(brain.run("log in"))
+    assert result.status == "asked" and len(provider.calls) == 1
+
+
+def _local(script, moves=True, **cfg):
+    """A live run with the default decider, on a screen that answers every action."""
+    brain, provider, backend, _ = _live(script, decider=LocalDecider(), **cfg)
+    if moves:
+        _screen_moves_after_each_action(brain)
+    return brain, provider, backend
+
+
+def test_a_done_written_with_an_action_is_confirmed_on_a_new_picture():
+    """The default decider never sees the screen: it has no verdict to give."""
+    brain, provider, backend = _local(['click 10 10\ndone "saved"\n', 'done "saved"\n'])
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "done" and len(provider.calls) == 2 and len(clicks(backend)) == 1
+    assert UNSEEN_DONE in _context(provider, 1)
+
+    # `done` alone, on a picture taken after the last action, needs no more turns.
+    for first in ("click 10 10\n", 'note "seen"\n'):
+        brain, provider, _ = _local([first, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(provider.calls) == 2, first
+        assert UNSEEN_DONE not in _context(provider, 1)
+
+
+def test_a_done_that_always_comes_with_another_action_ends_unverified():
+    scripts = [f'click {10 * i} 10\ndone "saved"\n' for i in range(1, 9)]
+    brain, provider, _ = _local(scripts, max_turns=8)
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "unverified" and len(provider.calls) == DONE_TURNS
+    assert "without seeing the result of its last action (it said so 4 times in a row)" in result.error
+
+
+def test_a_done_the_check_never_accepts_ends_the_run():
+    brain, provider, _, _ = _live('done "booked"\n', max_turns=20)
+    result = asyncio.run(brain.run("book it"))
+    assert result.status == "unverified" and len(provider.calls) == DONE_TURNS
+    assert "4 times in a row" in result.error
+
+
+def test_a_model_that_only_talks_is_stopped():
+    brain, provider, _, _ = _live("I cannot install software here.\n", max_turns=20)
+    result = asyncio.run(brain.run("install it"))
+    assert result.status == "stuck" and len(provider.calls) == TALK_TURNS
+    assert result.notice == TALK_STUCK and "cannot install" not in result.notice
+    # One reply without a command is no reason to stop.
+    talk = "Let me think.\n"
+    brain, provider, _, _ = _live(
+        [talk, talk, "click 10 10\n", talk, talk, 'say "Which one?"\n'], early_done_threshold=None
+    )
+    assert asyncio.run(brain.run("t")).status == "asked" and len(provider.calls) == 6
+
+
+def _settles(brain):
+    """How long the brain waited for the screen before each turn, in ms."""
+    waits = []
+
+    class Log:
+        def event(self, type_, **fields):
+            if type_ == "turn":
+                waits.append(fields.get("settle_ms"))
+
+    brain.telemetry = Log()
+    return waits
+
+
+def test_an_action_is_waited_for_once_and_a_line_never_sent_not_at_all():
+    scripts = ["click 10 10\n", 'note "a"\n', 'note "b"\n', 'done "ok"\n']
+    brain, _, _, _ = _live(scripts, decider=FakeDecider({"step_done": 0.6}))
+    brain.cfg.app_response_timeout_s = 0.3
+    waits = _settles(brain)
+    assert asyncio.run(brain.run("t")).status == "done"
+    assert waits[0] is None and waits[1] >= 290 and waits[2:] == [None, None]
+
+    for refused in (True, False):
+        brain, _, _, _ = _live(["click 10 10\n", 'done "ok"\n'], decider=FakeDecider({"step_done": 0.6}))
+        brain.cfg.app_response_timeout_s = 0.3
+        brain.stops_on_refused_line = False
+
+        async def fails(cmd, frame, refused=refused):
+            return ExecResult(cmd, error="it failed" if cmd.verb == "click" else None, refused=refused)
+
+        brain.executor.execute = fails
+        waits = _settles(brain)
+        assert asyncio.run(brain.run("t")).status == "done"
+        assert waits[1] is None if refused else waits[1] >= 290, "an unknown failure may have acted"
+
+
+def test_a_stop_or_a_takeover_in_the_pause_before_a_turn_sends_nothing_to_the_model():
+    for how, status, calls in [("stop", "stopped", 1), ("mouse", "done", 2)]:
+        brain, provider, _, _ = _live(["click 10 10\n", 'done "ok"\n'], decider=FakeDecider({"step_done": 0.6}))
+        quiet, made = brain._quiet, []
+
+        async def interrupted(early, how=how, quiet=quiet, brain=brain, provider=provider, made=made):
+            if not made:
+                brain.killswitch.trigger("Esc") if how == "stop" else brain.interrupt("user mouse_down")
+            await quiet(early)
+            made.append(len(provider.calls))
+
+        brain._quiet = interrupted
+        result = asyncio.run(brain.run("t"))
+        assert (result.status, len(provider.calls), result.turns) == (status, calls, calls), how
+        assert made[0] == 1
+        if how == "mouse":
+            assert "The user interrupted; re-check the screen before acting." in _context(provider, 1)
+
+
+def test_the_next_turn_waits_for_new_pixels_to_come_to_rest():
+    brain, _, _, _ = _live("click 10 10\n")
+
+    async def go():
+        loop, frames = asyncio.get_running_loop(), []
+
+        def push(i):
+            frames.append(loop.time())
+            brain.ring.push(Frame(f"part {i}".encode(), 1280, 831, brain.clock.now(), changed=True))
+
+        for i in range(4):
+            loop.call_later(0.08 * i, push, i)
+        await asyncio.sleep(0.02)
+        await brain._quiet(None)
+        assert len(frames) == 4 and loop.time() - frames[-1] >= QUIET_LEAST_S - 0.03
+        start = loop.time()
+        await brain._quiet(None)
+        assert loop.time() - start < 0.1, "at rest already"
+
+    asyncio.run(go())
+
+
+def test_the_two_brains_tell_the_model_the_same():
+    """planner.rs has no Python to share these words with."""
+    source = Path(__file__).parents[1] / "clients/brain/server/src/planner.rs"
+    rust = re.sub(r"\\\n\s*", "", source.read_text(encoding="utf-8").replace("\r\n", "\n")).replace('\\"', '"')
+    for words in (UNSEEN_DONE, STALE_HINT, *RECOVERY_HINTS.values()):
+        assert words in rust, words
 
 
 def test_the_model_is_told_who_interrupted():

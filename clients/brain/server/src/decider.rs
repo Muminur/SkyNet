@@ -129,6 +129,12 @@ pub trait Decider: Send {
     fn text_only(&self) -> bool {
         false
     }
+    /// Whether it can tell from a screenshot that a task is done. One that
+    /// cannot gives `step_done` no verdict, and the planner's model looks
+    /// once more instead (`Brain::run`).
+    fn judges_done(&self) -> bool {
+        true
+    }
     fn decide(
         &mut self,
         questions: &[Question],
@@ -238,6 +244,11 @@ impl Decider for LocalDecider {
         "local"
     }
 
+    /// It never sees the screen.
+    fn judges_done(&self) -> bool {
+        false
+    }
+
     fn decide(&mut self, questions: &[Question], text: &str, _: &[Image], _: Option<Duration>) -> Result<Vec<Answer>, DecideError> {
         let start = Instant::now();
         let r = local_res();
@@ -250,12 +261,13 @@ impl Decider for LocalDecider {
                 let mut a = Answer::new(&q.name, "local");
                 match q.kind {
                     Kind::Predicate => {
-                        a.probability = Some(match q.name.as_str() {
-                            "addressed_to_agent" if imperative(text) => 0.85,
-                            "addressed_to_agent" => 0.3,
-                            "needs_replan" => 0.1,
-                            _ => 0.5,
-                        });
+                        a.probability = match q.name.as_str() {
+                            "addressed_to_agent" if imperative(text) => Some(0.85),
+                            "addressed_to_agent" => Some(0.3),
+                            "needs_replan" => Some(0.1),
+                            "step_done" => None, // no verdict: a guess would pass for one
+                            _ => Some(0.5),
+                        };
                     }
                     Kind::Choice => {
                         let opts = q.options.clone().unwrap_or_default();
@@ -897,6 +909,9 @@ mod tests {
         assert_eq!(a[0].score, Some(4.0));
         assert_eq!(a[1].choice.as_deref(), Some("Send mail"));
         assert_eq!(normalized_score(&a[0], 5), Some(1.0));
+        // It cannot see the screen: no verdict on a task, not a guess that passes for one.
+        assert_eq!(l.decide(&[step_done()], "", &[], None).unwrap()[0].probability, None);
+        assert!(d.judges_done() && !l.judges_done());
         assert!(get_decider("openai:x", &Config::default()).is_err());
         assert_eq!(get_decider("openai", &Config::default()).unwrap().name(), "openai:gpt-6-luna");
     }

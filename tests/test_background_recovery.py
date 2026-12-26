@@ -20,7 +20,15 @@ import pytest
 from skynet.brain.prompt import BACKGROUND_HINT, system_prompt
 from skynet.decide.fake import FakeDecider
 from skynet.providers.fake import FakeProvider
-from skynet.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, STALE_HINT, recoverable
+from skynet.server.dispatch import (
+    CLIPBOARD_NOTICE,
+    MAX_RECOVERIES,
+    MAX_STALE,
+    RECOVERY_HINTS,
+    STALE_HINT,
+    posted_nothing,
+    recoverable,
+)
 from skynet.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, frame, send, until
@@ -196,6 +204,40 @@ def test_a_line_refused_as_stale_is_no_repeat(monkeypatch):
     asyncio.run(run())
     assert len(seen) == 5 and STALE_HINT in seen[3][1]
     assert not any("exactly the same actions" in context for _, context in seen)
+
+
+@pytest.mark.parametrize("line", ["click 10 10", 'type "hunter2"'])
+def test_a_target_that_never_holds_still_ends_the_task(monkeypatch, line):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[line]], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 20
+            await send(ws, "input.text.append", text="press play")
+            for i in range(MAX_STALE):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                await ws.send(frame(18 + i, "red" if i % 2 else "green"))
+                await refuse(ws, c, "stale_target")
+            error = await until(ws, "error")
+            assert "the screen kept changing at its target, 5 tries in a row" in error["message"]
+            assert "hunter2" not in error["message"]
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == MAX_STALE
+
+
+def test_only_a_known_refusal_is_said_to_have_posted_nothing():
+    for error in ("stale_target", "no_target_app", "element_disabled", "no_shortcut_key: nothing was typed"):
+        assert posted_nothing(error, "background"), error
+    assert posted_nothing("stale_target", "drive")
+    for error in ("no acknowledgement", "uia: act: gone", "input: post: denied", "no_accessibility: x", "boom"):
+        assert not posted_nothing(error, "background"), error
+    assert not posted_nothing("no_target_app", "drive")
+    assert not posted_nothing("no_target_app", "background", {"observed": {"typed": 3}})
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):
