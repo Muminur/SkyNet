@@ -233,6 +233,8 @@ class ProviderGrounder:
         async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
             text += chunk
         t = getattr(self.provider, "timing", None)
+        if getattr(t, "cut", None):
+            text = text[: text.rfind("\n") + 1]  # `click 640 35` may be the start of `click 640 352`
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
         for line in text.splitlines():

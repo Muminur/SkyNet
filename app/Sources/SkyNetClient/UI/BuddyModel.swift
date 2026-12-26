@@ -137,7 +137,27 @@ public final class BuddyModel: ObservableObject {
         set(state: s, text: s == .working ? String((detail ?? label).prefix(28)) : (s == .idle ? "" : label))
     }
 
-    public func set(state s: BuddyState, text: String? = nil) {
+    /// Said whenever there is nothing newer to say, until it is taken back:
+    /// it takes the place of "Paused" and of the empty resting state.
+    public var standing: String? {
+        didSet {
+            guard standing != oldValue else { return }
+            if let standing {
+                showError(standing)
+            } else if let oldValue, state == .error, labelText == CompanionNotice.fit(oldValue) {
+                set(state: .idle, text: "")
+            }
+        }
+    }
+
+    public func set(state wanted: BuddyState, text wantedText: String? = nil) {
+        var s = wanted, text = wantedText
+        if let standing, s == .idle || s == .paused {
+            let line = CompanionNotice.fit(standing)
+            if state == .error && labelText == line { return }  // shown already
+            s = .error
+            text = line
+        }
         let changed = s != state
         state = s
         labelText = text ?? s.word
@@ -278,13 +298,6 @@ public final class BuddyModel: ObservableObject {
     }
 
     var tracePath: (points: [CGPoint], start: Double, duration: Double)?
-
-    /// Async variant for the executor: returns once the Drop has landed.
-    public func flyAndLand(to target: CGPoint) async {
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { self.fly(to: target) { c.resume() } }
-        }
-    }
 
     public func clickRipple(at p: CGPoint) { ripple = (p, Self.now) }
 

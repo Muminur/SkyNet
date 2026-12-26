@@ -189,8 +189,18 @@ async def test_without_speech_signals_a_transcript_counts_with_a_voice_after_the
     st.says(WORDS, say("late"))
     await st.settle()
     assert st.ran == [] and st.cancelled() == ["late"]
+    # The rest of the sentence the stop fell into is not new, and neither is a
+    # call of the turn that ran then.
     st.hear(tone(0.04))
-    st.says(WORDS, say("new"))
+    st.says(WORDS, say("late2"))
+    await st.settle()
+    assert st.cancelled() == ["late2"]
+    st.at(101.0)
+    st.hear(tone(0.04))
+    st.says(WORDS, say("late3"))
+    await st.settle()
+    assert st.ran == [] and st.cancelled() == ["late3"]
+    st.says(LiveEvent("interrupted"), say("new"))
     await st.settle()
     assert st.ran == ["new"]
 
@@ -413,7 +423,7 @@ async def test_nobody_asks_the_model_to_go_on_after_a_refusal(st):
 
 @pytest.mark.parametrize("backend", [OpenAIRealtimeBackend, QwenOmniBackend])
 def test_a_dropped_call_gets_its_output_and_no_request_for_a_reply(backend):
-    b, sent = backend.__new__(backend), []
+    b, sent = backend(api_key="k"), []
 
     async def send(payload):
         sent.append(payload["type"])
@@ -421,6 +431,7 @@ def test_a_dropped_call_gets_its_output_and_no_request_for_a_reply(backend):
     b._send = send
     asyncio.run(b.send_tool_result("c1", "say", {"ok": False}, reply=False))
     assert sent == ["conversation.item.create"]
+    b.turns.call("", "c1")
     asyncio.run(b.send_tool_result("c1", "say", {"ok": True}))
     assert sent[1:] == ["conversation.item.create", "response.create"]
 
@@ -437,8 +448,8 @@ def test_gemini_gets_the_same_one_message_for_a_dropped_call():
 
 
 @staged
-async def test_typing_starts_a_task_and_does_not_wake_live(st):
-    """Typed text goes to the planner: Live has heard nothing new."""
+async def test_typing_is_a_task_when_the_model_takes_no_text(st):
+    """With a model that takes no text (the fake one, Qwen)."""
     st.says(say("old"))
     await st.s.stop()
     await st.s.receive(json.dumps({"type": "input.text.append", "data": {"text": "scroll down"}}))

@@ -225,6 +225,10 @@ public enum Disclosure {
     /// The line under it, next to the Private mode link.
     public static let privateModeHint = "Private mode sends only the windows of one app you pick."
 
+    /// Instead of the two lines below while the screen is not captured.
+    public static let sharingOffTitle = "Screen sharing is off"
+    public static let sharingOff = "Screen sharing is off. SkyNet does not see your screen"
+
     /// The menu-bar line. While SkyNet works on something (a task, push to
     /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
     /// frames stay with the brain on this Mac until you ask: "Shared with

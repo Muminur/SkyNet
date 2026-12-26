@@ -35,6 +35,7 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
     audio_rate = 16_000
     prefers_crops = False
     vendor = "qwen"
+    takes_text = False  # its conversation.item.create is for tool results only
     function_call_event = "response.function_call_arguments.done"
 
     def url(self) -> str:

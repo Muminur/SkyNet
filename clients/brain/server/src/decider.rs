@@ -490,9 +490,9 @@ impl Decider for StructuredDecider {
             timeout,
         };
         let mut raw = String::new();
-        let stream = self.provider.stream(&req).map_err(DecideError::Failed)?;
+        let stream = self.provider.stream(&req).map_err(|e| DecideError::Failed(e.text))?;
         for chunk in stream {
-            raw.push_str(&chunk.map_err(DecideError::Failed)?.text);
+            raw.push_str(&chunk.map_err(|e| DecideError::Failed(e.text))?.text);
         }
         let mut raw = raw.trim().to_string();
         if raw.starts_with("```") && raw.ends_with("```") && raw.len() >= 6 {

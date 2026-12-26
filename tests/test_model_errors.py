@@ -134,11 +134,13 @@ def run_failing(monkeypatch, provider_fails):
 
 
 def test_brain_names_the_model_when_its_call_fails(monkeypatch):
+    monkeypatch.setattr("skynet.brain.loop.RETRY_WAITS_S", (0.0, 0.0))
     result = run_failing(monkeypatch, provider_fails=True)
     assert result.status == "error" and result.failed_model == "fake:scripted"
-    assert result.error == "ConnectError: refused, key [redacted] (llm.example)"
+    error = "ConnectError: refused, key [redacted] (llm.example) (tried 3 times)"
+    assert result.error == error
     message = failure_message(result)
-    assert message == "Model call failed (fake:scripted): ConnectError: refused, key [redacted] (llm.example)"
+    assert message == f"Model call failed (fake:scripted): {error}"
     assert "verification" not in message
 
 
