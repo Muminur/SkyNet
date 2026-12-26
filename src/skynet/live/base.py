@@ -58,7 +58,8 @@ class LiveEvent:
     """One thing that happened in the live session.
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
-          interrupted | activity | turn_complete | usage | error | closed
+          interrupted | activity | turn_complete | usage | error | closed |
+          typed (not the provider's: LiveAgent.typed sent words after a stop)
     """
 
     kind: str
@@ -70,6 +71,14 @@ class LiveEvent:
     audio: bytes = b""
     active: bool = False
     usage: Usage | None = None
+    # A tool call: the calls of one model turn share a batch (one Gemini
+    # message, one Realtime response; 0: not told). `asked`: whether its
+    # response was asked for before the newest stop ("old": it never runs) or
+    # after it ("new"); "": not known, so LiveAgent's own gate decides. `seq`:
+    # its place among all calls, given by LiveAgent.
+    batch: int = field(default=0, compare=False)
+    asked: str = field(default="", compare=False)
+    seq: int = field(default=0, compare=False)
 
 
 class LiveBackend(Protocol):
@@ -88,6 +97,11 @@ class LiveBackend(Protocol):
         on. It waits for the user."""
         ...
 
+    # Optional:
+    #   takes_text = True: what the user types after a stop may go to `send_text`
+    #   response_ids = True: its calls tell which response they are of (`asked`)
+    #   async send_frame_now(frame, note): send_frame past the rate cap
+    #   mark_stop(n): the user pressed stop, the n-th time
     def events(self) -> AsyncIterator[LiveEvent]: ...
     async def close(self) -> None: ...
 

@@ -52,6 +52,7 @@ class GeminiLiveBackend:
     max_fps = 1.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
     prefers_crops = False  # frames are a video stream: keep them whole
+    takes_text = True
 
     def __init__(
         self,
@@ -113,6 +114,12 @@ class GeminiLiveBackend:
             self.frames_sent += 1
         return ok
 
+    async def send_frame_now(self, frame: Frame, note: str = "") -> bool:
+        """Past the 1 fps cap: the picture after an action."""
+        if self.session is not None:
+            self.session._last_frame_at = None
+        return await self.send_frame(frame, note)
+
     async def send_text(self, text: str) -> None:
         await self.session.send_text(text)
 
@@ -122,6 +129,7 @@ class GeminiLiveBackend:
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
+        batch = 0
         while True:
             try:
                 msg = await s.recv_message()
@@ -135,9 +143,14 @@ class GeminiLiveBackend:
                 continue
             call = msg.get("toolCall")
             if isinstance(call, dict):
+                batch += 1
                 for fc in call.get("functionCalls") or []:
                     yield LiveEvent(
-                        "tool_call", call_id=str(fc.get("id", "")), name=fc.get("name", ""), args=fc.get("args") or {}
+                        "tool_call",
+                        call_id=str(fc.get("id", "")),
+                        name=fc.get("name", ""),
+                        args=fc.get("args") or {},
+                        batch=batch,
                     )
             cancel = msg.get("toolCallCancellation") or msg.get("tool_call_cancellation")
             if isinstance(cancel, dict):
