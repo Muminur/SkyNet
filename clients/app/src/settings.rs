@@ -26,6 +26,10 @@ pub struct Settings {
     pub decider: String,
     /// Speech to text, for the brain's voice paths (empty: no voice).
     pub stt: String,
+    /// Setup's model step was passed, so `provider` was chosen: setup that
+    /// comes back shows it, also when it is the Demo.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub provider_chosen: bool,
     /// Setup's Voice step was passed, so `stt` was chosen: setup that comes
     /// back shows it, also when it is the default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -98,6 +102,7 @@ impl Default for Settings {
             provider: "fake:demo".into(),
             decider: "local".into(),
             stt: "openai:gpt-4o-mini-transcribe".into(),
+            provider_chosen: false,
             stt_chosen: false,
             mode: "dry-run".into(),
             app: String::new(),

@@ -126,11 +126,18 @@ fn temporary(path: &Path) -> PathBuf {
 
 /// Whether `name` is a temporary file that another run left for the file
 /// called `of` (this one's may be in use): `.<of>.<process>-<number>.tmp`, or
-/// `.<of>.<process>.tmp` from the versions up to 0.3.1.
+/// `.<of>.<process>.tmp` from the versions up to 0.3.1. `of` may also be a
+/// copy of it set aside (`<of>.unreadable-<time>`), which was being masked.
 fn is_left_over(name: &str, of: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let id = name.strip_prefix('.').and_then(|r| r.strip_prefix(of)).and_then(|r| r.strip_prefix('.'));
-    let Some(id) = id.and_then(|r| r.strip_suffix(".tmp")) else { return false };
+    let Some(mut id) = id.and_then(|r| r.strip_suffix(".tmp")) else { return false };
+    if let Some((time, rest)) = id.strip_prefix("unreadable-").and_then(|r| r.split_once('.')) {
+        if !digits(time) {
+            return false;
+        }
+        id = rest;
+    }
     let (process, number) = id.split_once('-').unwrap_or((id, "0"));
     digits(process) && digits(number) && process != std::process::id().to_string()
 }
@@ -311,8 +318,27 @@ mod tests {
         let dir = scratch("left-over");
         let path = dir.join("n.json");
         let own = temporary(&path).file_name().unwrap().to_str().unwrap().to_string();
-        let kept = ["n.json", ".n.json.tmp", ".n.json.x-1.tmp", ".n.json.1-.tmp", ".m.json.1-2.tmp", "n.json.1.tmp", &own];
-        for name in kept.into_iter().chain([".n.json.1.tmp", ".n.json.1-2.tmp"]) {
+        let copy = dir.join("n.json.unreadable-5");
+        let own_copy = temporary(&copy).file_name().unwrap().to_str().unwrap().to_string();
+        let kept = [
+            "n.json",
+            ".n.json.tmp",
+            ".n.json.x-1.tmp",
+            ".n.json.1-.tmp",
+            ".m.json.1-2.tmp",
+            "n.json.1.tmp",
+            &own,
+            // A copy set aside stays, and so does what is not SkyNet's.
+            "n.json.unreadable-5",
+            &own_copy,
+            ".n.json.unreadable-5.tmp",
+            ".n.json.unreadable-x.1-2.tmp",
+            ".n.json.unreadable-5.x.1-2.tmp",
+            ".m.json.unreadable-5.1-2.tmp",
+            "report.tmp",
+            "~report.1-2.tmp",
+        ];
+        for name in kept.into_iter().chain([".n.json.1.tmp", ".n.json.1-2.tmp", ".n.json.unreadable-5.1-2.tmp"]) {
             std::fs::write(dir.join(name), "x").unwrap();
         }
         std::fs::create_dir(dir.join(".n.json.3-4.tmp")).unwrap();

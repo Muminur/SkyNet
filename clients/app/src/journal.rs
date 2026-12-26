@@ -42,6 +42,9 @@ enum Save {
 struct Disk {
     /// The number of the newest state written (`Journal::taken`).
     written: u64,
+    /// The newest one tried, written or not: none older is written after it
+    /// (it may hold a password that was learned in between).
+    tried: u64,
     writes: u64,
 }
 
@@ -54,13 +57,14 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    /// None when a newer state is on the disk already: it stays.
+    /// None when a newer state was written, or tried and is still to come.
     fn write(&self) -> Option<Result<(), String>> {
         let text = self.history.text();
         let mut disk = lock(&self.disk);
-        if self.n <= disk.written {
+        if self.n <= disk.tried {
             return None;
         }
+        disk.tried = self.n;
         let saved = text.and_then(|t| crate::paths::write_atomic(&self.path, t));
         if saved.is_ok() {
             disk.written = self.n;
@@ -156,20 +160,31 @@ pub fn save_on_panic() {
     }
 }
 
-/// False when `journal` stays locked for `wait` (perhaps by this thread).
+/// False when `journal` or its file stays locked for `wait` (perhaps by this
+/// thread, so neither is waited for longer).
 fn flush_if_free(journal: &Mutex<Journal>, wait: Duration) -> bool {
     let end = Instant::now() + wait;
     loop {
-        match journal.try_lock() {
-            Ok(mut j) => j.flush(),
-            Err(TryLockError::Poisoned(e)) => e.into_inner().flush(),
-            Err(TryLockError::WouldBlock) if Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+        if let Some(mut j) = try_lock(journal) {
+            let disk = j.disk.clone();
+            // (The thread that panics may be the one that writes.)
+            if let Some(mut disk) = try_lock(&disk) {
+                j.flush_to(&mut disk);
+                return true;
             }
-            Err(TryLockError::WouldBlock) => return false,
         }
-        return true;
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
@@ -446,20 +461,30 @@ impl Journal {
 
     /// Write what the disk does not have yet, after a write under way.
     pub fn flush(&mut self) {
-        let behind = lock(&self.disk).written < self.taken;
+        let disk = self.disk.clone();
+        self.flush_to(&mut lock(&disk));
+    }
+
+    fn flush_to(&mut self, disk: &mut Disk) {
+        let behind = disk.written < self.taken;
         // (Never over a file that holds something unread. A save that failed
         // is tried again.)
         let known = self.history_file.as_ref().is_some_and(UserFile::known);
         if (self.dirty || behind) && known {
-            self.write_now();
+            self.write_to(disk);
         }
     }
 
     fn write_now(&mut self) {
+        let disk = self.disk.clone();
+        self.write_to(&mut lock(&disk));
+    }
+
+    fn write_to(&mut self, disk: &mut Disk) {
         self.dirty = false;
         let (Some(f), Ok(text)) = (&mut self.history_file, self.history.text()) else { return };
         self.taken += 1;
-        let mut disk = lock(&self.disk);
+        disk.tried = self.taken;
         if f.write(&text).is_ok() {
             disk.written = self.taken;
             disk.writes += 1;
@@ -1210,11 +1235,19 @@ mod tests {
     #[test]
     fn a_step_is_saved_within_the_interval() {
         let (dir, path, j) = running("soon", Duration::from_millis(50));
+        let start = Instant::now();
         for n in 1..=20 {
             lock(&j).step("s_1", wait_step(n));
         }
-        wait_for("the steps", || on_disk(&path).tasks[0].steps.len() == 21);
-        assert!(writes(&j) < 12, "{} writes", writes(&j));
+        // (The file may be on its way into place at the moment of a read.)
+        let steps = || {
+            let read = std::fs::read_to_string(&path).ok().and_then(|t| History::parse(&t).ok());
+            read.and_then(|h| h.tasks.first().map(|t| t.steps.len()))
+        };
+        wait_for("the steps", || steps() == Some(21));
+        // Between two writes the interval passes, however slow the machine is.
+        let (n, most) = (writes(&j), 2 + 2 + start.elapsed().as_millis() as u64 / 50);
+        assert!(n <= most, "{n} writes, at most {most} are due");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1253,6 +1286,44 @@ mod tests {
         let j = Mutex::new(Journal::new(None, MemoryStore::open(&temp("hang").join("memory.json")), false));
         let _held = lock(&j);
         assert!(!flush_if_free(&j, Duration::from_millis(20)));
+    }
+
+    /// Nor when the thread that writes the file is the one that panics.
+    #[test]
+    fn a_panic_while_the_file_is_written_does_not_hang() {
+        let (dir, path, j) = running("hang-disk", NEVER);
+        lock(&j).step("s_1", wait_step(1));
+        let disk = lock(&j).disk.clone();
+        let held = lock(&disk);
+        assert!(!flush_if_free(&j, Duration::from_millis(20)));
+        drop(held);
+        assert!(flush_if_free(&j, Duration::ZERO));
+        assert_eq!(on_disk(&path).tasks[0].steps.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The masked state could not be saved (a scanner holds the file), and
+    /// the thread is only now done with the one from before the password.
+    #[test]
+    fn an_older_state_is_not_written_after_a_newer_one_failed() {
+        let (dir, path, j) = running("floor", NEVER);
+        lock(&j).step("s_1", Step { line: "say hunter2x".into(), ..wait_step(1) });
+        let old = lock(&j).snapshot().unwrap();
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap(); // no save can take its place
+        lock(&j).forget_secret("hunter2x");
+        assert!(matches!(lock(&j).history_trouble(), Some(Trouble::Unsaved(_))));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!(old.write(), None);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("hunter2x"));
+        // The masked one is still made up for.
+        lock(&j).retry_now();
+        assert!(lock(&j).history_trouble().is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("say ") && !text.contains("hunter2x"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A state taken before a password was learned never replaces the masked

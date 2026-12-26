@@ -711,7 +711,7 @@ mod app {
         w.set_voice_index(f.voice_index());
         sync_setup_keys(w, f, keys, st);
         w.set_at_login(f.at_login);
-        w.set_leave_note(f.leave_note(s).into());
+        w.set_leave_note(f.leave_note(s, onboarding::left_download(s, speech_model::models_root_now)).into());
     }
 
     /// Onboarding's Try it as it stands: the line and the planned steps.
@@ -1673,17 +1673,9 @@ mod app {
         }
         if args.iter().any(|a| a == skynet_app::forget::FLAG) {
             // The uninstaller, "Remove my data" ticked: no window, no brain.
-            use skynet_app::paths;
-            // Only with the real folders known (paths' fallbacks point into ~\.skynet).
-            let known = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
-            let (Some(home), Some(_), Some(_)) = (known("USERPROFILE"), known("APPDATA"), known("LOCALAPPDATA")) else {
-                return Err("USERPROFILE, APPDATA or LOCALAPPDATA is not set: nothing removed".into());
-            };
-            let brain_home = std::path::PathBuf::from(home).join(".skynet");
-            let local = paths::local_dir();
-            let list = local.with_file_name("Temp").join(skynet_app::forget::LIST_NAME);
+            let when = skynet_app::history::date_time(skynet_app::history::now_ms(), skynet_windows::win::desktop::utc_offset_s());
             let keys = || skynet_app::secrets::CredentialStore.delete_all();
-            return skynet_app::forget::run(&paths::data_dir(), &local, &brain_home, keys, &list);
+            return skynet_app::forget::run(skynet_app::forget::known_folder, keys, &when);
         }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
@@ -3376,11 +3368,8 @@ mod app {
                     Leave::Close => {
                         let _ = w.hide();
                         let dark = dark_now(&s);
-                        // Voice on this PC was picked before setup was closed early.
-                        if s.stt_chosen
-                            && s.onboarding < onboarding::VERSION
-                            && let Some(m) = speech_model::after_setup(&s.stt, &speech_model::models_root_now())
-                        {
+                        // "Leave setup?" said so (`leave_note`).
+                        if let Some(m) = onboarding::left_download(&s, speech_model::models_root_now) {
                             sp.download(m.spec, true);
                         }
                         start(s, Why::Saved, None); // a no-op when the session already runs these settings
@@ -3677,7 +3666,12 @@ mod app {
             panels::lock(&journal_closing).flush();
             let _ = slint::quit_event_loop();
         });
-        slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+        let ended = slint::run_event_loop_until_quit().map_err(|e| e.to_string());
+        if ended.is_err() {
+            // Not a quit that was asked for: what is unsaved first. The rest
+            // of the quit follows all the same.
+            panels::lock(&journal_end).flush();
+        }
         // First: a SkyNet started from here on waits for this one to end,
         // however long the rest takes.
         instance.leave();
@@ -3704,6 +3698,6 @@ mod app {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stop(),
             Err(std::sync::TryLockError::WouldBlock) => skynet_app::applog::line("quit while the brain was starting"),
         }
-        Ok(())
+        ended
     }
 }

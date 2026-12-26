@@ -417,7 +417,7 @@ skynet-brain --version                                      # the version (--hel
 skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live (and whether its company is allowed); pings each keyed vendor
 skynet-brain models openrouter                              # list a provider's models (also vercel)
 skynet-brain models ollama                                  # what a local server serves (also lmstudio, vllm, openai-compatible; --json)
-skynet-brain notes list                                     # per-app notes (also: add APP TEXT, replace APP OLD [NEW], remove APP, clear)
+skynet-brain notes list                                     # per-app notes (also: add APP TEXT, replace APP OLD [NEW], remove APP, clear; replace without NEW removes that note, an empty NEW is an error)
 skynet-brain speech-model install parakeet:v3               # download an on-device speech model (status, remove)
 skynet-brain replay runs/                                   # timing table of a run log (--runs-dir DIR writes them)
 skynet-brain bench --provider anthropic:<model>             # time a provider

@@ -101,8 +101,10 @@ Credential Manager and the brain's own files in `%USERPROFILE%\.skynet`
 (not `models`). It goes file by file, so a file another program holds costs
 only that file, and it never follows a link out of these folders. What it
 removed, and what stays and why, is in
-`%LOCALAPPDATA%\Temp\SkyNet-data-removal.txt`; the last page names that file,
-because the setup cannot learn the result itself. Without a window: `/uninstall /quiet RemoveUserData=1`.
+`%LOCALAPPDATA%\Temp\SkyNet-data-removal.txt`, with the date and time; the
+last page names that file, because the setup cannot learn the result itself.
+Where the folders are is asked of Windows, not read from environment
+variables; without an answer nothing is removed. Without a window: `/uninstall /quiet RemoveUserData=1`.
 It never runs on an upgrade. Otherwise your data stays, so a reinstall
 picks up where you left off (the table under "Install, uninstall" below
 says how to remove it by hand). If you had downloaded the model in

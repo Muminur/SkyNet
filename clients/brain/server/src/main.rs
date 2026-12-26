@@ -44,6 +44,7 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
                      skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]\n       \
+                     \x20   (replace: without NEW the note OLD is removed; an empty NEW is an error)\n       \
                      skynet-brain replay [RUN.jsonl | runs/]\n       \
                      skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]\n       \
                      skynet-brain run --text TEXT [--provider SPEC] [--decider SPEC] [--live [--yes-live] [--private APP]] \

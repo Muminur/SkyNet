@@ -408,6 +408,12 @@ pub fn mode_word(mode: &str) -> String {
 
 // ------------------------------------------------------------------- time
 
+/// "2026-07-30 14:05", for a file.
+pub fn date_time(ms: u64, offset_s: i64) -> String {
+    let (y, mo, d, h, mi) = civil(ms, offset_s);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
 /// (year, month 1-12, day, hour, minute) of a UTC time in ms, shifted by
 /// `offset_s` (local time = UTC + offset).
 pub fn civil(ms: u64, offset_s: i64) -> (i64, u32, u32, u32, u32) {
