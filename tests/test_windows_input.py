@@ -98,13 +98,29 @@ def test_scroll_directions_and_wheel_units(backend):
     from skynet.act.events import OSEvent
 
     b, sent = backend
-    b.post(OSEvent("scroll", 10, 20, dx=-2, dy=-3))  # CG: dy -3 = down, dx -2 = right
+    b.post(OSEvent("scroll", 10, 20, dx=-5, dy=-9))  # CG: dy -9 = down, dx -5 = right
     inputs = sent[-1]
     assert inputs[0].mi.dwFlags & W.MOUSEEVENTF_MOVE
     wheels = [i for i in inputs if i.mi.dwFlags in {W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL}]
     assert [i.mi.dwFlags for i in wheels] == [W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL]
-    assert signed32(wheels[0].mi.mouseData) == -360  # 3 lines down
-    assert signed32(wheels[1].mi.mouseData) == 240  # 2 lines right
+    assert signed32(wheels[0].mi.mouseData) == -360  # 9 lines down: 3 notches of 3 lines
+    assert signed32(wheels[1].mi.mouseData) == 240  # 5 lines right: 2 notches
+
+
+@pytest.mark.parametrize(
+    ("lines", "data"),
+    [(1, 120), (2, 120), (4, 120), (5, 240), (9, 360), (819, 32760), (820, 32760), (53_687_091, 32760)],
+)
+def test_wheel_lines_become_whole_notches_within_the_wheel_range(backend, lines, data):
+    """The same numbers as the Rust client (clients/windows/src/keys.rs)."""
+    from skynet.act.events import OSEvent
+
+    b, sent = backend
+    for sign in (1, -1):
+        b.post(OSEvent("scroll", dy=sign * lines))
+        assert [signed32(i.mi.mouseData) for i in sent[-1]] == [sign * data]
+        b.post(OSEvent("scroll", dx=sign * lines))
+        assert [signed32(i.mi.mouseData) for i in sent[-1]] == [-sign * data]
 
 
 def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
