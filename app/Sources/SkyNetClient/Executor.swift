@@ -852,6 +852,12 @@ public final class Executor {
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
             }
+            // With something held this stands in for a press that would have
+            // reached the element behind any window: the click must land on
+            // the target app too, even when the whole screen is shared.
+            let restricted = restrictClicksToTarget
+            if !held.isEmpty { restrictClicksToTarget = true }
+            defer { restrictClicksToTarget = restricted }
             switch c {
             case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
             default: return execute(c, mapping: m)

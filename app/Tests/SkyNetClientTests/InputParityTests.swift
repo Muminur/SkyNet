@@ -65,6 +65,16 @@ import Testing
         #expect(enterText().via == "ax-insert" && inserts == 1)
     }
 
+    @Test func typingWithCmdHeldUsesTheKeysOfTheCharacters() {
+        let cmd = Keys.flags(for: ["cmd"]), shift = Keys.flags(for: ["shift"])
+        #expect(CGEventPoster.isChord(cmd) && CGEventPoster.isChord(shift | Keys.flags(for: ["control"])))
+        #expect(!CGEventPoster.isChord(0) && !CGEventPoster.isChord(shift))  // Shift still types text
+        let resolve: (String) -> KeyStroke? = { name in Keys.codes[name].map { KeyStroke(code: $0) } }
+        let want = [KeyStroke(code: 2), KeyStroke(code: 2, flags: shift), KeyStroke(code: 36)]
+        #expect(CGEventPoster.chordStrokes("dD\n", resolve: resolve) == want)
+        #expect(CGEventPoster.chordStrokes("d\u{1F600}", resolve: resolve) == nil)
+    }
+
     // MARK: Accessibility permission
 
     @Test func withoutAccessibilityPermissionInputIsRefusedNotReportedAsDone() {
