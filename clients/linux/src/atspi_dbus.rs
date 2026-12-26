@@ -29,6 +29,7 @@ const APPLICATION: &str = "org.a11y.atspi.Application";
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }

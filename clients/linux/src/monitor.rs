@@ -140,7 +140,6 @@ impl Drop for SignalSender {
 pub struct ChannelMonitor {
     rx: Receiver<Signal>,
     start: Instant,
-    dead: bool,
     stop: StopFlag,
     /// `idle()` keeps its own sender, so the channel never disconnects.
     _keep: Option<Sender<Signal>>,
@@ -154,7 +153,6 @@ impl ChannelMonitor {
             ChannelMonitor {
                 rx,
                 start: Instant::now(),
-                dead: false,
                 stop: stop.clone(),
                 _keep: None,
             },
@@ -180,7 +178,6 @@ impl ChannelMonitor {
         ChannelMonitor {
             rx,
             start: Instant::now(),
-            dead: false,
             stop: StopFlag::default(),
             _keep: Some(tx),
         }
@@ -193,14 +190,8 @@ impl ChannelMonitor {
             match self.rx.try_recv() {
                 Ok(Signal::User(e)) => out.push(e),
                 Ok(Signal::Stop) => out.extend(stop_events(self.start.elapsed().as_secs_f64())),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !self.dead {
-                        self.dead = true;
-                        out.extend(stop_events(self.start.elapsed().as_secs_f64()));
-                    }
-                    break;
-                }
+                // A thread that ends sends its stop before the channel closes.
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
         out
@@ -266,10 +257,9 @@ mod tests {
         assert!(kills(&m.drain(), &mut a), "the stop shortcut stops everything");
         assert_eq!(shortcut_activated("other"), None);
         drop(tx);
-        assert!(
-            kills(&m.drain(), &mut InputArbiter::new()),
-            "a dead monitor stops everything"
-        );
+        let died = m.drain();
+        assert!(kills(&died, &mut InputArbiter::new()), "a dead monitor stops everything");
+        assert_eq!(died.len(), 2, "one stop");
         assert!(m.drain().is_empty(), "reported once");
     }
 

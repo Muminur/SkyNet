@@ -247,13 +247,17 @@ fn ask<T: Transport>(c: &mut Client<T>, text: Option<&str>, budget: Duration) ->
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`.
+/// huge `--seconds` never overflows an `Instant`. When the app of Private mode
+/// exits, the task may have been to close it: the brain gets [`AFTER_CLOSE`]
+/// to say so, and nothing is looked at any more.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut captures = Captures::default();
+    // When the app was found to have exited.
+    let mut closed: Option<Duration> = None;
     loop {
         let now = elapsed();
         if now >= budget {
@@ -264,7 +268,8 @@ fn wait_for_task<T: Transport>(
             return Ok(());
         }
         let done = c.results.len();
-        let event = c.pump(captures.wait(now, budget))?;
+        let wait = if closed.is_some() { PUMP.min(budget - now) } else { captures.wait(now, budget) };
+        let event = c.pump(wait)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -280,14 +285,25 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
+        if let Some(since) = closed {
+            if now.saturating_sub(since) >= AFTER_CLOSE {
+                break;
+            }
+            continue;
+        }
         if c.results.len() > done {
             captures.command_ran(now);
         }
         if now >= captures.due {
-            captures.look(c, now, &mut elapsed)?;
+            match captures.look(c, now, &mut elapsed) {
+                Err(why) if why == TARGET_CLOSED => closed = Some(now),
+                looked => {
+                    looked?;
+                }
+            }
         }
     }
-    Err(TASK_TIMEOUT.into())
+    Err(if closed.is_some() { TARGET_CLOSED } else { TASK_TIMEOUT }.into())
 }
 
 /// The first picture, which the request goes with. A backend may not have one
@@ -334,6 +350,9 @@ const NOTHING_TO_SHOW: Duration = Duration::from_secs(2);
 pub const SHARING_ENDED: &str = "screen sharing ended, so SkyNet can no longer see the screen";
 /// The app of Private mode exited.
 const TARGET_CLOSED: &str = "the app was closed before the task ended";
+/// How long the brain may take to end the task after the app exited: its model
+/// may have to answer once more to say that it is done.
+const AFTER_CLOSE: Duration = Duration::from_secs(10);
 
 /// When to look at the screen next, and since when that has been failing.
 /// One capture that fails is an ordinary race (a window moved between the
@@ -660,6 +679,52 @@ mod tests {
             let ended = wait_for_task(&mut c, Duration::from_secs(30), ticking(300));
             assert_eq!(ended, Err(if exits { TARGET_CLOSED } else { TASK_TIMEOUT }.into()));
             assert_eq!(first_frame(&mut c, ticking(400)).is_err(), exits);
+        }
+    }
+
+    #[test]
+    fn a_task_that_closes_the_app_can_still_end_as_done() {
+        let esc = UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 1.0,
+        };
+        // What comes 3 s after the command that made the app exit.
+        for (then, outcome) in [
+            ("done", Ok(())),
+            ("stopped", Err("task stopped".to_string())),
+            ("esc", Ok(())),
+            ("nothing", Err(TARGET_CLOSED.into())),
+        ] {
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let (mut c, mut brain) = private(backends, |b| b.capture = Box::new(fakes::FakeCapture::new()));
+            let pressed = Rc::new(RefCell::new(Vec::new()));
+            let keys = pressed.clone();
+            c.set_user_monitor(Box::new(move || std::mem::take(&mut *keys.borrow_mut())));
+            let cmd = json!({"cmds": [{"cmd_id": "c_1", "line": "press alt+f4", "frame_seq": 1}]});
+            brain.send_text(encode(ev::COMMANDS, None, 1.0, 1, &cmd)).unwrap();
+            h.alive.borrow_mut().clear();
+            let mut now = Duration::ZERO;
+            let ended = wait_for_task(&mut c, Duration::from_secs(60), || {
+                now += Duration::from_millis(500);
+                if now == Duration::from_secs(3) {
+                    match then {
+                        "esc" => *pressed.borrow_mut() = vec![esc, esc],
+                        "nothing" => {}
+                        state => task(&mut brain, state),
+                    }
+                }
+                now
+            });
+            assert_eq!(ended, outcome, "{then}");
+            assert_eq!(c.results.len(), 1);
+            assert_eq!(c.stopped(), then == "esc");
+            let took = now.as_secs();
+            if then == "nothing" {
+                assert!((10..15).contains(&took), "the brain had its time: {took} s");
+            } else {
+                assert!(took <= 5, "{then} ends it at once: {took} s");
+            }
         }
     }
 

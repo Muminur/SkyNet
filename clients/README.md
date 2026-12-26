@@ -70,8 +70,9 @@ While a task runs the client looks at the screen every 250 ms and right after
 each command. An unchanged picture is sent again only once a second, and
 frames are at most 1920 pixels wide. A capture that fails is skipped and tried
 again; the run ends when at least 5 in a row failed over at least 5 s, or at
-once when the screen is no longer shared (Wayland) or the app of `--private`
-has exited (a minimized one is waited for). A window that names another process as its own (an app
+once when the screen is no longer shared (Wayland). When the app of `--private`
+exits, the brain has 10 s to end the task (it may have been to close the app);
+a minimized app is waited for. A window that names another process as its own (an app
 shown over `ssh -X`, or one in a sandbox with its own pids, such as some
 Flatpak apps) cannot be used with `--private` on X11.
 
