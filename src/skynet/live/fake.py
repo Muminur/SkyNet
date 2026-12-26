@@ -47,6 +47,7 @@ class FakeLiveBackend:
         self._quiet_s = 0.0
         self._utterance = 0
         self._calls = 0
+        self._batch = 0
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self.system = system
@@ -74,9 +75,12 @@ class FakeLiveBackend:
     async def _respond(self, calls) -> None:
         if self.think_s:
             await asyncio.sleep(self.think_s)
+        self._batch = batch = self._batch + 1
         for name, args in calls:
             self._calls += 1
-            await self.q.put(LiveEvent("tool_call", call_id=f"call_{self._calls}", name=name, args=dict(args)))
+            await self.q.put(
+                LiveEvent("tool_call", call_id=f"call_{self._calls}", name=name, args=dict(args), batch=batch)
+            )
         await self.q.put(LiveEvent("turn_complete"))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
