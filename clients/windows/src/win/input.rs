@@ -782,7 +782,7 @@ fn screen_point(x: f64, y: f64) -> POINT {
 }
 
 impl WinInput {
-    /// Whether the person stopped it from now on: Stop, or Esc twice.
+    /// Whether the person stopped it: Stop, or Esc twice ([`super::stop_watch`]).
     fn stop_watch(&self) -> impl Fn() -> bool + use<> {
         super::stop_watch(self.stop.clone())
     }

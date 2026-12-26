@@ -144,13 +144,18 @@ wait at once (`bounded.rs`). An action that ran out of time, or was stopped,
 says whether nothing was done or it may have taken effect. At most 3 such calls
 run in one app, those given up on included; other apps are not held up. A
 minimized window is asked to show itself again and waited for half a second at
-most.
+most, and not asked while its app hangs: requests would pile up in the app and
+all be done when it wakes, also after a stop.
 
 **Elements that were not read.** One read takes at most 3,000 elements, 40
 levels deep. When there are more, or a window of the app cannot be read, the
 list the model gets says "more not listed" (`truncated`). When no window can be
-read the read fails with the reason; it is never taken for an app without
-elements.
+read the read fails. A request goes on from the picture then: the list is sent
+empty and marked `truncated`, which an app without elements is not, the reason is
+logged, and the app is tried again after 1, 2, 4 and then every 8 frames, and at
+once for a new request. A line by element number gets `stale_target`, so the
+brain takes a fresh frame and goes on. The answer to `ax.query` has no such mark:
+its list is just empty, and only the log says why.
 
 Esc twice stops the session in every mode, and in Background it also releases a mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,

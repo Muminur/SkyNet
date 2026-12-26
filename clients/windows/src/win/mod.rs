@@ -34,12 +34,11 @@ use crate::winlist;
 /// session goes on without it.
 const RESTORE_WAIT: Duration = Duration::from_millis(500);
 
-/// Whether the person stopped SkyNet since this was made: the Stop button
-/// (`stop`), or Esc twice (counted on the hook thread). For waits inside a
-/// line or a read, which must end at once then.
+/// Whether the person stopped SkyNet: the Stop button (`stop`), or Esc twice
+/// since the session last looked (counted on the hook thread), so also before
+/// this was made. For waits inside a line or a read, which must end at once.
 fn stop_watch(stop: StopFlag) -> impl Fn() -> bool {
-    let escapes = monitor::escape_count();
-    move || stop.raised() || monitor::escape_count() != escapes
+    move || stop.raised() || monitor::escaped()
 }
 
 /// On each thread that runs a session: per-monitor DPI awareness (every
@@ -98,9 +97,14 @@ pub fn restore_target(target: TargetBinding) -> bool {
 /// Shows a minimized window again behind every other one, never activated
 /// ([`restore_target`], `open` in Background). Only asked of the window, in
 /// this order, never waited for as ShowWindow and a plain SetWindowPos do: an
-/// app that hangs would hold the session for as long as it does. True when
-/// the window is shown ([`wait_shown`]).
+/// app that hangs would hold the session for as long as it does. Such an app
+/// is not asked at all: it would do as asked once it wakes, as often as it
+/// was asked and also after a stop, with a window the person may use by then.
+/// True when the window is shown ([`wait_shown`]).
 fn show_behind(h: HWND) -> bool {
+    if !launch::answers(h) {
+        return false;
+    }
     // SAFETY: both only show the window the caller checked and change its
     // place in the z-order.
     unsafe {
@@ -168,16 +172,20 @@ mod tests {
         assert!(show_behind(h), "shown when this returns");
 
         minimize();
-        window.hang(4000);
+        window.hang(8000);
         let begun = Instant::now();
-        assert!(!show_behind(h));
-        assert!(begun.elapsed() < Duration::from_millis(1500), "held for {:?}", begun.elapsed());
-        // It does as asked once it answers again.
-        let end = Instant::now() + Duration::from_secs(20);
-        // SAFETY: a plain query.
-        while unsafe { IsIconic(h) }.as_bool() {
-            assert!(Instant::now() < end, "it was never shown again");
-            std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..3 {
+            assert!(!show_behind(h));
         }
+        assert!(begun.elapsed() < Duration::from_secs(5), "held for {:?}", begun.elapsed());
+        // Nothing waited for it to wake: it stays minimized until asked again.
+        let end = Instant::now() + Duration::from_secs(30);
+        while !launch::answers(h) {
+            assert!(Instant::now() < end, "it never answered again");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // SAFETY: a plain query.
+        assert!(unsafe { IsIconic(h) }.as_bool(), "shown by a request from while it hung");
+        assert!(show_behind(h));
     }
 }

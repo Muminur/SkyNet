@@ -54,7 +54,7 @@ fn title(h: HWND) -> String {
 
 /// Whether the window's app handles messages now. While this thread's input
 /// is joined to an app's that hangs, activating a window waits for that app.
-fn answers(h: HWND) -> bool {
+pub(super) fn answers(h: HWND) -> bool {
     // SAFETY: WM_NULL does nothing and carries no pointer; bounded by the timeout.
     unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, None) }.0 != 0
 }
@@ -304,7 +304,8 @@ impl Launcher for WinLauncher {
             if attached {
                 let _ = AttachThreadInput(me, theirs, false);
             }
-            Ok(GetForegroundWindow() == h)
+            // A window still minimized can have the foreground: nothing to see.
+            Ok(GetForegroundWindow() == h && !IsIconic(h).as_bool())
         }
     }
 

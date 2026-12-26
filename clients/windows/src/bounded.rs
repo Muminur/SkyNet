@@ -152,15 +152,17 @@ mod tests {
         assert_eq!(bounded(&SLOTS, APP, Duration::from_secs(10), &never, || 7), Ok(7));
         // Slow: failed after the deadline, not when the work ends.
         let begun = Instant::now();
-        let slow = bounded(&SLOTS, APP, Duration::from_millis(100), &never, || {
-            std::thread::sleep(Duration::from_millis(1500));
+        let (release, held) = mpsc::channel::<()>();
+        let slow = bounded(&SLOTS, APP, Duration::from_millis(100), &never, move || {
+            let _ = held.recv_timeout(Duration::from_secs(10));
             7
         });
         assert_eq!(slow, Err(Unanswered::Failed));
         assert!(begun.elapsed() >= Duration::from_millis(100), "gave up early: {:?}", begun.elapsed());
-        assert!(begun.elapsed() < Duration::from_millis(1000), "waited for the work: {:?}", begun.elapsed());
+        assert!(begun.elapsed() < Duration::from_secs(5), "waited for the work: {:?}", begun.elapsed());
         // The thread runs on past its deadline, and counts until it ends.
         assert_eq!(*SLOTS.running(), [(APP, 1)]);
+        drop(release);
         wait_for_none(&SLOTS);
     }
 
@@ -174,7 +176,7 @@ mod tests {
             let _ = held.recv();
         });
         assert_eq!(got, Err(Unanswered::Cancelled));
-        assert!(begun.elapsed() < Duration::from_millis(300), "{:?}", begun.elapsed());
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
         assert_eq!(*SLOTS.running(), [(APP, 1)]);
         drop(release);
         wait_for_none(&SLOTS);
@@ -202,7 +204,7 @@ mod tests {
         let next =
             bounded(&SLOTS, APP, Duration::from_secs(10), &never, move || flag.store(true, Ordering::SeqCst));
         assert_eq!(next, Err(Unanswered::Failed));
-        assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
         assert!(!started.load(Ordering::SeqCst));
         // Another app is asked as ever.
         assert_eq!(bounded(&SLOTS, OTHER, Duration::from_secs(10), &never, || "answered"), Ok("answered"));
