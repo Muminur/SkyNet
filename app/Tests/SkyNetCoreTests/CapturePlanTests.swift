@@ -97,6 +97,52 @@ import Testing
         #expect(CaptureSource.cropRegion(windows: [(x: 5000, y: 5000, w: 300, h: 300)], display: d) == nil)
     }
 
+    @Test func theCaptureFollowsTheAppToAnotherDisplay() {
+        let left = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 800, scale: 2)
+        let right = DisplayGeometry(id: 2, x: 1000, y: 0, widthPt: 1000, heightPt: 800, scale: 1)
+        let onLeft = (x: 100.0, y: 100.0, w: 300.0, h: 200.0), onRight = (x: 1200.0, y: 100.0, w: 300.0, h: 200.0)
+        let nowhere = (x: 9000.0, y: 9000.0, w: 300.0, h: 200.0)
+        #expect(CaptureSource.displayID(showing: [onRight, onLeft], in: [left, right]) == 2)  // the front window's
+        #expect(CaptureSource.displayID(showing: [onRight, onLeft], in: [left, right], current: 1) == 1)  // still shows one
+        #expect(CaptureSource.needsAnotherDisplay(windows: [onRight], captured: 1, displays: [left, right]))
+        #expect(!CaptureSource.needsAnotherDisplay(windows: [onRight, onLeft], captured: 1, displays: [left, right]))
+        // Closed, minimised or parked off screen: nothing to switch to.
+        #expect(!CaptureSource.needsAnotherDisplay(windows: [], captured: 1, displays: [left, right]))
+        #expect(!CaptureSource.needsAnotherDisplay(windows: [nowhere], captured: 1, displays: [left, right]))
+        // The display a new capture picks is never one that is left at once.
+        for wins in [[onLeft], [onRight], [nowhere, onRight], [onRight, onLeft]] {
+            if let id = CaptureSource.displayID(showing: wins, in: [left, right]) {
+                #expect(!CaptureSource.needsAnotherDisplay(windows: wins, captured: id, displays: [left, right]))
+            }
+        }
+    }
+
+    @Test func aCapturedDisplayThatChangedIsNoticed() {
+        let d = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        let other = DisplayGeometry(id: 2, x: 1512, y: 0, widthPt: 1000, heightPt: 800, scale: 1)
+        var resized = d, moved = d
+        resized.widthPt = 1800
+        moved.x = 1000
+        #expect(!CaptureSource.displayChanged(d, in: [other, d]))  // another display came or went
+        #expect(CaptureSource.displayChanged(d, in: [resized]))
+        #expect(CaptureSource.displayChanged(d, in: [moved, other]))
+        #expect(CaptureSource.displayChanged(d, in: [other]))  // unplugged
+    }
+
+    /// An idle sample brings no image, so a still screen is reported with the
+    /// last picture, once per heartbeat.
+    @Test func aStillScreenStillSendsAHeartbeat() {
+        func action(_ s: CaptureSample.Status, image: Bool = false, kept: Bool = true, since: Double) -> CaptureSample {
+            CaptureSample.action(s, image: image, kept: kept, sinceSent: since, heartbeat: 1)
+        }
+        #expect(action(.idle, since: 0.9) == .ignore)
+        #expect(action(.idle, since: 1) == .heartbeat)
+        #expect(action(.idle, kept: false, since: 5) == .ignore)  // no picture yet
+        #expect(action(.complete, image: true, kept: false, since: 0) == .picture)
+        #expect(action(.complete, since: 5) == .ignore)
+        #expect(action(.other, image: true, since: 5) == .ignore)  // blank or suspended: not fresh
+    }
+
     /// Two windows 100 pt apart, inside a padded crop: presses in the gap or
     /// in the padding are refused; presses on a window pass.
     @Test func offWindowFindsGapAndPaddingPoints() {

@@ -38,21 +38,24 @@ public enum AXSearch {
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+        let (name, found, _) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
         return (name, found.map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
-    /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
-        guard let a, let m = mapping else { return (nil, []) }
+    /// each listed element with its AX handle. `late`: the app hangs, or the
+    /// walk ran past `deadline`, so elements may be missing.
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int,
+                        deadline: AXDeadline = AXDeadline(seconds: 5)) -> (name: String?, found: [(AXNode, AXElementInfo)], late: Bool) {
+        guard let a, let m = mapping else { return (nil, [], false) }
         let root = AXNode.application(pid: a.processIdentifier)
         var out: [(AXNode, AXElementInfo)] = []
-        let windows = root.allWindows
+        guard !deadline.passed, root.answers() else { return (a.localizedName, out, true) }
+        let windows = root.allWindows(until: { deadline.passed })
         // Open menus, popovers, sheets and dialogs are walked first, so the
         // node and element caps never cut them for controls behind them.
         // Only this app's tree: the same root, the same secure-field rule.
-        let transient = transientRoots(root, windows: windows)
+        let transient = transientRoots(root, windows: windows, deadline: deadline)
         // Each node with the nearest named ancestor and the dialog text it
         // inherits (ElementContext), for the brain's safety gate, and the
         // open container it sits in (`layer`).
@@ -64,6 +67,7 @@ public enum AXSearch {
         stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
         var seen = 0
         while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
+            if deadline.passed { return (a.localizedName, out, true) }
             seen += 1
             // An open container is walked once, from its own entry: not again
             // from its window, nor from a dialog window it sits in (a popover
@@ -99,7 +103,7 @@ public enum AXSearch {
                 stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return (a.localizedName, out)
+        return (a.localizedName, out, deadline.passed)
     }
 
     /// The app's open menus, popovers, sheets and dialogs, found cheaply
@@ -108,27 +112,28 @@ public enum AXSearch {
     /// app (context and pop-up menus), the open menu of the menu bar, and
     /// the container the focused element sits in. Closed menus have no
     /// frame and are left out. Never another app: everything comes from `root`.
-    static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {
+    static func transientRoots(_ root: AXNode, windows: [AXNode], deadline: AXDeadline) -> [(node: AXNode, layer: String)] {
         var out: [(node: AXNode, layer: String)] = []
         func add(_ n: AXNode) {
+            if deadline.passed { return }
             guard let layer = ElementContext.layer(role: n.role, subrole: n.subrole) else { return }
             guard let f = n.frame, f.width > 1, f.height > 1 else { return }
             if out.contains(where: { CFEqual($0.node.element, n.element) }) { return }
             out.append((n, layer))
         }
         root.children.forEach(add)  // context and pop-up menus
-        for w in windows {
+        for w in windows where !deadline.passed {
             add(w)  // a dialog or alert window
             w.children.forEach(add)  // its sheet or popover
         }
         // An open menu bar menu hangs off its selected item.
-        if let bar = root.node(kAXMenuBarAttribute) {
-            for item in bar.children where (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
+        if !deadline.passed, let bar = root.node(kAXMenuBarAttribute) {
+            for item in bar.children where !deadline.passed && (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
         }
         // Focus sits in what just opened (a menu item, a popover's field).
         var p = root.focused
         for _ in 0..<16 {
-            guard let n = p else { break }
+            guard let n = p, !deadline.passed else { break }
             let role = n.role
             if ElementContext.layer(role: role, subrole: n.subrole) != nil {
                 add(n)
@@ -193,10 +198,36 @@ public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
-    var started = false
+    /// The node is connected to the engine (once, for good).
+    private var attached = false
+    /// The node plays in a running engine, as far as we know.
+    private(set) var started = false
+    /// The cloud voice plays from its own task, a stop comes from the main thread.
+    private let lock = NSLock()
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
+
+    /// True when the node can play. The engine stops by itself when the
+    /// output changes (headphones unplugged): it is started again then, since
+    /// playing on a stopped engine raises an exception that Swift cannot catch.
+    private func ready() -> Bool {
+        if started, engine.isRunning { return true }
+        started = false
+        let out = engine.isInManualRenderingMode ? engine.manualRenderingFormat : engine.outputNode.outputFormat(forBus: 0)
+        guard AudioInput.usable(sampleRate: out.sampleRate, channels: out.channelCount) else { return false }  // no output device
+        if !attached {
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            attached = true
+        }
+        node.stop()  // it may still count as playing from before
+        do { try engine.start() } catch { return false }
+        guard engine.isRunning else { return false }
+        node.play()
+        started = true
+        return true
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -207,24 +238,28 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            do { try engine.start() } catch { return }
-            node.play()
-            started = true
-        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard ready() else { return }
         node.scheduleBuffer(buf)
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
+        lock.lock()
+        defer { lock.unlock() }
         guard started else { return }
         node.stop()
+        guard engine.isRunning else {
+            started = false  // the next `play` starts it again
+            return
+        }
         node.play()
     }
 
     public func stop() {
+        lock.lock()
+        defer { lock.unlock() }
         guard started else { return }
         node.stop()
         engine.stop()
