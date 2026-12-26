@@ -636,6 +636,11 @@ mod app {
         static TAKE_TALK: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     }
 
+    thread_local! {
+        /// Ends a push to talk that is open, unsent (UI thread only).
+        static END_TALK: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
     /// The talk keys went down or came up: the UI thread takes it now, not at
     /// the next look of its timer. From any thread.
     fn talk_came() {
@@ -1284,6 +1289,7 @@ mod app {
     fn show_consent(w: &DriveConsent, dark: bool) {
         w.global::<Theme>().set_dark(dark);
         let _ = w.show();
+        w.invoke_shown();
         system::title_bar("SkyNet Drive mode", dark);
         system::no_maximize("SkyNet Drive mode");
         system::to_front("SkyNet Drive mode");
@@ -1578,7 +1584,10 @@ mod app {
         }
         let backends = win::backends(binding, background)?;
         let monitor = win::monitor::Monitor::start()?;
-        let transport = skynet_client_core::transport::WsTransport::connect(&t.url, Duration::from_secs(5))?;
+        let transport = {
+            use skynet_client_core::transport::{PINGS, WsTransport};
+            WsTransport::connect_watched(&t.url, Duration::from_secs(5), Some(PINGS)).map_err(ConnectError::Silent)?
+        };
         // The overlay is a nicety: without it the session runs, just without drawings.
         let overlay = win::overlay::WinOverlay::start()
             .ok()
@@ -1614,7 +1623,7 @@ mod app {
     /// (`session::check_target`): go ahead, bind again first, or why not.
     fn check_background(s: &Settings, bound: &Mutex<session::Binding>) -> TargetCheck {
         let rec = lock(bound).clone();
-        session::check_target(&s.app, &running_names(), &rec, target_alive, skynet_windows::win::find_target)
+        session::check_target(&s.app, running_names, &rec, target_alive, skynet_windows::win::find_target)
     }
 
     /// What the popover says while Background's app is not there (its header
@@ -1816,6 +1825,8 @@ mod app {
         let changes: Arc<Mutex<Changes>> = Arc::default();
         // The popover's tasks: this session's, and the finished ones before it.
         let task_list: Arc<Mutex<popover::TaskList>> = Arc::default();
+        let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
+        let hung = sup.clone();
         let (kept_ui, changes_ui) = (kept.clone(), changes.clone());
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
@@ -1823,6 +1834,12 @@ mod app {
             }
             if rp.on_event(&e) {
                 return; // sound only
+            }
+            if let Event::BrainSilent(url) = &e {
+                // Here, before the session tries again: it gets the new one.
+                let stopped = lock(&hung).hung(url);
+                skynet_app::applog::line(&format!("the brain does not answer; stopped to start it again: {stopped}"));
+                return;
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
@@ -1895,8 +1912,20 @@ mod app {
                     }
                     // `session::run` has said why a stop stopped (`explain::brain_error`).
                     Event::Error(s) => p.set_message(s.into()),
+                    Event::Note(s) => p.set_message(lock(&kept).add(s).into()),
+                    // (Not what setup's Try it asks: nobody typed that, and the
+                    // field would run it in the user's own mode.)
+                    Event::NotSent(text) if text != onboarding::TRY_TEXT => p.invoke_give_back(text.into()),
+                    Event::NotSent(_) => {}
+                    Event::EndTalk => {
+                        let end = END_TALK.with_borrow(|t| t.clone());
+                        if let Some(end) = end {
+                            end();
+                        }
+                    }
                     Event::Confirm
                     | Event::Voice(_)
+                    | Event::BrainSilent(_)
                     | Event::Stopped
                     // (Under its task, in a Dry-run: `popover::TaskList`.)
                     | Event::Planned(_)
@@ -1933,7 +1962,6 @@ mod app {
             .name("skynet-session".into())
             .spawn(move || session::run(rx, notify, session_pill, move |t: &Target| connect(t, &session_bound)))
             .map_err(|e| e.to_string())?;
-        let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
 
         // History, Memory and per-app notes (the notes through the brain's own command).
         let panels = panels::Panels::new(journal, panels::Hooks {
@@ -2239,6 +2267,18 @@ mod app {
         }
         // Push to talk while Ctrl+Space is held (None: not talking).
         let talking: Rc<std::cell::RefCell<Option<voice::Listening>>> = Rc::default();
+        END_TALK.set(Some({
+            let (talking, pw) = (talking.clone(), popover.as_weak());
+            Rc::new(move || {
+                let open = talking.borrow_mut().take();
+                if let Some(l) = open {
+                    l.cancel(); // what was being said is not a request
+                    if let Some(p) = pw.upgrade() {
+                        p.set_talking(false);
+                    }
+                }
+            })
+        }));
         {
             let (cmds, pill, replies, talking, pw) = (cmds.clone(), pill.clone(), replies.clone(), talking.clone(), popover.as_weak());
             let (live_switch, streaming) = (live_switch.clone(), streaming.clone());
@@ -3665,6 +3705,7 @@ mod app {
         // however long the rest takes.
         instance.leave();
         TAKE_TALK.set(None); // no key report is taken from here on
+        END_TALK.set(None);
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }

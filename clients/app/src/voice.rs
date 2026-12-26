@@ -94,7 +94,13 @@ impl Listening {
             .spawn(move || {
                 let start = Instant::now();
                 let mut gate = Gate::default();
-                let send = |chunks: Vec<Vec<u8>>| chunks.into_iter().all(|c| out.send(Cmd::Audio(c)).is_ok());
+                // The first chunk of a push to talk says that a new one begins.
+                let new = std::cell::Cell::new(talk);
+                let send = |chunks: Vec<Vec<u8>>| {
+                    chunks.into_iter().all(|c| {
+                        (!new.replace(false) || out.send(Cmd::Talk).is_ok()) && out.send(Cmd::Audio(c)).is_ok()
+                    })
+                };
                 let pass = |gate: &mut Gate, pcm: Vec<u8>| {
                     if talk { send(gate.chunk(start.elapsed(), pcm)) } else { send(vec![pcm]) }
                 };
@@ -129,7 +135,10 @@ impl Listening {
                 }
                 // The microphone closes after the end is on its way, not before.
                 match gate.end(start.elapsed()) {
-                    Some(rest) => send(rest) && out.send(Cmd::AudioEnd).is_ok(),
+                    // (With no sound at all it is a new talk still, not the end of the last one.)
+                    Some(rest) => {
+                        send(rest) && (!new.get() || out.send(Cmd::Talk).is_ok()) && out.send(Cmd::AudioEnd).is_ok()
+                    }
                     None => false,
                 }
             })
@@ -491,6 +500,7 @@ mod tests {
             seen.push(match c {
                 Cmd::Audio(pcm) => format!("audio {}", pcm[0]),
                 Cmd::AudioEnd => "end".into(),
+                Cmd::Talk => "talk".into(),
                 _ => "other".into(),
             });
         }
@@ -508,7 +518,7 @@ mod tests {
         std::thread::sleep(50 * MS);
         mic.send(vec![3, 0]).unwrap();
         assert!(l.finish(), "a hold reaches the brain");
-        assert_eq!(drain(&cmds), ["audio 1", "audio 2", "audio 3", "end"]);
+        assert_eq!(drain(&cmds), ["talk", "audio 1", "audio 2", "audio 3", "end"]);
     }
 
     /// A microphone that keeps what it hears until it is closed, and takes
@@ -558,7 +568,7 @@ mod tests {
         }
         let took = t0.elapsed();
         let audio: Vec<u8> = seen.iter().filter_map(|c| if let Cmd::Audio(pcm) = c { Some(pcm[0]) } else { None }).collect();
-        assert_eq!((audio, seen.len()), (vec![1, 2], 3), "all of it, then the end");
+        assert_eq!((audio, seen.len()), (vec![1, 2], 4), "all of it, then the end");
         assert!(took < 300 * MS, "the end came {took:?} after the keys came up");
         assert!(keys_up.join().unwrap());
     }
@@ -574,7 +584,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(l.finish());
         assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
-        assert_eq!(drain(&cmds), ["audio 1", "end"]);
+        assert_eq!(drain(&cmds), ["talk", "audio 1", "end"]);
     }
 
     #[test]
@@ -585,6 +595,17 @@ mod tests {
         mic.send(vec![1, 0]).unwrap();
         assert!(!l.finish());
         assert!(drain(&cmds).is_empty(), "no audio, no end");
+    }
+
+    /// The session has to know that this end belongs to a new talk.
+    #[test]
+    fn a_hold_without_a_sound_is_still_a_new_talk() {
+        let (_mic, chunks) = channel::<Vec<u8>>();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        std::thread::sleep(HOLD);
+        assert!(l.finish());
+        assert_eq!(drain(&cmds), ["talk", "end"]);
     }
 
     #[test]
@@ -608,7 +629,7 @@ mod tests {
         drop(mic);
         std::thread::sleep(50 * MS);
         assert!(l.finish());
-        assert_eq!(drain(&cmds), ["audio 1", "end"]);
+        assert_eq!(drain(&cmds), ["talk", "audio 1", "end"]);
     }
 
     #[test]

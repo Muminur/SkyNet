@@ -45,7 +45,14 @@ impl Hold {
         Hold::Idle
     }
 
-    /// One key event: (report, swallow).
+    /// One key event as the hook gets it. `own`: SkyNet sent it (`EVENT_TAG`).
+    /// It goes to the app it is meant for and is nobody's talk key: a Space
+    /// SkyNet types neither starts nor ends a talk.
+    pub fn event(&mut self, own: bool, ctrl_held: bool, space: bool, down: bool, t: f64) -> (Option<Talk>, bool) {
+        if own { (None, false) } else { self.key(ctrl_held, space, down, t) }
+    }
+
+    /// One key event of the person's: (report, swallow).
     pub fn key(&mut self, ctrl_held: bool, space: bool, down: bool, t: f64) -> (Option<Talk>, bool) {
         if let (Hold::Spent(last), true) = (*self, space) {
             if !down {
@@ -168,9 +175,9 @@ mod win {
     }
 
     /// A key event on the hook thread; true: swallow it.
-    fn on_key(ctrl: bool, space: bool, down: bool) -> bool {
+    fn on_key(own: bool, ctrl: bool, space: bool, down: bool) -> bool {
         let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
-        let (said, swallow) = hold.0.key(ctrl, space, down, now());
+        let (said, swallow) = hold.0.event(own, ctrl, space, down, now());
         if let Some(t) = said {
             // SAFETY: a thread timer of this thread, whose loop gets WM_TIMER.
             unsafe {
@@ -206,7 +213,8 @@ mod win {
             if down || up {
                 // SAFETY: reads the key state.
                 let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
-                if on_key(ctrl, k.vkCode == VK_SPACE.0 as u32, down) {
+                let own = k.dwExtraInfo as i64 == skynet_client_core::safety::EVENT_TAG;
+                if on_key(own, ctrl, k.vkCode == VK_SPACE.0 as u32, down) {
                     return LRESULT(1);
                 }
             }
@@ -279,6 +287,27 @@ mod tests {
         assert_eq!(h.key(true, true, true, MAX_HOLD_S + 3.1), (Some(Talk::Down), true));
     }
 
+    /// The person holds Ctrl+Space and talks while SkyNet types "a b", or
+    /// SkyNet holds Ctrl and presses Space: its own keys reach the app and
+    /// change nothing about the talk.
+    #[test]
+    fn skynets_own_keys_are_not_the_talk_keys() {
+        let mut h = Hold::default();
+        assert_eq!(h.event(true, true, true, true, 0.0), (None, false), "SkyNet's Ctrl+Space");
+        assert_eq!(h.event(true, true, true, false, 0.1), (None, false));
+        assert_eq!(h, Hold::Idle);
+        assert_eq!(h.event(false, true, true, true, 1.0), (Some(Talk::Down), true));
+        assert_eq!(h.event(true, true, true, true, 1.1), (None, false), "the app gets the typed space");
+        assert_eq!(h.event(true, true, true, false, 1.2), (None, false), "and it does not end the talk");
+        assert_eq!(h, Hold::Talking(1.0));
+        assert_eq!(h.event(false, true, true, false, 2.0), (Some(Talk::Up), true));
+        // Cut off, with Space still down.
+        h.event(false, true, true, true, 3.0);
+        h.tick(true, 3.1);
+        assert_eq!(h.event(true, false, true, false, 3.2), (None, false));
+        assert_eq!(h, Hold::Spent(3.1), "still the person's to let go of");
+    }
+
     /// Injected key events, a reader that only looks when it is woken (the
     /// UI's event loop) and a fake microphone: no hook, no tray.
     #[test]
@@ -319,6 +348,7 @@ mod tests {
         std::thread::sleep(MIN_HOLD + Duration::from_millis(500));
         let t0 = Instant::now();
         key(false, 1.0);
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Talk)), "a new talk");
         assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Audio(_))), "what was heard comes first");
         assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::AudioEnd)), "then the end");
         assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
