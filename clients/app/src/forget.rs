@@ -13,8 +13,11 @@
 //! file. What stays is named with the reason in a list (`LIST_NAME`) that the
 //! setup's last page points to: the setup itself cannot learn how this went.
 //! The folders come from Windows (`known_folder`), never from environment
-//! variables, which can say anything. Nothing outside the three folders is touched: a link in them is removed,
-//! never followed, and a folder that is itself a link is left alone.
+//! variables, which can say anything, and nothing is removed when they do not
+//! look like a user's (`misplaced`). Data in a folder that only a variable
+//! leads to is named in the list and stays. Nothing outside the three folders
+//! is touched: a link in them is removed, never followed, and a folder that
+//! is itself a link is left alone.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -63,7 +66,7 @@ impl Report {
     }
 }
 
-/// The folders of this user that SkyNet's are in.
+/// The folders of this user that SkyNet's are in, and two that none of them is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Known {
     /// `%APPDATA%`
@@ -72,6 +75,10 @@ pub enum Known {
     Local,
     /// `%USERPROFILE%`
     Profile,
+    /// `C:\Windows`
+    Windows,
+    /// `C:\Users`
+    Users,
 }
 
 /// Where Windows says `which` is.
@@ -80,12 +87,15 @@ pub fn known_folder(which: Known) -> Result<PathBuf, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, FOLDERID_UserProfiles, FOLDERID_Windows,
+        KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
     let id = match which {
         Known::Roaming => &FOLDERID_RoamingAppData,
         Known::Local => &FOLDERID_LocalAppData,
         Known::Profile => &FOLDERID_Profile,
+        Known::Windows => &FOLDERID_Windows,
+        Known::Users => &FOLDERID_UserProfiles,
     };
     // SAFETY: `id` is a constant; the string is Windows' own, ends with a
     // zero, and is freed once, after its copy was made.
@@ -98,10 +108,49 @@ pub fn known_folder(which: Known) -> Result<PathBuf, String> {
     }
 }
 
+/// `path` as it can be compared: links and short names resolved when it is
+/// there, in lower case.
+fn real(path: &Path) -> PathBuf {
+    let found = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = found.to_string_lossy().to_lowercase();
+    match (text.strip_prefix(r"\\?\unc\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}").into(),
+        (_, Some(plain)) => plain.into(),
+        _ => text.into(),
+    }
+}
+
+/// Why the folder `which` of `all` is not one of a user's own: a wrong
+/// setting in Windows, one level off, could name a folder in which "SkyNet"
+/// is the installed program or somebody's source code.
+fn misplaced(which: Known, all: &[(Known, PathBuf)]) -> Option<String> {
+    let dir = &all.iter().find(|(k, _)| *k == which)?.1;
+    let (at, data) = (real(dir), |k: Known| matches!(k, Known::Roaming | Known::Local));
+    let programs = |p: &Path| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Programs"));
+    let clash = all.iter().filter(|(k, _)| *k != which).find(|(k, other)| {
+        let other = real(other);
+        // Itself, or a folder around it; and neither of the two data folders
+        // is in the other. (They are in the profile.)
+        (data(which) || !data(*k)) && other.starts_with(&at) || data(which) && data(*k) && at.starts_with(&other)
+    });
+    match clash {
+        Some((k, other)) => {
+            Some(format!("{} cannot be the {which:?} folder while {} is the {k:?} folder", dir.display(), other.display()))
+        }
+        None if data(which) && (programs(dir) || programs(&at)) => {
+            Some(format!("{} is for programs, it cannot be the {which:?} folder", dir.display()))
+        }
+        None => None,
+    }
+}
+
 /// Remove it all from the folders `known` names (`known_folder`). Nothing at
-/// all is removed when one of them is not known.
+/// all is removed when one of them is not known or cannot be right. `used`:
+/// SkyNet's folders as the app finds them, through the environment. One that
+/// is another folder is only named.
 pub fn run(
     known: impl Fn(Known) -> Result<PathBuf, String>,
+    used: &[PathBuf],
     keys: impl FnOnce() -> Result<usize, String>,
     when: &str,
 ) -> Result<(), String> {
@@ -115,16 +164,42 @@ pub fn run(
         }
     };
     let nothing = |e: String| format!("All of it (nothing was removed): {e}");
-    let local = folder(Known::Local).map_err(nothing)?;
-    let list = local.join("Temp").join(LIST_NAME);
-    let (data, home) = match (folder(Known::Roaming), folder(Known::Profile)) {
-        (Ok(data), Ok(home)) => (data, home),
-        (Err(e), _) | (_, Err(e)) => {
-            let report = Report { failed: vec![nothing(e)], ..Report::default() };
-            return tell(report, &list, when);
+    let (mut all, mut wrong) = (vec![], vec![]);
+    for which in [Known::Local, Known::Roaming, Known::Profile, Known::Windows, Known::Users] {
+        match folder(which) {
+            Ok(dir) => all.push((which, dir)),
+            // Without the local folder there is no place for the list either.
+            Err(e) if which == Known::Local => return Err(nothing(e)),
+            Err(e) => wrong.push(e),
         }
-    };
-    run_in(&data.join("SkyNet"), &local.join("SkyNet"), &home.join(".skynet"), keys, &list, when)
+    }
+    if let Some(e) = misplaced(Known::Local, &all) {
+        return Err(nothing(e));
+    }
+    wrong.extend([Known::Roaming, Known::Profile].into_iter().filter_map(|w| misplaced(w, &all)));
+    let at = |which| all.iter().find(|(k, _)| *k == which).map(|(_, dir)| dir.clone()).unwrap_or_default();
+    let list = at(Known::Local).join("Temp").join(LIST_NAME);
+    if !wrong.is_empty() {
+        let report = Report { failed: vec![nothing(wrong.join("; "))], ..Report::default() };
+        return tell(report, &list, when);
+    }
+    let own = [at(Known::Roaming).join("SkyNet"), at(Known::Local).join("SkyNet"), at(Known::Profile).join(".skynet")];
+    let elsewhere = elsewhere(used, &own);
+    run_in(&own[0], &own[1], &own[2], elsewhere, keys, &list, when)
+}
+
+/// The folders of `used` that are there and are not in one of `own`.
+fn elsewhere(used: &[PathBuf], own: &[PathBuf]) -> Vec<String> {
+    let own: Vec<PathBuf> = own.iter().map(|p| real(p)).collect();
+    let mut found: Vec<&PathBuf> = vec![];
+    for dir in used {
+        let gone = matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound);
+        if !gone && !own.iter().any(|o| real(dir).starts_with(o)) && !found.contains(&dir) {
+            found.push(dir);
+        }
+    }
+    let why = "an environment variable (APPDATA, LOCALAPPDATA or USERPROFILE) leads SkyNet here, Windows does not: not touched";
+    found.into_iter().map(|d| format!("{}: {why}", d.display())).collect()
 }
 
 /// `report` in `list`, in place of any older one. An error names what stays.
@@ -137,11 +212,13 @@ fn tell(report: Report, list: &Path, when: &str) -> Result<(), String> {
 
 /// Remove it all: `data` and `local` (each called "SkyNet"), `brain_home`
 /// (".skynet") but its `models`, and the saved keys (`keys` says how many
-/// there were). Written down in `list`. An error names what stays.
+/// there were). Written down in `list`, with what stays `elsewhere`. An error
+/// names what stays.
 fn run_in(
     data: &Path,
     local: &Path,
     brain_home: &Path,
+    elsewhere: Vec<String>,
     keys: impl FnOnce() -> Result<usize, String>,
     list: &Path,
     when: &str,
@@ -150,6 +227,7 @@ fn run_in(
     // to no list rather than to an older one.
     let _ = std::fs::remove_file(list);
     let mut report = remove_files(data, local, brain_home);
+    report.failed.extend(elsewhere);
     match keys() {
         Ok(0) => {}
         Ok(1) => report.removed.push("1 saved key in Windows Credential Manager".into()),
@@ -355,7 +433,7 @@ mod tests {
         }
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&log).unwrap();
         let out = f.root.join("list.txt");
-        let e = run_in(&f.data, &f.local, &f.home, || Ok(2), &out, WHEN).unwrap_err();
+        let e = run_in(&f.data, &f.local, &f.home, vec![], || Ok(2), &out, WHEN).unwrap_err();
         assert!(e.contains("app.log"), "{e}");
         assert!(!f.data.exists() && !f.local.join("history.json").exists() && log.exists());
         let said = std::fs::read_to_string(&out).unwrap();
@@ -367,7 +445,7 @@ mod tests {
         assert!(removed.contains(&logs) && !removed.contains("app.log"), "{said}");
         assert!(said.starts_with(WHEN), "{said}");
         drop(held);
-        run_in(&f.data, &f.local, &f.home, || Ok(0), &out, WHEN).unwrap();
+        run_in(&f.data, &f.local, &f.home, vec![], || Ok(0), &out, WHEN).unwrap();
         assert!(!f.local.exists());
         assert!(!std::fs::read_to_string(&out).unwrap().contains("STILL"));
         std::fs::remove_dir_all(&f.root).unwrap();
@@ -401,6 +479,8 @@ mod tests {
             Known::Roaming => f.root.join("Roaming"),
             Known::Local => f.root.join("Local"),
             Known::Profile => f.root.clone(),
+            Known::Windows => f.root.with_file_name("skynet-forget-windows"),
+            Known::Users => f.root.with_file_name("skynet-forget-users"),
         }
     }
 
@@ -410,21 +490,114 @@ mod tests {
         let list = f.root.join("Local").join("Temp").join(LIST_NAME);
         std::fs::create_dir_all(list.parent().unwrap()).unwrap();
         let all_there = || f.data.join("settings.json").exists() && f.local.exists() && f.home.join("app-notes.json").exists();
-        for lost in [Known::Roaming, Known::Local, Known::Profile] {
+        for lost in [Known::Roaming, Known::Local, Known::Profile, Known::Windows, Known::Users] {
             for wrong in [Err("no answer".to_string()), Ok(PathBuf::new()), Ok("SkyNet".into()), Ok(root_of(&f.root))] {
                 std::fs::write(&list, "older").unwrap();
                 let known = |w| if w == lost { wrong.clone() } else { Ok(profile(&f, w)) };
-                let e = run(known, || unreachable!("no key goes either"), WHEN).unwrap_err();
+                let e = run(known, &[], || unreachable!("no key goes either"), WHEN).unwrap_err();
                 assert!(e.contains("nothing was removed") && all_there(), "{lost:?}: {e}");
                 // (Without the local folder nobody knows where the list goes.)
                 let said = std::fs::read_to_string(&list).unwrap();
                 assert!(lost == Known::Local || said.starts_with(WHEN) && said.contains("STILL ON THIS PC"), "{said}");
             }
         }
-        run(|w| Ok(profile(&f, w)), || Ok(1), WHEN).unwrap();
+        run(|w| Ok(profile(&f, w)), &[], || Ok(1), WHEN).unwrap();
         assert!(!f.data.exists() && !f.local.exists() && f.home.join("models").exists());
         let said = std::fs::read_to_string(&list).unwrap();
         assert!(said.contains("1 saved key") && !said.contains("STILL"), "{said}");
+        std::fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    /// A whole small disk: Windows, Users and a user's folders, with what is
+    /// called like SkyNet's in every one of them.
+    fn disk(name: &str) -> (PathBuf, impl Fn(Known) -> PathBuf) {
+        let root = std::env::temp_dir().join(format!("skynet-forget-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let at = {
+            let root = root.clone();
+            move |which| match which {
+                Known::Windows => root.join("Windows"),
+                Known::Users => root.join("Users"),
+                Known::Profile => root.join("Users").join("me"),
+                Known::Roaming => root.join("Users").join("me").join("AppData").join("Roaming"),
+                Known::Local => root.join("Users").join("me").join("AppData").join("Local"),
+            }
+        };
+        let (local, roaming) = (at(Known::Local), at(Known::Roaming));
+        let mut dirs = vec![root.clone(), local.join("Programs"), roaming.join("Programs"), roaming.join("deep"), local.join("deep")];
+        dirs.extend([Known::Windows, Known::Users, Known::Profile, Known::Roaming, Known::Local].map(&at));
+        dirs.push(root.join("Users").join("me").join("AppData"));
+        for dir in dirs {
+            for own in ["SkyNet", ".skynet"] {
+                std::fs::create_dir_all(dir.join(own)).unwrap();
+                std::fs::write(dir.join(own).join("x"), "x").unwrap();
+            }
+        }
+        (root, at)
+    }
+
+    /// Every file under `dir`.
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = vec![];
+        for path in list(dir).unwrap() {
+            if path.is_dir() { found.extend(files(&path)) } else { found.push(path) }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn folders_that_cannot_be_a_users_own_are_refused() {
+        let (root, at) = disk("shapes");
+        let list = at(Known::Local).join("Temp").join(LIST_NAME);
+        let before = files(&root);
+        let app_data = at(Known::Profile).join("AppData");
+        let mut shapes = vec![(Known::Profile, at(Known::Users)), (Known::Profile, at(Known::Windows)), (Known::Profile, root.clone())];
+        for (which, other) in [(Known::Local, Known::Roaming), (Known::Roaming, Known::Local)] {
+            shapes.extend([Known::Profile, Known::Users, Known::Windows, other].map(|w| (which, at(w))));
+            shapes.extend([root.clone(), app_data.clone(), at(other).join("deep")].map(|p| (which, p)));
+            shapes.extend([at(which).join("Programs"), at(which).join("deep").join("..").join("Programs")].map(|p| (which, p)));
+            if cfg!(windows) {
+                shapes.push((which, at(Known::Profile).to_string_lossy().to_uppercase().into()));
+            }
+        }
+        for (which, wrong) in shapes {
+            let known = |w| Ok(if w == which { wrong.clone() } else { at(w) });
+            let e = run(known, &[], || unreachable!("no key goes either"), WHEN).unwrap_err();
+            assert!(e.contains("nothing was removed"), "{which:?} at {wrong:?}: {e}");
+            // Said in the list, unless the local folder, where that goes, is in doubt.
+            assert!(which == Known::Roaming || list.exists() == (which == Known::Profile), "{which:?} at {wrong:?}");
+            let _ = std::fs::remove_file(&list);
+            assert_eq!(files(&root), before, "{which:?} at {wrong:?}");
+        }
+        // As they should be: only SkyNet's three go.
+        run(|w| Ok(at(w)), &[], || Ok(0), WHEN).unwrap();
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(files(&root).len(), before.len() - 3);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// SkyNet was started with other variables: its data there is not
+    /// touched, and the list does not say that there was nothing.
+    #[test]
+    fn data_that_only_the_environment_leads_to_is_named() {
+        let f = folders("elsewhere");
+        let list = f.root.join("Local").join("Temp").join(LIST_NAME);
+        let other = f.root.join("Portable").join("SkyNet");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("settings.json"), "{}").unwrap();
+        // Known to Windows too (also inside one, the app's fallback), or not there.
+        let same = [f.data.clone(), f.local.clone(), f.home.join("app"), f.root.join("none").join("SkyNet")];
+        let used: Vec<PathBuf> = same.iter().chain([&other, &other]).cloned().collect();
+        for _ in 0..2 {
+            // (The second time nothing is left but that.)
+            let e = run(|w| Ok(profile(&f, w)), &used, || Ok(0), WHEN).unwrap_err();
+            assert!(e.starts_with(&format!("{}: ", other.display())) && !e.contains("; "), "{e}");
+            let said = std::fs::read_to_string(&list).unwrap();
+            assert!(said.contains(&format!("STILL ON THIS PC, could not be removed:\r\n  {}", other.display())), "{said}");
+            assert!(!said.contains("nothing to remove") && other.join("settings.json").exists() && !f.data.exists());
+        }
+        run(|w| Ok(profile(&f, w)), &same, || Ok(0), WHEN).unwrap();
         std::fs::remove_dir_all(&f.root).unwrap();
     }
 
@@ -443,7 +616,7 @@ mod tests {
             assert!(!out.exists());
             Ok(0)
         };
-        run_in(&f.data, &f.local, &f.home, keys, &out, WHEN).unwrap();
+        run_in(&f.data, &f.local, &f.home, vec![], keys, &out, WHEN).unwrap();
         assert!(std::fs::read_to_string(&out).unwrap().starts_with(WHEN));
         std::fs::remove_dir_all(&f.root).unwrap();
     }
@@ -452,8 +625,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_names_the_folders() {
+        let which = [Known::Roaming, Known::Local, Known::Profile, Known::Windows, Known::Users];
+        let all = which.map(|w| (w, known_folder(w).unwrap()));
+        assert!(all.iter().all(|(_, dir)| dir.is_absolute()));
+        // And a usual user's are not refused.
         for which in [Known::Roaming, Known::Local, Known::Profile] {
-            assert!(known_folder(which).unwrap().is_absolute(), "{which:?}");
+            assert_eq!(misplaced(which, &all), None);
         }
     }
 
@@ -461,7 +638,7 @@ mod tests {
     fn keys_that_stay_are_told() {
         let f = folders("keys");
         let out = f.root.join("list.txt");
-        let e = run_in(&f.data, &f.local, &f.home, || Err("SkyNet/X stays".into()), &out, WHEN).unwrap_err();
+        let e = run_in(&f.data, &f.local, &f.home, vec![], || Err("SkyNet/X stays".into()), &out, WHEN).unwrap_err();
         assert_eq!(e, "SkyNet/X stays");
         let said = std::fs::read_to_string(&out).unwrap();
         assert!(said.contains("STILL ON THIS PC, could not be removed:\r\n  SkyNet/X stays"), "{said}");

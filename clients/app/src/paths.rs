@@ -44,6 +44,11 @@ pub fn local_dir() -> PathBuf {
     }
 }
 
+/// `%USERPROFILE%\.skynet`: the brain's own files.
+pub fn brain_home() -> PathBuf {
+    home().join(".skynet")
+}
+
 pub fn history_file() -> PathBuf {
     local_dir().join("history.json")
 }

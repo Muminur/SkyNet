@@ -1675,7 +1675,9 @@ mod app {
             // The uninstaller, "Remove my data" ticked: no window, no brain.
             let when = skynet_app::history::date_time(skynet_app::history::now_ms(), skynet_windows::win::desktop::utc_offset_s());
             let keys = || skynet_app::secrets::CredentialStore.delete_all();
-            return skynet_app::forget::run(skynet_app::forget::known_folder, keys, &when);
+            use skynet_app::{forget, paths};
+            let used = [paths::data_dir(), paths::local_dir(), paths::brain_home()];
+            return forget::run(forget::known_folder, &used, keys, &when);
         }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
