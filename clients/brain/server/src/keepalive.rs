@@ -423,7 +423,7 @@ mod tests {
     fn an_error_reply_leaves_the_connection_usable() {
         let s = serve(|n| answer(if n == 0 { TOO_MANY } else { OK }));
         let e = http::sse_json(&format!("{}/x", s.url), &[], &serde_json::json!({}), None).err().unwrap();
-        assert!(e.starts_with("HTTP 429 from 127.0.0.1: slow"), "{e}");
+        assert!(e.text.starts_with("HTTP 429 from 127.0.0.1: slow"), "{e:?}");
         assert!(post(&s, "k", None).is_ok());
         assert_eq!(s.accepted(), 1);
         // The same for the speech calls, and for the reply after an error.
