@@ -381,7 +381,12 @@ impl Iterator for ResponsesStream<'_> {
             }
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 self.done = true;
-                return Some(Err(perr(format!("{} sent a reply that is not valid JSON", self.host))));
+                return Some(Err(match self.resp.next_line() {
+                    // The stream broke off in its last line.
+                    Ok(None) => CallError::ended("Responses stream ended prematurely"),
+                    Err(e) => perr(CallError::dropped(e)),
+                    Ok(Some(_)) => perr(format!("{} sent a reply that is not valid JSON", self.host)),
+                }));
             };
             self.saw_event = true;
             match event.get("type").and_then(Value::as_str) {
@@ -618,6 +623,8 @@ struct ChatStream<'a> {
     done: bool,
     /// Vercel: streamed tool calls by index, (name, arguments).
     calls: Option<std::collections::BTreeMap<i64, (String, String)>>,
+    /// The text's last line, as far as it came.
+    tail: String,
 }
 
 impl Iterator for ChatStream<'_> {
@@ -636,6 +643,10 @@ impl Iterator for ChatStream<'_> {
                     self.done = true;
                     if !self.finished && !self.sse.done {
                         *self.cut = Some(Cut::Closed);
+                    }
+                    if self.cut.is_some() && !self.tail.trim().is_empty() {
+                        // Their line break would end a line that broke off, and run it.
+                        self.calls = None;
                     }
                     // Each tool call, once complete, as one command line.
                     for (_, (name, args)) in self.calls.take().unwrap_or_default() {
@@ -671,6 +682,10 @@ impl Iterator for ChatStream<'_> {
                 if let Some(t) = choice.get("delta").and_then(|d| d.get("content")).and_then(Value::as_str)
                     && !t.is_empty()
                 {
+                    self.tail.push_str(t);
+                    if let Some(i) = self.tail.rfind('\n') {
+                        self.tail.drain(..=i);
+                    }
                     self.queue.push_back(t.to_string());
                 }
                 let Some(calls) = self.calls.as_mut() else { continue };
@@ -814,6 +829,7 @@ impl Provider for ChatCompletions {
             queue: Default::default(),
             done: false,
             calls: (self.flavor == Flavor::Vercel).then(Default::default),
+            tail: String::new(),
         }))
     }
 }

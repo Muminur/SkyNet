@@ -120,7 +120,9 @@ key, an unknown model) ends the task at once.
 A reply that was cut off, at its length limit, by the service's filter or by
 a connection that closed without the end marker, runs the whole lines that
 came. The line it broke off in never runs, and the next turn tells the model
-to go on from there. The Python brain does the same. Not covered: the
+to go on from there. Three such replies in a row without one whole line end
+the task, and the message says why. A retry that the task's time limit leaves
+no room for is not made. The Python brain does the same. Not covered: the
 ChatGPT plan (`chatgpt:`) and the Live models.
 
 ### OpenRouter provider order

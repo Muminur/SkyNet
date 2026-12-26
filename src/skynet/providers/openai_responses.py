@@ -64,8 +64,10 @@ class OpenAIResponses:
                     # The body says why (invalid_api_key, model_not_found,
                     # rate_limit_exceeded); keys are scrubbed from it.
                     raise http_error(response, await response.aread(), limit=200)
-                saw_event = False
+                saw_event = broken = False
                 async for line in response.aiter_lines():
+                    if broken:
+                        raise ProviderError(f"{host} sent a reply that is not valid JSON")
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -75,7 +77,8 @@ class OpenAIResponses:
                     try:
                         event = json.loads(data)
                     except json.JSONDecodeError:
-                        raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
+                        broken = True  # unless it is the last line, where the stream broke off
+                        continue
                     saw_event = True
                     kind = event.get("type") if isinstance(event, dict) else None
                     if kind == "response.output_text.delta":
@@ -98,7 +101,7 @@ class OpenAIResponses:
                             status=status_of(_event_error(event) or event),
                         )
                 kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
-                if not saw_event and kind != "text/event-stream":
+                if not saw_event and not broken and kind != "text/event-stream":
                     raise ProviderError(f"{host} sent no stream events (reply type {kind})")
                 raise ProviderError("Responses stream ended prematurely", ended=True)
 

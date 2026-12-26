@@ -106,6 +106,7 @@ class VercelProvider(OpenAICompatibleProvider):
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
+        tail = ""  # the text's last line, as far as it came
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -124,6 +125,7 @@ class VercelProvider(OpenAICompatibleProvider):
                 text = delta.get("content")
                 if text:
                     self.timing.mark_token()
+                    tail = (tail + text).rpartition("\n")[2]
                     yield text
                 for tc in delta.get("tool_calls") or []:
                     slot = calls.setdefault(int(tc.get("index", len(calls))), {"name": "", "arguments": ""})
@@ -135,6 +137,8 @@ class VercelProvider(OpenAICompatibleProvider):
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.mark_end()
+        if self.timing.cut and tail.strip():
+            calls.clear()  # their line break would end a line that broke off, and run it
         for _, call in sorted(calls.items()):
             if call["name"] and (self.timing.cut is None or _whole(call["arguments"])):
                 self.timing.mark_token()

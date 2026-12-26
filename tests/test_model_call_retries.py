@@ -20,6 +20,7 @@ import pytest
 
 from skynet.brain import loop
 from skynet.decide.fake import FakeDecider
+from skynet.live.resolve import ProviderGrounder
 from skynet.providers.anthropic import AnthropicProvider
 from skynet.providers.base import Message, ProviderError, StreamTiming, status_of, transient_error
 from skynet.providers.fake import FakeProvider
@@ -139,6 +140,27 @@ def test_a_server_that_asks_for_a_long_wait_ends_the_task_at_once(status, asked,
     assert result.error == f"{says} Try again then, or pick another model. HTTP {status} from x"
 
 
+def test_a_retry_the_time_limit_leaves_no_room_for_is_not_made():
+    result, provider, _, _ = run(ProviderError("HTTP 503", status=503, retry_after=5.0), 'done "x"\n', max_seconds=4.0)
+    assert result.status == "error" and result.error == "HTTP 503" and result.failed_model
+    assert len(provider.calls) == 1
+
+
+def test_an_interrupt_does_not_shorten_the_wait():
+    async def go():
+        brain, _, _ = planning(ProviderError("HTTP 429", status=429, retry_after=0.6), "wait 1\n", max_turns=1)
+        task = asyncio.create_task(brain.run("open the report"))
+        while not brain.provider.calls:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        brain.interrupted.set()
+        await task
+        return brain.provider.at
+
+    first, second = asyncio.run(go())
+    assert second - first >= 0.59
+
+
 def test_a_stop_ends_the_wait_at_once():
     async def go():
         brain, _, _ = planning(ProviderError("HTTP 429", status=429, retry_after=9.0))
@@ -213,9 +235,32 @@ def test_a_whole_reply_still_runs_a_last_line_with_no_newline():
     assert _clicks(backend) == 2
 
 
-def test_a_model_that_always_hits_its_limit_ends_with_its_turns():
-    result, provider, backend, _ = run(*[["I will think about", {"cut": "length"}]] * 9, max_turns=3)
-    assert result.status == "max_turns" and len(provider.calls) == 3 and _clicks(backend) == 0
+@pytest.mark.parametrize("why, says", [("length", "length limit 3 times"), ("blocked", "content filter stopped")])
+def test_a_model_that_is_always_cut_off_before_a_line_is_stopped_and_named_why(why, says):
+    result, provider, backend, _ = run(*[["I will think about", {"cut": why}]] * 9, max_turns=9)
+    assert result.status == "stuck" and len(provider.calls) == 3 and _clicks(backend) == 0
+    assert says in result.error
+
+
+def test_a_cut_guide_answer_is_not_the_end():
+    result, provider, _, _ = run(
+        ['say "First."\nsay "Sec', {"cut": "length"}], 'say "Second."\n', guide=True, verify_done=False
+    )
+    assert (result.status, result.summary, len(provider.calls)) == ("done", "First. Second.", 2)
+    # With no turn left, what was shown is the answer.
+    result, _, _, _ = run(['say "First."\nsay "Sec', {"cut": "length"}], guide=True, max_turns=1)
+    assert (result.status, result.summary) == ("done", "First.")
+
+
+def test_a_grounder_never_uses_the_line_its_reply_broke_off_in():
+    def locate(*reply):
+        g = ProviderGrounder.__new__(ProviderGrounder)
+        g.provider, g.calls, g.input_tokens, g.output_tokens = Planner(list(reply)), 0, 0, 0
+        return asyncio.run(g.locate("Search", Frame(b"", 1280, 720, 0.0)))
+
+    assert locate("click 640 352") == (640, 352)
+    assert locate("click 640 35", {"cut": "length"}) is None
+    assert locate('click 640 352\nsay "o', {"cut": "length"}) == (640, 352)
 
 
 # --------------------------------------------------------------- the providers
@@ -358,6 +403,29 @@ def test_a_tool_call_cut_in_its_arguments_is_no_command():
     with Server((200, {}, body, False)) as s:
         p = adapter("vercel", s.url)
         assert asyncio.run(read(p)) == "\nwait 5\n" and p.timing.cut == "length"
+
+
+def test_a_tool_call_never_ends_a_text_line_that_broke_off():
+    call = {"index": 0, "function": {"name": "wait", "arguments": '{"ms": 5}'}}
+    events = [
+        {"choices": [{"delta": {"tool_calls": [call]}}]},
+        {"choices": [{"delta": {"content": "wait 1\nclick 640 35"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "length"}]},
+    ]
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+    with Server((200, {}, body, False)) as s:
+        assert asyncio.run(read(adapter("vercel", s.url))) == "wait 1\nclick 640 35"
+
+
+def test_a_responses_stream_that_closes_inside_an_event_broke_off():
+    part = b'data: {"type": "response.output_te'
+    with Server((200, {}, part, False), (200, {}, part + b"\n\n", False)) as s:
+        p = adapter("responses", s.url)
+        with pytest.raises(ProviderError) as broke_off:
+            asyncio.run(read(p))
+        with pytest.raises(ProviderError, match="not valid JSON") as bad:
+            asyncio.run(read(p))
+    assert transient_error(broke_off.value) and not transient_error(bad.value)
 
 
 @pytest.mark.parametrize(

@@ -182,6 +182,28 @@ fn a_tool_call_cut_in_its_arguments_is_no_command() {
 }
 
 #[test]
+fn a_tool_call_never_ends_a_text_line_that_broke_off() {
+    let ev = [
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "wait", "arguments": "{\"ms\": 5}"}}]}}]}),
+        json!({"choices": [{"delta": {"content": "wait 1\nclick 640 35"}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+    ];
+    let m = serve(vec![sse(&ev, true)]);
+    assert_eq!(call(&mut *adapters(&m.base)[1].1).unwrap(), "wait 1\nclick 640 35");
+}
+
+#[test]
+fn a_responses_stream_that_closes_inside_an_event_broke_off() {
+    let part = |more: &str| Reply { body: format!("data: {{\"type\": \"response.output_te{more}"), ..sse(&[], false) };
+    let m = serve(vec![part(""), part("\n\n")]);
+    let p = &mut *adapters(&m.base)[2].1;
+    let e = call(p).unwrap_err();
+    assert!(e.ended && e.transient(), "{e:?}");
+    let e = call(p).unwrap_err();
+    assert!(!e.transient() && e.text.ends_with("sent a reply that is not valid JSON"), "{e:?}");
+}
+
+#[test]
 fn request_bodies_match_python() {
     let f = fixtures();
     assert_eq!(f["jpeg_b64"], json!(image().b64()));

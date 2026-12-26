@@ -2755,6 +2755,8 @@ impl Brain {
                     if nothing_ran
                         && !unreadable
                         && let Some(wait) = retry_wait(&e, retries)
+                        // Else the error says more than the time limit would.
+                        && self.s.now() - start + wait.as_secs_f64() < self.max_seconds
                     {
                         retries += 1;
                         self.wait_to_retry(&e, wait, retries)?;
@@ -2799,7 +2801,9 @@ impl Brain {
             if self.only_talks(n, cut, &mut result) {
                 break;
             }
-            if self.guide && self.showed && (self.done_summary.is_some() || !self.inspected) {
+            // The rest of an answer that was cut off is due in the next turn.
+            let goes_on = self.turn_cut.is_some() && turn < self.max_turns;
+            if self.guide && self.showed && !goes_on && (self.done_summary.is_some() || !self.inspected) {
                 result.status = "done".into();
                 result.summary = self
                     .done_summary
@@ -3992,6 +3996,14 @@ mod tests {
             .collect();
         let detail = json!("The connection to the model failed. Trying again (1 of 2)");
         assert!(details.windows(2).any(|d| d[0] == detail && d[1].is_null()), "{details:?}");
+    }
+
+    #[test]
+    fn a_retry_the_time_limit_leaves_no_room_for_is_not_made() {
+        let (mut b, _rx, told) = shaky(vec![CallError::dropped("timed out")]);
+        b.max_seconds = 0.9;
+        let r = b.run("open the page").unwrap();
+        assert_eq!((r.status.as_str(), r.failed_model.as_str(), told.lock().unwrap().len()), ("error", "test:shaky", 1), "{r:?}");
     }
 
     #[test]

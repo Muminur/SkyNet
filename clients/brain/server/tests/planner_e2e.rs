@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{Mock, Reply, error, serve, serve_full, sse};
 use skynet_client_core::fakes;
-use skynet_client_core::protocol::BrainEvent;
+use skynet_client_core::protocol::{BrainEvent, Mode};
 use skynet_client_core::transport::WsTransport;
 use skynet_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -61,9 +61,15 @@ fn chat(text: &str) -> Reply {
 
 /// Run "show me a dry run" to its end; the final task state.
 fn run(url: &str) -> (Client<WsTransport>, String) {
+    run_in(Mode::DryRun, url)
+}
+
+fn run_in(mode: Mode, url: &str) -> (Client<WsTransport>, String) {
     let (backends, _) = fakes::backends(None);
     let t = WsTransport::connect(url, Duration::from_secs(5)).unwrap();
-    let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), t, backends);
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = mode;
+    let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
     c.capture_once().unwrap();
     c.send_text("show me a dry run").unwrap();
@@ -203,6 +209,15 @@ fn the_half_written_last_line_of_a_cut_reply_never_runs() {
         assert!(ctx.contains("move 640 360") && !ctx.contains("click 640 35"), "{ctx}");
         assert!(ctx.contains(note) && ctx.contains("Turn 2 of 400."), "{ctx}");
     }
+}
+
+#[test]
+fn a_cut_guide_answer_goes_on_in_the_next_turn() {
+    let m = serve(vec![ending("say \"First.\"\nsay \"Sec", "length"), chat("say \"Second.\"\n")]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run_in(Mode::Guide, &b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("done", 2), "{:?}", c.log);
+    assert!(["First.", "Second."].iter().all(|t| c.said.iter().any(|s| s == t)), "{:?}", c.said);
 }
 
 #[test]

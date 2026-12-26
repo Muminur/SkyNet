@@ -83,6 +83,14 @@ RETRY_WAITS_S = (1.0, 3.0)
 # The longest Retry-After that is waited for: a server that asks for more ends
 # the task, and the user is told how long.
 RETRY_AFTER_MAX_S = 10.0
+# So many turns in a row cut off before their first whole line end the task,
+# and the user is told why (planner.rs TALK_TURNS).
+CUT_TURNS = 3
+CUT_STUCK = {
+    "length": f"the model reached its length limit {CUT_TURNS} times before it wrote one whole line. Try a simpler "
+    "request, or pick another model",
+    "blocked": f"the model service's content filter stopped the reply {CUT_TURNS} times. Try another request or model",
+}
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
     "length": "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new "
@@ -458,6 +466,7 @@ class Brain:
         # line stopped the rest of it.
         self._turn_dropped = False
         self._turn_halted = False
+        self._turn_cut: str | None = None  # why this turn's reply ended too early (StreamTiming.cut)
         # What this turn's prompt used up (the feedback, the zooms, the repeat
         # warning), for when its model call has to be made again.
         self._planned_with: tuple[list[str], list[Frame], str | None] = ([], [], None)
@@ -1815,6 +1824,7 @@ class Brain:
             queue.put_nowait(None)
             await disp_task
             if cut and not stopped:
+                self._turn_cut = cut
                 self._refused_turn = True  # lines it meant to write never ran: the task is not done yet
         except (asyncio.CancelledError, Exception) as exc:
             if isinstance(exc, Exception):
@@ -2177,9 +2187,8 @@ class Brain:
         self.feedback[:0] = feedback
         self.extra_images[:0] = images
 
-    async def _wait_to_retry(self, exc: Exception, wait: float, n: int, turn: int) -> None:
-        """Before the model is called again after `exc`: say so and wait. A
-        stop or an interrupt ends the wait."""
+    async def _tell_retry(self, exc: Exception, wait: float, n: int, turn: int) -> None:
+        """Say that the model is called again after `exc`, and why."""
         self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
         status = getattr(exc, "status", None)
         if status == 429:
@@ -2187,9 +2196,14 @@ class Brain:
         else:
             why = "The model service had an error" if status else "The connection to the model failed"
         await self._detail(f"{why}. Trying again ({n} of {len(RETRY_WAITS_S)})")
-        end = time.monotonic() + wait
-        while not self.killswitch.stopped and not self.interrupted.is_set() and (left := end - time.monotonic()) > 0:
+
+    async def _wait_until(self, end: float) -> bool:
+        """Wait until `end` (time.monotonic()); False: a stop or an interrupt came first."""
+        while (left := end - time.monotonic()) > 0:
+            if self.killswitch.stopped or self.interrupted.is_set():
+                return False
             await asyncio.sleep(min(left, 0.05))
+        return True
 
     async def _detail(self, text: str) -> None:
         """Tell the user what the run waits for ("": it no longer does)."""
@@ -2238,6 +2252,8 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
+        retry_at = 0.0  # when the next of these is due (time.monotonic())
+        cut_turns = 0  # turns in a row whose reply was cut off before a whole line
         self._answer_s = 0.0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
@@ -2259,6 +2275,8 @@ class Brain:
                 if self._user_interrupted:  # else the feedback already has the reason
                     self._user_interrupted = False
                     self.feedback.append("The user interrupted; re-check the screen before acting.")
+            if not await self._wait_until(retry_at):
+                continue  # handle the stop or the interrupt, then wait out the rest
             turn += 1
             early = None
             if (
@@ -2277,6 +2295,7 @@ class Brain:
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = False
+            self._turn_cut = None
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
@@ -2309,9 +2328,11 @@ class Brain:
                 # Then planning it once more is safe: it can repeat no action.
                 nothing_ran = self._model_failed and self._turn_commands == 0 and not self.killswitch.stopped
                 wait = retry_wait(exc, retries) if nothing_ran and not unreadable else None
-                if wait is not None:
+                left = self.cfg.max_seconds + self._answer_s - (self.clock.now() - start)
+                if wait is not None and wait < left:  # else the error says more than the time limit
                     retries += 1
-                    await self._wait_to_retry(exc, wait, retries, turn)
+                    retry_at = time.monotonic() + wait
+                    await self._tell_retry(exc, wait, retries, turn)
                     self._plan_again()
                     turn -= 1  # the same turn again
                     continue
@@ -2348,7 +2369,17 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+            cut_turns = cut_turns + 1 if self._turn_cut and n == 0 else 0
+            if self._turn_cut and cut_turns >= CUT_TURNS:
+                result.status, result.error = "stuck", CUT_STUCK[self._turn_cut]
+                break
+            goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
+            if (
+                self.cfg.guide
+                and self._showed
+                and not goes_on
+                and (self._done_summary is not None or not self._inspected)
+            ):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.
                 # A turn whose lines were all refused gets another turn, with
