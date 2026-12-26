@@ -1,6 +1,42 @@
 import AppKit
 import ApplicationServices
 
+/// Ends a walk through an app's elements that takes too long: each read of an
+/// app that hangs waits for its full timeout.
+public struct AXDeadline {
+    private let end: Double
+    private let now: () -> Double
+
+    /// `now`: seconds on a clock that only goes forward; tests give their own.
+    public init(seconds: Double, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+        end = now() + seconds
+    }
+
+    public var passed: Bool { now() >= end }
+}
+
+/// The walk behind `AXNode.elementOrDeepest`, over any kind of node.
+enum AXWalk {
+    /// The smallest node under `roots` whose frame holds `p`. Nil when
+    /// `expired` before the walk was done: half a walk may name the wrong one.
+    static func deepest<N>(at p: CGPoint, from roots: [N], limit: Int = 3000, frame: (N) -> CGRect?, children: (N) -> [N],
+                           expired: () -> Bool) -> N? {
+        var best: (node: N, area: CGFloat)?
+        var stack = roots
+        var seen = 0
+        while let n = stack.popLast(), seen < limit {
+            if expired() { return nil }
+            seen += 1
+            guard let f = frame(n), f.contains(p) else { continue }
+            let area = f.width * f.height
+            if best.map({ area <= $0.area }) ?? true { best = (n, area) }
+            stack.append(contentsOf: children(n))
+        }
+        return best?.node
+    }
+}
+
 /// Thin, fail-soft wrapper over the Accessibility API. Every call returns nil
 /// or false instead of throwing, so the executor can fall back to events.
 public struct AXNode: CustomStringConvertible {
@@ -10,6 +46,18 @@ public struct AXNode: CustomStringConvertible {
 
     public static func application(pid: pid_t) -> AXNode { AXNode(AXUIElementCreateApplication(pid)) }
     public static var systemWide: AXNode { AXNode(AXUIElementCreateSystemWide()) }
+
+    /// Asked before a run of reads: false when the app does not answer within
+    /// `seconds` (it hangs), so that none of them is tried. Only this one read
+    /// is cut short. The others keep macOS's own, longer limit: an app that is
+    /// merely busy must not look like one with an empty field or no password
+    /// field, and a press that answers late must not be done a second time.
+    func answers(within seconds: Float = 2) -> Bool {
+        AXUIElementSetMessagingTimeout(element, seconds)
+        defer { AXUIElementSetMessagingTimeout(element, 0) }  // 0: the usual limit again
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) != .cannotComplete
+    }
 
     public func attr(_ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
@@ -65,11 +113,24 @@ public struct AXNode: CustomStringConvertible {
     /// Every window we can reach. `AXWindows` can come back empty (for example
     /// while the app's windows sit on another Space), so also try the main and
     /// focused window, the focused element's window, and window children.
-    public var allWindows: [AXNode] {
+    public var allWindows: [AXNode] { allWindows(until: { false }) }
+
+    /// Stops asking, and returns what it has, once `expired`.
+    func allWindows(until expired: () -> Bool) -> [AXNode] {
         var out = windows
-        let extra = [node(kAXMainWindowAttribute), node(kAXFocusedWindowAttribute), focused?.node(kAXWindowAttribute),
-                     focused.flatMap { $0.role == "AXWindow" ? $0 : nil }]
-        for case let w? in extra where !out.contains(where: { CFEqual($0.element, w.element) }) { out.append(w) }
+        func add(_ w: AXNode?) {
+            if let w, !out.contains(where: { CFEqual($0.element, w.element) }) { out.append(w) }
+        }
+        if expired() { return out }
+        add(node(kAXMainWindowAttribute))
+        if expired() { return out }
+        add(node(kAXFocusedWindowAttribute))
+        if expired() { return out }
+        if let f = focused {
+            add(f.node(kAXWindowAttribute))
+            if f.role == "AXWindow" { add(f) }
+        }
+        if expired() { return out }
         for c in children where c.role == "AXWindow" && !out.contains(where: { CFEqual($0.element, c.element) }) { out.append(c) }
         return out
     }
@@ -118,8 +179,12 @@ public struct AXNode: CustomStringConvertible {
 
     /// Hit test with a fallback: when the app does not answer the hit test
     /// (seen right after launch), walk its windows for the smallest element
-    /// whose frame holds the point.
-    public func elementOrDeepest(at p: CGPoint) -> AXNode? {
+    /// whose frame holds the point. Nil when that takes past `deadline`, or
+    /// once `stop` is true.
+    public func elementOrDeepest(at p: CGPoint, deadline: AXDeadline = AXDeadline(seconds: 2),
+                                 stop: @escaping () -> Bool = { false }) -> AXNode? {
+        let expired = { deadline.passed || stop() }
+        guard !expired(), answers() else { return nil }
         // Inactive apps can answer with an element that does not hold the point
         // (often their menu bar); ignore such hits.
         let hit = element(at: p).flatMap { h -> AXNode? in
@@ -131,18 +196,10 @@ public struct AXNode: CustomStringConvertible {
         // when their window is not on the current Space.
         let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea"]
         if let h = hit, !containers.contains(h.role) { return h }
-        var best: (AXNode, CGFloat)?
-        let roots = hit.map { $0.role == "AXApplication" ? allWindows : [$0] } ?? allWindows
-        var stack = roots.filter { $0.frame?.contains(p) ?? false }
-        var seen = 0
-        while let n = stack.popLast(), seen < 3000 {
-            seen += 1
-            guard let f = n.frame, f.contains(p) else { continue }
-            let area = f.width * f.height
-            if best == nil || area <= best!.1 { best = (n, area) }
-            stack.append(contentsOf: n.children)
-        }
-        return best?.0
+        if expired() { return nil }
+        let roots: [AXNode]
+        if let h = hit, h.role != "AXApplication" { roots = [h] } else { roots = allWindows(until: expired) }
+        return AXWalk.deepest(at: p, from: roots, frame: { $0.frame }, children: { $0.children }, expired: expired)
     }
 
     /// Depth-first search, bounded so a huge tree cannot stall the executor.

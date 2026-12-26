@@ -84,6 +84,35 @@ public enum CaptureSource: String, Equatable, Sendable {
         return DisplayGeometry(id: d.id, x: cx0, y: cy0, widthPt: cx1 - cx0, heightPt: cy1 - cy0, scale: d.scale)
     }
 
+    /// The display to capture for the target's `windows` (front to back):
+    /// `current` while it still shows one of them, else the one that holds the
+    /// first window. Nil when no display shows any.
+    public static func displayID(showing windows: [(x: Double, y: Double, w: Double, h: Double)], in displays: [DisplayGeometry],
+                               current: UInt32? = nil) -> UInt32? {
+        if let d = displays.first(where: { $0.id == current }), cropRegion(windows: windows, display: d) != nil { return d.id }
+        for w in windows {
+            if let d = displays.first(where: { $0.contains(w.x + w.w / 2, w.y + w.h / 2) }), cropRegion(windows: [w], display: d) != nil {
+                return d.id
+            }
+        }
+        return displays.first { cropRegion(windows: windows, display: $0) != nil }?.id
+    }
+
+    /// The target's windows left the captured display for another one, so a
+    /// capture of the old one has nothing to show. False when no display
+    /// shows them (closed, minimised): then there is nothing to switch to.
+    public static func needsAnotherDisplay(windows: [(x: Double, y: Double, w: Double, h: Double)], captured: UInt32,
+                                           displays: [DisplayGeometry]) -> Bool {
+        guard let best = displayID(showing: windows, in: displays, current: captured) else { return false }
+        return best != captured
+    }
+
+    /// The captured display is gone, or has another size, place or scale:
+    /// points on its old frames no longer map to the right place.
+    public static func displayChanged(_ captured: DisplayGeometry, in displays: [DisplayGeometry]) -> Bool {
+        displays.first { $0.id == captured.id } != captured
+    }
+
     /// Frame-pixel rectangles [x, y, w, h] of the target's windows (Quartz
     /// global points), clipped to the frame. Everything outside them is
     /// blacked out before a frame leaves the client, whatever the capture
@@ -142,6 +171,29 @@ public enum CaptureSource: String, Equatable, Sendable {
             if top?.isTarget != true { return (p, top) }
         }
         return nil
+    }
+}
+
+/// What to do with one screen sample from ScreenCaptureKit. Pure, so the
+/// heartbeat rule is testable.
+public enum CaptureSample: Equatable, Sendable {
+    /// New pixels: check them for a change.
+    case picture
+    /// Nothing changed on screen, and it is time to say so: send the last
+    /// picture again.
+    case heartbeat
+    case ignore
+
+    public enum Status: Sendable { case complete, idle, other }
+
+    /// An idle sample says that the system made no new frame, so it brings no
+    /// image: `kept` is the last picture, held for the heartbeat.
+    public static func action(_ status: Status, image: Bool, kept: Bool, sinceSent: Double, heartbeat: Double) -> CaptureSample {
+        switch status {
+        case .complete: return image ? .picture : .ignore
+        case .idle: return kept && sinceSent >= heartbeat ? .heartbeat : .ignore
+        case .other: return .ignore
+        }
     }
 }
 

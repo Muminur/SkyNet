@@ -377,6 +377,7 @@ final class AppState: ObservableObject {
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
+    private let heard = HeardAudio()
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
@@ -846,11 +847,15 @@ final class AppState: ObservableObject {
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self] e in
-            if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
+            // These end an Insert. The answer stays in its card, to be
+            // inserted again; the reason goes next to it.
+            let endsInsert = self?.insertPending == true && ["insert", "bad_event", "input_access"].contains(e.code)
+            if endsInsert { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
-            if n.full != n.short { self?.showProblem(n.full) }
+            guard n.full != n.short else { return }
+            if endsInsert { self?.answerNote = n.full } else { self?.showProblem(n.full) }
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
         s.events.log = { NSLog("SkyNet: %@", $0) }
@@ -956,12 +961,7 @@ final class AppState: ObservableObject {
             return
         }
         if listening { stopListening() }
-        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self, self.live else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
-        }
+        followMicrophone()
         mic.deviceID = chosenMicrophone
         do { try mic.start() } catch {
             overlay.model.showError("Microphone unavailable")
@@ -978,6 +978,7 @@ final class AppState: ObservableObject {
         live = false
         liveDetail = nil
         mic.stop()
+        sendHeard()  // Live is off: dropped
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
         overlay.model.set(state: .idle)
@@ -990,12 +991,7 @@ final class AppState: ObservableObject {
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
-        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
-        }
+        followMicrophone()
         mic.deviceID = chosenMicrophone
         do {
             try mic.start()
@@ -1009,9 +1005,31 @@ final class AppState: ObservableObject {
     func stopListening() {
         guard listening, !live else { return }
         mic.stop()
+        sendHeard()  // up to the last word, and only then the end
         listening = false
         session?.endAudio()
         overlay.model.set(state: .thinking)
+    }
+
+    /// What the microphone hears comes on the audio thread. The session and
+    /// the numbering belong to the main one, so chunks are handed over.
+    func followMicrophone() {
+        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
+        mic.onChunk = { [weak self, heard] c in
+            heard.add(c)
+            DispatchQueue.main.async { self?.sendHeard() }
+        }
+    }
+
+    /// Sends the chunks handed over so far, in order; drops them when nobody
+    /// is meant to hear them any more.
+    func sendHeard() {
+        let chunks = heard.take()
+        guard listening || live else { return }
+        for c in chunks {
+            audioSeq &+= 1
+            session?.sendAudio(c, seq: audioSeq)
+        }
     }
 
     // MARK: - Companion: microphone, answer, memory
@@ -1235,6 +1253,22 @@ extension Step {
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return "Cleared the drawings"
         default: return line
+        }
+    }
+}
+
+/// Microphone chunks on their way from the audio thread to the main one.
+final class HeardAudio: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data] = []
+
+    func add(_ c: Data) { lock.withLock { chunks.append(c) } }
+
+    /// Everything so far, oldest first.
+    func take() -> [Data] {
+        lock.withLock {
+            defer { chunks = [] }
+            return chunks
         }
     }
 }

@@ -326,14 +326,24 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, beforeKey: (() -> Bool)? = nil) throws {
         var previous: OSEvent.Kind?
         do {
-            for e in evs {
+            for e in evs.flatMap(Self.oneShortcutEach) {
                 if cancelled() { throw Stopped() }
                 if previous == .mouseMove, e.kind == .mouseDown {
                     pause(Self.hoverPause)
                     if cancelled() { throw Stopped() }
                 }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
-                try poster.post(e, to: target)
+                do {
+                    try poster.post(e, to: target)
+                } catch PostError.noPostAccess {
+                    // A release was sent all the same: not a second time below.
+                    if e.kind == .keyUp { held.keys.removeAll { $0 == e.key } }
+                    if e.kind == .mouseUp {
+                        held.button = nil
+                        pressedAt = nil
+                    }
+                    throw PostError.noPostAccess
+                }
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                 // Track only events actually posted, including partial chords and drags.
@@ -357,6 +367,18 @@ public final class Executor {
             let released = releaseAll()
             if error is Stopped { releasedByStop = released }
             throw error
+        }
+    }
+
+    /// Text typed with Cmd or Control held is a run of shortcuts, up to 20 in
+    /// one event: one event each, so a stop or a change of the front app is
+    /// noticed between them.
+    static func oneShortcutEach(_ e: OSEvent) -> [OSEvent] {
+        guard e.kind == .unicode, CGEventPoster.isChord(e.flags), let text = e.text else { return [e] }
+        return text.unicodeScalars.map {
+            var one = e
+            one.text = String($0)
+            return one
         }
     }
 
@@ -409,9 +431,13 @@ public final class Executor {
         // AX first, unless a key is held.
         let useAX = preferAX && Self.usesAX(cmd, held: held)
         if useAX, let out = axStandIn?(cmd) { return out }
-        switch useAX ? cmd : .wait(ms: 0) {
+        // An app that hangs gets the events, and no reads that each wait for
+        // it: a stop could not end those.
+        let answers = app.answers()
+        if cancelled() { return fail("\(Stopped())") }
+        switch useAX && answers ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
-            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+            if let p = cursor, let hit = app.elementOrDeepest(at: p, stop: cancelled) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
             }
         case .type(let text):
@@ -440,7 +466,7 @@ public final class Executor {
             return fail("\(error)")
         }
         var observed: [String: String] = ["pid": String(pid)]
-        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if answers, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
@@ -850,6 +876,7 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        if axTrusted(), !AXNode.application(pid: pid).answers() { return fail("stale_target", "the app does not answer") }
         let now = ElementReader.snapshot(node)
         if let why = elementRefusal(expected, now) { return fail(why.error, why.detail) }
         guard let now else { return fail("stale_target", "element gone") }

@@ -2,32 +2,49 @@ import Foundation
 import SkyNetCore
 
 /// One WebSocket to the brain (`/v1/session`). Text frames are JSON
-/// envelopes, binary frames are media. Callbacks arrive on the main queue.
+/// envelopes, binary frames are media. Callbacks arrive on the main queue;
+/// call it from there too.
 public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
     public var onEvent: ((Envelope) -> Void)?
     public var onMedia: ((MediaFrame) -> Void)?
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
-    var task: URLSessionWebSocketTask?
-    lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-    public private(set) var isOpen = false
+    /// Guards `_task` and `_isOpen`: URLSession's queue changes them, main reads them.
+    private let lock = NSLock()
+    private var _task: URLSessionWebSocketTask?
+    private var _isOpen = false
+    private var task: URLSessionWebSocketTask? { lock.withLock { _task } }
+    public var isOpen: Bool { lock.withLock { _isOpen } }
+    /// It keeps its delegate (this object) alive until it is invalidated.
+    private var session: URLSession?
     public private(set) var sentFrames = 0
     public private(set) var sentEvents = 0
 
     public init(url: URL) { self.url = url }
 
     public func connect() {
-        let t = session.webSocketTask(with: url)
+        let s = session ?? URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        session = s
+        let t = s.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
-        task = t
+        lock.withLock { _task = t }
         t.resume()
         receive()
     }
 
+    /// Closes it for good, without `onClose`.
     public func close() {
-        task?.cancel(with: .normalClosure, reason: nil)
-        isOpen = false
+        let t = lock.withLock { () -> URLSessionWebSocketTask? in
+            defer {
+                _task = nil
+                _isOpen = false
+            }
+            return _task
+        }
+        t?.cancel(with: .normalClosure, reason: nil)
+        session?.finishTasksAndInvalidate()  // after the goodbye is sent
+        session = nil
     }
 
     /// Tests read outgoing events here (no socket needed).
@@ -67,14 +84,24 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     func closed(_ why: String) {
-        guard isOpen || task != nil else { return }
-        isOpen = false
-        task = nil
+        let was = lock.withLock { () -> Bool in
+            defer {
+                _task = nil
+                _isOpen = false
+            }
+            return _isOpen || _task != nil
+        }
+        guard was else { return }
         DispatchQueue.main.async { self.onClose?(why) }
     }
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        isOpen = true
+        let ours = lock.withLock { () -> Bool in
+            guard _task === webSocketTask else { return false }  // closed meanwhile
+            _isOpen = true
+            return true
+        }
+        guard ours else { return }
         DispatchQueue.main.async { self.onOpen?() }
     }
 

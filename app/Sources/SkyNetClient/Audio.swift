@@ -40,6 +40,14 @@ public final class PCMConverter {
     }
 }
 
+public enum AudioInput {
+    public enum Failure: Error, Equatable { case noDevice }
+
+    /// Without a device, AVAudioEngine reports 0 Hz and 0 channels, and using
+    /// that format raises an exception that Swift cannot catch.
+    public static func usable(sampleRate: Double, channels: UInt32) -> Bool { sampleRate > 0 && channels > 0 }
+}
+
 /// Collects samples and emits fixed-size chunks (default 40 ms at 24 kHz).
 public struct PCMChunker {
     public let samplesPerChunk: Int
@@ -140,6 +148,11 @@ public final class MicStreamer {
     let engine = AVAudioEngine()
     var converter: PCMConverter?
     var chunker = PCMChunker()
+    /// Guards the converter and the chunker: buffers come on the audio thread,
+    /// `stop` on the main one. Held while `onChunk` runs, so that the rest
+    /// that `stop` sends is always the last chunk.
+    private let lock = NSLock()
+    /// On the audio thread, or in `stop`. It must not call back in here.
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public private(set) var running = false
@@ -159,7 +172,8 @@ public final class MicStreamer {
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
         let fmt = input.outputFormat(forBus: 0)
-        converter = PCMConverter(from: fmt)
+        guard AudioInput.usable(sampleRate: fmt.sampleRate, channels: fmt.channelCount) else { throw AudioInput.Failure.noDevice }
+        lock.withLock { converter = PCMConverter(from: fmt) }
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {
             try engine.start()
@@ -177,11 +191,15 @@ public final class MicStreamer {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         running = false
+        lock.lock()
+        defer { lock.unlock() }
         if let tail = chunker.flush() { onChunk?(tail) }
     }
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
         if converter == nil { converter = PCMConverter(from: buf.format) }
         guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))

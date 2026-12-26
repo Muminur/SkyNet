@@ -12,6 +12,7 @@ import Testing
         var count = 0
         var watch: AnyCancellable?
         init(_ m: BuddyModel) { watch = m.objectWillChange.sink { [weak self] _ in self?.count += 1 } }
+        init(_ s: DrawingStore) { watch = s.objectWillChange.sink { [weak self] _ in self?.count += 1 } }
     }
 
     /// A model that has caught up with a still pointer, and its clock.
@@ -94,6 +95,30 @@ import Testing
         s.redraws.count = 0
         s.run(60)
         #expect(s.redraws.count == 0)
+    }
+
+    /// A drawing that only stays on screen costs no redraws; it is drawn while
+    /// it appears and while it fades, and then it goes.
+    @Test func aDrawingRedrawsOnlyWhileItAppearsOrFades() throws {
+        let store = DrawingStore()
+        let redraws = Redraws(store)
+        var item = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 10, y: 10, width: 50, height: 20)), start: 100)
+        item.until = 110
+        try store.add(item)
+        var t = 100.0
+        func run(until end: Double) -> Int {
+            redraws.count = 0
+            while t < end {
+                t += 1.0 / 60
+                store.tick(t)
+            }
+            return redraws.count
+        }
+        #expect(run(until: 102) >= 5)  // it appears
+        #expect(run(until: 109) == 0)
+        #expect(store.now == t)  // clicks are still judged at the right time
+        #expect(run(until: 112) >= 5 && store.items.isEmpty)  // it fades, then it is gone
+        #expect(run(until: 113) == 0)
     }
 
     @Test func aBubbleTypesOnBlinksAndThenRests() {

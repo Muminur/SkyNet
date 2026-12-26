@@ -47,6 +47,34 @@ import Testing
         #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: false, targetPID: nil) == "Mail")
     }
 
+    final class Clock { var t = 0.0 }
+
+    @Test func anAppThatHangsEndsTheWalkAtItsDeadline() {
+        struct Node { var name: String, frame: CGRect, children: [Node] = [] }
+        let button = Node(name: "button", frame: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let front = Node(name: "front", frame: CGRect(x: 0, y: 0, width: 100, height: 100), children: [button])
+        let back = Node(name: "back", frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let clock = Clock()
+        func deepest(_ p: CGPoint, slow: Double) -> (String?, Int) {
+            let deadline = AXDeadline(seconds: 2, now: { clock.t })
+            var reads = 0
+            let n = AXWalk.deepest(at: p, from: [front, back], frame: { reads += 1; clock.t += slow; return $0.frame },
+                                   children: { $0.children }, expired: { deadline.passed })
+            return (n?.name, reads)
+        }
+        #expect(deepest(CGPoint(x: 15, y: 15), slow: 0).0 == "button")
+        #expect(deepest(CGPoint(x: 90, y: 90), slow: 0).0 == "front")  // same size: the front window
+        let hung = deepest(CGPoint(x: 15, y: 15), slow: 1)
+        #expect(hung.0 == nil && hung.1 == 2)
+    }
+
+    @Test func noReadStartsPastTheDeadline() {
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        let r = AXSearch.collect(of: .current, mapping: m, limit: 10, maxNodes: 10, deadline: AXDeadline(seconds: 0))
+        #expect(r.found.isEmpty && r.late)  // told apart from an app without elements
+        #expect(!AXSearch.collect(of: nil, mapping: m, limit: 10, maxNodes: 10).late)
+    }
+
     @Test func secureFieldsAreNeverListed() {
         #expect(AXSearch.isSecure(role: "AXTextField", subrole: "AXSecureTextField"))
         #expect(AXSearch.isSecure(role: "AXSecureTextField", subrole: ""))

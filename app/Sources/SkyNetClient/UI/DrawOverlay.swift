@@ -5,7 +5,11 @@ import SwiftUI
 /// Every drawing on screen (docs/draw.md). Main thread only.
 public final class DrawingStore: ObservableObject {
     @Published public private(set) var board = DrawBoard()
-    @Published public private(set) var now: Double = 0
+    /// The clock the drawings are shown at. Not `@Published`: it moves with
+    /// every frame, and `tick` tells the views when that changes the picture.
+    public private(set) var now: Double = 0
+    /// The time and the pointer's display that the views were last told to draw.
+    private var shown: (time: Double, display: UInt32?) = (0, nil)
     /// The drawing under the pointer (shows its close button).
     @Published public var hover: String?
     /// The user turned drawing off: new lines are refused with draw_paused.
@@ -119,18 +123,36 @@ public final class DrawingStore: ObservableObject {
         if items.contains(where: { $0.name == nil }) { onEvent?(DrawEvent(kind: .moved, byUser: false)) }
     }
 
-    /// One frame: advance the clock, drop faded drawings.
-    func tick(_ t: Double) {
+    /// One frame: advance the clock, drop faded drawings, and redraw only when
+    /// something looks different.
+    func tick(_ t: Double, pointerDisplay: UInt32? = nil) {
         settleMoves(at: t)
         guard !board.items.isEmpty else { return }
-        let before = board.items.count
-        board.expire(at: t)
-        if board.items.count != before {
+        if board.items.contains(where: { $0.gone(at: t) }) {
+            board.expire(at: t)
             let ids = Set(board.items.map(\.id))
             for k in Array(elements.keys) where !ids.contains(k) { elements[k] = nil }
             for k in Array(cardFrames.keys) where !ids.contains(k) { cardFrames[k] = nil }
         }
+        // An answer with no target sits on the display with the pointer.
+        let moved = pointerDisplay != shown.display && board.items.contains {
+            $0.spec.shape == .answer && $0.spec.nums.isEmpty && $0.spec.element == nil
+        }
+        if moved || changesPicture(from: shown.time, to: t) {
+            shown = (t, pointerDisplay)
+            objectWillChange.send()
+        }
         now = t
+    }
+
+    /// Whether some drawing looks different at `b` than at `a`: it is being
+    /// drawn, or it fades.
+    func changesPicture(from a: Double, to b: Double) -> Bool {
+        let reduce = Theme.Motion.reduce
+        return board.items.contains {
+            $0.opacity(at: a) != $0.opacity(at: b)
+                || $0.progress(at: a, reduceMotion: reduce) != $0.progress(at: b, reduceMotion: reduce)
+        }
     }
 }
 
@@ -304,7 +326,7 @@ public final class DrawOverlayController {
 
     /// One frame (main thread, 60 Hz).
     func step(pointer: CGPoint, now t: Double) {
-        store.tick(t)
+        store.tick(t, pointerDisplay: OverlayGeometry.display(for: pointer, in: displays)?.id)
         let items = store.items
         let hit = items.isEmpty ? nil : DrawHitTest.hit(pointer, items: items, cards: store.cardFrames, hover: store.hover,
                                                         time: t, bounds: bounds(for:))
@@ -444,7 +466,8 @@ public final class DrawOverlayController {
     }
 }
 
-/// The panel's root: re-renders on every store change (60 Hz while drawings animate).
+/// The panel's root: re-renders on every store change (60 Hz while a drawing
+/// appears or fades, not while it only stays).
 struct DrawLayerView: View {
     @ObservedObject var store: DrawingStore
     let bounds: CGRect

@@ -57,6 +57,40 @@ struct CompanionRecoveryTests {
         #expect(state.answer?.contains("The brain could not start.") == true)
     }
 
+    /// Chunks come on the audio thread; the last one must reach the brain
+    /// before the line that says the user is done.
+    @Test func theLastWordsAreSentBeforeTheEnd() {
+        let state = onboardingState()
+        let s = session(state)
+        var atEnd: UInt32?
+        s.connection.sentTap = { if $0.type == EventType.inputAudioEnd { atEnd = state.audioSeq } }
+        state.followMicrophone()
+        state.listening = true
+        let chunk = state.mic.onChunk
+        chunk?(Data(count: 4))
+        chunk?(Data(count: 4))
+        state.stopListening()
+        #expect(atEnd == 2 && s.connection.sentFrames == 2)
+        chunk?(Data(count: 4))  // too late: nobody listens any more
+        state.sendHeard()
+        #expect(state.audioSeq == 2 && s.connection.sentFrames == 2)
+    }
+
+    @Test func anInsertThatFailsKeepsTheAnswer() {
+        let state = onboardingState()
+        let s = session(state)
+        let reason = "SkyNet may not click or type on this Mac. Allow it in System Settings, then try again."
+        state.answer = "Dear team"
+        state.answerIsProblem = false
+        state.insertPending = true
+        s.events.error(ErrorEvent(code: "input_access", message: reason))
+        #expect(state.answer == "Dear team" && !state.answerIsProblem && !state.insertPending)
+        #expect(state.answerNote == reason)
+        // With no Insert waiting, the card says what happened.
+        s.events.error(ErrorEvent(code: "input_access", message: reason))
+        #expect(state.answer == reason && state.answerIsProblem)
+    }
+
     @Test func comingBackSaysSo() {
         let (state, _, _) = app()
         state.ensureBrain = { _, _ in }  // the retry is still connecting

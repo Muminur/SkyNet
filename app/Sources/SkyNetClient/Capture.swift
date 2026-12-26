@@ -60,6 +60,33 @@ public struct CaptureOptions: Sendable {
     public init() {}
 }
 
+/// Why a running capture ended by itself.
+public enum CaptureEnd: Equatable, Sendable {
+    /// Private mode: the process the capture was bound to is gone.
+    case targetExited
+    /// Private mode: the app's windows are all on another display now.
+    case targetOnAnotherDisplay
+    /// The user, or macOS, ended the sharing. Never started again by itself.
+    case sharingStopped
+    /// Anything else: permission taken away, display lost. For the log.
+    case failed(domain: String, code: Int)
+
+    init(_ error: Error) {
+        if let e = error as? SCStreamError {
+            if e.code == .userStopped {
+                self = .sharingStopped
+                return
+            }
+            if #available(macOS 15.0, *), e.code == .systemStoppedStream {
+                self = .sharingStopped
+                return
+            }
+        }
+        let e = error as NSError
+        self = .failed(domain: e.domain, code: e.code)
+    }
+}
+
 /// Continuous ScreenCaptureKit capture of one display, change-gated by
 /// SCFrameStatus plus a cheap luma diff, downscaled, JPEG, session-clock
 /// timestamped, with strictly increasing sequence numbers.
@@ -67,11 +94,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
-    public var onError: ((String) -> Void)?
+    /// The capture ended by itself (not through `stop`). Called on any thread.
+    public var onEnd: ((CaptureEnd) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
-    var stream: SCStream?
     let queue = DispatchQueue(label: "skynet.capture")
     var gate = FrameGate()
     var seq: UInt32 = 0
@@ -86,7 +113,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         self.clock = clock
         self.onFrame = onFrame
         self.display = Displays.geometry(for: options.displayID)
-        self.fullDisplay = display
+        self._fullDisplay = display
     }
 
     public static var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
@@ -134,12 +161,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             throw NSError(domain: "SkyNet", code: 2, userInfo: [NSLocalizedDescriptionKey: why])
         }
         // With a target app, capture the display that holds its first
-        // on-screen window (it may live on a secondary display).
+        // on-screen window (it may live on a secondary display). The same rule
+        // as `needsAnotherDisplay`, so a restart never picks the old one again.
         var displayID = options.displayID
-        if let app = targetApp, let w = content.windows.first(where: {
-            $0.owningApplication?.processID == app.processID && $0.isOnScreen && $0.windowLayer == 0
-        }), let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
-            displayID = d.displayID
+        if let app = targetApp {
+            let wins = Self.windowBounds(pid: app.processID)
+            let displays = content.displays.map { Displays.geometry(for: $0.displayID) }
+            if let id = CaptureSource.displayID(showing: wins, in: displays) { displayID = id }
         }
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw NSError(domain: "SkyNet", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display to capture"])
@@ -172,24 +200,45 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: configuration(for: display), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if stopped { throw Self.stoppedError }
+        lastRegionCheck = clock.now()  // before the first sample: the capture queue owns it from then on
         try await s.startCapture()
-        stream = s
-        lastRegionCheck = clock.now()
-        if stopped { stop() }  // stop() raced the asynchronous start
+        if !adopt(s) { try? await s.stopCapture() }  // stop() raced the asynchronous start
+    }
+
+    /// Keep the started stream, so `stop` finds it. False when stopped already.
+    private func adopt(_ s: SCStream) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if _stopped { return false }
+        _stream = s
+        return true
     }
 
     static let stoppedError = NSError(domain: "SkyNet", code: 3, userInfo: [NSLocalizedDescriptionKey: "capture stopped"])
 
+    /// Guards what the start task, the capture queue and the main thread share:
+    /// everything with an underscore, and `drawObserver`.
+    private let stateLock = NSLock()
     /// Set once by stop() (or when the bound process goes away); no frame is
     /// emitted afterwards.
-    private let stopLock = NSLock()
     private var _stopped = false
     var stopped: Bool {
-        stopLock.lock(); defer { stopLock.unlock() }
+        stateLock.lock(); defer { stateLock.unlock() }
         return _stopped
     }
 
-    var fullDisplay: DisplayGeometry
+    private var _stream: SCStream?
+    var stream: SCStream? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _stream
+    }
+
+    /// The whole captured display, as it was when the capture started.
+    private var _fullDisplay: DisplayGeometry
+    var fullDisplay: DisplayGeometry {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _fullDisplay }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _fullDisplay = newValue }
+    }
+
     var targetPID: pid_t?
     var lastRegionCheck: Double = 0
 
@@ -204,7 +253,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFPS.rounded())))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
-        cfg.queueDepth = 3
+        // The least is 3. The heartbeat holds on to one (`kept`), which would
+        // leave ScreenCaptureKit too few to draw into.
+        cfg.queueDepth = 4
         return cfg
     }
 
@@ -236,8 +287,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         // No window to crop to (closed, minimised, screen locked): keep the
         // current crop instead of widening to the whole display. The mask
-        // drops frames that show no window anyway.
-        guard let next = Self.appRegion(pid: pid, in: fullDisplay), next != display else { return }
+        // drops frames that show no window anyway. Unless they are all on
+        // another display: then this capture will never show them again.
+        let bounds = Self.windowBounds(pid: pid)
+        guard let next = CaptureSource.cropRegion(windows: bounds, display: fullDisplay) else {
+            if !leftDisplay, CaptureSource.needsAnotherDisplay(windows: bounds, captured: fullDisplay.id, displays: Displays.all()) {
+                leftDisplay = true  // said once
+                onEnd?(.targetOnAnotherDisplay)
+            }
+            return
+        }
+        guard next != display else { return }
         onLog?("capture region \(Self.describe(display)) -> \(Self.describe(next))")
         // Until the new configuration is live, frames are dropped; afterwards
         // only frames captured after the switch (and of the new size) are
@@ -251,6 +311,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.display = next
                     self.regionSince = applied
                     self.gate.reset()
+                    self.kept = nil  // it shows the old region
                 }
                 self.regionPending = false
             }
@@ -282,6 +343,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Capture-queue state for region switches (see refreshRegionIfDue).
     var regionPending = false
     var regionSince: UInt64 = 0
+    var leftDisplay = false
+    /// The last picture and the area it shows, for the heartbeat (capture queue only).
+    var kept: (pixels: CVPixelBuffer, area: DisplayGeometry)?
 
     /// The geometry `pb` was captured with, or nil when the frame may belong
     /// to a configuration other than the current one.
@@ -313,9 +377,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The drawing panels were rebuilt or the user hid or showed them to the
     /// model: rebuild the filter of a running full-display capture.
     func followDrawLayer(_ d: SCDisplay) {
-        guard drawObserver == nil else { return }
         let includeOwn = options.includeOwnWindows
-        drawObserver = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
+        let o = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
                                                               queue: .main) { [weak self] _ in
             guard let self, let s = self.stream else { return }
             Task {
@@ -325,42 +388,67 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 try? await s.updateContentFilter(Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me))
             }
         }
+        stateLock.lock()
+        let old = _stopped ? o : drawObserver  // stopped meanwhile: nobody would remove it
+        if !_stopped { drawObserver = o }
+        stateLock.unlock()
+        if let old { NotificationCenter.default.removeObserver(old) }
     }
 
     public func stop() {
-        if let o = drawObserver { NotificationCenter.default.removeObserver(o); drawObserver = nil }
-        stopLock.lock()
+        stateLock.lock()
         _stopped = true
-        stopLock.unlock()
-        let s = stream
-        stream = nil
-        Task { try? await s?.stopCapture() }
+        let s = _stream, o = drawObserver
+        _stream = nil
+        drawObserver = nil
+        stateLock.unlock()
+        if let o { NotificationCenter.default.removeObserver(o) }
+        guard let s else { return }
+        Task { try? await s.stopCapture() }
     }
 
     /// The target process instance this capture is bound to (nil without a target app).
-    var bound: ProcessIdentity?
+    private var _bound: ProcessIdentity?
+    private(set) var bound: ProcessIdentity? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _bound }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _bound = newValue }
+    }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        onError?("capture stopped: \(error.localizedDescription)")
+        guard !stopped else { return }  // our own stop
+        onEnd?(CaptureEnd(error))
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sb.isValid, let pb = sb.imageBuffer else { return }
+        guard type == .screen, sb.isValid else { return }
         refreshRegionIfDue()
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
-        // This frame's own geometry: masking and mapping never use another config's.
         let displayTime = (info?[.displayTime] as? NSNumber)?.uint64Value
-        guard let area = geometry(of: pb, displayTime: displayTime) else { return }
         // When these pixels were on screen (an idle frame: nothing changed
         // since), so the brain can place the frame after an input it saw
         // posted even when the frame beats that input's acknowledgement.
         let captured = displayTime.flatMap { clock.at(hostTicks: $0) }
         // Only complete frames carry new pixels; idle/blank/suspended do not.
-        if let raw = info?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete {
-            if status != .idle { return }
-            heartbeatIfDue(pb, area: area, captured: captured)
+        let status = (info?[.status] as? Int).flatMap(SCFrameStatus.init(rawValue:)) ?? .complete
+        let kind: CaptureSample.Status = status == .complete ? .complete : status == .idle ? .idle : .other
+        if kind == .other { kept = nil }  // blank or suspended: the last picture no longer stands for the screen
+        switch CaptureSample.action(kind, image: sb.imageBuffer != nil, kept: kept != nil, sinceSent: clock.now() - lastSent,
+                                    heartbeat: options.heartbeat) {
+        case .ignore: return
+        case .heartbeat:
+            // Masked again in `emit`, with where the windows are now.
+            guard !regionPending, let k = kept else { return }
+            emit(k.pixels, width: CVPixelBufferGetWidth(k.pixels), height: CVPixelBufferGetHeight(k.pixels), changed: [],
+                 area: k.area, captured: captured)
+            return
+        case .picture: break
+        }
+        // This frame's own geometry: masking and mapping never use another config's.
+        guard let pb = sb.imageBuffer, let area = geometry(of: pb, displayTime: displayTime) else {
+            kept = nil  // the screen has moved on from it
             return
         }
+        kept = (pb, area)
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -374,11 +462,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
             emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
         }
-    }
-
-    func heartbeatIfDue(_ pb: CVPixelBuffer, area: DisplayGeometry, captured: Double? = nil) {
-        guard clock.now() - lastSent >= options.heartbeat else { return }
-        emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {
@@ -410,7 +493,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func boundAlive(_ id: ProcessIdentity) -> Bool {
         if ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)) { return true }
         stop()
-        onError?("capture stopped: the target app exited")
+        onEnd?(.targetExited)
         return false
     }
 
