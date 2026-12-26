@@ -15,6 +15,7 @@ use crate::backend::{AxAction, Backends};
 use crate::displays::{self, DisplayRule, Moment};
 use crate::frame_gate::FrameGate;
 use crate::lines::{self, Line};
+use crate::looks::Look;
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
@@ -106,6 +107,9 @@ const FAILED_READS_EMPTY: u32 = 3;
 /// The most frames that go out without a new try to read the elements of an
 /// app whose reads fail.
 const SKIP_READS_MOST: u32 = 8;
+/// The error of `Client::start` when the brain took the connection and then
+/// said nothing.
+pub const NOT_CREATED: &str = "no session.created from the brain";
 /// How the session's log says that a read failed (the reason follows).
 pub const ELEMENTS_NOT_READ: &str = "the app's elements were not read";
 /// How long an element table can be acted on (s), and how many elements all
@@ -162,6 +166,14 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     /// The last capture found no window of the bound target (`target_gone`).
     no_target_window: bool,
+    /// The last try to take a picture failed (an error, not an app without a
+    /// window to show).
+    capture_failed: bool,
+    /// What the last look at the screen found.
+    look: Look,
+    /// The last frame sent whose picture was new: every one after it showed
+    /// the same.
+    changed_seq: u32,
     /// Unchanged frames are not sent again (`FrameGate`), except as a
     /// heartbeat. The gate starts over when the region or size changes.
     gate: FrameGate,
@@ -210,12 +222,17 @@ pub struct Client<T: Transport> {
     /// How many Paused labels the brain still owes for stops: an earlier
     /// stop's must not end a later one's refusal.
     owed: u32,
+    /// `forget_audio` brings a Paused too, until then at the latest.
+    forgot: Option<Instant>,
     /// The person asked for something since the last stop.
     requested: bool,
     /// When the person last sent a request or answered a question.
     asked: Option<Instant>,
     /// When their input was last read: what is read next came after that.
     polled: Option<Instant>,
+    /// When the person last pressed or let go of a mouse button, by the
+    /// events' own clock.
+    clicked: Option<f64>,
     /// What the user did while a confirmation waited, for the next `poll_user`.
     kept: Vec<UserEvent>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
@@ -246,9 +263,10 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
-    /// How many entries of `log` and `results` were dropped.
+    /// How many entries of `log`, `results` and `said` were dropped.
     log_dropped: usize,
     results_dropped: usize,
+    said_dropped: usize,
     /// Why the last capture had no picture, noted when it changes.
     no_frame: Option<privacy::Refusal>,
 }
@@ -274,6 +292,9 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             guard,
             no_target_window: false,
+            capture_failed: false,
+            look: Look::Nothing,
+            changed_seq: 0,
             gate: FrameGate::default(),
             gate_view: None,
             last_sent: None,
@@ -297,9 +318,11 @@ impl<T: Transport> Client<T> {
             refusing_until: None,
             before_stop: None,
             owed: 0,
+            forgot: None,
             requested: false,
             asked: None,
             polled: None,
+            clicked: None,
             kept: Vec::new(),
             monitor: None,
             confirmer: None,
@@ -317,6 +340,7 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             log_dropped: 0,
             results_dropped: 0,
+            said_dropped: 0,
             no_frame: None,
         }
     }
@@ -354,12 +378,24 @@ impl<T: Transport> Client<T> {
         self.results.get(mark.saturating_sub(self.results_dropped)..).unwrap_or_default()
     }
 
+    /// How many of the oldest `results` and `said` are no longer kept.
+    pub fn dropped(&self) -> (usize, usize) {
+        (self.results_dropped, self.said_dropped)
+    }
+
+    /// What the last look at the screen (`capture_once`) found.
+    pub fn last_look(&self) -> Look {
+        self.look
+    }
+
     /// The person stopped or took over: what the brain sent before it knows
     /// is refused from here on.
     fn refuse(&mut self) {
         let now = Instant::now();
         if self.before_stop.is_none_or(|(_, end)| now >= end) {
-            self.owed = 0; // the stops before this one are over
+            // The stops before this one are over; a talk dropped just now
+            // (`forget_audio`) may still be answered.
+            self.owed = u32::from(self.forgot.is_some_and(|end| now < end));
         }
         // The brain says Paused when that is news: not for a stop that only
         // repeats the last one.
@@ -401,8 +437,15 @@ impl<T: Transport> Client<T> {
     }
 
     /// How the pixels of the frame `seq` map to the screen, while it is kept
-    /// and, for one from long ago, still shows the same place.
+    /// and, for one from long ago, still shows the same place. A frame no
+    /// longer kept will do when the screen has shown the same ever since.
     fn mapping(&self, seq: Option<u32>) -> Result<Mapping, &'static str> {
+        if let (Some(seq), Some(oldest), Some(map)) = (seq, self.frames.front(), self.newest_mapping())
+            && seq < oldest.seq
+            && self.same_since(seq)
+        {
+            return Ok(map);
+        }
         let back = seq.and_then(|s| self.frames.iter().rev().position(|f| f.seq == s)).ok_or("no_frame_mapping")?;
         let map = self.frames[self.frames.len() - 1 - back].map;
         if back >= SAME_PLACE_AFTER && Some(map) != self.newest_mapping() {
@@ -411,12 +454,23 @@ impl<T: Transport> Client<T> {
         Ok(map)
     }
 
-    /// The frame `seq` is from longer ago than frames are kept, and there
-    /// are newer ones to look at.
+    /// Every frame sent after `seq` showed the same picture as it.
+    fn same_since(&self, seq: u32) -> bool {
+        self.changed_seq > 0 && (self.changed_seq..=self.seq).contains(&seq)
+    }
+
+    /// The frame `seq` is from longer ago than frames are kept, and newer ones
+    /// showed something else; or the newest is that old and the last try to
+    /// look again failed, so nobody knows what is there now. An app at rest,
+    /// which sends no new frames, is neither.
     fn outdated(&self, seq: Option<u32>) -> bool {
         let (Some(seq), Some(newest)) = (seq, self.frames.back()) else { return false };
+        let old = |f: &SentFrame| self.now() - f.at > KEEP_FRAMES_S;
+        if self.capture_failed && old(newest) {
+            return true;
+        }
         let sent = self.frames.iter().find(|f| f.seq == seq);
-        seq < newest.seq && sent.is_none_or(|f| self.now() - f.at > KEEP_FRAMES_S)
+        seq < newest.seq && !self.same_since(seq) && sent.is_none_or(old)
     }
 
     fn newest_mapping(&self) -> Option<Mapping> {
@@ -502,7 +556,7 @@ impl<T: Transport> Client<T> {
                 return Ok(c);
             }
         }
-        Err("no session.created from the brain".into())
+        Err(NOT_CREATED.into())
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -617,6 +671,7 @@ impl<T: Transport> Client<T> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
+        (self.capture_failed, self.look) = (true, Look::Nothing);
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
@@ -640,6 +695,7 @@ impl<T: Transport> Client<T> {
         let plan = match plan {
             Ok(p) => p,
             Err(why) => {
+                self.capture_failed = false;
                 if self.no_frame.as_ref() != Some(&why) {
                     self.note(format!("no frame: {why:?}"));
                     self.no_frame = Some(why);
@@ -652,6 +708,7 @@ impl<T: Transport> Client<T> {
         // was posted before this instant and none during the grab.
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        self.capture_failed = false;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.note(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -669,12 +726,23 @@ impl<T: Transport> Client<T> {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
                     None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
-                    None => return Ok(false),
+                    None => {
+                        self.look = Look::Same;
+                        return Ok(false);
+                    }
                 }
             }
         };
+        self.look = match &changed_rect {
+            None => Look::Unknown,
+            Some(rect) if rect.is_empty() => Look::Same,
+            Some(_) => Look::Changed,
+        };
         self.last_sent = Some(captured);
         self.seq += 1;
+        if self.look != Look::Same {
+            self.changed_seq = self.seq;
+        }
         let seq = self.seq;
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
@@ -877,7 +945,7 @@ impl<T: Transport> Client<T> {
                     // The answer to a stop is Paused. A Listening may be from just
                     // before it, with a new line behind it (Live's next step).
                     if self.paused && self.owed == 0 {
-                        self.before_stop = None;
+                        (self.before_stop, self.forgot) = (None, None);
                     }
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
@@ -892,7 +960,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Say(s) => {
                 self.said.push(s.text.clone());
-                keep_newest(&mut self.said);
+                self.said_dropped += keep_newest(&mut self.said);
             }
             // The brain writes a line that enters keys masked in its messages
             // (its stop message included), so the message is kept: the
@@ -1417,6 +1485,23 @@ impl<T: Transport> Client<T> {
         self.send_results()
     }
 
+    /// What was said so far without an end (`audio_end`) is not a request: the
+    /// brain forgets it. No task may run (`cancel` ends that one too, and
+    /// refuses what is on its way). Nothing is refused here, so a request that
+    /// follows at once, on a screen that has not changed, can still be acted
+    /// on; a Stop raised meanwhile stays raised.
+    pub fn forget_audio(&mut self) -> Result<(), String> {
+        if self.planning || !self.queue.is_empty() || !self.b.input.held().is_empty() {
+            return self.cancel();
+        }
+        if !self.paused && self.owed == 0 {
+            // It answers with Paused, which is not for a later stop.
+            (self.owed, self.forgot) = (1, Some(Instant::now() + REFUSE_OLD_FRAMES));
+        }
+        let nack = InputNack { scope: NackScope::UserInput, cmd_ids: Vec::new(), released: Vec::new() };
+        self.send(ev::INPUT_NACK, &nack)
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -1611,9 +1696,19 @@ impl<T: Transport> Client<T> {
         let read = if self.acting { None } else { self.polled };
         let resting = e.kind == safety::UserEventKind::MouseMove
             && self.asked.is_some_and(|t| read.map_or(t.elapsed() < HAND_RESTS, |p| p < t + HAND_RESTS));
+        // A hand that has just clicked (Allow in the confirm pill) moves away.
+        // By the events' clock: they may be read much later, after a long line.
+        if e.tag != safety::EVENT_TAG
+            && matches!(e.kind, safety::UserEventKind::MouseDown | safety::UserEventKind::MouseUp)
+        {
+            self.clicked = Some(e.t);
+        }
+        let leaving = e.kind == safety::UserEventKind::MouseMove
+            && self.clicked.is_some_and(|t| (0.0..=HAND_RESTS.as_secs_f64()).contains(&(e.t - t)));
         let works = self.cfg.mode == Mode::Drive && (self.acting || self.planning) && !resting;
         let busy = interrupts
             && !self.refusing()
+            && !leaving
             && (works || !self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         // One Esc clears the drawings (Esc twice still stops everything).
@@ -1802,6 +1897,149 @@ mod tests {
         for (ok, frame) in [("hold shift", 2), ("release shift", 1), ("press a", 3)] {
             assert!(c.run(&line(ok, frame)).is_ok(), "{ok} on {frame}");
         }
+    }
+
+    /// A screen that shows its pictures as grids: `shown` is what it shows,
+    /// `broken` makes it fail.
+    struct Still {
+        fake: fakes::FakeCapture,
+        shown: std::rc::Rc<std::cell::Cell<u8>>,
+        broken: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl crate::backend::Capture for Still {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.fake.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.fake.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.fake.windows()
+        }
+        fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+            if self.broken.get() {
+                return Err("capture: device".into());
+            }
+            let mut f = self.fake.grab(display, plan)?;
+            f.grid = Some(vec![self.shown.get(); crate::frame_gate::COLS * crate::frame_gate::ROWS]);
+            Ok(f)
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn still() -> (
+        Client<crate::transport::MemTransport>,
+        crate::transport::MemTransport,
+        std::rc::Rc<std::cell::Cell<u8>>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    ) {
+        let (mut c, brain, _) = drive();
+        let (shown, broken): (std::rc::Rc<std::cell::Cell<u8>>, std::rc::Rc<std::cell::Cell<bool>>) = Default::default();
+        c.b.capture = Box::new(Still { fake: fakes::FakeCapture::new(), shown: shown.clone(), broken: broken.clone() });
+        c.cfg.heartbeat_s = 0.0; // each look at the same screen is a heartbeat
+        (c, brain, shown, broken)
+    }
+
+    /// The hand that pressed Allow moves away while the approved line runs,
+    /// and is read after it: no takeover. Motion later than that is one.
+    #[test]
+    fn the_hand_leaving_the_pill_does_not_stop_what_it_allowed() {
+        for (moved_after, waits, takes_over) in [(0.3, false, false), (1.5, false, true), (0.3, true, false), (1.5, true, true)] {
+            let (mut c, mut brain, _) = drive();
+            label(&mut c, &mut brain, "Working");
+            // The answer came long ago by now: the line took 5 s.
+            c.asked = Instant::now().checked_sub(Duration::from_secs(5));
+            c.acting = true;
+            if waits {
+                c.queue.push_back(line("press a", 1)); // the approved line is still to run
+            }
+            c.clicked = Some(10.0);
+            let mv = |i| UserEvent { kind: safety::UserEventKind::MouseMove, tag: 0, t: 10.0 + moved_after + 0.01 * f64::from(i) };
+            let took = (0..4).any(|i| c.on_user_event(mv(i)).unwrap() == Decision::Interrupt);
+            assert_eq!(took, takes_over, "{moved_after} s after the click, a line waits: {waits}");
+        }
+        // The click itself is seen when the pill's events are read.
+        let (mut c, _brain, _) = drive();
+        c.on_user_event(UserEvent { kind: safety::UserEventKind::MouseDown, tag: 0, t: 3.0 }).unwrap();
+        assert_eq!(c.clicked, Some(3.0));
+        c.on_user_event(UserEvent { kind: safety::UserEventKind::MouseDown, tag: safety::EVENT_TAG, t: 4.0 }).unwrap();
+        assert_eq!(c.clicked, Some(3.0), "not the agent's own");
+    }
+
+    /// A model that thinks for longer than frames are kept can still act on a
+    /// screen that has not changed since, and only then.
+    #[test]
+    fn a_plan_for_a_screen_that_stays_still_does_not_grow_old() {
+        let (mut c, _brain, shown, _) = still();
+        shown.set(100);
+        for _ in 0..4 {
+            assert!(c.capture_once().unwrap());
+        }
+        assert_eq!((c.last_look(), c.changed_seq, c.seq), (Look::Same, 1, 4));
+        c.frames.drain(..3); // no longer kept
+        for l in ["type \"hi\"", "press a", "click 10 10"] {
+            assert!(c.run(&line(l, 1)).is_ok(), "{l}: {:?}", c.run(&line(l, 1)));
+        }
+        shown.set(200);
+        assert!(c.capture_once().unwrap());
+        assert_eq!((c.last_look(), c.changed_seq), (Look::Changed, 5));
+        assert_eq!(c.run(&line("type \"hi\"", 1)), Err("stale_target".into()));
+        assert_eq!(c.run(&line("click 10 10", 1)), Err("no_frame_mapping".into()));
+        assert!(c.run(&line("type \"hi\"", 5)).is_ok());
+    }
+
+    /// No picture for minutes because looking fails: nobody knows what has the
+    /// keyboard. Not so for an app at rest, nor for a picture that failed once.
+    #[test]
+    fn keys_wait_while_the_screen_cannot_be_seen() {
+        let (mut c, _brain, _, broken) = still();
+        assert!(c.capture_once().unwrap());
+        let age = |c: &mut Client<_>, s: f64| {
+            let at = c.now() - s;
+            c.frames.back_mut().unwrap().at = at;
+        };
+        age(&mut c, 130.0);
+        assert!(c.run(&line("press a", 1)).is_ok(), "an app at rest");
+        broken.set(true);
+        assert!(c.capture_once().is_err());
+        assert_eq!(c.run(&line("press a", 1)), Err("stale_target".into()));
+        age(&mut c, 20.0);
+        assert!(c.run(&line("press a", 1)).is_ok(), "a recent picture will do");
+        age(&mut c, 130.0);
+        broken.set(false);
+        assert!(c.capture_once().unwrap());
+        assert!(c.run(&line("press a", 1)).is_ok());
+    }
+
+    /// Dropping a talk nobody finished is no Stop: the request that follows it
+    /// at once, on the same picture, is acted on.
+    #[test]
+    fn forgetting_a_talk_refuses_nothing() {
+        for said in ["Paused", "Listening"] {
+            let (mut c, mut brain, _, _) = still();
+            c.capture_once().unwrap();
+            label(&mut c, &mut brain, said);
+            c.stop.raise();
+            c.forget_audio().unwrap();
+            assert!(c.stop.raised(), "a Stop pressed meanwhile stays");
+            c.stop.clear();
+            c.send_text("open the settings").unwrap();
+            assert!(!c.refuses(&line("press a", 1)), "after {said}");
+            // The Paused it brings is not the answer to a Stop that follows.
+            c.cancel().unwrap();
+            if said == "Listening" {
+                label(&mut c, &mut brain, "Paused");
+                assert!(c.refuses(&line("press a", 1)));
+            }
+            label(&mut c, &mut brain, "Paused");
+            assert!(!c.refuses(&line("press a", 1)));
+        }
+        // While a task runs it ends that task, as before.
+        let (mut c, mut brain, _) = drive();
+        label(&mut c, &mut brain, "Working");
+        c.forget_audio().unwrap();
+        assert!(c.refuses(&line("press a", 0)));
     }
 
     /// Stop pressed while the brain is Paused already: it answers with no
