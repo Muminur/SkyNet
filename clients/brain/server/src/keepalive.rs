@@ -427,7 +427,7 @@ mod tests {
         assert!(post(&s, "k", None).is_ok());
         assert_eq!(s.accepted(), 1);
         // The same for the speech calls, and for the reply after an error.
-        let said = r#"{"candidates":[{"content":{"parts":[{"text":"hey"}]}}]}"#;
+        let said = r#"{"candidates":[{"content":{"parts":[{"text":"hey"}]},"finishReason":"STOP"}]}"#;
         let said: &str = Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len()).into_boxed_str());
         let s = serve(move |n| answer(if n == 0 { TOO_MANY } else { said }));
         let stt = GeminiTranscription::new("m", Some("k".into()), &s.url, "");

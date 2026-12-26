@@ -255,12 +255,25 @@ Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
 model and WAV of your choice. Parity with onnx-asr is not checked (it is
 not installed here).
 
-Whisper hears 30 s at a time, so a longer push to talk is cut into parts, each
-cut in the middle of a pause (`split_at_quiet`), and the texts are joined.
-Speech that runs longer than 30 s without a pause, or that fills the decoder's
-token limit, is refused with a message: a part of a request never runs as the
-whole. Gemini transcription does the same when it stops early (any finish
-reason but `STOP`). Parakeet and Canary get the recording in one piece.
+Whisper hears 30 s at a time, so a longer push to talk is cut into parts and
+the texts are joined (`split_at_quiet`). A cut is made only in the middle of a
+pause: at least 240 ms within 6 dB of the recording's own noise floor, which
+is taken from its quietest frames, so that no cough or shout moves it. Only
+stretches at that floor may be left out (a part that holds nothing else, and
+what follows the last word); everything louder is transcribed. Where no such
+pause is found, which steady noise can cause, the whole recording is refused
+with a message and nothing runs: in a room louder than -45 dBFS also when most
+of a long recording is that noise, and always from -38 dBFS up unless there is
+real silence, because a floor so loud may be a soft voice. The same happens
+when a part comes back without words or fails, or when the decoder fills its
+token limit: a part of a request never runs as the whole. All parts are
+transcribed in one language: `stt_language` when it is set (for a short
+recording too), else the one Whisper detects in the first part. Parakeet and
+Canary get the recording in one piece.
+
+A Gemini transcript is used only with the finish reason `STOP`. Any other one,
+or none, is an error (Google: when it is empty, "the model has not stopped
+generating tokens"), and so is a reply without candidates.
 
 A model is loaded on demand: from the first audio of the first push to talk,
 on a thread of its own, so it loads while the person talks, and only when the
@@ -719,8 +732,9 @@ All offline; every URL is http://127.0.0.1.
 - `tests/speech_on_demand.rs`: the on-device speech model is loaded from the
   first audio of a push to talk, once, never at startup, for status or
   doctor, or for an online service; long speech reaches Whisper in parts, no
-  word lost; a superseded early transcription ends (stand-ins replace the
-  ONNX runtime, so it needs no model files).
+  word lost, all in one language, and one part without words fails it all; a
+  superseded early transcription ends (stand-ins replace the ONNX runtime, so
+  it needs no model files).
 - `tests/demo_never_acts.rs` and `tests/demo_keys.rs`: the Demo model shows a
   plan and never acts outside Dry-run (instant commands, picked tasks, MCP
   calls, the planner's lines, the offline Live try-out's script), the refusal

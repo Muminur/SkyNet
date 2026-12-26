@@ -30,6 +30,9 @@ pub enum SttError {
     /// The service stopped before the end of the speech (why, in its word):
     /// what it had until then is not the request, so it is not given out.
     Incomplete(String),
+    /// The service answered without a transcript (why, in its word), which is
+    /// not the same as hearing no speech.
+    NoTranscript(String),
     /// An on-device model cannot run, or cannot take this speech whole; the
     /// message is for the user.
     Local(String),
@@ -50,6 +53,7 @@ impl std::fmt::Display for SttError {
                 seconds.ceil()
             ),
             SttError::Incomplete(why) => write!(f, "the transcript is incomplete ({why})"),
+            SttError::NoTranscript(why) => write!(f, "the service gave no transcript ({why})"),
             SttError::Local(m) | SttError::Other(m) => f.write_str(m),
             SttError::Http(s, m) => write!(f, "STT HTTP {s}: {m}"),
             SttError::Timeout => f.write_str("timed out"),
@@ -70,6 +74,7 @@ pub fn failure_reason(e: &SttError) -> String {
         SttError::MissingKey { .. } => "no API key".into(),
         SttError::TooLong { .. } => "AudioTooLong".into(),
         SttError::Incomplete(_) => "IncompleteTranscript".into(),
+        SttError::NoTranscript(_) => "NoTranscript".into(),
         SttError::Local(_) => "LocalSpeechError".into(),
         SttError::Other(_) => "RuntimeError".into(),
     }
@@ -288,12 +293,20 @@ impl Stt for GeminiTranscription {
             return Err(SttError::Http(status, safe_error_text(&body, 200)));
         }
         let v: Value = serde_json::from_slice(&body).map_err(|_| SttError::Other("the reply was not valid JSON".into()))?;
+        let short = |v: &Value, none: &str| -> String {
+            v.as_str().filter(|s| !s.is_empty()).unwrap_or(none).chars().take(40).collect()
+        };
+        let candidates = v["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if candidates.is_empty() {
+            // Google: something was wrong with the prompt.
+            return Err(SttError::NoTranscript(short(&v["promptFeedback"]["blockReason"], "no candidates")));
+        }
         let mut out = String::new();
-        for cand in v["candidates"].as_array().into_iter().flatten() {
+        for cand in candidates {
             // MAX_TOKENS, or a filter that stopped it: only a part of the words.
-            let finish = cand["finishReason"].as_str().unwrap_or("STOP");
-            if !matches!(finish, "" | "STOP" | "FINISH_REASON_UNSPECIFIED") {
-                return Err(SttError::Incomplete(finish.chars().take(40).collect()));
+            // Without a reason, Google says, it had not stopped generating.
+            if cand["finishReason"] != "STOP" {
+                return Err(SttError::Incomplete(short(&cand["finishReason"], "no finish reason")));
             }
             for part in cand["content"]["parts"].as_array().into_iter().flatten() {
                 if let Some(t) = part.get("text").and_then(Value::as_str)
@@ -478,6 +491,9 @@ pub fn transcription_error(spec: &str, e: &SttError) -> String {
         "network error" => "Speech service connection failed.",
         "IncompleteTranscript" => {
             "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
+        }
+        "NoTranscript" => {
+            "The speech service gave no transcript for that recording, so nothing was started. Try again, or type it."
         }
         _ => "Transcription failed. Try typing.",
     }

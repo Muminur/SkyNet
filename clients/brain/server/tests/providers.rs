@@ -399,7 +399,7 @@ fn gemini_keys_of_both_shapes_go_in_the_header_never_the_url() {
             // A 400 is tried once more without the thinking setting.
             bad_key.clone(),
             bad_key,
-            error(200, r#"{"candidates": [{"content": {"parts": [{"text": "open the menu"}]}}]}"#),
+            error(200, r#"{"candidates": [{"content": {"parts": [{"text": "open the menu"}]}, "finishReason": "STOP"}]}"#),
         ]);
         let base = format!("{}/v1beta", m.base);
         let mut p = Gemini::new("gemini-3.1-flash-lite", Some(key.into()), &base);

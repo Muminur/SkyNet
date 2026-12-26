@@ -206,44 +206,63 @@ fn whisper_local_gets_16_khz_wav_and_no_key() {
     assert_eq!(u32::from_le_bytes(rate_bytes.try_into().unwrap()), 16000);
 }
 
-fn gemini(text: &str, finish: &str) -> common::Reply {
-    common::Reply {
-        status: 200,
-        content_type: "application/json",
-        body: json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": finish}]}).to_string(),
-        chunk: 4096,
-    }
+fn gemini(body: Value) -> common::Reply {
+    common::Reply { status: 200, content_type: "application/json", body: body.to_string(), chunk: 4096 }
+}
+
+/// Gemini's answer to a push to talk: the first thing the client is told, and
+/// what was sent.
+fn ask_gemini(reply: Value) -> (Value, Value) {
+    let m = common::serve(vec![gemini(reply)]);
+    let b = brain(&[
+        ("SKYNET_STT", "gemini:gemini-3.5-flash-lite".into()),
+        ("SKYNET_GEMINI_BASE_URL", m.base.clone()),
+        ("GEMINI_API_KEY", "test-key".into()),
+    ]);
+    let mut r = Raw::connect(&b);
+    r.frame();
+    r.talk(2.0, true);
+    r.send("input.audio.end", json!({}));
+    let first = r.until(|m| m["type"] == "task.updated" || m["type"] == "error").expect("an answer");
+    let sent = m.requests.lock().unwrap()[0].json();
+    (first, sent)
 }
 
 /// Gemini stops at its token limit, or at a filter, with what it had until
 /// then: a part of the request, which must not run as if it were all of it.
 #[test]
 fn a_transcript_gemini_cut_short_starts_nothing() {
-    for (finish, whole) in [("STOP", true), ("MAX_TOKENS", false), ("SAFETY", false), ("RECITATION", false)] {
-        let m = common::serve(vec![gemini("show me a dry run", finish)]);
-        let b = brain(&[
-            ("SKYNET_STT", "gemini:gemini-3.5-flash-lite".into()),
-            ("SKYNET_GEMINI_BASE_URL", m.base.clone()),
-            ("GEMINI_API_KEY", "test-key".into()),
-        ]);
-        let mut r = Raw::connect(&b);
-        r.frame();
-        r.talk(2.0, true);
-        r.send("input.audio.end", json!({}));
-        let first = r.until(|m| m["type"] == "task.updated" || m["type"] == "error").expect("an answer");
-        if whole {
-            assert_eq!(first["data"]["title"], "show me a dry run", "{finish}");
+    let said = json!({"content": {"parts": [{"text": "show me a dry run"}]}});
+    // Google: without a reason "the model has not stopped generating tokens".
+    for finish in ["STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "FINISH_REASON_UNSPECIFIED", "", "none given"] {
+        let mut cand = said.clone();
+        if finish != "none given" {
+            cand["finishReason"] = json!(finish);
+        }
+        let (first, sent) = ask_gemini(json!({"candidates": [cand]}));
+        if finish == "STOP" {
+            assert_eq!(first["data"]["title"], "show me a dry run");
         } else {
-            assert_eq!(first["type"], "error", "{finish}: {first}");
-            assert_eq!(first["data"]["code"], "audio");
+            assert_eq!((&first["type"], &first["data"]["code"]), (&json!("error"), &json!("audio")), "{finish}: {first}");
             assert_eq!(
                 first["data"]["message"],
                 "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
             );
         }
-        let sent = m.requests.lock().unwrap()[0].json();
         let cap = sent["generationConfig"]["maxOutputTokens"].as_u64().unwrap();
         assert!(cap >= 4096, "room for two minutes of speech: {cap}");
+    }
+}
+
+#[test]
+fn a_gemini_reply_without_a_transcript_is_an_error_not_silence() {
+    for reply in [json!({}), json!({"candidates": []}), json!({"promptFeedback": {"blockReason": "SAFETY"}})] {
+        let (first, _) = ask_gemini(reply.clone());
+        assert_eq!(first["type"], "error", "{reply}: {first}");
+        assert_eq!(
+            first["data"]["message"],
+            "The speech service gave no transcript for that recording, so nothing was started. Try again, or type it."
+        );
     }
 }
 

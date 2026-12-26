@@ -18,9 +18,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use crate::audio::clean_transcript;
 use crate::sha256::Sha256;
-use crate::speech::{RATE, WHISPER_SAMPLES, split_at_quiet, wave_16k};
-use crate::stt::{Stt, SttError};
+use crate::speech::{CUT_SHORT, RATE, WHISPER_SAMPLES, split_at_quiet, wave_16k};
+use crate::stt::{Stt, SttError, normalize_language};
 
 pub struct LocalModel {
     pub spec: &'static str,
@@ -189,6 +190,12 @@ pub trait Loaded: Send {
     /// Text for 16 kHz samples. `language`: the language to transcribe
     /// (Canary must be told; Whisper detects it when None).
     fn transcribe(&mut self, wave: &[f32], language: Option<&str>) -> Result<String, String>;
+
+    /// The language of the last transcription, where the model finds it out
+    /// itself (Whisper).
+    fn language(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What runs the on-device models: ONNX Runtime when the `onnx` feature is
@@ -257,6 +264,7 @@ fn engine() -> Arc<dyn Engine> {
 pub fn use_engine(engine: Arc<dyn Engine>) -> StandIn {
     let turn = STAND_IN_TURN.lock().unwrap_or_else(|e| e.into_inner());
     LOADED.unload();
+    *recording() = (0, "", None);
     *ENGINE.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
     StandIn { _turn: turn }
 }
@@ -496,7 +504,7 @@ impl Stt for LocalTranscription {
 
     fn transcribe(&self, pcm: &[u8], rate: u32) -> Result<String, SttError> {
         let m = model(&self.spec).ok_or_else(|| SttError::Local(format!("unknown speech model {}", self.spec)))?;
-        if let Some(p) = problem(m) {
+        if let Some(p) = failed(m).or_else(|| problem(m)) {
             return Err(SttError::Local(p));
         }
         run(m, &self.language, pcm, rate)
@@ -601,12 +609,31 @@ pub fn at_startup(spec: &str) -> Option<String> {
     model(spec).and_then(problem).map(|why| format!("note: push to talk will not work yet. {why}"))
 }
 
+/// The recording that began last with an on-device model: its number, the
+/// model, and why that did not load, once it did not. The early transcription
+/// and the last one of a recording are then told the same, and the files
+/// (hundreds of megabytes) are not read again before the next recording.
+static RECORDING: Mutex<(u64, &'static str, Option<String>)> = Mutex::new((0, "", None));
+
+fn recording() -> MutexGuard<'static, (u64, &'static str, Option<String>)> {
+    RECORDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn failed(m: &LocalModel) -> Option<String> {
+    let (_, spec, why) = &*recording();
+    why.clone().filter(|_| *spec == m.spec)
+}
+
 /// Push to talk began with the speech-to-text `spec`: when that is an
 /// on-device model that is not in memory, load it on a thread of its own, so
-/// the transcription waits less. A load that fails is logged; the
-/// transcription tries again and tells the person.
+/// the transcription waits less. A load that fails is logged, and the
+/// transcription tells the person.
 pub fn load_soon(spec: &str) {
     let Some(m) = model(spec) else { return };
+    {
+        let mut now = recording();
+        *now = (now.0 + 1, m.spec, None);
+    }
     if LOADED.has(m.spec) {
         return;
     }
@@ -616,8 +643,8 @@ pub fn load_soon(spec: &str) {
 }
 
 /// What the person is told when Whisper cannot take their speech whole.
-const NO_PAUSE: &str = "That was more than 30 s of speech without a pause, more than Whisper takes at a time, so \
-                        nothing was started. Say it in shorter parts, or type it.";
+const NO_PAUSE: &str = "SkyNet found no clear pause in more than 30 s of speech (steady noise can hide one), and \
+                        Whisper takes 30 s at a time, so nothing was started. Say it in shorter parts, or type it.";
 
 /// Transcribe with `m`, loading it first when it is not the loaded model. A
 /// request that comes while another one loads it waits for that load (the
@@ -630,13 +657,18 @@ fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<Stri
     if wave.len() < (RATE / 10) as usize {
         return Ok(String::new());
     }
+    let whisper = m.spec.starts_with("whisper:");
     // Whisper hears 30 s at a time and drops the rest without a word.
-    let parts = if m.spec.starts_with("whisper:") && wave.len() > WHISPER_SAMPLES {
+    let parts = if whisper && wave.len() > WHISPER_SAMPLES {
         split_at_quiet(&wave, RATE, WHISPER_SAMPLES).ok_or_else(|| SttError::Local(NO_PAUSE.into()))?
     } else {
         std::iter::once(0..wave.len()).collect()
     };
-    let lang = language_for(m, hint);
+    let mut lang = if whisper {
+        normalize_language(hint).ok().filter(|l| !l.is_empty())
+    } else {
+        language_for(m, hint)
+    };
     let stop = crate::cancel::current();
     let hear = |loaded: &mut Box<dyn Loaded>| -> Result<String, String> {
         let mut texts = vec![];
@@ -645,9 +677,17 @@ fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<Stri
                 return Err(crate::cancel::STOPPED.into());
             }
             texts.push(loaded.transcribe(&wave[p], lang.as_deref())?.trim().to_string());
+            // One recording, one language: the first part's, also when this
+            // Whisper does not know the one it was told.
+            lang = loaded.language().or(lang);
         }
-        texts.retain(|t| !t.is_empty());
-        Ok(texts.join(" "))
+        // A part holds a voice: no words for it means that they are missing.
+        let silent = texts.iter().filter(|t| clean_transcript(t).is_empty()).count();
+        match silent {
+            0 => Ok(texts.join(" ")),
+            n if n == texts.len() => Ok(String::new()),
+            _ => Err(CUT_SHORT.into()),
+        }
     };
     LOADED.with(m.spec, || load_model(m), hear).and_then(|r| r).map_err(SttError::Local)
 }
@@ -658,15 +698,20 @@ fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<Stri
 /// error for the person who asked to talk (and a line in the log), not a
 /// dead thread that never answers.
 fn load_model(m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
-    if let Some(why) = problem(m) {
+    if let Some(why) = failed(m).or_else(|| problem(m)) {
         return Err(why);
     }
-    let engine = engine();
+    let (engine, begun) = (engine(), recording().0);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.load(m)))
         .unwrap_or_else(|p| Err(format!("it stopped: {}", panic_text(&*p))))
         .map_err(|e| {
             let why = format!("The speech model {} did not load: {e}", m.spec);
             eprintln!("skynet-brain: {why}");
+            // A recording that began meanwhile tries for itself.
+            let mut now = recording();
+            if (now.0, now.1) == (begun, m.spec) {
+                now.2 = Some(why.clone());
+            }
             why
         })
 }

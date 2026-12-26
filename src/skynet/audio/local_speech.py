@@ -19,6 +19,7 @@ import hashlib
 import importlib.metadata
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 import httpx
+
+from .utterance import SILENCE_DBFS, clean_transcript
 
 RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
@@ -323,75 +326,103 @@ def language(supported: tuple[str, ...]) -> str:
 
 
 NO_PAUSE = (
-    "That was more than 30 s of speech without a pause, more than Whisper takes at a time, so nothing was started. "
-    "Say it in shorter parts, or type it."
+    "SkyNet found no clear pause in more than 30 s of speech (steady noise can hide one), and Whisper takes 30 s at a "
+    "time, so nothing was started. Say it in shorter parts, or type it."
 )
+CUT_SHORT = "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
 WHISPER_SECONDS = 30  # what Whisper hears at a time; onnx-asr drops the rest without a word
-SILENCE_DBFS = -55.0  # utterance.SILENCE_DBFS
 FRAME_MS = 30
 PAUSE_FRAMES = 8  # 240 ms: longer than the stop in a "t" or a "k"
-PAUSE_DB = 15.0  # a pause is at least this far below the speech
+SECOND = 1000 // FRAME_MS  # in frames
+DIGITAL_SILENCE_DBFS = -90.0
+ROOM_MARGIN_DB = 6.0  # how far the noise of a room rises above its quietest
+VOICE_DBFS = -45.0  # the app counts nothing below this as a voice
+LOUD_ROOM_DBFS = -38.0  # a floor above this may as well be a soft voice
 
 
 def _frame_level(frame: Sequence[float]) -> float:
     power = sum(x * x for x in frame) / len(frame)
-    return max(SILENCE_DBFS, 10 * math.log10(power)) if power > 0 else SILENCE_DBFS
+    return max(-100.0, 10 * math.log10(power)) if power > 0 else -100.0
 
 
-def _only_room(levels: list[float], quiet: float) -> bool:
-    """Whether these frames hold the room and no voice: below the speech
-    (`quiet`) and at one level, but for a click of two frames. A soft voice
-    is below it too, but rises and falls."""
-    ranked = sorted(levels)
-    loud = ranked[max(0, len(ranked) - 3)]
-    return loud <= quiet and loud - ranked[len(ranked) // 10] < 10.0
+def _quiet_level(levels: list[float]) -> float:
+    """At or below this level a frame holds the room and no voice. It is
+    measured from the quietest frames, so that no cough, click or shout moves
+    it. The quietest frames of speech without a pause are speech: a floor that
+    may be a voice does not count, and then only silence is quiet."""
+    # The zeros of a microphone that starts say nothing about the room.
+    begun = next((i for i, level in enumerate(levels) if level > DIGITAL_SILENCE_DBFS), 0)
+    ranked = sorted(levels[begun:])
+    floor = ranked[len(ranked) * 2 // 100]
+    quiet = floor + ROOM_MARGIN_DB
+    if quiet > VOICE_DBFS:
+        # A loud room shows in several pauses, and not most of the time. It is
+        # never much quieter than this: where it is, this is a soft voice.
+        runs, run = 0, 0
+        for level in levels:
+            run = run + 1 if level <= quiet else 0
+            runs += run == PAUSE_FRAMES
+        below = sum(level <= quiet for level in levels)
+        if ranked[0] < floor - ROOM_MARGIN_DB:
+            quiet = SILENCE_DBFS
+        elif floor >= LOUD_ROOM_DBFS or runs < 3 or below * 2 > len(levels):
+            quiet = VOICE_DBFS if floor < VOICE_DBFS else SILENCE_DBFS
+    return max(SILENCE_DBFS, quiet)
 
 
 def split_at_quiet(wave: Sequence[float], rate: int, longest: int) -> list[tuple[int, int]] | None:
     """(start, end) of parts of at most `longest` samples, each cut in the
-    middle of a pause. A part without a voice is left out (Whisper makes up
-    words for it), and so is the quiet after the last word. None when speech
-    runs longer than `longest` without a pause: a cut would go through a word.
+    middle of a pause. Only the room is left out: a part that holds nothing
+    else (Whisper makes up words for it) and what follows the last word. None
+    when there is no clear pause to cut in: a cut could go through a word.
     `split_at_quiet` in the Rust brain (speech.rs) is the same."""
     if len(wave) <= longest:
         return [(0, len(wave))]
     step = max(1, rate * FRAME_MS // 1000)
     levels = [_frame_level(wave[i : i + step]) for i in range(0, len(wave), step)]
-    # The loudest 0.3 s is speech, however little of it there is.
-    quiet = max(SILENCE_DBFS, sorted(levels)[max(0, len(levels) - 300 // FRAME_MS)] - PAUSE_DB)
+    level = _quiet_level(levels)
+    quiet = [x <= level for x in levels]
+    if all(quiet):
+        return None  # steady noise, or a voice as steady: not known which
 
     def pause(low: int, high: int) -> tuple[int, int] | None:
-        """The quietest pause in these frames, to its real end."""
-        at = [(max(levels[i : i + PAUSE_FRAMES]), i) for i in range(low, high - PAUSE_FRAMES + 1)]
-        if not at or min(at)[0] > quiet:
-            return None
-        level, start = min(at)
-        end = start + PAUSE_FRAMES
-        same = min(quiet, level + 6.0)
-        while start > low and levels[start - 1] <= same:
-            start -= 1
-        while end < len(levels) and levels[end] <= same:
-            end += 1
-        return start, end
+        """The last pause in these frames, to its real end."""
+        for start in range(high - PAUSE_FRAMES, low - 1, -1):
+            if all(quiet[start : start + PAUSE_FRAMES]):
+                end = start + PAUSE_FRAMES
+                while start > low and quiet[start - 1]:
+                    start -= 1
+                while end < len(quiet) and quiet[end]:
+                    end += 1
+                return start, end
+        return None
 
     span, start = longest // step, 0
+    last = max(i for i, q in enumerate(quiet) if not q) + 1  # what follows may be left out
     out: list[tuple[int, int]] = []
     while len(wave) - start * step > longest:
-        end, middle = start + span, start + span // 2
-        # A late cut makes fewer parts; an early one is better than none.
-        found = pause(middle, end) or pause(start + 1000 // FRAME_MS, middle + PAUSE_FRAMES)
-        if found is None:
-            return None
-        if found[1] == len(levels):
-            out.append((start, end))  # nothing but quiet follows
+        low, end = start + SECOND, start + span
+        if all(quiet[end:]):  # nothing but the room follows
+            out.append((start, end))
             start = len(levels)
             break
+        found = pause(low, end)
+        if found is None:
+            return None
         cut = (found[0] + min(found[1], end)) // 2
+        # What is left may be a click (the key let go) and no words: then cut
+        # at a pause before, so that it comes with some speech.
+        while found is not None and quiet[cut:].count(False) < SECOND:
+            found = pause(low, found[0])
+            earlier = (found[0] + found[1]) // 2 if found else 0
+            if last - earlier > span:
+                break
+            cut = earlier
         out.append((start, cut))
         start = cut
     if start < len(levels):
         out.append((start, len(levels)))
-    return [(a * step, min(b * step, len(wave))) for a, b in out if not _only_room(levels[a:b], quiet)]
+    return [(a * step, min(b * step, len(wave))) for a, b in out if not all(quiet[a:b])]
 
 
 class Model:
@@ -409,6 +440,36 @@ class Model:
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
+        self.detected = ""  # the language Whisper heard in the last recording it was not told one for
+        if m.kind == "whisper":
+            self._watch_language()
+
+    def _watch_language(self) -> None:
+        """Keep the language Whisper detects. onnx-asr (pinned) finds it with a
+        decode of 3 tokens and does not give it out. Where that changes, each
+        part of a long recording is detected on its own."""
+        inner = getattr(self.asr, "asr", None)
+        decode, names = getattr(inner, "_decoding", None), getattr(inner, "_vocab", None)
+        if inner is None or decode is None or names is None:
+            return
+
+        def watched(features, tokens, max_length=448):
+            out = decode(features, tokens, max_length)
+            if max_length == 3:
+                found = re.fullmatch(r"<\|([a-z]{2,3})\|>", names.get(int(out[0, 1]), ""))
+                self.detected = found[1] if found else ""
+            return out
+
+        inner._decoding = watched
+
+    def _hear(self, wave, options: dict) -> str:
+        try:
+            return str(self.asr.recognize(wave, sample_rate=RATE, **options))
+        except ValueError:
+            # onnx-asr: a language this Whisper does not know. It then detects one.
+            if MODELS[self.spec].kind != "whisper" or not options:
+                raise
+            return str(self.asr.recognize(wave, sample_rate=RATE))
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
@@ -420,14 +481,25 @@ class Model:
             return ""
         # The loaded model is shared. Override its default only for this utterance.
         options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
-        parts = [wave]
-        if MODELS[self.spec].kind == "whisper" and len(wave) > WHISPER_SECONDS * RATE:
+        if MODELS[self.spec].kind != "whisper":
+            return self._hear(wave, options).strip()
+        options = {"language": language_hint} if language_hint else {}
+        cuts: list[tuple[int, int]] | None = [(0, len(wave))]
+        if len(wave) > WHISPER_SECONDS * RATE:
             cuts = split_at_quiet(wave.tolist(), RATE, WHISPER_SECONDS * RATE)
-            if cuts is None:
-                raise LocalSpeechError(NO_PAUSE)
-            parts = [wave[a:b] for a, b in cuts]
-        texts = [str(self.asr.recognize(p, sample_rate=RATE, **options)).strip() for p in parts]
-        return " ".join(t for t in texts if t)
+        if cuts is None:
+            raise LocalSpeechError(NO_PAUSE)
+        self.detected = ""
+        texts = []
+        for a, b in cuts:
+            texts.append(self._hear(wave[a:b], options).strip())
+            if self.detected:
+                options = {"language": self.detected}  # one recording, one language
+        # A part holds a voice: no words for it means that they are missing.
+        said = [bool(clean_transcript(t)) for t in texts]
+        if any(said) and not all(said):
+            raise LocalSpeechError(CUT_SHORT)
+        return " ".join(texts) if any(said) else ""
 
 
 _model: Model | None = None

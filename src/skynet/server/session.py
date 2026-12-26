@@ -138,6 +138,8 @@ def _transcription_error(spec: str, exc: Exception) -> str:
         "network error": "Speech service connection failed.",
         "IncompleteTranscript": "Only part of your speech was understood, so nothing was started. "
         "Say it in shorter parts, or type it.",
+        "NoTranscript": "The speech service gave no transcript for that recording, so nothing was started. "
+        "Try again, or type it.",
     }.get(reason, "Transcription failed. Try typing.")
 
 

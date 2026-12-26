@@ -964,8 +964,10 @@ impl DexterPointer {
     }
 
     /// `open` that a stop ends at once. A name lookup and a TCP connect
-    /// cannot be interrupted, so they run on a thread; a socket that comes
-    /// after the stop is dropped there and nothing was sent on it.
+    /// cannot be interrupted, so they run on a thread, which a stop leaves
+    /// behind. What that thread may still send is the WebSocket upgrade
+    /// request, with the bearer key; the socket is then dropped. No picture
+    /// and no step goes out on it, and nothing it gets can act.
     fn open_until(&self, stop: &dyn Fn() -> bool) -> Result<WsClient, String> {
         let (url, key, job) = (self.url.clone(), self.key.clone(), crate::cancel::current());
         let (tx, rx) = std::sync::mpsc::channel();

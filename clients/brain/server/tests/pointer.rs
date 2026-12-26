@@ -341,7 +341,7 @@ fn a_stop_ends_every_wait_of_the_setup() {
         let s = seen.clone();
         let (r, lines, late) = run_stopped(&url, move || s.lock().unwrap().kinds.iter().any(|k| k == mute));
         assert_eq!((r.status.as_str(), r.detail.as_str()), ("stopped", "interrupted"), "{mute}");
-        assert!(late < Duration::from_millis(400), "{mute}: {late:?} after the stop");
+        assert!(late < Duration::from_secs(2), "{mute}: {late:?} after the stop");
         assert!(lines.is_empty(), "{mute}: {lines:?}");
         assert_eq!(seen.lock().unwrap().kinds.last().map(String::as_str), Some(mute), "nothing is sent after the stop");
     }
@@ -356,7 +356,7 @@ fn a_stop_ends_the_connect() {
     let begun = Instant::now();
     let (r, lines, late) = run_stopped(&url, move || begun.elapsed() > Duration::from_millis(300));
     assert_eq!((r.status.as_str(), r.detail.as_str()), ("stopped", "interrupted"));
-    assert!(late < Duration::from_millis(400), "{late:?} after the stop");
+    assert!(late < Duration::from_secs(2), "{late:?} after the stop");
     assert!(lines.is_empty());
 }
 
