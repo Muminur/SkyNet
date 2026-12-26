@@ -119,7 +119,8 @@ public enum EventPlanner {
             let (gx, gy) = try g(x, y)
             func lines(_ d: Int) -> Int {
                 guard d != 0 else { return 0 }
-                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded())
+                // Halves go to the even line, as Python's round() and plan.rs do.
+                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded(.toNearestOrEven))
                 return l != 0 ? l : (d > 0 ? -1 : 1)
             }
             return [OSEvent(.mouseMove, x: gx, y: gy, flags: f), OSEvent(.scroll, x: gx, y: gy, flags: f, dx: lines(dx), dy: lines(dy))]

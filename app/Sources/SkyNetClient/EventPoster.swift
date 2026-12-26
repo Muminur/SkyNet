@@ -37,17 +37,32 @@ public final class RecordingPoster: EventPoster {
 /// Builds CGEvents tagged with `SkyNet.eventTag` and posts them.
 public final class CGEventPoster: EventPoster {
     let source: CGEventSource?
+    /// macOS drops posted events without a word when SkyNet may not post
+    /// them, so that right is asked for before every event (the user can take
+    /// it away while a command runs). It is the right to post events, not the
+    /// one to use accessibility actions: a process can have only that one.
+    /// Accessibility includes it, and is asked too because its answer follows
+    /// a new grant while SkyNet runs. Replaceable in tests.
+    let hasAccess: () -> Bool
+    /// The current layout's key for a key name. Replaceable in tests.
+    var resolveStroke: (String) -> KeyStroke? = { KeyboardLayout.shared.resolveStroke($0) }
+    /// Hands a finished event to macOS. Replaceable in tests.
+    var deliver: (CGEvent, PostTarget) -> Void = { ev, target in
+        switch target {
+        case .system: ev.post(tap: .cghidEventTap)
+        case .process(let pid): ev.postToPid(pid)
+        }
+    }
     /// Last position we sent to each target, used for button events without coordinates.
     var lastPoint: [PostTarget: CGPoint] = [:]
 
-    public init() {
+    public init(hasAccess: @escaping () -> Bool = { CGPreflightPostEventAccess() || AXIsProcessTrusted() }) {
+        self.hasAccess = hasAccess
         source = CGEventSource(stateID: .privateState)
         source?.userData = SkyNet.eventTag
         // Let our events through right after real user input.
         source?.localEventsSuppressionInterval = 0
     }
-
-    public static var canPost: Bool { CGPreflightPostEventAccess() }
 
     /// kCGMouseEventWindowUnderMousePointer(ThatCanHandleThisEvent).
     static let windowUnderPointer = CGEventField(rawValue: 91)!
@@ -76,13 +91,6 @@ public final class CGEventPoster: EventPoster {
         ev.flags = CGEventFlags(rawValue: flags)
     }
 
-    func deliver(_ ev: CGEvent, _ target: PostTarget) {
-        switch target {
-        case .system: ev.post(tap: .cghidEventTap)
-        case .process(let pid): ev.postToPid(pid)
-        }
-    }
-
     func mouseTypes(_ b: MouseButton) -> (down: CGEventType, up: CGEventType, drag: CGEventType, cg: CGMouseButton) {
         switch b {
         case .left: return (.leftMouseDown, .leftMouseUp, .leftMouseDragged, .left)
@@ -98,7 +106,41 @@ public final class CGEventPoster: EventPoster {
 
     private var downStrokes: [String: KeyStroke] = [:]
 
+    /// Cmd or Control is held: typed characters are shortcuts, not text.
+    static func isChord(_ flags: UInt64) -> Bool { flags & Keys.flags(for: ["cmd", "control"]) != 0 }
+
+    /// The keys that type `text` as shortcuts. A plain unicode event has key
+    /// code 0 ("a" on a US keyboard), so an app that goes by the key code
+    /// would run Cmd+A for "d".
+    ///
+    /// The brain's safety gate checked each character as its lowercased key
+    /// together with the held keys (`typed_key` in safety/gate.py), so exactly
+    /// that goes down: "D" is Cmd+D, never Cmd+Shift+D. nil, and nothing may
+    /// be posted, when a character has no such key: one the gate does not know
+    /// as a key, or one that needs Shift or Option on this layout.
+    static func chordStrokes(_ text: String, resolve: (String) -> KeyStroke?) -> [KeyStroke]? {
+        var out: [KeyStroke] = []
+        for ch in text.unicodeScalars {  // code points, as the gate reads them
+            let name: String
+            switch ch {
+            case "\n", "\r": name = "return"
+            case "\t": name = "tab"
+            case " ": name = "space"
+            default:
+                name = String(ch).lowercased()
+                // Itself a key, not another name for one (the command sign).
+                guard Keys.normalize(name) == name else { return nil }
+            }
+            guard let stroke = resolve(name), stroke.flags == 0 else { return nil }
+            out.append(stroke)
+        }
+        return out
+    }
+
     public func post(_ e: OSEvent, to target: PostTarget) throws {
+        // Letting go is always tried, and only then reported as refused.
+        let isRelease = e.kind == .keyUp || e.kind == .mouseUp
+        if e.kind != .sleep, !isRelease, !hasAccess() { throw PostError.noPostAccess }
         let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
         switch e.kind {
         case .sleep:
@@ -129,12 +171,25 @@ public final class CGEventPoster: EventPoster {
             lastPoint[target] = point
         case .keyDown, .keyUp:
             // Character keys follow the user's layout (AZERTY code 0 is "q").
-            guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
+            guard let key = e.key, let stroke = downStrokes[key] ?? resolveStroke(key),
                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
             tag(ev, flags: e.flags | stroke.flags)
             deliver(ev, target)
             downStrokes[key] = e.kind == .keyDown ? stroke : nil
+        case .unicode where Self.isChord(e.flags):
+            guard let strokes = Self.chordStrokes(e.text ?? "", resolve: resolveStroke) else {
+                throw PostError.createFailed("shortcut")
+            }
+            for stroke in strokes {
+                for down in [true, false] {
+                    guard let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: down) else {
+                        throw PostError.createFailed("shortcut")
+                    }
+                    tag(ev, flags: e.flags)
+                    deliver(ev, target)
+                }
+            }
         case .unicode:
             let units = Array((e.text ?? "").utf16)
             for down in [true, false] {
@@ -153,5 +208,6 @@ public final class CGEventPoster: EventPoster {
             tag(ev, flags: e.flags)
             deliver(ev, target)
         }
+        if isRelease, !hasAccess() { throw PostError.noPostAccess }
     }
 }

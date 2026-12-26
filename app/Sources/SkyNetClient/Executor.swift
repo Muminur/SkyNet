@@ -44,6 +44,15 @@ public struct ExecOutcome: Sendable {
     }
 }
 
+extension ExecOutcome {
+    /// It could only succeed with the permission to post or to use
+    /// accessibility.
+    var provesInputAccess: Bool {
+        if via.hasPrefix("ax-") { return via != "ax-read" }
+        return planned.contains { $0.kind != .sleep }
+    }
+}
+
 /// Runs parsed commands in one of three modes.
 ///
 /// * dry-run: plans OS events, posts nothing.
@@ -151,6 +160,12 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    /// The user stopped while the command ran (`cancelled`).
+    struct Stopped: Error, CustomStringConvertible {
+        let description = "stopped: the user stopped this command; held keys and buttons were released"
+    }
+    static let noShortcutKey = "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed"
+    static let noAccessibility = "no_accessibility: SkyNet has no Accessibility permission"
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
@@ -160,6 +175,34 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+
+    /// The two pauses between posted events, as in the Python executor: the
+    /// target sees the hover before the press, and slow apps keep up with typing.
+    static let hoverPause: useconds_t = 15_000
+    static let chunkPause: useconds_t = 4_000
+    var pause: (useconds_t) -> Void = { usleep($0) }
+
+    /// The current layout's key for a key name.
+    var resolveStroke: (String) -> KeyStroke? = { KeyboardLayout.shared.resolveStroke($0) }
+    /// Whether macOS lets SkyNet read and press other apps' elements.
+    var axTrusted: () -> Bool = { AXPermission.trusted }
+    /// Tests only: answers in place of the accessibility half of a background
+    /// command, where that half would run.
+    var axStandIn: ((Command) -> ExecOutcome?)?
+
+    /// Asked between events: true once the user stopped the running command.
+    /// Read and set only on the queue that runs commands.
+    private(set) var cancelled: () -> Bool = { false }
+    /// What a cut-short command let go of, for the stop that cut it (`releaseAll`).
+    private var releasedByStop: [String] = []
+
+    /// Runs `body` (one command); it ends early once `stop` is true.
+    func cancellable<T>(by stop: @escaping () -> Bool, _ body: () -> T) -> T {
+        let before = cancelled
+        cancelled = stop
+        defer { cancelled = before }
+        return body()
+    }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -220,6 +263,7 @@ public final class Executor {
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
+        if mode == .drive || mode == .background, case .type(let text) = cmd, let refused = refusedChord(text) { return refused }
         switch mode {
         case .guide:
             // Only guide-safe commands get here, and they plan no input
@@ -277,10 +321,17 @@ public final class Executor {
     }
 
     /// `beforeKey`: checked before each key down and unicode chunk; false
-    /// stops the batch (held keys are released) with `TargetLeftFront`.
+    /// stops the batch (held keys are released) with `TargetLeftFront`. A stop
+    /// is noticed between events, and ends the batch the same way (`Stopped`).
     func postAll(_ evs: [OSEvent], to target: PostTarget, beforeKey: (() -> Bool)? = nil) throws {
+        var previous: OSEvent.Kind?
         do {
             for e in evs {
+                if cancelled() { throw Stopped() }
+                if previous == .mouseMove, e.kind == .mouseDown {
+                    pause(Self.hoverPause)
+                    if cancelled() { throw Stopped() }
+                }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 try poster.post(e, to: target)
                 if e.kind != .sleep { postedCount += 1 }
@@ -299,11 +350,32 @@ public final class Executor {
                 default: break
                 }
                 if let at { lastPoint = at }
+                if e.kind == .unicode { pause(Self.chunkPause) }
+                previous = e.kind
             }
         } catch {
-            releaseAll()
+            let released = releaseAll()
+            if error is Stopped { releasedByStop = released }
             throw error
         }
+    }
+
+    /// Whether accessibility may stand in for input events. It cannot carry a
+    /// held key: with Shift held, Return would confirm (and could send a
+    /// message) and a click would be a plain press. The events do carry it.
+    /// `focus #N` only moves the keyboard focus, held keys or not. A held
+    /// mouse button changes neither a key nor a press, so it does not count.
+    static func usesAX(_ cmd: Command, held: HeldState) -> Bool {
+        if case .focusElement = cmd { return true }
+        return held.keys.isEmpty
+    }
+
+    /// Text typed with Cmd or Control held goes down as shortcuts. The whole
+    /// line is refused, before any click or key, when one of its characters
+    /// has no key that the safety gate checked (`CGEventPoster.chordStrokes`).
+    func refusedChord(_ text: String) -> ExecOutcome? {
+        guard CGEventPoster.isChord(held.flags), CGEventPoster.chordStrokes(text, resolve: resolveStroke) == nil else { return nil }
+        return ExecOutcome(ok: false, error: Self.noShortcutKey, via: "none")
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
@@ -334,8 +406,10 @@ public final class Executor {
         }
         let app = AXNode.application(pid: pid)
 
-        // AX first.
-        switch preferAX ? cmd : .wait(ms: 0) {
+        // AX first, unless a key is held.
+        let useAX = preferAX && Self.usesAX(cmd, held: held)
+        if useAX, let out = axStandIn?(cmd) { return out }
+        switch useAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -522,6 +596,7 @@ public final class Executor {
         let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
         for attempt in 0...maxPolls {
             if let after = field.readValue(), accept(after) { return after }
+            if cancelled() { return nil }
             if attempt < maxPolls { axTypeSleep(stepUs) }
         }
         return nil
@@ -549,6 +624,7 @@ public final class Executor {
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
         }
+        if cancelled() { return nil }  // stopped while the field settled: write nothing more
         // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
         // fields report `"\n"` as their empty-block sentinel; drop it so we do
         // not prepend a stray leading newline/space before the dictated text.
@@ -775,7 +851,7 @@ public final class Executor {
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
-        if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
+        if let why = elementRefusal(expected, now) { return fail(why.error, why.detail) }
         guard let now else { return fail("stale_target", "element gone") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
         if cmd.isShow {
@@ -801,29 +877,21 @@ public final class Executor {
             lastFocused = node
             return true
         }
-        // The pixel path at the element's centre, for elements without the AX action.
-        func atCenter(_ c: Command) -> ExecOutcome {
-            if axOnly { return Self.axFocusFailed }
-            guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
-                return fail("no_frame_mapping")
-            }
-            switch c {
-            case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
-            default: return execute(c, mapping: m)
-            }
-        }
+        func atCenter() -> ExecOutcome { clickElement(at: center, mapping: mapping, axOnly: axOnly) }
 
         switch cmd {
         case .pressElement:
-            if node.isText {
-                if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            return pressElement(cmd, axPress: {
+                if node.isText {
+                    guard focus() else { return nil }
+                    return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center)
+                }
+                guard node.actions.contains(kAXPressAction), node.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
-            }
-            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+            }, clickCenter: atCenter)
         case .focusElement:
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+            return atCenter()
         case .typeElement(_, let text):
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
@@ -832,12 +900,48 @@ public final class Executor {
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
                                       axInsert: { self.axType(text, app: app, planned: []) },
-                                      clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
+                                      clickCenter: atCenter)
             if out.ok { out.cursor = center }
             return out
         default:
             return fail("bad_command: not an element command")
         }
+    }
+
+    /// Why an element may not be acted on now, or nil. Without the
+    /// Accessibility permission every element reads as gone: that is said as
+    /// it is, so the user hears of it and the brain does not just try again.
+    func elementRefusal(_ expected: ElementSnapshot, _ now: ElementSnapshot?) -> (error: String, detail: String)? {
+        if now == nil, !axTrusted() { return (error: Self.noAccessibility, detail: "element unreadable") }
+        guard let why = ElementCheck.changed(expected, now) else { return nil }
+        return (error: "stale_target", detail: why)
+    }
+
+    /// `press #N`: the accessibility action, or a click at the element's
+    /// centre when it has none or a key is held (the click carries the key).
+    func pressElement(_ cmd: Command, axPress: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        if Self.usesAX(cmd, held: held), let out = axPress() { return out }
+        return clickCenter()
+    }
+
+    /// The pixel path at an element's centre, for elements without the AX action.
+    func clickElement(at center: CGPoint?, mapping: Mapping?, axOnly: Bool) -> ExecOutcome {
+        if axOnly { return Self.axFocusFailed }
+        guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
+            return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")
+        }
+        return onTargetWhileKeysAreHeld { execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m) }
+    }
+
+    /// With a key held, events stand in for an accessibility action that only
+    /// ever reaches the target app. They must reach that app too, even when
+    /// the whole screen is shared: the click its window, and every typed
+    /// chunk only while it is in front.
+    func onTargetWhileKeysAreHeld(_ body: () -> ExecOutcome) -> ExecOutcome {
+        let restricted = restrictClicksToTarget
+        if !held.keys.isEmpty { restrictClicksToTarget = true }
+        defer { restrictClicksToTarget = restricted }
+        return body()
     }
 
     /// `type #N`: focus the field (or click it), insert the text through AX,
@@ -855,6 +959,7 @@ public final class Executor {
 
     func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
                          axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        if let refused = refusedChord(text) { return refused }  // before the field is clicked
         var clicked = false
         if !focus() {
             if axOnly { return Self.axFocusFailed }
@@ -862,7 +967,7 @@ public final class Executor {
             guard c.ok else { return c }
             clicked = true
         }
-        if let out = axInsert() { return out }
+        if Self.usesAX(.type(text: text), held: held), let out = axInsert() { return out }
         if mode == .drive && frontmostPID() != pid {
             if !clicked {
                 if axOnly { return Self.axFocusFailed }
@@ -877,14 +982,14 @@ public final class Executor {
         let prevPreferAX = preferAX
         preferAX = false
         defer { preferAX = prevPreferAX }
-        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
+        return onTargetWhileKeysAreHeld { execute(.type(text: text), mapping: mapping) }  // keys to the focused field
     }
 
     func waitFrontmost(_ pid: pid_t) -> Bool {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if Date() >= deadline { return false }
+            if cancelled() || Date() >= deadline { return false }
             usleep(20_000)
         }
     }
@@ -896,8 +1001,10 @@ public final class Executor {
     @discardableResult
     public func releaseAll() -> [String] {
         selectedAll = nil
+        let earlier = releasedByStop
+        releasedByStop = []
         let names = held.names
-        guard !names.isEmpty else { return [] }
+        guard !names.isEmpty else { return earlier }
         // Esc twice, a takeover, a closed connection or a crash: the button
         // goes back to where it went down before it is let go.
         let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
@@ -908,6 +1015,6 @@ public final class Executor {
         case .background:
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }
-        return names
+        return earlier + names
     }
 }
