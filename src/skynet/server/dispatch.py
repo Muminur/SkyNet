@@ -341,6 +341,9 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "selection_unverified": "Cmd+A could not be confirmed there (the app may be busy), so its text may not be "
+    "selected: anything typed now could be added to the text instead of replacing it. Look at the new screenshot, "
+    "then select again before you type, or say what is blocking you.",
 }
 STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops

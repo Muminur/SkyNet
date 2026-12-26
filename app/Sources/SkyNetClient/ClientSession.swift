@@ -90,6 +90,9 @@ public struct SessionEvents {
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
+    /// The user, or macOS, ended the screen sharing. It counts beyond this
+    /// session, so it is told even when the session is already closed.
+    public var sharingStopped: () -> Void = {}
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
     public var safety: (SafetyEvent, Bool) -> Void = { _, _ in }  // (event, finished)
     public var frame: (CapturedFrame) -> Void = { _ in }
@@ -327,7 +330,9 @@ public final class ClientSession {
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
         events.log("connected to brain, mode \(config.mode.rawValue)")
-        if config.captureEnabled {
+        if captureEnd == .sharingStopped {
+            events.log("capture: off, the sharing was stopped")
+        } else if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
             startBlankFrames()
@@ -352,9 +357,10 @@ public final class ClientSession {
         }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onEnd = { [weak self, weak c] end in
+            // Both are kept until it is told: a reconnect meanwhile must not lose it.
+            guard let self, let c else { return }
             DispatchQueue.main.async {
-                guard let c else { return }
-                self?.captureEnded(c, end, permitted: ScreenCapturer.hasPermission)
+                self.captureEnded(c, end, permitted: ScreenCapturer.hasPermission)
             }
         }
         capturer = c
@@ -419,21 +425,58 @@ public final class ClientSession {
     /// A capture that was running ended by itself. The user hears of it: the
     /// connection stays up, but the model sees nothing any more.
     func captureEnded(_ source: ScreenCapturer, _ end: CaptureEnd, permitted: Bool) {
+        if end == .sharingStopped {
+            userEndedSharing(source, permitted: permitted)
+            return
+        }
         guard capturer === source, !closed, capturing else { return }
         if end == .targetOnAnotherDisplay {
             restartCapture("the app moved to another display")
             return
         }
+        if end == .targetExited {
+            endCapture(end, message: "The shared app closed")
+        } else {
+            endCapture(end, message: permitted ? "Screen capture failed. Try reconnecting." : "Check Screen Recording permission")
+        }
+    }
+
+    private static let sharingStoppedMessage = "Sharing stopped. Share again in the menu"
+
+    /// The capturer whose sharing the user ended: told once.
+    private weak var userEnded: ScreenCapturer?
+
+    /// The user stopped or declined the sharing, while it ran or while it
+    /// started. That may arrive after a restart replaced that capturer, or
+    /// after the session was closed: it counts for whatever captures now.
+    private func userEndedSharing(_ source: ScreenCapturer, permitted: Bool) {
+        guard source !== userEnded else { return }
+        userEnded = source
+        if !closed {
+            endCapture(.sharingStopped, message: permitted ? Self.sharingStoppedMessage : "Check Screen Recording permission")
+        }
+        events.sharingStopped()
+    }
+
+    /// The user ended the sharing of an earlier session: this one ends too,
+    /// also when it has not opened yet.
+    public func stopSharing() {
+        guard !closed, captureEnd != .sharingStopped else { return }
+        endCapture(.sharingStopped, message: Self.sharingStoppedMessage)
+    }
+
+    /// The user asked to share again.
+    public func shareAgain() {
+        guard !closed, !capturing else { return }
+        capturer?.stop()
+        startCapture()
+    }
+
+    private func endCapture(_ end: CaptureEnd, message: String) {
         capturing = false
         captureEnd = end
-        source.stop()
+        capturer?.stop()
         forgetFrames()
-        let message: String
-        switch end {
-        case .targetExited: message = "The shared app closed"
-        case .sharingStopped: message = "Screen sharing stopped. Try reconnecting"
-        default: message = permitted ? "Screen capture failed. Try reconnecting." : "Check Screen Recording permission"
-        }
         events.log("capture ended: \(end)")
         overlay?.model.showError(message)
         events.error(ErrorEvent(code: "capture_stopped", message: message))
@@ -479,6 +522,10 @@ public final class ClientSession {
     /// The socket can be healthy even when capture never produced a frame.
     /// Keep system error text and private app names out of the overlay.
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+        if CaptureEnd(error) == .sharingStopped {
+            userEndedSharing(source, permitted: permitted)
+            return
+        }
         guard capturer === source, !source.stopped else { return }
         capturing = false
         let cause = error as NSError
@@ -637,6 +684,7 @@ public final class ClientSession {
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
+        let run = captureRun
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
@@ -644,6 +692,13 @@ public final class ClientSession {
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
+                guard run == self.captureRun else {
+                    // The capture restarted: those places are on the old
+                    // display. Answered all the same, as the brain waits.
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: []))
+                    self.events.axQuery(q, 0, Date().timeIntervalSince(t0) * 1000)
+                    return
+                }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
@@ -699,7 +754,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], truncated: Bool)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -740,15 +795,22 @@ public final class ClientSession {
         }
     }
 
+    /// The last table sent still says it all. Not when only one of the two was
+    /// cut short: the brain reads that from a full table only.
+    func lastTableHolds(size: [Int], entries: [ElementEntry<AXNode>], truncated: Bool) -> Bool {
+        guard let last = lastTable else { return false }
+        return last.size == size && last.truncated == truncated && ElementOrdering.sameTable(last.entries, entries)
+    }
+
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
+        if let last = lastTable, lastTableHolds(size: size, entries: entries, truncated: truncated) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size)
+        lastTable = (id, entries, size, truncated)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
                                               truncated: truncated ? true : nil))
     }

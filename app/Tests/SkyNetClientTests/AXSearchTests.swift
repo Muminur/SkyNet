@@ -68,6 +68,21 @@ import Testing
         #expect(hung.0 == nil && hung.1 == 2)
     }
 
+    @Test func aStopWhileTheHitIsReadGivesNothingToClick() {
+        var stopped = false, walks = 0
+        func settle(leaf: Bool, stops: Bool) -> String? {
+            stopped = false
+            return AXWalk.settled("hit", isLeaf: { _ in stopped = stops; return leaf }, stop: { stopped }) {
+                walks += 1
+                return "deeper"
+            }
+        }
+        #expect(settle(leaf: true, stops: false) == "hit" && walks == 0)
+        #expect(settle(leaf: false, stops: false) == "deeper" && walks == 1)
+        #expect(settle(leaf: true, stops: true) == nil)
+        #expect(settle(leaf: false, stops: true) == nil && walks == 1)
+    }
+
     @Test func noReadStartsPastTheDeadline() {
         let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
         let r = AXSearch.collect(of: .current, mapping: m, limit: 10, maxNodes: 10, deadline: AXDeadline(seconds: 0))

@@ -35,6 +35,15 @@ enum AXWalk {
         }
         return best?.node
     }
+
+    /// The hit itself when it is a leaf, else what `walk` finds. Nil once
+    /// `stop`: finding out may have waited for a slow app, and a click acts on
+    /// what comes back.
+    static func settled<N>(_ hit: N?, isLeaf: (N) -> Bool, stop: () -> Bool, walk: () -> N?) -> N? {
+        let leaf = hit.map(isLeaf) ?? false
+        if stop() { return nil }
+        return leaf ? hit : walk()
+    }
 }
 
 /// Thin, fail-soft wrapper over the Accessibility API. Every call returns nil
@@ -195,11 +204,12 @@ public struct AXNode: CustomStringConvertible {
         // refined by walking down, because some apps answer coarse hit tests
         // when their window is not on the current Space.
         let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea"]
-        if let h = hit, !containers.contains(h.role) { return h }
-        if expired() { return nil }
-        let roots: [AXNode]
-        if let h = hit, h.role != "AXApplication" { roots = [h] } else { roots = allWindows(until: expired) }
-        return AXWalk.deepest(at: p, from: roots, frame: { $0.frame }, children: { $0.children }, expired: expired)
+        return AXWalk.settled(hit, isLeaf: { !containers.contains($0.role) }, stop: stop) {
+            if expired() { return nil }
+            let roots: [AXNode]
+            if let h = hit, h.role != "AXApplication" { roots = [h] } else { roots = allWindows(until: expired) }
+            return AXWalk.deepest(at: p, from: roots, frame: { $0.frame }, children: { $0.children }, expired: expired)
+        }
     }
 
     /// Depth-first search, bounded so a huge tree cannot stall the executor.

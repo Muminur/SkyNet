@@ -31,7 +31,8 @@ struct PopoverView: View {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }
             if state.status == .connected {
-                sending.padding(.horizontal, 14).padding(.bottom, 10)
+                Group { if state.sharingStopped { sharingOff } else { sending } }
+                    .padding(.horizontal, 14).padding(.bottom, 10)
             }
             if let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
@@ -134,6 +135,16 @@ struct PopoverView: View {
         .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(P.hold.opacity(0.6), lineWidth: 1))
         .onAppear { if state.chatgptSignIn == .unchecked { state.checkChatGPTPlan() } }
+    }
+
+    /// The user stopped the screen sharing: only this starts it again.
+    var sharingOff: some View {
+        HStack(spacing: 6) {
+            Text("Screen sharing is off. SkyNet does not see your screen.").font(T.callout).foregroundStyle(P.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Share again") { state.shareAgain() }.buttonStyle(LinkButton())
+        }
     }
 
     /// What streams, and to whom, while connected.

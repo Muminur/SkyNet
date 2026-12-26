@@ -594,6 +594,7 @@ final class AppState: ObservableObject {
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        sharingStopped = false
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -644,6 +645,17 @@ final class AppState: ObservableObject {
     // MARK: - Session
 
     private var connectionAttempt = UUID()
+
+    /// The user, or macOS, stopped the screen sharing. Kept here, not in a
+    /// session: no reconnect may share again. Only the user does, with "Share
+    /// again", by accepting what is shared, or by starting a dry run.
+    @Published private(set) var sharingStopped = false
+
+    /// "Share again" in the popover.
+    func shareAgain() {
+        sharingStopped = false
+        if let session, status == .connected { session.shareAgain() } else { connect() }
+    }
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
@@ -760,6 +772,14 @@ final class AppState: ObservableObject {
 
     func openSession(at url: URL) {
         session?.close()
+        let s = ClientSession(config: sessionConfig(for: url), overlay: overlay)
+        wire(s)
+        status = .connecting
+        session = s
+        s.start()
+    }
+
+    func sessionConfig(for url: URL) -> SessionConfig {
         var cfg = SessionConfig()
         cfg.brainURL = url
         cfg.ownerToken = brain.ownerToken(for: url)  // only the brain this app started
@@ -769,7 +789,7 @@ final class AppState: ObservableObject {
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = Double(countdown)
-        cfg.captureEnabled = disclosureAccepted
+        cfg.captureEnabled = disclosureAccepted && !sharingStopped
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeSkyNet
         overlay.setVisibleToCapture(letModelSeeSkyNet)
@@ -788,11 +808,7 @@ final class AppState: ObservableObject {
             cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
             cfg.speechKey = { nil }
         }
-        let s = ClientSession(config: cfg, overlay: overlay)
-        wire(s)
-        status = .connecting
-        session = s
-        s.start()
+        return cfg
     }
 
     /// What the app does with a session's events. Separate from opening it,
@@ -830,6 +846,13 @@ final class AppState: ObservableObject {
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
+        }
+        s.events.sharingStopped = { [weak self, weak s] in
+            // Also from a session that a reconnect replaced meanwhile: the
+            // new one stops sharing too.
+            guard let self else { return }
+            self.sharingStopped = true
+            if let now = self.session, now !== s { now.stopSharing() }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
@@ -900,6 +923,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        sharingStopped = false  // the user started it, and it looks at the screen
         pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
         connect()
     }
@@ -916,6 +940,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        sharingStopped = false
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -405,6 +406,35 @@ import Testing
             ex.execute(.click(x: 5, y: 5, button: .left, count: 1), mapping: Self.mapping)
         }
         #expect(!out.ok && trace.events.map(\.kind) == [.mouseMove])
+    }
+
+    /// The first question to an app can take two seconds. A stop meanwhile:
+    /// the element is not even read, and no click stands in for it.
+    @Test func aStopDuringTheFirstQuestionEndsAnElementLine() throws {
+        // Any running app: nothing in it is read or pressed.
+        let app = try #require(NSWorkspace.shared.runningApplications.first { a in
+            a.bundleIdentifier.map { Apps.find($0)?.processIdentifier == a.processIdentifier } ?? false
+        })
+        let pid = app.processIdentifier
+        let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: pid)
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: app.bundleIdentifier, poster: poster)
+        var stopped = false
+        ex.axTrusted = { true }
+        ex.appAnswers = { _ in stopped = true; return true }
+        for cmd in [Command.pressElement(n: 1), .focusElement(n: 1), .typeElement(n: 1, text: "x")] {
+            stopped = false
+            let out = ex.cancellable(by: { stopped }) {
+                ex.executeElement(cmd, node: AXNode.application(pid: pid), expected: snap, mapping: Self.mapping)
+            }
+            #expect(!out.ok && out.error?.hasPrefix("stopped") == true, "\(cmd)")
+        }
+        // The same when the stop is seen right before the press.
+        let click = ex.cancellable(by: { true }) {
+            ex.pressElement(.pressElement(n: 1), axPress: { nil },
+                            clickCenter: { ex.clickElement(at: CGPoint(x: 5, y: 5), mapping: Self.mapping, axOnly: false) })
+        }
+        #expect(click.error?.hasPrefix("stopped") == true && poster.log.isEmpty)
     }
 
     /// Crosses from the executor queue to the test; the semaphore orders the accesses.

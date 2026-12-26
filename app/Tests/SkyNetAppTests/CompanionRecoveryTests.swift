@@ -91,6 +91,51 @@ struct CompanionRecoveryTests {
         #expect(state.answer == reason && state.answerIsProblem)
     }
 
+    /// The user stopped the sharing; then the brain restarts or the socket
+    /// drops. The next session must not share the screen again by itself.
+    @Test func aReconnectAfterTheUserStoppedSharingDoesNotShareAgain() throws {
+        let (state, _, _) = app()
+        var connects = 0
+        state.ensureBrain = { _, _ in connects += 1 }  // still connecting
+        let url = try #require(URL(string: "ws://127.0.0.1:1/v1/session"))
+        #expect(state.sessionConfig(for: url).captureEnabled)
+        let s = session(state)
+        defer { s.close() }
+        s.launchCapture = { _ in }  // records nothing
+        state.status = .connected
+        s.startCapture()
+        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
+        #expect(state.sharingStopped && !s.capturing)
+
+        s.events.disconnected("The network connection was lost.")
+        #expect(connects == 1)
+        #expect(state.sharingStopped && !state.sessionConfig(for: url).captureEnabled)
+
+        let back = session(state)
+        defer { back.close() }
+        back.launchCapture = { _ in }
+        back.events.connected(SessionCreated(session: "s2"))
+        #expect(state.sharingStopped && !back.capturing)
+        state.shareAgain()  // the user's own click
+        #expect(!state.sharingStopped && back.capturing && state.sessionConfig(for: url).captureEnabled)
+    }
+
+    /// The stop was still on its way when a reconnect replaced the session.
+    @Test func aLateStopFromAReplacedSessionEndsTheNewOnesSharing() throws {
+        let (state, _, _) = app()
+        let old = session(state)
+        old.launchCapture = { _ in }
+        old.startCapture()
+        let capturer = try #require(old.capturer)
+        old.close()
+        let new = session(state)
+        defer { new.close() }
+        new.launchCapture = { _ in }
+        new.startCapture()
+        old.captureEnded(capturer, .sharingStopped, permitted: true)
+        #expect(state.sharingStopped && !new.capturing && new.captureEnd == .sharingStopped)
+    }
+
     @Test func comingBackSaysSo() {
         let (state, _, _) = app()
         state.ensureBrain = { _, _ in }  // the retry is still connecting

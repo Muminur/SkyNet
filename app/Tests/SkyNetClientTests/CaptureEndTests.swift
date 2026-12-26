@@ -13,6 +13,7 @@ import Testing
 
     final class Seen {
         var errors: [ErrorEvent] = []
+        var userStops = 0
         var done: [ExecOutcome] = []
     }
 
@@ -24,6 +25,7 @@ import Testing
         let s = ClientSession(config: config), seen = Seen()
         s.launchCapture = { _ in }
         s.events.error = { seen.errors.append($0) }
+        s.events.sharingStopped = { seen.userStops += 1 }
         s.events.commandDone = { seen.done.append($1) }
         s.startCapture()
         s.capturer?.fullDisplay = Self.display
@@ -51,7 +53,8 @@ import Testing
         let c = try #require(s.capturer)
         s.captureEnded(c, .sharingStopped, permitted: true)
         s.captureEnded(c, .sharingStopped, permitted: true)
-        #expect(seen.errors == [ErrorEvent(code: "capture_stopped", message: "Screen sharing stopped. Try reconnecting")])
+        #expect(seen.errors == [ErrorEvent(code: "capture_stopped", message: "Sharing stopped. Share again in the menu")])
+        #expect(seen.userStops == 1)
         #expect(!s.capturing && c.stopped && s.latest == nil)
         // Nothing starts it again behind the user's back.
         #expect(!s.retriesOnItsOwn)
@@ -75,11 +78,77 @@ import Testing
     @Test func anOldCaptureAndAClosedSessionAreIgnored() throws {
         let (s, seen) = session()
         let old = ScreenCapturer(options: CaptureOptions(), clock: s.clock) { _ in }
-        s.captureEnded(old, .sharingStopped, permitted: true)
+        s.captureEnded(old, .failed(domain: "x", code: 1), permitted: true)
         #expect(s.capturing && seen.errors.isEmpty)
         s.close()
-        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
-        #expect(seen.errors.isEmpty)
+        s.captureEnded(try #require(s.capturer), .failed(domain: "x", code: 1), permitted: true)
+        #expect(seen.errors.isEmpty && seen.userStops == 0)
+    }
+
+    static func systemError(_ code: SCStreamError.Code) -> NSError {
+        NSError(domain: SCStreamError.errorDomain, code: code.rawValue)
+    }
+
+    @Test func aStopOrANoWhileTheSharingStartsIsFinalToo() throws {
+        for code in [SCStreamError.Code.userStopped, .userDeclined] {
+            let (s, seen) = session()
+            defer { s.close() }
+            let c = try #require(s.capturer)
+            s.captureStartFailed(c, error: Self.systemError(code), permitted: true)
+            #expect(!s.capturing && s.captureEnd == .sharingStopped && !s.retriesOnItsOwn)
+            #expect(seen.userStops == 1 && seen.errors.count == 1)
+            s.displaysChanged([Self.display])
+            #expect(s.capturer === c && !s.capturing)
+        }
+    }
+
+    /// A display change can be handled before the stop that came first.
+    @Test func aStopThatArrivesAfterARestartStillCounts() throws {
+        let (s, seen) = session()
+        defer { s.close() }
+        let old = try #require(s.capturer)
+        var changed = Self.display
+        changed.widthPt = 800
+        s.displaysChanged([changed])
+        let new = try #require(s.capturer)
+        #expect(new !== old && s.capturing)
+        s.captureEnded(old, .sharingStopped, permitted: true)
+        #expect(!s.capturing && new.stopped && s.captureEnd == .sharingStopped && seen.userStops == 1)
+        s.shareAgain()  // the user asked
+        #expect(s.capturing && s.captureEnd == nil && s.capturer !== new)
+        s.captureEnded(old, .sharingStopped, permitted: true)  // that stop was told already
+        #expect(s.capturing && seen.userStops == 1)
+    }
+
+    @Test func aStopIsToldEvenWhenTheSessionIsClosed() throws {
+        let (s, seen) = session()
+        let c = try #require(s.capturer)
+        s.close()
+        s.captureEnded(c, .sharingStopped, permitted: true)
+        #expect(seen.userStops == 1 && seen.errors.isEmpty)
+    }
+
+    @Test func aSessionToldToStopSharingBeforeItOpensNeverStarts() {
+        var config = SessionConfig()
+        config.mode = .dryRun
+        config.inputTap = false
+        let s = ClientSession(config: config)
+        defer { s.close() }
+        s.launchCapture = { _ in }
+        s.stopSharing()
+        s.opened()
+        #expect(!s.capturing && s.capturer == nil)
+    }
+
+    /// The brain reads "more not listed" from a full table only.
+    @Test func aTableCutShortIsNotTheSameAsAWholeOne() {
+        let (s, _) = session()
+        defer { s.close() }
+        #expect(!s.lastTableHolds(size: [1000, 500], entries: [], truncated: false))
+        s.lastTable = (id: "t1", entries: [], size: [1000, 500], truncated: false)
+        #expect(s.lastTableHolds(size: [1000, 500], entries: [], truncated: false))
+        #expect(!s.lastTableHolds(size: [1000, 500], entries: [], truncated: true))
+        #expect(!s.lastTableHolds(size: [800, 500], entries: [], truncated: false))
     }
 
     @Test func pointerLinesAreRefusedUntilAFrameArrives() async throws {
@@ -146,9 +215,9 @@ import Testing
     }
 
     @Test func theUsersOwnStopIsNoFailure() {
-        let user = NSError(domain: SCStreamError.errorDomain, code: SCStreamError.Code.userStopped.rawValue)
-        #expect(CaptureEnd(user) == .sharingStopped)
-        let other = NSError(domain: SCStreamError.errorDomain, code: SCStreamError.Code.noCaptureSource.rawValue)
+        let user = Self.systemError(.userStopped)
+        #expect(CaptureEnd(user) == .sharingStopped && CaptureEnd(Self.systemError(.userDeclined)) == .sharingStopped)
+        let other = Self.systemError(.noCaptureSource)
         #expect(CaptureEnd(other) == .failed(domain: SCStreamError.errorDomain, code: other.code))
         #expect(CaptureEnd(NSError(domain: "Else", code: user.code)) == .failed(domain: "Else", code: user.code))
     }
@@ -183,10 +252,15 @@ import Testing
         #expect(!v.started && !v.engine.isRunning)
     }
 
+    final class Watch {
+        weak var connection: BrainConnection?
+        init(_ c: BrainConnection?) { connection = c }
+    }
+
     /// Nothing listens on port 1 of this machine.
     @Test func aLostConnectionSaysSoOnceAndIsFreedWhenClosed() async throws {
         var c: BrainConnection? = BrainConnection(url: try #require(URL(string: "ws://127.0.0.1:1/v1/session")))
-        weak var alive = c
+        let alive = Watch(c)
         var closes = 0
         c?.onClose = { _ in closes += 1 }
         c?.connect()
@@ -196,7 +270,7 @@ import Testing
         #expect(closes == 1 && c?.isOpen == false)
         c?.close()
         c = nil
-        while alive != nil && Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
-        #expect(alive == nil)
+        while alive.connection != nil && Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(alive.connection == nil)
     }
 }

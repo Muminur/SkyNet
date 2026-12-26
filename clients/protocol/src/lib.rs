@@ -499,7 +499,7 @@ pub const SAFE_BAD_COMMANDS: [&str; 27] = [
 
 /// Client error codes whose messages the clients write without any part of
 /// the line: kept whole.
-const SAFE_ERROR_CODES: [&str; 11] = [
+const SAFE_ERROR_CODES: [&str; 12] = [
     "stale_target",
     "no_frame_mapping",
     "no_target_app",
@@ -508,6 +508,7 @@ const SAFE_ERROR_CODES: [&str; 11] = [
     "off_target_element",
     "element_disabled",
     "background_focus",
+    "selection_unverified",
     "interrupted",
     "input",
     "uia",
@@ -853,6 +854,7 @@ mod tests {
             "off_target_app: Background acts only in Notepad. Use Drive.",
             "off_target_element",
             "element_disabled",
+            "selection_unverified",
             "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode",
             "interrupted: user input while typing",
             "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released",

@@ -164,6 +164,7 @@ public final class Executor {
     struct Stopped: Error, CustomStringConvertible {
         let description = "stopped: the user stopped this command; held keys and buttons were released"
     }
+    static let stoppedOutcome = ExecOutcome(ok: false, error: Stopped().description, via: "none")
     static let noShortcutKey = "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed"
     static let noAccessibility = "no_accessibility: SkyNet has no Accessibility permission"
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
@@ -189,6 +190,8 @@ public final class Executor {
     /// Tests only: answers in place of the accessibility half of a background
     /// command, where that half would run.
     var axStandIn: ((Command) -> ExecOutcome?)?
+    /// Whether an app answers at all, asked before other reads. Tests replace it.
+    var appAnswers: (AXNode) -> Bool = { $0.answers() }
 
     /// Asked between events: true once the user stopped the running command.
     /// Read and set only on the queue that runs commands.
@@ -433,8 +436,13 @@ public final class Executor {
         if useAX, let out = axStandIn?(cmd) { return out }
         // An app that hangs gets the events, and no reads that each wait for
         // it: a stop could not end those.
-        let answers = app.answers()
+        let answers = appAnswers(app)
         if cancelled() { return fail("\(Stopped())") }
+        // Except Cmd+A: nobody could tell whether it selected anything, and
+        // text typed next would be added to the field instead of replacing it.
+        if useAX, !answers, case .press(let keys) = cmd, Self.isSelectAll(keys, held: planHeld) {
+            return fail("selection_unverified")
+        }
         switch useAX && answers ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p, stop: cancelled) {
@@ -470,14 +478,16 @@ public final class Executor {
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
-    /// Press a button-like element, or focus a text element.
+    /// Press a button-like element, or focus a text element. Each read may
+    /// have waited for a slow app, so a stop is looked for right before the
+    /// act; nil then, and `postAll` ends the command.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
             if n.isText {
                 let t = clock.now()
-                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
+                guard !cancelled(), n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
                 lastFocused = n
                 var obs = n.summary
                 obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
@@ -485,7 +495,7 @@ public final class Executor {
             }
             if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
-                guard n.perform(kAXPressAction) else { return nil }
+                guard !cancelled(), n.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
             }
             node = n.parent
@@ -554,7 +564,9 @@ public final class Executor {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         let range = NSRange(location: 0, length: value.utf16.count)
-        guard field.isSettable(kAXSelectedTextRangeAttribute), field.setRange(range), field.readRange() == range else {
+        let settable = field.isSettable(kAXSelectedTextRangeAttribute)
+        if cancelled() { return Self.stoppedOutcome }
+        guard settable, field.setRange(range), field.readRange() == range else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "none")
         }
         selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
@@ -572,8 +584,10 @@ public final class Executor {
         }
         let t = clock.now()
         let expected = Self.normalizeAXText(text)
-        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
-              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
+        let writable = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable)
+        if cancelled() { return Self.stoppedOutcome }
+        guard let attribute = writable, field.set(attribute, text),
+              waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
             // An ambiguous write must never be retried as an append.
             return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
         }
@@ -640,7 +654,7 @@ public final class Executor {
         let before = field.isSecure ? "" : (field.readValue() ?? "")
         let t = clock.now()
         // 1) Replace the selection (inserts at the caret, like typing).
-        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
+        if field.isSettable(kAXSelectedTextAttribute), !cancelled(), field.set(kAXSelectedTextAttribute, text) {
             if field.isSecure {
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: field.summary(), planned: planned)
             }
@@ -655,7 +669,7 @@ public final class Executor {
         // fields report `"\n"` as their empty-block sentinel; drop it so we do
         // not prepend a stray leading newline/space before the dictated text.
         let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : before + text
-        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
+        if field.isSettable(kAXValueAttribute), !cancelled(), field.set(kAXValueAttribute, nextValue) {
             if field.isSecure {
                 return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: field.summary(), planned: planned)
             }
@@ -679,7 +693,7 @@ public final class Executor {
         }
         guard f.actions.contains(action) else { return nil }
         let t = clock.now()
-        guard f.perform(action) else { return nil }
+        guard !cancelled(), f.perform(action) else { return nil }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
 
@@ -876,7 +890,8 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
-        if axTrusted(), !AXNode.application(pid: pid).answers() { return fail("stale_target", "the app does not answer") }
+        if axTrusted(), !appAnswers(AXNode.application(pid: pid)) { return fail("stale_target", "the app does not answer") }
+        if cancelled() { return Self.stoppedOutcome }
         let now = ElementReader.snapshot(node)
         if let why = elementRefusal(expected, now) { return fail(why.error, why.detail) }
         guard let now else { return fail("stale_target", "element gone") }
@@ -900,7 +915,7 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
+            guard !cancelled(), node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
             lastFocused = node
             return true
         }
@@ -913,7 +928,7 @@ public final class Executor {
                     guard focus() else { return nil }
                     return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center)
                 }
-                guard node.actions.contains(kAXPressAction), node.perform(kAXPressAction) else { return nil }
+                guard node.actions.contains(kAXPressAction), !cancelled(), node.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }, clickCenter: atCenter)
         case .focusElement:
@@ -953,6 +968,7 @@ public final class Executor {
 
     /// The pixel path at an element's centre, for elements without the AX action.
     func clickElement(at center: CGPoint?, mapping: Mapping?, axOnly: Bool) -> ExecOutcome {
+        if cancelled() { return Self.stoppedOutcome }  // that is why the action before it was not done
         if axOnly { return Self.axFocusFailed }
         guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
             return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")

@@ -66,14 +66,15 @@ public enum CaptureEnd: Equatable, Sendable {
     case targetExited
     /// Private mode: the app's windows are all on another display now.
     case targetOnAnotherDisplay
-    /// The user, or macOS, ended the sharing. Never started again by itself.
+    /// The user (or macOS) ended the sharing, or did not allow it. Only the
+    /// user starts it again.
     case sharingStopped
     /// Anything else: permission taken away, display lost. For the log.
     case failed(domain: String, code: Int)
 
     init(_ error: Error) {
         if let e = error as? SCStreamError {
-            if e.code == .userStopped {
+            if e.code == .userStopped || e.code == .userDeclined {
                 self = .sharingStopped
                 return
             }

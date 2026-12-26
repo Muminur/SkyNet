@@ -84,14 +84,15 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     func closed(_ why: String) {
-        let was = lock.withLock { () -> Bool in
+        let lost = lock.withLock { () -> URLSessionWebSocketTask? in
             defer {
                 _task = nil
                 _isOpen = false
             }
-            return _isOpen || _task != nil
+            return _task
         }
-        guard was else { return }
+        guard let lost else { return }
+        lost.cancel()  // else `close` would wait for it before it lets go of this object
         DispatchQueue.main.async { self.onClose?(why) }
     }
 

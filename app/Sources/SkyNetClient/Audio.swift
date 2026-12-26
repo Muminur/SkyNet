@@ -171,8 +171,11 @@ public final class MicStreamer {
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
-        let fmt = input.outputFormat(forBus: 0)
-        guard AudioInput.usable(sampleRate: fmt.sampleRate, channels: fmt.channelCount) else { throw AudioInput.Failure.noDevice }
+        // The input format is the hardware's: empty with no device, even when
+        // the output format, which the tap takes, still looks fine.
+        let fmt = input.outputFormat(forBus: 0), hardware = input.inputFormat(forBus: 0)
+        guard AudioInput.usable(sampleRate: hardware.sampleRate, channels: hardware.channelCount),
+              AudioInput.usable(sampleRate: fmt.sampleRate, channels: fmt.channelCount) else { throw AudioInput.Failure.noDevice }
         lock.withLock { converter = PCMConverter(from: fmt) }
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {
