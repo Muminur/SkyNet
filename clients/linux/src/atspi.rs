@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use skynet_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
@@ -220,6 +221,80 @@ pub fn read_back(
     Ok(took_all(text, wanted, &back.unwrap_or_default(), count - before))
 }
 
+/// The default for what the object does not have; an app that does not answer
+/// stays an error.
+pub fn optional<T: Default>(r: Result<T, String>) -> Result<T, String> {
+    match r {
+        Err(why) if why != NO_ANSWER => Ok(T::default()),
+        r => r,
+    }
+}
+
+/// Inserted text is read back this often, this long apart: an app may take a
+/// moment to show it.
+const READ_BACK: (u32, Duration) = (5, Duration::from_millis(50));
+
+/// `answer`, unless the user stopped the agent while the app gave it: a slow
+/// app must not be acted on after the stop.
+fn unless_stopped<T>(stop: &StopFlag, answer: Result<T, String>) -> Result<T, String> {
+    if stop.raised() { Err(STOPPED_BY_USER.into()) } else { answer }
+}
+
+/// Do the first action named in `preferred`. An element with none of them is
+/// refused: the first action of an unknown element could do anything (delete,
+/// expand, open a menu).
+pub fn press(src: &mut dyn Source, o: &ObjRef, preferred: &[&str], stop: &StopFlag) -> Result<(), String> {
+    let actions = unless_stopped(stop, src.actions(o))?;
+    if actions.is_empty() {
+        return Err("bad_command: the element has no action".into());
+    }
+    let index = preferred
+        .iter()
+        .find_map(|p| actions.iter().position(|a| a.to_lowercase() == *p))
+        .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
+    if src.do_action(o, index as i32).map_err(act_error)? {
+        Ok(())
+    } else {
+        Err("bad_command: the action was refused".into())
+    }
+}
+
+/// Insert `text` at the caret (the end when there is none) and read it back:
+/// an error when the field did not take all of it.
+pub fn insert(src: &mut dyn Source, o: &ObjRef, text: &str, stop: &StopFlag) -> Result<(), String> {
+    // An app that does not answer now gets nothing: a default in place of its
+    // answer could put the text in the wrong place, or garbage after it.
+    let caret = unless_stopped(stop, optional(src.caret(o).map(Some)))?;
+    let before = unless_stopped(stop, optional(src.text_length(o).map(Some)))?;
+    let position = caret.filter(|c| *c >= 0).or(before).unwrap_or(0);
+    let units = TextUnits::of(&unless_stopped(stop, optional(src.toolkit(o)))?);
+    // The field may have become a password field since the tree was read:
+    // nothing goes into one, and its text is never read back.
+    let now = NodeInfo {
+        role: unless_stopped(stop, src.role(o))?,
+        role_name: unless_stopped(stop, src.role_name(o))?,
+        ..Default::default()
+    };
+    if now.secure() {
+        return Err(SECURE_FIELD_ELEMENT.into());
+    }
+    if !src.insert_text(o, position, text, units.length(text)).map_err(act_error)? {
+        return Err("bad_command: the field refused the text".into());
+    }
+    // A field that does not tell its text can not be checked.
+    let Some(before) = before else { return Ok(()) };
+    let wanted = units.offsets(text);
+    for _ in 0..READ_BACK.0 {
+        let back = src.text_between(o, position, position.saturating_add(wanted));
+        let count = src.text_length(o);
+        if read_back(text, wanted, back, before, count)? {
+            return Ok(());
+        }
+        std::thread::sleep(READ_BACK.1);
+    }
+    Err(TEXT_CUT.into())
+}
+
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
 /// not password text. A call that is not answered in time fails with
 /// [`NO_ANSWER`].
@@ -240,13 +315,22 @@ pub trait Source {
     fn app_name(&mut self, app: &ObjRef) -> Option<String> {
         self.info(app).ok().map(|i| i.name)
     }
-    /// Action.DoAction on the first action named in `preferred`. An element
-    /// with none of them is refused: action 0 could be anything.
-    fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
+    /// The names of the element's actions, in order. For [`press`].
+    fn actions(&mut self, obj: &ObjRef) -> Result<Vec<String>, String>;
+    /// Action.DoAction: whether the app did it.
+    fn do_action(&mut self, obj: &ObjRef, index: i32) -> Result<bool, String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
-    /// EditableText.InsertText at the caret (the end when there is none), read
-    /// back: an error when the field did not take all of it.
-    fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
+    /// The caret's offset; below 0 when there is none. This and the rest: for
+    /// [`insert`].
+    fn caret(&mut self, obj: &ObjRef) -> Result<i32, String>;
+    fn text_length(&mut self, obj: &ObjRef) -> Result<i32, String>;
+    /// The ToolkitName of the object's application.
+    fn toolkit(&mut self, obj: &ObjRef) -> Result<String, String>;
+    fn role(&mut self, obj: &ObjRef) -> Result<u32, String>;
+    fn role_name(&mut self, obj: &ObjRef) -> Result<String, String>;
+    /// EditableText.InsertText: whether the field took it.
+    fn insert_text(&mut self, obj: &ObjRef, at: i32, text: &str, length: i32) -> Result<bool, String>;
+    fn text_between(&mut self, obj: &ObjRef, from: i32, to: i32) -> Result<String, String>;
 }
 
 pub const MAX_NODES: usize = 3000;
@@ -790,17 +874,49 @@ pub mod tests {
             self.call(o)?;
             self.nodes.get(o).and_then(|n| n.2.clone()).ok_or("no text".into())
         }
-        fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
+        fn actions(&mut self, o: &ObjRef) -> Result<Vec<String>, String> {
+            self.call(o)?;
+            Ok(vec!["Delete".into(), "Click".into()])
+        }
+        fn do_action(&mut self, o: &ObjRef, index: i32) -> Result<bool, String> {
+            self.call(o)?;
+            assert_eq!(index, 1, "never an action that is not a press");
             self.acted.push(("press".into(), o.clone()));
-            Ok(())
+            Ok(true)
         }
         fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
             self.acted.push(("focus".into(), o.clone()));
             Ok(())
         }
-        fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+        fn caret(&mut self, o: &ObjRef) -> Result<i32, String> {
+            self.call(o)?;
+            Ok(-1)
+        }
+        fn text_length(&mut self, o: &ObjRef) -> Result<i32, String> {
+            self.text(o, 0).map(|t| t.chars().count() as i32)
+        }
+        fn toolkit(&mut self, o: &ObjRef) -> Result<String, String> {
+            self.call(o)?;
+            Ok("gtk".into())
+        }
+        fn role(&mut self, o: &ObjRef) -> Result<u32, String> {
+            self.info(o).map(|i| i.role)
+        }
+        fn role_name(&mut self, o: &ObjRef) -> Result<String, String> {
+            self.info(o).map(|i| i.role_name)
+        }
+        fn insert_text(&mut self, o: &ObjRef, at: i32, text: &str, length: i32) -> Result<bool, String> {
+            self.call(o)?;
+            assert_eq!(length as usize, text.len());
+            let field = self.nodes.get_mut(o).unwrap().2.as_mut().unwrap();
+            assert_eq!(at as usize, field.chars().count(), "at the end: there is no caret");
+            field.push_str(text);
             self.acted.push((format!("insert {text}"), o.clone()));
-            Ok(())
+            Ok(true)
+        }
+        fn text_between(&mut self, o: &ObjRef, from: i32, to: i32) -> Result<String, String> {
+            let text = self.text(o, 0)?;
+            Ok(text.chars().skip(from as usize).take((to - from) as usize).collect())
         }
     }
 
@@ -1004,6 +1120,45 @@ pub mod tests {
         for units in [gtk, qt] {
             assert_eq!((units.length("Ada"), units.length("")), (3, 0));
         }
+    }
+
+    #[test]
+    fn a_stop_while_the_app_still_answers_keeps_the_action_from_happening() {
+        let (go, name) = (obj(":1.5", "/go"), obj(":1.5", "/name"));
+        // What is asked before the action itself: the actions; the caret, the
+        // length, the toolkit and the two roles.
+        for (at, stopped) in [(1, true), (2, false)] {
+            let mut bus = FakeBus::fixture();
+            let stop = StopFlag::default();
+            bus.stop_at = Some((at, stop.clone()));
+            let pressed = press(&mut bus, &go, &PRESS_ACTIONS, &stop);
+            assert_eq!(pressed, if stopped { Err(STOPPED_BY_USER.into()) } else { Ok(()) });
+            assert_eq!(bus.acted.is_empty(), stopped, "stopped during call {at}");
+        }
+        for at in 1..=6 {
+            let mut bus = FakeBus::fixture();
+            let stop = StopFlag::default();
+            bus.stop_at = Some((at, stop.clone()));
+            let inserted = insert(&mut bus, &name, "Łucja", &stop);
+            if at <= 5 {
+                assert_eq!(inserted, Err(STOPPED_BY_USER.into()), "stopped during call {at}");
+                assert_eq!((bus.acted.len(), bus.calls), (0, at), "and nothing more is asked");
+            } else {
+                assert_eq!(inserted, Ok(()), "the text was on its way already");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_typed_into_a_password_field_or_an_app_that_hangs() {
+        let mut bus = FakeBus::fixture();
+        let stop = StopFlag::default();
+        let e = insert(&mut bus, &obj(":1.5", "/pw"), "x", &stop).unwrap_err();
+        assert_eq!(e, SECURE_FIELD_ELEMENT);
+        bus.hung = vec![obj(":1.5", "/name")];
+        let e = insert(&mut bus, &obj(":1.5", "/name"), "x", &stop).unwrap_err();
+        assert_eq!(e, NO_ANSWER, "not one that may have acted");
+        assert!(bus.acted.is_empty());
     }
 
     #[test]

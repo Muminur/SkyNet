@@ -202,17 +202,7 @@ pub fn run_with_output(
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    let start = Instant::now();
-    first_frame(&mut c, || start.elapsed())?;
-    let outcome = match &a.text {
-        None => Ok(()), // a connection check
-        Some(_) if c.stopped() => Ok(()), // Esc twice before the request went out
-        Some(text) => {
-            c.send_text(text)?;
-            let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
-        }
-    };
+    let outcome = ask(&mut c, a.text.as_deref(), Duration::from_secs(a.seconds))?;
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -234,6 +224,24 @@ pub fn run_with_output(
         output(format!("released: {}", released.join(", ")));
     }
     outcome
+}
+
+/// Send the request with the first picture, and wait for its task. The outer
+/// error: the request did not go out.
+fn ask<T: Transport>(c: &mut Client<T>, text: Option<&str>, budget: Duration) -> Result<Result<(), String>, String> {
+    let start = Instant::now();
+    first_frame(c, || start.elapsed())?;
+    // A stop ends the look it falls into, which is no failure of the look.
+    c.poll_user()?;
+    match text {
+        None => Ok(Ok(())), // a connection check
+        Some(_) if c.stopped() => Ok(Ok(())), // Esc twice before the request went out
+        Some(text) => {
+            c.send_text(text)?;
+            let start = Instant::now();
+            Ok(wait_for_task(c, budget, || start.elapsed()))
+        }
+    }
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
@@ -320,9 +328,12 @@ const FAILURES_AT_LEAST: u32 = 5;
 /// How long the first picture of an app without a window to show is waited for.
 const NOTHING_TO_SHOW: Duration = Duration::from_secs(2);
 
-/// A capture error no later look gets over: the person stopped sharing the
-/// screen (Wayland), so the run ends at once instead of trying again.
-pub const SHARING_ENDED: &str = "screen sharing was stopped, so SkyNet can no longer see the screen";
+/// How a capture error begins that no later look gets over: the screen is no
+/// longer shared (Wayland), so the run ends at once instead of trying again.
+/// The reason follows.
+pub const SHARING_ENDED: &str = "screen sharing ended, so SkyNet can no longer see the screen";
+/// The app of Private mode exited.
+const TARGET_CLOSED: &str = "the app was closed before the task ended";
 
 /// When to look at the screen next, and since when that has been failing.
 /// One capture that fails is an ordinary race (a window moved between the
@@ -376,7 +387,7 @@ impl Captures {
     /// Why the run cannot go on, once no look has worked for long enough.
     fn given_up(&self, now: Duration) -> Option<String> {
         let (since, times, why) = self.failing.as_ref()?;
-        if why == SHARING_ENDED {
+        if why.starts_with(SHARING_ENDED) {
             return Some(why.clone());
         }
         (now.saturating_sub(*since) >= FAILING_AT_MOST && *times >= FAILURES_AT_LEAST)
@@ -384,7 +395,8 @@ impl Captures {
     }
 
     /// Capture once: whether a frame was sent. Ok(None): it failed, and the
-    /// next look tries again.
+    /// next look tries again. An error: no look will work any more. A
+    /// minimized app is waited for, one that exited is not.
     fn look<T: Transport>(
         &mut self,
         c: &mut Client<T>,
@@ -394,6 +406,9 @@ impl Captures {
         let looked = c.capture_once();
         let now = elapsed();
         self.looked(began, now);
+        if c.target_gone() {
+            return Err(TARGET_CLOSED.into());
+        }
         match self.seen(looked, now) {
             Ok(sent) => Ok(Some(sent)),
             Err(why) => {
@@ -411,10 +426,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use crate::backend::{Capture, Frame};
-    use crate::privacy::{CapturePlan, WindowInfo};
-    use crate::protocol::{DisplayInfo, encode, ev};
-    use crate::transport::{MemTransport, mem_pair};
+    use crate::backend::{Accessibility, AxAction, Capture, Frame};
+    use crate::privacy::{AxNode, CapturePlan, WindowInfo};
+    use crate::protocol::{AxElement, DisplayInfo, encode, ev};
+    use crate::safety::{STOPPED_BY_USER, UserEvent, UserEventKind};
+    use crate::transport::{Incoming, MemTransport, mem_pair};
     use serde_json::json;
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -560,10 +576,12 @@ mod tests {
 
     #[test]
     fn sharing_that_stopped_ends_the_run_at_once() {
-        let (mut c, _brain, grabs) = flaky(&[SHARING_ENDED]);
+        let ended = format!("{SHARING_ENDED}: the portal restarted");
+        let (mut c, _brain, grabs) = flaky(&[&ended]);
         assert_eq!(
             wait_for_task(&mut c, Duration::from_secs(600), ticking(300)),
-            Err(SHARING_ENDED.into())
+            Err(ended),
+            "with the reason"
         );
         assert_eq!(*grabs.borrow(), 1);
         let (mut c, _brain, _) = flaky(&[SHARING_ENDED]);
@@ -577,6 +595,72 @@ mod tests {
         assert_eq!(*grabs.borrow(), 3);
         let (mut c, _brain, _) = flaky(&["no frame yet"; 1000]);
         assert!(first_frame(&mut c, ticking(1000)).unwrap_err().contains("no frame yet"));
+    }
+
+    fn private(mut backends: Backends, change: impl FnOnce(&mut Backends)) -> (Client<MemTransport>, MemTransport) {
+        let (transport, brain) = mem_pair();
+        change(&mut backends);
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        (Client::new(cfg, transport, backends), brain)
+    }
+
+    #[test]
+    fn a_stop_during_the_first_look_keeps_the_request_from_going_out() {
+        /// The person presses Esc twice while the app is asked for its elements.
+        struct Stopped(Rc<RefCell<Vec<UserEvent>>>);
+        impl Accessibility for Stopped {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                let esc = UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t: 1.0,
+                };
+                *self.0.borrow_mut() = vec![esc, esc];
+                Err(STOPPED_BY_USER.into())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                unreachable!()
+            }
+        }
+        for stops in [true, false] {
+            let pressed = Rc::new(RefCell::new(Vec::new()));
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let (mut c, mut brain) = private(backends, |b| {
+                if stops {
+                    b.ax = Box::new(Stopped(pressed.clone()));
+                }
+            });
+            c.set_user_monitor(Box::new(move || std::mem::take(&mut *pressed.borrow_mut())));
+            let outcome = ask(&mut c, Some("open the file"), Duration::from_millis(1)).unwrap();
+            assert_eq!(outcome, if stops { Ok(()) } else { Err(TASK_TIMEOUT.into()) });
+            assert_eq!(*h.grabs.borrow(), 1, "the stop came with the first look");
+            assert_eq!(c.stopped(), stops);
+            let mut asked = false;
+            while let Ok(Some(message)) = brain.recv(Duration::ZERO) {
+                asked |= matches!(message, Incoming::Text(m) if m.contains(ev::INPUT_TEXT_APPEND));
+            }
+            assert_eq!(asked, !stops);
+        }
+    }
+
+    #[test]
+    fn an_app_that_exits_ends_the_run_and_a_minimized_one_does_not() {
+        for exits in [true, false] {
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            // No window of it is on the screen.
+            let (mut c, _brain) = private(backends, |b| b.capture = Box::new(fakes::FakeCapture::new()));
+            if exits {
+                h.alive.borrow_mut().clear();
+            }
+            let ended = wait_for_task(&mut c, Duration::from_secs(30), ticking(300));
+            assert_eq!(ended, Err(if exits { TARGET_CLOSED } else { TASK_TIMEOUT }.into()));
+            assert_eq!(first_frame(&mut c, ticking(400)).is_err(), exits);
+        }
     }
 
     #[test]

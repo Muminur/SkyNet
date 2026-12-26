@@ -14,7 +14,6 @@ use skynet_client_core::backend::{Capture, Frame, Input};
 use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::{DisplayInfo, Mode};
-use skynet_client_core::runner::SHARING_ENDED;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
@@ -327,11 +326,11 @@ impl PortalSession {
             .spawn(move || {
                 for msg in messages {
                     let Ok(msg) = msg else { break };
-                    if read_event(&msg, |event| portal::session_over(event, &ours)) == Some(true) {
-                        break;
+                    if let Some(why) = read_event(&msg, |event| portal::session_over(event, &ours)).flatten() {
+                        return sharing.end(why);
                     }
                 }
-                sharing.end("the portal ended the session");
+                sharing.end("the connection to the desktop was lost");
             })
             .map_err(|err| format!("sharing thread: {err}"))?;
         Ok(())
@@ -443,10 +442,7 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        if self.sharing.ended().is_some() {
-            return Err(SHARING_ENDED.into());
-        }
-        let f = self.sharing.latest().ok_or("no frame from the compositor yet")?;
+        let f = self.sharing.frame()?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use skynet_client_core::privacy::{TargetBinding, WindowInfo};
+use skynet_client_core::runner::SHARING_ENDED;
 
 use crate::monitor::{self, Signal};
 use crate::pixels::PixelFormat;
@@ -103,12 +104,14 @@ pub enum SessionEvent<'a> {
     Activated { session: &'a str, id: &'a str },
 }
 
-/// Whether `event` means that the session `ours` is over.
-pub fn session_over(event: SessionEvent, ours: &str) -> bool {
+/// Why the session `ours` is over, when `event` means that it is.
+pub fn session_over(event: SessionEvent, ours: &str) -> Option<&'static str> {
     match event {
-        SessionEvent::Closed { session } => session == ours,
-        SessionEvent::OwnerChanged { name } => name == DESTINATION,
-        SessionEvent::Activated { .. } => false,
+        SessionEvent::Closed { session } => (session == ours).then_some("you or the desktop stopped the sharing"),
+        SessionEvent::OwnerChanged { name } => {
+            (name == DESTINATION).then_some("the desktop's portal service quit or restarted")
+        }
+        SessionEvent::Activated { .. } => None,
     }
 }
 
@@ -118,7 +121,7 @@ pub fn session_over(event: SessionEvent, ours: &str) -> bool {
 pub fn shortcut_signal(event: SessionEvent, ours: &str) -> Option<Signal> {
     match event {
         SessionEvent::Activated { session, id } if session == ours => monitor::shortcut_activated(id),
-        other => session_over(other, ours).then_some(Signal::Stop),
+        other => session_over(other, ours).map(|_| Signal::Stop),
     }
 }
 
@@ -216,6 +219,14 @@ impl Sharing {
         self.feed().ended.clone()
     }
 
+    /// The newest frame, or why there is none.
+    pub fn frame(&self) -> Result<Arc<RawFrame>, String> {
+        if let Some(why) = self.ended() {
+            return Err(format!("{SHARING_ENDED}: {why}"));
+        }
+        self.latest().ok_or("no frame from the compositor yet".into())
+    }
+
     /// The size of the newest frame. After the end it is never None: the
     /// session asks for a screen's bounds before it asks for its picture, and
     /// must get as far as the error that says why there is none.
@@ -267,8 +278,10 @@ mod tests {
         assert_eq!(signal(SessionEvent::OwnerChanged { name: DESTINATION }), Some(Signal::Stop));
         assert_eq!(signal(SessionEvent::OwnerChanged { name: "org.example.App" }), None);
         // The same end for a shared screen; its keys are none of its business.
-        assert!(session_over(SessionEvent::Closed { session: ours }, ours));
-        assert!(!session_over(SessionEvent::Activated { session: ours, id }, ours));
+        let closed = session_over(SessionEvent::Closed { session: ours }, ours).unwrap();
+        let restarted = session_over(SessionEvent::OwnerChanged { name: DESTINATION }, ours).unwrap();
+        assert!(closed.contains("stopped the sharing") && restarted.contains("portal"), "told apart");
+        assert_eq!(session_over(SessionEvent::Activated { session: ours, id }, ours), None);
         let rules = match_rules(ours);
         assert!(rules[0].contains("member='Closed'") && rules[0].ends_with(&format!("path='{ours}'")));
         assert!(rules[1].contains("NameOwnerChanged") && rules[1].ends_with("arg0='org.freedesktop.portal.Desktop'"));
@@ -304,7 +317,10 @@ mod tests {
             assert_eq!(s.size(), Some([2, 1]), "the bounds stay");
         }
         let s = Sharing::default();
+        assert!(s.frame().unwrap_err().contains("no frame"), "one may still come");
         s.end("closed");
+        let e = s.frame().unwrap_err();
+        assert!(e.starts_with(SHARING_ENDED) && e.ends_with(": closed"), "{e}");
         assert_eq!(s.size(), Some([1, 1]), "also without any frame before");
     }
 

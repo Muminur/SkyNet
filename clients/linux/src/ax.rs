@@ -78,9 +78,9 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         .obj
         .clone();
         match action {
-            AxAction::Press => self.src.do_action(&found, &PRESS_ACTIONS).map(|_| "ax-press"),
+            AxAction::Press => atspi::press(&mut self.src, &found, &PRESS_ACTIONS, &self.stop).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
-            AxAction::Insert(text) => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+            AxAction::Insert(text) => atspi::insert(&mut self.src, &found, text, &self.stop).map(|_| "ax-insert"),
         }
     }
 }

@@ -5,18 +5,16 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
 use skynet_client_core::safety::StopFlag;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
 use crate::atspi::{
-    NO_ANSWER, NodeInfo, ObjRef, Source, TEXT_CUT, TextUnits, act_error, has_state, read_back, state,
+    NO_ANSWER, NodeInfo, ObjRef, Source, act_error, has_state, optional, state,
 };
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -31,10 +29,6 @@ const APPLICATION: &str = "org.a11y.atspi.Application";
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Inserted text is read back this often, this long apart: an app may take a
-/// moment to show it.
-const READ_BACK: (u32, Duration) = (5, Duration::from_millis(50));
-
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
@@ -44,15 +38,6 @@ fn failed(err: zbus::Error) -> String {
     match &err {
         zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => NO_ANSWER.into(),
         _ => e(err),
-    }
-}
-
-/// The default for what the object does not have; an app that does not answer
-/// stays an error.
-fn optional<T: Default>(r: Result<T, String>) -> Result<T, String> {
-    match r {
-        Err(why) if why != NO_ANSWER => Ok(T::default()),
-        r => r,
     }
 }
 
@@ -211,28 +196,13 @@ impl Source for DbusSource {
         self.call(&o.bus, &o.path, TEXT, "GetText", &(0i32, max))
     }
 
-    fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
+    fn actions(&mut self, o: &ObjRef) -> Result<Vec<String>, String> {
         let actions: Vec<(String, String, String)> = self.call(&o.bus, &o.path, ACTION, "GetActions", &())?;
-        if actions.is_empty() {
-            return Err("bad_command: the element has no action".into());
-        }
-        let names: HashMap<String, i32> = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
-            .collect();
-        // Only a known press-like action: the first action of an unknown
-        // element could do anything (delete, expand, open a menu).
-        let index = preferred
-            .iter()
-            .find_map(|p| names.get(*p).copied())
-            .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
-        let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,)).map_err(act_error)?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the action was refused".into())
-        }
+        Ok(actions.into_iter().map(|a| a.0).collect())
+    }
+
+    fn do_action(&mut self, o: &ObjRef, index: i32) -> Result<bool, String> {
+        self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))
     }
 
     fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
@@ -244,41 +214,31 @@ impl Source for DbusSource {
         }
     }
 
-    fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
-        // An app that does not answer now gets nothing: a default in place of
-        // its answer could put the text in the wrong place, or garbage after it.
-        let caret: Option<i32> = optional(self.prop(&o.bus, &o.path, TEXT, "CaretOffset").map(Some))?;
-        let before: Option<i32> = optional(self.prop(&o.bus, &o.path, TEXT, "CharacterCount").map(Some))?;
-        let position = caret.filter(|c| *c >= 0).or(before).unwrap_or(0);
-        let toolkit: String = optional(self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
-        let units = TextUnits::of(&toolkit);
-        // The field may have become a password field since the tree was read:
-        // nothing goes into one, and its text is never read back.
-        let now = NodeInfo {
-            role: self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())?,
-            role_name: self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())?,
-            ..Default::default()
-        };
-        if now.secure() {
-            return Err(SECURE_FIELD_ELEMENT.into());
-        }
-        let ok: bool = self
-            .call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, units.length(text)))
-            .map_err(act_error)?;
-        if !ok {
-            return Err("bad_command: the field refused the text".into());
-        }
-        // A field that does not tell its text can not be checked.
-        let Some(before) = before else { return Ok(()) };
-        let wanted = units.offsets(text);
-        for _ in 0..READ_BACK.0 {
-            let back = self.call::<_, String>(&o.bus, &o.path, TEXT, "GetText", &(position, position + wanted));
-            let count = self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
-            if read_back(text, wanted, back, before, count)? {
-                return Ok(());
-            }
-            std::thread::sleep(READ_BACK.1);
-        }
-        Err(TEXT_CUT.into())
+    fn caret(&mut self, o: &ObjRef) -> Result<i32, String> {
+        self.prop(&o.bus, &o.path, TEXT, "CaretOffset")
+    }
+
+    fn text_length(&mut self, o: &ObjRef) -> Result<i32, String> {
+        self.prop(&o.bus, &o.path, TEXT, "CharacterCount")
+    }
+
+    fn toolkit(&mut self, o: &ObjRef) -> Result<String, String> {
+        self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName")
+    }
+
+    fn role(&mut self, o: &ObjRef) -> Result<u32, String> {
+        self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
+    }
+
+    fn role_name(&mut self, o: &ObjRef) -> Result<String, String> {
+        self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
+    }
+
+    fn insert_text(&mut self, o: &ObjRef, at: i32, text: &str, length: i32) -> Result<bool, String> {
+        self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(at, text, length))
+    }
+
+    fn text_between(&mut self, o: &ObjRef, from: i32, to: i32) -> Result<String, String> {
+        self.call(&o.bus, &o.path, TEXT, "GetText", &(from, to))
     }
 }

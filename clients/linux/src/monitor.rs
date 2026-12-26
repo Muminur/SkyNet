@@ -126,6 +126,8 @@ impl SignalSender {
 
 impl Drop for SignalSender {
     fn drop(&mut self) {
+        // The stop goes first: who sees the flag finds it in the channel.
+        let _ = self.tx.send(Signal::Stop);
         self.stop.raise();
     }
 }
