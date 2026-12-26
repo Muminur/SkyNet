@@ -390,11 +390,13 @@ pub fn attach(
         });
     }
     {
-        let (settings, path) = (settings.clone(), settings_path.clone());
+        let (state, settings, path, refresh) =
+            (state.clone(), settings.clone(), settings_path.clone(), refresh.clone());
         win.on_update_auto_changed(move |on| {
-            let mut s = settings.borrow_mut();
-            s.update_auto_check = on;
-            let _ = s.save(&path);
+            settings.borrow_mut().update_auto_check = on;
+            let saved = settings.borrow().save(&path);
+            state.borrow_mut().saved(saved, crate::popover::not_saved);
+            refresh();
         });
     }
     refresh();
@@ -406,11 +408,11 @@ pub fn attach(
         while let Ok(done) = rx.try_recv() {
             match done {
                 Done::Checked(trigger, r) => {
-                    let mut s = settings.borrow_mut();
-                    s.update_last_check = now();
-                    let _ = s.save(&settings_path);
-                    drop(s);
-                    state.borrow_mut().checked(r, trigger);
+                    if state.borrow_mut().checked(r, trigger) {
+                        settings.borrow_mut().update_last_check = now();
+                        let saved = settings.borrow().save(&settings_path);
+                        state.borrow_mut().saved(saved, |e| format!("The time of this check is not saved: {e}"));
+                    }
                 }
                 Done::Downloaded(r) => {
                     state.borrow_mut().downloaded(&r);

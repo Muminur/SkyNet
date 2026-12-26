@@ -9,7 +9,7 @@
 //! skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 //! skynet-brain mcp [--http 127.0.0.1:8766]
 //! skynet-brain doctor [--ping] [--ping-spec SPEC]...
-//! skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]
+//! skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]
 //! skynet-brain replay [RUN.jsonl | runs/]
 //! skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]
 //! skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH] [--seconds N]
@@ -43,7 +43,7 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]\n       \
                      skynet-brain mcp [--http 127.0.0.1:8766]\n       \
                      skynet-brain doctor [--ping] [--ping-spec SPEC]...\n       \
-                     skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]\n       \
+                     skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]\n       \
                      skynet-brain replay [RUN.jsonl | runs/]\n       \
                      skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]\n       \
                      skynet-brain run --text TEXT [--provider SPEC] [--decider SPEC] [--live [--yes-live] [--private APP]] \

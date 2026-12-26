@@ -4,6 +4,8 @@
 //! plus this session's unfinished ones; the window shows them a page at a
 //! time. Everything here is plain data and text, tested on any OS.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// The format `history.json` has.
@@ -12,6 +14,9 @@ const VERSION: u32 = 1;
 pub const KEEP: usize = 200;
 /// Steps kept per task: a runaway task never grows the file without end.
 pub const MAX_STEPS: usize = 300;
+/// How many of them are the task's first ones. The others are its newest:
+/// how it ended is never what is left out.
+pub const FIRST_STEPS: usize = 100;
 /// Tasks per page in the History window.
 pub const PAGE: usize = 25;
 
@@ -43,10 +48,30 @@ pub struct TaskRecord {
     pub ended_ms: Option<u64>,
     pub mode: String,
     pub notes: Vec<String>,
+    /// The first `FIRST_STEPS` and the newest others.
     pub steps: Vec<Step>,
+    /// Steps that ran between those two and are not kept.
+    #[serde(skip_serializing_if = "none_omitted")]
+    pub omitted: usize,
+}
+
+fn none_omitted(n: &usize) -> bool {
+    *n == 0
 }
 
 impl TaskRecord {
+    /// Every step it ran, kept or not.
+    pub fn ran(&self) -> usize {
+        self.steps.len() + self.omitted
+    }
+
+    /// Where in `steps` the omitted ones are missing, and what to say there.
+    pub fn gap(&self) -> Option<(usize, String)> {
+        let n = self.omitted;
+        let (s, were) = if n == 1 { ("", "is") } else { ("s", "are") };
+        (n > 0).then(|| (FIRST_STEPS.min(self.steps.len()), format!("{n} action{s} here {were} not kept in History")))
+    }
+
     pub fn finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "stopped")
     }
@@ -79,6 +104,13 @@ struct File {
     tasks: Vec<TaskRecord>,
 }
 
+/// `File` as it is written, without a copy of the tasks.
+#[derive(Serialize)]
+struct FileOut<'a> {
+    version: u32,
+    tasks: Vec<&'a TaskRecord>,
+}
+
 /// A page of the (filtered) history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page<'a> {
@@ -93,8 +125,9 @@ pub struct Page<'a> {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct History {
-    /// Newest first.
-    pub tasks: Vec<TaskRecord>,
+    /// Newest first. Shared, so that a copy to save is cheap: a task is
+    /// copied only when it changes while such a copy is being written.
+    pub tasks: Vec<Arc<TaskRecord>>,
 }
 
 pub fn run_key(session: &str, task: &str) -> String {
@@ -107,7 +140,7 @@ impl History {
     pub fn update(&mut self, t: &TaskUpdate, now_ms: u64) {
         let key = run_key(&t.session, &t.task_id);
         let done = matches!(t.state.as_str(), "done" | "stopped");
-        if let Some(r) = self.tasks.iter_mut().find(|r| r.run == key) {
+        if let Some(r) = self.tasks.iter_mut().find(|r| r.run == key).map(Arc::make_mut) {
             r.state = t.state.clone();
             r.title = t.title.clone();
             if let Some(n) = &t.notes {
@@ -121,7 +154,7 @@ impl History {
         } else {
             self.tasks.insert(
                 0,
-                TaskRecord {
+                Arc::new(TaskRecord {
                     id: format!("{now_ms}-{key}"),
                     run: key,
                     title: t.title.clone(),
@@ -131,7 +164,8 @@ impl History {
                     mode: t.mode.clone(),
                     notes: t.notes.clone().unwrap_or_default(),
                     steps: vec![],
-                },
+                    omitted: 0,
+                }),
             );
         }
         self.retain(&t.session);
@@ -159,6 +193,7 @@ impl History {
         let (mut by, mut changed) = (now_ms, false);
         for t in &mut self.tasks {
             if !t.finished() {
+                let t = Arc::make_mut(t);
                 t.state = "stopped".into();
                 t.ended_ms = Some(by.max(t.started_ms));
                 changed = true;
@@ -171,17 +206,24 @@ impl History {
     /// The active task of this session (never a stale one from history).
     fn active(&mut self, session: &str) -> Option<&mut TaskRecord> {
         let prefix = run_key(session, "");
-        self.tasks.iter_mut().find(|t| t.state == "active" && t.run.starts_with(&prefix))
+        self.tasks.iter_mut().find(|t| t.state == "active" && t.run.starts_with(&prefix)).map(Arc::make_mut)
     }
 
     /// A finished command, as a step of this session's active task; the same
-    /// command id again replaces its step. False when no task is active.
+    /// command id again replaces its step. A task that has `MAX_STEPS` gives
+    /// up the oldest one after its first `FIRST_STEPS` for it. False when no
+    /// task is active.
     pub fn record(&mut self, session: &str, step: Step) -> bool {
         let Some(t) = self.active(session) else { return false };
         match t.steps.iter().position(|s| s.cmd_id == step.cmd_id) {
             Some(i) => t.steps[i] = step,
-            None if t.steps.len() < MAX_STEPS => t.steps.push(step),
-            None => return false,
+            None => {
+                if t.steps.len() >= MAX_STEPS {
+                    t.steps.remove(FIRST_STEPS);
+                    t.omitted += 1;
+                }
+                t.steps.push(step);
+            }
         }
         true
     }
@@ -191,28 +233,24 @@ impl History {
     /// that command id.
     pub fn clock(&mut self, session: &str, cmd_id: &str, ms: f64) -> bool {
         let prefix = run_key(session, "");
-        let step = self
-            .tasks
-            .iter_mut()
-            .filter(|t| t.run.starts_with(&prefix))
-            .find_map(|t| t.steps.iter_mut().find(|s| s.cmd_id == cmd_id));
-        match step {
-            Some(s) => {
-                s.ms = Some(ms);
-                true
+        for t in self.tasks.iter_mut().filter(|t| t.run.starts_with(&prefix)) {
+            // (Newest first: the report is about a step that just ran.)
+            if let Some(i) = t.steps.iter().rposition(|s| s.cmd_id == cmd_id) {
+                Arc::make_mut(t).steps[i].ms = Some(ms);
+                return true;
             }
-            None => false,
         }
+        false
     }
 
     pub fn get(&self, id: &str) -> Option<&TaskRecord> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.tasks.iter().find(|t| t.id == id).map(Arc::as_ref)
     }
 
     /// Tasks whose title contains `query` (any case); all for a blank query.
     pub fn filter(&self, query: &str) -> Vec<&TaskRecord> {
         let q = query.trim().to_lowercase();
-        self.tasks.iter().filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q)).collect()
+        self.tasks.iter().filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q)).map(Arc::as_ref).collect()
     }
 
     /// Page `page` (zero-based, clamped) of the matching tasks.
@@ -243,6 +281,7 @@ impl History {
             }
         };
         for t in &mut self.tasks {
+            let t = Arc::make_mut(t);
             fix(&mut t.title);
             t.notes.iter_mut().for_each(&mut fix);
             for s in &mut t.steps {
@@ -259,17 +298,19 @@ impl History {
     /// file could not be read until now).
     pub fn merge(&mut self, older: History) {
         let finished = self.tasks.iter().filter(|t| t.finished()).count();
-        let new: Vec<TaskRecord> = older.tasks.into_iter().filter(|o| self.get(&o.id).is_none()).collect();
+        let new: Vec<Arc<TaskRecord>> = older.tasks.into_iter().filter(|o| self.get(&o.id).is_none()).collect();
         self.tasks.extend(new.into_iter().take(KEEP.saturating_sub(finished)));
     }
 
     /// The text of `history.json` (`userfile.rs` reads and writes the file).
     pub fn parse(text: &str) -> Result<History, String> {
-        crate::userfile::parse_json::<File>(text, VERSION.into(), "tasks").map(|f| History { tasks: f.tasks })
+        crate::userfile::parse_json::<File>(text, VERSION.into(), "tasks")
+            .map(|f| History { tasks: f.tasks.into_iter().map(Arc::new).collect() })
     }
 
     pub fn text(&self) -> Result<String, String> {
-        serde_json::to_string(&File { version: VERSION, tasks: self.tasks.clone() }).map_err(|e| e.to_string())
+        let tasks = self.tasks.iter().map(Arc::as_ref).collect();
+        serde_json::to_string(&FileOut { version: VERSION, tasks }).map_err(|e| e.to_string())
     }
 }
 
@@ -432,7 +473,7 @@ pub fn duration(ms: u64) -> String {
 /// The detail's summary line, how it ended (or stands) last: "Today 14:05 ·
 /// Dry-run · 3 actions · 12.0 s · Planned".
 pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
-    let n = t.steps.len();
+    let n = t.ran();
     format!(
         "{} · {} · {n} action{} · {} · {}",
         when(t.started_ms, now_ms, offset_s),
@@ -444,13 +485,15 @@ pub fn meta(t: &TaskRecord, now_ms: u64, offset_s: i64) -> String {
 }
 
 /// "Copy log": one line per action, the line and its time, as the Mac copies
-/// it ("click 712 116\t0.42 s"; an action without clocks shows 0.00 s).
+/// it ("click 712 116\t0.42 s"; an action without clocks shows 0.00 s). A
+/// line in brackets says where actions are missing.
 pub fn log(t: &TaskRecord) -> String {
-    t.steps
-        .iter()
-        .map(|s| format!("{}\t{:.2} s", s.line, s.ms.unwrap_or(0.0) / 1000.0))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines: Vec<String> =
+        t.steps.iter().map(|s| format!("{}\t{:.2} s", s.line, s.ms.unwrap_or(0.0) / 1000.0)).collect();
+    if let Some((at, words)) = t.gap() {
+        lines.insert(at, format!("[{words}]"));
+    }
+    lines.join("\n")
 }
 
 /// Now, in ms since 1970.
@@ -566,6 +609,37 @@ mod tests {
             h.record("s", step(&format!("c{i}"), "wait 10"));
         }
         assert_eq!(h.tasks[0].steps.len(), MAX_STEPS);
+    }
+
+    /// A long task keeps how it began and how it ended, and says how many
+    /// actions are missing in between.
+    #[test]
+    fn a_long_task_keeps_its_last_steps_and_says_what_is_missing() {
+        let mut h = History::default();
+        h.update(&up("s", "1", "active", "loop"), 0);
+        for i in 0..MAX_STEPS {
+            h.record("s", step(&format!("c{i}"), &format!("wait {i}")));
+        }
+        let full = h.clone();
+        assert_eq!((h.tasks[0].gap(), h.tasks[0].ran()), (None, MAX_STEPS));
+        assert!(!h.text().unwrap().contains("omitted"), "nothing new in the file of an ordinary task");
+        for i in MAX_STEPS..340 {
+            assert!(h.record("s", Step { ok: i != 339, ..step(&format!("c{i}"), &format!("wait {i}")) }));
+        }
+        let t = &h.tasks[0];
+        assert_eq!((t.steps.len(), t.omitted, t.ran()), (MAX_STEPS, 40, 340));
+        assert_eq!((t.steps[FIRST_STEPS - 1].line.as_str(), t.steps[FIRST_STEPS].line.as_str()), ("wait 99", "wait 140"));
+        assert!(!t.steps.last().unwrap().ok, "the failure that ended it");
+        assert!(meta(t, 0, 0).contains("340 actions"), "{}", meta(t, 0, 0));
+        let log = log(t);
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines[FIRST_STEPS], "[40 actions here are not kept in History]");
+        assert!(lines.last().unwrap().starts_with("wait 339\t") && lines.len() == MAX_STEPS + 1);
+        // The clocks of a step that is not kept find nothing.
+        assert!(h.clock("s", "c339", 5.0) && !h.clock("s", "c120", 5.0));
+        assert_eq!(History::parse(&h.text().unwrap()).as_ref(), Ok(&h));
+        // A copy taken before is not changed by what came after it.
+        assert_eq!(full.tasks[0].steps.last().unwrap().line, "wait 299");
     }
 
     #[test]

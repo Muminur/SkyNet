@@ -163,7 +163,9 @@
       REMOVEUSERDATA=1; so can msiexec /x ... REMOVEUSERDATA=1): on a real
       uninstall only, skynet.exe removes this user's SkyNet settings,
       history, logs and saved keys (forget.rs). Never by default, never on
-      an upgrade; a failure never blocks the uninstall.
+      an upgrade; a failure never blocks the uninstall. The exit code reaches
+      nobody, so what stays is written in a list that the setup's last page
+      names (%LOCALAPPDATA%\Temp\SkyNet-data-removal.txt).
     -->
     <CustomAction
         Id="RemoveUserData"

@@ -59,6 +59,29 @@ fn changing_notes_leaves_no_lock_file_behind() {
 }
 
 #[test]
+fn one_note_is_replaced_or_taken_out_in_its_place() {
+    let dir = temp();
+    let store = AppNotes::in_data_dir(&dir);
+    for n in ["a", "b", "c"] {
+        store.add("Mail", n).unwrap();
+    }
+    let lines = |v: &[&str]| ("Mail".to_string(), v.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+    assert_eq!(store.replace("mail.exe", "b", Some(" B ")).unwrap(), lines(&["a", "B", "c"]));
+    assert_eq!(store.replace("Mail", "B", Some("B")).unwrap(), lines(&["a", "B", "c"]));
+    // Refused, and nothing changes: gone, there twice, too long, an app without notes.
+    assert!(store.replace("Mail", "b", Some("x")).unwrap_err().contains("any more"));
+    assert!(store.replace("Mail", "a", Some("c")).unwrap_err().contains("already"));
+    assert!(store.replace("Mail", "a", Some(&"x".repeat(500))).is_err());
+    assert!(store.replace("Notes", "a", None).unwrap_err().contains("no notes"));
+    assert_eq!(store.all().unwrap(), [lines(&["a", "B", "c"])]);
+    assert_eq!(store.replace("Mail", "a", None).unwrap(), lines(&["B", "c"]));
+    store.replace("Mail", "B", None).unwrap();
+    assert_eq!(store.replace("Mail", "c", None).unwrap(), lines(&[]));
+    assert!(names(&dir).is_empty(), "the last note takes the file with it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_notes_file_that_cannot_be_read_still_leaves_no_lock_file() {
     let dir = temp();
     std::fs::write(dir.join(FILE_NAME), "{ not json").unwrap();

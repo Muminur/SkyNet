@@ -407,7 +407,7 @@ pub struct Flow {
     pub trial: Trial,
     /// Live is on (or comes back after a restart) as setup finishes: the
     /// Live model then stays as it is (`Settings::pick_planner`). The app
-    /// sets it before `finish`.
+    /// sets it before `next` and `finish`.
     pub live_active: bool,
 }
 
@@ -426,8 +426,9 @@ impl Flow {
             step: Step::Welcome,
             provider,
             key: String::new(),
-            // A first run offers voice on this PC; a run again keeps the choice.
-            voice: if first { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(KEPT_VOICE) },
+            // A first run offers voice on this PC; a run again, or one after
+            // setup was closed early, keeps the choice.
+            voice: if first && !s.stt_chosen { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(KEPT_VOICE) },
             at_login: s.launch_at_login,
             skipped_key: false,
             chatgpt: is_chatgpt(&s.provider),
@@ -569,8 +570,11 @@ impl Flow {
 
     /// Continue: check what this step needs and keep what it gives. The
     /// disclosure is accepted on its own step (in `s`, for the caller to
-    /// save); a pasted key goes to `keys` and is dropped from memory. On the
-    /// last step this does nothing: [`Flow::finish`] ends it.
+    /// save); a pasted key goes to `keys` and is dropped from memory. In a
+    /// first run the model and the voice go to `s` with their own step, so
+    /// closing setup early loses neither; run again, `s` stays as it is until
+    /// the end (`leave_note` says so). On the last step this does nothing:
+    /// [`Flow::finish`] ends it.
     pub fn next(&mut self, s: &mut Settings, keys: &dyn KeyStore) -> Result<(), String> {
         match self.step {
             Step::Share => s.disclosure = disclosure::VERSION,
@@ -586,6 +590,9 @@ impl Flow {
                     }
                 }
                 self.skipped_key = false;
+                if s.onboarding < VERSION {
+                    self.keep_model(s, keys);
+                }
             }
             // A cloud voice's key, pasted and not saved yet. None pasted: it
             // can still be added in Settings.
@@ -597,12 +604,28 @@ impl Flow {
                     keys.set(k.env, &key)?;
                 }
                 self.key.clear();
+                if s.onboarding < VERSION {
+                    self.keep_voice(s);
+                }
             }
             Step::Finish => return Ok(()),
             _ => {}
         }
         self.step = Step::ALL[self.step.index() + 1];
         Ok(())
+    }
+
+    fn keep_model(&self, s: &mut Settings, keys: &dyn KeyStore) {
+        // Live follows to the same company, unless the person chose it.
+        let planner = self.planner(s, keys);
+        s.pick_planner(&planner, self.live_active);
+    }
+
+    fn keep_voice(&self, s: &mut Settings) {
+        if let Some((_, stt)) = VOICES.get(self.voice) {
+            s.stt = stt.to_string();
+        }
+        s.stt_chosen = true;
     }
 
     /// "Skip, I'll add it in Settings": no key now, on to Voice.
@@ -635,12 +658,8 @@ impl Flow {
         run: &dyn RunKey,
         exe: &Path,
     ) -> Result<(), String> {
-        // Live follows to the same company, unless the person chose it.
-        let planner = self.planner(s, keys);
-        s.pick_planner(&planner, self.live_active);
-        if let Some((_, stt)) = VOICES.get(self.voice) {
-            s.stt = stt.to_string();
-        }
+        self.keep_model(s, keys);
+        self.keep_voice(s);
         s.launch_at_login = self.at_login;
         s.disclosure = s.disclosure.max(disclosure::VERSION);
         s.onboarding = VERSION;
@@ -809,6 +828,49 @@ mod tests {
         assert!(!f.leave_note(&s).contains("comes back") && f.leave_note(&s).contains("saved"));
         assert_eq!(Flow::new(&s).leave_note(&s), "Your settings stay as they were.", "run again, nothing done yet");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Setup closed early keeps what its steps gave, and still comes back.
+    #[test]
+    fn closing_setup_early_keeps_what_was_chosen() {
+        let (mut s, keys) = (Settings { disclosure: disclosure::VERSION, ..Settings::default() }, MemoryStore::default());
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.pick_provider(2);
+        f.key = "sk-ant-api03-abcdefghijklmnop".into();
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.provider, "anthropic:claude-haiku-5-5");
+        assert!(f.leave_note(&s).contains("what you chose so far"));
+        f.pick_voice(1); // Groq
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.stt, VOICES[1].1);
+        assert_eq!(f.leave(&s), Leave::Close);
+        assert!(needed(&s), "setup comes back");
+        for (i, (_, stt)) in VOICES.iter().enumerate() {
+            s.stt = stt.to_string();
+            let again = Flow::new(&s);
+            assert_eq!((again.chosen().label, again.voice), ("Anthropic", i), "with the same choices");
+        }
+        // Going back and choosing another counts, too.
+        f.step = Step::Model;
+        f.use_demo();
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.provider, DEMO);
+    }
+
+    /// "Your settings stay as they were" is true for setup run again.
+    #[test]
+    fn closing_setup_run_again_changes_nothing() {
+        let keys = MemoryStore::default();
+        let mut s = Settings { onboarding: VERSION, disclosure: disclosure::VERSION, ..Settings::default() };
+        s.provider = "openai:gpt-6-luna".into();
+        let before = s.clone();
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.use_demo();
+        f.next(&mut s, &keys).unwrap();
+        f.pick_voice(1);
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!((f.step, s == before), (Step::Finish, true));
+        assert_eq!(f.leave_note(&s), "Your settings stay as they were.");
     }
 
     #[test]

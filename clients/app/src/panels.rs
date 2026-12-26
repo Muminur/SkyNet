@@ -94,12 +94,10 @@ pub fn history_model(
         .find(|t| Some(t.id.as_str()) == selected)
         .or_else(|| p.tasks.iter().find(|t| t.finished()))
         .or_else(|| p.tasks.first());
-    let detail = shown.map(|t| Detail {
-        id: t.id.clone(),
-        title: t.title.clone(),
-        meta: history::meta(t, now_ms, offset_s),
-        notes: t.notes.join(" "),
-        steps: t
+    let detail = shown.map(|t| {
+        let gap = t.gap();
+        let first = gap.as_ref().map_or(usize::MAX, |(at, _)| *at);
+        let mut steps: Vec<_> = t
             .steps
             .iter()
             .enumerate()
@@ -110,9 +108,20 @@ pub fn history_model(
                     Some(e) if !s.ok => format!("{} · {e}", s.line),
                     _ => s.line.clone(),
                 };
-                ((i + 1).to_string(), words, line, s.ok)
+                let n = if i < first { i + 1 } else { i + 1 + t.omitted };
+                (n.to_string(), words, line, s.ok)
             })
-            .collect(),
+            .collect();
+        if let Some((at, words)) = gap {
+            steps.insert(at, ("…".into(), words, String::new(), true));
+        }
+        Detail {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            meta: history::meta(t, now_ms, offset_s),
+            notes: t.notes.join(" "),
+            steps,
+        }
     });
     let count = |n: usize| if n == 1 { "1 task".to_string() } else { format!("{n} tasks") };
     let page_label =
@@ -394,12 +403,6 @@ impl Panels {
     /// Runs `plan` (then lists) off the UI thread; with `apps`, also reads
     /// the running apps. The window updates when the brain answers.
     fn run_notes(&self, plan: Vec<Vec<String>>, apps: bool) {
-        self.run_notes_for(plan, apps, None);
-    }
-
-    /// `run_notes`; `rewrites`: the app whose notes the plan removes and adds
-    /// back, and what they are now, to put back if a step fails.
-    fn run_notes_for(&self, plan: Vec<Vec<String>>, apps: bool, rewrites: Option<NoteRow>) {
         if self.memory.get_working() {
             return;
         }
@@ -411,10 +414,8 @@ impl Panels {
         let (weak, state) = (self.memory.as_weak(), self.notes.clone());
         let changes = !plan.is_empty();
         std::thread::spawn(move || {
-            let answer = match &rewrites {
-                Some(r) => notes::run_or_restore(runner.as_ref(), &plan, &r.app, &r.lines),
-                None => notes::run_all(runner.as_ref(), &plan),
-            };
+            let answer = notes::run_all(runner.as_ref(), &plan);
+            let stored = notes::stored_after(runner.as_ref(), &answer);
             let choices = read_apps.map(|f| {
                 let own: Vec<&str> = own.iter().map(String::as_str).collect();
                 notes::choices(&f(), &own)
@@ -429,13 +430,17 @@ impl Panels {
                     w.set_choice(picked.and_then(|k| c.iter().position(|x| x.key == k)).map_or(-1, |i| i as i32));
                     st.choices = c;
                 }
-                if answer.ok {
-                    st.answer = answer.clone();
-                    if changes {
-                        w.set_note_text("".into());
+                if let Some(stored) = stored {
+                    // An edit is of a line by its place: over when the notes
+                    // are others now. What was typed stays in the field.
+                    if changes && (answer.ok || stored.apps != st.answer.apps) {
                         w.set_edit_app(-1);
                         w.set_edit_line(-1);
                     }
+                    st.answer = stored;
+                }
+                if answer.ok && changes {
+                    w.set_note_text("".into());
                 }
                 w.set_notes_status(answer.error.clone().unwrap_or_default().into());
                 fill_notes(&w, &st);
@@ -552,15 +557,15 @@ impl Panels {
                 let Some(p) = me() else { return };
                 let plan = p.note_row(app).and_then(|r| {
                     let line = usize::try_from(line).unwrap_or(usize::MAX);
-                    notes::edit_plan(&r.app, &r.lines, line, &text).map(|plan| (plan, r))
+                    notes::edit_plan(&r.app, &r.lines, line, &text)
                 });
                 match plan {
-                    Ok((plan, _)) if plan.is_empty() => {
+                    Ok(plan) if plan.is_empty() => {
                         p.memory.set_edit_app(-1);
                         p.memory.set_edit_line(-1);
                         p.memory.set_note_text("".into());
                     }
-                    Ok((plan, r)) => p.run_notes_for(plan, false, Some(r)),
+                    Ok(plan) => p.run_notes(plan, false),
                     Err(e) => p.memory.set_notes_status(e.into()),
                 }
             });
@@ -571,10 +576,10 @@ impl Panels {
                 let Some(p) = me() else { return };
                 let plan = p.note_row(app).and_then(|r| {
                     let line = usize::try_from(line).unwrap_or(usize::MAX);
-                    notes::drop_plan(&r.app, &r.lines, line).map(|plan| (plan, r))
+                    notes::drop_plan(&r.app, &r.lines, line)
                 });
                 match plan {
-                    Ok((plan, r)) => p.run_notes_for(plan, false, Some(r)),
+                    Ok(plan) => p.run_notes(plan, false),
                     Err(e) => p.memory.set_notes_status(e.into()),
                 }
             });
@@ -707,6 +712,21 @@ mod tests {
         let none = history_model(&h, "zzz", 0, Some(&running), T, 0);
         assert_eq!((none.rows.len(), none.detail, none.empty_text.as_str()), (0, None, "No tasks match your search"));
         assert_eq!(none.page_label, "0 tasks");
+    }
+
+    #[test]
+    fn a_long_task_shows_where_actions_are_missing() {
+        let mut h = History::default();
+        h.update(&up("1", "active", "loop"), T);
+        for i in 1..=history::MAX_STEPS + 40 {
+            h.record("s", Step { cmd_id: i.to_string(), line: format!("wait {i}"), ok: true, error: None, ms: None });
+        }
+        let steps = history_model(&h, "", 0, None, T, 0).detail.unwrap().steps;
+        let first = history::FIRST_STEPS;
+        assert_eq!(steps[first - 1].0, "100");
+        assert_eq!((steps[first].0.as_str(), steps[first].1.as_str()), ("…", "40 actions here are not kept in History"));
+        assert_eq!((steps[first + 1].0.as_str(), steps[first + 1].2.as_str()), ("141", "wait 141"));
+        assert_eq!(steps.last().unwrap().0, "340");
     }
 
     #[test]
