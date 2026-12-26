@@ -30,9 +30,9 @@ on Linux. On Windows it runs clippy and the tests of the Windows app, client
 and Rust brain, with the end-to-end tests on the runner's desktop, and the
 Python tests again. There a test that would skip fails: `SKYNET_REQUIRE_E2E=1`
 for the Rust tests, and `SKYNET_REQUIRE_TESTS=1` for a Python test whose reason
-is not listed in `tests/conftest.py`. Its macOS job runs the Swift lint and tests, then builds and
-checks the DMG; its Linux job runs `make check-linux`, `make lint-linux`
-(clippy, with the Wayland capture), `make test-linux` and
+is not listed in `tests/conftest.py`. The macOS job runs the Swift lint and
+tests, then builds and checks the DMG; the Linux job runs `make check-linux`,
+`make lint-linux` (clippy, with the Wayland capture), `make test-linux` and
 `make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
 `cargo fmt --check` runs only in `make ci` on your machine. It stops at the
 first problem:
