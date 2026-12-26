@@ -129,8 +129,8 @@ impl FrameRing {
     }
 
     /// Whether the bytes of any frame after `t` differ from the frame before
-    /// it: also a change too small for the client to count, so it cannot be
-    /// said that nothing at all happened.
+    /// it: also a change too small for the client to count (a caret). Enough
+    /// to end the wait after a line, though it is no screen change.
     pub fn differs_after(&self, t: f64, client_t: Option<f64>) -> bool {
         self.frames.iter().zip(self.frames.iter().skip(1)).any(|(a, b)| shows_after(b, t, client_t) && a.jpeg != b.jpeg)
     }

@@ -169,6 +169,35 @@ def test_a_stale_target_is_told_as_a_screen_change(monkeypatch):
     assert "The user interrupted" not in feedback
 
 
+def test_a_line_refused_as_stale_is_no_repeat(monkeypatch):
+    """A caret blinks at the target of a slow model's click: nothing ran, so
+    the same click again is not skipped as a third copy."""
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["click 10 10"]] * 4 + [['done "ok"']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            await send(ws, "input.text.append", text="press it")
+            for i, color in enumerate(("red", "green", "white")):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == "click 10 10", i
+                await ws.send(frame(18 + i, color))
+                await send(ws, "media.frame.meta", seq=18 + i, changed_rect=[])
+                await refuse(ws, c, "stale_target")
+            for line in ("click 10 10", 'done "ok"'):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == 5 and STALE_HINT in seen[3][1]
+    assert not any("exactly the same actions" in context for _, context in seen)
+
+
 def test_refusals_in_a_row_are_capped(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []

@@ -122,18 +122,29 @@ def test_a_heartbeat_with_other_bytes_is_no_screen_change(session):
     asyncio.run(go())
 
 
-def test_a_change_at_the_very_end_of_the_wait_is_not_missed(session):
+@pytest.mark.parametrize("rect, counted", [([], 0), ([0, 0, 8, 8], 1)])
+def test_other_bytes_end_the_wait_after_an_action(session, rect, counted):
+    """The caret in a field just clicked ends that wait, though the client
+    calls its frame a heartbeat. A real change is counted when it returns."""
     a, b = pictures(2)
 
     async def go():
         session.media(packet(1, a))
         await session.receive(meta(1, changed_rect=[0, 0, 32, 32]))
-        waiting = asyncio.create_task(session.ring.wait_change_after(session.ring.newest().t, 0.1))
-        await asyncio.sleep(0.05)
-        session.media(packet(2, b))
-        await asyncio.sleep(0.1)  # the wait is over; what the frame shows comes only now
-        await session.receive(meta(2, changed_rect=[0, 0, 8, 8]))
-        assert (await waiting).seq == 2
+        # The same bytes again are no reaction, however short the wait.
+        session.media(packet(2, a))
+        await session.receive(meta(2, changed_rect=[]))
+        t = session.ring.newest().t
+        assert await session.ring.wait_reaction_after(t, 0.01) is None
+        # An hour to react: only the frame can end the wait.
+        waiting = asyncio.create_task(session.ring.wait_reaction_after(t, 3600))
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        session.media(packet(3, b))
+        await session.receive(meta(3, changed_rect=rect))
+        async with asyncio.timeout(20):
+            assert (await waiting).seq == 3
+        assert session.ring.changes == 1 + counted
 
     asyncio.run(go())
 

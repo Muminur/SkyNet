@@ -272,6 +272,7 @@ class FrameSource(Protocol):
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
+    async def wait_reaction_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
 
 
 class CommandSink(Protocol):
@@ -925,6 +926,11 @@ class Brain:
         release that let go of a held mouse button (those run after a stop)."""
         return (self.killswitch.stopped or self.interrupted.is_set()) and not self._releasing
 
+    def _forget_action(self, cmd: Command) -> None:
+        """`_repeats` recorded a line that never ran: writing it again is no repeat."""
+        if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
+            self._turn_actions.pop()
+
     def _skip_stopped(self, cmd: Command, timing: ActionTiming, held: set[str] | None = None) -> None:
         """The run stopped while this line waited for the gate (the decider,
         or the user's answer): it is not sent. Not a failure or a denial, so
@@ -936,8 +942,7 @@ class Brain:
             # finalize counted a hold (or a release) that never reached the OS.
             self.gate.held.clear()
             self.gate.held.update(held)
-        if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
-            self._turn_actions.pop()  # _repeats recorded a line that never ran
+        self._forget_action(cmd)
         if cmd.verb in draw.ALL_DRAW_VERBS:
             self.draw_budget.release(cmd)
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
@@ -1314,6 +1319,8 @@ class Brain:
                 if res.error == STOPPED_BEFORE_SEND:
                     self._skip_stopped(cmd, timing, held)
                     return
+        if res.error == "stale_target":
+            self._forget_action(cmd)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
             self._note_focus_moved()
@@ -1655,7 +1662,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     verb = lost_verb(p)
-                    if verb not in (None, "note", "task"):
+                    if verb not in (None, "note", "task", "wait"):  # a rejected `wait` loses no action
                         self._turn_dropped = True
                     if verb is not None and verb not in HARMLESS_VERBS and not self.cfg.guide:  # Guide never acts
                         # The lines after it were written for a screen it was to
@@ -1665,6 +1672,8 @@ class Brain:
                 if self._turn_halted and not self._lets_go(p):
                     self.print(f"skipped after a rejected line: {p.raw}")
                     self._log("after_rejected", turn=turn, raw=p.raw)
+                    if p.verb not in ("say", "note", "task", "wait"):
+                        self._turn_dropped = True
                     if REST_NOT_RUN not in self.feedback:
                         self.feedback.append(REST_NOT_RUN)
                     continue
@@ -1934,27 +1943,17 @@ class Brain:
 
         A client's frame can reach the brain before the action's
         acknowledgement; when the client says when it posted the input and
-        when each frame was captured, that frame counts (ring.shows_after)."""
+        when each frame was captured, that frame counts (ring.shows_after).
+        Any frame with other bytes ends the wait, also a heartbeat."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            changed = await self.ring.wait_change_after(
+            changed = await self.ring.wait_reaction_after(
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
-                enters = cmd.verb == "press" and "return" in cmd.args.get("keys", [])
-                differs = getattr(self.ring, "differs_after", None)
-                if (enters or cmd.verb in ("click", "double", "el_press")) and (
-                    differs is not None and differs(self._last_dispatch_t, self._last_dispatch_client_t)
-                ):
-                    # A caret's blink, or a thin focus ring the client's
-                    # samples missed: it cannot be told which.
-                    self.feedback.append(
-                        f"No clear screen change after {cmd.as_written}: at most something very small changed. "
-                        "Check the new screenshot before you rely on it or repeat it."
-                    )
-                elif cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "

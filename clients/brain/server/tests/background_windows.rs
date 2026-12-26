@@ -675,9 +675,9 @@ fn a_heartbeat_is_no_screen_change() {
     let end = ask(&mut raw, "find the cheapest flight");
     assert_eq!(end["data"]["state"], "stopped");
     assert_eq!(requests(&m), 5, "a caret is no progress");
-    assert!(context(&m, 1).contains("No clear screen change after click 200 300: at most"), "{}", context(&m, 1));
-
-    // Nor can it be told from a thin focus ring: the `done` after it is checked, not refused.
+    // It did react, though: it is not said that nothing changed, and the
+    // `done` after it is checked, not refused.
+    assert!(!context(&m, 1).contains("screen change after"), "{}", context(&m, 1));
     let (m, _b, mut raw) = start(vec![chat("click 200 300\ndone \"in the field\"\n")], "background", "windows");
     raw.clicks_blink = true;
     assert_eq!(ask(&mut raw, "click into the notes field")["data"]["state"], "done", "{:?}", raw.seen);
@@ -758,6 +758,31 @@ fn saying_with_a_rejected_action_does_not_end_the_task() {
         assert_eq!(requests(&m), 2, "{reply}: the model was told of the rejection");
         assert!(context(&m, 1).contains("rejected 'click 5000 20'"), "{}", context(&m, 1));
     }
+}
+
+#[test]
+fn a_line_refused_as_stale_is_no_repeat() {
+    // A caret blinks at the target: no screen change, and no click ever ran.
+    let (m, _b, mut raw) = start(vec![chat("click 200 300\n")], "background", "windows");
+    (raw.clicks_blink, raw.refuse) = (true, vec![("click", "stale_target")]);
+    assert_eq!(ask(&mut raw, "press play")["data"]["state"], "stopped");
+    assert_eq!((requests(&m), raw.acted().len()), (5, 5), "each was tried, up to the cap");
+    let (_, said) = stop_message(&raw);
+    assert!(said.contains("the screen kept changing at its target, 5 tries in a row"), "{said}");
+    assert!((1..5).all(|i| !context(&m, i).contains("exactly the same actions")), "{}", context(&m, 2));
+}
+
+#[test]
+fn a_question_with_a_malformed_wait_is_still_a_question() {
+    let question = "say \"Which account?\"\nwait for the user\n";
+    let (m, _b, mut raw) = start(vec![chat(question)], "background", "windows");
+    assert_eq!(ask(&mut raw, "log in")["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 1);
+    // Not when an action after it did not run.
+    let reply = format!("{question}click 300 300\n");
+    let (m, _b, mut raw) = start(vec![chat(&reply), chat("done \"ok\"\n")], "background", "windows");
+    ask(&mut raw, "log in");
+    assert_eq!(requests(&m), 2);
 }
 
 #[test]

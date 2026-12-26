@@ -783,9 +783,9 @@ All offline; every URL is http://127.0.0.1.
   changed at its target, as in Python; five such refusals in a row end the
   task (Python has no such limit).
 - A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
-  bytes differ (a blinking caret), as in Python. Such bytes only keep a
-  click, Return or typing from being called a failure: after a click or
-  Return the model is told that at most something very small changed.
+  bytes differ (a blinking caret), as in Python. Such a frame only ends the
+  wait after a line (the caret in a field just clicked), and then a click,
+  Return or typing is not called a failure.
 - After a rejected line (`click #99`) the rest of the reply does not run, as
   in Python, except letting go of what is held and the moves of a drag under
   way. A rejected drawing, `say`, `note` or `inspect` stops nothing, nor does

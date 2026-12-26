@@ -415,6 +415,8 @@ pub struct Brain {
     /// stopped the rest of it.
     turn_dropped: bool,
     turn_halted: bool,
+    /// A line of this turn was refused as `stale_target`.
+    turn_stale: bool,
     showed: bool,
     inspected: bool,
     /// Run-log clocks of this turn (`ActionTiming`): the turn, the request
@@ -607,6 +609,7 @@ impl Brain {
             refused_turn: false,
             turn_dropped: false,
             turn_halted: false,
+            turn_stale: false,
             showed: false,
             inspected: false,
             s,
@@ -1131,6 +1134,12 @@ impl Brain {
             let e = error.unwrap_or_default();
             if e == "stale_target" {
                 self.feedback.push(STALE_HINT.into());
+                if mutating {
+                    // `repeats` recorded a line that never ran: writing it again is no repeat.
+                    self.turn_actions.pop();
+                    self.turn_shown.pop();
+                }
+                self.turn_stale = true;
                 self.stale_streak += 1;
                 if self.stale_streak >= MAX_STALE {
                     let why = self.stop_why(&cmd, &format!("the screen kept changing at its target, {MAX_STALE} tries in a row"));
@@ -2126,7 +2135,7 @@ impl Brain {
                 let chunk = guard.feed(&chunk.map_err(TurnError::Model)?);
                 if guard.diverged.is_some() {
                     self.feedback.push(
-                        "Your reply started over with different lines after some had already run. Look at the                          new screenshot and plan from there."
+                        "Your reply started over with different lines after some had already run. Look at the new screenshot and plan from there."
                             .into(),
                     );
                     self.turn_dropped = true;
@@ -2219,7 +2228,8 @@ impl Brain {
                 let raw = skynet_pycompat::text::repr(&r.raw);
                 self.feedback.push(format!("rejected {raw}: {}", r.reason));
                 if let Some(verb) = lost_verb(&r.raw) {
-                    self.turn_dropped |= verb != "note" && verb != "task";
+                    // A rejected `wait` loses no action: a question before it stays one.
+                    self.turn_dropped |= !matches!(verb.as_str(), "note" | "task" | "wait");
                     if !self.guide && !harmless(&verb) {
                         // The lines after it were written for a screen it was to change
                         // (`click #99`, then `type "x"`): they do not run (Guide never acts).
@@ -2230,6 +2240,7 @@ impl Brain {
                 Ok(())
             }
             Parsed::Command(cmd) if self.turn_halted && !self.lets_go(&cmd) => {
+                self.turn_dropped |= !matches!(cmd.verb.as_str(), "say" | "note" | "task" | "wait");
                 if !self.feedback.iter().any(|f| f == REST_NOT_RUN) {
                     self.feedback.push(REST_NOT_RUN.into());
                 }
@@ -2309,6 +2320,9 @@ impl Brain {
             (self.still_streak, self.wait_streak) = (0, 0);
             return false;
         }
+        if self.turn_stale && self.turn_actions.is_empty() {
+            return false; // nothing ran that could change it: `stale_streak` counts these
+        }
         let only_waits = self.turn_actions.is_empty() && self.turn_verbs.contains("wait");
         let (streak, limit) = if only_waits {
             (&mut self.wait_streak, WAIT_TURNS)
@@ -2352,6 +2366,9 @@ impl Brain {
     /// click or a Return changed nothing on screen, or, in Background on
     /// Windows, typing did (it posts characters to whatever control has
     /// focus, and a control that does not take them says nothing).
+    /// A frame with other bytes ends the wait even when the client calls it a
+    /// heartbeat (the caret in a field just clicked), and then it is not said
+    /// that nothing changed; it still counts as no screen change (`changes`).
     fn settle(&mut self) -> Result<bool, Cancelled> {
         let mut no_change = false;
         if !self.dry_run
@@ -2359,32 +2376,28 @@ impl Brain {
         {
             let client_t = self.last_dispatch_client_t;
             let timeout = Duration::from_secs_f64(self.s.cfg.app_response_timeout_s);
-            let changed = self
-                .s
-                .wait_until(self.cancel(), timeout, |st| st.ring.changed_after(t, client_t).map(|_| ()))?;
+            let changed = self.s.wait_until(self.cancel(), timeout, |st| {
+                (st.ring.changed_after(t, client_t).is_some() || st.ring.differs_after(t, client_t)).then_some(())
+            })?;
+            if changed.is_some() {
+                // Whether it counts is in its metadata, right behind the
+                // pixels: `goes_nowhere` reads the count next.
+                let word = Duration::from_secs_f64(crate::frames::META_WAIT_S);
+                self.s.wait_until(self.cancel(), word, |st| (!st.ring.pending()).then_some(()))?;
+            }
             let moved = self.s.lock().ring.changes > self.changes_at_mutation;
             if changed.is_none()
                 && !moved
                 && let Some(cmd) = &self.last_mutating
             {
-                let enters = cmd.verb == "press" && keys(cmd).iter().any(|k| k == "return");
-                let clicks = matches!(cmd.verb.as_str(), "click" | "double" | "el_press");
-                if (enters || clicks) && self.s.lock().ring.differs_after(t, client_t) {
-                    // A caret's blink, or a thin focus ring the client's samples
-                    // missed: it cannot be told which.
-                    self.feedback.push(format!(
-                        "No clear screen change after {}: at most something very small changed. Check the new \
-                         screenshot before you rely on it or repeat it.",
-                        cmd.as_written()
-                    ));
-                } else if enters {
+                if cmd.verb == "press" && keys(cmd).iter().any(|k| k == "return") {
                     no_change = true;
                     self.feedback.push(format!(
                         "No visible screen change after {}. In web browsers or background mode, Return may not \
                          submit the form: try clicking the Search or Submit button or focusing the field first.",
                         cmd.as_written()
                     ));
-                } else if clicks {
+                } else if matches!(cmd.verb.as_str(), "click" | "double" | "el_press") {
                     no_change = true;
                     self.feedback.push(format!(
                         "No visible screen change after {}. Verify the target position or try a different control.",
@@ -2392,17 +2405,12 @@ impl Brain {
                     ));
                 } else if cmd.verb == "type"
                     && self.background_on_windows()
-                    && {
-                        let st = self.s.lock();
-                        st.ring.seen_after(t, client_t) && !st.ring.differs_after(t, client_t)
-                    }
+                    && self.s.lock().ring.seen_after(t, client_t)
                 {
                     // Windows Background only: macOS Background is not judged
                     // this way. And only once a frame has arrived since the
                     // line: a stream that is slow or stalled says nothing
-                    // about the typing. Nor does a picture that differs too
-                    // little for the client to call it a change: one thin
-                    // letter may be all there is, and it is not typed twice.
+                    // about the typing.
                     no_change = true;
                     self.feedback.push(
                         "No visible screen change after typing. The text may have gone nowhere: check the new \
@@ -2591,7 +2599,7 @@ impl Brain {
             self.inspected = false;
             self.showed = false;
             self.refused_turn = false;
-            (self.turn_dropped, self.turn_halted) = (false, false);
+            (self.turn_dropped, self.turn_halted, self.turn_stale) = (false, false, false);
             self.turn_verbs.clear();
             self.turn_actions.clear();
             self.turn_shown.clear();
@@ -3600,8 +3608,13 @@ mod tests {
     /// A session of a client in `mode` bound to an app, its first frame in,
     /// and the channel everything the brain says to that client leaves on.
     fn client_in(mode: &str) -> (Arc<Session>, std::sync::mpsc::Receiver<crate::session::Out>) {
+        client_waiting(mode, 0.2)
+    }
+
+    /// `client_in`, its screen given `response_s` to react to a line.
+    fn client_waiting(mode: &str, response_s: f64) -> (Arc<Session>, std::sync::mpsc::Receiver<crate::session::Out>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let cfg = crate::Config { drive_allowed: true, app_response_timeout_s: 0.2, ..Default::default() };
+        let cfg = crate::Config { drive_allowed: true, app_response_timeout_s: response_s, ..Default::default() };
         let s = Session::new(cfg, Arc::new(crate::session::Hub::default()), tx);
         s.create(json!({"client": "t/0", "modes": ["dry-run", "guide", mode], "mode": mode, "target_app": "Shop",
                         "platform": "windows", "drive_consent": mode == "drive", "capture": "app"}))
@@ -3776,6 +3789,45 @@ mod tests {
         assert_eq!(told.len(), TALK_TURNS as usize + 1);
         assert!(told[1].contains("The screen changed unexpectedly"), "{}", told[1]);
         assert!(!told[1].contains("no valid command lines") && !told[1].contains("The user interrupted"), "{}", told[1]);
+    }
+
+    /// A click into a text field shows a caret and nothing else: the wait for
+    /// the screen ends with that frame, which still is no screen change.
+    #[test]
+    fn a_caret_ends_the_wait_after_a_click_but_is_no_screen_change() {
+        // An hour to react: only the frame can end the wait. If it does not, the stop does.
+        let (s, _rx) = client_waiting("background", 3600.0);
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut b = Brain::new(s.clone(), None, decider, cancel.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let mut click = |seq: u64, jpeg: &[u8], rect: &[i64]| {
+            let t = s.now();
+            let changes = {
+                let mut st = s.lock();
+                let newest = st.ring.seq;
+                st.ring.told(newest, None);
+                let changes = st.ring.changes;
+                st.ring.push(crate::frames::tests::frame(seq, t + 0.001, jpeg, true));
+                changes
+            };
+            (b.last_dispatch_t, b.last_mutating, b.changes_at_mutation) = (Some(t), Some(parsed("click 200 300")), changes);
+            // What changed is said a little after the pixels came.
+            let (client, rect) = (s.clone(), rect.to_vec());
+            let meta = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                client.lock().ring.told(seq, Some(&rect));
+            });
+            assert!(!b.settle().expect("the frame did not end the wait"));
+            meta.join().unwrap();
+            assert!(b.feedback.is_empty(), "{:?}", b.feedback);
+            s.lock().ring.changes - changes
+        };
+        assert_eq!(click(2, b"a window", &[0, 0, 900, 700]), 1, "counted before the wait returns");
+        assert_eq!(click(3, b"a caret", &[]), 0, "a heartbeat");
     }
 
     /// 1280 x 720 with an 8 x 8 mark at `at`.

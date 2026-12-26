@@ -542,6 +542,48 @@ def test_lines_after_a_rejected_line_do_not_run():
         assert f"rejected '{bad}'" in _context(provider, 1) and REST_SKIPPED in _context(provider, 1), bad
 
 
+def test_a_question_with_a_malformed_wait_is_still_a_question():
+    question = 'say "Which account?"\nwait for the user\n'
+    brain, provider, _, _ = make(question)
+    result = asyncio.run(brain.run("log in"))
+    assert result.status == "asked" and len(provider.calls) == 1
+    # Not when an action after it did not run.
+    brain, provider, _, _ = make([question + "click 10 10\n", 'done "ok"\n'])
+    result = asyncio.run(brain.run("log in"))
+    assert result.status == "done" and REST_SKIPPED in _context(provider, 1)
+
+
+def test_a_caret_after_a_click_ends_the_wait_and_is_no_screen_change():
+    brain, provider, backend, _ = _live(
+        ["click 200 300\n", 'done "in the field"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+    )
+    brain.cfg.app_response_timeout_s = 3600  # only the frame can end the wait
+    run = brain.executor.execute
+
+    async def execute(cmd, frame):
+        res = await run(cmd, frame)
+        if cmd.verb == "click":
+            brain.ring.told(brain.ring.newest())
+            f = brain.ring.push(Frame(b"\xff\xd8caret", 1280, 831, brain.clock.now() + 0.05, display=DISPLAY))
+            f.meta["changed_rect"] = []
+            brain.ring.told(f)
+        return res
+
+    brain.executor.execute = execute
+
+    async def go():
+        async with asyncio.timeout(20):
+            return await brain.run("click into the notes field")
+
+    before = brain.ring.changes
+    result = asyncio.run(go())
+    assert result.status == "done" and len(provider.calls) == 2 and _clicks(backend) == 1
+    assert brain.ring.changes == before
+    assert "screen change after" not in _context(provider, 1)
+
+
 def test_a_held_key_is_still_let_go_after_a_rejected_line():
     brain, provider, backend, _ = make(["hold shift\nclick 99999 1\nclick 5 5\nrelease shift\n", 'done "ok"\n'])
     asyncio.run(brain.run("t"))
