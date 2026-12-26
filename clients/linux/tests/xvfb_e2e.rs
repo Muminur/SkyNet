@@ -19,13 +19,43 @@ use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding, element_table, plan_capture};
 use skynet_client_core::protocol::Mode;
 use skynet_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use skynet_client_core::safety::{EVENT_TAG, UserEventKind};
+use skynet_client_core::safety::{EVENT_TAG, STOPPED_BY_USER, StopFlag, UserEventKind};
+use skynet_linux::atspi::NO_TREE;
 use skynet_linux::atspi_dbus::DbusSource;
 use skynet_linux::ax::AtspiAx;
 use skynet_linux::monitor::ChannelMonitor;
 use skynet_linux::proc::ProcProbe;
 use skynet_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass};
+use x11rb::wrapper::ConnectionExt as _;
+
+/// What the test types: one to four bytes a character.
+const ACCENTED: &str = "Ádá Łucja € 😀 end";
+
+/// A window of this test's own process that says it belongs to `pid`.
+fn window_claiming(conn: &impl Connection, screen: usize, pid: u32) -> u32 {
+    let s = &conn.setup().roots[screen];
+    let id = conn.generate_id().unwrap();
+    let look = CreateWindowAux::new().background_pixel(0x00ff00).override_redirect(1);
+    conn.create_window(0, id, s.root, 900, 600, 80, 60, 0, WindowClass::INPUT_OUTPUT, 0, &look)
+        .unwrap()
+        .check()
+        .unwrap();
+    let wm_pid = conn.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+    conn.change_property32(PropMode::REPLACE, id, wm_pid, AtomEnum::CARDINAL, &[pid])
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.map_window(id).unwrap().check().unwrap();
+    id
+}
+
+fn signal(pid: u32, what: &str) {
+    let sent = Command::new("kill").arg(what).arg(pid.to_string()).status().unwrap();
+    assert!(sent.success(), "kill {what} {pid}");
+}
 
 fn enabled() -> bool {
     if std::env::var("SKYNET_LINUX_E2E").as_deref() == Ok("1") {
@@ -99,6 +129,20 @@ fn xvfb_end_to_end() {
     );
     let frame = full.grab(1, &plan).unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8]);
+    assert_eq!(frame.grid.map(|g| g.len()), Some(256 * 160), "an unchanged screen can be told");
+
+    // 2b. A window that names the target's pid as its own is not the target's:
+    //     the X server knows who made it. One that tells the truth is listed.
+    assert!(x.tells_pids(), "Xvfb has XRes 1.2");
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let liar = window_claiming(&conn, screen, target.pid);
+    let honest = window_claiming(&conn, screen, std::process::id());
+    let listed = x.list();
+    let pid_of = |id: u32| listed.iter().find(|w| w.id == id).map(|w| w.pid);
+    assert_eq!(pid_of(honest), Some(Some(std::process::id())), "{listed:?}");
+    assert_eq!(pid_of(liar), None, "{listed:?}");
+    assert!(listed.iter().any(|w| w.pid == Some(target.pid)), "the target's own is there");
+    eprintln!("private: a window claiming the target's pid was not listed");
 
     // 3. Private mode: only the target's own pixels, even where the other
     //    window covers it; black everywhere else.
@@ -118,7 +162,7 @@ fn xvfb_end_to_end() {
     });
     eprintln!("private: target unpainted on the first listing: {seen_unpainted}");
     let plan = plan_capture(&scope, bounds, &private.windows()).unwrap();
-    assert_eq!(plan.windows, Some(1));
+    assert_eq!(plan.windows, Some(1), "not the window that claims to be the target's");
     let (canvas, owner) = private.grab_canvas(1, &plan).unwrap();
     assert_eq!(owner, Some(target));
     assert!(
@@ -135,6 +179,7 @@ fn xvfb_end_to_end() {
     let mut ax = AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe));
     let size = [canvas.width, canvas.height];
     let tree = ax.tree(target, plan.region, size).unwrap();
+    assert!(!ax.cut(), "all of the small window was read");
     let (table, _) = element_table(&tree, target, size);
     let titles: Vec<String> = table.iter().filter_map(|e| e.title.clone()).collect();
     assert!(
@@ -154,21 +199,37 @@ fn xvfb_end_to_end() {
     wait_for("the press", || status("SKYNET_FIXTURE_STATUS")["pressed"] == 1);
     assert_eq!(ax.act(target, &el("Name"), &AxAction::Focus), Ok("ax-focus"));
     assert_eq!(
-        ax.act(target, &el("Name"), &AxAction::Insert("Ada".into())),
+        ax.act(target, &el("Name"), &AxAction::Insert(ACCENTED.into())),
         Ok("ax-insert")
     );
-    wait_for("the text", || {
-        status("SKYNET_FIXTURE_STATUS")["name"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ada")
+    wait_for("all of the accented text", || {
+        status("SKYNET_FIXTURE_STATUS")["name"] == ACCENTED
     });
+    eprintln!("background: the field holds all of {ACCENTED:?}");
     assert_eq!(
         status("SKYNET_OTHER_STATUS")["pressed"],
         0,
         "the other app was not touched"
     );
     assert_eq!(x.pointer().unwrap(), pointer_before, "the pointer did not move");
+
+    // 5b. An app that hangs does not hold the client: the read gives up, and
+    //     works again once the app does. A stop ends it before it begins.
+    signal(target.pid, "-STOP");
+    let began = Instant::now();
+    let hung = ax.tree(target, plan.region, size);
+    let took = began.elapsed();
+    signal(target.pid, "-CONT"); // before any assert: a stopped app cannot be ended
+    assert_eq!(hung, Err(NO_TREE.into()));
+    assert!(took < Duration::from_secs(4), "the read of a hung app took {took:?}");
+    eprintln!("accessibility: gave up on a hung app after {took:?}");
+    wait_for("the app to answer again", || {
+        ax.tree(target, plan.region, size).is_ok_and(|t| !element_table(&t, target, size).0.is_empty())
+    });
+    let stop = StopFlag::default();
+    stop.raise();
+    ax.watch_stop(stop);
+    assert_eq!(ax.tree(target, plan.region, size), Err(STOPPED_BY_USER.into()));
 
     // 6. Esc twice monitor: XInput2 raw events arrive, and XTest (agent)
     //    input is tagged so it never counts as the user's.
