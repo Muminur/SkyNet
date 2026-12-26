@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
 
 API_VERSION = "2023-06-01"
 
@@ -76,12 +76,15 @@ class AnthropicProvider:
                 self.timing.input_tokens = usage.get("input_tokens")
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
+                if reason := (ev.get("delta") or {}).get("stop_reason"):
+                    self.timing.finish(reason)
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                err = ev.get("error", {})
+                raise ProviderError(f"Anthropic error: {err.get('type', 'unknown')}", status=status_of(err))
             elif kind == "message_stop":
                 self.timing.mark_done()
                 return
-        raise ProviderError("Anthropic stream ended before message_stop")
+        raise ProviderError("Anthropic stream ended before message_stop", ended=True)
 
 
 def create(model: str, config) -> AnthropicProvider:

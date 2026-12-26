@@ -10,7 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -104,8 +104,10 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}", status=status_of(err))
             for choice in ev.get("choices") or []:
+                if choice.get("finish_reason"):
+                    self.timing.finish(choice["finish_reason"])
                 text = (choice.get("delta") or {}).get("content")
                 if text:
                     self.timing.mark_token()
@@ -114,6 +116,7 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.mark_end()
         self.timing.mark_done()
 
 

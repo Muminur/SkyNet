@@ -12,7 +12,7 @@ import certifi
 from websockets.asyncio.client import connect
 
 from ..config import ws_proxy
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, status_of
 from .openai_responses import image_part
 
 
@@ -109,12 +109,17 @@ class OpenAIRealtime:
                     self.timing.mark_token()
                     yield event["delta"]
                 elif event["type"] == "error":
-                    raise ProviderError(f"Realtime error: {event['error'].get('code')}")
+                    raise ProviderError(
+                        f"Realtime error: {event['error'].get('code')}", status=status_of(event["error"])
+                    )
                 elif event["type"] == "response.done":
                     self.timing.mark_done()
                     status = event["response"]["status"]
-                    if status != "completed":
-                        raise ProviderError(f"Realtime response: {status}")
+                    details = event["response"].get("status_details") or {}
+                    if status == "incomplete":
+                        self.timing.finish(details.get("reason") or "max_output_tokens")
+                    elif status != "completed":
+                        raise ProviderError(f"Realtime response: {status}", status=status_of(details.get("error")))
                     return
 
 

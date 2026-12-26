@@ -300,6 +300,10 @@ impl Grounder {
         for d in self.provider.stream(&req).ok()? {
             text.push_str(&d.ok()?.text);
         }
+        if self.provider.cut().is_some() {
+            // `click 640 35` may be the start of `click 640 352`.
+            text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        }
         let (w, h) = (frame.width as i64, frame.height as i64);
         for line in text.lines() {
             let p = if grid {
@@ -486,6 +490,45 @@ mod tests {
     #[test]
     fn words_drop_plurals() {
         assert_eq!(words("Results, jevs and class's"), ["result", "jev", "and", "class", "s"]);
+    }
+
+    #[test]
+    fn a_grounder_never_uses_the_line_its_reply_broke_off_in() {
+        use crate::provider::{Cut, Stream};
+        struct Fixed(&'static str, Option<Cut>);
+        impl Provider for Fixed {
+            fn name(&self) -> &str {
+                "test:fixed"
+            }
+            fn stream(&mut self, _: &Request) -> Result<Stream<'_>, crate::http::CallError> {
+                Ok(Box::new(std::iter::once(Ok(self.0.to_string().into()))))
+            }
+            fn cut(&self) -> Option<Cut> {
+                self.1
+            }
+        }
+        let frame = Frame {
+            seq: 1,
+            jpeg: Arc::default(),
+            width: 1280,
+            height: 720,
+            t: 0.0,
+            changed: true,
+            display: 1,
+            client_ts: 0.0,
+            captured: None,
+            region: None,
+            changed_rect: None,
+            windows: None,
+        };
+        for (text, cut, want) in [
+            ("click 640 352", None, Some((640, 352))),
+            ("click 640 35", Some(Cut::Length), None),
+            ("click 640 352\nsay \"o", Some(Cut::Length), Some((640, 352))),
+        ] {
+            let mut g = Grounder { name: "t".into(), provider: Box::new(Fixed(text, cut)) };
+            assert_eq!(g.locate("Search", &frame), want, "{text}");
+        }
     }
 
     #[test]

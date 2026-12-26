@@ -7,11 +7,12 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Reply, error, serve, sse};
+use common::{Reply, error, serve, serve_full, sse};
 use serde_json::{Value, json};
 use skynet_brain::decider::{Decider, StructuredDecider, risk, step_done, structured_payload, target};
+use skynet_brain::http::CallError;
 use skynet_brain::provider::{
-    Anthropic, ChatCompletions, Gemini, Image, Message, OpenAIResponses, Provider, Request, Served, anthropic_payload,
+    Anthropic, ChatCompletions, Cut, Gemini, Image, Message, OpenAIResponses, Provider, Request, Served, anthropic_payload,
     chat_payload, default_thinking, gemini_payload, model_space, responses_inputs,
 };
 
@@ -45,6 +46,182 @@ fn run(p: &mut dyn Provider) -> Result<String, String> {
         out.push_str(&piece?.text);
     }
     Ok(out)
+}
+
+/// `run`, with the error as it is.
+fn call(p: &mut dyn Provider) -> Result<String, CallError> {
+    let mut out = String::new();
+    for piece in p.stream(&request())? {
+        out.push_str(&piece?.text);
+    }
+    Ok(out)
+}
+
+/// One of each adapter, against `base`.
+fn adapters(base: &str) -> Vec<(&'static str, Box<dyn Provider>)> {
+    let key = || Some(KEY.to_string());
+    vec![
+        ("chat", Box::new(ChatCompletions::new("ollama", "m", None, base, false, ""))),
+        ("vercel", Box::new(ChatCompletions::new("vercel", "m", key(), base, false, ""))),
+        ("responses", Box::new(OpenAIResponses::new("m", key(), base))),
+        ("anthropic", Box::new(Anthropic::new("m", key(), base))),
+        ("gemini", Box::new(Gemini::new("m", key(), base))),
+    ]
+}
+
+/// A reply of `text` that ends for `why` in each API's own words ("": it
+/// just stops, with no end marker).
+fn ending(api: &str, text: &str, why: &str) -> Reply {
+    let mut ev = match api {
+        "responses" => vec![json!({"type": "response.output_text.delta", "delta": text})],
+        "anthropic" => vec![json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}})],
+        "gemini" => vec![json!({"candidates": [{"content": {"parts": [{"text": text}]}}]})],
+        _ => vec![json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})],
+    };
+    if !why.is_empty() {
+        ev.extend(match api {
+            "responses" if why == "completed" => vec![json!({"type": "response.completed"})],
+            "responses" => vec![json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": why}}})],
+            "anthropic" => vec![json!({"type": "message_delta", "delta": {"stop_reason": why}}), json!({"type": "message_stop"})],
+            "gemini" => vec![json!({"candidates": [{"finishReason": why}]})],
+            _ => vec![json!({"choices": [{"delta": {}, "finish_reason": why}]})],
+        });
+    }
+    sse(&ev, false)
+}
+
+#[test]
+fn every_adapter_says_when_its_reply_was_cut_off() {
+    let words = |api: &str| match api {
+        "responses" => ("completed", "max_output_tokens", "content_filter"),
+        "anthropic" => ("end_turn", "max_tokens", "refusal"),
+        "gemini" => ("STOP", "MAX_TOKENS", "SAFETY"),
+        _ => ("stop", "length", "content_filter"),
+    };
+    for i in 0..5 {
+        let api = adapters("")[i].0;
+        let (whole, length, blocked) = words(api);
+        let half = "wait 1\nclick 640 35";
+        let m = serve(vec![
+            ending(api, half, length),
+            ending(api, half, whole),
+            ending(api, half, blocked),
+            ending(api, half, ""),
+            ending(api, half, whole),
+        ]);
+        let p = &mut *adapters(&m.base)[i].1;
+        for cut in [Some(Cut::Length), None, Some(Cut::Blocked)] {
+            assert_eq!(call(p).unwrap(), half, "{api}: what came is passed on");
+            assert_eq!(p.cut(), cut, "{api}");
+        }
+        // No end marker: these two always send one, and fail without it.
+        match call(p) {
+            Err(e) => assert!(["responses", "anthropic"].contains(&api) && e.ended && e.transient(), "{api}: {e:?}"),
+            Ok(text) => assert_eq!((text.as_str(), p.cut()), (half, Some(Cut::Closed)), "{api}"),
+        }
+        assert_eq!((call(p).unwrap().as_str(), p.cut()), (half, None), "{api}: the last reply's end is forgotten");
+    }
+}
+
+#[test]
+fn every_adapter_says_whether_a_failed_call_can_be_made_again() {
+    for i in 0..5 {
+        let api = adapters("")[i].0;
+        let body = r#"{"error": {"message": "no"}}"#;
+        let m = serve_full(vec![
+            (error(429, body), "Retry-After: 7\r\n", false),
+            (error(503, body), "", false),
+            (error(401, body), "Retry-After: 7\r\n", false),
+            (ending(api, "wait 1\n", ""), "", true),
+        ]);
+        let p = &mut *adapters(&m.base)[i].1;
+        let e = call(p).unwrap_err();
+        assert_eq!((e.status, e.retry_after.map(|t| t.as_secs()), e.transient()), (Some(429), Some(7), true), "{api}");
+        let e = call(p).unwrap_err();
+        assert_eq!((e.status, e.retry_after, e.transient()), (Some(503), None, true), "{api}");
+        let e = call(p).unwrap_err();
+        assert!(!e.transient() && e.text.starts_with("HTTP 401 from 127.0.0.1: no"), "{api}: {e:?}");
+        let e = call(p).unwrap_err();
+        assert!(e.transient() && e.status.is_none() && !e.ended, "{api}: {e:?}");
+        assert_eq!(m.requests.lock().unwrap().len(), 4, "{api}: the adapter itself tries once");
+    }
+}
+
+/// Gemini asks for a wait in the body: google.rpc.RetryInfo in `details`.
+#[test]
+fn gemini_says_how_long_to_wait_in_the_body() {
+    let body = |delay: &str| {
+        json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED", "details": [
+            {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}})
+    };
+    let m = serve_full(vec![
+        (error(429, &body("34.5s").to_string()), "", false),
+        (error(429, &json!([body("2s")]).to_string()), "Retry-After: 1\r\n", false),
+        (error(429, &body("soon").to_string()), "Retry-After: 7\r\n", false),
+        (sse(&[body("8s")], false), "", false),
+    ]);
+    let p = &mut *adapters(&m.base)[4].1;
+    for want in [34.5, 2.0, 7.0, 8.0] {
+        let e = call(p).unwrap_err();
+        assert_eq!((e.status, e.retry_after.map(|t| t.as_secs_f64())), (Some(429), Some(want)), "{e:?}");
+    }
+}
+
+/// An error event inside a stream that began well stands for a status too.
+#[test]
+fn an_error_event_says_whether_the_call_can_be_made_again() {
+    let cases = [
+        (0, json!({"error": {"code": 429, "message": "slow"}}), Some(429)),
+        (0, json!({"error": {"code": "502", "message": "bad gateway"}}), Some(502)),
+        (0, json!({"error": {"code": null, "type": "api_error", "message": "runner stopped"}}), Some(500)),
+        (0, json!({"error": {"code": 400, "type": "api_error", "message": "bad"}}), Some(400)),
+        (0, json!({"error": "just words"}), None),
+        (2, json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "x"}}}), Some(500)),
+        (2, json!({"type": "error", "code": "rate_limit_exceeded", "message": "x"}), Some(429)),
+        (3, json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}), Some(529)),
+        (4, json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "x"}}), Some(503)),
+        (4, json!({"error": {"status": "RESOURCE_EXHAUSTED", "message": "x"}}), Some(429)),
+        (4, json!({"error": {"status": "INVALID_ARGUMENT", "message": "x"}}), None),
+    ];
+    for (i, event, status) in cases {
+        let m = serve(vec![sse(std::slice::from_ref(&event), false)]);
+        let e = call(&mut *adapters(&m.base)[i].1).unwrap_err();
+        assert_eq!((e.status, e.transient()), (status, status.is_some_and(|s| s != 400)), "{event}");
+    }
+}
+
+#[test]
+fn a_tool_call_cut_in_its_arguments_is_no_command() {
+    let call_part = |i: u32, name: &str, args: &str| {
+        json!({"choices": [{"delta": {"tool_calls": [{"index": i, "function": {"name": name, "arguments": args}}]}}]})
+    };
+    let end = json!({"choices": [{"delta": {}, "finish_reason": "length"}]});
+    let m = serve(vec![sse(&[call_part(0, "wait", r#"{"ms": 5}"#), call_part(1, "click", r#"{"x": 640, "y": 35"#), end], true)]);
+    let p = &mut *adapters(&m.base)[1].1;
+    assert_eq!((call(p).unwrap().as_str(), p.cut()), ("\nwait 5\n", Some(Cut::Length)));
+}
+
+#[test]
+fn a_tool_call_never_ends_a_text_line_that_broke_off() {
+    let ev = [
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "wait", "arguments": "{\"ms\": 5}"}}]}}]}),
+        json!({"choices": [{"delta": {"content": "wait 1\nclick 640 35"}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+    ];
+    let m = serve(vec![sse(&ev, true)]);
+    assert_eq!(call(&mut *adapters(&m.base)[1].1).unwrap(), "wait 1\nclick 640 35");
+}
+
+#[test]
+fn a_responses_stream_that_closes_inside_an_event_broke_off() {
+    let part = |more: &str| Reply { body: format!("data: {{\"type\": \"response.output_te{more}"), ..sse(&[], false) };
+    let m = serve(vec![part(""), part("\n\n")]);
+    let p = &mut *adapters(&m.base)[2].1;
+    let e = call(p).unwrap_err();
+    assert!(e.ended && e.transient(), "{e:?}");
+    let e = call(p).unwrap_err();
+    assert!(!e.transient() && e.text.ends_with("sent a reply that is not valid JSON"), "{e:?}");
 }
 
 #[test]
