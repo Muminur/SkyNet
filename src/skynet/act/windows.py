@@ -32,9 +32,9 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
-WHEEL_DELTA = 120
-LINES_PER_NOTCH = 3  # Windows scrolls three lines for one wheel notch, unless the user changed it
-MAX_NOTCHES = 273  # the most whole notches a signed 16-bit wheel delta carries (32,760)
+WHEEL_DELTA = 120  # one wheel notch
+SCROLL_LINES_PER_NOTCH = 3  # Windows' default
+MAX_SCROLL_NOTCHES = 100  # one command's limit on each axis
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -108,13 +108,14 @@ def normalize_absolute(x: float, y: float, left: int, top: int, width: int, heig
     return axis(x, left, width), axis(y, top, height)
 
 
-def wheel_delta(lines: int) -> int:
-    """Wheel lines to a wheel delta of the same sign: the nearest whole notches,
-    at least one, at most MAX_NOTCHES. The Rust client's rule (clients/windows/src/keys.rs)."""
+def wheel_inputs(flags: int, lines: int) -> list[INPUT]:
+    """One wheel input per notch, as a real wheel sends them (positive: up or right).
+    The Rust client's rule (scroll_notches in clients/core/src/plan.rs)."""
     if not lines:
-        return 0
-    notches = min(max((abs(lines) + 1) // LINES_PER_NOTCH, 1), MAX_NOTCHES)
-    return (notches if lines > 0 else -notches) * WHEEL_DELTA
+        return []
+    notches = min(max((abs(lines) + 1) // SCROLL_LINES_PER_NOTCH, 1), MAX_SCROLL_NOTCHES)
+    delta = WHEEL_DELTA if lines > 0 else -WHEEL_DELTA
+    return [_mouse_input(flags, data=delta) for _ in range(notches)]
 
 
 # Canonical key names from act/keys.py -> Windows virtual-key codes.
@@ -252,10 +253,8 @@ class WindowsBackend:
                 # OSEvent scroll deltas are CGEvent line units: vertical negative
                 # = down (Windows wheel negative = down), horizontal positive =
                 # left (Windows HWHEEL positive = right).
-                if e.dy:
-                    inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=wheel_delta(e.dy)))
-                if e.dx:
-                    inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-wheel_delta(e.dx)))
+                inputs += wheel_inputs(MOUSEEVENTF_WHEEL, e.dy)
+                inputs += wheel_inputs(MOUSEEVENTF_HWHEEL, -e.dx)
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:
