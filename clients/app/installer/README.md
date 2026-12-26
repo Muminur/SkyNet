@@ -64,7 +64,9 @@ too, unless you tick the option or pass `InstallSpeechModel=1`.
 An upgrade that fails or is cancelled while SkyNet itself is installed puts
 the installed version back (see "Version and upgrades" below). Cancelled
 later, while the speech model is installed, it leaves out only the model: the
-new SkyNet stays.
+new SkyNet stays. The older setup's own entry in Apps & features probably
+stays beside the new one then, because cancelling also stops its removal
+(read from the WiX 5.0.2 source, not tested).
 
 **Errors in the log of an upgrade that worked.** Every upgrade writes these
 four lines to its log, although nothing is wrong:

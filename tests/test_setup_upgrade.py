@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 W = "{http://wixtoolset.org/schemas/v4/wxs}"
 WORKFLOW = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 INSTALL_WIX = (ROOT / "scripts" / "ci" / "install-wix.ps1").read_text(encoding="utf-8")
+# Without its help text and comments, which name the same commands.
+INSTALL_WIX = re.sub(r"(?s)<#.*?#>|^[ ]*#[^\n]*", "", INSTALL_WIX, flags=re.M)
 
 
 def package(path: str) -> ET.Element:
@@ -56,9 +58,17 @@ def test_cancelling_the_speech_model_keeps_the_new_skynet():
 def test_wix_is_installed_only_from_checked_packages():
     pins = re.findall(r"^    '([\w.]+)'\s+= '([0-9a-f]{64})'$", INSTALL_WIX, re.M)
     assert [name for name, _ in pins] == ["wix", "WixToolset.Bal.wixext", "WixToolset.Util.wixext"]
-    # Checked before anything is installed, and from nowhere else.
-    assert INSTALL_WIX.index("Get-FileHash") < INSTALL_WIX.index("dotnet tool install")
-    assert "<clear />" in INSTALL_WIX and "--configfile $config" in INSTALL_WIX
+    # Each package is checked before anything is installed, and from nowhere else.
+    steps = (
+        "foreach ($id in $packages.Keys) {\n",
+        "    $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()\n"
+        "    if ($hash -cne $packages[$id]) { throw ",
+        "\n    <clear />\n",
+        "    & dotnet tool install --global wix --version $WixVersion --configfile $config\n",
+        "        & wix extension add -g ",
+    )
+    places = [INSTALL_WIX.find(step) for step in steps]
+    assert -1 not in places and places == sorted(places), places
     assert "scripts\\ci\\install-wix.ps1" in WORKFLOW
     assert not re.search(r"dotnet tool install|wix extension add", WORKFLOW)
     version = re.compile(r"^\$WixVersion = '([\d.]+)'$", re.M)

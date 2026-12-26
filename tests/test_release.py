@@ -134,11 +134,36 @@ def test_the_version_and_the_notes_must_fit(repo, monkeypatch):
 
 def test_the_jobs_of_the_real_ci_are_found():
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    names = release.ci_jobs(text)
-    assert len(names) >= 5 and len(set(names)) == len(names)
-    assert {"Python (lint, types, tests)", "Rust on Windows (clippy, tests)"} <= set(names)
+    # A new job in ci.yml belongs here too: a release then waits for it.
+    assert release.ci_jobs(text) == [
+        "Python (lint, types, tests)",
+        "Rust on Windows (clippy, tests)",
+        "macOS (lint, tests, DMG)",
+        "Linux (checks, tests, AppImage)",
+        "Security (secrets, dependencies, workflows)",
+    ]
     assert release.ci_jobs(CI) == CI_JOBS
     assert release.ci_jobs("name: ci\njobs:\n  plain:\n    runs-on: x\n") == ["plain"]  # GitHub shows its id
+
+
+def test_a_ci_job_with_a_comment_is_required_too():
+    text = CI + "\n  fuzz: # nightly parser checks\n  # Said inside it.\n    name: Fuzz # slow\n    steps: []\n"
+    assert release.ci_jobs(text) == [*CI_JOBS, "Fuzz"]
+    assert release.ci_jobs(text + "\nenv: # after the jobs\n  A: b c\n") == [*CI_JOBS, "Fuzz"]
+
+
+@pytest.mark.parametrize(
+    "line", ["  'fuzz':", "  fuzz: {runs-on: x}", "  ? fuzz", "  fuzz: &anchor", " fuzz:", "  <<: *x"]
+)
+def test_a_ci_job_that_cannot_be_read_stops_the_release(line):
+    """Never skipped: the release would go on without that job."""
+    with pytest.raises(release.Refused, match="cannot read the job"):
+        release.ci_jobs(f"{CI}\n{line}\n    name: Fuzz\n")
+
+
+def test_ci_jobs_indented_another_way_stop_the_release():
+    with pytest.raises(release.Refused, match="cannot read the job"):
+        release.ci_jobs("name: ci\njobs:\n    fuzz:\n        name: Fuzz\n")
 
 
 @pytest.mark.parametrize(

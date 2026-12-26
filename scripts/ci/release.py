@@ -85,13 +85,22 @@ def check_tag(root: Path, ref: str, tag: str) -> None:
 
 
 def ci_jobs(text: str) -> list[str]:
-    """The names of a workflow's jobs, as GitHub names their checks. A name
-    this cannot read (a matrix) matches no check, so its job counts as not run."""
+    """The names of a workflow's jobs, as GitHub names their checks. A job line
+    this cannot read stops the release: a job left out would not be required. A
+    name it cannot read (a matrix) matches no check, so its job did not run."""
     _, _, jobs = text.partition("\njobs:\n")
-    names = []
-    for key, block in re.findall(r"^  ([\w-]+):[ ]*\n((?:(?:    .*)?\n)*)", jobs + "\n", re.M):
-        name = re.search(r"^    name:[ ]+(.+?)[ ]*$", block, re.M)
-        names.append(name.group(1).strip("\"'") if name else key)
+    names: list[str] = []
+    for line in jobs.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            break  # the next key of the workflow
+        if key := re.fullmatch(r"  ([\w-]+):[ ]*(?:#.*)?", line):
+            names.append(key.group(1))  # GitHub shows it when the job has no name
+        elif not names or not line.startswith("    "):
+            raise Refused(f"cannot read the job {line.strip()!r} in {CI}")
+        elif name := re.match(r"    name:[ ]+(.+?)(?:[ ]+#.*)?$", line):
+            names[-1] = name.group(1).strip("\"'")
     return names
 
 
