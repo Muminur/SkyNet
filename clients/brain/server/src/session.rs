@@ -841,7 +841,10 @@ impl Session {
                 {
                     return Err("unknown routine".into());
                 }
-                self.start(&t.text, t.replay != Some(true))?;
+                let user = t.replay != Some(true);
+                if !(user && t.routine_only != Some(true) && self.typed_to_live(&t.text)) {
+                    self.start(&t.text, user)?;
+                }
             }
             ClientEvent::ClientState(_) => {
                 let mut st = self.lock();
@@ -1039,6 +1042,26 @@ impl Session {
             return self.start_instant(text, intent, user, None);
         }
         self.start_task(text, None, user)
+    }
+
+    /// Live is on and stopped: what the user types wakes it, and its model does
+    /// it instead of the planner (never both). A saved routine is no matter of a
+    /// model. False: it is a task like any other.
+    fn typed_to_live(&self, text: &str) -> bool {
+        let live = {
+            let st = self.lock();
+            if text.trim().is_empty() || self.idle(&st).is_err() || crate::routines::find(&st.routines, text, false).is_some() {
+                return false;
+            }
+            st.live.clone()
+        };
+        let Some((live, stops)) = live.and_then(|l| l.wakes().map(|n| (l, n))) else { return false };
+        // The client waits for what becomes of its request: no task, and Live
+        // listens again. Before the words: Listening drops pending commands.
+        self.emit(ev::LABEL_UPDATED, json!({ "label": "Paused" }));
+        self.lock().status = "Paused".into();
+        self.label("Listening");
+        live.typed(text, stops)
     }
 
     /// The instant command `text` asks for, unless this mode on this client
@@ -1514,11 +1537,11 @@ impl Session {
         self.stop_all(notify, |live| live.stop_calls());
     }
 
-    /// The Live model's own `task stop`: the same for what runs (but the tool
-    /// calling), and its next call may run. The user has just asked for it
+    /// The Live model's own `task stop`: the same for what it called before
+    /// that, and its next call may run, also one of the same message. The user has just asked for it
     /// ("stop that and open the mail").
     pub fn stop_for_live(&self) {
-        self.stop_all(true, |live| live.cancel_tools());
+        self.stop_all(true, |live| live.stop_earlier());
     }
 
     fn stop_all(&self, notify: bool, stop_live: impl Fn(&crate::live::LiveAgent) -> Vec<std::thread::JoinHandle<()>>) {
@@ -2300,7 +2323,7 @@ mod tests {
             LiveEvent::TranscriptIn { text: "say hi".into(), last: true },
             LiveEvent::TranscriptOut("Sure".into()),
             LiveEvent::TurnComplete,
-            LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "hi"}) },
+            LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "hi"}), batch: 1, asked: crate::live_backends::Asked::Unknown },
         ];
         let backend = Arc::new(Eager { events: Mutex::new(events.into()), drained: AtomicBool::new(false), broken: AtomicBool::new(false) });
         s.lock().live_starting = Some(backend.clone());

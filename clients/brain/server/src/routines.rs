@@ -20,7 +20,7 @@ use crate::gate::{command_element, element_dialog, element_names};
 use crate::risky::{normalize, risky, strip_marks};
 
 pub const MAX_STEPS: usize = 40;
-const MUTATING: &[&str] = &[
+pub(crate) const MUTATING: &[&str] = &[
     "click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "el_press", "el_type", "el_focus",
 ];
 const FAST_INPUT_ROLES: &[&str] = &["AXTextField", "AXSearchField"];
