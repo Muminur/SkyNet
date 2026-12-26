@@ -206,6 +206,47 @@ fn whisper_local_gets_16_khz_wav_and_no_key() {
     assert_eq!(u32::from_le_bytes(rate_bytes.try_into().unwrap()), 16000);
 }
 
+fn gemini(text: &str, finish: &str) -> common::Reply {
+    common::Reply {
+        status: 200,
+        content_type: "application/json",
+        body: json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": finish}]}).to_string(),
+        chunk: 4096,
+    }
+}
+
+/// Gemini stops at its token limit, or at a filter, with what it had until
+/// then: a part of the request, which must not run as if it were all of it.
+#[test]
+fn a_transcript_gemini_cut_short_starts_nothing() {
+    for (finish, whole) in [("STOP", true), ("MAX_TOKENS", false), ("SAFETY", false), ("RECITATION", false)] {
+        let m = common::serve(vec![gemini("show me a dry run", finish)]);
+        let b = brain(&[
+            ("SKYNET_STT", "gemini:gemini-3.5-flash-lite".into()),
+            ("SKYNET_GEMINI_BASE_URL", m.base.clone()),
+            ("GEMINI_API_KEY", "test-key".into()),
+        ]);
+        let mut r = Raw::connect(&b);
+        r.frame();
+        r.talk(2.0, true);
+        r.send("input.audio.end", json!({}));
+        let first = r.until(|m| m["type"] == "task.updated" || m["type"] == "error").expect("an answer");
+        if whole {
+            assert_eq!(first["data"]["title"], "show me a dry run", "{finish}");
+        } else {
+            assert_eq!(first["type"], "error", "{finish}: {first}");
+            assert_eq!(first["data"]["code"], "audio");
+            assert_eq!(
+                first["data"]["message"],
+                "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
+            );
+        }
+        let sent = m.requests.lock().unwrap()[0].json();
+        let cap = sent["generationConfig"]["maxOutputTokens"].as_u64().unwrap();
+        assert!(cap >= 4096, "room for two minutes of speech: {cap}");
+    }
+}
+
 #[test]
 fn a_whisper_server_off_loopback_is_refused() {
     let b = brain(&[

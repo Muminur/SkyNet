@@ -5,6 +5,7 @@
 
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use skynet_brain::frames::Frame;
 use skynet_brain::image::{Rgb, decode, encode};
@@ -117,6 +118,11 @@ fn dexter(steps: Vec<Step>) -> (String, Arc<Mutex<Seen>>) {
 
 /// `echo_view`: set the view the client asked for (any frame size).
 fn dexter_with(steps: Vec<Step>, echo_view: bool) -> (String, Arc<Mutex<Seen>>) {
+    dexter_mute(steps, echo_view, "")
+}
+
+/// `mute`: the message it never answers (its model hangs there).
+fn dexter_mute(steps: Vec<Step>, echo_view: bool, mute: &'static str) -> (String, Arc<Mutex<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://127.0.0.1:{}/ws", listener.local_addr().unwrap().port());
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -133,6 +139,9 @@ fn dexter_with(steps: Vec<Step>, echo_view: bool) -> (String, Arc<Mutex<Seen>>) 
                 _ => continue,
             };
             s.lock().unwrap().kinds.push(kind.clone());
+            if kind == mute {
+                continue;
+            }
             let sid = raw.get("session_id").cloned().unwrap_or(Mp::Nil);
             let size = |raw: &Mp| match raw.get("frame") {
                 Some(Mp::Bin(j)) => decode(j).map(|i| (i.width, i.height)).ok(),
@@ -296,6 +305,83 @@ fn an_unreachable_server_is_an_error_not_a_crash() {
     assert!(r.detail.contains("cannot reach"), "{}", r.detail);
 }
 
+/// Run against `url`, stopped once `when` says so: the result, the lines, and
+/// how long after the stop it came.
+fn run_stopped(url: &str, when: impl Fn() -> bool + Send + 'static) -> (PointResult, Vec<String>, Duration) {
+    let p = DexterPointer::new(url).unwrap();
+    let f = frame(masked_jpeg(false), 1);
+    let newest = move || Some(f.clone());
+    let mut lines = vec![];
+    let mut dispatch = |line: &str| {
+        lines.push(line.to_string());
+        true
+    };
+    let stopped: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let s = stopped.clone();
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !when() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        *s.lock().unwrap() = Some(Instant::now());
+    });
+    let should_stop = || stopped.lock().unwrap().is_some();
+    let mut io = Io { newest: &newest, dispatch: &mut dispatch, should_stop: &should_stop };
+    let r = p.point("Click OK", &mut io, false);
+    let late = stopped.lock().unwrap().expect("it ended before the stop").elapsed();
+    (r, lines, late)
+}
+
+/// Esc twice while the server is silent, at each step of the setup: the run
+/// ends at once instead of after the step's own limit (240 s for a warm-up).
+#[test]
+fn a_stop_ends_every_wait_of_the_setup() {
+    for mute in ["config", "view", "warmup", "session_begin"] {
+        let (url, seen) = dexter_mute(vec![], false, mute);
+        let s = seen.clone();
+        let (r, lines, late) = run_stopped(&url, move || s.lock().unwrap().kinds.iter().any(|k| k == mute));
+        assert_eq!((r.status.as_str(), r.detail.as_str()), ("stopped", "interrupted"), "{mute}");
+        assert!(late < Duration::from_millis(400), "{mute}: {late:?} after the stop");
+        assert!(lines.is_empty(), "{mute}: {lines:?}");
+        assert_eq!(seen.lock().unwrap().kinds.last().map(String::as_str), Some(mute), "nothing is sent after the stop");
+    }
+}
+
+/// A server that takes the connection and never answers the WebSocket
+/// handshake.
+#[test]
+fn a_stop_ends_the_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let begun = Instant::now();
+    let (r, lines, late) = run_stopped(&url, move || begun.elapsed() > Duration::from_millis(300));
+    assert_eq!((r.status.as_str(), r.detail.as_str()), ("stopped", "interrupted"));
+    assert!(late < Duration::from_millis(400), "{late:?} after the stop");
+    assert!(lines.is_empty());
+}
+
+/// The stop comes while a line runs: the ones queued behind it do not.
+#[test]
+fn a_line_queued_before_a_stop_does_not_run_after_it() {
+    // A move, then two clicks: each step is a line.
+    let steps = vec![(rows(0.2, 0.2, [0; 4]), None), (rows(0.8, 0.8, [1, 0, 0, 0]), None), (rows(0.5, 0.5, [1, 0, 0, 0]), None)];
+    let (url, _seen) = dexter(steps);
+    let p = DexterPointer::new(&url).unwrap();
+    let f = frame(masked_jpeg(false), 1);
+    let newest = move || Some(f.clone());
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let mut lines = vec![];
+    let mut dispatch = |line: &str| {
+        lines.push(line.to_string());
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    };
+    let should_stop = || stopped.load(std::sync::atomic::Ordering::SeqCst);
+    let mut io = Io { newest: &newest, dispatch: &mut dispatch, should_stop: &should_stop };
+    let r = p.point("Click OK", &mut io, false);
+    assert_eq!((r.status.as_str(), lines.len()), ("stopped", 1), "{lines:?}");
+}
+
 #[test]
 fn gestures_and_lines_match_python() {
     use skynet_brain::point::{Gesture, Lane, Rect, classify, presses_twice, to_px};
@@ -336,7 +422,6 @@ fn gestures_and_lines_match_python() {
 fn a_point_line_runs_its_lines_through_the_gate_and_the_client() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     use skynet_client_core::fakes;
     use skynet_client_core::privacy::{CaptureScope, TargetBinding};
@@ -402,4 +487,74 @@ fn a_point_line_runs_its_lines_through_the_gate_and_the_client() {
     assert_eq!(c.results[0].observed.as_ref().unwrap()["via"], "pid-events");
     let kinds = seen.lock().unwrap().kinds.clone();
     assert_eq!(kinds[..5], ["config", "view", "warmup", "session_begin", "instruction"]);
+}
+
+/// The job of a stopped task holds the acting lock until its thread ends: a
+/// pointer that waited out its warm-up kept every other task from acting.
+#[test]
+fn a_stop_during_the_warmup_lets_go_of_the_acting_lock() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    use skynet_brain::acting::{AgentActing, acquire_at};
+    use skynet_client_core::fakes;
+    use skynet_client_core::privacy::{CaptureScope, TargetBinding};
+    use skynet_client_core::protocol::Mode;
+    use skynet_client_core::safety::ConfirmPolicy;
+    use skynet_client_core::transport::WsTransport;
+    use skynet_client_core::{Client, ClientConfig};
+
+    let (url, seen) = dexter_mute(vec![], true, "warmup");
+    let dir = std::env::temp_dir().join(format!("skynet-pointer-{}", skynet_brain::ids::hex128()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.txt");
+    std::fs::write(&script, "point \"Click the Search button\"\ndone \"clicked\"\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_skynet-brain"))
+        .args(["--port", "0", "--print-port", "--provider", "fake:scripted"])
+        .env("USERPROFILE", &dir)
+        .env("HOME", &dir)
+        .env("SKYNET_FAKE_SCRIPT_FILE", &script)
+        .env("SKYNET_POINTER", format!("dexter:{url}"))
+        .env_remove("SKYNET_FAKE_ANSWERS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
+    let app = TargetBinding { pid: 4242, start_time: 1 };
+    let (backends, _h) = fakes::backends(Some(app));
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = Mode::Background;
+    cfg.confirm = ConfirmPolicy::Approve;
+    cfg.scope = CaptureScope::Private { display: 1, binding: app, name: "FixtureApp".into() };
+    let t = WsTransport::connect(&format!("ws://127.0.0.1:{port}/v1/session"), Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, backends);
+    c.start(Duration::from_secs(5)).unwrap();
+    c.capture_once().unwrap();
+    c.send_text("send it").unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end && !seen.lock().unwrap().kinds.iter().any(|k| k == "warmup") {
+        c.pump(Duration::from_millis(50)).unwrap();
+    }
+    let lock = dir.join(".skynet").join("acting.lock");
+    let during = acquire_at(&lock).err();
+    c.cancel().unwrap();
+    let stopped = Instant::now();
+    let mut free = false;
+    while !free && stopped.elapsed() < Duration::from_secs(5) {
+        c.pump(Duration::from_millis(20)).unwrap();
+        free = acquire_at(&lock).is_ok();
+    }
+    let kinds = seen.lock().unwrap().kinds.clone();
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(during, Some(AgentActing::Held), "the task holds it while the pointer warms up");
+    assert!(free, "still held {:?} after the stop", stopped.elapsed());
+    assert_eq!(kinds, ["config", "view", "warmup"]);
+    assert!(c.results.iter().all(|r| r.observed.as_ref().is_none_or(|o| o["via"] == "noop")), "{:?}", c.results);
 }

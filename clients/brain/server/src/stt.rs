@@ -27,7 +27,11 @@ const KEYLESS_VENDORS: &[&str] = &["openai-compatible"];
 pub enum SttError {
     MissingKey { name: String, vendor_label: String },
     TooLong { vendor_label: String, seconds: f64, limit_s: f64 },
-    /// An on-device model cannot run; the message is for the user.
+    /// The service stopped before the end of the speech (why, in its word):
+    /// what it had until then is not the request, so it is not given out.
+    Incomplete(String),
+    /// An on-device model cannot run, or cannot take this speech whole; the
+    /// message is for the user.
     Local(String),
     Http(u16, String),
     Timeout,
@@ -45,6 +49,7 @@ impl std::fmt::Display for SttError {
                 "{vendor_label} speech-to-text takes at most {limit_s:.0} s at a time; this was {} s, so nothing was sent",
                 seconds.ceil()
             ),
+            SttError::Incomplete(why) => write!(f, "the transcript is incomplete ({why})"),
             SttError::Local(m) | SttError::Other(m) => f.write_str(m),
             SttError::Http(s, m) => write!(f, "STT HTTP {s}: {m}"),
             SttError::Timeout => f.write_str("timed out"),
@@ -64,6 +69,7 @@ pub fn failure_reason(e: &SttError) -> String {
         SttError::Http(s, _) => format!("HTTP {s}"),
         SttError::MissingKey { .. } => "no API key".into(),
         SttError::TooLong { .. } => "AudioTooLong".into(),
+        SttError::Incomplete(_) => "IncompleteTranscript".into(),
         SttError::Local(_) => "LocalSpeechError".into(),
         SttError::Other(_) => "RuntimeError".into(),
     }
@@ -213,6 +219,10 @@ pub struct GeminiTranscription {
     pub language: String,
 }
 
+/// Room for the longest push to talk (two minutes) in any script, and for a
+/// model that counts its thoughts too. One that reaches it was cut short.
+pub const GEMINI_MAX_TOKENS: u32 = 8192;
+
 const GEMINI_PROMPT: &str =
     "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech.";
 
@@ -249,7 +259,7 @@ impl GeminiTranscription {
                 {"inline_data": {"mime_type": "audio/wav", "data": http::base64(&pcm_to_wav(pcm, rate))}},
                 {"text": self.prompt()},
             ]}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": GEMINI_MAX_TOKENS},
         })
     }
 }
@@ -280,6 +290,11 @@ impl Stt for GeminiTranscription {
         let v: Value = serde_json::from_slice(&body).map_err(|_| SttError::Other("the reply was not valid JSON".into()))?;
         let mut out = String::new();
         for cand in v["candidates"].as_array().into_iter().flatten() {
+            // MAX_TOKENS, or a filter that stopped it: only a part of the words.
+            let finish = cand["finishReason"].as_str().unwrap_or("STOP");
+            if !matches!(finish, "" | "STOP" | "FINISH_REASON_UNSPECIFIED") {
+                return Err(SttError::Incomplete(finish.chars().take(40).collect()));
+            }
             for part in cand["content"]["parts"].as_array().into_iter().flatten() {
                 if let Some(t) = part.get("text").and_then(Value::as_str)
                     && !t.is_empty()
@@ -461,6 +476,9 @@ pub fn transcription_error(spec: &str, e: &SttError) -> String {
         "timed out" => "Speech service timed out. Try again.",
         "no server answered" => "Cannot reach the speech service.",
         "network error" => "Speech service connection failed.",
+        "IncompleteTranscript" => {
+            "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
+        }
         _ => "Transcription failed. Try typing.",
     }
     .into()

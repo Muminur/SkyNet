@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import math
 import os
 import shutil
 import sys
@@ -25,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 
 import httpx
 
@@ -321,6 +322,78 @@ def language(supported: tuple[str, ...]) -> str:
     return supported[0]
 
 
+NO_PAUSE = (
+    "That was more than 30 s of speech without a pause, more than Whisper takes at a time, so nothing was started. "
+    "Say it in shorter parts, or type it."
+)
+WHISPER_SECONDS = 30  # what Whisper hears at a time; onnx-asr drops the rest without a word
+SILENCE_DBFS = -55.0  # utterance.SILENCE_DBFS
+FRAME_MS = 30
+PAUSE_FRAMES = 8  # 240 ms: longer than the stop in a "t" or a "k"
+PAUSE_DB = 15.0  # a pause is at least this far below the speech
+
+
+def _frame_level(frame: Sequence[float]) -> float:
+    power = sum(x * x for x in frame) / len(frame)
+    return max(SILENCE_DBFS, 10 * math.log10(power)) if power > 0 else SILENCE_DBFS
+
+
+def _only_room(levels: list[float], quiet: float) -> bool:
+    """Whether these frames hold the room and no voice: below the speech
+    (`quiet`) and at one level, but for a click of two frames. A soft voice
+    is below it too, but rises and falls."""
+    ranked = sorted(levels)
+    loud = ranked[max(0, len(ranked) - 3)]
+    return loud <= quiet and loud - ranked[len(ranked) // 10] < 10.0
+
+
+def split_at_quiet(wave: Sequence[float], rate: int, longest: int) -> list[tuple[int, int]] | None:
+    """(start, end) of parts of at most `longest` samples, each cut in the
+    middle of a pause. A part without a voice is left out (Whisper makes up
+    words for it), and so is the quiet after the last word. None when speech
+    runs longer than `longest` without a pause: a cut would go through a word.
+    `split_at_quiet` in the Rust brain (speech.rs) is the same."""
+    if len(wave) <= longest:
+        return [(0, len(wave))]
+    step = max(1, rate * FRAME_MS // 1000)
+    levels = [_frame_level(wave[i : i + step]) for i in range(0, len(wave), step)]
+    # The loudest 0.3 s is speech, however little of it there is.
+    quiet = max(SILENCE_DBFS, sorted(levels)[max(0, len(levels) - 300 // FRAME_MS)] - PAUSE_DB)
+
+    def pause(low: int, high: int) -> tuple[int, int] | None:
+        """The quietest pause in these frames, to its real end."""
+        at = [(max(levels[i : i + PAUSE_FRAMES]), i) for i in range(low, high - PAUSE_FRAMES + 1)]
+        if not at or min(at)[0] > quiet:
+            return None
+        level, start = min(at)
+        end = start + PAUSE_FRAMES
+        same = min(quiet, level + 6.0)
+        while start > low and levels[start - 1] <= same:
+            start -= 1
+        while end < len(levels) and levels[end] <= same:
+            end += 1
+        return start, end
+
+    span, start = longest // step, 0
+    out: list[tuple[int, int]] = []
+    while len(wave) - start * step > longest:
+        end, middle = start + span, start + span // 2
+        # A late cut makes fewer parts; an early one is better than none.
+        found = pause(middle, end) or pause(start + 1000 // FRAME_MS, middle + PAUSE_FRAMES)
+        if found is None:
+            return None
+        if found[1] == len(levels):
+            out.append((start, end))  # nothing but quiet follows
+            start = len(levels)
+            break
+        cut = (found[0] + min(found[1], end)) // 2
+        out.append((start, cut))
+        start = cut
+    if start < len(levels):
+        out.append((start, len(levels)))
+    return [(a * step, min(b * step, len(wave))) for a, b in out if not _only_room(levels[a:b], quiet)]
+
+
 class Model:
     def __init__(self, spec: str):
         import numpy as np
@@ -347,7 +420,14 @@ class Model:
             return ""
         # The loaded model is shared. Override its default only for this utterance.
         options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
-        return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
+        parts = [wave]
+        if MODELS[self.spec].kind == "whisper" and len(wave) > WHISPER_SECONDS * RATE:
+            cuts = split_at_quiet(wave.tolist(), RATE, WHISPER_SECONDS * RATE)
+            if cuts is None:
+                raise LocalSpeechError(NO_PAUSE)
+            parts = [wave[a:b] for a, b in cuts]
+        texts = [str(self.asr.recognize(p, sample_rate=RATE, **options)).strip() for p in parts]
+        return " ".join(t for t in texts if t)
 
 
 _model: Model | None = None

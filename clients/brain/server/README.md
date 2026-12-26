@@ -232,8 +232,16 @@ Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
 model and WAV of your choice. Parity with onnx-asr is not checked (it is
 not installed here).
 
-A model is loaded on demand: by the first transcription that needs it, when
-the selected speech to text is that model, and never before. The brain's
+Whisper hears 30 s at a time, so a longer push to talk is cut into parts, each
+cut in the middle of a pause (`split_at_quiet`), and the texts are joined.
+Speech that runs longer than 30 s without a pause, or that fills the decoder's
+token limit, is refused with a message: a part of a request never runs as the
+whole. Gemini transcription does the same when it stops early (any finish
+reason but `STOP`). Parakeet and Canary get the recording in one piece.
+
+A model is loaded on demand: from the first audio of the first push to talk,
+on a thread of its own, so it loads while the person talks, and only when the
+selected speech to text is that model. The brain's
 startup, `speech-model status`, `doctor` and the app's Settings only look at
 the files (at startup the brain prints a note when the selected model cannot
 run: not downloaded, or no runtime); an online speech service never loads
@@ -246,6 +254,11 @@ longer, as above), and a brain set to an online service, or never used by
 voice, holds no model in memory. How much memory a loaded model takes was
 not measured. `tests/speech_on_demand.rs` checks the
 on-demand rule.
+
+An early transcription (`stt_early`) of someone who goes on talking is
+cancelled: it ends between two tokens and frees the model for the whole
+recording. The encoder's single run, before the first token, cannot be
+interrupted.
 
 ### MCP and the command line
 
@@ -650,10 +663,11 @@ All offline; every URL is http://127.0.0.1.
 - `tests/secure_field.rs` and `tests/client_pair.rs`: keys into a password
   field, over the wire with a scripted client and with the real Rust client
   (see Password fields above).
-- `tests/speech_on_demand.rs`: the on-device speech model is loaded by the
-  first transcription that needs it, once, never at startup, for status or
-  doctor, or for an online service (a counting stand-in replaces the ONNX
-  runtime, so it needs no model files).
+- `tests/speech_on_demand.rs`: the on-device speech model is loaded from the
+  first audio of a push to talk, once, never at startup, for status or
+  doctor, or for an online service; long speech reaches Whisper in parts, no
+  word lost; a superseded early transcription ends (stand-ins replace the
+  ONNX runtime, so it needs no model files).
 - `tests/demo_never_acts.rs` and `tests/demo_keys.rs`: the Demo model shows a
   plan and never acts outside Dry-run (instant commands, picked tasks, MCP
   calls, the planner's lines, the offline Live try-out's script), the refusal
@@ -668,8 +682,9 @@ All offline; every URL is http://127.0.0.1.
 - `tests/pointer.rs` (`test_pointer.py`): a fake dexter-server on ws://:
   the masked capture and view, steps to lines, dry-run stopping after the
   first press, a denied line, the press limit, the guard box, an
-  unreachable server; gestures and lines against Python; and a `point` line
-  from the planner through the gate and the client end to end.
+  unreachable server; gestures and lines against Python; a `point` line
+  from the planner through the gate and the client end to end; and a stop
+  during each step of the setup, which also lets go of the acting lock.
 - `tests/draw_parity.rs` (against `python.json`, `draw`): Guide's verbs,
   which draw lines a client with or without `draw` gets and the draw
   budget's answers, `draw.event` feedback, and `copy`'s crop sizes.
@@ -719,7 +734,8 @@ All offline; every URL is http://127.0.0.1.
   bound to its target app (Private mode) gets a pointer. Python runs the
   pointer's lines on their own task while frames keep streaming; here a
   line runs between two frames (the stream pauses while the gate and the
-  client handle it), and no acknowledgement timeout applies.
+  client handle it), and no acknowledgement timeout applies. A stop ends the
+  connect and every wait of the setup at once.
 - `inspect` zooms (`image.rs`): the region is cut from the frame the line
   was planned on, enlarged up to 4x (longest side 640 px, bicubic as
   Pillow's resize) and sent with the next turn as JPEG at quality 80, from

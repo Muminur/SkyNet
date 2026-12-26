@@ -311,6 +311,50 @@ def test_gemini_stt_mocked(monkeypatch):
     assert seen["mime"] == "audio/wav"
 
 
+def _gemini_reply(monkeypatch, candidate):
+    """What transcribing through a mocked Gemini gives, and the request it got."""
+    from unittest.mock import patch
+
+    import httpx
+
+    from skynet.audio import stt as stt_mod
+    from skynet.config import Config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(req.content))
+        return httpx.Response(200, json={"candidates": [candidate]})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
+            return asyncio.run(rec.transcribe(tone(0.1), RATE)), seen
+    finally:
+        asyncio.run(mock_client.aclose())
+
+
+def test_a_whole_gemini_transcript_has_room_for_two_minutes_of_speech(monkeypatch):
+    text, sent = _gemini_reply(monkeypatch, {"content": {"parts": [{"text": "open it"}]}, "finishReason": "STOP"})
+    assert text == "open it"
+    assert sent["generationConfig"]["maxOutputTokens"] >= 4096
+
+
+@pytest.mark.parametrize("finish", ["MAX_TOKENS", "SAFETY", "RECITATION"])
+def test_a_transcript_gemini_cut_short_is_an_error(monkeypatch, finish):
+    from skynet.audio.stt import IncompleteTranscript
+    from skynet.server.session import _transcription_error
+
+    with pytest.raises(IncompleteTranscript) as e:
+        _gemini_reply(monkeypatch, {"content": {"parts": [{"text": "delete the"}]}, "finishReason": finish})
+    assert "delete" not in str(e.value)
+    assert _transcription_error("gemini:x", e.value) == (
+        "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
+    )
+
+
 def _stt_capture(monkeypatch, spec, env=None):
     """Transcribe through a mocked endpoint and return (text, headers seen)."""
     from unittest.mock import patch

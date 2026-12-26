@@ -26,6 +26,7 @@
 //! pauses while the gate and the client handle it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, is_loopback, parse_url, split_spec};
@@ -686,6 +687,8 @@ pub const JPEG_QUALITY: u8 = 50;
 pub const LIT: u8 = 24;
 pub const WARMUP_TIMEOUT_S: f64 = 240.0;
 pub const OPEN_TIMEOUT_S: f64 = 10.0;
+/// How often the connect looks for a stop.
+const STOP_POLL: Duration = Duration::from_millis(20);
 const CURSOR: [(i64, i64); 7] = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)];
 const PRESSES: &[&str] = &["click", "double", "drag", "scroll"];
 
@@ -960,9 +963,36 @@ impl DexterPointer {
         WsClient::connect(&self.url, &headers)
     }
 
-    fn expect(ws: &mut WsClient, kinds: &[&str], timeout: f64) -> Result<Msg, String> {
+    /// `open` that a stop ends at once. A name lookup and a TCP connect
+    /// cannot be interrupted, so they run on a thread; a socket that comes
+    /// after the stop is dropped there and nothing was sent on it.
+    fn open_until(&self, stop: &dyn Fn() -> bool) -> Result<WsClient, String> {
+        let (url, key, job) = (self.url.clone(), self.key.clone(), crate::cancel::current());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("skynet-pointer-connect".into())
+            .spawn(move || {
+                let headers: Vec<(&str, String)> = key.iter().map(|k| ("Authorization", format!("Bearer {k}"))).collect();
+                let _ = tx.send(WsClient::connect_until(&url, &headers, job));
+            })
+            .map_err(|e| e.to_string())?;
+        loop {
+            match rx.recv_timeout(STOP_POLL) {
+                Ok(ws) => return ws,
+                Err(RecvTimeoutError::Timeout) if !stop() => {}
+                Err(_) => return Err(crate::cancel::STOPPED.into()),
+            }
+        }
+    }
+
+    /// The next message of one of `kinds`. `stop` is asked between two reads,
+    /// and a read waits 20 ms at most (`wsclient.rs`).
+    fn expect(ws: &mut WsClient, kinds: &[&str], timeout: f64, stop: &dyn Fn() -> bool) -> Result<Msg, String> {
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         loop {
+            if stop() {
+                return Err(crate::cancel::STOPPED.into());
+            }
             if Instant::now() >= deadline {
                 return Err(format!("no {} from dexter-server in {timeout:.0} s", kinds.join("/")));
             }
@@ -988,7 +1018,7 @@ impl DexterPointer {
         let t0 = Instant::now();
         let mut ws = self.open().map_err(|e| format!("cannot reach {} ({e})", self.url))?;
         ws.send_binary(wire::config(&self.package_version)).map_err(|e| socket_err(&e))?;
-        let got = Self::expect(&mut ws, &["server_config"], 3.0);
+        let got = Self::expect(&mut ws, &["server_config"], 3.0, &|| false);
         ws.close();
         let Msg::ServerConfig(cfg) = got.map_err(|e| format!("{} answered but not as a dexter-server ({e})", self.url))? else {
             unreachable!()
@@ -1014,15 +1044,20 @@ impl DexterPointer {
             Ok(i) => i,
             Err(e) => return PointResult::new("error", &format!("frame guard: {e}")),
         };
-        let mut ws = match self.open() {
+        let interrupted = || PointResult::new("stopped", "interrupted");
+        let mut ws = match self.open_until(io.should_stop) {
             Ok(ws) => ws,
+            Err(_) if (io.should_stop)() => return interrupted(),
             Err(_) => {
                 return PointResult::new("error", &format!("cannot reach dexter-server at {}: ConnectionError", self.url));
             }
         };
         let r = self.session(&mut ws, instruction, io, &frame, img, t_start, stop_after_press);
         ws.close();
-        r.unwrap_or_else(|e| PointResult::new("error", &e.chars().take(300).collect::<String>()))
+        r.unwrap_or_else(|e| {
+            // A stop also ends a write that waits for the server, with the socket's words.
+            if (io.should_stop)() { interrupted() } else { PointResult::new("error", &e.chars().take(300).collect::<String>()) }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1037,8 +1072,9 @@ impl DexterPointer {
         stop_after_press: bool,
     ) -> Result<PointResult, String> {
         let send = |ws: &mut WsClient, b: Vec<u8>| ws.send_binary(b).map_err(|e| socket_err(&e));
+        let stop = io.should_stop;
         send(ws, wire::config(&self.package_version))?;
-        let Msg::ServerConfig(cfg) = Self::expect(ws, &["server_config"], OPEN_TIMEOUT_S)? else { unreachable!() };
+        let Msg::ServerConfig(cfg) = Self::expect(ws, &["server_config"], OPEN_TIMEOUT_S, stop)? else { unreachable!() };
         if !cfg.image_on_every_capture || cfg.combine != "play_steps" {
             return Err("this dexter-server does not serve a step model".into());
         }
@@ -1046,10 +1082,10 @@ impl DexterPointer {
         let display = Rect { x: 0, y: 0, w: fw, h: fh };
         let wanted = lit_bbox(&img).map_or(display, |(x0, y0, x1, y1)| Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
         send(ws, wire::view(display, wanted))?;
-        let mut got = Self::expect(ws, &["view_set", "view_refused"], OPEN_TIMEOUT_S)?;
+        let mut got = Self::expect(ws, &["view_set", "view_refused"], OPEN_TIMEOUT_S, stop)?;
         if matches!(got, Msg::ViewRefused(_)) && wanted != display {
             send(ws, wire::view(display, display))?;
-            got = Self::expect(ws, &["view_set", "view_refused"], OPEN_TIMEOUT_S)?;
+            got = Self::expect(ws, &["view_set", "view_refused"], OPEN_TIMEOUT_S, stop)?;
         }
         let capture = match got {
             Msg::ViewSet(c) => c,
@@ -1064,17 +1100,17 @@ impl DexterPointer {
         }
         let mut lane = Lane::new(capture, Some((capture.x + capture.w / 2, capture.y + capture.h / 2)));
         send(ws, wire::warmup(&self.encode(&img, capture, lane.cursor)))?;
-        Self::expect(ws, &["warmup_done"], WARMUP_TIMEOUT_S)?;
+        Self::expect(ws, &["warmup_done"], WARMUP_TIMEOUT_S, stop)?;
         let sid = format!("ff_{}", &crate::ids::hex128()[..20]);
         send(ws, wire::session("session_begin", &sid)?)?;
-        Self::expect(ws, &["session_ready"], OPEN_TIMEOUT_S)?;
+        Self::expect(ws, &["session_ready"], OPEN_TIMEOUT_S, stop)?;
         let mut result = PointResult::new("timeout", "");
         result.capture = Some(capture);
         result.setup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
         let played = self.play(ws, &sid, &cfg, instruction, io, frame, img, &mut lane, &mut result, stop_after_press);
         result.lines = lane.sent.clone();
         if send(ws, wire::session("session_end", &sid)?).is_ok() {
-            let _ = Self::expect(ws, &["session_ended"], 2.0);
+            let _ = Self::expect(ws, &["session_ended"], 2.0, stop);
         }
         played?;
         Ok(result)
@@ -1120,8 +1156,8 @@ impl DexterPointer {
         let mut last_frame_id = -1i64;
         ws.send_binary(wire::instruction(sid, instruction, 0)?).map_err(|e| socket_err(&e))?;
         loop {
-            // Server messages that arrived.
-            loop {
+            // Server messages that arrived (a server that never pauses holds up no stop).
+            while !(io.should_stop)() {
                 match ws.recv() {
                     Recv::Binary(b) => {
                         let m = wire::decode(&b)?;
@@ -1172,6 +1208,11 @@ impl DexterPointer {
             }
             // The decided lines, in order, each through the gate and the client.
             while let Some(line) = queue.pop_front() {
+                if (io.should_stop)() {
+                    result.status = "stopped".into();
+                    result.detail = "interrupted".into();
+                    return Ok(());
+                }
                 if let Some(newest) = (io.newest)().filter(|n| n.seq != seq)
                     && let Err(e) = self.source(&newest)
                 {

@@ -37,6 +37,8 @@ struct Counting {
     load_ms: AtomicU64,
     installed: AtomicBool,
     panics: AtomicBool,
+    /// Its files are damaged: a load removes them, as the real one does.
+    damaged: AtomicBool,
     fails: Mutex<Option<String>>,
     /// The name of the thread of each load.
     threads: Mutex<Vec<String>>,
@@ -50,6 +52,7 @@ impl Counting {
             load_ms: AtomicU64::new(0),
             installed: AtomicBool::new(true),
             panics: AtomicBool::new(false),
+            damaged: AtomicBool::new(false),
             fails: Mutex::new(None),
             threads: Mutex::new(vec![]),
         })
@@ -94,6 +97,10 @@ impl Engine for Counting {
         std::thread::sleep(Duration::from_millis(self.load_ms.load(Ordering::SeqCst)));
         if self.panics.load(Ordering::SeqCst) {
             panic!("the stand-in loader panicked");
+        }
+        if self.damaged.load(Ordering::SeqCst) {
+            self.installed.store(false, Ordering::SeqCst);
+            return Err("encoder was damaged and is removed".into());
         }
         if let Some(why) = self.fails.lock().unwrap().clone() {
             return Err(why);
@@ -420,14 +427,188 @@ fn the_on_device_model_loads_on_the_first_voice_request_once_and_off_the_connect
     assert_eq!(local_speech::loaded(), Some("parakeet:v3"));
     assert_eq!(
         *engine.threads.lock().unwrap(),
-        ["skynet-listen"],
-        "the load runs on the transcription thread, not on the one that reads the socket"
+        ["skynet-speech-load"],
+        "the load runs on a thread of its own, not on the one that reads the socket"
     );
 
     // The second push to talk uses the loaded model.
     r.talk(2.0);
     r.task();
     assert_eq!((engine.loads(), engine.heard()), (1, 2));
+}
+
+#[test]
+fn the_model_starts_to_load_at_the_first_chunk() {
+    for early in ["auto", "off"] {
+        let engine = Counting::new();
+        let _on = local_speech::use_engine(engine.clone());
+        let mut r = Raw::connect(brain(Config { stt_early: early.into(), ..config("whisper:small") }));
+        r.media(2, &pcm(0.04, 24_000));
+        wait_until("the model loads while they talk", || engine.loads() == 1);
+        assert_eq!(engine.heard(), 0, "nothing is transcribed yet");
+        r.talk(2.0);
+        assert_eq!(r.task().0["data"]["title"], SAID);
+        assert_eq!((engine.loads(), engine.heard()), (1, 1), "early: {early}");
+    }
+}
+
+/// The load that began with the talk finds the damage; the person who waited
+/// for it is still told what to do.
+#[test]
+fn a_damaged_model_says_to_download_it_again() {
+    let engine = Counting::new();
+    engine.slow(1500);
+    engine.damaged.store(true, Ordering::SeqCst);
+    let _on = local_speech::use_engine(engine.clone());
+    let mut r = Raw::connect(brain(config("parakeet:v3")));
+    r.talk(1.0);
+    let e = r.until(|m| m["type"] == "error").expect("an error event");
+    let said = e["data"]["message"].as_str().unwrap();
+    assert!(said.contains("is not downloaded. Download it in Settings > Voice"), "{said}");
+    assert_eq!(engine.loads(), 1);
+}
+
+/// Stands in for Whisper: hears each tone of [`tones`] in the first 30 s and
+/// nothing after them. `waves` holds the length of each one it was given.
+#[derive(Clone, Default)]
+struct ThirtySeconds {
+    waves: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Loaded for ThirtySeconds {
+    fn transcribe(&mut self, wave: &[f32], _language: Option<&str>) -> Result<String, String> {
+        self.waves.lock().unwrap().push(wave.len());
+        let heard = &wave[..wave.len().min(30 * 16_000)];
+        let (mut words, mut tone) = (vec![], vec![]);
+        for w in heard.chunks(160).chain([[0.0f32; 160].as_slice()]) {
+            if w.iter().any(|x| x.abs() > 0.05) {
+                tone.extend_from_slice(w);
+            } else if !tone.is_empty() {
+                // The pitch says which word it is, the length whether all of it is here.
+                let rises = tone.windows(2).filter(|p| p[0] < 0.0 && p[1] >= 0.0).count();
+                let seconds = tone.len() as f64 / 16_000.0;
+                let n = ((rises as f64 / seconds - 200.0) / 40.0).round() as i64;
+                words.push(if (seconds - 0.7).abs() < 0.05 { format!("w{n}") } else { format!("cut{n}") });
+                tone.clear();
+            }
+        }
+        Ok(words.join(" "))
+    }
+}
+
+impl Engine for ThirtySeconds {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn installed(&self, _m: &LocalModel) -> bool {
+        true
+    }
+
+    fn load(&self, _m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+/// `n` words of 0.7 s, each a tone of its own pitch, 0.4 s apart: PCM16 at 24 kHz.
+fn tones(n: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for k in 0..n {
+        let hz = 200.0 + 40.0 * k as f64;
+        for i in 0..16_800 {
+            out.extend((((i as f64 * hz * std::f64::consts::TAU / 24_000.0).sin() * 9000.0) as i16).to_le_bytes());
+        }
+        out.resize(out.len() + 2 * 9_600, 0);
+    }
+    out
+}
+
+#[test]
+fn whisper_hears_every_word_of_a_long_push_to_talk_once() {
+    let engine = ThirtySeconds::default();
+    let _on = local_speech::use_engine(Arc::new(engine.clone()));
+    // 1.1 s each: 22 s, 44 s and 110 s.
+    for n in [20, 40, 100] {
+        engine.waves.lock().unwrap().clear();
+        let want: Vec<String> = (0..n).map(|k| format!("w{k}")).collect();
+        assert_eq!(local("whisper:small").transcribe(&tones(n), 24_000), Ok(want.join(" ")));
+        assert!(engine.waves.lock().unwrap().iter().all(|w| *w <= 30 * 16_000));
+    }
+    // Another model takes it in one piece.
+    engine.waves.lock().unwrap().clear();
+    let _ = local("parakeet:v3").transcribe(&tones(40), 24_000);
+    assert_eq!(engine.waves.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn long_speech_that_whisper_cannot_take_whole_is_told_and_starts_nothing() {
+    let engine = ThirtySeconds::default();
+    let _on = local_speech::use_engine(Arc::new(engine.clone()));
+    let mut r = Raw::connect(brain(config("whisper:small")));
+    r.talk(45.0); // no pause anywhere
+    let first = r.until(|m| m["type"] == "task.updated" || m["type"] == "error").expect("an answer");
+    assert_eq!((&first["type"], &first["data"]["code"]), (&json!("error"), &json!("audio")), "{first}");
+    assert!(first["data"]["message"].as_str().unwrap().contains("without a pause"), "{first}");
+    assert!(engine.waves.lock().unwrap().is_empty(), "nothing is transcribed for nothing");
+}
+
+/// Works until its transcription is cancelled (`cancel::scope`), as the real
+/// decoders do; the second one answers at once.
+struct Endless(Arc<Mutex<Vec<&'static str>>>);
+
+impl Loaded for Endless {
+    fn transcribe(&mut self, _wave: &[f32], _language: Option<&str>) -> Result<String, String> {
+        if !self.0.lock().unwrap().is_empty() {
+            self.0.lock().unwrap().push("second");
+            return Ok(SAID.into());
+        }
+        self.0.lock().unwrap().push("first");
+        let stop = skynet_brain::cancel::current();
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if skynet_brain::cancel::is_set(&stop) {
+                self.0.lock().unwrap().push("cancelled");
+                return Err("stopped".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok("half of it".into())
+    }
+}
+
+struct EndlessEngine(Arc<Mutex<Vec<&'static str>>>);
+
+impl Engine for EndlessEngine {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn installed(&self, _m: &LocalModel) -> bool {
+        true
+    }
+
+    fn load(&self, _m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+        Ok(Box::new(Endless(self.0.clone())))
+    }
+}
+
+#[test]
+fn going_on_after_a_pause_ends_the_early_transcription_at_once() {
+    let calls = Arc::new(Mutex::new(vec![]));
+    let _on = local_speech::use_engine(Arc::new(EndlessEngine(calls.clone())));
+    let mut r = Raw::connect(brain(config("parakeet:v3")));
+    for c in pcm(1.0, 24_000).chunks(4800) {
+        r.media(2, c);
+    }
+    for _ in 0..5 {
+        r.media(2, &[0; 4800]);
+    }
+    wait_until("the early transcription starts", || !calls.lock().unwrap().is_empty());
+    let t0 = Instant::now();
+    r.talk(1.0);
+    assert_eq!(r.task().0["data"]["title"], SAID, "the whole recording's transcript, not the early one");
+    assert!(t0.elapsed() < Duration::from_secs(5), "it waited for the early one: {:?}", t0.elapsed());
+    assert_eq!(*calls.lock().unwrap(), ["first", "cancelled", "second"]);
 }
 
 #[test]

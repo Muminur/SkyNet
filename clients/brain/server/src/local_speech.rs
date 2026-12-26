@@ -7,7 +7,8 @@
 //! model can be installed, checked and removed, but transcribing with it
 //! reports NO_RUNTIME.
 //!
-//! A model is loaded on demand: by the first transcription that needs it,
+//! A model is loaded on demand: from the first audio of the first push to talk
+//! (`load_soon`, so it loads while the person talks), or by a transcription,
 //! when the selected speech-to-text is that model, and never before. The
 //! brain's startup, `speech-model status`, `doctor` and the Settings checks
 //! only look at files; an online speech service never loads one, nor does a
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use crate::sha256::Sha256;
+use crate::speech::{RATE, WHISPER_SAMPLES, split_at_quiet, wave_16k};
 use crate::stt::{Stt, SttError};
 
 pub struct LocalModel {
@@ -480,7 +482,8 @@ pub fn remove(m: &LocalModel) -> Result<(), String> {
 
 /// An on-device model as speech-to-text: reports NO_RUNTIME (or the
 /// missing download) until a runtime is built in. Making one loads nothing;
-/// its first `transcribe` of audio long enough to hold a word does.
+/// push to talk (`load_soon`) or its first `transcribe` of audio long enough to
+/// hold a word does.
 pub struct LocalTranscription {
     pub spec: String,
     pub language: String,
@@ -546,6 +549,12 @@ impl<T> ModelSlot<T> {
         Ok(run(loaded))
     }
 
+    /// Whether `spec` is known to be loaded, without waiting: false while a
+    /// load or an utterance is under way.
+    pub fn has(&self, spec: &str) -> bool {
+        self.slot.try_lock().is_ok_and(|s| s.as_ref().is_some_and(|(loaded, _)| *loaded == spec))
+    }
+
     /// The spec loaded now, if any (waits for a load under way).
     pub fn loaded(&self) -> Option<&'static str> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| *s)
@@ -573,8 +582,9 @@ impl<T> Default for ModelSlot<T> {
 }
 
 /// The model loaded now, if any: one for the whole brain. Nothing puts a
-/// model here but a transcription that needs it ([`run`]): not startup, not
-/// `speech-model status`, not `doctor`, not a Settings check.
+/// model here but push to talk ([`load_soon`]) and a transcription that needs
+/// it ([`run`]): not startup, not `speech-model status`, not `doctor`, not a
+/// Settings check.
 static LOADED: ModelSlot<Box<dyn Loaded>> = ModelSlot::new();
 
 /// The on-device model in memory now, if any.
@@ -591,29 +601,67 @@ pub fn at_startup(spec: &str) -> Option<String> {
     model(spec).and_then(problem).map(|why| format!("note: push to talk will not work yet. {why}"))
 }
 
-/// Transcribe with `m`, loading it first when it is not the loaded model:
-/// the one place a model is loaded. A request that comes while another one
-/// loads it waits for that load (the slot's lock), so it loads once. This
-/// runs on the thread of the transcription (a session's `skynet-listen`, or
-/// an early transcription's), never on the one that reads the socket.
-fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
-    let wave = crate::speech::wave_16k(pcm, rate);
-    if wave.len() < (crate::speech::RATE / 10) as usize {
-        return Ok(String::new());
+/// Push to talk began with the speech-to-text `spec`: when that is an
+/// on-device model that is not in memory, load it on a thread of its own, so
+/// the transcription waits less. A load that fails is logged; the
+/// transcription tries again and tells the person.
+pub fn load_soon(spec: &str) {
+    let Some(m) = model(spec) else { return };
+    if LOADED.has(m.spec) {
+        return;
     }
-    let lang = language_for(m, hint);
-    let engine = engine();
-    LOADED
-        .with(m.spec, || load_model(&*engine, m), |loaded| loaded.transcribe(&wave, lang.as_deref()))
-        .and_then(|r| r)
-        .map(|t| t.trim().to_string())
-        .map_err(SttError::Local)
+    let _ = std::thread::Builder::new().name("skynet-speech-load".into()).spawn(move || {
+        let _ = LOADED.with(m.spec, || load_model(m), |_| ());
+    });
 }
 
-/// `engine`'s load of `m`. A load that fails, or whose loader panics, is an
+/// What the person is told when Whisper cannot take their speech whole.
+const NO_PAUSE: &str = "That was more than 30 s of speech without a pause, more than Whisper takes at a time, so \
+                        nothing was started. Say it in shorter parts, or type it.";
+
+/// Transcribe with `m`, loading it first when it is not the loaded model. A
+/// request that comes while another one loads it waits for that load (the
+/// slot's lock), so it loads once. This runs on the thread of the
+/// transcription (a session's `skynet-listen`, or an early transcription's),
+/// never on the one that reads the socket. One cancelled meanwhile
+/// (`cancel::scope`) gives the model up without using it.
+fn run(m: &'static LocalModel, hint: &str, pcm: &[u8], rate: u32) -> Result<String, SttError> {
+    let wave = wave_16k(pcm, rate);
+    if wave.len() < (RATE / 10) as usize {
+        return Ok(String::new());
+    }
+    // Whisper hears 30 s at a time and drops the rest without a word.
+    let parts = if m.spec.starts_with("whisper:") && wave.len() > WHISPER_SAMPLES {
+        split_at_quiet(&wave, RATE, WHISPER_SAMPLES).ok_or_else(|| SttError::Local(NO_PAUSE.into()))?
+    } else {
+        std::iter::once(0..wave.len()).collect()
+    };
+    let lang = language_for(m, hint);
+    let stop = crate::cancel::current();
+    let hear = |loaded: &mut Box<dyn Loaded>| -> Result<String, String> {
+        let mut texts = vec![];
+        for p in parts {
+            if crate::cancel::is_set(&stop) {
+                return Err(crate::cancel::STOPPED.into());
+            }
+            texts.push(loaded.transcribe(&wave[p], lang.as_deref())?.trim().to_string());
+        }
+        texts.retain(|t| !t.is_empty());
+        Ok(texts.join(" "))
+    };
+    LOADED.with(m.spec, || load_model(m), hear).and_then(|r| r).map_err(SttError::Local)
+}
+
+/// The engine's load of `m`, once it is this one's turn: a load just before
+/// may have found the files damaged and removed them, and then the person is
+/// told to download them. A load that fails, or whose loader panics, is an
 /// error for the person who asked to talk (and a line in the log), not a
 /// dead thread that never answers.
-fn load_model(engine: &dyn Engine, m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+fn load_model(m: &'static LocalModel) -> Result<Box<dyn Loaded>, String> {
+    if let Some(why) = problem(m) {
+        return Err(why);
+    }
+    let engine = engine();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.load(m)))
         .unwrap_or_else(|p| Err(format!("it stopped: {}", panic_text(&*p))))
         .map_err(|e| {

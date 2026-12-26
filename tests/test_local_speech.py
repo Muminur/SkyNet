@@ -208,3 +208,76 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("SKYNET_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+def _speech(*parts, rate=1000):
+    """(seconds, level) parts as samples, each a square wave: its RMS is its level."""
+    return [level if i % 2 else -level for seconds, level in parts for i in range(round(seconds * rate))]
+
+
+def test_long_audio_is_split_inside_its_pauses_and_nothing_is_lost():
+    split = local_speech.split_at_quiet
+    # 100 words of 0.7 s with 0.4 s of a quiet room between them: 110 s.
+    wave = _speech(*[(0.7, 0.3), (0.4, 0.002)] * 100)
+    parts = split(wave, 1000, 30_000)
+    assert parts[0][0] == 0 and parts[-1][1] == len(wave) and len(parts) <= 8
+    assert all(a[1] == b[0] for a, b in zip(parts, parts[1:]))
+    assert all(0 < end - start <= 30_000 for start, end in parts)
+    for _, end in parts[:-1]:
+        assert max(abs(x) for x in wave[end - 100 : end + 100]) == 0.002
+    # The only pause is early: that is where it is cut.
+    wave = _speech((5, 0.3), (0.5, 0.0), (29, 0.3))
+    ((_, cut), _) = split(wave, 1000, 30_000)
+    assert 5000 < cut < 5500
+    # What comes after the last word is no chunk of its own.
+    assert split(_speech((27, 0.3), (8, 0.002)), 1000, 30_000) == [(0, 30_000)]
+    # Short enough: whole. No pause at all: not split.
+    assert split(_speech((30, 0.3)), 1000, 30_000) == [(0, 30_000)]
+    assert split(_speech((31, 0.3)), 1000, 30_000) is None
+    # A dip as short as a "t" or a "k" is no pause.
+    assert split(_speech(*[(0.7, 0.3), (0.12, 0.0)] * 50), 1000, 30_000) is None
+    # One short request in a long hold, in a room at -50 dBFS.
+    assert len(split(_speech((2, 0.003), (1, 0.3), (33, 0.003)), 1000, 30_000)) == 1
+    # A minute of thinking: the room between is no part, a soft voice is.
+    first, second = split(_speech((5, 0.3), (60, 0.003), (5, 0.3)), 1000, 30_000)
+    assert first[1] < second[0]
+    soft = _speech((5, 0.3), (1, 0.003), *[(0.7, 0.03), (0.4, 0.003)] * 50, (5, 0.3))
+    parts = split(soft, 1000, 30_000)
+    assert all(a[1] == b[0] for a, b in zip(parts, parts[1:]))
+
+
+class _Asr:
+    """Stands in for onnx-asr: says how long each piece it got was."""
+
+    def __init__(self):
+        self.got = []
+
+    def recognize(self, wave, sample_rate, **options):
+        self.got.append(len(wave) / sample_rate)
+        return f"part {len(self.got)} "
+
+
+def _model(spec):
+    m = object.__new__(local_speech.Model)
+    m.np, m.spec, m.options, m.asr = pytest.importorskip("numpy"), spec, {}, _Asr()
+    return m
+
+
+def _pcm(*parts):
+    import array
+
+    return array.array("h", [round(x * 32767) for x in _speech(*parts, rate=16_000)]).tobytes()
+
+
+def test_whisper_gets_long_speech_in_parts():
+    m = _model("whisper:small")
+    assert m.transcribe(_pcm((20, 0.3), (0.5, 0.0), (25, 0.3)), 16_000) == "part 1 part 2"
+    assert m.asr.got == pytest.approx([20.25, 25.25], abs=0.1)
+    with pytest.raises(local_speech.LocalSpeechError, match="without a pause"):
+        m.transcribe(_pcm((31, 0.3)), 16_000)
+    # A part that holds only silence is not transcribed: Whisper would invent words.
+    m = _model("whisper:small")
+    m.transcribe(_pcm((5, 0.3), (60, 0.0), (5, 0.3)), 16_000)
+    assert sum(m.asr.got) < 50
+    m = _model("parakeet:v3")
+    assert m.transcribe(_pcm((20, 0.3), (0.5, 0.0), (25, 0.3)), 16_000) == "part 1"
