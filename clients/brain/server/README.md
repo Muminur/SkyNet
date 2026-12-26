@@ -257,14 +257,18 @@ not installed here).
 
 Whisper hears 30 s at a time, so a longer push to talk is cut into parts and
 the texts are joined (`split_at_quiet`). A cut is made only in the middle of a
-pause: at least 240 ms within 6 dB of the recording's own noise floor, which
-is taken from its quietest frames, so that no cough or shout moves it. Only
-stretches at that floor may be left out (a part that holds nothing else, and
-what follows the last word); everything louder is transcribed. Where no such
-pause is found, which steady noise can cause, the whole recording is refused
-with a message and nothing runs: in a room louder than -45 dBFS also when most
-of a long recording is that noise, and always from -38 dBFS up unless there is
-real silence, because a floor so loud may be a soft voice. The same happens
+pause: at least 240 ms, no frame of it more than 6 dB above the quietest frame
+of the recording, so that no cough or shout moves it. Only stretches at that
+level may be left out (a part that holds nothing else, and what follows the
+last word), so a voice within 6 dB of the room can be; everything louder is
+transcribed. Below -55 dBFS all is silence. Where the quietest frames may be a
+soft voice, only that silence counts as a pause: when the room is heard for
+less than 2 % of the recording (the quietest 2 % then lie more than 3 dB
+apart), and, in a room of about -51 dBFS or louder, when it shows in fewer
+than three pauses, for less than a tenth of the time or for more than half of
+it, or lies above -38 dBFS. (A room below -45 dBFS that fails only the number
+of pauses or the half still counts, up to -45 dBFS.) Without a pause to cut in
+the whole recording is refused with a message and nothing runs. The same happens
 when a part comes back without words or fails, or when the decoder fills its
 token limit: a part of a request never runs as the whole. All parts are
 transcribed in one language: `stt_language` when it is set (for a short
@@ -731,6 +735,8 @@ All offline; every URL is http://127.0.0.1.
 - `tests/secure_field.rs` and `tests/client_pair.rs`: keys into a password
   field, over the wire with a scripted client and with the real Rust client
   (see Password fields above).
+- `tests/speech_split_parity.rs` (against `python.json`, `speech_split`):
+  where long speech is cut for Whisper, or that it is refused.
 - `tests/speech_on_demand.rs`: the on-device speech model is loaded from the
   first audio of a push to talk, once, never at startup, for status or
   doctor, or for an online service; long speech reaches Whisper in parts, no

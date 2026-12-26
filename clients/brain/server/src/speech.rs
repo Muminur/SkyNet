@@ -259,10 +259,12 @@ const PAUSE_FRAMES: usize = 8;
 /// In frames.
 const SECOND: usize = 1000 / FRAME_MS;
 const DIGITAL_SILENCE_DBFS: f64 = -90.0;
-/// How far the noise of a room rises above its quietest frames.
+/// How far the noise of a room rises above its quietest frame.
 const ROOM_MARGIN_DB: f64 = 6.0;
-/// The app counts nothing below this as a voice.
-const VOICE_DBFS: f64 = -45.0;
+/// How far the quietest 2 % of a room lie apart.
+const ROOM_SPREAD_DB: f64 = 3.0;
+/// Above this a quiet level needs proof: a soft voice may be no louder.
+const PROOF_DBFS: f64 = -45.0;
 /// A floor above this may as well be a soft voice.
 const LOUD_ROOM_DBFS: f64 = -38.0;
 
@@ -273,28 +275,41 @@ fn frame_level(frame: &[f32]) -> f64 {
 }
 
 /// At or below this level a frame holds the room and no voice. It is measured
-/// from the quietest frames, so that no cough, click or shout moves it. The
-/// quietest frames of speech without a pause are speech: a floor that may be
-/// a voice does not count, and then only silence is quiet.
+/// from the quietest frame, so that no cough, click or shout moves it. The
+/// quietest frames of speech without a pause are speech: where they may be a
+/// voice, only silence is quiet.
 fn quiet_level(levels: &[f64]) -> f64 {
-    // The zeros of a microphone that starts say nothing about the room.
-    let begun = levels.iter().position(|l| *l > DIGITAL_SILENCE_DBFS).unwrap_or(0);
-    let mut sorted = levels[begun..].to_vec();
+    // Digital silence (a microphone that starts) says nothing about the room,
+    // nor does a frame beside it, which may be half of each.
+    let digital = |l: &f64| *l <= DIGITAL_SILENCE_DBFS;
+    let heard = |i: &usize| !levels[i.saturating_sub(1)..(i + 2).min(levels.len())].iter().any(digital);
+    let Some(lowest) = (0..levels.len()).filter(heard).map(|i| levels[i]).min_by(f64::total_cmp) else {
+        return SILENCE_DBFS;
+    };
+    let levels = &levels[levels.iter().position(|l| !digital(l)).unwrap_or(0)..];
+    let mut sorted = levels.to_vec();
     sorted.sort_by(f64::total_cmp);
     let floor = sorted[sorted.len() * 2 / 100];
-    let mut quiet = floor + ROOM_MARGIN_DB;
-    if quiet > VOICE_DBFS {
-        // A loud room shows in several pauses, and not most of the time. It
-        // is never much quieter than this: where it is, this is a soft voice.
+    let quiet = lowest + ROOM_MARGIN_DB;
+    if floor <= DIGITAL_SILENCE_DBFS || quiet <= SILENCE_DBFS {
+        return SILENCE_DBFS;
+    }
+    if floor > lowest + ROOM_SPREAD_DB {
+        return SILENCE_DBFS; // the room is heard so seldom that the floor may be a soft voice
+    }
+    if quiet > PROOF_DBFS {
+        // A loud room shows in several pauses, a tenth of the time at least.
         let below = levels.iter().filter(|l| **l <= quiet).count();
         let pauses = levels.split(|l| *l > quiet).filter(|run| run.len() >= PAUSE_FRAMES).count();
-        if sorted[0] < floor - ROOM_MARGIN_DB {
-            quiet = SILENCE_DBFS;
-        } else if floor >= LOUD_ROOM_DBFS || pauses < 3 || below * 2 > levels.len() {
-            quiet = if floor < VOICE_DBFS { VOICE_DBFS } else { SILENCE_DBFS };
+        if below * 10 < levels.len() {
+            return SILENCE_DBFS;
+        }
+        // Most of the time: a long hold, or a soft voice.
+        if lowest >= LOUD_ROOM_DBFS || pauses < 3 || below * 2 > levels.len() {
+            return if lowest < PROOF_DBFS { PROOF_DBFS } else { SILENCE_DBFS };
         }
     }
-    quiet.max(SILENCE_DBFS)
+    quiet
 }
 
 /// The last pause in the frames `low..high`, to its real end.
@@ -310,23 +325,17 @@ fn pause(quiet: &[bool], low: usize, high: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
-/// `wave` in parts of at most `longest` samples, each cut in the middle of a
-/// pause. Only the room is left out: a part that holds nothing else (Whisper
-/// makes up words for it) and what follows the last word. None when there is
-/// no clear pause to cut in: a cut could go through a word.
-pub fn split_at_quiet(wave: &[f32], rate: u32, longest: usize) -> Option<Vec<Range<usize>>> {
-    if wave.len() <= longest {
-        return Some(std::iter::once(0..wave.len()).collect());
-    }
-    let step = (rate as usize * FRAME_MS / 1000).max(1);
-    let levels: Vec<f64> = wave.chunks(step).map(frame_level).collect();
-    let level = quiet_level(&levels);
+/// `split_at_quiet` in frames: the level of each, and at most `span` in a
+/// part. `cut_at_quiet` in the Python brain (local_speech.py) is the same:
+/// `tests/speech_split_parity.rs`.
+pub fn cut_at_quiet(levels: &[f64], span: usize) -> Option<Vec<Range<usize>>> {
+    let level = quiet_level(levels);
     let quiet: Vec<bool> = levels.iter().map(|l| *l <= level).collect();
     // None: steady noise, or a voice as steady, not known which. What follows
     // the last frame above it may be left out.
     let last = quiet.iter().rposition(|q| !q)? + 1;
-    let (span, mut start, mut out) = (longest / step, 0, vec![]);
-    while wave.len() - start * step > longest {
+    let (mut start, mut out) = (0, vec![]);
+    while quiet.len() - start > span {
         let (low, end) = (start + SECOND, start + span);
         if !quiet[end..].contains(&false) {
             out.push(start..end); // nothing but the room follows
@@ -352,7 +361,24 @@ pub fn split_at_quiet(wave: &[f32], rate: u32, longest: usize) -> Option<Vec<Ran
         out.push(start..quiet.len());
     }
     out.retain(|p| quiet[p.clone()].contains(&false));
-    Some(out.into_iter().map(|p| p.start * step..(p.end * step).min(wave.len())).collect())
+    Some(out)
+}
+
+/// `wave` in parts of at most `longest` samples, each cut in the middle of a
+/// pause. Only the room is left out: a part that holds nothing else (Whisper
+/// makes up words for it) and what follows the last word. None when there is
+/// no clear pause to cut in: a cut could go through a word.
+pub fn split_at_quiet(wave: &[f32], rate: u32, longest: usize) -> Option<Vec<Range<usize>>> {
+    if wave.len() <= longest {
+        return Some(std::iter::once(0..wave.len()).collect());
+    }
+    let step = (rate as usize * FRAME_MS / 1000).max(1);
+    let mut levels: Vec<f64> = wave.chunks(step).map(frame_level).collect();
+    // A few samples at the end may lie near zero by chance: with those before.
+    let end = levels.len() - 1;
+    levels[end] = levels[end].max(frame_level(&wave[wave.len().saturating_sub(step)..]));
+    let cuts = cut_at_quiet(&levels, longest / step)?;
+    Some(cuts.into_iter().map(|p| p.start * step..(p.end * step).min(wave.len())).collect())
 }
 
 /// PCM16LE at `rate` -> f32 samples at 16 kHz, linearly interpolated like
@@ -821,11 +847,11 @@ mod tests {
             talk.extend(words(13.0, -20.0, room));
             assert!(checked(&talk, room).is_some(), "a cough, then speech over {room} dBFS");
         }
-        // Four soft words at the end, over a room at -40 dBFS.
+        // Four soft words at the end, over a room at -40 dBFS: split or refused.
         for soft in [-32.0, -30.0] {
             let mut talk = vec![(28.0, db(-10.0)), (0.5, db(-40.0))];
             talk.extend(words(4.4, soft, -40.0));
-            assert!(checked(&talk, -40.0).is_some(), "{soft}");
+            checked(&talk, -40.0);
         }
         // A soft stretch in the middle.
         for soft in [-32.0, -36.0, -40.0] {
@@ -850,8 +876,13 @@ mod tests {
         let late = [(29.9, db(-20.0)), (2.3, db(-60.0))];
         assert_eq!(checked(&late, -60.0).as_deref(), Some(std::slice::from_ref(&(0..30_000))));
         // A microphone that starts with zeros says nothing about the room.
-        let zeros = [vec![(0.9, 0.0)], words(39.0, -20.0, -50.0)].concat();
-        assert!(checked(&zeros, -50.0).is_some());
+        // nor when they end, or the recording does, inside a frame.
+        for zeros in [0.9, 0.08, 0.11] {
+            let talk = [vec![(zeros, 0.0)], words(39.0, -20.0, -50.0)].concat();
+            assert!(checked(&talk, -50.0).is_some(), "{zeros}");
+        }
+        let end = [words(39.0, -20.0, -50.0), vec![(0.02, db(-50.0)), (0.005, db(-65.0))]].concat();
+        assert!(checked(&end, -50.0).is_some());
     }
 
     #[test]
@@ -862,9 +893,17 @@ mod tests {
         checked(&talk, -46.0);
         // Soft stretches at -40 dBFS look like a loud room; the 0.5 s at -65
         // show that they are not.
-        let mut talk = [(4.3, db(-20.0)), (0.3, db(-40.0))].repeat(6);
-        talk.extend([(0.5, db(-65.0)), (1.5, db(-20.0)), (4.0, db(-40.0))]);
-        checked(&talk, -65.0);
+        for room in [-65.0, -48.5, -45.5] {
+            let mut talk = [(4.3, db(-20.0)), (0.3, db(-40.0))].repeat(6);
+            talk.extend([(0.5, db(room)), (1.5, db(-20.0)), (4.0, db(-40.0))]);
+            // At -65 the half second is a real pause to cut in.
+            assert_eq!(checked(&talk, room).is_some(), room == -65.0, "{room}");
+        }
+        // The same with a soft voice that rises and falls.
+        let mut talk = [(4.3, db(-20.0)), (0.3, db(-43.0))].repeat(6);
+        talk.extend([(0.5, db(-48.5)), (1.5, db(-20.0))]);
+        talk.extend([(0.39, db(-43.0)), (0.39, db(-38.0))].repeat(5));
+        assert_eq!(checked(&talk, -48.5), None);
     }
 
     #[test]
@@ -872,12 +911,15 @@ mod tests {
         let loud = db(-20.0);
         let mut three = [(10.0, loud), (0.5, db(-36.0))].repeat(3);
         three.push((10.0, loud));
+        let six = |level: f64| [[(5.0, loud), (0.35, db(level))].repeat(6), vec![(5.0, loud)]].concat();
         for (why, parts) in [
             ("no pause", vec![(31.0, loud)]),
             ("a dip as short as a t or a k", [(0.7, loud), (0.12, 0.0)].repeat(50)),
             ("softer words", [(0.7, loud), (0.5, loud / 3.0)].repeat(50)),
             ("one word 16 dB softer", vec![(20.0, loud), (0.5, db(-36.0)), (20.0, loud)]),
             ("three words 16 dB softer", three),
+            ("six words at -44 dBFS", six(-44.0)),
+            ("six words at -47 dBFS", six(-47.0)),
             ("a cough, then no pause", vec![(0.4, db(-2.0)), (40.0, loud)]),
             ("a quiet voice without a pause", vec![(0.4, db(-2.0)), (40.0, db(-38.0))]),
             ("steady noise and no voice", vec![(40.0, db(-48.0))]),

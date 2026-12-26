@@ -16,7 +16,8 @@ That needs the brain's dependencies, since a section it cannot make fails it.
 - clients/brain/server/src/live_text.rs: the Live mode prompt and tools.
 - clients/brain/server/tests/fixtures/python.json: inputs and Python's
   outputs for system_prompt, build_context, plain_note, provider payloads,
-  model_space, default_thinking, redact and the offline decider.
+  model_space, default_thinking, redact, the offline decider and the cuts of
+  long speech for Whisper.
 """
 
 import base64
@@ -951,6 +952,110 @@ try:
     out["draw"] = _draw_out
 except Exception as exc:  # noqa: BLE001
     out["draw"] = {"skipped": repr(exc)}
+
+# Where long speech is cut for Whisper (audio/local_speech.py), or None for a
+# refusal. "levels": runs of frames:dBFS. "noisy": one level a frame, in tenths
+# of a dB. "waves": samples:amplitude of square waves, 16 bit. Cuts: start-end.
+import random as _random  # noqa: E402
+
+from skynet.audio import local_speech as LS  # noqa: E402
+
+
+def _talk(n, voice=-20, room=-60):
+    return [[23, voice], [13, room]] * n  # words of 0.7 s, pauses of 0.4 s
+
+
+_LEVELS = {
+    "a cough, then speech with one long stretch": [[13, -2], *_talk(12), [600, -20], [13, -60], *_talk(12)],
+    "the same in a loud room": [[13, -2], *_talk(12, room=-40), [600, -20], [13, -40], *_talk(12, room=-40)],
+    "four soft words at the end": [[933, -10], [17, -40], *_talk(4, -32, -40)],
+    "a soft stretch in the middle": [*_talk(18), *_talk(20, -36), *_talk(18)],
+    "one word 16 dB softer": [[667, -20], [17, -36], [667, -20]],
+    "a cough, then no pause": [[13, -2], [1333, -20]],
+    "a room heard for half a second at -65": [*[[143, -20], [10, -40]] * 6, [17, -65], [50, -20], [133, -40]],
+    "the same at -48.5": [*[[143, -20], [10, -40]] * 6, [17, -48.5], [50, -20], [133, -40]],
+    "the same at -45.5": [*[[143, -20], [10, -40]] * 6, [17, -45.5], [50, -20], [133, -40]],
+    "a soft ending that rises and falls": [
+        *[[143, -20], [10, -43]] * 6, [17, -48.5], [50, -20], *[[13, -43], [13, -37.5]] * 5],
+    "six words at -44": [*[[167, -20], [12, -44]] * 6, [167, -20]],
+    "six words at -47": [*[[167, -20], [12, -47]] * 6, [167, -20]],
+    "turned away from the microphone": [[333, -20], [40, -46], *[[23, -42], [10, -44]] * 30],
+    "a click at the end": [*_talk(26), [67, -60], [2, -15], [10, -60]],
+    "a click, then a long hold": [*_talk(26), [67, -60], [2, -15], [967, -60]],
+    "the words end just before 30 s": [[997, -20], [77, -60]],
+    "a microphone that starts with zeros": [[30, -100], *_talk(35, room=-50)],
+    "zeros that end inside a frame": [[3, -100], [1, -54.8], *_talk(35, room=-50)],
+    "two soft stretches after zeros": [[30, -100], *[[450, -20], [60, -42]] * 2, [450, -20]],
+    "zeros for a moment": [*_talk(18, room=-50), [1, -56], [2, -100], [1, -57], *_talk(18, room=-50)],
+    "zeros between the words": [[30, -47], *_talk(35, room=-100), [40, -48]],
+    "nothing but zeros": [[1200, -100]],
+    "steady noise": [[1200, -48]],
+    "a short request in a long hold": [[67, -50], [33, -10], [1100, -50]],
+    "a minute of thinking": [[167, -10], [2000, -50], [167, -10]],
+    "a pause of 7 frames": [[667, -20], [7, -60], [667, -20]],
+    "a pause of 8 frames": [[667, -20], [8, -60], [667, -20]],
+    "a pause in the first second": [[25, -20], [8, -60], [1000, -20]],
+    "a pause just after it": [[33, -20], [8, -60], [980, -20]],
+    "6 dB above the quietest frame": [*[[143, -20], [10, -53], [10, -47]] * 8],
+    "a little more than 6 dB": [*[[143, -20], [10, -53], [10, -46.9]] * 8],
+    "silence at -55": [[667, -20], [10, -55], [667, -20]],
+    "a little above it": [[667, -20], [10, -54.9], [667, -20]],
+    "a room at -38": _talk(36, room=-38),
+    "a room at -38.1": _talk(36, room=-38.1),
+    "a floor 3 dB above the quietest frame": [[1, -45], *_talk(36, room=-42)],
+    "a floor a little higher": [[1, -45.1], *_talk(36, room=-42)],
+    "a loud room, two pauses": [[400, -20], [60, -42], [400, -20], [60, -42], [400, -20]],
+    "a loud room, three pauses": [*[[300, -20], [45, -42]] * 3, [300, -20]],
+    "a loud room for a tenth of the time": [*[[90, -20], [10, -42]] * 12],
+    "a loud room for less than that": [*[[91, -20], [10, -42]] * 12],
+    "a loud room for half of the time": [*[[25, -20], [25, -42]] * 24],
+    "a loud room for more than that": [*[[25, -20], [26, -42]] * 24],
+}
+_rnd = _random.Random(16)
+
+
+def _noisy():
+    """Speech that rises and falls over a room whose noise does too."""
+    room, voice, levels = _rnd.choice([-700, -580, -520, -480, -440, -400]), _rnd.choice([-150, -220, -300]), []
+    while len(levels) < 1300:
+        levels += [voice - int(120 * _rnd.random()) for _ in range(5 + int(90 * _rnd.random()))]
+        pause = _rnd.choice([2, 5, 12, 20, 40, 300])
+        levels += [room + int(12 * (_rnd.random() + _rnd.random() - 1)) for _ in range(pause)]
+    return levels
+
+
+_noise = [_noisy() for _ in range(24)]
+_WAVES = [  # rate, longest, parts
+    (1000, 30_000, [[13_010, 3000], [400, 30], [18_007, 3000], [333, 20], [9001, 3000]]),
+    (16_000, 480_000, [[320_001, 3277], [8000, 0], [320_007, 3277]]),
+    (11_025, 330_750, [[220_500, 3277], [4410, 33], [200_003, 3277], [40_001, 33]]),
+    (16_000, 480_000, [[480_001, 3277]]),
+    (1000, 30_000, [[30_000, 3000]]),
+    (1000, 30_000, [[20_000, 3000], [900, 60], [20_000, 3000], [890, 60], [5, 20]]),
+]
+
+
+def _square(parts):
+    return [(a if i % 2 else -a) / 32768 for n, a in parts for i in range(n)]
+
+
+def _runs(parts):
+    return " ".join(f"{n}:{x}" for n, x in parts)
+
+
+def _cuts(parts):
+    return None if parts is None else " ".join(f"{a}-{b}" for a, b in parts)
+
+
+out["speech_split"] = {
+    "span": 1000,
+    "levels": [[name, _runs(runs), _cuts(LS.cut_at_quiet([float(db) for n, db in runs for _ in range(n)], 1000))]
+               for name, runs in _LEVELS.items()],
+    "noisy": [[" ".join(map(str, levels)), _cuts(LS.cut_at_quiet([x / 10 for x in levels], 1000))]
+              for levels in _noise],
+    "waves": [[rate, longest, _runs(parts), _cuts(LS.split_at_quiet(_square(parts), rate, longest))]
+              for rate, longest, parts in _WAVES],
+}
 
 # ---------------------------------------------------------------- write or check
 def fixture_text(data):

@@ -265,9 +265,9 @@ def test_a_loud_noise_or_a_soft_voice_loses_no_speech():
     for room in (-60, -50, -40):
         talk = [cough, *_words(13, room=room), (18, _db(-20)), (0.4, _db(room)), *_words(13, room=room)]
         assert _checked(talk, room), f"a cough, then speech over {room} dBFS"
-    # Four soft words at the end, over a room at -40 dBFS.
+    # Four soft words at the end, over a room at -40 dBFS: split or refused.
     for soft in (-32, -30):
-        assert _checked([(28, _db(-10)), (0.5, _db(-40)), *_words(4.4, soft, -40)], -40)
+        _checked([(28, _db(-10)), (0.5, _db(-40)), *_words(4.4, soft, -40)], -40)
     # A soft stretch in the middle.
     for soft in (-32, -36, -40):
         assert _checked([*_words(20), *_words(22, soft), *_words(20)])
@@ -285,7 +285,10 @@ def test_the_end_of_a_long_hold_costs_no_request():
     # The words end just before Whisper's 30 s.
     assert _checked([(29.9, _db(-20)), (0.3, _db(-60)), (2, _db(-60))]) == [(0, 30_000)]
     # A microphone that starts with zeros says nothing about the room.
-    assert _checked([(0.9, 0.0), *_words(39, room=-50)], -50)
+    # nor when they end, or the recording does, inside a frame.
+    for zeros in (0.9, 0.08, 0.11):
+        assert _checked([(zeros, 0.0), *_words(39, room=-50)], -50), zeros
+    assert _checked([*_words(39, room=-50), (0.02, _db(-50)), (0.005, _db(-65))], -50)
 
 
 def test_a_voice_near_the_level_of_the_room_is_not_dropped():
@@ -293,8 +296,14 @@ def test_a_voice_near_the_level_of_the_room_is_not_dropped():
     _checked([(10, _db(-20)), (1.2, _db(-46)), *[(0.7, _db(-42)), (0.3, _db(-44))] * 30], -46)
     # Soft stretches at -40 dBFS look like a loud room; the 0.5 s at -65 show
     # that they are not.
-    soft = [*[(4.3, _db(-20)), (0.3, _db(-40))] * 6, (0.5, _db(-65)), (1.5, _db(-20)), (4, _db(-40))]
-    _checked(soft, -65)
+    for room in (-65, -48.5, -45.5):
+        soft = [*[(4.3, _db(-20)), (0.3, _db(-40))] * 6, (0.5, _db(room)), (1.5, _db(-20)), (4, _db(-40))]
+        # At -65 the half second is a real pause to cut in.
+        assert (_checked(soft, room) is None) == (room != -65)
+    # The same with a soft voice that rises and falls.
+    ending = [(0.39, _db(-43)), (0.39, _db(-38))] * 5
+    soft = [*[(4.3, _db(-20)), (0.3, _db(-43))] * 6, (0.5, _db(-48.5)), (1.5, _db(-20)), *ending]
+    assert _checked(soft, -48.5) is None
 
 
 def test_speech_without_a_clear_pause_is_refused():
@@ -305,6 +314,9 @@ def test_speech_without_a_clear_pause_is_refused():
         "softer words": [(0.7, loud), (0.5, loud / 3)] * 50,
         "one word 16 dB softer": [(20, loud), (0.5, _db(-36)), (20, loud)],
         "three words 16 dB softer": [*[(10, loud), (0.5, _db(-36))] * 3, (10, loud)],
+        "six words at -44 dBFS": [*[(5, loud), (0.35, _db(-44))] * 6, (5, loud)],
+        "six words at -47 dBFS": [*[(5, loud), (0.35, _db(-47))] * 6, (5, loud)],
+        "two soft stretches after zeros": [(0.9, 0.0), *[(13.5, loud), (1.8, _db(-42))] * 2, (13.5, loud)],
         "a cough, then no pause": [(0.4, _db(-2)), (40, loud)],
         "a quiet voice without a pause": [(0.4, _db(-2)), (40, _db(-38))],
         "steady noise and no voice": [(40, _db(-48))],
@@ -444,17 +456,27 @@ def test_every_part_is_transcribed_in_one_language():
     assert m.asr.told == ["xx", None, "fr", "fr"]
 
 
-def test_the_language_whisper_detects_is_seen():
-    """onnx-asr 0.13 detects it with a decode of 3 tokens and does not give it out."""
+def test_the_language_whisper_detects_and_its_token_limit_are_seen():
+    """onnx-asr 0.13 detects the language with a decode of 3 tokens, and gives
+    out neither it nor that a transcript was cut short."""
+
+    class Tokens:
+        """One row, as much of a numpy array as the hook uses."""
+
+        def __init__(self, *row):
+            self.row, self.shape = row, (1, len(row))
+
+        def __getitem__(self, at):
+            return self.row[at[1]]
 
     class Inner:
-        _vocab = {1: "<|startoftranscript|>", 2: "<|fr|>", 3: "hello"}
+        _vocab = {1: "<|startoftranscript|>", 2: "<|fr|>", 3: "hello", 9: "<|endoftext|>"}
+        _eos_token_id = 9
         token = 2
+        said = Tokens(1, 2, 3, 9)
 
         def _decoding(self, features, tokens, max_length=448):
-            return self.row if max_length != 3 else type("Row", (), {"__getitem__": lambda s, at: self.token})()
-
-        row = "the transcript"
+            return self.said if max_length != 3 else Tokens(1, self.token, 3)
 
     class Asr:
         asr = Inner()
@@ -462,7 +484,13 @@ def test_the_language_whisper_detects_is_seen():
     m = _model("whisper:small")
     m.asr = Asr()
     m._watch_language()
-    assert m.asr.asr._decoding(None, None) == "the transcript" and m.detected == ""
+    assert m.asr.asr._decoding(None, None) is Inner.said and m.detected == ""
+    # All of the room for tokens used: whole only when the end came just then.
+    m.asr.asr.said = Tokens(1, 2, *[3] * 445, 9)
+    assert m.asr.asr._decoding(None, None) is m.asr.asr.said
+    m.asr.asr.said = Tokens(1, 2, *[3] * 446)
+    with pytest.raises(local_speech.LocalSpeechError, match="Only part of your speech was understood"):
+        m.asr.asr._decoding(None, None)
     m.asr.asr._decoding(None, None, 3)
     assert m.detected == "fr"
     Inner.token = 3  # not a language

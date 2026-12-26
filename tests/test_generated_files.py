@@ -78,6 +78,13 @@ def test_a_changed_prompt_fails_the_check_and_writes_nothing(tree, source, old, 
     assert generate(tree, "--check").returncode == 0
 
 
+def test_a_changed_cut_of_long_speech_fails_the_check(tree):
+    # The Rust brain cuts it with its own copy of the rules.
+    change(tree / "src" / "skynet" / "audio" / "local_speech.py", "PAUSE_FRAMES = 8 ", "PAUSE_FRAMES = 9 ")
+    result = generate(tree, "--check")
+    assert result.returncode == 1 and "python.json: not what" in result.stderr, result.stderr
+
+
 def test_a_section_that_cannot_be_made_fails_the_check(tree):
     (tree / "src" / "skynet" / "server" / "dispatch.py").write_text("import no_such_module\n", encoding="utf-8")
     result = generate(tree, "--check")
