@@ -226,6 +226,10 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
+Without those variables the gated tests print "skipped: ..." and pass, unless
+`SKYNET_REQUIRE_E2E=1` is set: then they fail. The Windows CI job sets all of
+them and runs both files on its runner's desktop.
+
 `tests/e2e_background.rs` also runs on a real Windows desktop only
 (`SKYNET_WINDOWS_E2E=1`, on a desktop that is not locked: on the lock screen
 it stops with "the desktop is locked; unlock it and run again"). It checks

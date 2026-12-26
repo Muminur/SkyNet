@@ -1,6 +1,7 @@
 """Live mode: offline tests (fake backend, local session, no network)."""
 
 import array
+import ast
 import asyncio
 import base64
 import json
@@ -8,6 +9,8 @@ import math
 import re
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -39,6 +42,30 @@ FIXTURE = [
     dict(role="AXButton", title="Jev result 2", id="result-2", x=907, y=632, w=90, h=16),
     dict(role="AXButton", title="Jev result 3", id="result-3", x=907, y=652, w=90, h=16),
 ]
+
+
+def test_the_rust_brain_has_this_live_prompt_and_these_tools():
+    """live_text.rs is generated from live/agent.py (gen_fixtures.py): byte for byte the same."""
+    root = Path(__file__).resolve().parent.parent
+    rust = (root / "clients/brain/server/src/live_text.rs").read_text(encoding="utf-8")
+    agent = ast.parse((root / "src/skynet/live/agent.py").read_text(encoding="utf-8"))
+    texts = [
+        node
+        for node in agent.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in ("LIVE_PROMPT", "TOOLS")
+    ]
+    for platform, name in (("win32", "LIVE_PROMPT_WINDOWS"), ("darwin", "LIVE_PROMPT_MAC")):
+        names = {
+            "sys": SimpleNamespace(platform=platform),
+            "ToolSpec": lambda name, description, parameters: dict(
+                name=name, description=description, parameters=parameters
+            ),
+        }
+        exec(compile(ast.Module(texts, []), "agent.py", "exec"), names)
+        assert f'pub const {name}: &str = r#"{names["LIVE_PROMPT"]}"#;\n' in rust
+        assert f'pub const TOOLS_JSON: &str = r###"{json.dumps(names["TOOLS"], ensure_ascii=False)}"###;\n' in rust
 
 
 def tone(seconds, amp=0.3, rate=24000):
