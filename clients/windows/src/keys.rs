@@ -991,6 +991,7 @@ mod tests {
             assert_eq!(records(&[PlannedEvent::Scroll { dx: lines, dy: lines }], SCREEN).unwrap().len(), 200);
         }
     }
+
     #[test]
     fn layout_keys_resolve_without_extra_modifiers() {
         // US layout: ';' is VK_OEM_1 (0xBA) unshifted; ':' needs Shift (0x01BA).

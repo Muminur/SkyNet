@@ -120,11 +120,11 @@ down and DX > 0 right. The core turns pixels into wheel lines
 (`plan::scroll_lines`, the same 40 pixels per line as on macOS), and a dry run
 reports those lines, negative for down and right. Three lines are one wheel
 notch, Windows' default (`plan::scroll_notches`): `scroll X Y 0 360` is 9
-lines, 3 notches down. Background and Drive send one wheel message of 120 up
-or down per notch, as a real wheel does (`keys::wheel_deltas`), at least one
-and at most 100 for one line on each axis; a longer scroll is cut to that. How
-far a notch goes is up to the app and the user's mouse settings; the distance
-in real apps was not measured.
+lines, 3 notches down. As a real wheel does, each wheel message (Background)
+or input (Drive) carries one notch, 120 (`keys::wheel_deltas`). One line sends
+at least one for an amount that is not zero, and at most 100 on each axis; a
+longer scroll is cut to that. How far a notch goes is up to the app and the
+user's mouse settings; the distance in real apps was not measured.
 
 **Where input is refused.** In Background a window that its app's own modal
 dialog disabled gets no click and no key: keys go to the topmost window that
