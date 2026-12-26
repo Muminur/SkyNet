@@ -119,6 +119,12 @@ const RECOVERY_HINTS: &[(&str, &str)] = &[
          switch to Drive mode.",
     ),
     (
+        "selection_unverified",
+        "Cmd+A could not be confirmed there (the app may be busy), so its text may not be selected: anything typed \
+         now could be added to the text instead of replacing it. Look at the new screenshot, then select again before \
+         you type, or say what is blocking you.",
+    ),
+    (
         "off_target_window",
         "that point is outside the target app's window. Click and scroll only inside the app's window shown in the \
          screenshot.",
@@ -3808,6 +3814,9 @@ mod tests {
         for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
             assert!(!may_have_posted(e), "{e}");
         }
+        // The macOS client's Cmd+A in an app that does not answer.
+        assert!(recoverable("selection_unverified", "background").is_some());
+        assert!(!may_have_posted("selection_unverified"));
         // Every message that is matched by its start and may have posted has a hint.
         for p in ["uia: act:", "input: post:"] {
             assert!(recoverable(&format!("{p} x"), "background").is_some(), "{p}");

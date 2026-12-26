@@ -1,14 +1,13 @@
 //! Frames of a portal ScreenCast stream from PipeWire (Linux, `pipewire`
 //! feature). The PipeWire loop runs on its own thread and keeps the newest
-//! frame; capture takes a copy when it needs one.
+//! frame in a [`Sharing`], where capture looks at it. When the stream ends,
+//! the frame goes with it (`portal::stream_over`).
 //!
 //! Only shared-memory buffers in 32-bit RGB layouts are asked for (no DMA-BUF
 //! modifiers), so the compositor falls back to buffers the CPU can read.
 //!
 //! Never run on real Linux by its author; it needs libpipewire-0.3 and clang
 //! to build, so it is compiled only where those exist (the Linux CI job).
-
-use std::sync::{Arc, Mutex};
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -17,18 +16,17 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
-use crate::portal_dbus::{FrameSource, RawFrame};
-
-type Latest = Arc<Mutex<Option<RawFrame>>>;
+use crate::portal::{RawFrame, Sharing, StreamState};
+use crate::portal_dbus::FrameSource;
 
 pub struct PipeWireFrames {
-    latest: Latest,
+    sharing: Sharing,
     stop: pw::channel::Sender<()>,
 }
 
 impl FrameSource for PipeWireFrames {
-    fn latest(&self) -> Option<RawFrame> {
-        self.latest.lock().ok()?.clone()
+    fn sharing(&self) -> Sharing {
+        self.sharing.clone()
     }
 }
 
@@ -47,6 +45,19 @@ fn layout(f: VideoFormat) -> Option<PixelFormat> {
     }
 }
 
+/// PipeWire's state in our terms, with the reason of an error.
+fn state(s: pw::stream::StreamState) -> (StreamState, String) {
+    use pw::stream::StreamState as S;
+    let ended = "the stream ended".to_string();
+    match s {
+        S::Error(why) => (StreamState::Error, format!("pipewire: {why}")),
+        S::Unconnected => (StreamState::Unconnected, ended),
+        S::Connecting => (StreamState::Connecting, ended),
+        S::Paused => (StreamState::Paused, ended),
+        S::Streaming => (StreamState::Streaming, ended),
+    }
+}
+
 struct Negotiated {
     format: Option<PixelFormat>,
     size: [u32; 2],
@@ -55,10 +66,10 @@ struct Negotiated {
 impl PipeWireFrames {
     pub fn start(fd: zbus::zvariant::OwnedFd, node: u32) -> Result<PipeWireFrames, String> {
         let fd: std::os::fd::OwnedFd = fd.into();
-        let latest: Latest = Arc::new(Mutex::new(None));
+        let sharing = Sharing::default();
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let shared = latest.clone();
+        let shared = sharing.clone();
         std::thread::Builder::new()
             .name("skynet-pipewire".into())
             .spawn(move || {
@@ -90,10 +101,15 @@ impl PipeWireFrames {
                     Ok(s) => s,
                     Err(e) => return fail(&ready_tx, e),
                 };
+                let (states, frames) = (shared.clone(), shared.clone());
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
+                    })
+                    .state_changed(move |_, _, _old, new| {
+                        let (new, why) = state(new);
+                        states.stream_changed(new, &why);
                     })
                     .param_changed(|_, n, id, param| {
                         let Some(param) = param else { return };
@@ -135,9 +151,7 @@ impl PipeWireFrames {
                             format,
                             data: bytes[offset..end].to_vec(),
                         };
-                        if let Ok(mut l) = shared.lock() {
-                            *l = Some(frame);
-                        }
+                        frames.put(frame);
                     })
                     .register();
                 let _listener = match listener {
@@ -220,9 +234,10 @@ impl PipeWireFrames {
                 let _stop = stop_rx.attach(mainloop.loop_(), move |_| quit.quit());
                 let _ = ready_tx.send(Ok(()));
                 mainloop.run();
+                shared.end("the PipeWire loop ended");
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         ready_rx.recv().map_err(|_| "pipewire thread ended".to_string())??;
-        Ok(PipeWireFrames { latest, stop })
+        Ok(PipeWireFrames { sharing, stop })
     }
 }
