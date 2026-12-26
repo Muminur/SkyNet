@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, retry_info, status_of
 
 
 def default_thinking(model: str) -> dict | None:
@@ -106,8 +106,16 @@ class GeminiProvider:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            status=status_of(err),
+                            retry_after=retry_info(err),
+                        )
+                    if (ev.get("promptFeedback") or {}).get("blockReason"):
+                        self.timing.finish("safety")
                     for cand in ev.get("candidates", []):
+                        if cand.get("finishReason"):
+                            self.timing.finish(cand["finishReason"])
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
                             if text and not part.get("thought"):
@@ -129,6 +137,7 @@ class GeminiProvider:
                 raise
             if retried and yielded:
                 self.thinking = None
+            self.timing.mark_end()
             self.timing.mark_done()
             return
 

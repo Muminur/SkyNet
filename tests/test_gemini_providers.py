@@ -437,8 +437,11 @@ def computer_use_lines(*events, system=""):
 
     class SSEStream(httpx.AsyncByteStream):
         async def __aiter__(self):
-            for parts in events:
-                ev = {"candidates": [{"content": {"parts": parts}}], "usageMetadata": {"candidatesTokenCount": 7}}
+            for i, parts in enumerate(events):
+                cand = {"content": {"parts": parts}}
+                if i == len(events) - 1:
+                    cand["finishReason"] = "STOP"
+                ev = {"candidates": [cand], "usageMetadata": {"candidatesTokenCount": 7}}
                 yield f"data: {json.dumps(ev)}\n\n".encode("utf-8")
 
     async def _run():
@@ -540,7 +543,7 @@ def test_the_model_gets_another_turn_after_an_unsupported_action_but_not_a_refus
 
     def handle(request):
         asked.append(request.content.decode())
-        ev = {"candidates": [{"content": {"parts": replies[len(asked) - 1]}}]}
+        ev = {"candidates": [{"content": {"parts": replies[len(asked) - 1]}, "finishReason": "STOP"}]}
         return httpx.Response(200, content=f"data: {json.dumps(ev)}\n\n".encode())
 
     brain, _, backend, _ = make([], dry_run=False, early_done_threshold=None)
@@ -564,7 +567,7 @@ def test_a_model_that_only_repeats_unsupported_actions_ends_as_asked():
 
         def handle(request):
             turns.append(replies[min(len(turns), len(replies) - 1)])
-            ev = {"candidates": [{"content": {"parts": turns[-1]}}]}
+            ev = {"candidates": [{"content": {"parts": turns[-1]}, "finishReason": "STOP"}]}
             return httpx.Response(200, content=f"data: {json.dumps(ev)}\n\n".encode())
 
         brain, _, _, _ = make([], dry_run=False, early_done_threshold=None, max_turns=9, app_response_timeout_s=0.01)

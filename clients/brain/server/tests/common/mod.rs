@@ -69,6 +69,12 @@ pub fn error(status: u16, body: &str) -> Reply {
 }
 
 pub fn serve(replies: Vec<Reply>) -> Mock {
+    serve_full(replies.into_iter().map(|r| (r, "", false)).collect())
+}
+
+/// `serve`, with more header lines for each reply (each ending in CRLF) and
+/// whether its connection breaks off where the body ends.
+pub fn serve_full(replies: Vec<(Reply, &'static str, bool)>) -> Mock {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
     let requests = Arc::new(Mutex::new(vec![]));
@@ -110,10 +116,10 @@ pub fn serve(replies: Vec<Reply>) -> Mock {
                 body: String::from_utf8_lossy(&body).into_owned(),
                 raw: body.clone(),
             });
-            let reply = replies[i.min(replies.len() - 1)].clone();
+            let (reply, more, breaks) = replies[i.min(replies.len() - 1)].clone();
             i += 1;
             let mut out = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{more}\r\n",
                 reply.status, reply.content_type
             )
             .into_bytes();
@@ -122,7 +128,7 @@ pub fn serve(replies: Vec<Reply>) -> Mock {
                 out.extend(piece);
                 out.extend(b"\r\n");
             }
-            out.extend(b"0\r\n\r\n");
+            out.extend(if breaks { &b"40\r\nhalf"[..] } else { &b"0\r\n\r\n"[..] });
             let _ = s.write_all(&out);
         }
     });
