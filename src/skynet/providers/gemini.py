@@ -102,7 +102,7 @@ class GeminiProvider:
                 async for ev in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
-                    if "error" in ev:
+                    if ev.get("error") is not None:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
