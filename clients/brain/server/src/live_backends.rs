@@ -6,7 +6,7 @@
 //! function calls, barge-in, usage). The socket backends run one IO thread
 //! that owns the WebSocket: sends queue to it, events come back on a channel.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,13 +68,27 @@ impl Usage {
     }
 }
 
+/// What the provider's response ids tell about a call after a user stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Nothing (Gemini has no response ids): the agent's own gate decides.
+    Unknown,
+    /// Its response was asked for before the newest stop: it never runs.
+    Old,
+    /// Its response was asked for after the newest stop, by new speech or by
+    /// words the user typed.
+    New,
+}
+
 /// One thing that happened in the live session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveEvent {
     TranscriptIn { text: String, last: bool },
     TranscriptOut(String),
     AudioOut(Vec<u8>),
-    ToolCall { call_id: String, name: String, args: Value },
+    /// `batch`: the calls of one model turn share it (one Gemini message, one
+    /// Realtime response); 0: not told.
+    ToolCall { call_id: String, name: String, args: Value, batch: u64, asked: Asked },
     ToolCancel(Vec<String>),
     Interrupted,
     Activity(bool),
@@ -85,6 +99,9 @@ pub enum LiveEvent {
     /// Not the provider's: mark_stop put it here. What comes before it had
     /// arrived when the user pressed stop, what comes after it had not.
     StopMark(u64),
+    /// Not the provider's either: here `typed` sent the user's words, after
+    /// stop `n`, to a model without response ids.
+    Typed(u64),
 }
 
 pub trait LiveBackend: Send + Sync {
@@ -98,7 +115,21 @@ pub trait LiveBackend: Send + Sync {
     fn send_audio(&self, pcm: &[u8], rate: u32) -> Result<(), String>;
     /// False when the frame was not sent (rate cap).
     fn send_frame(&self, frame: &Frame, note: &str) -> Result<bool, String>;
+    /// The same, now: past the provider's rate cap (the picture after an action).
+    fn send_frame_now(&self, frame: &Frame, note: &str) -> Result<bool, String> {
+        self.send_frame(frame, note)
+    }
     fn send_text(&self, text: &str) -> Result<(), String>;
+    /// This model takes what the user types (`typed`).
+    fn takes_text(&self) -> bool {
+        false
+    }
+    /// Words the user typed after stop `n`, while the model may start nothing.
+    /// The calls of the reply to them come as `Asked::New`, or behind
+    /// `LiveEvent::Typed(n)`. Never blocks.
+    fn typed(&self, text: &str, _n: u64) -> Result<(), String> {
+        self.send_text(text)
+    }
     fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String>;
     /// The answer to a call that a stop dropped: like `send_tool_result`, but
     /// the model is not asked to go on. It waits for the user.
@@ -289,6 +320,8 @@ impl LiveBackend for FakeBackend {
                         call_id: format!("call_{}", st.calls),
                         name: name.clone(),
                         args: args.clone(),
+                        batch: st.utterance as u64,
+                        asked: Asked::Unknown,
                     });
                 }
                 let _ = self.tx.send(LiveEvent::TurnComplete);
@@ -344,6 +377,10 @@ trait Proto: Send {
         None
     }
     fn closed_error(&self, code: u16, reason: &str) -> String;
+    /// A message that is due by now, asked for before every send.
+    fn due(&mut self) -> Option<Value> {
+        None
+    }
 }
 
 /// Audio and screenshots that could not go out for this long are of no use
@@ -427,6 +464,9 @@ struct Link {
     events: Mutex<Receiver<LiveEvent>>,
     /// The other end of `events`, for `mark_stop`.
     marks: Mutex<Sender<LiveEvent>>,
+    /// Held while a message is read into events and these are queued: a stop
+    /// falls before or after a message, never into it.
+    order: Arc<Mutex<()>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     closing: Arc<AtomicBool>,
     last_send: Arc<Mutex<Instant>>,
@@ -440,6 +480,7 @@ impl Link {
             out: Arc::default(),
             events: Mutex::new(rx),
             marks: Mutex::new(tx),
+            order: Arc::default(),
             thread: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             last_send: Arc::new(Mutex::new(Instant::now())),
@@ -457,6 +498,7 @@ impl Link {
         let closing = self.closing.clone();
         let last_send = self.last_send.clone();
         let rotations = self.rotations.clone();
+        let order = self.order.clone();
         let handle = std::thread::Builder::new()
             .name("skynet-live-ws".into())
             .spawn(move || {
@@ -468,6 +510,9 @@ impl Link {
                 'io: loop {
                     // Once Live is off not one more message goes out.
                     let mut broken = false;
+                    if let Some(m) = proto.due() {
+                        lock(&out).push(Instant::now(), Kind::Must, m.to_string());
+                    }
                     while !broken && !closing.load(Ordering::SeqCst) {
                         let Some(text) = lock(&out).pop(Instant::now()) else { break };
                         broken = ws.send_text(text).is_err();
@@ -477,7 +522,9 @@ impl Link {
                         ws.close();
                         return;
                     }
-                    let dropped = match ws.recv() {
+                    let got = ws.recv();
+                    let ordered = lock(&order);
+                    let dropped = match got {
                         // A send failed and the server left no reason.
                         Recv::Idle if broken => Some((1006, String::new())),
                         Recv::Idle => None,
@@ -495,6 +542,7 @@ impl Link {
                     for e in events.drain(..) {
                         let _ = ev_tx.send(e);
                     }
+                    drop(ordered);
                     if closing.load(Ordering::SeqCst) {
                         ws.close();
                         return;
@@ -542,8 +590,11 @@ impl Link {
         lock(&self.events).recv_timeout(timeout).ok()
     }
 
-    fn mark_stop(&self, n: u64) {
-        let _ = lock(&self.marks).send(LiveEvent::StopMark(n));
+    /// Put `ev` behind every event that has arrived; `first` runs in between.
+    fn mark(&self, ev: LiveEvent, first: impl FnOnce()) {
+        let _order = lock(&self.order);
+        first();
+        let _ = lock(&self.marks).send(ev);
     }
 
     fn close(&self) {
@@ -876,6 +927,8 @@ struct GeminiProto {
     /// Tries at a fresh socket since the last stable one, and when the last was.
     tries: usize,
     last_try: Option<Instant>,
+    /// Messages with tool calls so far (`LiveEvent::ToolCall::batch`).
+    batch: u64,
 }
 
 impl Proto for GeminiProto {
@@ -886,7 +939,14 @@ impl Proto for GeminiProto {
         };
         self.res.control(&msg);
         self.last_error.note(&msg, &self.open.key);
+        let from = out.len();
         gemini_events(&msg, out);
+        self.batch += 1;
+        for e in &mut out[from..] {
+            if let LiveEvent::ToolCall { batch, .. } = e {
+                *batch = self.batch;
+            }
+        }
     }
 
     /// A new socket with the resumption handle. On a goAway the old one still
@@ -949,6 +1009,8 @@ pub fn gemini_events(msg: &Map<String, Value>, out: &mut Vec<LiveEvent>) {
                 call_id: fc.get("id").map(s).unwrap_or_default(),
                 name: fc.get("name").and_then(Value::as_str).unwrap_or_default().into(),
                 args,
+                batch: 0,
+                asked: Asked::Unknown,
             });
         }
     }
@@ -1059,7 +1121,7 @@ impl LiveBackend for GeminiBackend {
         };
         let mut res = Resumption::default();
         let ws = open.open(&mut res, Duration::from_secs_f64(RECV_TIMEOUT_S), &self.link.closing)?;
-        let proto = GeminiProto { open, res, last_error: LastError::default(), tries: 0, last_try: None };
+        let proto = GeminiProto { open, res, last_error: LastError::default(), tries: 0, last_try: None, batch: 0 };
         self.link.start(ws, Box::new(proto), vec![]);
         Ok(())
     }
@@ -1071,6 +1133,11 @@ impl LiveBackend for GeminiBackend {
         }
         let audio = json!({"mimeType": format!("audio/pcm;rate={GEMINI_AUDIO_RATE}"), "data": http::base64(&chunk)});
         self.link.send_as(Kind::Audio, &json!({"realtimeInput": {"audio": audio}}))
+    }
+
+    fn send_frame_now(&self, frame: &Frame, note: &str) -> Result<bool, String> {
+        *lock(&self.last_frame) = None;
+        self.send_frame(frame, note)
     }
 
     fn send_frame(&self, frame: &Frame, _note: &str) -> Result<bool, String> {
@@ -1094,6 +1161,16 @@ impl LiveBackend for GeminiBackend {
         self.link.send(&json!({"realtimeInput": {"text": text}}))
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
+    fn typed(&self, text: &str, n: u64) -> Result<(), String> {
+        let mut sent = Ok(());
+        self.link.mark(LiveEvent::Typed(n), || sent = self.send_text(text));
+        sent
+    }
+
     fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
         self.link.send(&json!({"toolResponse": {"functionResponses": [{"id": call_id, "name": name, "response": result}]}}))
     }
@@ -1107,7 +1184,7 @@ impl LiveBackend for GeminiBackend {
     }
 
     fn mark_stop(&self, n: u64) {
-        self.link.mark_stop(n);
+        self.link.mark(LiveEvent::StopMark(n), || ());
     }
 
     fn idle_s(&self) -> f64 {
@@ -1183,17 +1260,239 @@ impl RealtimeVendor {
     }
 }
 
+/// The metadata key of a response SkyNet asked for: the server gives it back.
+const TAG: &str = "skynet";
+/// An asked-for response that has not started after this long never will.
+const ASK_WAIT: Duration = Duration::from_secs(10);
+/// The server answers speech by itself (server VAD). It has not, this long
+/// after the speech ended: SkyNet may ask again.
+const VAD_WAIT: Duration = Duration::from_secs(3);
+
+struct Reply {
+    id: String,
+    batch: u64,
+    old: bool,
+}
+
+/// The responses of a Realtime session. Only one may run at a time: a
+/// `response.create` that comes while one runs is an error, and nothing asks
+/// again. So the answers to calls go out at once, and one request for the next
+/// response waits until the running one is done and all its calls are answered.
+/// The server's own id of each response also tells what a user stop is about.
+#[derive(Default)]
+struct Turns {
+    /// The newest stop, and whether the user has not spoken since.
+    stops: u64,
+    silent: bool,
+    /// The newest responses, oldest first.
+    replies: VecDeque<Reply>,
+    batch: u64,
+    /// The batch of calls that name no response, until the next one starts.
+    loose: Option<u64>,
+    /// The response that runs ("": one whose id was not told).
+    active: Option<String>,
+    /// The user speaks (since then: stopped at). The server answers that itself.
+    speech: Option<Option<Instant>>,
+    /// Unanswered calls, and the response each is of.
+    calls: HashMap<String, String>,
+    /// What the model has not reacted to yet: a response whose calls were
+    /// answered, or a text; and since when.
+    wants: HashMap<String, Instant>,
+    /// The request sent and not yet begun: its tag, the stops then, when.
+    ask: Option<(String, u64, Instant)>,
+    asks: u64,
+}
+
+impl Turns {
+    /// A response starts. Returns its id when it belongs to something from
+    /// before a stop, so it is to be cancelled.
+    fn created(&mut self, resp: &Map<String, Value>, now: Instant) -> Option<String> {
+        let id = resp.get("id").map(s).unwrap_or_default();
+        let tag = resp.get("metadata").and_then(|m| m.get(TAG)).and_then(Value::as_str);
+        let ours = match (tag, &self.ask) {
+            (Some(tag), _) => tag.split('-').next().and_then(|n| n.parse().ok()),
+            // A server that gives no metadata back at all: it is the one asked for.
+            (None, Some((_, stops, at))) if !resp.contains_key("metadata") && now.saturating_duration_since(*at) < ASK_WAIT => Some(*stops),
+            _ => None,
+        };
+        let old = ours.map_or(self.silent, |stops| stops != self.stops);
+        if ours.is_some() {
+            self.ask = None;
+        } else {
+            if !old && let Some(ended) = self.speech {
+                // The answer to that speech has seen what was sent before it ended.
+                let seen = ended.unwrap_or(now);
+                let calls = &self.calls;
+                self.wants.retain(|k, at| *at > seen || calls.values().any(|r| r == k));
+            }
+            self.speech = None;
+        }
+        self.batch += 1;
+        self.loose = None;
+        self.active = Some(id.clone());
+        self.replies.push_back(Reply { id: id.clone(), batch: self.batch, old });
+        if self.replies.len() > 16 {
+            self.replies.pop_front();
+        }
+        old.then_some(id)
+    }
+
+    /// A finished call of response `id` ("": not told).
+    fn call(&mut self, id: &str, call_id: &str) -> (u64, Asked) {
+        let id = if id.is_empty() { self.active.clone().unwrap_or_default() } else { id.to_string() };
+        if let Some(r) = self.replies.iter().rev().find(|r| r.id == id) {
+            let (batch, old) = (r.batch, r.old);
+            if !old {
+                self.calls.insert(call_id.into(), id);
+            }
+            return (batch, if old { Asked::Old } else { Asked::New });
+        }
+        self.speech = None; // the server answers
+        let batch = *self.loose.get_or_insert_with(|| {
+            self.batch += 1;
+            self.batch
+        });
+        self.calls.insert(call_id.into(), format!("?{batch}"));
+        (batch, Asked::Unknown)
+    }
+
+    fn done(&mut self, id: &str) {
+        if self.active.as_ref().is_some_and(|a| a == id || a.is_empty() || id.is_empty()) {
+            self.active = None;
+        }
+        self.loose = None;
+    }
+
+    fn speech(&mut self, active: bool, now: Instant) {
+        if active {
+            self.silent = false;
+        }
+        self.speech = Some((!active).then_some(now));
+    }
+
+    /// The answer to a call went out; `go_on`: the model is to react to it.
+    fn answered(&mut self, call_id: &str, go_on: bool, now: Instant) {
+        // Not found: a stop came since, and it is not asked to go on.
+        if let Some(r) = self.calls.remove(call_id)
+            && go_on
+        {
+            self.wants.insert(r, now);
+        }
+    }
+
+    fn text(&mut self, now: Instant) {
+        self.wants.insert("text".into(), now);
+    }
+
+    /// The user pressed stop: everything so far is old, and nobody asks the
+    /// model to go on with it. Returns the running response, to cancel.
+    fn stop(&mut self, n: u64) -> Option<String> {
+        self.stops = n;
+        self.silent = true;
+        self.loose = None;
+        self.calls.clear();
+        self.wants.clear();
+        for r in &mut self.replies {
+            r.old = true;
+        }
+        self.active.clone()
+    }
+
+    /// Whether this server error is about the bookkeeping here only.
+    fn error(&mut self, err: &Map<String, Value>, now: Instant) -> bool {
+        let code = err.get("code").map(s).unwrap_or_default();
+        let words = err.get("message").map(s).unwrap_or_default();
+        if code == "response_cancel_not_active" || words.contains("no active response") {
+            return true; // it ended just before its cancel came
+        }
+        if code == "conversation_already_has_active_response" || words.contains("already has an active response") {
+            // The server had just started one by itself: ask after that one.
+            if self.ask.take().is_some_and(|(_, stops, _)| stops == self.stops) {
+                self.wants.insert("again".into(), now);
+            }
+            self.active.get_or_insert_default();
+            return true;
+        }
+        if self.ask.as_ref().is_some_and(|(tag, ..)| err.get("event_id").and_then(Value::as_str) == Some(tag)) {
+            self.ask = None;
+        }
+        false
+    }
+
+    /// The tag of a request for a response, when one is due.
+    fn due(&mut self, now: Instant) -> Option<String> {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        if self.active.is_some()
+            || self.ask.as_ref().is_some_and(|(_, _, at)| since(*at) < ASK_WAIT)
+            || self.speech.is_some_and(|ended| ended.is_none_or(|t| since(t) < VAD_WAIT))
+        {
+            return None;
+        }
+        let calls = &self.calls;
+        let before = self.wants.len();
+        self.wants.retain(|k, _| calls.values().any(|r| r == k));
+        if self.wants.len() == before {
+            return None;
+        }
+        self.speech = None;
+        self.asks += 1;
+        let tag = format!("{}-{}", self.stops, self.asks);
+        self.ask = Some((tag.clone(), self.stops, now));
+        Some(tag)
+    }
+}
+
+/// End response `id` ("": the one that runs). Qwen documents no id.
+fn cancel_message(vendor: RealtimeVendor, id: &str) -> Value {
+    match vendor {
+        RealtimeVendor::OpenAi if !id.is_empty() => json!({"type": "response.cancel", "response_id": id}),
+        _ => json!({"type": "response.cancel"}),
+    }
+}
+
 struct RealtimeProto {
     vendor: RealtimeVendor,
     key: String,
     last_error: LastError,
+    turns: Arc<Mutex<Turns>>,
+    out: Arc<Mutex<Outbox>>,
 }
 
 impl Proto for RealtimeProto {
     fn parse(&mut self, text: &str, out: &mut Vec<LiveEvent>) {
         let Ok(Value::Object(ev)) = serde_json::from_str::<Value>(text) else { return };
+        let now = Instant::now();
+        let empty = Map::new();
+        let part = |k: &str| ev.get(k).and_then(Value::as_object).unwrap_or(&empty);
+        let mut turns = lock(&self.turns);
+        match ev.get("type").and_then(Value::as_str).unwrap_or_default() {
+            "response.created" => {
+                if let Some(id) = turns.created(part("response"), now) {
+                    lock(&self.out).push(now, Kind::Must, cancel_message(self.vendor, &id).to_string());
+                }
+            }
+            "response.done" => turns.done(&part("response").get("id").map(s).unwrap_or_default()),
+            "input_audio_buffer.speech_started" => turns.speech(true, now),
+            "input_audio_buffer.speech_stopped" => turns.speech(false, now),
+            "error" if turns.error(part("error"), now) => return,
+            _ => {}
+        }
         self.last_error.note(&ev, &self.key);
+        let from = out.len();
         realtime_events(self.vendor, &ev, out);
+        for e in &mut out[from..] {
+            if let LiveEvent::ToolCall { call_id, batch, asked, .. } = e {
+                (*batch, *asked) = turns.call(&ev.get("response_id").map(s).unwrap_or_default(), call_id);
+            }
+        }
+    }
+
+    fn due(&mut self) -> Option<Value> {
+        let tag = lock(&self.turns).due(Instant::now())?;
+        Some(match self.vendor {
+            RealtimeVendor::OpenAi => json!({"type": "response.create", "event_id": tag, "response": {"metadata": {TAG: tag}}}),
+            RealtimeVendor::Qwen => json!({"type": "response.create"}),
+        })
     }
 
     fn closed_error(&self, code: u16, reason: &str) -> String {
@@ -1240,6 +1539,8 @@ pub fn realtime_events(vendor: RealtimeVendor, ev: &Map<String, Value>, out: &mu
                 call_id: call.get("call_id").map(s).unwrap_or_default(),
                 name: call.get("name").map(s).unwrap_or_default(),
                 args,
+                batch: 0,
+                asked: Asked::Unknown,
             });
         }
         "response.done" => {
@@ -1285,6 +1586,7 @@ pub struct RealtimeBackend {
     link: Link,
     images: Mutex<Images>,
     frames: AtomicU64,
+    turns: Arc<Mutex<Turns>>,
 }
 
 const KEEP_IMAGES: usize = 2;
@@ -1318,6 +1620,7 @@ impl RealtimeBackend {
             link: Link::idle(),
             images: Mutex::new(Images { ids: VecDeque::new(), crops_since_full: 0, seq: 0, prefers_crops: true }),
             frames: AtomicU64::new(0),
+            turns: Arc::default(),
         })
     }
 
@@ -1373,6 +1676,16 @@ impl RealtimeBackend {
                 _ => read.push(Value::Object(ev).to_string()),
             }
         }
+    }
+
+    /// The answer to a call; `go_on`: a reply to it is asked for once that may
+    /// be (`Turns`).
+    fn output(&self, call_id: &str, result: &Value, go_on: bool) -> Result<(), String> {
+        let output = crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(result));
+        self.link.send(&json!({"type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))?;
+        lock(&self.turns).answered(call_id, go_on, Instant::now());
+        Ok(())
     }
 
     pub fn session_update(&self, system: &str, tools: &[Value]) -> Value {
@@ -1440,7 +1753,14 @@ impl LiveBackend for RealtimeBackend {
         let mut ws = WsClient::connect_until(&self.url(), &headers, Some(self.link.closing.clone())).map_err(scrub)?;
         ws.send_text(self.session_update(system, tools).to_string()).map_err(scrub)?;
         let first = self.accepted(&mut ws)?;
-        let proto = RealtimeProto { vendor: self.vendor, key: self.key.clone(), last_error: LastError::default() };
+        *lock(&self.turns) = Turns::default();
+        let proto = RealtimeProto {
+            vendor: self.vendor,
+            key: self.key.clone(),
+            last_error: LastError::default(),
+            turns: self.turns.clone(),
+            out: self.link.out.clone(),
+        };
         self.link.start(ws, Box::new(proto), first);
         let mut im = lock(&self.images);
         im.ids.clear();
@@ -1497,19 +1817,23 @@ impl LiveBackend for RealtimeBackend {
     fn send_text(&self, text: &str) -> Result<(), String> {
         self.link.send(&json!({"type": "conversation.item.create",
             "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}))?;
-        self.link.send(&json!({"type": "response.create"}))
+        lock(&self.turns).text(Instant::now());
+        Ok(())
     }
 
-    fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
-        self.drop_tool_call(call_id, name, result)?;
-        self.link.send(&json!({"type": "response.create"}))
+    /// Qwen takes no text into the conversation (its `conversation.item.create`
+    /// is for tool results only): asked to go on, it would answer older words.
+    fn takes_text(&self) -> bool {
+        self.vendor == RealtimeVendor::OpenAi
+    }
+
+    fn send_tool_result(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
+        self.output(call_id, result, true)
     }
 
     /// The output alone: the next speech starts a reply (server VAD).
     fn drop_tool_call(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
-        let output = crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(result));
-        self.link.send(&json!({"type": "conversation.item.create",
-            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))
+        self.output(call_id, result, false)
     }
 
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent> {
@@ -1521,7 +1845,11 @@ impl LiveBackend for RealtimeBackend {
     }
 
     fn mark_stop(&self, n: u64) {
-        self.link.mark_stop(n);
+        self.link.mark(LiveEvent::StopMark(n), || {
+            if let Some(id) = lock(&self.turns).stop(n) {
+                let _ = self.link.send(&cancel_message(self.vendor, &id));
+            }
+        });
     }
 
     fn idle_s(&self) -> f64 {
@@ -1710,6 +2038,130 @@ mod tests {
         assert_eq!(provider_error(&e, "sk-live-secret-1"), "Incorrect API key: [redacted] (invalid_api_key)");
         assert_eq!(provider_error(&json!({"status": "PERMISSION_DENIED"}), "k"), "PERMISSION_DENIED");
         assert_eq!(provider_error(&Value::Null, "k"), "unknown error");
+    }
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    /// The next response is asked for once: when the running one is done and
+    /// every call of it is answered, in whatever order these come.
+    #[test]
+    fn one_reply_is_asked_for_after_the_response_and_all_its_calls() {
+        let t0 = Instant::now();
+        let mut t = Turns::default();
+        assert_eq!(t.created(&obj(json!({"id": "r1", "metadata": null})), t0), None);
+        assert_eq!(t.call("r1", "c1"), (1, Asked::New));
+        t.answered("c1", true, t0);
+        assert_eq!(t.due(t0), None, "r1 still runs");
+        assert_eq!(t.call("r1", "c2"), (1, Asked::New));
+        t.done("r1");
+        assert_eq!(t.due(t0), None, "c2 has no answer");
+        t.answered("c2", true, t0);
+        let tag = t.due(t0).unwrap();
+        assert_eq!(t.due(t0), None, "asked once");
+        t.text(t0);
+        assert_eq!(t.due(t0), None, "the one asked for has not begun");
+        t.created(&obj(json!({"id": "r2", "metadata": {TAG: tag}})), t0);
+        assert_eq!(t.call("r2", "c3"), (2, Asked::New));
+        t.answered("c3", false, t0);
+        t.done("r2");
+        assert!(t.due(t0).is_some(), "the text");
+        // A server that never starts it does not silence Live for good.
+        t.text(t0);
+        assert_eq!(t.due(at(t0, 9_900)), None);
+        assert!(t.due(at(t0, 10_000)).is_some());
+    }
+
+    /// The server answers speech itself: that answer has seen the results sent
+    /// before the speech ended, and nobody asks for a second one.
+    #[test]
+    fn the_answer_to_speech_is_not_asked_for_again() {
+        let t0 = Instant::now();
+        let mut t = Turns::default();
+        t.created(&obj(json!({"id": "r1", "metadata": null})), t0);
+        t.call("r1", "c1");
+        t.call("r1", "c2");
+        t.speech(true, t0);
+        t.done("r1");
+        t.answered("c1", true, at(t0, 10));
+        t.answered("c2", true, at(t0, 10));
+        assert_eq!(t.due(at(t0, 20)), None, "the user speaks");
+        t.speech(false, at(t0, 500));
+        assert_eq!(t.due(at(t0, 510)), None, "the server is about to answer");
+        t.created(&obj(json!({"id": "r2", "metadata": null})), at(t0, 520));
+        t.done("r2");
+        assert_eq!(t.due(at(t0, 530)), None);
+        // It does not answer after all: the result is not forgotten.
+        t.call("r2", "c3");
+        t.speech(true, at(t0, 600));
+        t.answered("c3", true, at(t0, 610));
+        t.speech(false, at(t0, 700));
+        assert_eq!(t.due(at(t0, 3_600)), None);
+        assert!(t.due(at(t0, 3_700)).is_some());
+    }
+
+    #[test]
+    fn a_refused_request_is_made_again_after_the_running_response() {
+        let t0 = Instant::now();
+        let mut t = Turns::default();
+        t.text(t0);
+        assert!(t.due(t0).is_some());
+        let busy = obj(json!({"code": "conversation_already_has_active_response", "message": "Conversation already has an active response"}));
+        assert!(t.error(&busy, t0));
+        assert_eq!(t.due(t0), None);
+        t.done("whatever ran");
+        assert!(t.due(t0).is_some());
+        assert!(!t.error(&obj(json!({"code": "server_error"})), t0));
+        assert!(t.error(&obj(json!({"code": "response_cancel_not_active"})), t0));
+        // Not after a stop: what it was for is off.
+        assert_eq!(t.stop(1), None);
+        assert!(t.error(&busy, t0));
+        t.done("");
+        assert_eq!(t.due(t0), None);
+    }
+
+    /// A user stop: the running response is cancelled, one that was on its way
+    /// too, their calls are old for good, and nothing asks to go on.
+    #[test]
+    fn a_stop_ages_every_response_asked_for_before_it() {
+        let t0 = Instant::now();
+        let mut t = Turns::default();
+        t.created(&obj(json!({"id": "r1", "metadata": null})), t0);
+        t.call("r1", "c1");
+        t.call("r1", "c2");
+        t.answered("c1", true, t0);
+        assert_eq!(t.stop(1).as_deref(), Some("r1"));
+        t.answered("c2", true, t0);
+        t.done("r1");
+        assert_eq!(t.due(at(t0, 60_000)), None, "a held request outlives the stop");
+        // The answer to words from before the stop.
+        assert_eq!(t.created(&obj(json!({"id": "r2", "metadata": null})), t0).as_deref(), Some("r2"));
+        assert_eq!(t.call("r2", "c3").1, Asked::Old);
+        t.done("r2");
+        t.speech(true, t0);
+        assert_eq!(t.call("r1", "c4").1, Asked::Old, "also once the user speaks");
+        assert_eq!(t.created(&obj(json!({"id": "r3", "metadata": null})), t0), None);
+        assert_eq!(t.call("r3", "c5").1, Asked::New);
+        t.answered("c5", true, t0);
+        t.done("r3");
+        // Asked for, and a stop comes before it begins.
+        let tag = t.due(t0).unwrap();
+        assert_eq!(t.stop(2), None);
+        assert_eq!(t.created(&obj(json!({"id": "r4", "metadata": {TAG: tag}})), t0).as_deref(), Some("r4"));
+        assert_eq!(t.call("r4", "c6").1, Asked::Old);
+        t.done("r4");
+        // Typed words: only the reply asked for them is new, and what follows it.
+        t.text(t0);
+        let tag = t.due(t0).unwrap();
+        assert!(t.created(&obj(json!({"id": "r5", "metadata": null})), t0).is_some(), "an older one of the server");
+        assert_eq!(t.call("r5", "c7").1, Asked::Old);
+        assert_eq!(t.created(&obj(json!({"id": "r6", "metadata": {TAG: tag}})), t0), None);
+        assert_eq!(t.call("r6", "c8").1, Asked::New);
     }
 
     #[test]

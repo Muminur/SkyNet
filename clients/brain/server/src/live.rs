@@ -16,14 +16,20 @@
 //! Threads: one reads the backend's events, one paces frames, one feeds
 //! audio, and each tool call runs on its own, cancellable by a stop.
 //!
+//! Order: the calls of one model turn run one after another, as the model gave
+//! them, and so do all `act`, `draw` and `check` calls (`Inner::waits`). A call
+//! that fails takes the rest of its turn with it. The model sees what an
+//! action did before it hears the result (`show_after`).
+//!
 //! Stop means stop (`stop_calls`): a call that had not started never runs,
-//! nor does one that comes later, until the user says something new (`Halt`).
+//! nor does one that comes later, until the user says or types something new
+//! (`Halt`). The model's own `task stop` ends only what came before it.
 //! Both are answered, so the model does not wait for them.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -33,7 +39,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::decider::{Decider, Kind, Question};
-use crate::live_backends::{LiveBackend, LiveEvent, Usage, voiced};
+use crate::live_backends::{Asked, LiveBackend, LiveEvent, Usage, voiced};
 use crate::live_resolve::{Found, Resolver};
 use crate::provider::Image;
 use crate::session::Session;
@@ -57,6 +63,23 @@ const PARK_S: f64 = 3.0;
 /// From here on after a stop, words count without a voice: a microphone can
 /// be too quiet for `voiced`.
 const QUIET_S: f64 = 10.0;
+/// The answer to a call whose turn has failed before it.
+const NOT_RUN: &str = "not run: the step before failed";
+/// How long the answer to an action waits for a picture of what it did.
+const SHOW_WAIT: Duration = Duration::from_secs(1);
+/// A model that goes on calling tools after a stop, this many times: Live ends.
+const MAX_REFUSED: u32 = 20;
+/// How much of a session's history is kept (a Live can stay on for days).
+const KEEP: usize = 2000;
+const KEEP_TEXT: usize = 4000;
+
+/// Add to a history that never grows past `KEEP`.
+fn note<T>(list: &mut Vec<T>, item: T) {
+    if list.len() >= KEEP {
+        list.drain(..KEEP / 2);
+    }
+    list.push(item);
+}
 
 /// The Live prompt for the brain's own OS.
 pub fn live_prompt() -> &'static str {
@@ -74,6 +97,12 @@ pub fn tools() -> Vec<Value> {
 fn verb_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b").unwrap())
+}
+
+/// The command of a line, by its own name.
+fn verb_of(line: &str) -> String {
+    let v = verb_re().captures(line).map_or(String::new(), |m| m[1].to_lowercase());
+    VERB_ALIASES.iter().find(|(a, _)| *a == v).map_or(v, |(_, b)| b.to_string())
 }
 
 fn ref_re() -> &'static FancyRegex {
@@ -149,7 +178,9 @@ pub struct Metrics {
     pub frames_sent: u64,
     pub frames_skipped: u64,
     pub audio_s: f64,
+    /// The newest calls (`KEEP`), and how many there were.
     pub tool_calls: Vec<Value>,
+    pub calls: u64,
     pub usage: Usage,
     pub decisions: u64,
     pub interrupts: u64,
@@ -158,18 +189,37 @@ pub struct Metrics {
 }
 
 struct ToolRun {
+    /// Its place in the order the model gave: the number of the run, and for
+    /// the watcher of a delegated task that of the call that delegated it.
+    seq: u64,
+    batch: u64,
+    /// `act`, `draw`, `check`: one at a time, across the model's turns too.
+    ordered: bool,
+    /// `task stop` (`only_stops`): it runs at once.
+    stops: bool,
+    /// Watches a delegated task: nobody waits for it.
+    watches: bool,
     call_id: String,
     cancel: Arc<AtomicBool>,
     thread: ThreadId,
     handle: Option<JoinHandle<()>>,
 }
 
-/// A call that came after a stop and before any words of the user.
-struct Parked {
-    t: f64,
+/// A call of the model.
+struct Call {
+    /// Its place in the order of all calls; 0: it has just come.
+    seq: u64,
+    batch: u64,
+    asked: Asked,
     call_id: String,
     name: String,
     args: Value,
+}
+
+/// A call that came after a stop and before any words of the user.
+struct Parked {
+    t: f64,
+    call: Call,
 }
 
 /// A finished call.
@@ -194,17 +244,112 @@ struct Halt {
     waiting: bool,
     /// The microphone heard a voice since the stop.
     heard: bool,
-    /// When it last did.
-    voice_t: f64,
+    /// When it last did, before the stop too.
+    voice_t: Option<f64>,
+    /// The user spoke when the stop came, and has not paused since: the rest
+    /// of that sentence is no new voice.
+    mid_voice: bool,
     /// This model tells when the user starts to speak (`Activity`).
     tells_speech: bool,
+    /// The model has begun a turn that has not ended, and its newest word in
+    /// it was a call.
+    mid_turn: bool,
+    calling: bool,
+    /// That turn is from before the stop: what it calls is no new request.
+    old_turn: bool,
+    /// When the user last said something the model has not answered yet.
+    said_t: Option<f64>,
+    typed: Typed,
+    /// Calls refused since the stop.
+    refused: u32,
+}
+
+/// Words the user typed after a stop, for a model without response ids: they
+/// let through the calls of its reply to them, and no others.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Typed {
+    #[default]
+    No,
+    /// Sent (when), and an older turn is still to end.
+    Sent(f64),
+    /// What the model does now is the reply.
+    Reply,
 }
 
 impl Halt {
     /// No call may start: the next one is from before a stop, or the user
     /// has asked for nothing since.
-    fn shut(&self) -> bool {
-        self.waiting || self.passed != self.stops
+    fn shut(&self, now: f64) -> bool {
+        self.passed != self.stops || (!self.replies(now) && (self.waiting || self.in_old_turn(now)))
+    }
+
+    fn replies(&self, now: f64) -> bool {
+        match self.typed {
+            Typed::No => false,
+            Typed::Sent(t) => now - t >= QUIET_S, // no end of a turn came: there was none
+            Typed::Reply => true,
+        }
+    }
+
+    fn in_old_turn(&self, now: f64) -> bool {
+        self.old_turn && now - self.stopped_t < QUIET_S
+    }
+
+    fn stop(&mut self, now: f64, silence_s: f64) {
+        self.stops += 1;
+        self.stopped_t = now;
+        self.waiting = true;
+        self.heard = false;
+        self.mid_voice = self.voice_t.is_some_and(|t| now - t < silence_s);
+        self.typed = Typed::No;
+        self.refused = 0;
+    }
+
+    /// The microphone hears a voice.
+    fn voice(&mut self, now: f64, silence_s: f64) {
+        if self.waiting {
+            self.mid_voice &= self.voice_t.is_some_and(|t| now - t < silence_s);
+            self.heard |= !self.mid_voice;
+        }
+        self.voice_t = Some(now);
+    }
+
+    /// The model speaks or calls a tool. (Not its transcript: Gemini sends that
+    /// on its own, in no promised order.)
+    fn output(&mut self, call: bool, now: f64) {
+        self.mid_turn = true;
+        self.calling = call;
+        // Nobody has asked for anything since the stop: it is an older turn.
+        if self.waiting && !self.heard && !self.replies(now) {
+            self.old_turn = true;
+        }
+    }
+
+    /// The model's turn is over, or was cut off.
+    fn turn_end(&mut self, cut_off: bool) {
+        match self.typed {
+            Typed::Sent(_) => self.typed = Typed::Reply,
+            // After a call the reply goes on with its result.
+            Typed::Reply if self.mid_turn && (cut_off || !self.calling) => self.typed = Typed::No,
+            _ => {}
+        }
+        self.mid_turn = false;
+        self.old_turn = false;
+        self.said_t = None;
+    }
+
+    /// The events from here on came after stop `n`.
+    fn mark(&mut self, n: u64) {
+        self.passed = n;
+        self.old_turn = self.mid_turn;
+    }
+
+    /// The events from here on came after the words typed after stop `n`.
+    fn typed(&mut self, n: u64, now: f64) {
+        if n == self.stops {
+            let older = self.mid_turn || self.said_t.is_some_and(|t| now - t < QUIET_S);
+            self.typed = if older { Typed::Sent(now) } else { Typed::Reply };
+        }
     }
 
     /// The user starts to speak. Only a start after the stop is new input: the
@@ -214,6 +359,7 @@ impl Halt {
         self.tells_speech = true;
         if self.passed == self.stops {
             self.waiting = false;
+            self.old_turn = false;
         }
     }
 
@@ -228,7 +374,7 @@ impl Halt {
     /// while the user speaks: the model answers a sentence only after
     /// `silence_s` without a voice, so that call is about an older one.
     fn may_wait(&self, now: f64, silence_s: f64) -> bool {
-        self.words_count(now) && (!self.heard || now - self.voice_t >= silence_s)
+        self.words_count(now) && !self.in_old_turn(now) && (!self.heard || self.voice_t.is_none_or(|t| now - t >= silence_s))
     }
 
     fn words(&mut self, now: f64) {
@@ -259,6 +405,10 @@ struct Inner {
     /// Calls that wait for the user's words, oldest first: Gemini promises
     /// no order between the two.
     parked: Vec<Parked>,
+    /// The newest batches with a call that failed.
+    failed: VecDeque<u64>,
+    /// Batches whose action the model has not seen yet, and when it was done.
+    unseen: HashMap<u64, f64>,
     repeated_calls: u64,
     agent_text: String,
     user_text: String,
@@ -267,6 +417,14 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether run `id` is not next yet: a call before it, of the same turn or
+    /// on the same screen, has no answer so far.
+    fn waits(&self, id: u64) -> bool {
+        let Some(me) = self.runs.get(&id).filter(|r| !r.stops) else { return false };
+        let before = |r: &ToolRun| r.seq < me.seq && !r.watches;
+        self.runs.values().any(|r| before(r) && (r.stops || r.batch == me.batch || (r.ordered && me.ordered)))
+    }
+
     /// Note the answer to a call, before anybody can find the call gone.
     fn answer(&mut self, call_id: &str, result: &Value, dropped: bool) {
         if call_id.is_empty() {
@@ -288,7 +446,7 @@ impl Inner {
         out.into_iter()
             .map(|p| {
                 let result = refusal(error);
-                self.answer(&p.call_id, &result, true);
+                self.answer(&p.call.call_id, &result, true);
                 (p, result)
             })
             .collect()
@@ -318,7 +476,11 @@ pub struct LiveAgent {
     idle_gap_s: f64,
     busy_hold_s: f64,
     inner: Mutex<Inner>,
+    /// With `inner`: a run has ended or was cancelled.
+    next: Condvar,
     act_lock: Mutex<()>,
+    /// The screen as the model has it.
+    shown: Mutex<Shown>,
     closed: AtomicBool,
     /// The session has told the client that Live is on (`told_on`): only
     /// then may anything else of it be told, its end too.
@@ -336,6 +498,25 @@ pub struct LiveAgent {
     /// Runs once the words have come and before the calls they start.
     #[cfg(test)]
     before_parked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The newest frame that went out or looked the same, when one last went out,
+/// and which.
+#[derive(Default)]
+struct Shown {
+    seq: u64,
+    sent: Option<Instant>,
+    jpeg: Option<Arc<Vec<u8>>>,
+}
+
+/// A run is over, however it ends: the next one may begin.
+struct Leave<'a>(&'a LiveAgent, u64);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.inner().runs.remove(&self.1);
+        self.0.next.notify_all();
+    }
 }
 
 /// A started agent on its way to `told_on`. When that never comes (a return
@@ -365,7 +546,9 @@ impl LiveAgent {
             idle_gap_s: 3.0,
             busy_hold_s: 4.0,
             inner: Mutex::new(Inner { last_voice_t: -1e9, last_tool_t: -1e9, ..Inner::default() }),
+            next: Condvar::new(),
             act_lock: Mutex::new(()),
+            shown: Mutex::default(),
             closed: AtomicBool::new(false),
             on: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
@@ -436,7 +619,7 @@ impl LiveAgent {
         self.set(&self.stop);
         self.backend.close();
         lock(&self.audio_tx).take();
-        let mut threads = self.cancel_tools();
+        let mut threads = self.cancel_tools(None);
         self.s.notify();
         threads.extend(lock(&self.loops).drain(..));
         let me = std::thread::current().id();
@@ -448,15 +631,24 @@ impl LiveAgent {
         }
     }
 
-    /// Cancel the running tool calls and return their threads, so the caller
-    /// can wait until they let go of the session. The calling thread is left
-    /// alone: `task stop` is itself a tool and must finish its stop.
-    pub fn cancel_tools(&self) -> Vec<JoinHandle<()>> {
+    /// The model's own `task stop`, on its thread: cancel what it called before
+    /// that. What it called after it, in the same message too, still runs.
+    pub fn stop_earlier(&self) -> Vec<JoinHandle<()>> {
+        let me = std::thread::current().id();
+        let seq = self.inner().runs.values().find(|r| r.thread == me).map(|r| r.seq);
+        self.cancel_tools(seq)
+    }
+
+    /// Cancel the running tool calls (`before`: only those before this one) and
+    /// return their threads, so the caller can wait until they let go of the
+    /// session. The calling thread is left alone: `task stop` is itself a tool
+    /// and must finish its stop.
+    fn cancel_tools(&self, before: Option<u64>) -> Vec<JoinHandle<()>> {
         let me = std::thread::current().id();
         let mut inner = self.inner();
         let mut out = vec![];
         for run in inner.runs.values_mut() {
-            if run.thread != me {
+            if run.thread != me && before.is_none_or(|b| run.seq < b && !run.stops) {
                 run.cancel.store(true, Ordering::SeqCst);
                 if let Some(h) = run.handle.take() {
                     out.push(h);
@@ -469,9 +661,10 @@ impl LiveAgent {
                 inner.parked.clear();
                 vec![]
             }
-            false => inner.drop_parked(STOPPED, |_| true),
+            false => inner.drop_parked(STOPPED, |p| before.is_none_or(|b| p.call.seq < b)),
         };
         drop(inner);
+        self.next.notify_all();
         self.s.notify();
         self.send_dropped(dropped);
         out
@@ -485,14 +678,49 @@ impl LiveAgent {
             // is cancelled below, or finds this and never runs.
             let now = self.s.now();
             let mut inner = self.inner();
-            let h = &mut inner.halt;
-            h.stops += 1;
-            h.stopped_t = now;
-            h.waiting = true;
-            h.heard = false;
-            self.backend.mark_stop(h.stops);
+            inner.halt.stop(now, self.silence_s());
+            self.backend.mark_stop(inner.halt.stops);
         }
-        self.cancel_tools()
+        self.cancel_tools(None)
+    }
+
+    fn silence_s(&self) -> f64 {
+        f64::from(self.s.cfg.live_silence_ms) / 1000.0
+    }
+
+    /// Stopped, and what the user types can wake it (`typed`): how many stops
+    /// there have been.
+    pub fn wakes(&self) -> Option<u64> {
+        let inner = self.inner();
+        (inner.halt.waiting && self.backend.takes_text()).then_some(inner.halt.stops)
+    }
+
+    /// Words the user typed after stop `stops`, for its model: the reply to
+    /// them may act. False: they did not get there. A stop since then drops them.
+    pub fn typed(&self, text: &str, stops: u64) -> bool {
+        let now = self.s.now();
+        if self.inner().halt.stops != stops {
+            self.s.label("Paused");
+            return true;
+        }
+        {
+            // Under the lock a stop takes: one that comes now is after them.
+            let mut inner = self.inner();
+            if inner.halt.stops != stops {
+                return true; // this very moment: its label comes after ours
+            }
+            if !inner.halt.waiting || self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Err(e) = self.backend.typed(text, inner.halt.stops) {
+                note(&mut inner.metrics.errors, cut(&format!("typed: {e}"), 200));
+                return false;
+            }
+            inner.last_used_t = now;
+            note(&mut inner.trace, json!({"t": now, "typed": tail(text, 200)}));
+        }
+        self.s.emit("live.transcript", json!({"role": "user", "text": tail(text, 400), "final": true}));
+        true
     }
 
     /// Client mic PCM16 24 kHz. Never blocks the receive loop.
@@ -501,9 +729,8 @@ impl LiveAgent {
             // Here and not on the audio thread: a stop comes on this one.
             let now = self.s.now();
             let mut inner = self.inner();
-            if inner.halt.waiting && voiced(pcm, 0.01) {
-                inner.halt.heard = true;
-                inner.halt.voice_t = now;
+            if voiced(pcm, 0.01) {
+                inner.halt.voice(now, self.silence_s());
             }
         }
         if let Some(tx) = lock(&self.audio_tx).as_ref() {
@@ -525,7 +752,7 @@ impl LiveAgent {
                 }
             }
             if let Err(e) = self.backend.send_audio(&pcm, 24_000) {
-                self.inner().metrics.errors.push(cut(&format!("audio: {e}"), 200));
+                note(&mut self.inner().metrics.errors, cut(&format!("audio: {e}"), 200));
             }
         }
     }
@@ -544,8 +771,9 @@ impl LiveAgent {
     /// activity. The gate compares JPEG bytes (this brain decodes no JPEG).
     fn frames_loop(self: Arc<Self>) {
         let stop = self.stop.clone();
-        let (mut last_seq, mut last_sent, mut prev): (u64, Option<Instant>, Option<Arc<Vec<u8>>>) = (0, None, None);
+        let mut looked = 0;
         while !stop.load(Ordering::SeqCst) {
+            let last_seq = lock(&self.shown).seq.max(looked);
             let next = self.s.wait_until(Some(&stop), Duration::from_secs(5), |st| {
                 st.ring.newest().filter(|f| f.seq > last_seq).map(|_| ())
             });
@@ -555,7 +783,7 @@ impl LiveAgent {
                     // Keep the provider's idle timer away with the same frame.
                     let f = self.s.lock().ring.newest().cloned();
                     if let Some(f) = f
-                        && prev.is_some()
+                        && lock(&self.shown).jpeg.is_some()
                         && self.backend.idle_s() > self.keepalive_s
                     {
                         let _ = self.backend.send_frame(&f, "");
@@ -566,28 +794,63 @@ impl LiveAgent {
             }
             // Wait out the gap, waking early when the user starts talking.
             loop {
-                let since = last_sent.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
+                let since = lock(&self.shown).sent.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
                 let wait = self.frame_gap() - since;
                 if wait <= 0.0 || stop.load(Ordering::SeqCst) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs_f64(wait.min(0.1)));
             }
-            let Some(f) = self.s.lock().ring.newest().cloned() else { continue };
-            last_seq = f.seq;
-            if prev.as_ref().is_some_and(|p| **p == *f.jpeg) {
-                self.inner().metrics.frames_skipped += 1;
-                continue;
-            }
-            match self.backend.send_frame(&f, "") {
-                Ok(true) => {
-                    self.inner().metrics.frames_sent += 1;
-                    last_sent = Some(Instant::now());
-                    prev = Some(f.jpeg.clone());
+            let f = self.s.lock().ring.newest().cloned();
+            if let Some(f) = f {
+                match self.show(&f, false) {
+                    true => looked = f.seq,
+                    false => std::thread::sleep(Duration::from_millis(200)), // the rate cap: once more
                 }
-                Ok(false) => {}
-                Err(e) => self.inner().metrics.errors.push(cut(&format!("frame: {e}"), 200)),
             }
+        }
+    }
+
+    /// Send `f` unless the model has it, or a newer one. `now`: past the
+    /// provider's rate cap. False: that cap kept it back.
+    fn show(&self, f: &crate::frames::Frame, now: bool) -> bool {
+        let mut shown = lock(&self.shown);
+        if f.seq <= shown.seq {
+            return true;
+        }
+        if shown.jpeg.as_ref().is_some_and(|p| **p == *f.jpeg) {
+            shown.seq = f.seq;
+            self.inner().metrics.frames_skipped += 1;
+            return true;
+        }
+        let sent = if now { self.backend.send_frame_now(f, "") } else { self.backend.send_frame(f, "") };
+        match sent {
+            Ok(true) => {
+                shown.seq = f.seq;
+                shown.sent = Some(Instant::now());
+                shown.jpeg = Some(f.jpeg.clone());
+                self.inner().metrics.frames_sent += 1;
+            }
+            Ok(false) => return false,
+            Err(e) => note(&mut self.inner().metrics.errors, cut(&format!("frame: {e}"), 200)),
+        }
+        true
+    }
+
+    /// Run `id` of `batch` is done. When the turn has acted and this was its
+    /// last call, the model gets a picture taken after the action first.
+    fn show_after(&self, id: u64, batch: u64, cancel: &AtomicBool) {
+        let acted = {
+            let mut inner = self.inner();
+            if inner.runs.values().any(|r| r.batch == batch && r.seq > id && !r.stops && !r.watches) {
+                return; // the last one does it
+            }
+            inner.unseen.remove(&batch)
+        };
+        if let Some(t) = acted
+            && let Ok(Some(f)) = self.s.wait_until(Some(cancel), SHOW_WAIT, |st| st.ring.newest().filter(|f| f.t > t + 0.15).cloned())
+        {
+            self.show(&f, true);
         }
     }
 
@@ -620,7 +883,11 @@ impl LiveAgent {
         // First: words that come after the limit start none of these.
         let now = self.s.now();
         let late = self.inner().drop_parked(SHUT, |p| now - p.t >= PARK_S);
+        let calls = late.len();
         self.send_dropped(late);
+        if calls > 0 {
+            self.refuse(calls as u32);
+        }
         if let Some(ev) = ev {
             self.on_event(ev);
         }
@@ -647,13 +914,36 @@ impl LiveAgent {
     }
 
     fn trace(&self, v: Value) {
-        self.inner().trace.push(v);
+        note(&mut self.inner().trace, v);
     }
 
     fn on_event(self: &Arc<Self>, ev: LiveEvent) {
         let s = &self.s;
-        let t = (s.now() * 1000.0).round() / 1000.0;
-        if !matches!(
+        let now = s.now();
+        let t = (now * 1000.0).round() / 1000.0;
+        // What the model does while no call may start is no use of Live: one
+        // that goes on by itself does not keep it on.
+        let idles = {
+            let mut inner = self.inner();
+            let shut = inner.halt.shut(now);
+            match ev {
+                LiveEvent::TranscriptOut(_) => shut,
+                LiveEvent::AudioOut(_) => {
+                    inner.halt.output(false, now);
+                    shut
+                }
+                LiveEvent::ToolCall { .. } => {
+                    inner.halt.output(true, now);
+                    shut
+                }
+                LiveEvent::TurnComplete | LiveEvent::Interrupted => {
+                    inner.halt.turn_end(ev == LiveEvent::Interrupted);
+                    shut
+                }
+                _ => false,
+            }
+        };
+        if !idles && !matches!(
             ev,
             LiveEvent::Usage(_)
                 | LiveEvent::Error(_)
@@ -661,16 +951,19 @@ impl LiveAgent {
                 | LiveEvent::ToolCall { .. } // only one that starts: `take_call`
                 | LiveEvent::ToolCancel(_)
                 | LiveEvent::StopMark(_)
+                | LiveEvent::Typed(_)
         ) {
             self.used();
         }
         match ev {
-            LiveEvent::ToolCall { call_id, name, args } => self.take_call(call_id, name, args),
+            LiveEvent::ToolCall { call_id, name, args, batch, asked } => {
+                self.take_call(Call { seq: 0, batch, asked, call_id, name, args });
+            }
             LiveEvent::ToolCancel(ids) => {
                 let mut inner = self.inner();
                 for cid in ids {
                     // No answer, and never run when it is delivered again.
-                    inner.drop_parked("cancelled", |p| p.call_id == cid);
+                    inner.drop_parked("cancelled", |p| p.call.call_id == cid);
                     let hit = inner.runs.values().find(|r| r.call_id == cid).map(|r| r.cancel.clone());
                     if let Some(c) = hit {
                         inner.cancelled_calls.insert(cid);
@@ -678,17 +971,21 @@ impl LiveAgent {
                     }
                 }
                 drop(inner);
+                self.next.notify_all();
                 s.notify();
             }
             LiveEvent::TranscriptIn { text, last } => {
                 let (user, calls) = {
-                    let now = s.now();
                     let mut inner = self.inner();
+                    if !inner.halt.waiting {
+                        inner.halt.said_t = Some(now);
+                    }
                     inner.halt.words(now);
-                    let calls = if inner.halt.shut() { vec![] } else { std::mem::take(&mut inner.parked) };
+                    let calls = if inner.halt.shut(now) { vec![] } else { std::mem::take(&mut inner.parked) };
                     inner.user_text = if last { text } else { format!("{}{text}", inner.user_text) };
+                    keep_tail(&mut inner.user_text);
                     let user = inner.user_text.clone();
-                    inner.trace.push(json!({"t": t, "user": tail(&user, 200)}));
+                    note(&mut inner.trace, json!({"t": t, "user": tail(&user, 200)}));
                     (user, calls)
                 };
                 #[cfg(test)]
@@ -697,7 +994,7 @@ impl LiveAgent {
                 }
                 // Like calls that come now: a stop meanwhile holds them back.
                 for p in calls {
-                    self.take_call(p.call_id, p.name, p.args);
+                    self.take_call(p.call);
                 }
                 s.emit("live.transcript", json!({"role": "user", "text": tail(&user, 400), "final": last}));
             }
@@ -705,6 +1002,7 @@ impl LiveAgent {
                 let agent = {
                     let mut inner = self.inner();
                     inner.agent_text.push_str(&text);
+                    keep_tail(&mut inner.agent_text);
                     inner.agent_text.clone()
                 };
                 s.emit("live.transcript", json!({"role": "agent", "text": tail(&agent, 400), "final": false}));
@@ -717,9 +1015,10 @@ impl LiveAgent {
             LiveEvent::Activity(active) => {
                 let older = {
                     let mut inner = self.inner();
-                    inner.metrics.speech_events.push((s.now(), active));
-                    inner.trace.push(json!({"t": t, "vad": if active { "start" } else { "end" }}));
+                    note(&mut inner.metrics.speech_events, (now, active));
+                    note(&mut inner.trace, json!({"t": t, "vad": if active { "start" } else { "end" }}));
                     if active {
+                        inner.halt.said_t = Some(now);
                         inner.halt.speech();
                         inner.user_text.clear();
                         // This model does tell: what it called before this
@@ -752,19 +1051,33 @@ impl LiveAgent {
             LiveEvent::Usage(u) => self.inner().metrics.usage.add(&u),
             LiveEvent::Error(e) => {
                 let mut inner = self.inner();
-                inner.metrics.errors.push(cut(&e, 200));
+                note(&mut inner.metrics.errors, cut(&e, 200));
                 inner.last_error = Some(e);
             }
             LiveEvent::Closed => {}
-            LiveEvent::StopMark(n) => self.inner().halt.passed = n,
+            LiveEvent::StopMark(n) => self.inner().halt.mark(n),
+            LiveEvent::Typed(n) => self.inner().halt.typed(n, now),
         }
     }
 
     // ------------------------------------------------------------ tools
 
+    /// The model called these after a stop, and nobody had asked for them.
+    fn refuse(self: &Arc<Self>, calls: u32) {
+        let refused = {
+            let mut inner = self.inner();
+            inner.halt.refused += calls;
+            inner.halt.refused
+        };
+        if refused >= MAX_REFUSED {
+            let why = "it went on calling tools after your stop, so it was turned off. Your microphone and screen are no longer shared.";
+            self.s.live_ended(self, why);
+        }
+    }
+
     /// Start a call of the model, unless it ran before or a stop holds it
     /// back. On the events thread only.
-    fn take_call(self: &Arc<Self>, call_id: String, name: String, args: Value) {
+    fn take_call(self: &Arc<Self>, mut call: Call) {
         let now = self.s.now();
         let t = (now * 1000.0).round() / 1000.0;
         let mut inner = self.inner();
@@ -773,88 +1086,122 @@ impl LiveAgent {
         if self.stop.load(Ordering::SeqCst) {
             return;
         }
-        if !call_id.is_empty() {
-            let busy = inner.runs.values().any(|r| r.call_id == call_id) || inner.parked.iter().any(|p| p.call_id == call_id);
-            let answered = inner.answered.iter().find(|a| a.call_id == call_id).map(|a| (a.result.clone(), a.dropped));
+        if !call.call_id.is_empty() {
+            let same = |id: &String| *id == call.call_id;
+            let busy = inner.runs.values().any(|r| same(&r.call_id)) || inner.parked.iter().any(|p| same(&p.call.call_id));
+            let answered = inner.answered.iter().find(|a| same(&a.call_id)).map(|a| (a.result.clone(), a.dropped));
             if busy || answered.is_some() {
                 // The same call again (a reconnect that resends it):
                 // never a second click. A running call answers when it ends.
                 inner.repeated_calls += 1;
-                inner.trace.push(json!({"t": t, "repeated_call": name}));
+                note(&mut inner.trace, json!({"t": t, "repeated_call": call.name}));
                 drop(inner);
                 if let Some((result, dropped)) = answered {
-                    self.reply(&call_id, &name, result, dropped);
+                    self.reply(&call.call_id, &call.name, result, dropped);
                 }
                 return;
             }
         }
-        if inner.halt.shut() && !only_stops(&name, &args) {
-            if inner.halt.may_wait(now, f64::from(self.s.cfg.live_silence_ms) / 1000.0) {
+        if call.seq == 0 {
+            inner.next_run += 1;
+            call.seq = inner.next_run;
+            if call.batch == 0 {
+                call.batch = u64::MAX - call.seq; // a turn of its own
+            }
+        }
+        let stops = only_stops(&call.name, &call.args);
+        let shut = match call.asked {
+            Asked::Old => true,
+            Asked::New => inner.halt.passed != inner.halt.stops,
+            Asked::Unknown => inner.halt.shut(now) && !stops,
+        };
+        if shut {
+            if call.asked == Asked::Unknown && inner.halt.may_wait(now, self.silence_s()) {
                 // Its words may still come: they take it from here (`turn`
                 // when they do not).
-                inner.trace.push(json!({"t": t, "parked_call": name}));
-                inner.parked.push(Parked { t: now, call_id, name, args });
+                note(&mut inner.trace, json!({"t": t, "parked_call": call.name}));
+                inner.parked.push(Parked { t: now, call });
                 return;
             }
-            inner.trace.push(json!({"t": t, "stopped_call": name}));
+            note(&mut inner.trace, json!({"t": t, "stopped_call": call.name}));
             drop(inner);
-            self.reply(&call_id, &name, refusal(SHUT), true);
+            self.reply(&call.call_id, &call.name, refusal(SHUT), true);
+            self.refuse(1);
             return;
         }
-        inner.last_used_t = now;
-        inner.next_run += 1;
-        let id = inner.next_run;
+        if !(stops && inner.halt.shut(now)) {
+            inner.last_used_t = now; // (a stop opens nothing)
+            inner.halt.refused = 0;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
+        let (seq, batch, call_id) = (call.seq, call.batch, call.call_id.clone());
+        let ordered = ["act", "draw", "check"].contains(&call.name.as_str());
         let me = self.clone();
-        let (c2, cid, nm) = (cancel.clone(), call_id.clone(), name.clone());
+        let c2 = cancel.clone();
         // Registered before it starts, so a stop always sees it.
         let spawned = std::thread::Builder::new().name("skynet-live-tool".into()).spawn(move || {
             let _scope = crate::cancel::scope(c2.clone());
-            me.tool(id, &cid, &nm, args, c2)
+            me.tool(call, c2)
         });
         if let Ok(h) = spawned {
             let thread = h.thread().id();
-            inner.runs.insert(id, ToolRun { call_id, cancel, thread, handle: Some(h) });
+            inner.runs.insert(seq, ToolRun { seq, batch, ordered, stops, watches: false, call_id, cancel, thread, handle: Some(h) });
         }
     }
 
-    fn tool(self: Arc<Self>, id: u64, call_id: &str, name: &str, args: Value, cancel: Arc<AtomicBool>) {
+    fn tool(self: Arc<Self>, call: Call, cancel: Arc<AtomicBool>) {
+        let Call { seq: id, batch, call_id, name, args, .. } = call;
+        let (call_id, name) = (call_id.as_str(), name.as_str());
         #[cfg(test)]
         if let Some(hook) = { lock(&self.before_tool).take() } {
             hook();
         }
-        let t0 = self.s.now();
+        let _leave = Leave(&self, id);
         // Under the lock a stop takes: a call cancelled by now never runs.
-        let begun = {
+        let (begun, skip) = {
             let mut inner = self.inner();
-            inner.last_tool_t = t0;
-            !cancel.load(Ordering::SeqCst)
+            while inner.waits(id) && !cancel.load(Ordering::SeqCst) {
+                inner = self.next.wait_timeout(inner, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            inner.last_tool_t = self.s.now();
+            (!cancel.load(Ordering::SeqCst), inner.failed.contains(&batch) && !only_stops(name, &args))
         };
-        let result = match begun.then(|| self.run_tool(name, &args, &cancel)) {
+        let t0 = self.s.now();
+        let result = match (begun && !skip).then(|| self.run_tool(name, &args, &cancel)) {
             Some(Ok(r)) => r,
             Some(Err(e)) => json!({"ok": false, "error": cut(&e, 200)}),
-            None => Value::Null, // replaced below
+            None => refusal(NOT_RUN), // or replaced below
         };
         let cancelled = cancel.load(Ordering::SeqCst);
-        let silent = cancelled && self.inner().cancelled_calls.remove(call_id);
         let result = if cancelled { json!({"ok": false, "error": STOPPED}) } else { result };
         let done = self.s.now();
         {
             let mut inner = self.inner();
             inner.last_tool_t = done;
             let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            inner.metrics.tool_calls.push(json!({"t": t0, "done_t": done, "name": name, "args": args, "ok": ok}));
-            inner.trace.push(json!({"t": (t0 * 1000.0).round() / 1000.0, "ms": ((done - t0) * 1000.0).round(),
-                                    "tool": name, "args": args, "result": result}));
+            if only_stops(name, &args) {
+                inner.failed.retain(|b| *b != batch); // what comes after it is new
+            } else if !ok && !skip && (!cancelled || inner.cancelled_calls.contains(call_id)) {
+                inner.failed.push_back(batch);
+                if inner.failed.len() > 64 {
+                    inner.failed.pop_front();
+                }
+            }
+            inner.metrics.calls += 1;
+            note(&mut inner.metrics.tool_calls, json!({"t": t0, "done_t": done, "name": name, "args": args, "ok": ok}));
+            note(&mut inner.trace, json!({"t": (t0 * 1000.0).round() / 1000.0, "ms": ((done - t0) * 1000.0).round(),
+                                          "tool": name, "args": args, "result": result}));
         }
-        if silent {
+        self.show_after(id, batch, &cancel);
+        // A stop may have come since: what the call did stands, and the model
+        // is not asked to go on.
+        let stopped = cancel.load(Ordering::SeqCst);
+        if stopped && self.inner().cancelled_calls.remove(call_id) {
             // Cancelled by the model: no reply, and never run again.
             self.inner().answer(call_id, &refusal("cancelled"), false);
         } else {
-            self.reply(call_id, name, result, !begun);
+            self.reply(call_id, name, result, !begun || stopped);
         }
-        let mut inner = self.inner();
-        inner.runs.remove(&id);
     }
 
     /// `dropped`: a stop kept the call from running, so the model gets its
@@ -866,7 +1213,7 @@ impl LiveAgent {
 
     fn send_dropped(&self, calls: Vec<(Parked, Value)>) {
         for (p, result) in calls {
-            self.send(&p.call_id, &p.name, &result, true);
+            self.send(&p.call.call_id, &p.call.name, &result, true);
         }
     }
 
@@ -876,7 +1223,7 @@ impl LiveAgent {
             false => self.backend.send_tool_result(call_id, name, result),
         };
         if let Err(e) = sent {
-            self.inner().metrics.errors.push(cut(&format!("tool reply: {e}"), 200));
+            note(&mut self.inner().metrics.errors, cut(&format!("tool reply: {e}"), 200));
         }
     }
 
@@ -939,10 +1286,7 @@ impl LiveAgent {
     /// pointer action only lands near something `find` returned.
     fn resolve_line(&self, line: &str, cancel: &AtomicBool) -> Result<String, String> {
         let m_verb = verb_re().captures(line);
-        let verb = m_verb.as_ref().map_or(String::new(), |m| {
-            let v = m[1].to_lowercase();
-            VERB_ALIASES.iter().find(|(a, _)| *a == v).map_or(v, |(_, b)| b.to_string())
-        });
+        let verb = verb_of(line);
         let mut resolved = line.to_string();
         let ref_verb = POINTER.contains(&verb.as_str()) || verb == "point";
         if ref_verb && ref_re().is_match(&resolved).unwrap_or(false) {
@@ -1026,12 +1370,20 @@ impl LiveAgent {
                 Ok(r) => r,
                 Err(e) => return Ok(json!({"ok": false, "done": done, "error": e})),
             };
+            let changes = crate::routines::MUTATING.contains(&verb_of(&resolved).as_str());
             let out = self.s.live_act(&[resolved], cancel, self.scripted())?;
             let status = out.last().cloned().unwrap_or_else(|| "no result".into());
             done.push(status.clone());
-            self.inner().last_act_t = Some(self.s.now());
+            let now = self.s.now();
+            let mut inner = self.inner();
+            inner.last_act_t = Some(now);
             if act_failed(&status) {
                 return Ok(json!({"ok": false, "done": done, "error": status}));
+            }
+            if changes {
+                let me = std::thread::current().id();
+                let batch = inner.runs.values().find(|r| r.thread == me).map(|r| r.batch);
+                inner.unseen.extend(batch.map(|b| (b, now)));
             }
         }
         Ok(json!({"ok": true, "done": done}))
@@ -1136,7 +1488,7 @@ impl LiveAgent {
                 let state = s.describe(id).map(|d| d["state"].clone()).unwrap_or(json!("active"));
                 // A watcher counts as a running tool: frames stay fast, and a
                 // stop cancels it (no note then).
-                let me = self.clone();
+                let agent = self.clone();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let c = cancel.clone();
                 let mut inner = self.inner();
@@ -1145,12 +1497,15 @@ impl LiveAgent {
                 }
                 inner.next_run += 1;
                 let n = inner.next_run;
+                let me = std::thread::current().id();
+                let seq = inner.runs.values().find(|r| r.thread == me).map_or(n, |r| r.seq);
                 let watcher = std::thread::Builder::new()
                     .name("skynet-live-delegate".into())
-                    .spawn(move || me.watch_delegate(n, id, c));
+                    .spawn(move || agent.watch_delegate(n, id, c));
                 if let Ok(h) = watcher {
                     let thread = h.thread().id();
-                    inner.runs.insert(n, ToolRun { call_id: String::new(), cancel, thread, handle: Some(h) });
+                    let (batch, call_id) = (u64::MAX - n, String::new());
+                    inner.runs.insert(n, ToolRun { seq, batch, ordered: false, stops: false, watches: true, call_id, cancel, thread, handle: Some(h) });
                 }
                 drop(inner);
                 Ok(json!({"ok": true, "task_id": id, "state": state,
@@ -1180,6 +1535,7 @@ impl LiveAgent {
     }
 
     fn watch_delegate(self: Arc<Self>, run: u64, task_id: i64, cancel: Arc<AtomicBool>) {
+        let _leave = Leave(&self, run);
         let ended = loop {
             match self.s.wait_until(Some(&cancel), Duration::from_secs(1), |st| (!st.job_running()).then_some(())) {
                 Ok(Some(())) => break true,
@@ -1195,9 +1551,12 @@ impl LiveAgent {
             let state = d["state"].as_str().unwrap_or_default().to_string();
             // The prompt names the assistant SkyNet: the note says so too.
             let msg = cut(&format!("[SkyNet note] Delegated task #{task_id} ended ({state}): {note}"), 500);
-            let _ = self.backend.send_text(&msg);
+            // Under the lock a stop takes: after one, nobody asks the model to go on.
+            let _inner = self.inner();
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = self.backend.send_text(&msg);
+            }
         }
-        self.inner().runs.remove(&run);
     }
 
     // ------------------------------------------------------------ report
@@ -1214,7 +1573,7 @@ impl LiveAgent {
             "frames_per_min": (m.frames_sent as f64 / mins * 10.0).round() / 10.0,
             "crops_sent": 0,
             "audio_s": (m.audio_s * 10.0).round() / 10.0,
-            "tool_calls": m.tool_calls.len(),
+            "tool_calls": m.calls,
             "usage": m.usage.to_json(),
             "cost_usd": (m.usage.cost(&self.backend.model()) * 1e5).round() / 1e5,
             "resolver": stats,
@@ -1245,6 +1604,13 @@ fn lines_arg(v: Option<&Value>) -> Result<Vec<String>, String> {
 
 fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// A turn without an end does not grow for good.
+fn keep_tail(s: &mut String) {
+    if s.len() > 8 * KEEP_TEXT {
+        *s = tail(s, KEEP_TEXT);
+    }
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -1394,7 +1760,7 @@ mod tests {
             let _ = self.asked.send(());
             // A test that failed dropped its sender: nothing waits for good.
             lock(&self.go).recv().ok()?;
-            Some(LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "too late"}) })
+            Some(LiveEvent::ToolCall { call_id: "c1".into(), name: "say".into(), args: json!({"text": "too late"}), batch: 1, asked: Asked::Unknown })
         }
         fn close(&self) {}
         fn mark_stop(&self, _n: u64) {}
@@ -1476,9 +1842,22 @@ mod tests {
         answers: Mutex<Vec<(String, Value)>>,
         /// The ids answered without asking the model to go on.
         quiet: Mutex<Vec<String>>,
+        /// It takes typed words, and these came.
+        takes_text: bool,
+        typed: Mutex<Vec<String>>,
+        /// Its rate cap takes no frame now.
+        capped: AtomicBool,
     }
 
     impl LiveBackend for Model {
+        fn takes_text(&self) -> bool {
+            self.takes_text
+        }
+        fn typed(&self, text: &str, n: u64) -> Result<(), String> {
+            lock(&self.typed).push(text.into());
+            self.say(LiveEvent::Typed(n));
+            Ok(())
+        }
         fn drop_tool_call(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
             lock(&self.quiet).push(call_id.into());
             self.send_tool_result(call_id, name, result)
@@ -1499,7 +1878,7 @@ mod tests {
             Ok(())
         }
         fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
-            Ok(true)
+            Ok(!self.capped.load(Ordering::SeqCst))
         }
         fn send_text(&self, _text: &str) -> Result<(), String> {
             Ok(())
@@ -1513,7 +1892,13 @@ mod tests {
         }
         fn close(&self) {}
         fn mark_stop(&self, n: u64) {
-            lock(&self.said).push_back(LiveEvent::StopMark(n));
+            self.say(LiveEvent::StopMark(n));
+        }
+    }
+
+    impl Model {
+        fn say(&self, ev: LiveEvent) {
+            lock(&self.said).push_back(ev);
         }
     }
 
@@ -1534,7 +1919,7 @@ mod tests {
 
         fn with(set: impl FnOnce(&mut LiveAgent)) -> Stage {
             let (mut a, rx) = agent();
-            let m = Arc::new(Model::default());
+            let m = Arc::new(Model { takes_text: true, ..Model::default() });
             let own = Arc::get_mut(&mut a).unwrap();
             own.backend = m.clone();
             set(own);
@@ -1544,11 +1929,29 @@ mod tests {
         }
 
         fn say(&self, ev: LiveEvent) {
-            lock(&self.m.said).push_back(ev);
+            self.m.say(ev);
         }
 
         fn call(&self, id: &str, name: &str, args: Value) {
-            self.say(LiveEvent::ToolCall { call_id: id.into(), name: name.into(), args });
+            self.turn_call(0, Asked::Unknown, id, name, args);
+        }
+
+        /// A call of the model's turn `batch`.
+        fn turn_call(&self, batch: u64, asked: Asked, id: &str, name: &str, args: Value) {
+            self.say(LiveEvent::ToolCall { call_id: id.into(), name: name.into(), args, batch, asked });
+        }
+
+        /// The ids answered since the last look, and with which error.
+        fn answers(&self) -> Vec<(String, String)> {
+            let all = std::mem::take(&mut *lock(&self.m.answers));
+            all.into_iter().map(|(id, r)| (id, r["error"].as_str().unwrap_or("").to_string())).collect()
+        }
+
+        /// The events so far are handled; the tools they started may go on.
+        fn hand_over(&self) {
+            while let Some(ev) = self.m.next_event(Duration::ZERO) {
+                self.a.turn(Some(ev));
+            }
         }
 
         /// A `say` whose text is its id: what ran is seen at the client.
@@ -1559,9 +1962,7 @@ mod tests {
         /// The events loop goes on: everything that waits is handled, and the
         /// tools it started have ended.
         fn step(&self) {
-            while let Some(ev) = self.m.next_event(Duration::ZERO) {
-                self.a.turn(Some(ev));
-            }
+            self.hand_over();
             self.a.turn(None);
             let started: Vec<JoinHandle<()>> = self.a.inner().runs.values_mut().filter_map(|r| r.handle.take()).collect();
             for h in started {
@@ -1733,8 +2134,21 @@ mod tests {
         st.step();
         assert_eq!(st.ran(), NONE);
         assert_eq!(st.cancelled(), ["late"]);
+        // The rest of the sentence the stop fell into is not new, and neither
+        // is a call of the turn that ran then.
         st.a.feed_audio(&loud());
         st.words();
+        st.call_say("late2");
+        st.step();
+        assert_eq!(st.cancelled(), ["late2"]);
+        st.a.s.clock.set(101.0);
+        st.a.feed_audio(&loud());
+        st.words();
+        st.call_say("late3");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["late3"]);
+        st.say(LiveEvent::Interrupted);
         st.call_say("new");
         st.step();
         assert_eq!(st.ran(), ["new"]);
@@ -1987,21 +2401,284 @@ mod tests {
         assert!(st.a.idle_too_long().is_none());
     }
 
-    /// Typed text goes to the planner: Live has heard nothing new.
+    fn type_text(st: &Stage, text: &str) {
+        let typed = json!({"type": "input.text.append", "id": "evt_1", "session": null, "ts": 0.0, "data": {"text": text}});
+        st.a.s.receive_text(&typed.to_string()).unwrap();
+    }
+
+    /// Typed after a stop: Live's model does it (and no task does it too), and
+    /// only the reply to it may act.
     #[test]
-    fn typing_starts_a_task_and_does_not_wake_live() {
+    fn typing_after_a_stop_wakes_live_for_the_reply() {
         let st = Stage::new();
         st.call_say("old");
         st.a.s.stop(true);
-        let typed = json!({"type": "input.text.append", "id": "evt_1", "session": null, "ts": 0.0, "data": {"text": "scroll down"}});
-        st.a.s.receive_text(&typed.to_string()).unwrap();
-        assert_eq!(st.a.s.lock().tasks.list().len(), 1, "the task runs as ever");
-        st.call_say("late");
+        st.call_say("late"); // of a turn from before the stop, which has not ended
+        type_text(&st, "scroll down");
+        assert_eq!(*lock(&st.m.typed), ["scroll down"]);
+        assert!(st.a.s.lock().tasks.list().is_empty(), "done twice");
+        assert!(st.told().iter().any(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Listening"));
+        st.call_say("late2");
         st.step();
         assert_eq!(st.ran(), NONE);
-        assert_eq!(st.cancelled(), ["old", "late"]);
+        assert_eq!(st.cancelled(), ["old", "late", "late2"]);
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("new");
+        st.step();
+        st.say(LiveEvent::TurnComplete); // the reply goes on with the result
+        st.call_say("new2");
+        st.step();
+        assert_eq!(st.ran(), ["new", "new2"]);
+        lock(&st.m.answers).clear();
+        st.say(LiveEvent::AudioOut(vec![1]));
+        st.say(LiveEvent::TranscriptOut("Done".into()));
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("more");
+        st.step();
+        assert_eq!(st.ran(), NONE, "the reply is over");
+        assert_eq!(st.cancelled(), ["more"]);
+        // Nothing runs: what comes next is the reply. And a stop ends that.
+        type_text(&st, "scroll up");
+        st.step();
         st.a.s.stop(true);
+        st.call_say("stopped");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["stopped"]);
+        // One that came between the words and their mark is after them.
+        type_text(&st, "scroll left");
+        st.a.s.stop(true);
+        st.call_say("stopped2");
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["stopped2"]);
+        // And one that came before they went out drops them.
+        lock(&st.m.typed).clear();
+        assert!(st.a.typed("scroll right", 1));
+        assert_eq!(*lock(&st.m.typed), NONE);
         st.nothing_left();
+    }
+
+    #[test]
+    fn a_noise_before_a_stop_is_no_older_request() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        st.a.feed_audio(&loud());
+        st.say(LiveEvent::AudioOut(vec![1]));
+        st.say(LiveEvent::TurnComplete);
+        st.say(LiveEvent::TranscriptOut("late".into()));
+        st.step();
+        st.a.s.stop(true);
+        st.a.s.clock.set(103.0);
+        type_text(&st, "scroll down");
+        st.call_say("reply");
+        st.step();
+        assert_eq!(st.ran(), ["reply"]);
+    }
+
+    /// Calls that waited for words in vain count, and its own stop is no use.
+    #[test]
+    fn a_model_that_goes_on_long_after_a_stop_is_turned_off_too() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        st.a.s.stop(true);
+        for i in 0..MAX_REFUSED {
+            assert_eq!(st.a.inner().halt.refused, i);
+            st.a.s.clock.set(120.0 + 10.0 * f64::from(i));
+            st.call(&format!("s{i}"), "task", json!({"op": "stop"}));
+            st.call_say(&format!("c{i}"));
+            st.step();
+            st.at(124.0 + 10.0 * f64::from(i));
+        }
+        assert!(st.a.s.lock().live.is_none());
+        assert_eq!(st.ran(), NONE);
+    }
+
+    /// A frame the rate cap kept back is not one the model has.
+    #[test]
+    fn a_frame_that_did_not_go_out_is_sent_after_an_action() {
+        let st = Stage::with(|_| ());
+        let f = st.a.s.lock().ring.newest().cloned().unwrap();
+        st.m.capped.store(true, Ordering::SeqCst);
+        assert!(!st.a.show(&f, false));
+        st.m.capped.store(false, Ordering::SeqCst);
+        assert!(st.a.show(&f, true));
+        assert_eq!(st.a.inner().metrics.frames_sent, 1);
+        assert!(st.a.show(&f, true));
+        assert_eq!(st.a.inner().metrics.frames_sent, 1, "the model has it");
+    }
+
+    /// Typed words are a task as ever while Live is not stopped, and with a
+    /// model that takes no text.
+    #[test]
+    fn typing_is_a_task_when_live_does_not_take_it() {
+        let st = Stage::new();
+        type_text(&st, "scroll down");
+        assert_eq!(st.a.s.lock().tasks.list().len(), 1);
+        assert_eq!(*lock(&st.m.typed), NONE);
+        st.a.s.stop(true);
+
+        let st = Stage::with(|a| a.backend = Arc::new(crate::live_backends::FakeBackend::new("t", Some(vec![]), 300)));
+        st.a.s.stop(true);
+        type_text(&st, "scroll down");
+        assert_eq!(st.a.s.lock().tasks.list().len(), 1);
+        st.a.s.stop(true);
+    }
+
+    /// A model that names its responses: the ids decide, not the gate.
+    #[test]
+    fn a_call_of_a_response_asked_for_after_the_stop_runs_and_an_older_one_never() {
+        let st = Stage::new();
+        let say = |asked, id: &str| st.turn_call(0, asked, id, "say", json!({"text": id}));
+        st.a.s.stop(true);
+        say(Asked::Old, "old");
+        say(Asked::New, "typed");
+        st.step();
+        assert_eq!(st.ran(), ["typed"]);
+        st.say(LiveEvent::Activity(true));
+        say(Asked::Old, "old2");
+        st.turn_call(0, Asked::Old, "old3", "task", json!({"op": "stop"}));
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        lock(&st.m.answers).retain(|(id, _)| id != "typed");
+        assert_eq!(st.cancelled(), ["old", "old2", "old3"]);
+        // New when it came, and the stop is newer.
+        say(Asked::New, "c1");
+        st.a.s.stop(true);
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        assert_eq!(st.cancelled(), ["c1"]);
+    }
+
+    /// Two acts, the first slow: the second waits for it, in one turn and over
+    /// two. `client` answers the lines as they come.
+    #[test]
+    fn calls_run_in_the_order_the_model_gave_them() {
+        for batches in [[1, 1, 1], [1, 2, 3]] {
+            let st = Stage::with(|a| {
+                a.before_tool = Mutex::new(Some(Box::new(|| std::thread::sleep(Duration::from_millis(200)))));
+            });
+            for (b, (id, line)) in batches.into_iter().zip([("c1", "press a"), ("c2", "press b"), ("c3", "press c")]) {
+                st.turn_call(b, Asked::Unknown, id, "act", json!({"lines": [line]}));
+            }
+            st.hand_over();
+            let mut lines = vec![];
+            while lines.len() < 3 {
+                let Some(m) = message(st.rx.recv_timeout(LONG).unwrap()) else { continue };
+                if m["type"] == "computer.commands" {
+                    let c = &m["data"]["cmds"][0];
+                    lines.push(c["line"].as_str().unwrap()[..7].to_string());
+                    let r = json!({"results": [{"cmd_id": c["cmd_id"], "ok": true, "at": 1.0}]});
+                    let env = json!({"type": "computer.command.results", "id": "e", "session": null, "ts": 0.0, "data": r});
+                    st.a.s.receive_text(&env.to_string()).unwrap();
+                }
+            }
+            assert_eq!(lines, ["press a", "press b", "press c"], "{batches:?}");
+            st.step();
+            assert_eq!(st.answers().into_iter().map(|a| a.0).collect::<Vec<_>>(), ["c1", "c2", "c3"], "answered in order too");
+            st.nothing_left();
+        }
+    }
+
+    #[test]
+    fn a_failed_call_takes_the_rest_of_its_turn_with_it() {
+        let st = Stage::with(|a| {
+            a.before_tool = Mutex::new(Some(Box::new(|| std::thread::sleep(Duration::from_millis(100)))));
+        });
+        st.turn_call(1, Asked::Unknown, "c1", "act", json!({"lines": ["click 5 5"]}));
+        st.turn_call(1, Asked::Unknown, "c2", "say", json!({"text": "sent it"}));
+        st.turn_call(2, Asked::Unknown, "c3", "say", json!({"text": "next turn"}));
+        st.step();
+        assert_eq!(st.ran(), ["next turn"]);
+        let mut got = st.answers();
+        got.retain(|(id, _)| id != "c1");
+        got.sort();
+        assert_eq!(got, [("c2".to_string(), NOT_RUN.to_string()), ("c3".to_string(), String::new())]);
+        assert_eq!(*lock(&st.m.quiet), NONE, "the model goes on");
+        // "Stop that and say hi": the failure was before the stop.
+        st.turn_call(3, Asked::Unknown, "c4", "nonsense", json!({}));
+        st.step();
+        st.turn_call(3, Asked::Unknown, "c5", "task", json!({"op": "stop"}));
+        st.turn_call(3, Asked::Unknown, "c6", "say", json!({"text": "hi"}));
+        st.step();
+        assert_eq!(st.ran(), ["hi"]);
+    }
+
+    /// The model's own stop, in one message with other calls: what is before it
+    /// ends, what is after it runs.
+    #[test]
+    fn the_models_own_stop_ends_only_what_came_before_it() {
+        let st = Stage::new();
+        st.turn_call(1, Asked::Unknown, "c1", "act", json!({"lines": ["press enter"]}));
+        st.hand_over();
+        while message(st.rx.recv_timeout(LONG).unwrap()).is_none_or(|m| m["type"] != "computer.commands") {}
+        st.turn_call(1, Asked::Unknown, "c2", "say", json!({"text": "before"}));
+        st.turn_call(2, Asked::Unknown, "c3", "say", json!({"text": "never held"}));
+        st.turn_call(3, Asked::Unknown, "c4", "task", json!({"op": "stop"}));
+        st.turn_call(3, Asked::Unknown, "c5", "say", json!({"text": "after"}));
+        st.step();
+        let ran = st.ran();
+        assert!(ran.contains(&"after".to_string()) && !ran.contains(&"before".to_string()), "{ran:?}");
+        let got = st.answers();
+        let of = |id: &str| got.iter().find(|a| a.0 == id).unwrap().1.clone();
+        assert_eq!([of("c1"), of("c2"), of("c4"), of("c5")], [STOPPED, STOPPED, "", ""]);
+        st.nothing_left();
+    }
+
+    /// A user stop drops every call that waits its turn, of every message, and
+    /// the model's own stop does not save one that came after it.
+    #[test]
+    fn a_user_stop_drops_the_calls_that_wait_their_turn() {
+        let st = Stage::new();
+        st.turn_call(1, Asked::New, "c1", "act", json!({"lines": ["press enter"]}));
+        st.hand_over();
+        while message(st.rx.recv_timeout(LONG).unwrap()).is_none_or(|m| m["type"] != "computer.commands") {}
+        st.turn_call(1, Asked::New, "c2", "say", json!({"text": "c2"}));
+        st.turn_call(2, Asked::New, "c3", "act", json!({"lines": ["press tab"]}));
+        st.turn_call(2, Asked::New, "c4", "say", json!({"text": "c4"}));
+        st.hand_over();
+        st.a.s.stop(true);
+        st.step();
+        assert_eq!(st.ran(), NONE);
+        let mut got = st.cancelled();
+        got.sort();
+        assert_eq!(got, ["c1", "c2", "c3", "c4"]);
+        assert_eq!(lock(&st.m.quiet).len(), 4, "nobody asks the model to go on");
+        assert_eq!(st.a.tool_calls().iter().filter(|c| c["ok"] == true).count(), 0);
+        st.nothing_left();
+    }
+
+    #[test]
+    fn a_model_that_goes_on_after_a_stop_is_turned_off() {
+        let st = Stage::new();
+        st.a.s.stop(true);
+        for i in 0..MAX_REFUSED {
+            assert!(st.a.s.lock().live.is_some(), "{i}");
+            st.call_say(&format!("c{i}"));
+            st.step();
+        }
+        assert!(st.a.s.lock().live.is_none());
+        let off = st.told().into_iter().find(|m| m["type"] == "live.state").unwrap();
+        assert!(off["data"]["error"].as_str().unwrap().contains("after your stop"), "{off}");
+        // And one that only talks does not keep a stopped Live on.
+        let st = Stage::new();
+        st.a.s.clock.set(1.0);
+        st.a.s.stop(true);
+        st.a.s.clock.set(st.a.s.cfg.live_idle_s + 2.0);
+        st.say(LiveEvent::TranscriptOut("Sure".into()));
+        st.say(LiveEvent::TurnComplete);
+        st.step();
+        assert!(st.a.idle_too_long().is_some());
+    }
+
+    #[test]
+    fn histories_do_not_grow_for_good() {
+        let mut list = vec![];
+        (0..3 * KEEP).for_each(|i| note(&mut list, i));
+        assert!(list.len() <= KEEP && list.last() == Some(&(3 * KEEP - 1)), "{}", list.len());
+        let mut text = "ab".repeat(5 * KEEP_TEXT);
+        keep_tail(&mut text);
+        assert_eq!(text.len(), KEEP_TEXT);
     }
 
     /// "Stop" said to Live gets through a gate that is shut, and nothing else

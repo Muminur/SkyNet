@@ -305,6 +305,23 @@ fn read_until(ws: &mut WebSocket<TcpStream>, got: &mut Vec<Value>, f: impl Fn(&V
     }
 }
 
+/// For a while, no response is asked for (the server would refuse it).
+fn nothing_asked(ws: &mut WebSocket<TcpStream>, got: &mut Vec<Value>) {
+    let from = got.len();
+    ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        match ws.read() {
+            Ok(Message::Text(t)) => got.push(serde_json::from_str(t.as_str()).unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    ws.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(!got[from..].iter().any(|v| v["type"] == "response.create"), "{:?}", &got[from..]);
+}
+
 /// OpenAI's answers to a session it takes.
 fn take_session(ws: &mut WebSocket<TcpStream>) {
     send(ws, json!({"type": "session.created", "session": {}}));
@@ -577,14 +594,19 @@ fn openai_realtime_session_update_function_calls_and_transcripts() {
         assert_eq!(img["item"]["id"], "img_000001");
         assert!(img["item"]["content"][0]["image_url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
         // An interrupted call is ignored; a completed one runs.
-        send(&mut ws, json!({"type": "response.output_item.done", "item": {"type": "function_call", "status": "incomplete",
+        send(&mut ws, json!({"type": "response.created", "response": {"id": "r1", "metadata": null}}));
+        send(&mut ws, json!({"type": "response.output_item.done", "response_id": "r1", "item": {"type": "function_call", "status": "incomplete",
             "call_id": "c8", "name": "say", "arguments": "{\"text\": \"no\"}"}}));
-        send(&mut ws, json!({"type": "response.output_item.done", "item": {"type": "function_call", "status": "completed",
+        send(&mut ws, json!({"type": "response.output_item.done", "response_id": "r1", "item": {"type": "function_call", "status": "completed",
             "call_id": "c9", "name": "say", "arguments": "{\"text\": \"yo\"}"}}));
         let out = read_until(&mut ws, &mut got, |v| v["item"]["type"] == "function_call_output");
         assert_eq!(out["item"]["call_id"], "c9");
         assert_eq!(out["item"]["output"], "{\"ok\": true}");
-        read_until(&mut ws, &mut got, |v| v["type"] == "response.create");
+        // Only one response may run at a time: the next is asked for once this one is done.
+        nothing_asked(&mut ws, &mut got);
+        send(&mut ws, json!({"type": "response.done", "response": {"id": "r1", "status": "completed"}}));
+        let next = read_until(&mut ws, &mut got, |v| v["type"] == "response.create");
+        send(&mut ws, json!({"type": "response.created", "response": {"id": "r2", "metadata": next["response"]["metadata"]}}));
         send(&mut ws, json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "say yo"}));
         send(&mut ws, json!({"type": "response.output_text.delta", "delta": "Hel"}));
         send(&mut ws, json!({"type": "response.output_text.delta", "delta": "lo"}));
@@ -702,6 +724,8 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
             });
             assert!(!got.iter().any(|v| v["type"] == "response.create"), "{who}: asked to go on after a refusal");
             if who == "gemini, words only" {
+                // The turn the stop fell into is over.
+                send(&mut ws, json!({"serverContent": {"turnComplete": true}}));
                 // No order is promised: the call can come before its words.
                 send(&mut ws, call("new"));
                 send(&mut ws, speech());
@@ -740,6 +764,126 @@ fn after_a_plain_stop_a_live_call_waits_for_the_user() {
         mock.join().unwrap();
     }
 }
+
+/// OpenAI as its documents describe it: one response at a time, each with an
+/// id and the metadata it was asked for with. A stop ends the running response
+/// and one that was on its way; typed words get a reply that may act.
+#[test]
+fn openai_asks_once_per_response_and_a_stop_ends_what_was_asked_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, step) = std::sync::mpsc::channel::<&'static str>();
+    let (done, all_done) = std::sync::mpsc::channel::<()>();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        let ws = &mut ws;
+        let mut got = vec![];
+        let created = |ws: &mut _, id: &str, meta: &Value| send(ws, json!({"type": "response.created", "response": {"id": id, "metadata": meta}}));
+        let ended = |ws: &mut _, id: &str, status: &str| send(ws, json!({"type": "response.done", "response": {"id": id, "status": status}}));
+        let call = |ws: &mut _, resp: &str, id: &str, name: &str, args: Value| {
+            send(ws, json!({"type": "response.output_item.done", "response_id": resp, "item": {"type": "function_call",
+                "status": "completed", "call_id": id, "name": name, "arguments": args.to_string()}}))
+        };
+        let output = |ws: &mut _, got: &mut Vec<Value>, id: &str| -> Value {
+            let v = read_until(ws, got, |v| v["item"]["type"] == "function_call_output");
+            assert_eq!(v["item"]["call_id"], id);
+            serde_json::from_str(v["item"]["output"].as_str().unwrap()).unwrap()
+        };
+        read_json(ws);
+        take_session(ws);
+        read_until(ws, &mut got, |v| v["type"] == "conversation.item.create"); // the screen
+        // Two calls of one response: answered in order, and one request after it.
+        send(ws, json!({"type": "input_audio_buffer.speech_started"}));
+        send(ws, json!({"type": "input_audio_buffer.speech_stopped"}));
+        created(ws, "r1", &Value::Null);
+        call(ws, "r1", "c1", "act", json!({"lines": ["wait 200"]}));
+        call(ws, "r1", "c2", "say", json!({"text": "one"}));
+        assert_eq!(output(ws, &mut got, "c1")["ok"], true);
+        assert_eq!(output(ws, &mut got, "c2")["ok"], true);
+        nothing_asked(ws, &mut got);
+        assert!(!got.iter().any(|v| v["type"] == "response.create"), "{got:?}");
+        ended(ws, "r1", "completed");
+        let next = read_until(ws, &mut got, |v| v["type"] == "response.create");
+        // The user stops while the response to that runs.
+        created(ws, "r2", &next["response"]["metadata"]);
+        send(ws, json!({"type": "response.output_text.delta", "delta": "Next"}));
+        let cancel = read_until(ws, &mut got, |v| v["type"] == "response.cancel");
+        assert_eq!(cancel["response_id"], "r2");
+        call(ws, "r2", "c3", "say", json!({"text": "after the stop"}));
+        assert_eq!(output(ws, &mut got, "c3")["ok"], false);
+        ended(ws, "r2", "cancelled");
+        // One the server had begun by itself, for words from before the stop.
+        created(ws, "r3", &Value::Null);
+        let cancel = read_until(ws, &mut got, |v| v["type"] == "response.cancel");
+        assert_eq!(cancel["response_id"], "r3");
+        ended(ws, "r3", "cancelled");
+        nothing_asked(ws, &mut got);
+        assert_eq!(step.recv().unwrap(), "typed");
+        let typed = read_until(ws, &mut got, |v| v["item"]["type"] == "message" && v["item"]["content"][0]["type"] == "input_text");
+        assert_eq!(typed["item"]["content"][0]["text"], "open the mail");
+        let next = read_until(ws, &mut got, |v| v["type"] == "response.create");
+        created(ws, "r4", &next["response"]["metadata"]);
+        call(ws, "r4", "c4", "say", json!({"text": "typed"}));
+        assert_eq!(output(ws, &mut got, "c4")["ok"], true);
+        ended(ws, "r4", "completed");
+        read_until(ws, &mut got, |v| v["type"] == "response.create");
+        let _ = all_done.recv();
+    });
+    let b = brain(&[
+        ("OPENAI_API_KEY", "sk-test-realtime-0123456789".into()),
+        ("SKYNET_OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+        ("SKYNET_LIVE_PROVIDER", "openai-realtime:x".into()),
+    ]);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    r.until(|m| m["type"] == "live.transcript" && m["data"]["role"] == "agent").unwrap();
+    r.send("computer.input.nack", json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused").unwrap();
+    std::thread::sleep(Duration::from_millis(1500)); // the mock's part of it
+    r.send("input.text.append", json!({"text": "open the mail"}));
+    tell.send("typed").unwrap();
+    r.until(|m| m["type"] == "say" && m["data"]["text"] == "typed").unwrap();
+    let said: Vec<&Value> = r.seen.iter().filter(|m| m["type"] == "say").map(|m| &m["data"]["text"]).collect();
+    assert_eq!(said, ["one", "typed"]);
+    assert!(!r.seen.iter().any(|m| m["type"] == "task.updated"), "typed words were a task too");
+    done.send(()).unwrap();
+    mock.join().unwrap();
+}
+
+/// The model sees what its action did before it hears that it is done, also
+/// within a second of the frame before (`max_fps`).
+#[test]
+fn a_frame_taken_after_an_action_goes_before_its_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        read_json(&mut ws);
+        send(&mut ws, json!({"setupComplete": {}}));
+        let mut got = vec![];
+        let is_frame = |v: &Value| v["realtimeInput"].get("video").is_some();
+        read_until(&mut ws, &mut got, is_frame);
+        send(&mut ws, json!({"toolCall": {"functionCalls": [{"id": "c1", "name": "act", "args": {"lines": ["press enter"]}}]}}));
+        got.clear();
+        let r = read_until(&mut ws, &mut got, |v| v.get("toolResponse").is_some());
+        assert_eq!(r["toolResponse"]["functionResponses"][0]["response"]["ok"], true, "{r}");
+        assert_eq!(got.iter().filter(|v| is_frame(v)).count(), 1, "{} messages", got.len());
+    });
+    let b = gemini_brain(port);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    r.until(|m| m["type"] == "computer.commands").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let mut after = include_bytes!("../../../core/fixtures/frame.jpg").to_vec();
+    after.push(0); // another picture, byte for byte
+    r.media(1, &after);
+    mock.join().unwrap();
+}
+
 // ---------------------------------------------------------------- Live with speech on this computer
 
 const OPENAI_LIVE: &str = "openai-realtime:gpt-realtime-2.1";
