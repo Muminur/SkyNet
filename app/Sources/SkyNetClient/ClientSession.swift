@@ -554,7 +554,7 @@ public final class ClientSession {
 
     /// False when target-app capture refused (app not on screen yet) or the
     /// bound process exited.
-    var capturing = false {
+    public internal(set) var capturing = false {
         didSet { if capturing != oldValue, !closed { events.capturing(capturing) } }
     }
     var appObservers: [NSObjectProtocol] = []
