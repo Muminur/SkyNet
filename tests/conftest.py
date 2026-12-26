@@ -57,6 +57,7 @@ EXPECTED_WINDOWS_SKIPS = (
     "needs macOS hdiutil",
     "shellcheck not installed",
     # Files this repository does not have.
+    "rendered copy",  # docs/install.sh is the finished script, not its template
     "no cask in this tree (the public export has none)",
     "migration script not in this tree",
     "translated quick starts live in the dev repo docs/",
