@@ -19,16 +19,25 @@ public enum ElementReader {
                                enabled: n.enabled, pid: n.pid)
     }
 
-    /// The numbered table for one frame: actionable and enabled first, at most `limit`.
-    public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit)
+    /// The numbered table for one frame: actionable and enabled first, at most
+    /// `limit`. Truncated also when the app took too long to read.
+    public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit,
+                             deadline: AXDeadline = AXDeadline(seconds: 5))
         -> (entries: [ElementEntry<AXNode>], truncated: Bool)
     {
-        let (_, found) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000)
+        let (_, found, unread) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, deadline: deadline)
+        // Time of its own, so that a slow walk still gives a table of what it found.
+        let rest = AXDeadline(seconds: 2)
+        var late = unread
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
+            if rest.passed {
+                late = true
+                return nil
+            }
             guard let snap = snapshot(node) else { return nil }
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
         }
         let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)
-        return (numbered, cut || found.count >= limit * 3)
+        return (numbered, cut || late || found.count >= limit * 3)
     }
 }
