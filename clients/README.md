@@ -57,8 +57,9 @@ skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--pr
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 
-In Drive a `scroll` line's pixels become wheel lines, 40 pixels each, and each
-line is one wheel click, at most 100 in each direction for one command.
+In Drive a `scroll` line's pixels become wheel lines, 40 pixels each, and
+three lines are one wheel click, at least one and at most 100 on each axis for
+one command.
 
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
