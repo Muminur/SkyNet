@@ -147,6 +147,27 @@ fn every_adapter_says_whether_a_failed_call_can_be_made_again() {
     }
 }
 
+/// Gemini asks for a wait in the body: google.rpc.RetryInfo in `details`.
+#[test]
+fn gemini_says_how_long_to_wait_in_the_body() {
+    let body = |delay: &str| {
+        json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED", "details": [
+            {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}})
+    };
+    let m = serve_full(vec![
+        (error(429, &body("34.5s").to_string()), "", false),
+        (error(429, &json!([body("2s")]).to_string()), "Retry-After: 1\r\n", false),
+        (error(429, &body("soon").to_string()), "Retry-After: 7\r\n", false),
+        (sse(&[body("8s")], false), "", false),
+    ]);
+    let p = &mut *adapters(&m.base)[4].1;
+    for want in [34.5, 2.0, 7.0, 8.0] {
+        let e = call(p).unwrap_err();
+        assert_eq!((e.status, e.retry_after.map(|t| t.as_secs_f64())), (Some(429), Some(want)), "{e:?}");
+    }
+}
+
 /// An error event inside a stream that began well stands for a status too.
 #[test]
 fn an_error_event_says_whether_the_call_can_be_made_again() {

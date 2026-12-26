@@ -161,7 +161,7 @@ fn status_of(err: &Value) -> Option<u16> {
 
 /// An error event of a stream.
 fn event_error(text: String, err: &Value) -> CallError {
-    CallError { status: status_of(err), ..perr(text) }
+    CallError { status: status_of(err), retry_after: crate::http::retry_info(err), ..perr(text) }
 }
 
 pub trait Provider: Send {

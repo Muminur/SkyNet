@@ -19,16 +19,19 @@ import httpx
 import pytest
 
 from skynet.brain import loop
+from skynet.brain.loop import RunResult
 from skynet.decide.fake import FakeDecider
 from skynet.live.resolve import ProviderGrounder
 from skynet.providers.anthropic import AnthropicProvider
 from skynet.providers.base import Message, ProviderError, StreamTiming, status_of, transient_error
 from skynet.providers.fake import FakeProvider
 from skynet.providers.gemini import GeminiProvider
+from skynet.providers.gemini_computer_use import GeminiComputerUseProvider
 from skynet.providers.openai_compatible import OpenAICompatibleProvider
 from skynet.providers.openai_responses import OpenAIResponses
 from skynet.providers.vercel import VercelProvider
 from skynet.server.dispatch import SessionBrain
+from skynet.server.session import failure_message
 from skynet.types import Frame
 
 from brain_host import as_brain_host
@@ -113,11 +116,21 @@ def test_a_refusal_that_will_not_pass_ends_the_task_at_once(status):
     assert len(provider.calls) == 1 and result.error == f"HTTP {status} from x: no"
 
 
-@pytest.mark.parametrize("failure", [LIMITED, DROPPED])
-def test_never_again_once_a_line_of_the_turn_was_handed_on(failure):
-    result, provider, backend, _ = run(["click 100 200\nclick 30", failure], "click 100 200\n")
+def test_never_again_once_a_line_of_the_turn_was_handed_on():
+    result, provider, backend, _ = run(["click 100 200\nclick 30", LIMITED], "click 100 200\n")
     assert len(provider.calls) == 1 and _clicks(backend) <= 1
     assert result.status == "error" and "tried" not in result.error
+
+
+@pytest.mark.parametrize("failure", [DROPPED, httpx.ReadTimeout("slow"), ProviderError("ended early", ended=True)])
+def test_a_connection_lost_after_a_line_ran_goes_on_in_the_next_turn(failure):
+    result, provider, backend, _ = run(["click 640 360\nclick 100 20", failure], 'done "ok"\n')
+    assert result.status != "error", result.error
+    assert _clicks(backend) == 1, "the line that ran stands, the broken one never ran"
+    # Two calls, one for each turn: the first was not made again.
+    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 4", "Turn 2 of 4"]
+    told = provider.calls[1]["messages"][1].content
+    assert loop.CUT_NOTES["closed"] in told and "click 100 20" not in told
 
 
 def test_a_short_retry_after_is_waited_for():
@@ -216,14 +229,6 @@ def test_the_half_written_last_line_never_runs(why):
     assert "no valid command lines" not in told
 
 
-def test_a_stream_that_ends_without_its_marker_after_a_line_goes_on():
-    result, provider, backend, _ = run(
-        ["click 640 360\nclick 100 20", ProviderError("ended early", ended=True)], 'done "ok"\n'
-    )
-    assert _clicks(backend) == 1 and result.status != "error", result.error
-    assert loop.CUT_NOTES["closed"] in provider.calls[1]["messages"][1].content
-
-
 def test_a_reply_that_closed_before_its_first_whole_line_is_asked_for_again():
     result, provider, backend, _ = run(["click 100 20", {"cut": "closed"}], "click 100 200\n", max_turns=1)
     assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 1"] * 2
@@ -239,7 +244,36 @@ def test_a_whole_reply_still_runs_a_last_line_with_no_newline():
 def test_a_model_that_is_always_cut_off_before_a_line_is_stopped_and_named_why(why, says):
     result, provider, backend, _ = run(*[["I will think about", {"cut": why}]] * 9, max_turns=9)
     assert result.status == "stuck" and len(provider.calls) == 3 and _clicks(backend) == 0
-    assert says in result.error
+    # What the app's user is told, and the CLI's.
+    assert says in failure_message(result) and says in result.error
+
+
+def test_a_mix_of_cut_replies_names_neither_reason():
+    replies = [["I will", {"cut": why}] for why in ("length", "length", "blocked")]
+    result, _, _, _ = run(*replies, max_turns=9)
+    assert failure_message(result).startswith("Stopped: the model gave no usable answer 3 times")
+
+
+def test_the_repeated_lines_are_still_never_told():
+    result = RunResult("stuck", error='skipped a third attempt at the same actions: type "secret"')
+    assert failure_message(result) == "Stopped: the same actions kept repeating without progress"
+
+
+def test_a_long_error_keeps_the_count_of_its_tries():
+    result = RunResult("error", error=loop.gave_up(httpx.ConnectError("x " * 400), 2), failed_model="openrouter:a/b-c")
+    assert failure_message(result).endswith("(tried 3 times)")
+
+
+def test_the_retry_text_goes_when_the_model_answers_not_after_its_lines_ran():
+    brain, backend, _ = planning(BUSY, "click 100 200\n", max_turns=1)
+    shown = []
+
+    async def detail(text):
+        shown.append((bool(text), _clicks(backend)))
+
+    brain._detail = detail
+    asyncio.run(brain.run("open the report"))
+    assert shown == [(True, 0), (False, 0)] and _clicks(backend) == 1
 
 
 def test_a_cut_guide_answer_is_not_the_end():
@@ -308,6 +342,7 @@ def adapter(api, url):
         "responses": lambda: OpenAIResponses(model="m", api_key=key, base_url=url),
         "anthropic": lambda: AnthropicProvider(model="m", api_key=key, base_url=url),
         "gemini": lambda: GeminiProvider(model="m", api_key=key, base_url=url),
+        "computer use": lambda: GeminiComputerUseProvider(model="m", api_key=key, base_url=url),
     }[api]()
 
 
@@ -393,6 +428,41 @@ def test_every_adapter_says_whether_a_failed_call_can_be_made_again(api):
     assert seen == [(429, 7.0, True), (429, None, True), (503, None, True), (401, None, False), (None, None, True)]
 
 
+@pytest.mark.parametrize("api", ["gemini", "computer use"])
+def test_gemini_says_how_long_to_wait_in_the_body(api):
+    def body(delay):
+        info = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}
+        details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure"}, info]
+        return {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED", "details": details}}
+
+    json_type = {"content-type": "application/json"}
+    with Server(
+        (429, json_type, json.dumps(body("34.5s")).encode(), False),
+        (429, {**json_type, "retry-after": "1"}, json.dumps([body("2s")]).encode(), False),
+        (429, {**json_type, "retry-after": "7"}, json.dumps(body("soon")).encode(), False),
+        (200, {}, f"data: {json.dumps(body('8s'))}\n\n".encode(), False),
+    ) as s:
+        p = adapter(api, s.url)
+        for want in (34.5, 2.0, 7.0, 8.0):
+            with pytest.raises(ProviderError) as e:
+                asyncio.run(read(p))
+            assert (e.value.status, e.value.retry_after) == (429, want)
+
+
+@pytest.mark.parametrize(
+    "why, lines, cut",
+    [
+        ("STOP", 'say "First."\nsay "I will op"\n', None),
+        ("MAX_TOKENS", 'say "First."\n', "length"),
+        (None, 'say "First."\n', "closed"),
+    ],
+)
+def test_computer_use_never_says_a_sentence_that_broke_off(why, lines, cut):
+    with Server((200, {}, ending("gemini", "First.\nI will op", why), False)) as s:
+        p = adapter("computer use", s.url)
+        assert asyncio.run(read(p)) == lines and p.timing.cut == cut
+
+
 def test_a_tool_call_cut_in_its_arguments_is_no_command():
     def part(i, name, args):
         return {"choices": [{"delta": {"tool_calls": [{"index": i, "function": {"name": name, "arguments": args}}]}}]}
@@ -464,13 +534,20 @@ def test_a_task_goes_through_a_rate_limit_and_a_cut_reply_over_http():
 # ------------------------------------------------------------- the CLI's clock
 def test_the_time_a_terminal_question_is_open_does_not_count(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    brain, _, _ = planning("press cmd+delete\n", 'done "ok"\n', max_seconds=1.0, platform="macos")
+    brain, _, _ = planning("press cmd+delete\n", 'done "ok"\n', max_seconds=60.0, platform="macos")
+    # The clocks jump while the question is open, so the test waits for nothing.
+    ahead = [0.0]
+    now = brain.clock.now
+    monkeypatch.setattr(brain.clock, "now", lambda: now() + ahead[0])
+    clocks = {k: getattr(time, k) for k in dir(time) if not k.startswith("_")}
+    clocks["monotonic"] = lambda: time.monotonic() + ahead[0]
+    monkeypatch.setattr(loop, "time", SimpleNamespace(**clocks))
 
     async def confirm(cmd, verdict):
-        await asyncio.sleep(1.3)
+        ahead[0] += 1000.0
         return True
 
     brain.gate.confirm, brain.gate.live = confirm, True
     result = asyncio.run(brain.run("open the report"))
     assert result.status != "timeout" and len(brain.provider.calls) == 2
-    assert brain._answer_s >= 1.2
+    assert brain._answer_s >= 1000.0

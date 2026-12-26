@@ -432,6 +432,10 @@ pub struct Brain {
     turn_halted: bool,
     /// The model's reply ended before it was done.
     turn_cut: Option<Cut>,
+    /// Why, for the turns in a row whose reply was cut off before a whole line.
+    cuts: Vec<Cut>,
+    /// The user is told that the model is called again.
+    retry_shown: bool,
     /// What this turn's prompt used up (the feedback, the zooms, the repeat
     /// warning), for when its model call has to be made again.
     planned_with: (Vec<String>, Vec<(Image, String)>, Option<String>),
@@ -632,6 +636,8 @@ impl Brain {
             turn_dropped: false,
             turn_halted: false,
             turn_cut: None,
+            cuts: vec![],
+            retry_shown: false,
             planned_with: Default::default(),
             turn_stale: false,
             showed: false,
@@ -2197,7 +2203,8 @@ impl Brain {
                 let chunk = match chunk {
                     Ok(chunk) => guard.feed(&chunk),
                     // Lines of it ran already: the reply was cut off after them.
-                    Err(e) if e.ended && n > 0 => {
+                    Err(e) if e.dropped && n > 0 => {
+                        self.s.log("provider_error", json!({"error": crate::redact::error_text(&e.text, 500)}));
                         cut = Some(Cut::Closed);
                         break;
                     }
@@ -2224,6 +2231,9 @@ impl Brain {
                 if !lines.is_empty() && self.early_done_says_so()? {
                     stopped = true;
                     break;
+                }
+                if !lines.is_empty() {
+                    self.retry_over();
                 }
                 for p in lines {
                     self.line_marks = (Some(start), Some(now));
@@ -2425,6 +2435,10 @@ impl Brain {
     /// person is told its words. A turn cut short (`cut`) before its first
     /// line says nothing about that.
     fn only_talks(&mut self, n: u32, cut: bool, result: &mut RunResult) -> bool {
+        match self.turn_cut {
+            Some(why) if n == 0 => self.cuts.push(why),
+            _ => self.cuts.clear(),
+        }
         if n > 0 {
             self.talk_streak = 0;
         }
@@ -2436,12 +2450,13 @@ impl Brain {
             return false;
         }
         result.status = "stuck".into();
-        result.summary = if self.turn_cut == Some(Cut::Length) {
+        let always = |why| self.cuts.len() >= TALK_TURNS as usize && self.cuts.iter().all(|c| *c == why);
+        result.summary = if always(Cut::Length) {
             format!(
                 "the model reached its length limit {TALK_TURNS} times before it wrote one whole line. Try a simpler \
                  request, or pick another model"
             )
-        } else if self.turn_cut == Some(Cut::Blocked) {
+        } else if always(Cut::Blocked) {
             format!("the model service's content filter stopped the reply {TALK_TURNS} times. Try another request or model")
         } else if self.talked.is_empty() {
             format!("the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model")
@@ -2664,6 +2679,13 @@ impl Brain {
         self.repeat_warning = warning;
     }
 
+    /// The model answers again: the user no longer needs to know.
+    fn retry_over(&mut self) {
+        if std::mem::take(&mut self.retry_shown) {
+            self.s.label_detail("");
+        }
+    }
+
     /// Before the model is called again after `e`: say so and wait. A stop
     /// ends the wait.
     fn wait_to_retry(&mut self, e: &CallError, wait: Duration, n: usize) -> Result<(), Cancelled> {
@@ -2676,6 +2698,7 @@ impl Brain {
             Some(_) => "The model service had an error",
             None => "The connection to the model failed",
         };
+        self.retry_shown = true;
         self.s.label_detail(&format!("{why}. Trying again ({n} of {})", RETRY_WAITS.len()));
         self.s.wait_until(self.cancel(), wait, |_| None::<()>)?;
         Ok(())
@@ -2776,7 +2799,7 @@ impl Brain {
                         continue;
                     }
                     result.status = "error".into();
-                    result.error = crate::redact::error_text(&gave_up(&e, retries), 300);
+                    result.error = gave_up(&e, retries);
                     if unreadable && reread {
                         let short: String = e.text.chars().take(200).collect();
                         result.error = format!(
@@ -2789,9 +2812,8 @@ impl Brain {
                 }
             };
             reread = false;
-            if std::mem::take(&mut retries) > 0 {
-                self.s.label_detail("");
-            }
+            retries = 0;
+            self.retry_over();
             result.commands += n;
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
@@ -3293,13 +3315,18 @@ fn retry_wait(e: &CallError, retries: usize) -> Option<Duration> {
 
 /// The error of a model call that is not made again (`loop.gave_up`).
 fn gave_up(e: &CallError, retries: usize) -> String {
+    let text = crate::redact::error_text(&e.text, 300);
     if let Some(asked) = e.retry_after.filter(|t| e.transient() && *t > RETRY_AFTER_MAX) {
         let seconds = asked.as_secs_f64().ceil() as u64;
         let wait = if seconds < 120 { format!("{seconds} seconds") } else { format!("{} minutes", seconds.div_ceil(60)) };
         let why = if e.status == Some(429) { "limiting requests" } else { "not available" };
-        return format!("the model service is {why} and asks to wait {wait}. Try again then, or pick another model. {}", e.text);
+        return format!("the model service is {why} and asks to wait {wait}. Try again then, or pick another model. {text}");
     }
-    if retries > 0 { format!("{} (tried {} times)", e.text, retries + 1) } else { e.text.clone() }
+    if retries > 0 {
+        // Cut shorter, so that `failure_message` has room for the count.
+        return format!("{} (tried {} times)", crate::redact::error_text(&e.text, 180), retries + 1);
+    }
+    text
 }
 
 /// What the model is told about a reply that ended too early (`loop.CUT_NOTES`).
@@ -3999,6 +4026,26 @@ mod tests {
     }
 
     #[test]
+    fn the_length_limit_is_named_only_when_every_turn_hit_it() {
+        let (mut b, _rx, _) = shaky(vec![]);
+        let mut said = |cuts: [Option<Cut>; 3]| {
+            (b.talk_streak, b.cuts) = (0, vec![]);
+            let mut r = RunResult::new("stuck");
+            let ends = cuts.map(|c| {
+                b.turn_cut = c;
+                b.only_talks(0, false, &mut r)
+            });
+            assert_eq!(ends, [false, false, true]);
+            r.summary
+        };
+        assert!(said([Some(Cut::Length); 3]).contains("length limit 3 times"));
+        assert!(said([Some(Cut::Blocked); 3]).contains("content filter"));
+        for mixed in [[None, None, Some(Cut::Length)], [Some(Cut::Length), Some(Cut::Length), Some(Cut::Blocked)]] {
+            assert!(said(mixed).contains("no usable answer 3 times"));
+        }
+    }
+
+    #[test]
     fn a_retry_the_time_limit_leaves_no_room_for_is_not_made() {
         let (mut b, _rx, told) = shaky(vec![CallError::dropped("timed out")]);
         b.max_seconds = 0.9;
@@ -4036,6 +4083,12 @@ mod tests {
         assert_eq!((secs(&http(429, Some(10)), 0), secs(&http(429, Some(11)), 0), secs(&http(400, None), 0)), (Some(10), None, None));
         assert_eq!(gave_up(&http(400, Some(60)), 0), "HTTP");
         assert_eq!(gave_up(&http(503, None), 2), "HTTP (tried 3 times)");
+        let long = RunResult {
+            error: gave_up(&CallError::dropped("x ".repeat(400)), 2),
+            failed_model: "openrouter:some-company/some-long-model-name".into(),
+            ..RunResult::new("error")
+        };
+        assert!(failure_message(&long).ends_with("(tried 3 times)"), "{}", failure_message(&long));
         assert!(gave_up(&http(503, Some(90)), 1).starts_with("the model service is not available and asks to wait 90 seconds."));
         assert!(gave_up(&http(429, Some(3601)), 0).starts_with("the model service is limiting requests and asks to wait 61 minutes."));
     }

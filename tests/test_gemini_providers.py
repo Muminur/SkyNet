@@ -437,8 +437,11 @@ def computer_use_lines(*events, system=""):
 
     class SSEStream(httpx.AsyncByteStream):
         async def __aiter__(self):
-            for parts in events:
-                ev = {"candidates": [{"content": {"parts": parts}}], "usageMetadata": {"candidatesTokenCount": 7}}
+            for i, parts in enumerate(events):
+                cand = {"content": {"parts": parts}}
+                if i == len(events) - 1:
+                    cand["finishReason"] = "STOP"
+                ev = {"candidates": [cand], "usageMetadata": {"candidatesTokenCount": 7}}
                 yield f"data: {json.dumps(ev)}\n\n".encode("utf-8")
 
     async def _run():

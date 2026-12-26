@@ -113,11 +113,30 @@ def status_of(err: object) -> int | None:
     return next((_NAMED_STATUSES[n] for n in names if n in _NAMED_STATUSES), None)
 
 
+def retry_info(err: object) -> float | None:
+    """The seconds a Google error object asks to wait: the `retryDelay`
+    ("34.07s") of the google.rpc.RetryInfo among its `details`."""
+    details = err.get("details") if isinstance(err, dict) else None
+    for d in details if isinstance(details, list) else ():
+        if isinstance(d, dict) and str(d.get("@type")).endswith("google.rpc.RetryInfo"):
+            try:
+                wait = float(str(d.get("retryDelay")).removesuffix("s"))
+            except ValueError:
+                return None
+            return wait if 0 <= wait < 1e9 else None
+    return None
+
+
 def transient_error(exc: BaseException) -> bool:
     """Whether the same model call can work a moment later: a rate limit, a
     server error, no connection, or a reply that broke off."""
+    return connection_lost(exc) or (isinstance(exc, ProviderError) and exc.status in RETRY_STATUSES)
+
+
+def connection_lost(exc: BaseException) -> bool:
+    """No connection, no answer in time, or a reply that broke off."""
     if isinstance(exc, ProviderError):
-        return exc.ended or exc.status in RETRY_STATUSES
+        return exc.ended
     import httpx
 
     if isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)):

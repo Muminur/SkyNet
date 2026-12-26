@@ -10,7 +10,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, retry_info
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 USER_AGENT = "skynet/0.1"
@@ -83,13 +83,19 @@ def http_error(resp: httpx.Response, body: bytes, limit: int = 400) -> ProviderE
     reason = _safe_error_text(body, limit)
     try:
         # Its other form, a date, is not read.
-        wait: float | None = float(resp.headers.get("retry-after", ""))
+        wait = float(resp.headers.get("retry-after", ""))
     except ValueError:
-        wait = None
+        wait = -1.0
+    try:
+        data = json.loads(body)
+        data = data[0] if isinstance(data, list) and data else data
+        wait = max(wait, retry_info(data.get("error")) or -1.0)  # Gemini says it in the body
+    except (ValueError, AttributeError):
+        pass
     return ProviderError(
         f"HTTP {resp.status_code} from {resp.request.url.host}" + (f": {reason}" if reason else ""),
         status=resp.status_code,
-        retry_after=wait if wait is not None and 0 <= wait < 1e9 else None,
+        retry_after=wait if 0 <= wait < 1e9 else None,
     )
 
 

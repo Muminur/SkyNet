@@ -644,11 +644,24 @@ pub fn post_model(url: &str, headers: &[(&str, String)], body: &str, timeout: Op
     post_json(url, headers, body, timeout).map_err(CallError::no_reply)
 }
 
+/// How long a Google error object asks to wait (`providers/base.retry_info`):
+/// the `retryDelay` ("34.07s") of the google.rpc.RetryInfo among its `details`.
+pub fn retry_info(err: &serde_json::Value) -> Option<Duration> {
+    let is_it = |d: &&serde_json::Value| d["@type"].as_str().is_some_and(|t| t.ends_with("google.rpc.RetryInfo"));
+    let asked = err.get("details")?.as_array()?.iter().find(is_it)?["retryDelay"].as_str()?;
+    let seconds: f64 = asked.strip_suffix('s').unwrap_or(asked).parse().ok()?;
+    (0.0..1e9).contains(&seconds).then(|| Duration::from_secs_f64(seconds))
+}
+
 /// What a reply with an error status says: `HTTP <status> from <host>:
 /// <scrubbed reason>`, the reason cut to `limit`.
 pub fn refused(resp: Response, limit: usize) -> CallError {
     let (status, host, retry_after) = (resp.status, resp.host.clone(), resp.retry_after());
-    let reason = crate::redact::safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), limit);
+    let body = resp.bytes(1 << 20).unwrap_or_default();
+    let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    // Gemini says it in the body.
+    let retry_after = retry_after.max(retry_info(said.get(0).unwrap_or(&said).get("error").unwrap_or(&serde_json::Value::Null)));
+    let reason = crate::redact::safe_error_text(&body, limit);
     let tail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
     CallError { text: format!("HTTP {status} from {host}{tail}"), status: Some(status), retry_after, ..Default::default() }
 }

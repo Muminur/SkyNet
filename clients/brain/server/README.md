@@ -111,16 +111,18 @@ text only, no key), `fake`.
 A rate limit (429), a server error (408, 500, 502, 503, 504, 529), a failed
 connection, or a reply that breaks off before its first whole line does not
 end the task: the call is made again, at most twice, after 1 and 3 seconds.
-`Retry-After` (in seconds) is honoured up to 10 seconds; a service that asks
-for more ends the task with a message that says how long to wait. The app
+`Retry-After` (in seconds; for Gemini also `RetryInfo` in the error's body)
+is honoured up to 10 seconds; a service that asks for more ends the task with
+a message that says how long to wait. The app
 shows the reason under the running task, and Stop ends the wait. Once a line
 of the reply has run, the call is never made again. Any other error (a bad
 key, an unknown model) ends the task at once.
 
 A reply that was cut off, at its length limit, by the service's filter or by
-a connection that closed without the end marker, runs the whole lines that
+a connection that was lost after a whole line, runs the whole lines that
 came. The line it broke off in never runs, and the next turn tells the model
-to go on from there. Three such replies in a row without one whole line end
+to go on from there. (An error the service itself sends after a line has run
+still ends the task.) Three such replies in a row without one whole line end
 the task, and the message says why. A retry that the task's time limit leaves
 no room for is not made. The Python brain does the same. Not covered: the
 ChatGPT plan (`chatgpt:`) and the Live models.

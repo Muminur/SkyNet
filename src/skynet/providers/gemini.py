@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, retry_info, status_of
 
 
 def default_thinking(model: str) -> dict | None:
@@ -107,7 +107,9 @@ class GeminiProvider:
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
                         raise ProviderError(
-                            f"Gemini error: {status}" + (f": {detail}" if detail else ""), status=status_of(err)
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            status=status_of(err),
+                            retry_after=retry_info(err),
                         )
                     if (ev.get("promptFeedback") or {}).get("blockReason"):
                         self.timing.finish("safety")

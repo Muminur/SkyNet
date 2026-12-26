@@ -44,7 +44,14 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, transient_error, unreadable_reply
+from ..providers.base import (
+    Message,
+    Provider,
+    ProviderError,
+    connection_lost,
+    transient_error,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
@@ -90,6 +97,7 @@ CUT_STUCK = {
     "length": f"the model reached its length limit {CUT_TURNS} times before it wrote one whole line. Try a simpler "
     "request, or pick another model",
     "blocked": f"the model service's content filter stopped the reply {CUT_TURNS} times. Try another request or model",
+    "": f"the model gave no usable answer {CUT_TURNS} times. Try again, or pick another model",
 }
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
@@ -272,6 +280,9 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # status "stuck": why, in a fixed text of the brain's own (CUT_STUCK). Never
+    # words of the model, so failure_message may show it.
+    notice: str = ""
 
 
 def retry_wait(exc: BaseException, retries: int) -> float | None:
@@ -293,7 +304,9 @@ def gave_up(exc: BaseException, retries: int) -> str:
             f"the model service is {why} and asks to wait {wait}. Try again then, or pick another model. "
             f"{error_text(exc)}"
         )
-    return error_text(exc) + (f" (tried {retries + 1} times)" if retries else "")
+    if retries:  # cut shorter, so that failure_message has room for the count
+        return f"{error_text(exc, limit=180)} (tried {retries + 1} times)"
+    return error_text(exc)
 
 
 class Printer:
@@ -466,6 +479,7 @@ class Brain:
         # line stopped the rest of it.
         self._turn_dropped = False
         self._turn_halted = False
+        self._retry_shown = False  # the user is told that the model is called again
         self._turn_cut: str | None = None  # why this turn's reply ended too early (StreamTiming.cut)
         # What this turn's prompt used up (the feedback, the zooms, the repeat
         # warning), for when its model call has to be made again.
@@ -1793,14 +1807,18 @@ class Brain:
                         line_start = now
                     if "\n" in chunk:
                         parsed = parser.feed(chunk)
+                        if parsed:
+                            await self._retry_over()
                         handle(parsed, now, line_start)
                         line_start = now if parser.buffer.strip() else None
                     else:
                         parser.feed(chunk)
-            except ProviderError as exc:
-                if not (exc.ended and n_cmds):
+            except Exception as exc:
+                if not (connection_lost(exc) and n_cmds):
                     raise
-                cut = "closed"  # lines of it ran already: the reply was cut off after them
+                # Lines of it ran already: the reply was cut off after them.
+                self._log("provider_error", error=error_text(exc, limit=500))
+                cut = "closed"
             if not stopped:
                 cut = cut or getattr(getattr(self.provider, "timing", None), "cut", None)
                 if guard.missing:
@@ -2195,6 +2213,7 @@ class Brain:
             why = "The model service is limiting requests"
         else:
             why = "The model service had an error" if status else "The connection to the model failed"
+        self._retry_shown = True
         await self._detail(f"{why}. Trying again ({n} of {len(RETRY_WAITS_S)})")
 
     async def _wait_until(self, end: float) -> bool:
@@ -2204,6 +2223,12 @@ class Brain:
                 return False
             await asyncio.sleep(min(left, 0.05))
         return True
+
+    async def _retry_over(self) -> None:
+        """The model answers again: the user no longer needs to know."""
+        if self._retry_shown:
+            self._retry_shown = False
+            await self._detail("")
 
     async def _detail(self, text: str) -> None:
         """Tell the user what the run waits for ("": it no longer does)."""
@@ -2253,7 +2278,7 @@ class Brain:
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
         retry_at = 0.0  # when the next of these is due (time.monotonic())
-        cut_turns = 0  # turns in a row whose reply was cut off before a whole line
+        cuts: list[str] = []  # why, for the turns in a row whose reply was cut off before a whole line
         self._answer_s = 0.0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
@@ -2362,16 +2387,16 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = False
-            if retries:
-                retries = 0
-                await self._detail("")
+            retries = 0
+            await self._retry_over()
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            cut_turns = cut_turns + 1 if self._turn_cut and n == 0 else 0
-            if self._turn_cut and cut_turns >= CUT_TURNS:
-                result.status, result.error = "stuck", CUT_STUCK[self._turn_cut]
+            cuts = [*cuts, self._turn_cut] if self._turn_cut and n == 0 else []
+            if len(cuts) >= CUT_TURNS:
+                result.status = "stuck"
+                result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
                 break
             goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
             if (
