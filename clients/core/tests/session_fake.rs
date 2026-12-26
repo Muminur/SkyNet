@@ -2302,16 +2302,23 @@ fn the_mouse_coming_to_rest_after_the_request_is_no_takeover() {
     user.borrow_mut().extend(moves(1.0));
     c.pump(T).unwrap();
     assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["c1"]), "a line was about to run");
+}
 
-    let (mut c, mut brain, _) = drive_session();
-    let user = person(&mut c);
-    c.send_text("open the menu").unwrap();
+/// A key and a button the agent holds between two lines, while the model
+/// thinks, come up on the takeover, and the nack names them.
+#[test]
+fn a_takeover_while_the_brain_plans_lets_go_of_what_is_held() {
+    let (mut c, mut brain, h) = drive_session();
+    label(&mut brain, &mut c, "Working");
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift"), cmd("c2", "hold mouse")]));
     label(&mut brain, &mut c, "Thinking");
-    std::thread::sleep(Duration::from_millis(1100));
-    user.borrow_mut().extend(moves(1.0));
-    assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "it may be from then: a slow app held up the read");
-    user.borrow_mut().extend(moves(5.0));
-    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "later on the mouse takes over");
+    assert_eq!(h.held.borrow().names(), ["shift", "mouse_left"]);
+    assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Interrupt);
+    let nack = brain.expect(ev::INPUT_NACK);
+    assert_eq!(nack, json!({"scope": "user-input", "cmd_ids": [], "released": ["shift", "mouse_left"]}));
+    assert!(h.held.borrow().is_empty());
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert!(posted.ends_with(&["mouse_up left".into(), "key_up shift".into()]), "{posted:?}");
 }
 
 /// After Stop (the app's `cancel`) nothing the brain had already sent runs,
@@ -2337,15 +2344,24 @@ fn after_a_stop_nothing_on_its_way_runs_until_it_is_over() {
             c.send_text("go on").unwrap();
         }),
     ];
-    for (what, over) in over {
-        let (mut c, mut brain, h) = drive_session();
+    let modes = [Mode::Drive, Mode::Background, Mode::Guide];
+    for (mode, (what, over)) in modes.into_iter().flat_map(|m| over.map(|o| (m, o))) {
+        let what = format!("{mode:?}, {what}");
+        // Guide never acts: there a line without input tells the same.
+        let (late, next) = if mode == Mode::Guide { ("say \"a\"", "say \"b\"") } else { ("press a", "press b") };
+        let cmd = |id: &str, line: &str, frame: u32| json!({"cmd_id": id, "line": line, "frame_seq": frame});
+        let (mut c, mut brain, h) = if mode == Mode::Drive { drive_session() } else { session(mode, mode == Mode::Background) };
+        if mode != Mode::Drive {
+            assert!(c.capture_once().unwrap());
+            while !brain.idle() {}
+        }
         c.cfg.confirm = ConfirmPolicy::Approve;
         label(&mut brain, &mut c, "Working");
         c.cancel().unwrap();
         brain.expect(ev::INPUT_NACK);
         for busy in ["Working", "Thinking"] {
             label(&mut brain, &mut c, busy);
-            let r = command(&mut brain, &mut c, json!([cmd("late", "press a")]));
+            let r = command(&mut brain, &mut c, json!([cmd("late", late, 1)]));
             assert_eq!(r[0]["error"], json!(STOPPED_BY_USER), "{what}");
         }
         brain.say("confirm.request", json!({"confirm_id": "k", "summary": "press enter", "countdown_s": 60}));
@@ -2356,11 +2372,9 @@ fn after_a_stop_nothing_on_its_way_runs_until_it_is_over() {
         over(&mut c, &mut brain);
         assert!(c.capture_once().unwrap());
         while !brain.idle() {}
-        let mut next = cmd("next", "press b");
-        next["frame_seq"] = json!(2);
-        let r = command(&mut brain, &mut c, json!([next]));
+        let r = command(&mut brain, &mut c, json!([cmd("next", next, 2)]));
         assert_eq!(r[0]["ok"], json!(true), "{what}: {r:?}");
-        assert!(!h.posted.borrow().is_empty(), "{what}");
+        assert_eq!(h.posted.borrow().is_empty(), mode == Mode::Guide, "{what}");
     }
 }
 

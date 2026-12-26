@@ -492,7 +492,13 @@ as long as the brain says Thinking or Working, not only while a command runs;
 in the first second after your request or answer, pointer motion alone is
 not, so the hand can leave the mouse. After a takeover or Stop the session
 refuses commands and confirmations the brain had already sent, until the
-brain says Paused or Listening or you ask for something new. The headless
+brain says Paused or Listening or you ask for something new. Pressed while
+the brain is already Paused, Stop brings no new label, so there it refuses
+for 3 seconds. A line planned on a frame from before the stop stays refused
+after Listening or a new request too, until the brain's Paused or for 10
+seconds. When you stop, ask and stop again quickly, the first stop's Paused
+does not end the second one's refusal. With Live on the label is Listening
+between two of Live's steps, so input there is no takeover. The headless
 `skynet-windows` client still refuses Drive: it has no consent dialog.
 
 First runs on a Windows 10 desktop: the disclosure, brain start-up, mode

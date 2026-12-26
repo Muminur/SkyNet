@@ -122,8 +122,9 @@ const KEEP_HISTORY: usize = 1000;
 /// that the brain has read it (it was Paused before, so nothing ran; it
 /// reads its messages at once).
 const REFUSE_MOST: Duration = Duration::from_secs(3);
-/// How long a stop refuses lines planned on a frame from before it. The
-/// brain gives a stopped job two seconds to end.
+/// How long a stop refuses lines planned on a frame from before it, and all
+/// lines when its Paused may not come. The brain gives a stopped job two
+/// seconds to end.
 const REFUSE_OLD_FRAMES: Duration = Duration::from_secs(10);
 /// After the person's own request or answer the hand comes to rest: that long
 /// pointer motion alone does not take over while no line waits to run.
@@ -206,6 +207,11 @@ pub struct Client<T: Transport> {
     /// earlier one is the stopped task's, also after the next request, until
     /// the brain says that task is over or the time has passed.
     before_stop: Option<(u32, Instant)>,
+    /// How many Paused labels the brain still owes for stops: an earlier
+    /// stop's must not end a later one's refusal.
+    owed: u32,
+    /// The person asked for something since the last stop.
+    requested: bool,
     /// When the person last sent a request or answered a question.
     asked: Option<Instant>,
     /// When their input was last read: what is read next came after that.
@@ -290,6 +296,8 @@ impl<T: Transport> Client<T> {
             refusing: false,
             refusing_until: None,
             before_stop: None,
+            owed: 0,
+            requested: false,
             asked: None,
             polled: None,
             kept: Vec::new(),
@@ -350,15 +358,29 @@ impl<T: Transport> Client<T> {
     /// is refused from here on.
     fn refuse(&mut self) {
         let now = Instant::now();
+        if self.before_stop.is_none_or(|(_, end)| now >= end) {
+            self.owed = 0; // the stops before this one are over
+        }
+        // The brain says Paused when that is news: not for a stop that only
+        // repeats the last one.
+        if self.requested || (self.owed == 0 && !self.paused) {
+            self.owed += 1;
+        }
+        self.requested = false;
         self.planning = false;
         self.refusing = true;
-        self.refusing_until = self.paused.then_some(now + REFUSE_MOST);
+        self.refusing_until = match self.owed {
+            0 => Some(now + REFUSE_MOST),
+            1 if !self.paused => None, // its Paused comes
+            _ => Some(now + REFUSE_OLD_FRAMES),
+        };
         self.before_stop = Some((self.seq, now + REFUSE_OLD_FRAMES));
     }
 
     /// The person asks for something new: what comes next is for that.
     fn requested(&mut self) {
         self.refusing = false;
+        self.requested = true;
         self.asked = Some(Instant::now());
     }
 
@@ -387,6 +409,14 @@ impl<T: Transport> Client<T> {
             return Err("stale_target");
         }
         Ok(map)
+    }
+
+    /// The frame `seq` is from longer ago than frames are kept, and there
+    /// are newer ones to look at.
+    fn outdated(&self, seq: Option<u32>) -> bool {
+        let (Some(seq), Some(newest)) = (seq, self.frames.back()) else { return false };
+        let sent = self.frames.iter().find(|f| f.seq == seq);
+        seq < newest.seq && sent.is_none_or(|f| self.now() - f.at > KEEP_FRAMES_S)
     }
 
     fn newest_mapping(&self) -> Option<Mapping> {
@@ -823,6 +853,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::SessionCreated(c) => {
                 self.session = Some(c.session.clone());
                 (self.planning, self.refusing, self.before_stop) = (false, false, None);
+                (self.paused, self.requested, self.owed) = (false, false, 0);
             }
             BrainEvent::Label(l) => {
                 let planning = matches!(l.label.as_str(), "Thinking" | "Working");
@@ -834,10 +865,18 @@ impl<T: Transport> Client<T> {
                 self.planning = planning;
                 self.paused = l.label == "Paused";
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
-                    self.refusing = false;
                     if self.paused {
-                        // The answer to a stop is Paused. A Listening may be from just
-                        // before it, with a new line behind it (Live's next step).
+                        self.requested &= self.owed > 0; // that Paused is not for the request
+                        self.owed = self.owed.saturating_sub(1);
+                    }
+                    // Not while a stop before the last one is unanswered: then
+                    // this label is from before the last one.
+                    if self.owed == 0 || (!self.paused && self.owed == 1) {
+                        self.refusing = false;
+                    }
+                    // The answer to a stop is Paused. A Listening may be from just
+                    // before it, with a new line behind it (Live's next step).
+                    if self.paused && self.owed == 0 {
                         self.before_stop = None;
                     }
                     // The task ended. As on macOS, what is left never runs and
@@ -1110,7 +1149,12 @@ impl<T: Transport> Client<T> {
         let mapping = if line.point().is_some() {
             self.mapping(c.frame_seq.or(c.seq))?
         } else {
-            // Keys and text go where the focus is: no position, no frame.
+            // Keys and text go where the focus is: no position, so no mapping.
+            // Something else may have it after so long: look again first.
+            // Letting go of a key is always right.
+            if !matches!(line, Line::Release { .. }) && self.outdated(c.frame_seq.or(c.seq)) {
+                return Err("stale_target".into());
+            }
             Mapping { region: [0.0, 0.0, 1.0, 1.0], frame: [1, 1] }
         };
         // The companion flies to where the line acts.
@@ -1561,10 +1605,12 @@ impl<T: Transport> Client<T> {
     /// applies in every mode, always. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        // The motion may have waited for the read of a slow app: it counts from
-        // when the input was read before.
+        // Between lines the motion may have waited for the read of a slow app:
+        // it counts from when the input was read before. Not after a line: that
+        // may have taken long itself, and the next one may come at once.
+        let read = if self.acting { None } else { self.polled };
         let resting = e.kind == safety::UserEventKind::MouseMove
-            && self.asked.is_some_and(|t| self.polled.is_none_or(|p| p < t + HAND_RESTS));
+            && self.asked.is_some_and(|t| read.map_or(t.elapsed() < HAND_RESTS, |p| p < t + HAND_RESTS));
         let works = self.cfg.mode == Mode::Drive && (self.acting || self.planning) && !resting;
         let busy = interrupts
             && !self.refusing()
@@ -1650,29 +1696,131 @@ mod tests {
     use crate::fakes;
     use crate::transport::mem_pair;
 
+    fn drive() -> (Client<crate::transport::MemTransport>, crate::transport::MemTransport, fakes::FakeHandles) {
+        let (end, brain) = mem_pair();
+        let mut cfg = ClientConfig::new("skynet-test/0.1");
+        (cfg.mode, cfg.drive_consent) = (Mode::Drive, true);
+        let (backends, h) = fakes::backends(None);
+        (Client::new(cfg, end, backends), brain, h)
+    }
+
+    fn label(c: &mut Client<crate::transport::MemTransport>, brain: &mut crate::transport::MemTransport, label: &str) {
+        let say = json!({"type": ev::LABEL_UPDATED, "id": "e", "session": "s", "ts": 0.0, "data": {"label": label}});
+        brain.send_text(say.to_string()).unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+    }
+
+    fn line(line: &str, frame: u32) -> WireCommand {
+        serde_json::from_value(json!({"cmd_id": "c", "line": line, "frame_seq": frame})).unwrap()
+    }
+
+    /// Whether the person's hand, moving on, takes over.
+    fn moves(c: &mut Client<crate::transport::MemTransport>) -> bool {
+        let mv = |i| UserEvent { kind: safety::UserEventKind::MouseMove, tag: 0, t: 1.0 + 0.01 * f64::from(i) };
+        (0..4).any(|i| c.on_user_event(mv(i)).unwrap() == Decision::Interrupt)
+    }
+
+    /// The hand comes to rest for one second after a request or answer.
+    /// Motion that is read late, between lines, may be from then; motion
+    /// during a line that took longer than that is not.
+    #[test]
+    fn the_hand_rests_for_one_second_also_when_a_line_takes_longer() {
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        for (what, asked, polled, acting, takes_over) in [
+            ("just asked", ago(100), ago(50), false, false),
+            ("read late", ago(4000), ago(3500), false, false),
+            ("read since", ago(4000), ago(2900), false, true),
+            ("an answer, then a short line", ago(300), ago(250), true, false),
+            ("an answer, then a line of 3 s", ago(3100), ago(3000), true, true),
+        ] {
+            let (mut c, mut brain, _) = drive();
+            label(&mut c, &mut brain, "Working");
+            (c.asked, c.polled, c.acting) = (asked, polled, acting);
+            assert_eq!(moves(&mut c), takes_over, "{what}");
+        }
+    }
+
+    /// Stop, a new request at once, Stop again, and only then the first
+    /// stop's Paused: the second stop still refuses. Its own Paused ends
+    /// that, or the time, since the brain may have nothing new to say.
+    #[test]
+    fn an_earlier_stops_paused_does_not_end_a_later_stop() {
+        for answered in [true, false] {
+            let (mut c, mut brain, _) = drive();
+            label(&mut c, &mut brain, "Working");
+            c.cancel().unwrap();
+            c.send_text("do this instead").unwrap();
+            c.cancel().unwrap();
+            // Also a Listening from before the first one.
+            for early in ["Listening", "Paused", "Thinking", "Working"] {
+                label(&mut c, &mut brain, early);
+                assert!(c.refuses(&line("press a", 99)), "after {early}");
+            }
+            if answered {
+                label(&mut c, &mut brain, "Paused");
+            } else {
+                let past = Instant::now();
+                assert!(c.refusing_until.is_some(), "it cannot stick");
+                c.refusing_until = Some(past);
+                c.before_stop = c.before_stop.map(|(seq, _)| (seq, past));
+            }
+            assert!(!c.refuses(&line("press a", 99)) && !c.refuses(&line("press a", 0)), "answered {answered}");
+            // The count begins anew: one stop, one Paused.
+            label(&mut c, &mut brain, "Working");
+            c.cancel().unwrap();
+            assert!(c.refuses(&line("press a", 99)));
+            label(&mut c, &mut brain, "Paused");
+            assert!(!c.refuses(&line("press a", 99)));
+        }
+        // Stop pressed twice with nothing in between is one stop to the brain.
+        let (mut c, mut brain, _) = drive();
+        label(&mut c, &mut brain, "Working");
+        c.cancel().unwrap();
+        c.cancel().unwrap();
+        label(&mut c, &mut brain, "Paused");
+        assert!(!c.refuses(&line("press a", 0)));
+    }
+
+    /// Text planned on a picture from more than two minutes ago may land in
+    /// a window that has come up since: refused, so the brain looks again.
+    /// Not when nothing newer was sent (an app at rest sends no frames), and
+    /// letting go of a key always works.
+    #[test]
+    fn keys_planned_on_a_picture_from_long_ago_are_stale() {
+        let (mut c, _brain, h) = drive();
+        for _ in 0..3 {
+            assert!(c.capture_once().unwrap());
+        }
+        for (i, age) in [130.0, 110.0, 130.0].into_iter().enumerate() {
+            c.frames[i].at = c.now() - age;
+        }
+        for keys in ["type \"hi\"", "press a", "hold shift"] {
+            assert_eq!(c.run(&line(keys, 1)), Err("stale_target".into()), "{keys}");
+            assert_eq!(c.run(&line(keys, 0)), Err("stale_target".into()), "{keys}: no longer kept");
+        }
+        assert!(h.posted.borrow().is_empty());
+        for (ok, frame) in [("hold shift", 2), ("release shift", 1), ("press a", 3)] {
+            assert!(c.run(&line(ok, frame)).is_ok(), "{ok} on {frame}");
+        }
+    }
+
     /// Stop pressed while the brain is Paused already: it answers with no
     /// label, so the refusal ends by itself and a task that another program
     /// starts later is not refused for ever. While the brain works, only its
     /// answer or the person ends it.
     #[test]
     fn a_stop_with_nothing_running_cannot_stick() {
-        for (label, sticks) in [("Paused", false), ("Working", true)] {
-            let (end, mut brain) = mem_pair();
-            let mut c = Client::new(ClientConfig::new("skynet-test/0.1"), end, fakes::backends(None).0);
-            let say = json!({"type": ev::LABEL_UPDATED, "id": "e", "session": "s", "ts": 0.0, "data": {"label": label}});
-            brain.send_text(say.to_string()).unwrap();
-            c.pump(Duration::from_secs(1)).unwrap();
+        for (said, sticks) in [("Paused", false), ("Working", true)] {
+            let (mut c, mut brain, _) = drive();
+            label(&mut c, &mut brain, said);
             c.cancel().unwrap();
-            assert!(c.refusing(), "{label}: at first in any case");
-            let line = |frame| -> WireCommand {
-                serde_json::from_value(json!({"cmd_id": "c", "line": "press a", "frame_seq": frame})).unwrap()
-            };
-            assert!(c.refuses(&line(0)));
+            assert!(c.refusing(), "{said}: at first in any case");
+            assert!(c.refuses(&line("press a", 0)));
             // The time has passed.
             let past = Instant::now();
             c.refusing_until = c.refusing_until.map(|_| past);
             c.before_stop = c.before_stop.map(|(seq, _)| (seq, past));
-            assert_eq!(c.refuses(&line(0)), sticks, "{label}");
+            assert_eq!(c.refuses(&line("press a", 0)), sticks, "{said}");
         }
     }
 }

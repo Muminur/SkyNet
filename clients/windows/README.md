@@ -171,7 +171,8 @@ table less long when a large app changes all the time), so a model may think
 for long on a screen that never stands still. A position on a frame more than
 16 frames old whose region has moved since gets `stale_target`, and so does an
 element number from more than 8 tables ago when the app has several elements
-of that name. Keys and text need no frame.
+of that name. Keys and text need no position, only a frame from the last two
+minutes (or the newest one sent).
 
 Esc twice may not reach SkyNet while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a

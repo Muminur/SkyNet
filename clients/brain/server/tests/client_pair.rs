@@ -13,6 +13,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Mock, Reply, serve, sse};
@@ -327,17 +329,21 @@ fn a_dry_run_keeps_no_typed_text() {
     kept_nowhere(&r, &b, &m, &secret, "dry-run");
 }
 
-/// `m`, but each request waits `delay` first: a model that thinks.
-fn slow(m: &Mock, delay: Duration) -> String {
+/// `m`, but each request first waits until `more` frames were captured since
+/// it came: a model that thinks, however fast or slow this computer is.
+fn slow(m: &Mock, frames: Arc<AtomicU32>, more: u32) -> String {
     use std::net::{Shutdown, TcpListener, TcpStream};
     let to = m.base.strip_prefix("http://").unwrap().to_string();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     std::thread::spawn(move || {
         for client in l.incoming().flatten() {
-            let to = to.clone();
+            let (to, frames) = (to.clone(), frames.clone());
             std::thread::spawn(move || {
-                std::thread::sleep(delay);
+                let from = frames.load(Ordering::SeqCst);
+                while frames.load(Ordering::SeqCst) < from + more {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let model = TcpStream::connect(to).unwrap();
                 let (mut from, mut into) = (client.try_clone().unwrap(), model.try_clone().unwrap());
                 std::thread::spawn(move || std::io::copy(&mut from, &mut into));
@@ -350,13 +356,14 @@ fn slow(m: &Mock, delay: Duration) -> String {
 }
 
 /// A busy screen (every picture differs, a clock ticks in the app) and a
-/// model that thinks for over a second while 30 and more frames go by: its
-/// keys, its text, its click and its element number all still work.
+/// model that thinks while 30 frames go by: its keys, its text, its click and
+/// its element number all still work.
 #[test]
 fn a_slow_model_on_a_busy_screen_still_acts() {
     let m = serve(vec![chat("press #1\ntype \"hello\"\npress tab\nclick 300 200\n"), chat("done \"saved\"\n")]);
     let requests = m.requests.clone();
-    let b = brain(&Mock { base: slow(&m, Duration::from_millis(1500)), requests });
+    let count = Arc::new(AtomicU32::new(0));
+    let b = brain(&Mock { base: slow(&m, count.clone(), 30), requests });
     let (mut backends, h) = fakes::backends(Some(APP));
     let window = WindowInfo { owner: APP, rect: [100.0, 100.0, 800.0, 500.0], on_screen: true };
     backends.capture = Box::new(fakes::FakeCapture { owner: Some(APP), windows: vec![window], busy: true, ..Default::default() });
@@ -375,12 +382,13 @@ fn a_slow_model_on_a_busy_screen_still_acts() {
     cfg.scope = CaptureScope::Private { display: 1, binding: APP, name: "FixtureApp".into() };
     let mut c = Client::new(cfg, WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap(), backends);
     c.start(Duration::from_secs(5)).unwrap();
-    let (end, mut frames, mut before_first, mut asked) = (Instant::now() + Duration::from_secs(60), 0, None, false);
+    let (end, mut frames, mut before_first, mut asked) = (Instant::now() + Duration::from_secs(120), 0, None, false);
     let state = loop {
         assert!(Instant::now() < end, "the task did not end: {:?} {:?}", c.log, c.results);
         frames += 1;
         *h.tree.borrow_mut() = vec![node("button", "Save", 20, None), node("text", "Clock", 80, Some(frames.to_string()))];
         assert!(c.capture_once().unwrap());
+        count.store(frames, Ordering::SeqCst);
         if !asked {
             c.send_text("save it").unwrap();
             asked = true;
@@ -402,7 +410,7 @@ fn a_slow_model_on_a_busy_screen_still_acts() {
         }
     };
     assert_eq!(state, "done", "{:?} {:?}", c.log, c.results);
-    assert!(before_first.unwrap() > 17, "the model must be slow: {before_first:?} frames");
+    assert!(before_first.unwrap() > 30, "the model must be slow: {before_first:?} frames");
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     assert_eq!(h.acted.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Save"]);
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
