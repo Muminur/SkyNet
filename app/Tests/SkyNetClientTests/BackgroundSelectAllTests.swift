@@ -115,6 +115,46 @@ import Testing
         #expect(ex.selectedAll == nil)
     }
 
+    /// Posted blind, Cmd+A may select nothing, and the text typed next would
+    /// be added to the field instead of replacing it.
+    @Test func selectAllInAnAppThatDoesNotAnswerIsRefusedAndPostsNothing() {
+        let ex = executor()
+        var asked = 0
+        ex.appAnswers = { _ in asked += 1; return false }
+        let out = ex.execute(.press(keys: ["cmd", "a"]), mapping: nil)
+        #expect(!out.ok && out.error == "selection_unverified" && out.via == "none")
+        #expect(asked == 1 && ex.postedCount == 0 && ex.selectedAll == nil && ex.held.isEmpty)
+        // Other shortcuts still go to the app as events.
+        #expect(ex.execute(.press(keys: ["cmd", "c"]), mapping: nil).ok)
+        #expect(ex.postedCount > 0)
+    }
+
+    /// Every read may wait for a slow app. A stop during the last one before
+    /// the write must win.
+    @Test func aStopWhileTheFieldAnswersWritesNothing() throws {
+        let ex = executor(), input = Field()
+        var armed = false, stopped = false
+        var field = input.field()
+        let read = field.readValue
+        field.readValue = { if armed { stopped = true }; return read() }
+        func stopping<T>(_ body: () -> T) -> T {
+            armed = true
+            stopped = false
+            defer { armed = false }
+            return ex.cancellable(by: { stopped }, body)
+        }
+        let typed = stopping { ex.axType("新月", field: field, planned: []) }
+        #expect(typed == nil)
+        let selected = stopping { ex.selectAll(field: field, pid: 42, planned: []) { _ in true } }
+        #expect(selected.error?.hasPrefix("stopped") == true)
+        #expect(ex.selectedAll == nil && input.range == NSRange(location: 2, length: 0))
+        #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.ok)
+        let selection = try #require(ex.selectedAll)
+        let replaced = stopping { ex.replaceSelection(selection, text: "新月", pid: 42, requested: nil, planned: []) }
+        #expect(replaced.error?.hasPrefix("stopped") == true)
+        #expect(input.writes.isEmpty && input.value == "海棠" && ex.postedCount == 0)
+    }
+
     @Test func secureValueIsNeverRead() {
         let ex = Executor(mode: .background, poster: RecordingPoster()), input = Field()
         var secure = input.field()
