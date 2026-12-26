@@ -519,6 +519,17 @@ impl Session {
         }
     }
 
+    /// A second line under the label (`LabelUpdated.detail`) until the next
+    /// one; "" takes it away.
+    pub fn label_detail(&self, detail: &str) {
+        let st = self.lock();
+        let mut data = json!({"label": st.status});
+        if !detail.is_empty() {
+            data["detail"] = json!(detail);
+        }
+        self.emit(ev::LABEL_UPDATED, data);
+    }
+
     /// task.updated for each task whose state, stopped flag, origin or notes changed.
     pub fn publish_tasks(&self) {
         self.publish_tasks_with(None, None);

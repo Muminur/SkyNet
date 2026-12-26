@@ -77,7 +77,23 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+def http_error(resp: httpx.Response, body: bytes, limit: int = 400) -> ProviderError:
+    """What a reply with an error status says: `HTTP <status> from <host>:
+    <scrubbed reason>`, with what the brain needs to decide on another try."""
+    reason = _safe_error_text(body, limit)
+    try:
+        # Its other form, a date, is not read.
+        wait: float | None = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        wait = None
+    return ProviderError(
+        f"HTTP {resp.status_code} from {resp.request.url.host}" + (f": {reason}" if reason else ""),
+        status=resp.status_code,
+        retry_after=wait if wait is not None and 0 <= wait < 1e9 else None,
+    )
+
+
+async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     async for line in resp.aiter_lines():
         if not line:
@@ -85,6 +101,8 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
         elif line.startswith("data:"):
             data = line[5:].strip()
             if data == "[DONE]":
+                if timing:
+                    timing.finished = True
                 break
             if data:
                 yield data
@@ -105,10 +123,9 @@ async def sse_json(
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
-            body = await resp.aread()
-            raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}")
+            raise http_error(resp, await resp.aread())
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        async for data in _sse_data(resp, timing):
             if data is None:
                 if not pending:
                     continue
@@ -137,5 +154,5 @@ async def post_json(
     c = client(base_url or _origin(url))
     resp = await c.post(url, headers=headers, json=payload, timeout=timeout or DEFAULT_TIMEOUT)
     if resp.status_code >= 400:
-        raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}")
+        raise http_error(resp, resp.content)
     return resp.json()

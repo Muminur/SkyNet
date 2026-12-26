@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::config::{Config, is_loopback, parse_url, split_spec};
-use crate::http::{self, Sse, base64};
+use crate::http::{self, CallError, Sse, base64};
 use crate::prompt::{NORM1000, PIXELS};
 use crate::pyjson::{PyValue, float_repr, loads};
 use crate::redact::{redact, redact_provider_text, safe_error_text};
@@ -71,10 +71,10 @@ pub struct Request {
 pub use crate::stream_guard::Delta;
 
 /// A reply's text deltas; an Err ends the reply.
-pub type Stream<'a> = Box<dyn Iterator<Item = Result<Delta, String>> + Send + 'a>;
+pub type Stream<'a> = Box<dyn Iterator<Item = Result<Delta, CallError>> + Send + 'a>;
 
 /// A stream of plain text deltas (no position).
-fn plain<'a>(it: impl Iterator<Item = Result<String, String>> + Send + 'a) -> Stream<'a> {
+fn plain<'a>(it: impl Iterator<Item = Result<String, CallError>> + Send + 'a) -> Stream<'a> {
     Box::new(it.map(|r| r.map(Delta::from)))
 }
 
@@ -113,6 +113,57 @@ impl Served {
     }
 }
 
+/// Why a reply ended before the model was done with it
+/// (`StreamTiming.cut`): its last line may be half written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// At the token limit.
+    Length,
+    /// The connection closed, or the server gave up, with no end marker.
+    Closed,
+    /// By the service's content filter.
+    Blocked,
+}
+
+/// What a finish reason says, in any provider's words; None: the reply is
+/// whole (`_http.cut_of`).
+fn cut_of(reason: &str) -> Option<Cut> {
+    match reason.to_ascii_lowercase().as_str() {
+        "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => Some(Cut::Length),
+        "content_filter" | "refusal" | "safety" | "recitation" | "blocklist" | "prohibited_content" | "spii" | "language" => {
+            Some(Cut::Blocked)
+        }
+        "error" | "insufficient_system_resource" | "other" => Some(Cut::Closed),
+        _ => None,
+    }
+}
+
+/// The HTTP status an error object inside a stream stands for: its own
+/// number, else what its name means (`_http.status_of`).
+fn status_of(err: &Value) -> Option<u16> {
+    let number = match err.get("code") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    };
+    if let Some(n) = number.filter(|n| (400..600).contains(n)) {
+        return u16::try_from(n).ok();
+    }
+    ["code", "status", "type"].iter().find_map(|k| match err.get(k)?.as_str()?.to_ascii_lowercase().as_str() {
+        "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" => Some(429),
+        "api_error" | "server_error" | "internal_error" | "internal_server_error" | "internal" => Some(500),
+        "unavailable" | "service_unavailable" => Some(503),
+        "timeout_error" | "deadline_exceeded" => Some(504),
+        "overloaded_error" | "overloaded" => Some(529),
+        _ => None,
+    })
+}
+
+/// An error event of a stream.
+fn event_error(text: String, err: &Value) -> CallError {
+    CallError { status: status_of(err), ..perr(text) }
+}
+
 pub trait Provider: Send {
     /// `openai:gpt-6-luna`, `fake:demo`.
     fn name(&self) -> &str;
@@ -121,17 +172,24 @@ pub trait Provider: Send {
         PIXELS
     }
     /// The reply as text deltas, in order. An Err ends the reply.
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String>;
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError>;
     /// Who answered the last `stream`, and its token counts, where the
     /// adapter reads them. Complete once the stream has been read to its end.
     fn served(&self) -> Served {
         Served::default()
     }
+    /// Whether the last `stream`, read to its end, was cut off. An adapter
+    /// whose service always says when a reply is over fails instead when it
+    /// did not (`CallError::ended`).
+    fn cut(&self) -> Option<Cut> {
+        None
+    }
 }
 
-/// A provider error message: scrubbed of keys like `ProviderError`.
-fn perr(msg: impl AsRef<str>) -> String {
-    redact(msg.as_ref(), &[])
+/// A provider error: its message scrubbed of keys like `ProviderError`.
+fn perr(e: impl Into<CallError>) -> CallError {
+    let e = e.into();
+    CallError { text: redact(&e.text, &[]), ..e }
 }
 
 /// The model's own reply could not be parsed by its server (Ollama's Qwen
@@ -198,7 +256,7 @@ impl Provider for FakeProvider {
         &self.name
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
         self.calls += 1;
         let idx = (self.calls - 1).min(self.scripts.len() - 1);
         let mut text = self.scripts[idx].clone();
@@ -213,7 +271,7 @@ impl Provider for FakeProvider {
             return Ok(Box::new(pieces.into_iter().map(Ok)));
         }
         let chars: Vec<char> = text.chars().collect();
-        let pieces: Vec<Result<String, String>> = chars.chunks(self.chunk).map(|c| Ok(c.iter().collect())).collect();
+        let pieces: Vec<Result<String, CallError>> = chars.chunks(self.chunk).map(|c| Ok(c.iter().collect())).collect();
         Ok(plain(pieces.into_iter()))
     }
 }
@@ -247,9 +305,11 @@ pub struct OpenAIResponses {
     base_url: String,
     /// The model refused a reasoning effort: ask without one from now on.
     plain: bool,
+    cut: Option<Cut>,
 }
 
-fn event_reason(event: &Value) -> String {
+/// The error object of an event, or of the response in it.
+fn event_detail(event: &Value) -> Option<Value> {
     let mut err = event.get("error").filter(|e| e.is_object()).cloned();
     if err.is_none()
         && let Some(r) = event.get("response").filter(|r| r.is_object())
@@ -261,7 +321,11 @@ fn event_reason(event: &Value) -> String {
             .filter(|e| e.is_object())
             .cloned();
     }
-    match err {
+    err
+}
+
+fn event_reason(event: &Value) -> String {
+    match event_detail(event) {
         Some(e) => {
             let text = safe_error_text(json!({"error": e}).to_string().as_bytes(), 200);
             if text.is_empty() { String::new() } else { format!(": {text}") }
@@ -270,15 +334,16 @@ fn event_reason(event: &Value) -> String {
     }
 }
 
-struct ResponsesStream {
+struct ResponsesStream<'a> {
     resp: http::Response,
+    cut: &'a mut Option<Cut>,
     host: String,
     saw_event: bool,
     done: bool,
 }
 
-impl Iterator for ResponsesStream {
-    type Item = Result<String, String>;
+impl Iterator for ResponsesStream<'_> {
+    type Item = Result<String, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
@@ -288,11 +353,12 @@ impl Iterator for ResponsesStream {
             let line = match self.resp.next_line() {
                 Err(e) => {
                     self.done = true;
-                    return Some(Err(perr(e)));
+                    return Some(Err(perr(CallError::dropped(e))));
                 }
                 Ok(None) => {
                     self.done = true;
-                    if !self.saw_event {
+                    let events = self.resp.header("content-type").is_some_and(|c| c.starts_with("text/event-stream"));
+                    if !self.saw_event && !events {
                         let kind = self
                             .resp
                             .header("content-type")
@@ -302,7 +368,7 @@ impl Iterator for ResponsesStream {
                             .to_string();
                         return Some(Err(perr(format!("{} sent no stream events (reply type {kind})", self.host))));
                     }
-                    return Some(Err("Responses stream ended prematurely".into()));
+                    return Some(Err(CallError::ended("Responses stream ended prematurely")));
                 }
                 Ok(Some(l)) => l,
             };
@@ -327,9 +393,17 @@ impl Iterator for ResponsesStream {
                     self.resp.finish();
                     return None;
                 }
-                Some(kind @ ("error" | "response.failed" | "response.incomplete" | "response.refusal.done")) => {
+                Some("response.incomplete") => {
+                    let reason = event.pointer("/response/incomplete_details/reason").and_then(Value::as_str);
+                    *self.cut = Some(reason.and_then(cut_of).unwrap_or(Cut::Length));
                     self.done = true;
-                    return Some(Err(perr(format!("OpenAI Responses: {kind}{}", event_reason(&event)))));
+                    self.resp.finish();
+                    return None;
+                }
+                Some(kind @ ("error" | "response.failed" | "response.refusal.done")) => {
+                    self.done = true;
+                    let text = format!("OpenAI Responses: {kind}{}", event_reason(&event));
+                    return Some(Err(event_error(text, &event_detail(&event).unwrap_or(event))));
                 }
                 _ => {}
             }
@@ -342,7 +416,12 @@ impl Provider for OpenAIResponses {
         &self.name
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
+        self.cut = None;
         let mut body = json!({
             "model": self.model,
             "input": responses_inputs(&req.messages, &req.images),
@@ -359,21 +438,19 @@ impl Provider for OpenAIResponses {
         if reasons {
             body["reasoning"] = json!({"effort": "low"});
         }
-        let mut resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
+        let mut resp = http::post_model(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
         if reasons && resp.status == 400 {
             body.as_object_mut().map(|b| b.remove("reasoning"));
             let _ = resp.bytes(1 << 20); // to its end: the next request goes on the same connection
-            resp = http::post_json(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
+            resp = http::post_model(&url, &headers, &body.to_string(), req.timeout).map_err(perr)?;
             self.plain = resp.is_success();
         }
         if !resp.is_success() {
-            let status = resp.status;
-            let reason = safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), 200);
-            let tail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
-            return Err(perr(format!("HTTP {status} from {host}{tail}")));
+            return Err(perr(http::refused(resp, 200)));
         }
         Ok(plain(ResponsesStream {
             resp,
+            cut: &mut self.cut,
             host,
             saw_event: false,
             done: false,
@@ -473,6 +550,7 @@ pub struct ChatCompletions {
     order: Vec<String>,
     /// Its name as it came; `served()` scrubs it.
     served: Served,
+    cut: Option<Cut>,
 }
 
 impl ChatCompletions {
@@ -531,6 +609,9 @@ struct ChatStream<'a> {
     sse: Sse,
     vendor: String,
     served: &'a mut Served,
+    cut: &'a mut Option<Cut>,
+    /// A finish reason came: the reply is over.
+    finished: bool,
     /// OpenRouter: its `provider` field names who answered.
     names_backend: bool,
     queue: std::collections::VecDeque<String>,
@@ -540,7 +621,7 @@ struct ChatStream<'a> {
 }
 
 impl Iterator for ChatStream<'_> {
-    type Item = Result<String, String>;
+    type Item = Result<String, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -553,9 +634,13 @@ impl Iterator for ChatStream<'_> {
             let ev = match self.sse.next() {
                 None => {
                     self.done = true;
+                    if !self.finished && !self.sse.done {
+                        *self.cut = Some(Cut::Closed);
+                    }
                     // Each tool call, once complete, as one command line.
                     for (_, (name, args)) in self.calls.take().unwrap_or_default() {
-                        if !name.is_empty() {
+                        let whole = self.cut.is_none() || matches!(loads(&args), Ok(PyValue::Dict(_)));
+                        if !name.is_empty() && whole {
                             self.queue.push_back(format!("\n{}\n", tool_call_line(&name, &args, &[])));
                         }
                     }
@@ -576,9 +661,13 @@ impl Iterator for ChatStream<'_> {
                     other => other.to_string(),
                 };
                 let msg: String = redact_provider_text(&msg).chars().take(200).collect();
-                return Some(Err(perr(format!("{} error: {msg}", self.vendor))));
+                return Some(Err(event_error(format!("{} error: {msg}", self.vendor), err)));
             }
             for choice in ev.get("choices").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+                    self.finished = true;
+                    *self.cut = cut_of(reason);
+                }
                 if let Some(t) = choice.get("delta").and_then(|d| d.get("content")).and_then(Value::as_str)
                     && !t.is_empty()
                 {
@@ -695,16 +784,21 @@ impl Provider for ChatCompletions {
         self.space
     }
 
+    fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
     fn served(&self) -> Served {
         let mut s = self.served.clone();
         s.by = s.by.map(|name| redact(&name, &[]));
         s
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
         self.served = Served::default();
+        self.cut = None;
         if self.base_url.is_empty() {
-            return Err(format!("no base URL for {}", self.vendor));
+            return Err(format!("no base URL for {}", self.vendor).into());
         }
         let headers = self.headers()?;
         let headers: Vec<(&str, String)> = headers.into_iter().collect();
@@ -714,6 +808,8 @@ impl Provider for ChatCompletions {
             sse,
             vendor: self.vendor.clone(),
             served: &mut self.served,
+            cut: &mut self.cut,
+            finished: false,
             names_backend: self.flavor == Flavor::OpenRouter,
             queue: Default::default(),
             done: false,
@@ -764,6 +860,7 @@ pub struct Anthropic {
     base_url: String,
     /// The model refused `quick`: ask plainly from now on.
     plain: bool,
+    cut: Option<Cut>,
 }
 
 /// Whether a Claude model takes `output_config.effort` (platform.claude.com/docs,
@@ -796,13 +893,14 @@ fn quick(mut payload: Value) -> Value {
     payload
 }
 
-struct AnthropicStream {
+struct AnthropicStream<'a> {
     sse: Sse,
+    cut: &'a mut Option<Cut>,
     done: bool,
 }
 
-impl Iterator for AnthropicStream {
-    type Item = Result<String, String>;
+impl Iterator for AnthropicStream<'_> {
+    type Item = Result<String, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -812,7 +910,7 @@ impl Iterator for AnthropicStream {
             let ev = match self.sse.next() {
                 None => {
                     self.done = true;
-                    return Some(Err("Anthropic stream ended before message_stop".into()));
+                    return Some(Err(CallError::ended("Anthropic stream ended before message_stop")));
                 }
                 Some(Err(e)) => {
                     self.done = true;
@@ -838,10 +936,15 @@ impl Iterator for AnthropicStream {
                         }
                     }
                 }
+                Some("message_delta") => {
+                    if let Some(reason) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                        *self.cut = cut_of(reason);
+                    }
+                }
                 Some("error") => {
                     self.done = true;
-                    let kind = ev["error"]["type"].as_str().unwrap_or("unknown").to_string();
-                    return Some(Err(perr(format!("Anthropic error: {kind}"))));
+                    let kind = ev["error"]["type"].as_str().unwrap_or("unknown");
+                    return Some(Err(event_error(format!("Anthropic error: {kind}"), &ev["error"])));
                 }
                 Some("message_stop") => {
                     self.done = true;
@@ -859,7 +962,12 @@ impl Provider for Anthropic {
         &self.name
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
+        self.cut = None;
         let key = self.key.clone().ok_or("no Anthropic API key (set ANTHROPIC_API_KEY)")?;
         let headers = [
             ("x-api-key", key),
@@ -870,15 +978,15 @@ impl Provider for Anthropic {
         let url = format!("{}/messages", self.base_url);
         if !self.plain && claude_takes_effort(&self.model) {
             match http::sse_json(&url, &headers, &quick(payload.clone()), req.timeout) {
-                Ok(sse) => return Ok(plain(AnthropicStream { sse, done: false })),
-                Err(e) if e.starts_with("HTTP 400 from ") => {}
+                Ok(sse) => return Ok(plain(AnthropicStream { sse, cut: &mut self.cut, done: false })),
+                Err(e) if e.status == Some(400) => {}
                 Err(e) => return Err(perr(e)),
             }
         }
         let sse = http::sse_json(&url, &headers, &payload, req.timeout).map_err(perr)?;
         // Plain worked where quick did not (or was not tried).
         self.plain = true;
-        Ok(plain(AnthropicStream { sse, done: false }))
+        Ok(plain(AnthropicStream { sse, cut: &mut self.cut, done: false }))
     }
 }
 
@@ -960,16 +1068,20 @@ pub struct Gemini {
     key: Option<String>,
     base_url: String,
     thinking: Option<Value>,
+    cut: Option<Cut>,
 }
 
-struct GeminiStream {
+struct GeminiStream<'a> {
     sse: Sse,
+    cut: &'a mut Option<Cut>,
+    /// A finish or block reason came: the reply is over.
+    finished: bool,
     queue: std::collections::VecDeque<String>,
     done: bool,
 }
 
-impl Iterator for GeminiStream {
-    type Item = Result<String, String>;
+impl Iterator for GeminiStream<'_> {
+    type Item = Result<String, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -982,6 +1094,9 @@ impl Iterator for GeminiStream {
             let ev = match self.sse.next() {
                 None => {
                     self.done = true;
+                    if !self.finished && !self.sse.done {
+                        *self.cut = Some(Cut::Closed);
+                    }
                     continue;
                 }
                 Some(Err(e)) => {
@@ -996,9 +1111,17 @@ impl Iterator for GeminiStream {
                 let msg = err.get("message").and_then(Value::as_str).unwrap_or_default();
                 let detail: String = redact_provider_text(msg).chars().take(200).collect();
                 let tail = if detail.is_empty() { String::new() } else { format!(": {detail}") };
-                return Some(Err(perr(format!("Gemini error: {status}{tail}"))));
+                return Some(Err(event_error(format!("Gemini error: {status}{tail}"), err)));
+            }
+            if ev.pointer("/promptFeedback/blockReason").is_some_and(Value::is_string) {
+                self.finished = true;
+                *self.cut = Some(Cut::Blocked);
             }
             for cand in ev.get("candidates").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(reason) = cand.get("finishReason").and_then(Value::as_str) {
+                    self.finished = true;
+                    *self.cut = cut_of(reason);
+                }
                 for part in cand["content"]["parts"].as_array().into_iter().flatten() {
                     if let Some(t) = part.get("text").and_then(Value::as_str)
                         && !t.is_empty()
@@ -1017,12 +1140,17 @@ impl Provider for Gemini {
         &self.name
     }
 
+    fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
     fn coordinate_space(&self) -> &str {
         // Gemini writes points on a 0-1000 grid whatever the prompt asks.
         NORM1000
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
+        self.cut = None;
         let key = self.key.clone().ok_or("no Gemini API key (set GEMINI_API_KEY)")?;
         let url = format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url, self.model);
         let headers = [("x-goog-api-key", key), ("content-type", "application/json".to_string())];
@@ -1031,7 +1159,7 @@ impl Provider for Gemini {
             Ok(s) => s,
             // A bad request once: retry without the thinking setting, which a
             // model may not support, and keep it off for this provider.
-            Err(e) if e.starts_with("HTTP 400 from ")
+            Err(e) if e.status == Some(400)
                 && payload["generationConfig"].as_object_mut().and_then(|g| g.remove("thinkingConfig")).is_some() =>
             {
                 let s = http::sse_json(&url, &headers, &payload, req.timeout).map_err(perr)?;
@@ -1042,6 +1170,8 @@ impl Provider for Gemini {
         };
         Ok(plain(GeminiStream {
             sse,
+            cut: &mut self.cut,
+            finished: false,
             queue: Default::default(),
             done: false,
         }))
@@ -1058,6 +1188,7 @@ impl OpenAIResponses {
             key,
             base_url: base_url.trim_end_matches('/').into(),
             plain: false,
+            cut: None,
         }
     }
 }
@@ -1084,6 +1215,7 @@ impl ChatCompletions {
             space: if flavor == Flavor::DeepSeek { NORM1000 } else { model_space(model) },
             order: vec![],
             served: Served::default(),
+            cut: None,
         }
     }
 }
@@ -1096,6 +1228,7 @@ impl Anthropic {
             key,
             base_url: base_url.trim_end_matches('/').into(),
             plain: false,
+            cut: None,
         }
     }
 }
@@ -1109,6 +1242,7 @@ impl Gemini {
             key,
             base_url: base_url.trim_end_matches('/').into(),
             thinking: default_thinking(model),
+            cut: None,
         }
     }
 }
@@ -1167,6 +1301,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 if u.is_empty() { "https://api.openai.com/v1".into() } else { u }
             },
             plain: false,
+            cut: None,
         }),
         "anthropic" | "claude" => Box::new(Anthropic {
             name: format!("anthropic:{model}"),
@@ -1174,6 +1309,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             key: cfg.api_key("anthropic"),
             base_url: cfg.base_url("anthropic")?,
             plain: false,
+            cut: None,
         }),
         "gemini" | "google" => {
             let model = model.strip_prefix("models/").unwrap_or(&model).to_string();
@@ -1183,6 +1319,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 model,
                 key: cfg.api_key("gemini"),
                 base_url: cfg.base_url("gemini")?,
+                cut: None,
             })
         }
         "openrouter" | "deepseek" => {
@@ -1199,6 +1336,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 reasoning_effort: String::new(),
                 order: if flavor == Flavor::OpenRouter { cfg.openrouter_providers.clone() } else { vec![] },
                 served: Served::default(),
+                cut: None,
             })
         }
         "groq" => Box::new(ChatCompletions {
@@ -1216,6 +1354,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             reasoning_effort: String::new(),
             order: vec![],
             served: Served::default(),
+            cut: None,
         }),
         "vercel" => Box::new(ChatCompletions {
             flavor: Flavor::Vercel,
@@ -1232,6 +1371,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             reasoning_effort: String::new(),
             order: vec![],
             served: Served::default(),
+            cut: None,
         }),
         _ => {
             // openai-compatible, ollama, lmstudio, vllm
@@ -1250,6 +1390,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 reasoning_effort: cfg.reasoning_effort.trim().to_string(),
                 order: vec![],
                 served: Served::default(),
+                cut: None,
             })
         }
     })
@@ -1343,7 +1484,7 @@ mod tests {
         let mut p = get_provider(&format!("groq:{GROQ_DEFAULT_MODEL}"), &cfg).unwrap();
         assert_eq!((p.name(), p.coordinate_space()), ("groq:qwen/qwen3.8-27b", PIXELS));
         let req = Request { messages: vec![], images: vec![], max_tokens: 10, timeout: None };
-        assert_eq!(p.stream(&req).err().unwrap(), "no Groq API key (set GROQ_API_KEY)");
+        assert_eq!(p.stream(&req).err().unwrap().text, "no Groq API key (set GROQ_API_KEY)");
         assert_eq!(Config::default().base_url("groq").unwrap(), GROQ_BASE_URL);
         assert_eq!(Config::default().key_env_name("groq"), "GROQ_API_KEY");
 

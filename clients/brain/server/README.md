@@ -106,6 +106,23 @@ line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<p
 server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
 text only, no key), `fake`.
 
+### When a model call fails
+
+A rate limit (429), a server error (408, 500, 502, 503, 504, 529), a failed
+connection, or a reply that breaks off before its first whole line does not
+end the task: the call is made again, at most twice, after 1 and 3 seconds.
+`Retry-After` (in seconds) is honoured up to 10 seconds; a service that asks
+for more ends the task with a message that says how long to wait. The app
+shows the reason under the running task, and Stop ends the wait. Once a line
+of the reply has run, the call is never made again. Any other error (a bad
+key, an unknown model) ends the task at once.
+
+A reply that was cut off, at its length limit, by the service's filter or by
+a connection that closed without the end marker, runs the whole lines that
+came. The line it broke off in never runs, and the next turn tells the model
+to go on from there. The Python brain does the same. Not covered: the
+ChatGPT plan (`chatgpt:`) and the Live models.
+
 ### OpenRouter provider order
 
 OpenRouter often has several companies that run the same model, and picks

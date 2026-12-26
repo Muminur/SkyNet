@@ -1,0 +1,408 @@
+"""A model call that fails for a moment is made again, and a reply that was cut
+off never runs its half-written last line.
+
+Offline: scripted planners, a loopback HTTP server and a recording input
+backend; no model and no real input.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from skynet.brain import loop
+from skynet.decide.fake import FakeDecider
+from skynet.providers.anthropic import AnthropicProvider
+from skynet.providers.base import Message, ProviderError, StreamTiming, status_of, transient_error
+from skynet.providers.fake import FakeProvider
+from skynet.providers.gemini import GeminiProvider
+from skynet.providers.openai_compatible import OpenAICompatibleProvider
+from skynet.providers.openai_responses import OpenAIResponses
+from skynet.providers.vercel import VercelProvider
+from skynet.server.dispatch import SessionBrain
+from skynet.types import Frame
+
+from brain_host import as_brain_host
+from test_brain import _clicks, _live
+from test_unreadable_reply_retry import PARSE, turn_of
+
+LIMITED = ProviderError("HTTP 429 from 127.0.0.1: slow down", status=429)
+BUSY = ProviderError("HTTP 503 from 127.0.0.1: overloaded", status=503)
+DROPPED = httpx.RemoteProtocolError("peer closed connection")
+
+
+class Planner(FakeProvider):
+    """One reply per call: a list of chunks and exceptions, and how it ended
+    (`StreamTiming.cut`) when the last item is a dict."""
+
+    def __init__(self, *replies):
+        super().__init__()
+        self.replies = list(replies)
+        self.at = []
+
+    async def stream(self, messages, *, images=(), **kw):
+        self.calls.append({"messages": messages, "images": len(images)})
+        self.at.append(time.monotonic())
+        self.timing = StreamTiming()
+        reply = self.replies.pop(0) if self.replies else 'done "nothing left"\n'
+        for part in reply if isinstance(reply, list) else [reply]:
+            if isinstance(part, BaseException):
+                raise part
+            if isinstance(part, dict):
+                self.timing.cut = part["cut"]
+            else:
+                yield part
+
+
+@pytest.fixture(autouse=True)
+def short_waits(monkeypatch):
+    monkeypatch.setattr(loop, "RETRY_WAITS_S", (0.01, 0.02))
+
+
+def planning(*replies, **cfg):
+    brain, _, backend, _ = _live(
+        "",
+        decider=FakeDecider({"risk": 0, "step_done": 0.99}),
+        **{"max_turns": 4, "early_done_threshold": None, **cfg},
+    )
+    brain.provider = Planner(*replies)
+    said = []
+    brain.print = said.append
+    return brain, backend, said
+
+
+def run(*replies, **cfg):
+    brain, backend, said = planning(*replies, **cfg)
+    return asyncio.run(brain.run("open the report")), brain.provider, backend, said
+
+
+# ---------------------------------------------------------------- the retries
+@pytest.mark.parametrize("failure", [LIMITED, BUSY, DROPPED, ProviderError("ended", ended=True)])
+def test_a_call_that_fails_for_a_moment_is_made_again(failure):
+    result, provider, backend, said = run(failure, "click 100 200\n", max_turns=1)
+    assert result.status != "error", result.error
+    assert _clicks(backend) == 1 and result.turns == 1
+    # The same turn again: it does not use one up.
+    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 1"] * 2
+    assert any("Trying again (1 of 2)" in line for line in said), said
+
+
+def test_two_more_tries_then_the_task_ends_and_says_so():
+    result, provider, _, _ = run(BUSY, BUSY, BUSY, 'done "never"\n')
+    assert len(provider.calls) == 3 and result.status == "error"
+    assert result.error == "HTTP 503 from 127.0.0.1: overloaded (tried 3 times)"
+
+
+def test_every_turn_has_its_own_tries():
+    result, provider, backend, _ = run(BUSY, BUSY, "click 1 1\n", BUSY, BUSY, "click 9 9\n", max_turns=2)
+    assert len(provider.calls) == 6 and _clicks(backend) == 2, result.error
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, None])
+def test_a_refusal_that_will_not_pass_ends_the_task_at_once(status):
+    result, provider, _, _ = run(ProviderError(f"HTTP {status} from x: no", status=status), 'done "never"\n')
+    assert len(provider.calls) == 1 and result.error == f"HTTP {status} from x: no"
+
+
+@pytest.mark.parametrize("failure", [LIMITED, DROPPED])
+def test_never_again_once_a_line_of_the_turn_was_handed_on(failure):
+    result, provider, backend, _ = run(["click 100 200\nclick 30", failure], "click 100 200\n")
+    assert len(provider.calls) == 1 and _clicks(backend) <= 1
+    assert result.status == "error" and "tried" not in result.error
+
+
+def test_a_short_retry_after_is_waited_for():
+    result, provider, _, _ = run(ProviderError("HTTP 429", status=429, retry_after=0.4), 'done "ok"\n', max_turns=1)
+    assert result.status != "error" and provider.at[1] - provider.at[0] >= 0.39
+
+
+@pytest.mark.parametrize(
+    "status, asked, says",
+    [
+        (429, 11, "the model service is limiting requests and asks to wait 11 seconds."),
+        (429, 300, "the model service is limiting requests and asks to wait 5 minutes."),
+        (503, 3601, "the model service is not available and asks to wait 61 minutes."),
+    ],
+)
+def test_a_server_that_asks_for_a_long_wait_ends_the_task_at_once(status, asked, says):
+    failure = ProviderError(f"HTTP {status} from x", status=status, retry_after=asked)
+    result, provider, _, _ = run(failure, 'done "never"\n')
+    assert len(provider.calls) == 1
+    assert result.error == f"{says} Try again then, or pick another model. HTTP {status} from x"
+
+
+def test_a_stop_ends_the_wait_at_once():
+    async def go():
+        brain, _, _ = planning(ProviderError("HTTP 429", status=429, retry_after=9.0))
+        task = asyncio.create_task(brain.run("open the report"))
+        while not brain.provider.calls:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        start = time.monotonic()
+        brain.killswitch.trigger("esc")
+        result = await task
+        return result, time.monotonic() - start, brain.provider
+
+    result, took, provider = asyncio.run(go())
+    assert result.status == "stopped" and took < 3 and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("failure", [BUSY, ProviderError(PARSE)])
+def test_the_new_call_is_told_all_the_failed_one_was(failure):
+    async def go():
+        brain, _, _ = planning(failure, "wait 1\n", max_turns=1)
+        brain.feedback.append("click 1 2 did not run")
+        brain.extra_images.append(Frame(b"zoom", 10, 10, 0.0))
+        brain._repeat_warning = "You wrote exactly the same"
+        brain._moved = lambda *a, **kw: False
+        await brain.run("open the report")
+        return brain.provider.calls
+
+    first, second = asyncio.run(go())
+    assert first["images"] == second["images"] > 1
+    for part in ("click 1 2 did not run", "You wrote exactly the same"):
+        assert [c["messages"][1].content.count(part) for c in (first, second)] == [1, 1], part
+
+
+def test_the_app_shows_why_it_waits_until_the_next_label():
+    session = SimpleNamespace(emit=AsyncMock(), status="Thinking")
+    brain = SimpleNamespace(executor=SimpleNamespace(s=session))
+    asyncio.run(SessionBrain._detail(brain, "why"))
+    asyncio.run(SessionBrain._detail(brain, ""))
+    sent = [(c.args, c.kwargs) for c in session.emit.await_args_list]
+    label = ("computer.label.updated",)
+    assert sent == [(label, {"label": "Thinking", "detail": "why"}), (label, {"label": "Thinking"})]
+
+
+# ------------------------------------------------------------ cut-off replies
+@pytest.mark.parametrize("why", ["length", "closed", "blocked"])
+def test_the_half_written_last_line_never_runs(why):
+    # `click 100 20` may be the start of `click 100 200`.
+    result, provider, backend, _ = run(["click 640 360\nclick 100 20", {"cut": why}], 'done "ok"\n')
+    assert _clicks(backend) == 1 and result.status != "error"
+    assert len(provider.calls) == 2, "the turn after it goes on"
+    told = provider.calls[1]["messages"][1].content
+    assert loop.CUT_NOTES[why] in told and "click 100 20" not in told
+    assert "no valid command lines" not in told
+
+
+def test_a_stream_that_ends_without_its_marker_after_a_line_goes_on():
+    result, provider, backend, _ = run(
+        ["click 640 360\nclick 100 20", ProviderError("ended early", ended=True)], 'done "ok"\n'
+    )
+    assert _clicks(backend) == 1 and result.status != "error", result.error
+    assert loop.CUT_NOTES["closed"] in provider.calls[1]["messages"][1].content
+
+
+def test_a_reply_that_closed_before_its_first_whole_line_is_asked_for_again():
+    result, provider, backend, _ = run(["click 100 20", {"cut": "closed"}], "click 100 200\n", max_turns=1)
+    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 1"] * 2
+    assert _clicks(backend) == 1 and result.status != "error"
+
+
+def test_a_whole_reply_still_runs_a_last_line_with_no_newline():
+    _, _, backend, _ = run("click 640 360\nclick 100 200", max_turns=1)
+    assert _clicks(backend) == 2
+
+
+def test_a_model_that_always_hits_its_limit_ends_with_its_turns():
+    result, provider, backend, _ = run(*[["I will think about", {"cut": "length"}]] * 9, max_turns=3)
+    assert result.status == "max_turns" and len(provider.calls) == 3 and _clicks(backend) == 0
+
+
+# --------------------------------------------------------------- the providers
+class Server:
+    """A loopback model server: one (status, headers, body, breaks) per call.
+    `breaks`: the connection drops in the middle of the body."""
+
+    def __init__(self, *replies):
+        outer = self
+        self.calls = 0
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                status, headers, body, breaks = replies[outer.calls]
+                outer.calls += 1
+                self.send_response(status)
+                for k, v in {"content-type": "text/event-stream", **headers}.items():
+                    self.send_header(k, v)
+                self.send_header("content-length", str(len(body) + (50 if breaks else 0)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def adapter(api, url):
+    key = "test-key-0000"
+    return {
+        "chat": lambda: OpenAICompatibleProvider(vendor="ollama", model="m", api_key=None, base_url=url),
+        "vercel": lambda: VercelProvider(model="m", api_key=key, base_url=url),
+        "responses": lambda: OpenAIResponses(model="m", api_key=key, base_url=url),
+        "anthropic": lambda: AnthropicProvider(model="m", api_key=key, base_url=url),
+        "gemini": lambda: GeminiProvider(model="m", api_key=key, base_url=url),
+    }[api]()
+
+
+def ending(api, text, why):
+    """The events of a reply of `text` that ends for `why` in the API's own
+    words (None: it just stops)."""
+    if api == "responses":
+        events = [{"type": "response.output_text.delta", "delta": text}]
+        if why == "completed":
+            events.append({"type": "response.completed", "response": {}})
+        elif why:
+            events.append({"type": "response.incomplete", "response": {"incomplete_details": {"reason": why}}})
+    elif api == "anthropic":
+        events = [{"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}]
+        if why:
+            events += [{"type": "message_delta", "delta": {"stop_reason": why}}, {"type": "message_stop"}]
+    elif api == "gemini":
+        events = [{"candidates": [{"content": {"parts": [{"text": text}]}}]}]
+        if why:
+            events.append({"candidates": [{"finishReason": why}]})
+    else:
+        events = [{"choices": [{"delta": {"content": text}, "finish_reason": None}]}]
+        if why:
+            events.append({"choices": [{"delta": {}, "finish_reason": why}]})
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+async def read(provider):
+    return "".join([t async for t in provider.stream([Message("user", "go")], max_tokens=50)])
+
+
+WORDS = {
+    "chat": ("stop", "length", "content_filter"),
+    "vercel": ("stop", "length", "content_filter"),
+    "responses": ("completed", "max_output_tokens", "content_filter"),
+    "anthropic": ("end_turn", "max_tokens", "refusal"),
+    "gemini": ("STOP", "MAX_TOKENS", "SAFETY"),
+}
+
+
+@pytest.mark.parametrize("api", WORDS)
+def test_every_adapter_says_when_its_reply_was_cut_off(api):
+    half = "wait 1\nclick 640 35"
+    ends = [*WORDS[api], None, WORDS[api][0]]
+
+    async def go(url):
+        p, seen = adapter(api, url), []
+        for _ in ends:
+            try:
+                assert await read(p) == half
+                seen.append(p.timing.cut)
+            except ProviderError as exc:
+                assert api in ("responses", "anthropic") and exc.ended and transient_error(exc)
+                seen.append("closed")
+        return seen
+
+    with Server(*[(200, {}, ending(api, half, why), False) for why in ends]) as s:
+        assert asyncio.run(go(s.url)) == [None, "length", "blocked", "closed", None]
+
+
+@pytest.mark.parametrize("api", WORDS)
+def test_every_adapter_says_whether_a_failed_call_can_be_made_again(api):
+    no = b'{"error": {"message": "no"}}'
+    json_type = {"content-type": "application/json"}
+
+    async def go(url):
+        p, seen = adapter(api, url), []
+        for _ in range(5):
+            with pytest.raises((ProviderError, httpx.TransportError)) as e:
+                await read(p)
+            exc = e.value
+            seen.append((getattr(exc, "status", None), getattr(exc, "retry_after", None), transient_error(exc)))
+        return seen
+
+    with Server(
+        (429, {**json_type, "retry-after": "7"}, no, False),
+        (429, {**json_type, "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, no, False),
+        (503, json_type, no, False),
+        (401, json_type, no, False),
+        (200, {}, ending(api, "wait 1\n", None), True),
+    ) as s:
+        seen = asyncio.run(go(s.url))
+    assert seen == [(429, 7.0, True), (429, None, True), (503, None, True), (401, None, False), (None, None, True)]
+
+
+def test_a_tool_call_cut_in_its_arguments_is_no_command():
+    def part(i, name, args):
+        return {"choices": [{"delta": {"tool_calls": [{"index": i, "function": {"name": name, "arguments": args}}]}}]}
+
+    events = [part(0, "wait", '{"ms": 5}'), part(1, "click", '{"x": 640, "y": 35')]
+    events.append({"choices": [{"delta": {}, "finish_reason": "length"}]})
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+    with Server((200, {}, body, False)) as s:
+        p = adapter("vercel", s.url)
+        assert asyncio.run(read(p)) == "\nwait 5\n" and p.timing.cut == "length"
+
+
+@pytest.mark.parametrize(
+    "err, status",
+    [
+        ({"code": 429, "message": "x"}, 429),
+        ({"code": "502"}, 502),
+        ({"code": None, "type": "api_error"}, 500),
+        ({"code": 400, "type": "api_error"}, 400),
+        ({"type": "overloaded_error"}, 529),
+        ({"code": 503, "status": "UNAVAILABLE"}, 503),
+        ({"status": "RESOURCE_EXHAUSTED"}, 429),
+        ({"status": "INVALID_ARGUMENT"}, None),
+        ("just words", None),
+    ],
+)
+def test_an_error_event_stands_for_a_status(err, status):
+    assert status_of(err) == status
+
+
+def test_a_task_goes_through_a_rate_limit_and_a_cut_reply_over_http():
+    limited = (429, {"content-type": "application/json", "retry-after": "0"}, b'{"error": "slow"}', False)
+    with Server(
+        limited,
+        (200, {}, ending("chat", "click 10", None), True),
+        (200, {}, ending("chat", "click 640 360\nclick 100 20", "length"), False),
+        (200, {}, ending("chat", 'done "ok"\n', "stop"), False),
+    ) as s:
+        brain, backend, _ = planning()
+        brain.provider = adapter("chat", s.url)
+        result = asyncio.run(brain.run("open the report"))
+        assert (s.calls, _clicks(backend), result.turns) == (4, 1, 2), result.error
+    assert result.status != "error"
+
+
+# ------------------------------------------------------------- the CLI's clock
+def test_the_time_a_terminal_question_is_open_does_not_count(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    brain, _, _ = planning("press cmd+delete\n", 'done "ok"\n', max_seconds=1.0, platform="macos")
+
+    async def confirm(cmd, verdict):
+        await asyncio.sleep(1.3)
+        return True
+
+    brain.gate.confirm, brain.gate.live = confirm, True
+    result = asyncio.run(brain.run("open the report"))
+    assert result.status != "timeout" and len(brain.provider.calls) == 2
+    assert brain._answer_s >= 1.2

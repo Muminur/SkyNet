@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Reply, serve, sse};
+use common::{Mock, Reply, error, serve, serve_full, sse};
 use skynet_client_core::fakes;
 use skynet_client_core::protocol::BrainEvent;
 use skynet_client_core::transport::WsTransport;
@@ -131,6 +131,90 @@ fn an_unreadable_reply_is_planned_once_more() {
     assert!(ctx.contains("Feedback: Your last reply could not be read by the model server."), "{ctx}");
 }
 
+/// A reply of `text` that ends for `why` ("": no end marker).
+fn ending(text: &str, why: &str) -> Reply {
+    let mut ev = vec![json!({"choices": [{"delta": {"content": text}}]})];
+    if !why.is_empty() {
+        ev.push(json!({"choices": [{"delta": {}, "finish_reason": why}]}));
+    }
+    sse(&ev, false)
+}
+
+/// The text part of the `i`th request's user message.
+fn told(m: &Mock, i: usize) -> String {
+    m.requests.lock().unwrap()[i].json()["messages"][1]["content"].as_array().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_model_call_that_fails_for_a_moment_is_made_again() {
+    let busy = || error(503, r#"{"error": {"message": "overloaded"}}"#);
+    for replies in [
+        vec![(error(429, r#"{"error": {"message": "slow down"}}"#), "Retry-After: 2\r\n", false), (chat(SCRIPT), "", false)],
+        vec![(busy(), "", false), (busy(), "", false), (chat(SCRIPT), "", false)],
+        // Dropped before the first whole line: broken off, and closed with no end marker.
+        vec![(ending("say \"Plan", ""), "", true), (chat(SCRIPT), "", false)],
+        vec![(ending("say \"Plan", ""), "", false), (chat(SCRIPT), "", false)],
+    ] {
+        let (calls, wait) = (replies.len(), if replies[0].1.is_empty() { 1 } else { 2 });
+        let m = serve_full(replies);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        let start = Instant::now();
+        let (c, state) = run(&b.1);
+        assert!(start.elapsed() >= Duration::from_secs(wait), "it waits first");
+        assert_eq!((state.as_str(), c.results.len()), ("done", 5), "{:?}", c.log);
+        assert_eq!(m.requests.lock().unwrap().len(), calls);
+        assert!(told(&m, calls - 1).contains("Turn 1 of 400."), "the same turn again");
+    }
+}
+
+#[test]
+fn a_model_call_is_never_made_again_once_a_line_ran() {
+    let m = serve_full(vec![(ending("say \"Planning it.\"\nmove 640 360\nclick 64", ""), "", true), (chat(SCRIPT), "", false)]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!(state, "stopped", "{:?}", c.log);
+    assert_eq!(m.requests.lock().unwrap().len(), 1);
+    assert!(c.results.len() <= 2, "the half-written click never ran: {:?}", c.results);
+}
+
+#[test]
+fn a_server_that_asks_for_a_long_wait_ends_the_task_at_once() {
+    let m = serve_full(vec![(error(429, r#"{"error": {"message": "quota"}}"#), "Retry-After: 300\r\n", false)]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!(state, "stopped");
+    assert_eq!(m.requests.lock().unwrap().len(), 1);
+    let want = "the model service is limiting requests and asks to wait 5 minutes. Try again then, or pick another model. HTTP 429";
+    assert!(c.log.iter().any(|l| l.contains(want)), "{:?}", c.log);
+}
+
+#[test]
+fn the_half_written_last_line_of_a_cut_reply_never_runs() {
+    for (why, note) in [("length", "cut off at its length limit"), ("", "cut off by a lost connection")] {
+        let m = serve(vec![ending("move 640 360\nclick 640 35", why), chat("click 640 352\ndone \"clicked\"\n")]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        let (c, state) = run(&b.1);
+        assert_eq!(state, "done", "{:?}", c.log);
+        assert_eq!(c.results.len(), 3, "move, click, done: {:?}", c.results);
+        let ctx = told(&m, 1);
+        assert!(ctx.contains("move 640 360") && !ctx.contains("click 640 35"), "{ctx}");
+        assert!(ctx.contains(note) && ctx.contains("Turn 2 of 400."), "{ctx}");
+    }
+}
+
+#[test]
+fn a_model_that_hits_its_limit_every_turn_is_stopped() {
+    let m = serve(vec![ending("I will think about this for a very long", "length")]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!(state, "stopped");
+    assert_eq!(m.requests.lock().unwrap().len(), 3);
+    assert!(c.log.iter().any(|l| l.contains("the model reached its length limit 3 times")), "{:?}", c.log);
+}
+
 #[test]
 fn a_model_error_stops_the_task_and_a_missing_key_is_named() {
     let m = serve(vec![common::error(500, r#"{"error": {"message": "model crashed"}}"#)]);
@@ -142,6 +226,14 @@ fn a_model_error_stops_the_task_and_a_missing_key_is_named() {
         "{:?}",
         c.log
     );
+    assert_eq!(m.requests.lock().unwrap().len(), 3, "two more tries, then it says so");
+    assert!(c.log.iter().any(|l| l.contains("model crashed (tried 3 times)")), "{:?}", c.log);
+    // A refusal that will not pass is not tried again.
+    let m = serve(vec![common::error(401, r#"{"error": {"message": "bad key"}}"#)]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("stopped", 1));
+    assert!(c.log.iter().any(|l| l.contains("bad key") && !l.contains("tried")), "{:?}", c.log);
 
     let b = brain("openrouter:google/gemini-2.5-flash", "http://127.0.0.1:9/v1");
     let (backends, _) = fakes::backends(None);

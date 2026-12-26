@@ -14,6 +14,10 @@ Adapter conventions (all providers, including the OpenAI ones):
   falls back to first-token time if it is missing.
 - Use httpx directly. No vendor SDKs.
 - Never log or raise with the API key in the message.
+- Say how the reply ended: `timing.finish(reason)` with the service's own
+  finish reason, and `timing.mark_end()` where the stream ends. The brain then
+  never runs the half-written last line of a reply that was cut off. A service
+  that always sends an end marker raises `ProviderError(ended=True)` without it.
 - An adapter that can see the same text twice (a retried turn, a reconnect
   that resends, a tool call delivered again) yields `Delta`s: text with its
   position in the reply and the attempt it belongs to. The brain then runs
@@ -61,10 +65,64 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`skynet.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object) -> None:
+    def __init__(
+        self, *args: object, status: int | None = None, retry_after: float | None = None, ended: bool = False
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+        # The HTTP status, or the one an error event of the stream stands for.
+        self.status = status
+        # How long the server asks to wait (`Retry-After`), in seconds.
+        self.retry_after = retry_after
+        # The stream just ended, with no word that the reply was over.
+        self.ended = ended
+
+
+# The HTTP statuses of a failure that passes: the same request can work a moment later.
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
+_NAMED_STATUSES = {
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "resource_exhausted": 429,
+    "api_error": 500,
+    "server_error": 500,
+    "internal_error": 500,
+    "internal_server_error": 500,
+    "internal": 500,
+    "unavailable": 503,
+    "service_unavailable": 503,
+    "timeout_error": 504,
+    "deadline_exceeded": 504,
+    "overloaded_error": 529,
+    "overloaded": 529,
+}
+
+
+def status_of(err: object) -> int | None:
+    """The HTTP status an error object inside a stream stands for: its own
+    number, else what its name means."""
+    if not isinstance(err, dict):
+        return None
+    code = err.get("code")
+    if isinstance(code, str) and code.isascii() and code.isdigit():
+        code = int(code)
+    if isinstance(code, int) and 400 <= code < 600:
+        return code
+    names = (str(err.get(k) or "").lower() for k in ("code", "status", "type"))
+    return next((_NAMED_STATUSES[n] for n in names if n in _NAMED_STATUSES), None)
+
+
+def transient_error(exc: BaseException) -> bool:
+    """Whether the same model call can work a moment later: a rate limit, a
+    server error, no connection, or a reply that broke off."""
+    if isinstance(exc, ProviderError):
+        return exc.ended or exc.status in RETRY_STATUSES
+    import httpx
+
+    if isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)):
+        return False  # nothing could be sent
+    return isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError))
 
 
 def unreadable_reply(exc: BaseException) -> bool:
@@ -81,6 +139,27 @@ def unreadable_reply(exc: BaseException) -> bool:
     return "xml syntax error" in text or "tool call parsing failed" in text
 
 
+# Why a reply ended before the model was done with it, by the finish reason of
+# any service: at the token limit, by its content filter, or it gave up.
+CUT_REASONS = {
+    **dict.fromkeys(("length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"), "length"),
+    **dict.fromkeys(
+        (
+            "content_filter",
+            "refusal",
+            "safety",
+            "recitation",
+            "blocklist",
+            "prohibited_content",
+            "spii",
+            "language",
+        ),
+        "blocked",
+    ),
+    **dict.fromkeys(("error", "insufficient_system_resource", "other"), "closed"),
+}
+
+
 @dataclass
 class StreamTiming:
     """Wall-clock marks (time.monotonic seconds) for one streamed request."""
@@ -91,6 +170,20 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # How the reply ended: `cut` is None for a whole one, else "length",
+    # "blocked" or "closed" (no end marker); its last line may be half written.
+    finished: bool = False
+    cut: str | None = None
+
+    def finish(self, reason: object) -> None:
+        """The service said why the reply is over."""
+        self.finished = True
+        self.cut = CUT_REASONS.get(str(reason).lower())
+
+    def mark_end(self) -> None:
+        """The stream ended: without an end marker the reply was cut off."""
+        if not self.finished:
+            self.cut = "closed"
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

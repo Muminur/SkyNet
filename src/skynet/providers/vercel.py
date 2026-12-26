@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator, Sequence
 from ..commands import quote
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
 from .openai_compatible import OpenAICompatibleProvider
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
@@ -37,6 +37,14 @@ def _arg(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     return quote(str(value))
+
+
+def _whole(arguments: str) -> bool:
+    """Whether a call's arguments came to their end before the reply was cut off."""
+    try:
+        return isinstance(json.loads(arguments), dict)
+    except json.JSONDecodeError:
+        return False
 
 
 def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = ()) -> str:
@@ -108,8 +116,10 @@ class VercelProvider(OpenAICompatibleProvider):
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}", status=status_of(err))
             for choice in ev.get("choices") or []:
+                if choice.get("finish_reason"):
+                    self.timing.finish(choice["finish_reason"])
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
                 if text:
@@ -124,8 +134,9 @@ class VercelProvider(OpenAICompatibleProvider):
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.mark_end()
         for _, call in sorted(calls.items()):
-            if call["name"]:
+            if call["name"] and (self.timing.cut is None or _whole(call["arguments"])):
                 self.timing.mark_token()
                 yield "\n" + tool_call_line(call["name"], call["arguments"], tools) + "\n"
         self.timing.mark_done()

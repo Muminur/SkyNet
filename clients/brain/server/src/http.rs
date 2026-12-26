@@ -30,6 +30,69 @@ const MAX_END_BYTES: u64 = 64 * 1024;
 pub const NO_TLS: &str = "https:// needs TLS, which this skynet-brain build does not have yet; use a local \
                           http:// model server, or a build with TLS";
 
+const BAD_URL: &str = "not a valid URL";
+const BAD_SCHEME: &str = "only http:// and https:// URLs";
+const LINE_BREAK: &str = "holds a line break";
+
+/// The HTTP statuses of a failure that passes: the same request can work a
+/// moment later (`providers/base.RETRY_STATUSES`).
+pub const RETRY_STATUSES: &[u16] = &[408, 429, 500, 502, 503, 504, 529];
+
+/// Why a model call failed (`providers/base.ProviderError`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallError {
+    pub text: String,
+    /// The HTTP status, or the one an error event of the stream stands for.
+    pub status: Option<u16>,
+    /// How long the server asks to wait (`Retry-After` in seconds; its date
+    /// form is not read).
+    pub retry_after: Option<Duration>,
+    /// No connection, no answer in time, or a reply that broke off.
+    pub dropped: bool,
+    /// The stream just ended, with no word that the reply was over (`dropped` too).
+    pub ended: bool,
+}
+
+impl CallError {
+    pub fn dropped(text: impl Into<String>) -> CallError {
+        CallError { text: text.into(), dropped: true, ..Default::default() }
+    }
+
+    pub fn ended(text: impl Into<String>) -> CallError {
+        CallError { ended: true, ..CallError::dropped(text) }
+    }
+
+    /// The error of a request that got no reply: worth another try, unless
+    /// it could not be sent at all.
+    fn no_reply(text: String) -> CallError {
+        let never = [BAD_URL, BAD_SCHEME, NO_TLS, crate::cancel::STOPPED].contains(&text.as_str()) || text.ends_with(LINE_BREAK);
+        CallError { dropped: !never, text, ..Default::default() }
+    }
+
+    /// Whether the same call can work a moment later.
+    pub fn transient(&self) -> bool {
+        self.dropped || self.status.is_some_and(|s| RETRY_STATUSES.contains(&s))
+    }
+}
+
+impl From<String> for CallError {
+    fn from(text: String) -> CallError {
+        CallError { text, ..Default::default() }
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(text: &str) -> CallError {
+        text.to_string().into()
+    }
+}
+
+impl From<CallError> for String {
+    fn from(e: CallError) -> String {
+        e.text
+    }
+}
+
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -47,6 +110,12 @@ impl Response {
 
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// `Retry-After` in seconds.
+    fn retry_after(&self) -> Option<Duration> {
+        let seconds: f64 = self.header("retry-after")?.trim().parse().ok()?;
+        (0.0..1e9).contains(&seconds).then(|| Duration::from_secs_f64(seconds))
     }
 
     /// The whole body (bounded).
@@ -301,14 +370,14 @@ fn request_here(
     body: Option<&[u8]>,
     timeout: Option<Duration>,
 ) -> Result<Response, String> {
-    let u = parse_url(url).map_err(|_| "not a valid URL".to_string())?;
+    let u = parse_url(url).map_err(|_| BAD_URL.to_string())?;
     match u.scheme.as_str() {
         // The tests of the HTTPS client run it over plain HTTP on loopback.
         #[cfg(all(test, feature = "tls"))]
         "http" if u.path.starts_with("/ureq/") => return tls_request(method, url, headers, body, timeout, &u.host),
         "http" => {}
         "https" => return tls_request(method, url, headers, body, timeout, &u.host),
-        _ => return Err("only http:// and https:// URLs".into()),
+        _ => return Err(BAD_SCHEME.into()),
     }
     let addrs: Vec<_> = (u.host.as_str(), u.port)
         .to_socket_addrs()
@@ -329,7 +398,7 @@ fn request_here(
     let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}:{}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n", u.path, u.port);
     for (k, v) in headers {
         if v.contains(['\r', '\n']) {
-            return Err(format!("header {k} holds a line break"));
+            return Err(format!("header {k} {LINE_BREAK}"));
         }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -469,6 +538,8 @@ pub struct Sse {
     resp: Response,
     pending: Vec<String>,
     ended: bool,
+    /// `[DONE]` came: the reply is whole.
+    pub done: bool,
 }
 
 impl Sse {
@@ -477,6 +548,7 @@ impl Sse {
             resp,
             pending: vec![],
             ended: false,
+            done: false,
         }
     }
 
@@ -503,6 +575,7 @@ impl Sse {
                     if let Some(d) = line.strip_prefix("data:") {
                         let d = d.trim();
                         if d == "[DONE]" {
+                            self.done = true;
                             self.finish();
                             return Ok(Some(None));
                         }
@@ -517,12 +590,12 @@ impl Sse {
 }
 
 impl Iterator for Sse {
-    type Item = Result<serde_json::Value, String>;
+    type Item = Result<serde_json::Value, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let data = match self.data() {
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(Err(CallError::dropped(e))),
                 Ok(None) => return None,
                 Ok(Some(d)) => d,
             };
@@ -558,14 +631,26 @@ impl Iterator for Sse {
 
 /// POST and stream the reply as SSE JSON events; an HTTP error becomes
 /// `HTTP <status> from <host>: <scrubbed reason>`.
-pub fn sse_json(url: &str, headers: &[(&str, String)], payload: &serde_json::Value, timeout: Option<Duration>) -> Result<Sse, String> {
-    let resp = post_json(url, headers, &payload.to_string(), timeout)?;
+pub fn sse_json(url: &str, headers: &[(&str, String)], payload: &serde_json::Value, timeout: Option<Duration>) -> Result<Sse, CallError> {
+    let resp = post_model(url, headers, &payload.to_string(), timeout)?;
     if resp.status >= 400 {
-        let (status, host) = (resp.status, resp.host.clone());
-        let body = resp.bytes(1 << 20).unwrap_or_default();
-        return Err(format!("HTTP {status} from {host}: {}", crate::redact::safe_error_text(&body, 400)));
+        return Err(refused(resp, 400));
     }
     Ok(Sse::new(resp))
+}
+
+/// `post_json` for a model call: a failure says whether another try can help.
+pub fn post_model(url: &str, headers: &[(&str, String)], body: &str, timeout: Option<Duration>) -> Result<Response, CallError> {
+    post_json(url, headers, body, timeout).map_err(CallError::no_reply)
+}
+
+/// What a reply with an error status says: `HTTP <status> from <host>:
+/// <scrubbed reason>`, the reason cut to `limit`.
+pub fn refused(resp: Response, limit: usize) -> CallError {
+    let (status, host, retry_after) = (resp.status, resp.host.clone(), resp.retry_after());
+    let reason = crate::redact::safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), limit);
+    let tail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+    CallError { text: format!("HTTP {status} from {host}{tail}"), status: Some(status), retry_after, ..Default::default() }
 }
 
 /// Standard base64 (for image parts).
@@ -708,12 +793,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_call_says_whether_another_try_can_help() {
+        let post = |url: &str, headers: &[(&str, String)]| sse_json(url, headers, &serde_json::json!({}), None).err().unwrap();
+        let refusal = |status: u16, wait: &str| {
+            let head = format!("HTTP/1.1 {status} X\r\nRetry-After: {wait}\r\nContent-Length: 0\r\n\r\n");
+            post(&serve_once(Box::leak(head.into_boxed_str())), &[])
+        };
+        for (status, transient) in
+            [(400, false), (401, false), (403, false), (404, false), (408, true), (429, true), (500, true), (503, true), (529, true)]
+        {
+            let e = refusal(status, "7");
+            assert_eq!((e.status, e.transient()), (Some(status), transient));
+            assert_eq!((e.retry_after, e.text), (Some(Duration::from_secs(7)), format!("HTTP {status} from 127.0.0.1")));
+        }
+        // A date, a negative and an absurd wait count as none said.
+        for wait in ["Wed, 21 Oct 2026 07:28:00 GMT", "-1", "1e300", "nan"] {
+            assert_eq!(refusal(429, wait).retry_after, None, "{wait}");
+        }
+        // Nobody listens there (it may be starting), against what can never be sent.
+        assert!(post("http://127.0.0.1:9/x", &[]).transient());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = format!("http://{}/x", l.local_addr().unwrap());
+        assert!(!post(&open, &[("k", "a\nb".into())]).transient());
+        assert!(!post("ftp://127.0.0.1/x", &[]).transient());
+        // A reply that breaks off.
+        let url = serve_once("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+        let mut events = sse_json(&url, &[], &serde_json::json!({}), None).unwrap();
+        let e = events.next().unwrap().unwrap_err();
+        assert!(e.transient() && !e.ended, "{e:?}");
+    }
+
+    #[test]
     fn errors_are_scrubbed_and_https_is_refused() {
         let url = serve_once(
             "HTTP/1.1 401 Unauthorized\r\nContent-Length: 66\r\n\r\n{\"error\":{\"message\":\"bad key sk-abcdefghijklmnop\",\"code\":\"x\"}}    ",
         );
         let Err(e) = sse_json(&url, &[], &serde_json::json!({}), None) else { panic!() };
-        assert!(e.starts_with("HTTP 401 from 127.0.0.1: bad key [redacted] (x)"), "{e}");
+        assert!(e.text.starts_with("HTTP 401 from 127.0.0.1: bad key [redacted] (x)"), "{e:?}");
         #[cfg(not(feature = "tls"))]
         assert_eq!(post_json("https://example.com/x", &[], "{}", None).err().as_deref(), Some(NO_TLS));
         // With TLS, https goes through ureq: a closed loopback port, no real host.

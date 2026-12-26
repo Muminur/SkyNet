@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, status_of
 from .gemini import _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
@@ -534,7 +534,7 @@ class GeminiComputerUseProvider:
                 ):
                     if "error" in event:
                         status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                        raise ProviderError(f"Gemini Computer Use error: {status}")
+                        raise ProviderError(f"Gemini Computer Use error: {status}", status=status_of(event["error"]))
 
                     usage = event.get("usageMetadata")
                     if isinstance(usage, Mapping):
@@ -543,7 +543,11 @@ class GeminiComputerUseProvider:
                         if usage.get("candidatesTokenCount") is not None:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 
+                    if (event.get("promptFeedback") or {}).get("blockReason"):
+                        self.timing.finish("safety")
                     for cand in event.get("candidates", ()):
+                        if cand.get("finishReason"):
+                            self.timing.finish(cand["finishReason"])
                         parts = cand.get("content", {}).get("parts", ())
                         for part in parts:
                             if part.get("thought"):
@@ -626,6 +630,7 @@ class GeminiComputerUseProvider:
                 yield "wait 0\n"
             if retried and yielded:
                 self.thinking_level = None
+            self.timing.mark_end()
             self.timing.mark_done()
             return
 

@@ -35,7 +35,8 @@ use skynet_protocol::{
 use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
-use crate::provider::{Image, Message, Provider, Request, unreadable_reply};
+use crate::http::CallError;
+use crate::provider::{Cut, Image, Message, Provider, Request, unreadable_reply};
 use crate::session::{Cancelled, Session};
 
 const MUTATING: &[&str] = &[
@@ -73,6 +74,12 @@ const MAX_STALE: u32 = 5;
 const STALE_HINT: &str = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting.";
 /// `loop.REST_NOT_RUN`.
 const REST_NOT_RUN: &str = "The lines after the rejected line did not run. Look at the new screenshot and write again the ones still needed.";
+/// The waits before a failed model call is made again (`loop.RETRY_WAITS_S`):
+/// so many retries at most.
+const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// The longest `Retry-After` that is waited for (`loop.RETRY_AFTER_MAX_S`): a
+/// server that asks for more ends the task, and the user is told how long.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
 const DONE_THRESHOLD: f64 = 0.5;
 const EARLY_DONE_THRESHOLD: f64 = 0.8;
@@ -423,6 +430,11 @@ pub struct Brain {
     /// stopped the rest of it.
     turn_dropped: bool,
     turn_halted: bool,
+    /// The model's reply ended before it was done.
+    turn_cut: Option<Cut>,
+    /// What this turn's prompt used up (the feedback, the zooms, the repeat
+    /// warning), for when its model call has to be made again.
+    planned_with: (Vec<String>, Vec<(Image, String)>, Option<String>),
     /// A line of this turn was refused as `stale_target`.
     turn_stale: bool,
     showed: bool,
@@ -488,7 +500,7 @@ pub fn draw_refusal(draw: bool, budget: &mut DrawBudget, cmd: &Command, now: f64
 
 enum TurnError {
     Cancelled,
-    Model(String),
+    Model(CallError),
 }
 
 impl From<Cancelled> for TurnError {
@@ -619,6 +631,8 @@ impl Brain {
             refused_turn: false,
             turn_dropped: false,
             turn_halted: false,
+            turn_cut: None,
+            planned_with: Default::default(),
             turn_stale: false,
             showed: false,
             inspected: false,
@@ -2119,6 +2133,7 @@ impl Brain {
             }
         }
         self.planned_held = self.s.lock().gate_held.clone();
+        (self.planned_with.0, self.planned_with.1) = (self.feedback.clone(), self.extra_images.clone());
         if !self.extra_images.is_empty() {
             // The number of full screenshots is only known on this turn.
             let zooms: Vec<String> = self
@@ -2135,7 +2150,8 @@ impl Brain {
             ));
         }
         self.moved(); // a change that came after the last turn's check: no warning
-        self.feedback.extend(self.repeat_warning.take());
+        self.planned_with.2 = self.repeat_warning.take();
+        self.feedback.extend(self.planned_with.2.clone());
         let mut req = self.prompt(&frames, turn);
         req.images.extend(std::mem::take(&mut self.extra_images).into_iter().map(|(img, _)| img));
         self.feedback.clear();
@@ -2152,7 +2168,7 @@ impl Brain {
         });
         let mut parser =
             LineParser::new(Some(frame.width as i64), Some(frame.height as i64), &self.space, elements, cfg!(windows))
-                .map_err(TurnError::Model)?;
+                .map_err(|e| TurnError::Model(e.into()))?;
         let watch = self.start_replan_watch(&frame, REPLAN_EVERY);
         let mut provider = self.provider.take().ok_or(TurnError::Model("no planner".into()))?;
         let mut n = 0;
@@ -2164,20 +2180,29 @@ impl Brain {
         let mut prose: Vec<String> = vec![];
         let result = (|| -> Result<(), TurnError> {
             let stream = provider.stream(&req).map_err(|e| {
-                self.s.log("provider_error", json!({"error": crate::redact::error_text(&e, 500)}));
+                self.s.log("provider_error", json!({"error": crate::redact::error_text(&e.text, 500)}));
                 TurnError::Model(e)
             })?;
             self.headers_t = Some(self.s.now());
             // Each part of the reply once, in order (`stream_guard.py`).
             let mut guard = crate::stream_guard::StreamGuard::new();
             let mut line_start: Option<f64> = None;
+            let mut cut = None;
             for chunk in stream {
                 self.check()?;
                 if self.stopping() {
                     stopped = true;
                     break;
                 }
-                let chunk = guard.feed(&chunk.map_err(TurnError::Model)?);
+                let chunk = match chunk {
+                    Ok(chunk) => guard.feed(&chunk),
+                    // Lines of it ran already: the reply was cut off after them.
+                    Err(e) if e.ended && n > 0 => {
+                        cut = Some(Cut::Closed);
+                        break;
+                    }
+                    Err(e) => return Err(TurnError::Model(e)),
+                };
                 if guard.diverged.is_some() {
                     self.feedback.push(
                         "Your reply started over with different lines after some had already run. Look at the new screenshot and plan from there."
@@ -2213,7 +2238,20 @@ impl Brain {
                 self.turn_dropped = true;
                 stopped = true;
             }
-            if !stopped {
+            cut = cut.or_else(|| provider.cut());
+            if !stopped
+                && !done_queued
+                && let Some(why) = cut
+            {
+                if why == Cut::Closed && n == 0 {
+                    return Err(TurnError::Model(CallError::ended("the model's reply ended before it was complete")));
+                }
+                // The line it broke off in may be half written (`click 640 35`
+                // of `click 640 352`): it never runs.
+                self.turn_cut = cut;
+                (self.turn_dropped, self.refused_turn) = (true, true);
+                self.feedback.push(cut_note(why).into());
+            } else if !stopped {
                 let now = self.s.now();
                 let lines = if self.early_done_says_so()? { vec![] } else { parser.flush() };
                 for p in lines {
@@ -2257,7 +2295,7 @@ impl Brain {
         result?;
         // Cut short, or stopped by a rejected line: the feedback says why nothing ran.
         let cut = stopped || self.stopping() || self.turn_halted;
-        if n == 0 && !cut {
+        if n == 0 && !cut && self.turn_cut.is_none() {
             self.feedback
                 .push("Your last reply had no valid command lines. Reply with commands only.".into());
         }
@@ -2398,7 +2436,14 @@ impl Brain {
             return false;
         }
         result.status = "stuck".into();
-        result.summary = if self.talked.is_empty() {
+        result.summary = if self.turn_cut == Some(Cut::Length) {
+            format!(
+                "the model reached its length limit {TALK_TURNS} times before it wrote one whole line. Try a simpler \
+                 request, or pick another model"
+            )
+        } else if self.turn_cut == Some(Cut::Blocked) {
+            format!("the model service's content filter stopped the reply {TALK_TURNS} times. Try another request or model")
+        } else if self.talked.is_empty() {
             format!("the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model")
         } else {
             format!("the model answered {TALK_TURNS} times without doing anything. It said: \"{}\"", self.talked)
@@ -2610,6 +2655,32 @@ impl Brain {
         self.step_done(summary)
     }
 
+    /// The turn whose model call failed is planned again: what its prompt
+    /// used up is due once more.
+    fn plan_again(&mut self) {
+        let (feedback, images, warning) = std::mem::take(&mut self.planned_with);
+        self.feedback.splice(0..0, feedback);
+        self.extra_images.splice(0..0, images);
+        self.repeat_warning = warning;
+    }
+
+    /// Before the model is called again after `e`: say so and wait. A stop
+    /// ends the wait.
+    fn wait_to_retry(&mut self, e: &CallError, wait: Duration, n: usize) -> Result<(), Cancelled> {
+        self.s.log(
+            "turn_retry",
+            json!({"turn": self.turn_no, "error": crate::redact::error_text(&e.text, 500), "wait_s": wait.as_secs_f64()}),
+        );
+        let why = match e.status {
+            Some(429) => "The model service is limiting requests",
+            Some(_) => "The model service had an error",
+            None => "The connection to the model failed",
+        };
+        self.s.label_detail(&format!("{why}. Trying again ({n} of {})", RETRY_WAITS.len()));
+        self.s.wait_until(self.cancel(), wait, |_| None::<()>)?;
+        Ok(())
+    }
+
     /// Run a task (`Brain._run`).
     pub fn run(&mut self, task: &str) -> Result<RunResult, Cancelled> {
         self.task = task.to_string();
@@ -2624,6 +2695,8 @@ impl Brain {
         let mut turn = 0;
         // This turn was already planned again after an unreadable reply (#1060).
         let mut reread = false;
+        // How often this turn's model call was made again after a failure.
+        let mut retries = 0;
         while turn < self.max_turns {
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
@@ -2654,6 +2727,7 @@ impl Brain {
             self.showed = false;
             self.refused_turn = false;
             (self.turn_dropped, self.turn_halted, self.turn_stale) = (false, false, false);
+            self.turn_cut = None;
             self.turn_verbs.clear();
             self.turn_actions.clear();
             self.turn_shown.clear();
@@ -2675,10 +2749,22 @@ impl Brain {
                 Ok(planned) => planned,
                 Err(TurnError::Cancelled) => return Err(Cancelled),
                 Err(TurnError::Model(e)) => {
-                    let unreadable = unreadable_reply(&e);
-                    if unreadable && !reread && self.turn_commands == 0 && self.killswitch.is_none() {
-                        // Nothing of this turn ran: planning it once more is safe.
+                    let unreadable = unreadable_reply(&e.text);
+                    // Then planning it once more is safe: it can repeat no action.
+                    let nothing_ran = self.turn_commands == 0 && self.killswitch.is_none();
+                    if nothing_ran
+                        && !unreadable
+                        && let Some(wait) = retry_wait(&e, retries)
+                    {
+                        retries += 1;
+                        self.wait_to_retry(&e, wait, retries)?;
+                        self.plan_again();
+                        turn -= 1;
+                        continue;
+                    }
+                    if unreadable && !reread && nothing_ran {
                         reread = true;
+                        self.plan_again();
                         self.feedback.push(
                             "Your last reply could not be read by the model server. Answer in plain command lines \
                              only, one per line, with no XML or tool-call markup."
@@ -2688,9 +2774,9 @@ impl Brain {
                         continue;
                     }
                     result.status = "error".into();
-                    result.error = crate::redact::error_text(&e, 300);
+                    result.error = crate::redact::error_text(&gave_up(&e, retries), 300);
                     if unreadable && reread {
-                        let short: String = e.chars().take(200).collect();
+                        let short: String = e.text.chars().take(200).collect();
                         result.error = format!(
                             "the model server could not read the model's reply twice in a row, so the task \
                              stopped ({short}). Try again, or pick another model."
@@ -2701,6 +2787,9 @@ impl Brain {
                 }
             };
             reread = false;
+            if std::mem::take(&mut retries) > 0 {
+                self.s.label_detail("");
+            }
             result.commands += n;
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
@@ -3188,6 +3277,43 @@ const TALKED_CHARS: usize = 200;
 /// `s` cut to `n` characters, ending in an ellipsis when something was cut.
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) }
+}
+
+/// How long to wait before a failed model call is made again; None: it is
+/// not (`loop.retry_wait`). `retries`: how often it was already.
+fn retry_wait(e: &CallError, retries: usize) -> Option<Duration> {
+    let wait = *RETRY_WAITS.get(retries).filter(|_| e.transient())?;
+    let asked = e.retry_after.unwrap_or_default();
+    (asked <= RETRY_AFTER_MAX).then(|| wait.max(asked))
+}
+
+/// The error of a model call that is not made again (`loop.gave_up`).
+fn gave_up(e: &CallError, retries: usize) -> String {
+    if let Some(asked) = e.retry_after.filter(|t| e.transient() && *t > RETRY_AFTER_MAX) {
+        let seconds = asked.as_secs_f64().ceil() as u64;
+        let wait = if seconds < 120 { format!("{seconds} seconds") } else { format!("{} minutes", seconds.div_ceil(60)) };
+        let why = if e.status == Some(429) { "limiting requests" } else { "not available" };
+        return format!("the model service is {why} and asks to wait {wait}. Try again then, or pick another model. {}", e.text);
+    }
+    if retries > 0 { format!("{} (tried {} times)", e.text, retries + 1) } else { e.text.clone() }
+}
+
+/// What the model is told about a reply that ended too early (`loop.CUT_NOTES`).
+fn cut_note(why: Cut) -> &'static str {
+    match why {
+        Cut::Length => {
+            "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new \
+             screenshot and continue from there, with fewer lines."
+        }
+        Cut::Closed => {
+            "Your last reply was cut off by a lost connection. The line it broke off in did not run. Look at the new \
+             screenshot and continue from there."
+        }
+        Cut::Blocked => {
+            "The model service stopped your last reply before its end. The line it broke off in did not run. Look at \
+             the new screenshot and continue from there."
+        }
+    }
 }
 
 /// What the user sees when a task ends without `done` (`failure_message`).
@@ -3806,10 +3932,100 @@ mod tests {
         fn name(&self) -> &str {
             "test:slow"
         }
-        fn stream(&mut self, _: &Request) -> Result<crate::provider::Stream<'_>, String> {
+        fn stream(&mut self, _: &Request) -> Result<crate::provider::Stream<'_>, CallError> {
             std::thread::sleep(Duration::from_millis(1200));
             Ok(Box::new(std::iter::once(Ok(self.0.to_string().into()))))
         }
+    }
+
+    /// Fails its first calls, then answers; keeps what each call was told.
+    struct ShakyPlanner(Vec<CallError>, &'static str, Told);
+    /// Each call's user message and its number of images.
+    type Told = Arc<Mutex<Vec<(String, usize)>>>;
+    impl crate::provider::Provider for ShakyPlanner {
+        fn name(&self) -> &str {
+            "test:shaky"
+        }
+        fn stream(&mut self, r: &Request) -> Result<crate::provider::Stream<'_>, CallError> {
+            self.2.lock().unwrap().push((r.messages[1].content.clone(), r.images.len()));
+            match self.0.pop() {
+                Some(e) => Err(e),
+                None => Ok(Box::new(std::iter::once(Ok(self.1.to_string().into())))),
+            }
+        }
+    }
+
+    fn shaky(errors: Vec<CallError>) -> (Brain, std::sync::mpsc::Receiver<crate::session::Out>, Told) {
+        let (s, rx) = client_in("dry-run");
+        let told = Told::default();
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let planner = ShakyPlanner(errors, "hm\n", told.clone());
+        let mut b = Brain::new(s, Some(Box::new(planner)), decider, Arc::default());
+        b.max_turns = 1;
+        (b, rx, told)
+    }
+
+    #[test]
+    fn a_retried_turn_is_told_all_the_failed_one_was_and_the_user_sees_why() {
+        let (mut b, rx, told) = shaky(vec![CallError::dropped("network error (reset)")]);
+        b.feedback.push("click 1 2 did not run".into());
+        b.repeat_warning = Some("You wrote exactly the same".into());
+        b.changes_checked = b.s.lock().ring.changes;
+        let zoom = Image { jpeg: Arc::new(vec![]), width: 10, height: 10 };
+        b.extra_images.push((zoom, "a zoom".into()));
+        let r = b.run("open the page").unwrap();
+        assert_eq!((r.status.as_str(), r.turns), ("max_turns", 1), "{r:?}");
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 2);
+        for part in ["click 1 2 did not run", "You wrote exactly the same", "shows a zoom", "Turn 1 of"] {
+            assert_eq!((told[0].0.matches(part).count(), told[1].0.matches(part).count()), (1, 1), "{part}: {}", told[1].0);
+        }
+        assert_eq!(told[0].1, told[1].1, "the zoom is sent again");
+        let details: Vec<Value> = rx
+            .try_iter()
+            .filter_map(|out| match out {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .filter(|m| m["type"] == ev::LABEL_UPDATED)
+            .map(|m| m["data"]["detail"].clone())
+            .collect();
+        let detail = json!("The connection to the model failed. Trying again (1 of 2)");
+        assert!(details.windows(2).any(|d| d[0] == detail && d[1].is_null()), "{details:?}");
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_before_a_retry() {
+        let slow = CallError { status: Some(429), retry_after: Some(RETRY_AFTER_MAX), ..Default::default() };
+        let (mut b, _rx, told) = shaky(vec![slow]);
+        let cancel = b.cancel.clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500)); // the first call failed long before
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        assert!(b.run("open the page").is_err());
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(told.lock().unwrap().len(), 1);
+        stop.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_call_is_made_again_at_most_twice_and_never_after_a_long_wait() {
+        let http = |status, after: Option<u64>| CallError {
+            text: "HTTP".into(),
+            status: Some(status),
+            retry_after: after.map(Duration::from_secs),
+            ..Default::default()
+        };
+        let secs = |e: &CallError, n| retry_wait(e, n).map(|d| d.as_secs());
+        assert_eq!([0, 1, 2].map(|n| secs(&http(503, None), n)), [Some(1), Some(3), None]);
+        assert_eq!([0, 1].map(|n| secs(&http(429, Some(2)), n)), [Some(2), Some(3)]);
+        assert_eq!((secs(&http(429, Some(10)), 0), secs(&http(429, Some(11)), 0), secs(&http(400, None), 0)), (Some(10), None, None));
+        assert_eq!(gave_up(&http(400, Some(60)), 0), "HTTP");
+        assert_eq!(gave_up(&http(503, None), 2), "HTTP (tried 3 times)");
+        assert!(gave_up(&http(503, Some(90)), 1).starts_with("the model service is not available and asks to wait 90 seconds."));
+        assert!(gave_up(&http(429, Some(3601)), 0).starts_with("the model service is limiting requests and asks to wait 61 minutes."));
     }
 
     /// Its turn is stopped by the needs_replan watch before the first line.
@@ -3818,7 +4034,7 @@ mod tests {
         fn name(&self) -> &str {
             "test:replanned"
         }
-        fn stream(&mut self, r: &Request) -> Result<crate::provider::Stream<'_>, String> {
+        fn stream(&mut self, r: &Request) -> Result<crate::provider::Stream<'_>, CallError> {
             self.1.lock().unwrap().push(format!("{:?}", r.messages));
             let mut watch = self.0.lock().unwrap();
             watch.fired = true;
