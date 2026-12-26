@@ -3,7 +3,8 @@
 //! plans ctrl, never cmd (the Windows key). Dry-run: nothing is posted.
 //!
 //! Runs when SKYNET_PYTHON points at a Python with the brain installed
-//! (`make test-clients` sets it); skipped otherwise.
+//! (`make test-clients` sets it); skipped otherwise, or failed if
+//! SKYNET_REQUIRE_E2E=1 (CI sets both).
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -14,6 +15,9 @@ use skynet_client_core::fakes;
 use skynet_client_core::protocol::BrainEvent;
 use skynet_client_core::transport::WsTransport;
 use skynet_client_core::{Client, ClientConfig};
+
+#[path = "../../core/tests/gated/mod.rs"]
+mod gated;
 
 struct Brain(Child);
 
@@ -27,7 +31,7 @@ impl Drop for Brain {
 
 fn brain() -> Option<(Brain, String)> {
     let Ok(python) = std::env::var("SKYNET_PYTHON") else {
-        eprintln!("skipped: set SKYNET_PYTHON to a Python with the brain installed");
+        gated::skip("set SKYNET_PYTHON to a Python with the brain installed");
         return None;
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");

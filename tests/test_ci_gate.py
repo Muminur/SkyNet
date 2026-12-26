@@ -221,7 +221,7 @@ def test_windows_skip_list_names_only_tests_that_exist():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     missing = []
-    for node_id, reason in mod.WINDOWS_KNOWN_FAILURES.items():
+    for node_id, (reason, _error) in mod.WINDOWS_KNOWN_FAILURES.items():
         assert reason.strip(), node_id
         rel, name = node_id.split("::")
         tree = ast.parse((ROOT / rel).read_text())
