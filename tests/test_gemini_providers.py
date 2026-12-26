@@ -469,7 +469,7 @@ BLOCKED, ASKS = {"decision": "blocked"}, {"decision": "require_confirmation"}
         (call("navigate", url="https://example.com"), True),
         (call("open_app", app_name="Notes"), True),
         (call("click", x=500), True),
-        (call("yield_to_user"), True),
+        (call("yield_to_user", intent="Please log in"), False),
     ],
 )
 def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked, another_turn):
@@ -479,11 +479,19 @@ def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked, another_
         [call("move", x=0, y=0), blocked, call("type", text="secret", press_enter=True)],
         [call("press_key", key="Enter"), {"text": "Waiting for you."}],
     )
-    assert lines[0] == "move 0 0" and lines[1].startswith("say ")
-    assert lines[2:] == ['say "Waiting for you."'] + ["wait 0"] * another_turn
+    assert lines[0] == "move 0 0"
+    # What goes to the user is the last word: the run ends with it as its question.
+    told, rest = (lines[1], lines[2:]) if another_turn else (lines[2], lines[1:2])
+    assert rest == ['say "Waiting for you."'] + ["wait 0"] * another_turn and len(lines) == 3 + another_turn
     # The model reads this back: which action, and that the rest did not run.
-    assert blocked["functionCall"]["name"] in lines[1]
-    assert ("nor did any action after it" in lines[1]) == another_turn
+    assert told.startswith("say ") and blocked["functionCall"]["name"] in told
+    assert ("nor did any action after it" if another_turn else "the actions after it in that reply did not run") in told
+
+
+@pytest.mark.parametrize("after", [[], [{"text": "Shall I?"}], [call("take_screenshot")], [call("key_up", key="a")]])
+def test_a_refused_action_mentions_dropped_actions_only_when_there_were_some(after):
+    lines = computer_use_lines([call("key_down", key="a"), call("click", x=5, y=5, safety_decision=ASKS), *after])
+    assert lines[-1] == 'say "Confirmation required for click"'
 
 
 def test_a_key_the_reply_holds_is_still_let_go_after_a_blocked_action():
@@ -544,6 +552,34 @@ def test_the_model_gets_another_turn_after_an_unsupported_action_but_not_a_refus
     if turns == 2:
         assert result.summary == "Which page do you want?"
         assert "Unsupported Gemini action navigate" in asked[1] and "nor did any action after it" in asked[1]
+
+
+def test_a_model_that_only_repeats_unsupported_actions_ends_as_asked():
+    # Each turn is a paid call, and `say` and `wait` never count as a repeat.
+    navigate = [call("navigate", url="https://example.com"), call("type", text="secret")]
+    click = [call("click", x=500, y=500)]
+
+    def run(replies):
+        turns = []
+
+        def handle(request):
+            turns.append(replies[min(len(turns), len(replies) - 1)])
+            ev = {"candidates": [{"content": {"parts": turns[-1]}}]}
+            return httpx.Response(200, content=f"data: {json.dumps(ev)}\n\n".encode())
+
+        brain, _, _, _ = make([], dry_run=False, early_done_threshold=None, max_turns=9, app_response_timeout_s=0.01)
+        brain.provider = GeminiComputerUseProvider(api_key="k")
+        with mock_http(handle):
+            result = asyncio.run(brain.run("open the page"))
+        assert result.turns == len(turns)
+        return result
+
+    result = run([navigate])
+    assert result.status == "asked" and result.turns == 3
+    assert "Unsupported Gemini action navigate" in result.summary
+    # A real action, alone or before the unsupported one, starts the count again.
+    assert run([navigate, navigate, click, navigate]).turns == 6
+    assert run([navigate, navigate, click + navigate, navigate]).turns == 6
 
 
 def test_computer_use_error_does_not_leak_key():
