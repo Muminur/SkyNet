@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, retry_info, status_of
 from .gemini import _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
@@ -533,8 +533,11 @@ class GeminiComputerUseProvider:
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
                     if "error" in event:
-                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                        raise ProviderError(f"Gemini Computer Use error: {status}")
+                        err = event["error"]
+                        status = err.get("status") or err.get("code") or "unknown"
+                        raise ProviderError(
+                            f"Gemini Computer Use error: {status}", status=status_of(err), retry_after=retry_info(err)
+                        )
 
                     usage = event.get("usageMetadata")
                     if isinstance(usage, Mapping):
@@ -543,7 +546,11 @@ class GeminiComputerUseProvider:
                         if usage.get("candidatesTokenCount") is not None:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 
+                    if (event.get("promptFeedback") or {}).get("blockReason"):
+                        self.timing.finish("safety")
                     for cand in event.get("candidates", ()):
+                        if cand.get("finishReason"):
+                            self.timing.finish(cand["finishReason"])
                         parts = cand.get("content", {}).get("parts", ())
                         for part in parts:
                             if part.get("thought"):
@@ -596,7 +603,11 @@ class GeminiComputerUseProvider:
                             if isinstance(text, str) and text:
                                 text_buffer.append(text)
                                 if "\n" in text:
+                                    # What follows the last line break may still be cut off.
+                                    head, _, rest = "".join(text_buffer).rpartition("\n")
+                                    text_buffer[:] = [head]
                                     pending = flush_text_buffer()
+                                    text_buffer.append(rest)
                                     if pending is not None:
                                         self.timing.mark_token()
                                         yielded = True
@@ -608,6 +619,9 @@ class GeminiComputerUseProvider:
                     continue
                 raise
 
+            self.timing.mark_end()
+            if self.timing.cut:
+                text_buffer.clear()  # a sentence that broke off is not said
             pending = flush_text_buffer()
             if pending is not None:
                 self.timing.mark_token()

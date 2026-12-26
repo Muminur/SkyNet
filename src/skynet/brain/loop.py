@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import sys
 import time
@@ -43,7 +44,14 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, unreadable_reply
+from ..providers.base import (
+    Message,
+    Provider,
+    ProviderError,
+    connection_lost,
+    transient_error,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
@@ -77,6 +85,33 @@ HARMLESS_VERBS = frozenset({"say", "note", "task", "inspect", "ink", "point_at"}
 REST_NOT_RUN = (
     "The lines after the rejected line did not run. Look at the new screenshot and write again the ones still needed."
 )
+# The waits before a failed model call is made again: so many retries at most.
+RETRY_WAITS_S = (1.0, 3.0)
+# The longest Retry-After that is waited for: a server that asks for more ends
+# the task, and the user is told how long.
+RETRY_AFTER_MAX_S = 10.0
+# So many turns in a row whose reply was cut off, whatever ran in them, end the
+# task, and the user is told why (planner.rs CUT_TURNS). A whole reply starts
+# the count again.
+CUT_TURNS = 3
+CUT_STUCK = {
+    "length": f"the model reached its length limit {CUT_TURNS} times in a row. Try a simpler request, or pick "
+    "another model",
+    "closed": f"the connection to the model keeps breaking: its last {CUT_TURNS} replies were cut off. Check the "
+    "network, or pick another model",
+    "blocked": f"the model service's content filter stopped the reply {CUT_TURNS} times in a row. Try another "
+    "request or model",
+    "": f"the model's last {CUT_TURNS} replies were cut off. Try again, or pick another model",
+}
+# What the model is told about a reply that ended too early (StreamTiming.cut).
+CUT_NOTES = {
+    "length": "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new "
+    "screenshot and continue from there, with fewer lines.",
+    "closed": "Your last reply was cut off by a lost connection. The line it broke off in did not run. Look at the "
+    "new screenshot and continue from there.",
+    "blocked": "The model service stopped your last reply before its end. The line it broke off in did not run. Look "
+    "at the new screenshot and continue from there.",
+}
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
@@ -249,6 +284,33 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # status "stuck": why, in a fixed text of the brain's own (CUT_STUCK). Never
+    # words of the model, so failure_message may show it.
+    notice: str = ""
+
+
+def retry_wait(exc: BaseException, retries: int) -> float | None:
+    """How long to wait before a failed model call is made again; None: it is
+    not. `retries`: how often it was already."""
+    if retries >= len(RETRY_WAITS_S) or not transient_error(exc):
+        return None
+    asked = getattr(exc, "retry_after", None) or 0.0
+    return max(RETRY_WAITS_S[retries], asked) if asked <= RETRY_AFTER_MAX_S else None
+
+
+def gave_up(exc: BaseException, retries: int) -> str:
+    """The error of a model call that is not made again."""
+    asked = getattr(exc, "retry_after", None) or 0.0
+    if transient_error(exc) and asked > RETRY_AFTER_MAX_S:
+        wait = f"{math.ceil(asked)} seconds" if math.ceil(asked) < 120 else f"{math.ceil(asked / 60)} minutes"
+        why = "limiting requests" if getattr(exc, "status", None) == 429 else "not available"
+        return (
+            f"the model service is {why} and asks to wait {wait}. Try again then, or pick another model. "
+            f"{error_text(exc)}"
+        )
+    if retries:  # cut shorter, so that failure_message has room for the count
+        return f"{error_text(exc, limit=180)} (tried {retries + 1} times)"
+    return error_text(exc)
 
 
 class Printer:
@@ -389,6 +451,7 @@ class Brain:
         self._answering = False
         self._asked_t = float("inf")
         self._answered_t = float("-inf")
+        self._answer_s = 0.0  # how long this run's terminal confirmations were open
         # User takeovers that were not ignored: the CLI stops a type line
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
@@ -420,6 +483,11 @@ class Brain:
         # line stopped the rest of it.
         self._turn_dropped = False
         self._turn_halted = False
+        self._retry_shown = False  # the user is told that the model is called again
+        self._turn_cut: str | None = None  # why this turn's reply ended too early (StreamTiming.cut)
+        # What this turn's prompt used up (the feedback, the zooms, the repeat
+        # warning), for when its model call has to be made again.
+        self._planned_with: tuple[list[str], list[Frame], str | None] = ([], [], None)
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
@@ -1000,6 +1068,7 @@ class Brain:
         finally:
             self._answering = False
             self._answered_t = time.monotonic()
+            self._answer_s += self._answered_t - self._asked_t
             if self.front_app is not None:
                 self._refocus_due = True
                 self._answered_in = None
@@ -1554,6 +1623,7 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
+        feedback = list(self.feedback)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
@@ -1564,6 +1634,7 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         self._moved()  # a change that came after the last turn's check: no warning
+        self._planned_with = (feedback, self.extra_images, self._repeat_warning)
         if self._repeat_warning:
             self.feedback.append(self._repeat_warning)
             self._repeat_warning = None
@@ -1657,6 +1728,7 @@ class Brain:
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
+        cut: str | None = None  # why the reply ended too early (StreamTiming.cut)
 
         done_queued = False
 
@@ -1713,46 +1785,69 @@ class Brain:
 
         guard = StreamGuard()
         try:
-            async for raw_chunk in stream:
-                now = self.clock.now()
-                if self.killswitch.stopped or self.interrupted.is_set():
-                    self._turn_dropped = stopped = True
-                    break
-                # Each part of the reply once, in order: a repeated or
-                # reordered chunk, or a retried reply, never runs a line twice.
-                chunk = guard.feed(raw_chunk)
-                if guard.diverged is not None:
-                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
-                    self._log("stream_diverged", turn=turn, why=guard.diverged)
-                    self.feedback.append(
-                        "Your reply started over with different lines after some had already run. "
-                        "Look at the new screenshot and plan from there."
-                    )
-                    self._turn_dropped = True
-                    stopped = True
-                    break
-                if not chunk:
-                    continue
-                text_parts.append(chunk)
-                if line_start is None and chunk.strip():
-                    line_start = now
-                if "\n" in chunk:
-                    parsed = parser.feed(chunk)
-                    handle(parsed, now, line_start)
-                    line_start = now if parser.buffer.strip() else None
-                else:
-                    parser.feed(chunk)
-            else:
+            try:
+                async for raw_chunk in stream:
+                    now = self.clock.now()
+                    if self.killswitch.stopped or self.interrupted.is_set():
+                        self._turn_dropped = stopped = True
+                        break
+                    # Each part of the reply once, in order: a repeated or
+                    # reordered chunk, or a retried reply, never runs a line twice.
+                    chunk = guard.feed(raw_chunk)
+                    if guard.diverged is not None:
+                        self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                        self._log("stream_diverged", turn=turn, why=guard.diverged)
+                        self.feedback.append(
+                            "Your reply started over with different lines after some had already run. "
+                            "Look at the new screenshot and plan from there."
+                        )
+                        self._turn_dropped = True
+                        stopped = True
+                        break
+                    if not chunk:
+                        continue
+                    text_parts.append(chunk)
+                    if line_start is None and chunk.strip():
+                        line_start = now
+                    if "\n" in chunk:
+                        parsed = parser.feed(chunk)
+                        if parsed:
+                            await self._retry_over()
+                        handle(parsed, now, line_start)
+                        line_start = now if parser.buffer.strip() else None
+                    else:
+                        parser.feed(chunk)
+            except Exception as exc:
+                if not (connection_lost(exc) and n_cmds):
+                    raise
+                # Lines of it ran already: the reply was cut off after them.
+                self._log("provider_error", error=error_text(exc, limit=500))
+                cut = "closed"
+            if not stopped:
+                cut = cut or getattr(getattr(self.provider, "timing", None), "cut", None)
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
                     self._log("stream_gap", turn=turn, waiting=guard.missing)
                     self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
                     self._turn_dropped = True
+                elif cut and not done_queued:
+                    if cut == "closed" and not n_cmds:
+                        raise ProviderError("the model's reply ended before it was complete", ended=True)
+                    # The line it broke off in may be half written (`click
+                    # 640 35` of `click 640 352`): it never runs.
+                    self.print(f"reply cut off ({cut}); not run: {parser.buffer.strip()!r}")
+                    self._log("reply_cut", turn=turn, why=cut)
+                    self.feedback.append(CUT_NOTES[cut])
+                    self._turn_dropped = True
                 else:
+                    cut = None  # its last line came whole
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
+            if cut and not stopped:
+                self._turn_cut = cut
+                self._refused_turn = True  # lines it meant to write never ran: the task is not done yet
         except (asyncio.CancelledError, Exception) as exc:
             if isinstance(exc, Exception):
                 # The dispatcher re-raises its own failures here too; only the
@@ -1794,8 +1889,9 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        cut = stopped or self.interrupted.is_set() or self._turn_halted  # the feedback says why nothing ran
-        if n_cmds == 0 and not cut:
+        # Then the feedback says why nothing ran.
+        told = cut or stopped or self.interrupted.is_set() or self._turn_halted
+        if n_cmds == 0 and not told:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -2106,6 +2202,43 @@ class Brain:
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
         return p
 
+    def _plan_again(self) -> None:
+        """The turn whose model call failed is planned again: what its prompt
+        used up is due once more."""
+        feedback, images, self._repeat_warning = self._planned_with
+        self.feedback[:0] = feedback
+        self.extra_images[:0] = images
+
+    async def _tell_retry(self, exc: Exception, wait: float, n: int, turn: int) -> None:
+        """Say that the model is called again after `exc`, and why."""
+        self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+        status = getattr(exc, "status", None)
+        if status == 429:
+            why = "The model service is limiting requests"
+        else:
+            why = "The model service had an error" if status else "The connection to the model failed"
+        self._retry_shown = True
+        await self._detail(f"{why}. Trying again ({n} of {len(RETRY_WAITS_S)})")
+
+    async def _wait_until(self, end: float) -> bool:
+        """Wait until `end` (time.monotonic()); False: a stop or an interrupt came first."""
+        while (left := end - time.monotonic()) > 0:
+            if self.killswitch.stopped or self.interrupted.is_set():
+                return False
+            await asyncio.sleep(min(left, 0.05))
+        return True
+
+    async def _retry_over(self) -> None:
+        """The model answers again: the user no longer needs to know."""
+        if self._retry_shown:
+            self._retry_shown = False
+            await self._detail("")
+
+    async def _detail(self, text: str) -> None:
+        """Tell the user what the run waits for ("": it no longer does)."""
+        if text:
+            self.print(text)
+
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
@@ -2147,12 +2280,16 @@ class Brain:
         self._changes_checked = getattr(self.ring, "changes", None)
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
+        retries = 0  # how often this turn's model call was made again after a failure
+        retry_at = 0.0  # when the next of these is due (time.monotonic())
+        cuts: list[str] = []  # why, for the turns in a row whose reply was cut off (CUT_TURNS)
+        self._answer_s = 0.0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.clock.now() - start - self._answer_s > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
@@ -2167,6 +2304,8 @@ class Brain:
                 if self._user_interrupted:  # else the feedback already has the reason
                     self._user_interrupted = False
                     self.feedback.append("The user interrupted; re-check the screen before acting.")
+            if not await self._wait_until(retry_at):
+                continue  # handle the stop or the interrupt, then wait out the rest
             turn += 1
             early = None
             if (
@@ -2185,6 +2324,7 @@ class Brain:
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = False
+            self._turn_cut = None
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
@@ -2214,7 +2354,18 @@ class Brain:
                 n, stopped = await turn_task
             except Exception as exc:
                 unreadable = self._model_failed and unreadable_reply(exc)
-                if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:
+                # Then planning it once more is safe: it can repeat no action.
+                nothing_ran = self._model_failed and self._turn_commands == 0 and not self.killswitch.stopped
+                wait = retry_wait(exc, retries) if nothing_ran and not unreadable else None
+                left = self.cfg.max_seconds + self._answer_s - (self.clock.now() - start)
+                if wait is not None and wait < left:  # else the error says more than the time limit
+                    retries += 1
+                    retry_at = time.monotonic() + wait
+                    await self._tell_retry(exc, wait, retries, turn)
+                    self._plan_again()
+                    turn -= 1  # the same turn again
+                    continue
+                if unreadable and not reread and nothing_ran:
                     # Public #1060: the model server could not read the
                     # reply (Ollama's Qwen tool-call parser) and nothing of
                     # this turn ran, so planning it once more is safe. Once
@@ -2222,13 +2373,15 @@ class Brain:
                     reread = True
                     self.print(f"model reply unreadable ({error_text(exc, limit=200)}); planning this turn once more")
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
+                    self._plan_again()
                     self.feedback.append(
                         "Your last reply could not be read by the model server. Answer in plain command "
                         "lines only, one per line, with no XML or tool-call markup."
                     )
                     turn -= 1  # the same turn again
                     continue
-                result.status, result.error = "error", error_text(exc)
+                result.status = "error"
+                result.error = gave_up(exc, retries) if self._model_failed else error_text(exc)
                 if unreadable and reread:
                     result.error = (
                         "the model server could not read the model's reply twice in a row, so the task "
@@ -2238,11 +2391,32 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = False
+            retries = 0
+            await self._retry_over()
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+            if self._turn_cut:
+                cuts.append(self._turn_cut)
+            elif not stopped:  # by a replan, say: how its reply would have ended is not known
+                cuts = []
+            if len(cuts) >= CUT_TURNS:
+                result.status = "stuck"
+                result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
+                break
+            goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
+            if goes_on and self._turn_cut == "closed":
+                # Not at once: the connection may be gone for a moment.
+                retry_at = time.monotonic() + RETRY_WAITS_S[0]
+                self._retry_shown = True
+                await self._detail("The connection to the model was lost. Going on with the next step")
+            if (
+                self.cfg.guide
+                and self._showed
+                and not goes_on
+                and (self._done_summary is not None or not self._inspected)
+            ):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.
                 # A turn whose lines were all refused gets another turn, with

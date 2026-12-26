@@ -185,7 +185,8 @@ def failure_message(result) -> str:
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
         # text the model typed: never echoed to the overlay, History or log.
-        text = "Stopped: the same actions kept repeating without progress"
+        notice = getattr(result, "notice", "")  # a fixed text of the brain's own (loop.CUT_STUCK)
+        text = f"Stopped: {notice or 'the same actions kept repeating without progress'}"
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
     else:
