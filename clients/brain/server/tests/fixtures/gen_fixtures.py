@@ -957,6 +957,12 @@ def fixture_text(data):
     return json.dumps(data, indent=1, ensure_ascii=False) + "\n"
 
 
+def differing(old, new):
+    """Both lines around the first character that differs (a prompt or the tool table is one long line)."""
+    at = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+    return "\n".join(f"  {what} {ascii(line[max(0, at - 60):at + 100])}" for what, line in (("file:  ", old), ("Python:", new)))
+
+
 FIXTURE = HERE / "python.json"
 if not CHECK:
     FILES[FIXTURE] = fixture_text(out)
@@ -979,7 +985,8 @@ for path, text in FILES.items():
     old, new = (path.read_text(encoding="utf-8") if path.is_file() else "").split("\n"), text.split("\n")
     if old != new:
         at = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
-        problems.append(f"{name}: not what the Python code gives now, from line {at + 1} on")
+        problems.append(f"{name}: not what the Python code gives now, from line {at + 1} on\n"
+                        + differing(old[at] if at < len(old) else "", new[at] if at < len(new) else ""))
 for problem in problems:
     print(problem, file=sys.stderr)
 if problems:

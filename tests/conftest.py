@@ -1,34 +1,34 @@
 """Shared test setup.
 
 Windows: the brain's tests below do not pass on Windows yet. Each one is
-skipped there by name, with the reason, so the Windows job stays required and
-blocks every other test (never the whole job). Tracked in issue #63 (Windows
-and Linux: help wanted) on the public repo. Fix the cause, then delete the line.
+expected to fail there, by name, with the reason, so the Windows job stays
+required and blocks every other test (never the whole job). One that passes
+after all fails the run: delete its line. Tracked in issue #63 (Windows and
+Linux: help wanted) on the public repo.
 
-The Windows CI job sets SKYNET_REQUIRE_TESTS=1: there a test that skips for
-any reason not in EXPECTED_WINDOWS_SKIPS fails, so nothing stops running
-unnoticed.
+Which tests may skip in CI: ci_skips.py.
 """
 
 from __future__ import annotations
 
-import os
 import sys
 
 import pytest
+from ci_skips import (  # noqa: F401 (hooks: no test skips in CI unless it is listed)
+    pytest_make_collect_report,
+    pytest_runtest_makereport,
+    pytest_sessionfinish,
+    pytest_terminal_summary,
+)
 
 ISSUE = "issue #63"
 
 POSIX_MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
-HOME_VARIABLE = "Path.home() on Windows reads USERPROFILE, not the HOME the test sets"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
-    # tests/test_config_errors.py
-    "tests/test_config_errors.py::test_explicit_config_expands_home": HOME_VARIABLE,
     # tests/test_data_dir.py
     "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": POSIX_MODES,
     "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": POSIX_MODES,
-    "tests/test_data_dir.py::test_cli_then_brain_works_on_a_fresh_home": HOME_VARIABLE,
     "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": POSIX_MODES,
     # tests/test_safety_tasks_capture.py
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
@@ -41,52 +41,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         reason = WINDOWS_KNOWN_FAILURES.get(item.nodeid.split("[", 1)[0].replace("\\", "/"))
         if reason:
-            item.add_marker(pytest.mark.skip(reason=f"Windows: {reason} ({ISSUE})"))
-
-
-# The other reasons a test may give for not running on the Windows CI runner,
-# as the start of the text each one skips with.
-EXPECTED_WINDOWS_SKIPS = (
-    "Windows: ",  # WINDOWS_KNOWN_FAILURES above
-    "shell-script fakes and POSIX ownership checks",
-    "POSIX permission bits",
-    "pseudo-terminals are POSIX",
-    "no Codex is trusted on Windows yet",
-    "the test server listens on a unix socket",
-    "needs macOS say and afconvert",
-    "needs macOS hdiutil",
-    "shellcheck not installed",
-    # Files this repository does not have.
-    "rendered copy",  # docs/install.sh is the finished script, not its template
-    "no cask in this tree (the public export has none)",
-    "migration script not in this tree",
-    "translated quick starts live in the dev repo docs/",
-)
-
-
-def refuse_unexpected_skip(report) -> None:
-    """Turns a skip nobody expected into a failure (SKYNET_REQUIRE_TESTS=1)."""
-    if not report.skipped or hasattr(report, "wasxfail") or os.environ.get("SKYNET_REQUIRE_TESTS") != "1":
-        return
-    # A skip's longrepr is (file, line, "Skipped: <reason>").
-    reason = str(report.longrepr[2]).removeprefix("Skipped: ")
-    if not reason.startswith(EXPECTED_WINDOWS_SKIPS):
-        report.outcome = "failed"
-        report.longrepr = f"SKYNET_REQUIRE_TESTS=1: this may not skip here: {reason}"
-
-
-@pytest.hookimpl(wrapper=True)
-def pytest_runtest_makereport():
-    report = yield
-    refuse_unexpected_skip(report)
-    return report
-
-
-@pytest.hookimpl(wrapper=True)
-def pytest_make_collect_report():
-    report = yield
-    refuse_unexpected_skip(report)
-    return report
+            item.add_marker(pytest.mark.xfail(reason=f"Windows: {reason} ({ISSUE})", strict=True))
 
 
 # Tests may not depend on the OS that runs them through the brain's key names.

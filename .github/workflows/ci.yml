@@ -44,7 +44,10 @@ jobs:
       - name: The generated Rust files are up to date
         run: make ci-generated
 
+      # A test that skips fails, unless tests/ci_skips.py lists it.
       - name: Tests with coverage
+        env:
+          SKYNET_REQUIRE_TESTS: "1"
         run: make ci-python PYTEST_ARGS="-vv -p no:cacheprovider --basetemp .scratch/pytest-tmp"
 
       - name: Write the coverage report
@@ -114,16 +117,16 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo test --locked "${packages[@]}" -- --show-output | tee "$RUNNER_TEMP/rust-tests.txt"
-          # A test may say "skipped: ..." and pass. None may here, but for the
-          # line that brain_pair.rs prints when it tests its own skipping.
-          if grep '^skipped:' "$RUNNER_TEMP/rust-tests.txt" | grep -vx 'skipped: gone'; then
-            echo "::error::the tests above skipped, and this job must run them"
-            exit 1
-          fi
+          # No test may skip or be ignored unless this script lists it.
+          python ../scripts/ci/rust_skips.py "$RUNNER_TEMP/rust-tests.txt"
+
+      # Ignored elsewhere, since they capture the real screen.
+      - name: Frames of the runner's whole screen
+        run: cargo test --locked -p skynet-windows --test capture_check -- --ignored --nocapture --test-threads=1
 
       # Debug builds ignore this one: it times the safety gate's deny patterns.
       - name: The safety gate stays fast on hostile text
-        run: cargo test --locked --release -p skynet-gate --test backtracking
+        run: cargo test --locked --release -p skynet-gate --test backtracking -- --show-output
 
       # Also after a failed step above, so one run shows every problem.
       - name: Python tests
@@ -156,9 +159,12 @@ jobs:
         run: make ci-swift
 
       # Only a Mac can run the installer's tests with a real DMG, and the DMG
-      # scripts' tests with the /bin/sh those scripts run in.
-      - name: Tests of the one-line installer and the DMG scripts
-        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py tests/test_dmg_scripts.py
+      # scripts' tests with the /bin/sh those scripts run in. Two voice tests
+      # speak their request with macOS `say`.
+      - name: Tests of the one-line installer, the DMG scripts and spoken requests
+        env:
+          SKYNET_REQUIRE_TESTS: "1"
+        run: .venv/bin/python -m pytest -v -p no:cacheprovider tests/test_install_script.py tests/test_dmg_scripts.py tests/test_voice_local.py
 
       - name: Build and check the DMG
         uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]

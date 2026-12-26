@@ -597,6 +597,8 @@ All offline; every URL is http://127.0.0.1.
   `decide_text.rs`) are written by `tests/fixtures/gen_fixtures.py`, which
   imports the pure Python modules from `src/` with the system Python and
   installs nothing: `python -I clients/brain/server/tests/fixtures/gen_fixtures.py`.
+  CI runs it with `--check` (`make ci-generated`), which writes nothing and
+  fails when one of them, or `live_text.rs`, is out of date.
 - `tests/providers.rs`: each adapter against a mock server replaying the
   API's stream and error shapes (Vercel's tool calls as command lines
   against Python's `tool_call_line`).

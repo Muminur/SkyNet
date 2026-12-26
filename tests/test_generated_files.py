@@ -6,6 +6,7 @@ files, so a forgotten run of the generator must fail here.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -68,6 +69,9 @@ def test_a_changed_prompt_fails_the_check_and_writes_nothing(tree, source, old, 
     result = generate(tree, "--check")
     assert result.returncode == 1
     assert {rel.name for rel in WRITTEN if f"{rel.as_posix()}: not what" in result.stderr} == stale, result.stderr
+    # Both lines are shown.
+    (was, now) = ("You are SkyNet", "You are Skynet") if "SkyNet" in old else ("Evaluate each", "Now. Evaluate each")
+    assert re.search(rf"file: .*{was}.*\n  Python: .*{now}", result.stderr), result.stderr
     assert {rel: (tree / rel).read_bytes() for rel in WRITTEN} == before
     # What the message says to do puts it right.
     assert generate(tree).returncode == 0

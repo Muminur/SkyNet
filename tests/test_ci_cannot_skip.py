@@ -1,13 +1,16 @@
-"""CI may not go green because a test skipped (tests/conftest.py, ci.yml)."""
+"""CI may not go green because a test skipped (tests/ci_skips.py, scripts/ci/rust_skips.py, ci.yml)."""
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+import ci_skips
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,15 +22,16 @@ import pytest
 def test_runs():
     pass
 
-def test_expected():
-    pytest.skip("pseudo-terminals are POSIX")
+@pytest.mark.parametrize("n", [1, 2])
+def test_listed(n):
+    pytest.skip("no such thing here, and more words")
+
+def test_listed_reason_elsewhere():
+    pytest.skip("no such thing here")
 
 @pytest.mark.skip(reason="nobody expected this")
 def test_marked():
     pass
-
-def test_unexpected():
-    pytest.skip("the tool is not installed")
 
 @pytest.mark.xfail(reason="known")
 def test_known_bug():
@@ -35,20 +39,18 @@ def test_known_bug():
 """
 
 
-def run(folder, require):
+def run(folder, require, listed, *args):
     # The hooks alone, without the brain fixtures of the real conftest.
     (folder / "conftest.py").write_text(
-        "import importlib.util\n"
-        f"spec = importlib.util.spec_from_file_location('real', {str(ROOT / 'tests' / 'conftest.py')!r})\n"
-        "real = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(real)\n"
-        "pytest_runtest_makereport = real.pytest_runtest_makereport\n"
-        "pytest_make_collect_report = real.pytest_make_collect_report\n",
+        f"import sys\nsys.path.insert(0, {str(ROOT / 'tests')!r})\n"
+        "import ci_skips\n"
+        f"ci_skips.SKIPS = {{sys.platform: {listed!r}}}\n"
+        "from ci_skips import *\n",
         encoding="utf-8",
     )
     env = {**os.environ, "SKYNET_REQUIRE_TESTS": require, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--rootdir", str(folder), str(folder)],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--rootdir", str(folder), str(folder), *args],
         capture_output=True,
         text=True,
         cwd=folder,
@@ -57,24 +59,84 @@ def run(folder, require):
     )
 
 
-def test_an_unexpected_skip_fails_where_tests_are_required(tmp_path):
+def test_a_skip_that_is_not_listed_fails_where_tests_are_required(tmp_path):
     (tmp_path / "test_sample.py").write_text(SAMPLE, encoding="utf-8")
-    result = run(tmp_path, "1")
+    listed = {"no such thing here": ["test_sample.py::test_listed"]}
+    result = run(tmp_path, "1", listed)
     assert result.returncode == 1, result.stdout
-    assert "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 error" in result.stdout, result.stdout
-    assert "this may not skip here: nobody expected this" in result.stdout, result.stdout
-    assert "this may not skip here: the tool is not installed" in result.stdout, result.stdout
+    assert "1 failed, 1 passed, 2 skipped, 1 xfailed, 1 error" in result.stdout, result.stdout
+    # A listed reason does not cover another test, nor a listed test another reason.
+    assert "ERROR test_sample.py::test_marked" in result.stdout, result.stdout
+    assert "FAILED test_sample.py::test_listed_reason_elsewhere" in result.stdout, result.stdout
+    result = run(
+        tmp_path, "1", {"another reason": ["test_sample.py::test_listed"]}, "-k", "test_listed and not elsewhere"
+    )
+    assert result.returncode == 1 and "2 failed" in result.stdout, result.stdout
     # Anywhere else a skip is a skip.
-    result = run(tmp_path, "0")
-    assert result.returncode == 0 and "1 passed, 3 skipped, 1 xfailed" in result.stdout, result.stdout
+    result = run(tmp_path, "0", {})
+    assert result.returncode == 0 and "1 passed, 4 skipped, 1 xfailed" in result.stdout, result.stdout
 
 
-def test_a_file_that_skips_whole_fails_too(tmp_path):
+def test_an_entry_that_is_not_needed_any_more_fails(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_runs():\n    pass\n", encoding="utf-8")
+    for entry in ("test_sample.py::test_runs", "test_sample.py"):
+        result = run(tmp_path, "1", {"no such thing here": [entry]})
+        assert result.returncode == 1 and f"{entry} did not skip" in result.stdout, result.stdout
+    # An entry for a file that is not part of the run says nothing.
+    result = run(tmp_path, "1", {"no such thing here": ["test_other.py"]})
+    assert result.returncode == 0, result.stdout
+
+
+def test_a_file_that_skips_whole_fails_unless_it_is_listed(tmp_path):
     (tmp_path / "test_sample.py").write_text(
         'import pytest\npytest.skip("no sh here", allow_module_level=True)\n', encoding="utf-8"
     )
-    result = run(tmp_path, "1")
-    assert result.returncode not in (0, 5) and "this may not skip here: no sh here" in result.stdout, result.stdout
+    (tmp_path / "test_runs.py").write_text("def test_runs():\n    pass\n", encoding="utf-8")
+    result = run(tmp_path, "1", {})
+    assert result.returncode not in (0, 5) and "this may not skip here" in result.stdout, result.stdout
+    result = run(tmp_path, "1", {"no sh here": ["test_sample.py"]})
+    assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize("platform", ci_skips.SKIPS)
+def test_the_list_names_only_tests_that_exist(platform):
+    entries = [test for tests in ci_skips.SKIPS[platform].values() for test in tests]
+    assert len(entries) == len(set(entries))
+    for entry in entries:
+        file, _, name = entry.partition("::")
+        tree = ast.parse((ROOT / "tests" / file).read_text(encoding="utf-8"))
+        names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        assert not name or name in names, entry
+
+
+@pytest.fixture(scope="module")
+def rust():
+    spec = importlib.util.spec_from_file_location("rust_skips", ROOT / "scripts" / "ci" / "rust_skips.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def rust_log(rust, without=(), extra=()):
+    lines = [f"test {name} ... ignored" for name in rust.IGNORED if name not in without]
+    return "\n".join(["test a ... ok", "skipped: gone", *lines, *extra, "test result: ok. 1 passed"]) + "\n"
+
+
+def test_a_rust_test_that_did_not_run_is_named(rust):
+    assert rust.problems(rust_log(rust)) == []
+    cases = {
+        "skipped: set SKYNET_PYTHON": "a test skipped",
+        "test new_one ... ignored": "not listed in scripts/ci/rust_skips.py: new_one",
+        "test new_one ... ignored, slow": "not listed in scripts/ci/rust_skips.py: new_one",
+        # A second test with a listed name, in another file.
+        "test transcribes_a_recording ... ignored": "not listed in scripts/ci/rust_skips.py: transcribes_a_recording",
+    }
+    for line, expected in cases.items():
+        found = rust.problems(rust_log(rust, extra=[line]))
+        assert len(found) == 1 and expected in found[0], (line, found)
+    found = rust.problems(rust_log(rust, without=["transcribes_a_recording"]))
+    assert len(found) == 1 and "not ignored any more: transcribes_a_recording" in found[0]
+    assert rust.problems("")
 
 
 def job(name):
@@ -85,7 +147,7 @@ def job(name):
 @pytest.mark.parametrize(
     "name, needed",
     [
-        ("python", ["run: make ci-generated"]),
+        ("python", ["run: make ci-generated", 'SKYNET_REQUIRE_TESTS: "1"']),
         (
             "rust-windows",
             [
@@ -95,9 +157,12 @@ def job(name):
                 "SKYNET_PYTHON=",
                 "SKYNET_BRAIN_EXE=",
                 "-m pytest",
+                "scripts/ci/rust_skips.py",
+                "-p skynet-windows --test capture_check -- --ignored",
                 "cargo test --locked --release -p skynet-gate --test backtracking",
             ],
         ),
+        ("macos", ['SKYNET_REQUIRE_TESTS: "1"', "tests/test_voice_local.py"]),
         ("linux", ["run: make lint-linux"]),
     ],
 )
