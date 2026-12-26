@@ -26,9 +26,11 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 
 Nothing merges unless `make ci` passes. On every pull request and push to
 `main`, `.github/workflows/ci.yml` runs its Python, types and security parts
-on Linux, and clippy and the tests of the Windows app, client and Rust brain
-on Windows. Its macOS job runs the Swift lint and tests, then builds and
-checks the DMG; its Linux job runs `make check-linux`, `make test-linux` and
+on Linux. On Windows it runs clippy and the tests of the Windows app, client
+and Rust brain, with the end-to-end tests on the runner's desktop, and the
+Python tests again. The macOS job runs the Swift lint and tests and three
+Python test files, then builds and checks the DMG; the Linux job runs `make check-linux`,
+`make lint-linux` (clippy, with the Wayland capture), `make test-linux` and
 `make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
 `cargo fmt --check` runs only in `make ci` on your machine. It stops at the
 first problem:
@@ -37,6 +39,7 @@ first problem:
 | --- | --- | --- |
 | Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy finds no more errors than the ceiling in the Makefile |
 | Schema | `make ci-schema` | the protocol schema is valid, its examples validate, the brain's frames match it |
+| Generated files | `make ci-generated` | the Rust brain's prompt texts and parity fixture are what the Python code gives now; if not, run `clients/brain/server/tests/fixtures/gen_fixtures.py` and commit what it writes |
 | Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile |
 | Rust | `make ci-rust` | `cargo clippy -D warnings` (also for the Windows backends), every client test |
 | Swift | `make ci-swift` | `swift build` and `swift test` (macOS only) |
@@ -55,11 +58,33 @@ use an existing project interpreter or Python 3.11+ on the path.
 `make ci-workflows` checks the tool selection. To run just that check
 offline, use `sh scripts/ci/test_tools.sh`.
 
+A Python test, or a Rust test on Windows, cannot pass CI by not running. With
+`SKYNET_REQUIRE_TESTS=1` (every CI step that runs Python tests) a skip fails
+unless `tests/ci_skips.py` lists that test for that OS, and an entry that is
+not needed any more fails too. An `xfail` counts as a skip, and only the tests
+in `WINDOWS_KNOWN_FAILURES` there may have one. On Windows,
+`SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of skipping, and
+`scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same way.
+
+No CI job covers these; run them by hand when you change what they test:
+
+- the Swift tests behind `SKYNET_KEYCHAIN_TESTS=1` (the login Keychain),
+  `SKYNET_E2E_GUIDE=1`, `SKYNET_E2E_KEYS=1` (a real provider key) and
+  `SKYNET_E2E_TRANSIENT=1` (the Accessibility permission);
+- the Rust tests that need a microphone, a speaker, a speech model, Notepad or
+  this PC's own Codex or programs: the last group in
+  `scripts/ci/rust_skips.py` (`cargo test ... -- --ignored`);
+- the Python tests of files this repository does not have:
+  `test_the_real_cask_can_be_filled`,
+  `test_unrendered_template_refuses_to_guess_a_repo`,
+  `test_translated_quick_starts_match_the_product` and the two in
+  `test_migrate_monorepo.py`.
+
 Workflow policy (checked by `make ci-workflows`): no `pull_request_target`,
 every action pinned by full commit SHA, a read-only token by default, a
 timeout on every job, no `continue-on-error`. A test that cannot pass on
-Windows yet is skipped by name in `tests/conftest.py` with its reason and
-issue, never the whole job.
+Windows yet is marked as a known failure by name in `tests/ci_skips.py` with
+its reason and issue, never the whole job.
 
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
 that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
