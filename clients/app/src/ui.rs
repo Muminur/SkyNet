@@ -3171,7 +3171,8 @@ slint::slint! {
                                         overflow: elide;
                                     }
                                 }
-                                VerticalLayout {
+                                // ("…" stands for actions that are not kept.)
+                                if s.n != "…": VerticalLayout {
                                     alignment: center;
                                     accessible-role: image;
                                     accessible-label: s.ok ? "Worked" : "Failed";

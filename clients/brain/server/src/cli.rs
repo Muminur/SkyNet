@@ -454,7 +454,7 @@ pub fn doctor(cfg: &Config, ping_on: bool, ping_specs_given: &[String], out: &mu
     0
 }
 
-/// `notes [--json] [list | add APP TEXT | remove APP | clear]`.
+/// `notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]`.
 pub fn notes(cfg: &Config, args: &[String], json_out: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let store = AppNotes::in_data_dir(Path::new(&cfg.data_dir));
     let cmd = args.first().map(String::as_str).unwrap_or("list");
@@ -465,6 +465,10 @@ pub fn notes(cfg: &Config, args: &[String], json_out: bool, out: &mut dyn Write,
             "add" => match (arg(1), arg(2)) {
                 (Some(a), Some(t)) => store.add(&a, &t).map(|(app, _)| o["app"] = json!(app)),
                 _ => Err("notes add needs APP and TEXT".into()),
+            },
+            "replace" => match (arg(1), arg(2)) {
+                (Some(a), Some(old)) => store.replace(&a, &old, arg(3).as_deref()).map(|(app, _)| o["app"] = json!(app)),
+                _ => Err("notes replace needs APP and OLD".into()),
             },
             "remove" => match arg(1) {
                 Some(a) => store.remove(&a).map(|app| match app {
@@ -503,6 +507,13 @@ pub fn notes(cfg: &Config, args: &[String], json_out: bool, out: &mut dyn Write,
                 0
             }),
             _ => Err("notes add needs APP and TEXT".into()),
+        },
+        "replace" => match (arg(1), arg(2)) {
+            (Some(a), Some(old)) => store.replace(&a, &old, arg(3).as_deref()).map(|(app, lines)| {
+                let _ = writeln!(out, "{app}: {} of {MAX_LINES} notes", lines.len());
+                0
+            }),
+            _ => Err("notes replace needs APP and OLD".into()),
         },
         "remove" => match arg(1) {
             Some(a) => store.remove(&a).map(|app| match app {

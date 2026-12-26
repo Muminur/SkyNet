@@ -711,7 +711,7 @@ mod app {
         w.set_voice_index(f.voice_index());
         sync_setup_keys(w, f, keys, st);
         w.set_at_login(f.at_login);
-        w.set_leave_note(f.leave_note(s).into());
+        w.set_leave_note(f.leave_note(s, onboarding::left_download(s, speech_model::models_root_now)).into());
     }
 
     /// Onboarding's Try it as it stands: the line and the planned steps.
@@ -1654,14 +1654,18 @@ mod app {
     }
 
     pub fn run() -> Result<(), String> {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == skynet_app::forget::FLAG) {
+            skynet_app::applog::off(); // the log is among what goes
+        }
         // A panic anywhere leaves its message and place in app.log: the app
         // has no console, so it would otherwise vanish without a word.
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             skynet_app::applog::line(&format!("panic: {info}"));
+            skynet_app::journal::save_on_panic();
             default(info);
         }));
-        let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == login::REMOVE_FLAG) {
             // The uninstaller: no window, no brain, no settings read.
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1669,18 +1673,11 @@ mod app {
         }
         if args.iter().any(|a| a == skynet_app::forget::FLAG) {
             // The uninstaller, "Remove my data" ticked: no window, no brain.
-            use skynet_app::paths;
-            // Only with the real folders known (paths' fallbacks point into ~\.skynet).
-            let known = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
-            let (Some(home), Some(_), Some(_)) = (known("USERPROFILE"), known("APPDATA"), known("LOCALAPPDATA")) else {
-                return Err("USERPROFILE, APPDATA or LOCALAPPDATA is not set: nothing removed".into());
-            };
-            let brain_home = std::path::PathBuf::from(home).join(".skynet");
-            let mut failed = skynet_app::forget::remove_files(&paths::data_dir(), &paths::local_dir(), &brain_home);
-            if let Err(e) = skynet_app::secrets::CredentialStore.delete_all() {
-                failed.push(e);
-            }
-            return if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) };
+            let when = skynet_app::history::date_time(skynet_app::history::now_ms(), skynet_windows::win::desktop::utc_offset_s());
+            let keys = || skynet_app::secrets::CredentialStore.delete_all();
+            use skynet_app::{forget, paths};
+            let used = [paths::data_dir(), paths::local_dir(), paths::brain_home()];
+            return forget::run(forget::known_folder, &used, keys, &when);
         }
         if args.iter().any(|a| a == "--overlay-demo") {
             // The live overlay for five seconds: sample drawings and the companion.
@@ -1717,6 +1714,7 @@ mod app {
         };
         let instance = Rc::new(instance);
         let settings_path = paths::settings_file();
+        paths::remove_left_over(&settings_path);
         // A Live model in the file SkyNet cannot run is replaced, and said once.
         let (mut saved, load_note, broken) = Settings::load_or_set_aside(&settings_path)?;
         if let Some(why) = broken {
@@ -1797,6 +1795,8 @@ mod app {
         let memory_on = settings.borrow().memory;
         let memory = MemoryStore::open(&paths::memory_file());
         let journal = Arc::new(Mutex::new(Journal::new(Some(paths::history_file()), memory, memory_on)));
+        skynet_app::journal::autosave(&journal, skynet_app::journal::SAVE_EVERY);
+        skynet_app::journal::keep_on_panic(&journal);
         let journal_end = journal.clone();
         let (journal_feed, memory_cmds) = (journal.clone(), cmds.clone());
         let weak = popover.as_weak();
@@ -3302,6 +3302,7 @@ mod app {
                     return;
                 }
                 f.key = w.get_key_value().to_string();
+                f.live_active = lock(&live).active();
                 let pasted = !f.key.trim().is_empty();
                 match f.next(&mut s, keys.as_ref()) {
                     Ok(()) => {
@@ -3357,7 +3358,7 @@ mod app {
         }
         {
             let (w, flow, settings, start) = (onboard.as_weak(), flow.clone(), settings.clone(), start.clone());
-            let pw = popover.as_weak();
+            let (pw, sp) = (popover.as_weak(), speech.clone());
             onboard.on_leave(move || {
                 let Some(w) = w.upgrade() else { return };
                 w.set_key_value("".into());
@@ -3369,6 +3370,10 @@ mod app {
                     Leave::Close => {
                         let _ = w.hide();
                         let dark = dark_now(&s);
+                        // "Leave setup?" said so (`leave_note`).
+                        if let Some(m) = onboarding::left_download(&s, speech_model::models_root_now) {
+                            sp.download(m.spec, true);
+                        }
                         start(s, Why::Saved, None); // a no-op when the session already runs these settings
                         if let Some(p) = pw.upgrade() {
                             show_popover(&p, dark);
@@ -3657,10 +3662,18 @@ mod app {
         }
         // An installer that replaces the files, or a sign-out: quit cleanly
         // (without this window the app still runs, so a failure is no reason to stop).
-        let _closing = skynet_app::endsession::watch(|| {
+        let journal_closing = journal_end.clone();
+        let _closing = skynet_app::endsession::watch(move || {
+            // Windows may end the process before the rest of a quit is over.
+            panels::lock(&journal_closing).flush();
             let _ = slint::quit_event_loop();
         });
-        slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+        let ended = slint::run_event_loop_until_quit().map_err(|e| e.to_string());
+        if ended.is_err() {
+            // Not a quit that was asked for: what is unsaved first. The rest
+            // of the quit follows all the same.
+            panels::lock(&journal_end).flush();
+        }
         // First: a SkyNet started from here on waits for this one to end,
         // however long the rest takes.
         instance.leave();
@@ -3677,7 +3690,7 @@ mod app {
         while !session_thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // The session's last events are in: a file that could not be read or
+        // The session's last events are in, and written here: a file that could not be read or
         // saved gets its last try.
         panels::lock(&journal_end).retry_now();
         // Not while the brain is still being started (up to 20 s, with the
@@ -3687,6 +3700,6 @@ mod app {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stop(),
             Err(std::sync::TryLockError::WouldBlock) => skynet_app::applog::line("quit while the brain was starting"),
         }
-        Ok(())
+        ended
     }
 }

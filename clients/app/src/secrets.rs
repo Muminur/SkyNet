@@ -81,7 +81,7 @@ mod win {
     impl CredentialStore {
         /// Remove every `SkyNet/...` generic credential, the keys Settings
         /// offers and any other (`forget`, the uninstaller's "Remove my
-        /// data"). Returns how many were removed.
+        /// data"). Returns how many were removed; an error when one stays.
         pub fn delete_all(&self) -> Result<usize, String> {
             let mut count = 0u32;
             let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
@@ -102,14 +102,21 @@ mod win {
             }
             // SAFETY: allocated by CredEnumerateW.
             unsafe { CredFree(list as *const _) };
-            let mut removed = 0;
+            let (mut removed, mut left) = (0, vec![]);
             for name in names.iter().filter(|n| n.starts_with(&target(""))) {
                 // SAFETY: plain call with an owned string.
-                if unsafe { CredDeleteW(&HSTRING::from(name.as_str()), CRED_TYPE_GENERIC, None) }.is_ok() {
-                    removed += 1;
+                match unsafe { CredDeleteW(&HSTRING::from(name.as_str()), CRED_TYPE_GENERIC, None) } {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => {}
+                    // The name (`SkyNet/OPENAI_API_KEY`), never the key.
+                    Err(e) => left.push(format!("{name} ({})", e.code())),
                 }
             }
-            Ok(removed)
+            if left.is_empty() {
+                Ok(removed)
+            } else {
+                Err(format!("Windows Credential Manager could not remove {}", left.join(", ")))
+            }
         }
     }
 

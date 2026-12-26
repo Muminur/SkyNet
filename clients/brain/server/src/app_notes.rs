@@ -248,7 +248,15 @@ impl AppNotes {
         }
         text.push_str("  }\n}");
         let tmp = self.path.with_file_name(format!("{FILE_NAME}.{}.tmp", crate::ids::hex128()));
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        // On the disk before it takes the old file's place.
+        let written = File::create(&tmp).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         let mut last = Ok(());
         for delay in [1u64, 4, 16, 32, 64, 0] {
             last = std::fs::rename(&tmp, &self.path);
@@ -286,6 +294,34 @@ impl AppNotes {
             notes[i].1.push(line.clone());
             self.write(&notes)?;
             Ok(notes[i].clone())
+        })
+    }
+
+    /// The note `old` of `app` becomes `new`, in its place, or goes when
+    /// `new` is None; the app's stored name and its notes. One change of the
+    /// file: no failure leaves the app without its other notes.
+    pub fn replace(&self, app: &str, old: &str, new: Option<&str>) -> Result<(String, Vec<String>), String> {
+        let (app, old) = (check_app(app)?, old.trim());
+        let new = new.map(check_line).transpose()?;
+        self.locked(|| {
+            let mut notes = self.all()?;
+            let Some(i) = notes.iter().position(|(a, _)| app_key(a) == app_key(&app)) else {
+                return Err(format!("no notes for {app}"));
+            };
+            let stored = notes[i].0.clone();
+            let Some(at) = notes[i].1.iter().position(|l| l == old) else {
+                return Err(format!("{stored} does not have that note any more"));
+            };
+            match new {
+                Some(new) if new == old => return Ok(notes[i].clone()),
+                Some(new) if notes[i].1.contains(&new) => return Err(format!("{stored} already has that note")),
+                Some(new) => notes[i].1[at] = new,
+                None => drop(notes[i].1.remove(at)),
+            }
+            let changed = notes[i].clone();
+            notes.retain(|(_, lines)| !lines.is_empty());
+            self.write(&notes)?;
+            Ok(changed)
         })
     }
 
