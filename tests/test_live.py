@@ -1444,6 +1444,25 @@ def test_a_slow_goodbye_of_live_does_not_hold_up_a_stop(monkeypatch):
     asyncio.run(run())
 
 
+def test_the_apps_stop_reports_paused_once_lives_own_action_has_let_go(monkeypatch):
+    async def run():
+        async with asyncio.timeout(10), server_client("background", target_app="FixtureApp") as (ws, s):
+            await server_send(ws, "live.start", provider="fake:fixture")
+            await live_state(ws)
+            act = LiveEvent("tool_call", call_id="c1", name="act", args={"lines": ["press tab", "press enter"]})
+            s.live.backend.q.put_nowait(act)
+            await server_event(ws, "computer.commands")
+            assert s.acting
+            await server_send(ws, "live.stop")
+            await server_send(ws, "computer.input.nack", scope="escape", cmd_ids=[], released=[])
+            await server_event(ws, "computer.label.updated", label="Paused")
+            assert not s.turn_busy() and not s.pending
+            await asyncio.sleep(0.05)
+            assert s.status == "Paused"  # nothing of the action comes after it
+
+    asyncio.run(run())
+
+
 def test_a_client_that_leaves_while_live_connects_leaves_nothing_behind(monkeypatch):
     async def run():
         async with connecting(monkeypatch) as (ws, s, _, closed):

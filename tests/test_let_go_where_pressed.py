@@ -13,6 +13,9 @@ The fake planner and a fake decider scoring every action low; no real model.
 import asyncio
 import json
 
+import pytest
+
+from skynet.live.base import LiveEvent
 from skynet.providers.fake import FakeProvider
 
 from test_elements import client, payload
@@ -124,7 +127,12 @@ def stop_with_the_button_held(monkeypatch, body, **limits):
     async def go():
         async with asyncio.timeout(10), client(decider="fake") as (ws, s):
             await send(ws, "ax.elements", **payload(REPORT, DELETE))
-            await send(ws, "input.text.append", text="Tidy up.")
+            if limits.get("delegated"):
+                await s.live_start("fake:fixture")
+                call = {"op": "delegate", "text": "Tidy up."}
+                s.live.backend.q.put_nowait(LiveEvent("tool_call", call_id="c1", name="task", args=call))
+            else:
+                await send(ws, "input.text.append", text="Tidy up.")
             for line in DRAG:
                 cmd = await command(ws)
                 assert cmd["line"] == line
@@ -220,3 +228,29 @@ def test_a_client_that_leaves_while_a_stop_lets_go_is_cleaned_up(monkeypatch):
         assert len(s.user_tasks) == 1 and s.job.done() and not s.pending and not s.stopping
 
     stop_with_the_button_held(monkeypatch, body, let_go=0.3)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_the_apps_stop_lets_a_task_live_started_go_where_the_button_went_down(monkeypatch, late):
+    # The app's Stop sends live.stop and then a nack. Ending Live cancels the
+    # task it delegated, so the nack finds that task letting go already.
+    async def body(ws, s, move):
+        await send(ws, "live.stop")
+        nack = dict(scope="escape", cmd_ids=[], released=[])
+        if not late:
+            await send(ws, "computer.input.nack", **nack)
+        back = await command(ws)
+        assert back["line"] == "move 10 72"
+        assert s.turn_busy() and s.status != "Paused"
+        if late:
+            # Told to hurry: the release goes out behind the move, not without it.
+            await send(ws, "computer.input.nack", **nack)
+        else:
+            await ok(ws, back)
+        release = await command(ws)
+        assert release["line"] == "release mouse"
+        await ok(ws, release)
+        await event(ws, "computer.label.updated", label="Paused")
+        assert s.job.done() and not s.turn_busy()
+
+    stop_with_the_button_held(monkeypatch, body, delegated=True)

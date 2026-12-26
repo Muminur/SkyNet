@@ -17,6 +17,7 @@ import pytest
 from websockets.exceptions import ConnectionClosedOK
 from websockets.frames import Close
 
+from skynet.brain.prompt import system_prompt
 from skynet.commands import Command, parse_line
 from skynet.config import Config
 from skynet.providers import _http
@@ -42,6 +43,8 @@ from skynet.providers.gemini_live import (
     build_ws_url,
     create as create_live,
 )
+
+from test_brain import make
 
 FRAME_1280 = Frame(jpeg=b"\xff\xd8\xff\xd9", width=1280, height=800, t=1.0, seq=1)
 FRAME_1440 = Frame(jpeg=b"\xff\xd8\xff\xd9", width=1440, height=900, t=2.0, seq=2)
@@ -429,7 +432,7 @@ def test_computer_use_stream_sse_and_request_shape():
     assert provider.timing.output_tokens == 45
 
 
-def computer_use_lines(*events):
+def computer_use_lines(*events, system=""):
     """The lines of one reply; each event is a list of parts."""
 
     class SSEStream(httpx.AsyncByteStream):
@@ -440,7 +443,8 @@ def computer_use_lines(*events):
 
     async def _run():
         provider = GeminiComputerUseProvider(api_key="k")
-        out = [c async for c in provider.stream([Message("user", "go")], images=[FRAME_1280])]
+        messages = [Message("system", system), Message("user", "go")]
+        out = [c async for c in provider.stream(messages, images=[FRAME_1280])]
         assert provider.timing.output_tokens == 7 and provider.timing.done_at is not None
         return "".join(out).splitlines()
 
@@ -452,18 +456,23 @@ def call(name, **args):
     return {"functionCall": {"name": name, "args": args}}
 
 
+BLOCKED, ASKS = {"decision": "blocked"}, {"decision": "require_confirmation"}
+
+
 @pytest.mark.parametrize(
-    "blocked",
+    ("blocked", "another_turn"),
     [
-        call("click", x=500, y=500, safety_decision={"decision": "blocked"}),
-        call("click", x=500, y=500, safety_decision={"decision": "require_confirmation"}),
-        call("navigate", url="https://example.com"),
-        call("open_app", app_name="Notes"),
-        call("click", x=500),
-        call("yield_to_user"),
+        (call("click", x=500, y=500, safety_decision=BLOCKED), False),
+        (call("click", x=500, y=500, safety_decision=ASKS), False),
+        (call("take_screenshot", safety_decision=BLOCKED), False),
+        (call("list_apps", safety_decision=ASKS), False),
+        (call("navigate", url="https://example.com"), True),
+        (call("open_app", app_name="Notes"), True),
+        (call("click", x=500), True),
+        (call("yield_to_user"), True),
     ],
 )
-def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked):
+def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked, another_turn):
     # What follows was meant for the screen the blocked action would have
     # made: its keys would go to whatever has focus instead.
     lines = computer_use_lines(
@@ -471,7 +480,10 @@ def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked):
         [call("press_key", key="Enter"), {"text": "Waiting for you."}],
     )
     assert lines[0] == "move 0 0" and lines[1].startswith("say ")
-    assert lines[2:] == ['say "Waiting for you."']
+    assert lines[2:] == ['say "Waiting for you."'] + ["wait 0"] * another_turn
+    # The model reads this back: which action, and that the rest did not run.
+    assert blocked["functionCall"]["name"] in lines[1]
+    assert ("nor did any action after it" in lines[1]) == another_turn
 
 
 def test_a_key_the_reply_holds_is_still_let_go_after_a_blocked_action():
@@ -481,13 +493,57 @@ def test_a_key_the_reply_holds_is_still_let_go_after_a_blocked_action():
         [call("key_up", key="Shift_L"), call("key_up", key="Control_L"), call("press_key", key="Enter")],
     )
     assert lines[0] == "hold control" and lines[1].startswith("say ")
-    assert lines[2:] == ["release control"]
+    assert lines[2:] == ["release control", "wait 0"]
 
 
 def test_a_screenshot_request_does_not_hold_back_what_follows():
     # A new screenshot comes every turn anyway: nothing was blocked.
     lines = computer_use_lines([call("take_screenshot"), call("click", x=500, y=500)])
-    assert lines[0].startswith("say ") and lines[1:] == ["click 640 400"]
+    assert lines[0].startswith("say ") and "did not run" not in lines[0]
+    assert lines[1:] == ["click 640 400", "wait 0"]
+    # What only the user can settle still goes to the user.
+    lines = computer_use_lines([call("take_screenshot"), call("click", x=500, y=500, safety_decision=ASKS)])
+    assert len(lines) == 2 and lines[1].startswith('say "Confirmation required')
+
+
+@pytest.mark.parametrize("app_client", [True, False])
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_open_app_becomes_open_where_the_client_can(app_client, platform):
+    system = system_prompt("pixels", platform=platform, app_client=app_client)
+    lines = computer_use_lines([call("open_app", app_name="Notes"), call("wait", seconds=1)], system=system)
+    if app_client:
+        assert lines == ['open "Notes"', "wait 1000"]
+    else:  # the CLI cannot, and an `open` line there would end the run
+        assert lines[0].startswith('say "Unsupported Gemini action open_app; app=Notes') and lines[1:] == ["wait 0"]
+    bad = computer_use_lines([call("open_app", app_name="x" * 500)], system=system)
+    assert bad[0].startswith("say ") and bad[1:] == ["wait 0"]
+
+
+@pytest.mark.parametrize(
+    ("first", "turns"),
+    [
+        (call("navigate", url="https://example.com"), 2),
+        (call("click", x=500, y=500, safety_decision=ASKS), 1),
+    ],
+)
+def test_the_model_gets_another_turn_after_an_unsupported_action_but_not_a_refused_one(first, turns):
+    replies = [[first, call("type", text="secret")], [{"text": "Which page do you want?"}]]
+    asked = []
+
+    def handle(request):
+        asked.append(request.content.decode())
+        ev = {"candidates": [{"content": {"parts": replies[len(asked) - 1]}}]}
+        return httpx.Response(200, content=f"data: {json.dumps(ev)}\n\n".encode())
+
+    brain, _, backend, _ = make([], dry_run=False, early_done_threshold=None)
+    brain.provider = GeminiComputerUseProvider(api_key="k")
+    with mock_http(handle):
+        result = asyncio.run(brain.run("open the page"))
+    assert result.status == "asked" and result.turns == len(asked) == turns
+    assert not backend.posted
+    if turns == 2:
+        assert result.summary == "Which page do you want?"
+        assert "Unsupported Gemini action navigate" in asked[1] and "nor did any action after it" in asked[1]
 
 
 def test_computer_use_error_does_not_leak_key():

@@ -35,20 +35,23 @@ def test_session_timeout_reports_a_stopped_task_with_a_timeout_reason():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("answers", [1, 2])
-def test_the_time_the_user_takes_to_answer_does_not_count_against_the_task(monkeypatch, answers):
+# Wide margins: the limit leaves a stalled CI runner seconds for its own work,
+# and the user alone takes longer than it. With two questions neither answer
+# does, only both together.
+@pytest.mark.parametrize(("answers", "user_s"), [(1, 4.5), (2, 2.5)])
+def test_the_time_the_user_takes_to_answer_does_not_count_against_the_task(monkeypatch, answers, user_s):
     as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=["press cmd+delete\n"] * answers + ['done "deleted"\n'])
     monkeypatch.setattr("skynet.server.session.get_provider", lambda *_: planner)
     monkeypatch.setenv("SKYNET_FAKE_ANSWERS", json.dumps({"risk": 0, "step_done": 0.0}))
 
     async def run():
-        async with asyncio.timeout(15), client("background", target_app="FixtureApp") as (ws, s):
-            s.cfg.max_seconds, s.cfg.app_response_timeout_s = 1.0, 0.05
+        async with asyncio.timeout(60), client("background", target_app="FixtureApp") as (ws, s):
+            s.cfg.max_seconds, s.cfg.app_response_timeout_s = 4.0, 0.05
             await send(ws, "input.text.append", text="Delete it")
             for i in range(answers):
                 q = await event(ws, "confirm.request")
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(user_s)
                 assert s.time_limit.when() is None
                 await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
                 cmd = (await event(ws, "computer.commands"))["cmds"][0]
@@ -73,11 +76,11 @@ def test_the_time_limit_goes_on_after_the_answer(monkeypatch):
     monkeypatch.setattr("skynet.server.session.get_provider", lambda *_: Planner())
 
     async def run():
-        async with asyncio.timeout(10), client("background", target_app="FixtureApp") as (ws, s):
-            s.cfg.max_seconds = 0.6
+        async with asyncio.timeout(60), client("background", target_app="FixtureApp") as (ws, s):
+            s.cfg.max_seconds = 3.0
             await send(ws, "input.text.append", text="Delete it")
             q = await event(ws, "confirm.request")
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(3.5)
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             await ack(ws, (await event(ws, "computer.commands"))["cmds"][0])
             assert (await event(ws, "error"))["code"] == "timeout"
