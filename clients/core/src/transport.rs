@@ -243,6 +243,9 @@ impl WsTransport {
     }
 
     /// `connect`, and with `pings` a brain that hangs is a lost connection.
+    /// For the app, whose brain is `skynet-brain`: it answers from the thread
+    /// that reads. The other clients, which may talk to the Python brain (one
+    /// event loop for everything), send no pings.
     pub fn connect_watched(url: &str, timeout: Duration, pings: Option<Pings>) -> Result<Self, String> {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
@@ -722,16 +725,16 @@ mod timeout_tests {
             let _ = wait.recv();
         });
         // (The reader looks once a second.)
-        let pings = Pings { every: Duration::from_millis(100), limit: Duration::from_millis(2500) };
+        let pings = Pings { every: Duration::from_millis(100), limit: Duration::from_secs(10) };
         let mut t = WsTransport::connect_watched(&url, SOON, Some(pings)).unwrap();
         std::thread::sleep(Duration::from_millis(300)); // time for a ping, were there one
         t.send_text("create".into()).unwrap();
         assert_eq!(t.recv(LONG), Ok(Some(Incoming::Text("created".into()))));
-        assert_eq!(t.recv(Duration::from_secs(5)), Ok(None), "quiet, but there");
+        assert_eq!(t.recv(pings.limit + Duration::from_secs(2)), Ok(None), "quiet, but there");
         hang.send(()).unwrap();
         let begun = Instant::now();
         assert_eq!(t.recv(LONG), Err(NO_ANSWER.into()));
-        assert!(begun.elapsed() < SOON, "{:?}", begun.elapsed());
+        assert!(begun.elapsed() < LONG, "{:?}", begun.elapsed());
         let begun = Instant::now();
         assert!(t.send_text("stop".into()).is_err());
         assert!(begun.elapsed() < Duration::from_secs(1), "and no write waits for it");

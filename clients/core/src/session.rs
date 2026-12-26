@@ -94,6 +94,10 @@ pub const MEMORY_CHARS: usize = 2000;
 /// How long a frame sent can be acted on (s): a model may think for a
 /// minute while a busy screen sends four frames a second. And how many at most.
 const KEEP_FRAMES_S: f64 = 120.0;
+/// The most a plan may be behind a screen that has looked the same ever since.
+/// "The same" is the gate's coarse measure (FrameGate): a small change of
+/// text can escape it, and the longer ago the likelier.
+const SAME_AT_MOST_S: f64 = 600.0;
 const KEEP_FRAMES: usize = 2000;
 /// A position on a frame older than this many needs the picture to be of
 /// the same place still: the app's window may have moved since.
@@ -171,9 +175,10 @@ pub struct Client<T: Transport> {
     capture_failed: bool,
     /// What the last look at the screen found.
     look: Look,
-    /// The last frame sent whose picture was new: every one after it showed
-    /// the same.
-    changed_seq: u32,
+    /// The frames sent that showed the picture of the newest one, and when each
+    /// was captured (session clock): the last new one and all since, for
+    /// `SAME_AT_MOST_S`.
+    same: VecDeque<(u32, f64)>,
     /// Unchanged frames are not sent again (`FrameGate`), except as a
     /// heartbeat. The gate starts over when the region or size changes.
     gate: FrameGate,
@@ -294,7 +299,7 @@ impl<T: Transport> Client<T> {
             no_target_window: false,
             capture_failed: false,
             look: Look::Nothing,
-            changed_seq: 0,
+            same: VecDeque::new(),
             gate: FrameGate::default(),
             gate_view: None,
             last_sent: None,
@@ -454,9 +459,10 @@ impl<T: Transport> Client<T> {
         Ok(map)
     }
 
-    /// Every frame sent after `seq` showed the same picture as it.
+    /// Every frame sent after `seq` showed the same picture as it, and it is
+    /// not from longer ago than `SAME_AT_MOST_S`.
     fn same_since(&self, seq: u32) -> bool {
-        self.changed_seq > 0 && (self.changed_seq..=self.seq).contains(&seq)
+        self.same.iter().any(|(s, at)| *s == seq && self.now() - at <= SAME_AT_MOST_S)
     }
 
     /// The frame `seq` is from longer ago than frames are kept, and newer ones
@@ -741,7 +747,11 @@ impl<T: Transport> Client<T> {
         self.last_sent = Some(captured);
         self.seq += 1;
         if self.look != Look::Same {
-            self.changed_seq = self.seq;
+            self.same.clear();
+        }
+        self.same.push_back((self.seq, captured));
+        while self.same.front().is_some_and(|(_, at)| captured - at > SAME_AT_MOST_S) {
+            self.same.pop_front();
         }
         let seq = self.seq;
         self.t
@@ -1976,14 +1986,19 @@ mod tests {
         for _ in 0..4 {
             assert!(c.capture_once().unwrap());
         }
-        assert_eq!((c.last_look(), c.changed_seq, c.seq), (Look::Same, 1, 4));
+        assert_eq!((c.last_look(), c.same.len(), c.seq), (Look::Same, 4, 4));
         c.frames.drain(..3); // no longer kept
         for l in ["type \"hi\"", "press a", "click 10 10"] {
             assert!(c.run(&line(l, 1)).is_ok(), "{l}: {:?}", c.run(&line(l, 1)));
         }
+        // From very long ago: a small change may have escaped the measure.
+        c.same[0].1 = c.now() - SAME_AT_MOST_S - 1.0;
+        assert_eq!(c.run(&line("type \"hi\"", 1)), Err("stale_target".into()));
+        assert_eq!(c.run(&line("click 10 10", 1)), Err("no_frame_mapping".into()));
+        assert!(c.run(&line("type \"hi\"", 2)).is_ok());
         shown.set(200);
         assert!(c.capture_once().unwrap());
-        assert_eq!((c.last_look(), c.changed_seq), (Look::Changed, 5));
+        assert_eq!((c.last_look(), c.same.len()), (Look::Changed, 1));
         assert_eq!(c.run(&line("type \"hi\"", 1)), Err("stale_target".into()));
         assert_eq!(c.run(&line("click 10 10", 1)), Err("no_frame_mapping".into()));
         assert!(c.run(&line("type \"hi\"", 5)).is_ok());

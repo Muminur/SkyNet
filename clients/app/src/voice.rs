@@ -5,7 +5,7 @@
 //! plugs in the real microphone, speaker and voice.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,8 +72,8 @@ impl Chunks for Receiver<Vec<u8>> {
     }
 }
 
-/// The microphone streaming into the session (`Cmd::Audio`) on a thread of
-/// its own, until `finish` or `cancel`. The source is dropped (the
+/// The microphone streaming into the session (`Cmd::Said`, Live's
+/// `Cmd::Audio`) on a thread of its own, until `finish` or `cancel`. The source is dropped (the
 /// microphone closed) when the thread ends.
 pub struct Listening {
     end: Sender<bool>,
@@ -82,9 +82,16 @@ pub struct Listening {
 }
 
 impl Listening {
-    /// `talk`: a push to talk (gated, ended with `Cmd::AudioEnd`); otherwise
-    /// Live's open stream.
+    /// `talk`: a push to talk (gated); otherwise Live's open stream. The
+    /// session knows of a push to talk from here on, so a stop ends it at any
+    /// moment, and is told its end by the thread that sends its audio, after
+    /// the last of it: `Cmd::AudioEnd`, or `Cmd::Unsaid` when it is no request.
     pub fn start(mut source: impl Chunks, out: Sender<Cmd>, talk: bool) -> Result<Listening, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if talk {
+            let _ = out.send(Cmd::Talk(id));
+        }
         let (end, ended) = channel::<bool>();
         let close = source.closer();
         // What a source that was closed still says, and then that it is over.
@@ -92,14 +99,12 @@ impl Listening {
         let thread = std::thread::Builder::new()
             .name("skynet-listen".into())
             .spawn(move || {
+                // However this ends.
+                let over = Over { out: out.clone(), id: talk.then_some(id) };
                 let start = Instant::now();
                 let mut gate = Gate::default();
-                // The first chunk of a push to talk says that a new one begins.
-                let new = std::cell::Cell::new(talk);
                 let send = |chunks: Vec<Vec<u8>>| {
-                    chunks.into_iter().all(|c| {
-                        (!new.replace(false) || out.send(Cmd::Talk).is_ok()) && out.send(Cmd::Audio(c)).is_ok()
-                    })
+                    chunks.into_iter().all(|c| out.send(if talk { Cmd::Said(id, c) } else { Cmd::Audio(c) }).is_ok())
                 };
                 let pass = |gate: &mut Gate, pcm: Vec<u8>| {
                     if talk { send(gate.chunk(start.elapsed(), pcm)) } else { send(vec![pcm]) }
@@ -135,10 +140,7 @@ impl Listening {
                 }
                 // The microphone closes after the end is on its way, not before.
                 match gate.end(start.elapsed()) {
-                    // (With no sound at all it is a new talk still, not the end of the last one.)
-                    Some(rest) => {
-                        send(rest) && (!new.get() || out.send(Cmd::Talk).is_ok()) && out.send(Cmd::AudioEnd).is_ok()
-                    }
+                    Some(rest) => send(rest) && over.asked(),
                     None => false,
                 }
             })
@@ -156,21 +158,38 @@ impl Listening {
         self.thread.take().is_some_and(|t| t.join().unwrap_or(false))
     }
 
-    /// The talk was cut off (`hotkey::Talk::Cancel`): the microphone closes,
-    /// and the brain is told to forget what it already got, once no more is
-    /// on its way. Waits for the microphone thread, so not for the UI thread.
-    pub fn discard(mut self, out: &Sender<Cmd>) {
-        let _ = self.end.send(false);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let _ = out.send(Cmd::Unsaid);
-    }
-
-    /// Stop: the microphone closes and nothing more is sent.
+    /// Stop, or the talk was cut off (`hotkey::Talk::Cancel`): the microphone
+    /// closes, nothing more is sent, and what was is no request.
     pub fn cancel(self) {
         let _ = self.end.send(false);
     }
+}
+
+/// Tells the session that a push to talk is over: no request, unless `asked`.
+struct Over {
+    out: Sender<Cmd>,
+    id: Option<u64>,
+}
+
+impl Over {
+    fn asked(mut self) -> bool {
+        self.id.take().is_none_or(|id| self.out.send(Cmd::AudioEnd(id)).is_ok())
+    }
+}
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let _ = self.out.send(Cmd::Unsaid(id));
+        }
+    }
+}
+
+/// The push to talk that is open, if any, ends unsent (`Event::EndTalk`).
+/// Whether there was one.
+pub fn end_talk(talking: &std::cell::RefCell<Option<Listening>>) -> bool {
+    let open = talking.borrow_mut().take();
+    open.map(Listening::cancel).is_some()
 }
 
 impl Drop for Listening {
@@ -498,9 +517,10 @@ mod tests {
         let mut seen = vec![];
         while let Ok(c) = rx.recv_timeout(Duration::from_millis(500)) {
             seen.push(match c {
-                Cmd::Audio(pcm) => format!("audio {}", pcm[0]),
-                Cmd::AudioEnd => "end".into(),
-                Cmd::Talk => "talk".into(),
+                Cmd::Said(_, pcm) | Cmd::Audio(pcm) => format!("audio {}", pcm[0]),
+                Cmd::AudioEnd(_) => "end".into(),
+                Cmd::Talk(_) => "talk".into(),
+                Cmd::Unsaid(_) => "no request".into(),
                 _ => "other".into(),
             });
         }
@@ -563,11 +583,11 @@ mod tests {
         let t0 = Instant::now();
         let keys_up = std::thread::spawn(move || l.finish());
         let mut seen = vec![];
-        while !matches!(seen.last(), Some(Cmd::AudioEnd)) {
+        while !matches!(seen.last(), Some(Cmd::AudioEnd(_))) {
             seen.push(cmds.recv_timeout(Duration::from_secs(5)).unwrap());
         }
         let took = t0.elapsed();
-        let audio: Vec<u8> = seen.iter().filter_map(|c| if let Cmd::Audio(pcm) = c { Some(pcm[0]) } else { None }).collect();
+        let audio: Vec<u8> = seen.iter().filter_map(|c| if let Cmd::Said(_, pcm) = c { Some(pcm[0]) } else { None }).collect();
         assert_eq!((audio, seen.len()), (vec![1, 2], 4), "all of it, then the end");
         assert!(took < 300 * MS, "the end came {took:?} after the keys came up");
         assert!(keys_up.join().unwrap());
@@ -594,7 +614,7 @@ mod tests {
         let l = Listening::start(chunks, out, true).unwrap();
         mic.send(vec![1, 0]).unwrap();
         assert!(!l.finish());
-        assert!(drain(&cmds).is_empty(), "no audio, no end");
+        assert_eq!(drain(&cmds), ["talk", "no request"], "no audio, no end");
     }
 
     /// The session has to know that this end belongs to a new talk.
@@ -617,6 +637,26 @@ mod tests {
         l.cancel();
         let _ = mic.send(vec![1, 0]);
         assert!(!drain(&cmds).contains(&"end".to_string()), "Stop is not a request");
+    }
+
+    /// Known to the session as soon as the keys are down, and over, in the
+    /// session's own order, once nothing more of it can come.
+    #[test]
+    fn an_open_talk_is_known_at_once_and_can_be_ended_unsent() {
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let talking = std::cell::RefCell::new(Some(Listening::start(chunks, out, true).unwrap()));
+        let Ok(Cmd::Talk(id)) = cmds.try_recv() else { panic!("told when the keys go down, not with the first words") };
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::sleep(HOLD);
+        assert!(end_talk(&talking));
+        assert!(talking.borrow().is_none() && !end_talk(&talking), "once");
+        let mut rest = vec![];
+        while let Ok(c) = cmds.recv_timeout(Duration::from_secs(5)) {
+            rest.push(c);
+        }
+        assert!(matches!(rest.pop(), Some(Cmd::Unsaid(n)) if n == id));
+        assert!(rest.iter().all(|c| matches!(c, Cmd::Said(n, _) if *n == id)));
     }
 
     #[test]

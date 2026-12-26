@@ -2886,13 +2886,15 @@ slint::slint! {
         in property <[string]> points;
         callback allow();
         callback cancel();
+        // `drive::closes`.
+        callback closes(string) -> bool;
         // Shown again: no button still has the focus of last time.
         public function shown() {
             keys.focus();
         }
         keys := FocusScope {
             key-pressed(e) => {
-                if (e.text == Key.Escape) {
+                if (root.closes(e.text)) {
                     root.cancel();
                     return accept;
                 }

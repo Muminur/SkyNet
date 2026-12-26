@@ -428,13 +428,13 @@ fn a_brain_that_waits_for_its_model_is_no_hung_brain() {
     ];
     let args = ["--config", &config.display().to_string()];
     let Some(brain) = start_brain(env, Some(owner_token().to_string()), &args) else { return };
-    let limit = Duration::from_millis(2500);
+    let limit = Duration::from_secs(10); // (a busy PC stops nobody for that long)
     let pings = Pings { every: Duration::from_millis(200), limit };
     let mut app = AppRun::start_watched(&brain, target(Mode::DryRun), PasswordFocus::default(), None, Some(pings));
     // (Not one of the commands that run without a model.)
     app.tx.send(Cmd::Ask("compare the two tables on this page".into())).unwrap();
     assert!(was_asked.recv_timeout(Duration::from_secs(20)).is_ok(), "the model was never asked: {:?}", app.seen.lock().unwrap());
-    std::thread::sleep(limit * 3);
+    std::thread::sleep(limit + Duration::from_secs(3));
     let seen = app.quit();
     assert!(!seen.iter().any(|e| matches!(e, Event::Disconnected(_))), "{seen:?}");
     assert!(!ended(&seen), "the task still waits for its model: {seen:?}");

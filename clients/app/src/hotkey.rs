@@ -6,7 +6,10 @@
 //! recording is dropped instead ([`Hold`]): what was heard after it was not
 //! meant for SkyNet.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+
+use skynet_client_core::safety::{EscHold, KillSwitch, UserEvent, UserEventKind};
 
 /// What the hotkey reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +91,36 @@ impl Hold {
     }
 }
 
+/// How often the person pressed Esc twice since the app started. This hook is
+/// there all the time; a session's own (`win::monitor`) goes with it, so this
+/// one also sees a stop while a session opens or the brain starts.
+pub fn escapes() -> u64 {
+    ESCAPES.load(Ordering::SeqCst)
+}
+
+static ESCAPES: AtomicU64 = AtomicU64::new(0);
+
+/// The Esc key over time, as a session tells Esc twice.
+#[derive(Default)]
+pub struct Esc(Option<(EscHold, KillSwitch)>);
+
+impl Esc {
+    pub const fn new() -> Esc {
+        Esc(None)
+    }
+
+    /// One event of the Esc key: whether it is the second press.
+    pub fn key(&mut self, own: bool, down: bool, t: f64) -> bool {
+        if own {
+            return false;
+        }
+        let (hold, twice) = self.0.get_or_insert_with(|| (EscHold::default(), KillSwitch::new()));
+        let kind = if down { UserEventKind::KeyDown { escape: true } } else { UserEventKind::KeyUp };
+        let e = hold.filter(UserEvent { kind, tag: 0, t }, true);
+        e.kind == (UserEventKind::KeyDown { escape: true }) && twice.on_escape(t)
+    }
+}
+
 /// The decision for one key event, OS-neutral: (report, swallow).
 pub fn decide(ctrl_held: bool, space: bool, down: bool, talking: bool) -> (Option<Talk>, bool) {
     if !space {
@@ -133,18 +166,22 @@ mod win {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP, OpenInputDesktop,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_SPACE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, SetTimer,
         SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     };
 
-    use super::{Hold, Reports, Talk};
+    use skynet_client_core::safety::EVENT_TAG;
+
+    use super::{ESCAPES, Esc, Hold, Ordering, Reports, Talk};
 
     static OUT: Mutex<Option<Reports>> = Mutex::new(None);
     /// The keys, and the timer that watches them while recording (0: none).
     /// Used on the hook thread only (the hook and its message loop).
     static HOLD: Mutex<(Hold, usize)> = Mutex::new((Hold::new(), 0));
+    /// Used on the hook thread only.
+    static ESC: Mutex<Esc> = Mutex::new(Esc::new());
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     /// How often the watch looks while recording.
     const WATCH_MS: u32 = 250;
@@ -213,7 +250,10 @@ mod win {
             if down || up {
                 // SAFETY: reads the key state.
                 let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
-                let own = k.dwExtraInfo as i64 == skynet_client_core::safety::EVENT_TAG;
+                let own = k.dwExtraInfo as i64 == EVENT_TAG;
+                if k.vkCode == VK_ESCAPE.0 as u32 && ESC.lock().unwrap_or_else(|e| e.into_inner()).key(own, down, now()) {
+                    ESCAPES.fetch_add(1, Ordering::SeqCst);
+                }
                 if on_key(own, ctrl, k.vkCode == VK_SPACE.0 as u32, down) {
                     return LRESULT(1);
                 }
@@ -308,6 +348,18 @@ mod tests {
         assert_eq!(h, Hold::Spent(3.1), "still the person's to let go of");
     }
 
+    #[test]
+    fn esc_twice_is_two_presses_of_the_persons() {
+        let mut e = Esc::new();
+        assert!(!(0..40).any(|i| e.key(false, true, 1.0 + 0.03 * f64::from(i))), "held down");
+        assert!(!e.key(false, false, 2.3));
+        assert!(!e.key(true, true, 10.0) && !e.key(true, false, 10.1) && !e.key(true, true, 10.2), "SkyNet's own");
+        assert!(!e.key(false, true, 20.0) && !e.key(false, false, 20.1));
+        assert!(e.key(false, true, 20.3));
+        assert!(!e.key(false, false, 20.4) && !e.key(false, true, 20.6), "a third is the first of the next");
+        assert!(!e.key(false, false, 20.7) && !e.key(false, true, 25.0), "too late");
+    }
+
     /// Injected key events, a reader that only looks when it is woken (the
     /// UI's event loop) and a fake microphone: no hook, no tray.
     #[test]
@@ -348,9 +400,9 @@ mod tests {
         std::thread::sleep(MIN_HOLD + Duration::from_millis(500));
         let t0 = Instant::now();
         key(false, 1.0);
-        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Talk)), "a new talk");
-        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Audio(_))), "what was heard comes first");
-        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::AudioEnd)), "then the end");
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Talk(_))), "a new talk");
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Said(..))), "what was heard comes first");
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::AudioEnd(_))), "then the end");
         assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
         drop(reports);
         ui.join().unwrap();

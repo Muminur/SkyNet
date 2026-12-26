@@ -84,15 +84,18 @@ pub enum Cmd {
     /// session (nothing is clicked), then back to the user's own mode.
     Replay(String),
     Stop,
-    /// A push to talk begins: the audio that follows is all of it. What still
-    /// comes of an earlier one, stopped or cut off, is not.
-    Talk,
-    /// Microphone audio, PCM16 24 kHz mono (push to talk or Live).
+    /// A push to talk begins (the keys went down), with a number of its own.
+    /// What comes of one that is not open, or no longer (it was stopped, or
+    /// the session began after it), is dropped.
+    Talk(u64),
+    /// A push to talk's audio, PCM16 24 kHz mono.
+    Said(u64, Vec<u8>),
+    /// That push to talk ended: it is a request.
+    AudioEnd(u64),
+    /// That push to talk ended and is no request (a tap, or cut off).
+    Unsaid(u64),
+    /// Live's microphone audio, PCM16 24 kHz mono.
     Audio(Vec<u8>),
-    /// The push to talk ended.
-    AudioEnd,
-    /// The push to talk was cut off: what was sent of it is no request.
-    Unsaid,
     /// Live mode on or off; `speak`: the model answers aloud.
     Live { on: bool, speak: bool },
     /// The planner context for `memory.set` ("" clears it): sent now when
@@ -192,6 +195,18 @@ pub fn offline_note(reconnecting: bool) -> String {
         "SkyNet is not connected to its brain right now; it is reconnecting. Try again in a moment.".into()
     } else {
         "SkyNet is not connected to its brain yet.".into()
+    }
+}
+
+impl Event {
+    /// The words of the person's to put back into the ask field: a request
+    /// that did not go out. Not what setup's Try it asks: nobody typed that,
+    /// and the field would run it in the user's own mode.
+    pub fn gives_back(&self) -> Option<&str> {
+        match self {
+            Event::NotSent(text) if text != crate::onboarding::TRY_TEXT => Some(text),
+            _ => None,
+        }
     }
 }
 
@@ -412,7 +427,14 @@ const DROPPED: &str = "Stopped before your last request was sent.";
 /// Whether this asks SkyNet to do something: what a stop drops.
 fn is_request(c: &Cmd) -> bool {
     match c {
-        Cmd::Ask(_) | Cmd::Replay(_) | Cmd::Talk | Cmd::Audio(_) | Cmd::AudioEnd | Cmd::Unsaid | Cmd::Live { on: true, .. } => true,
+        Cmd::Ask(_)
+        | Cmd::Replay(_)
+        | Cmd::Talk(_)
+        | Cmd::Said(..)
+        | Cmd::AudioEnd(_)
+        | Cmd::Unsaid(_)
+        | Cmd::Audio(_)
+        | Cmd::Live { on: true, .. } => true,
         Cmd::Prepare(_) | Cmd::Connect(_) | Cmd::Stop | Cmd::Live { on: false, .. } | Cmd::Memory(_) | Cmd::Quit => false,
     }
 }
@@ -462,7 +484,7 @@ impl Queue {
     }
 
     fn drop_requests(&mut self) {
-        self.dropped |= self.waiting.iter().any(|c| matches!(c, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd));
+        self.dropped |= self.waiting.iter().any(|c| matches!(c, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd(_)));
         self.waiting.retain(|c| !is_request(c));
     }
 
@@ -498,8 +520,51 @@ enum Talk {
     Whole(Option<String>),
     /// Some of it did not reach the brain that would hear the end.
     Cut,
-    /// Stopped: what still comes of it is dropped without a word.
-    Stopped,
+}
+
+/// The pushes to talk that are open, the oldest first: a new one can begin
+/// while the last words of the one before are still on their way. A stop
+/// empties it, and what still comes of those is dropped without a word.
+#[derive(Default)]
+struct Talks(VecDeque<(u64, Talk)>);
+
+impl Talks {
+    fn begin(&mut self, id: u64) {
+        self.0.push_back((id, Talk::New));
+    }
+
+    fn get(&mut self, id: u64) -> Option<&mut Talk> {
+        self.0.iter_mut().find(|t| t.0 == id).map(|t| &mut t.1)
+    }
+
+    /// Whether the brain gets the words of `id` now: it is open and whole, and
+    /// the one before it is over.
+    fn hears(&self, id: u64) -> bool {
+        self.0.front().is_some_and(|(first, t)| *first == id && *t != Talk::Cut)
+    }
+
+    /// `id` is over, and so is any before it that never came to its end:
+    /// what became of it, and of those the session that still holds words.
+    fn end(&mut self, id: u64) -> Option<(Talk, Option<String>)> {
+        let i = self.0.iter().position(|t| t.0 == id)?;
+        let talk = self.0.remove(i)?.1;
+        let held = self.0.drain(..i).filter_map(|(_, t)| if let Talk::Whole(s) = t { s } else { None }).next_back();
+        Some((talk, held))
+    }
+
+    /// All of them are over: the session that still holds words of one.
+    fn stop(&mut self) -> Option<String> {
+        self.0.drain(..).filter_map(|(_, t)| if let Talk::Whole(s) = t { s } else { None }).next_back()
+    }
+}
+
+/// Whether the person pressed Esc twice, as this client was told (it is about
+/// to be dropped, and what it was told with it).
+fn escaped<T: Transport>(client: &mut Option<Client<T>>) -> bool {
+    client.as_mut().is_some_and(|c| {
+        let _ = c.poll_user();
+        c.stopped()
+    })
 }
 
 /// What of the session outlives a panic of its thread.
@@ -522,6 +587,9 @@ struct Standing {
     silent: u32,
     /// The brain they went to: one started since then begins at none.
     silent_url: String,
+    /// The count of Esc twice (`run_with`) up to which the session has
+    /// stopped. A higher one was pressed since, whoever saw it.
+    escapes: u64,
 }
 
 impl Default for Standing {
@@ -536,18 +604,33 @@ impl Default for Standing {
             retry_wait: RETRY_FIRST,
             silent: 0,
             silent_url: String::new(),
+            escapes: 0,
         }
     }
+}
+
+/// `run_with`, where only the session itself sees Esc twice.
+pub fn run<T: Transport>(
+    cmds: Receiver<Cmd>,
+    notify: Notify,
+    pill: Pill,
+    connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
+) {
+    run_with(cmds, notify, pill, || 0, connect);
 }
 
 /// Run until `Quit` (or the UI goes away). `connect` opens a connection for
 /// a target (real: WebSocket and Windows backends; tests: fakes). A panic on
 /// the way ends the session, not the app: what is held is let go of, nothing
 /// that was asked for before it runs any more, and a fresh session follows.
-pub fn run<T: Transport>(
+/// `escapes`: how often Esc was pressed twice since the app started
+/// (`hotkey::escapes`), so that it also counts while no session is there to
+/// see it: one session takes the place of another, or the brain starts.
+pub fn run_with<T: Transport>(
     cmds: Receiver<Cmd>,
     notify: Notify,
     pill: Pill,
+    escapes: impl Fn() -> u64,
     mut connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
 ) {
     // A request that comes while the session waits for the brain ends that wait.
@@ -556,13 +639,14 @@ pub fn run<T: Transport>(
     let mut connect = |t: &Target| {
         connect(t).inspect(|p| *waker.lock().unwrap_or_else(|e| e.into_inner()) = p.transport.waker())
     };
-    let mut st = Standing::default();
+    let mut st = Standing { escapes: escapes(), ..Standing::default() };
     let mut crashes = Watchdog::default();
     // (Dropping the client, as the panic unwinds, lets go of what it holds.)
-    while catch_unwind(AssertUnwindSafe(|| session(&mut cmds, &notify, &pill, &mut connect, &mut st))).is_err() {
+    while catch_unwind(AssertUnwindSafe(|| session(&mut cmds, &notify, &pill, &escapes, &mut connect, &mut st))).is_err() {
         crate::applog::line("the session had a problem and starts again");
         pill.dismiss();
         cmds.stop();
+        st.escapes = escapes();
         cmds.told_dropped(); // `PROBLEM` says it
         pill.stop_flag().clear();
         if let Some(user) = st.restore.take() {
@@ -590,6 +674,7 @@ fn session<T: Transport>(
     cmds: &mut Queue,
     notify: &Notify,
     pill: &Pill,
+    escapes: &impl Fn() -> u64,
     connect: &mut impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
     st: &mut Standing,
 ) {
@@ -600,7 +685,9 @@ fn session<T: Transport>(
     // When to look at the screen while something runs, by this clock.
     let begun = Instant::now();
     let mut looks = Looks::default();
-    let mut talk = Talk::New;
+    let mut talks = Talks::default();
+    // Esc twice was the last thing a client saw that is gone now.
+    let mut late = false;
     // Command lines by id (with the brain's `secure_ok`), and how many of
     // the client's results were reported.
     let mut lines: Lines = BTreeMap::new();
@@ -623,6 +710,47 @@ fn session<T: Transport>(
     // The session whose brain still holds the audio of a talk that was cut off.
     let mut unsaid: Option<String> = None;
     loop {
+        if std::mem::take(&mut late) || client.as_ref().is_some_and(Client::stopped) || escapes() != st.escapes {
+            // Esc twice ends this session for good (and Live with it, at the
+            // brain too): start a fresh one. With nothing asked of this one yet
+            // (it was still opening, say) it can stay.
+            let stays = !escaped(&mut client) && client.is_some() && !busy && !live.on() && st.restore.is_none();
+            if live.end() {
+                notify(Event::Live { on: false, error: None });
+            }
+            notify(Event::Stopped);
+            notify(Event::EndTalk);
+            if client.is_some() {
+                notify(Event::Label("Stopped".into()));
+            }
+            // What was asked for before the stop never runs after it. (A Stop
+            // pressed as well is done with this.)
+            cmds.stop();
+            st.escapes = escapes();
+            pill.stop_flag().clear();
+            let held = talks.stop();
+            looks.start(begun.elapsed());
+            if cmds.told_dropped() {
+                notify(Event::Note(DROPPED.into()));
+            }
+            (busy, unsaid) = (false, if stays { held.or(unsaid) } else { None });
+            tasks.clear();
+            notify(Event::Tasks(vec![]));
+            if let Some(user) = st.restore.take() {
+                // Stopped during a replay: the fresh session is the user's own.
+                (st.target, restore_at) = (Some(user), None);
+            }
+            if stays {
+                notify(Event::Label("Listening".into()));
+            } else if client.take().is_some()
+                && let Some(t) = st.target.clone()
+            {
+                client = open(&t, st, notify, pill, connect);
+                send_memory(&mut client, &st.memory, notify);
+                (lines, reported) = (BTreeMap::new(), 0);
+            }
+            continue;
+        }
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
         let cmd = match cmds.next(wait) {
@@ -635,6 +763,7 @@ fn session<T: Transport>(
         let cmd = match cmd {
             Some(Cmd::Prepare(prepare)) => {
                 pill.dismiss();
+                late |= escaped(&mut client);
                 if live.end() {
                     if let Some(c) = client.as_mut() {
                         let _ = c.live_stop();
@@ -678,16 +807,22 @@ fn session<T: Transport>(
         // Asked, talked or Live during a replay: that is for the user's own
         // mode, which comes back first.
         if (matches!(cmd, Some(Cmd::Ask(_) | Cmd::Live { on: true, .. }))
-            || (matches!(cmd, Some(Cmd::Audio(_))) && matches!(talk, Talk::New | Talk::Whole(_))))
+            || matches!(cmd, Some(Cmd::Said(id, _)) if talks.hears(id)))
             && let Some(user) = st.restore.take()
         {
+            late |= escaped(&mut client);
             reopen(&user, &mut client, st, notify, pill, connect, &mut live);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
             st.target = Some(user);
         }
+        // Esc twice since this was asked for (that session took a while to open).
+        if (late || escapes() != st.escapes) && cmd.as_ref().is_some_and(is_request) {
+            cmds.dropped |= !matches!(cmd, Some(Cmd::Talk(_) | Cmd::Said(..) | Cmd::Unsaid(_) | Cmd::Audio(_)));
+            continue;
+        }
         // A new request: what stopped the last one is not why this one stops.
-        if matches!(cmd, Some(Cmd::Ask(_) | Cmd::AudioEnd | Cmd::Live { on: true, .. })) {
+        if matches!(cmd, Some(Cmd::Ask(_) | Cmd::AudioEnd(_) | Cmd::Live { on: true, .. })) {
             pill.take_refusal();
             (blocked, failed) = (None, None);
         }
@@ -706,6 +841,7 @@ fn session<T: Transport>(
             Some(Cmd::Connect(t)) => {
                 (st.retry_at, st.retry_wait) = (None, RETRY_FIRST);
                 (st.missing, st.silent) = (None, 0);
+                late |= escaped(&mut client);
                 reopen(&t, &mut client, st, notify, pill, connect, &mut live);
                 (busy, lines, reported) = (false, BTreeMap::new(), 0);
                 tasks.clear();
@@ -716,11 +852,16 @@ fn session<T: Transport>(
                 Err(e) => notify(Event::Error(e)),
                 Ok(dry) => {
                     if let Some(dry) = dry {
+                        late |= escaped(&mut client);
                         reopen(&dry, &mut client, st, notify, pill, connect, &mut live);
                         (lines, reported) = (BTreeMap::new(), 0);
                         tasks.clear();
                         if let Some(user) = st.target.replace(dry).filter(|u| u.mode != Mode::DryRun) {
                             st.restore = Some(user);
+                        }
+                        if late || escapes() != st.escapes {
+                            cmds.dropped = true;
+                            continue; // stopped while that session opened
                         }
                     }
                     let sent = match client.as_mut() {
@@ -781,44 +922,54 @@ fn session<T: Transport>(
                     }
                 }
             },
-            Some(Cmd::Talk) => {
-                // One that never came to its end: the brain still holds it.
-                if let Talk::Whole(session) = std::mem::replace(&mut talk, Talk::New) {
-                    unsaid = session;
-                }
-            }
+            Some(Cmd::Talk(id)) => talks.begin(id),
             // A failed chunk is not reported 25 times a second: a broken
             // connection shows up on the next pump.
-            Some(Cmd::Audio(pcm)) if live.on() => {
-                if let Some(c) = client.as_mut() {
+            Some(Cmd::Audio(pcm)) => {
+                // (Off: the end of Live's, still on its way.)
+                if live.on()
+                    && let Some(c) = client.as_mut()
+                {
                     let _ = c.send_audio(&pcm);
                 }
             }
-            Some(Cmd::Audio(pcm)) => match (&talk, client.as_mut()) {
-                (Talk::Cut | Talk::Stopped, _) => {}
-                (Talk::New, _) if live.drops_audio() => {} // the end of Live's
-                (Talk::New, Some(c)) => {
+            // The one before has not come to its end: the brain would take
+            // both for one.
+            Some(Cmd::Said(id, _)) if !talks.hears(id) => {
+                if let Some(t) = talks.get(id) {
+                    *t = Talk::Cut;
+                }
+            }
+            Some(Cmd::Said(id, pcm)) => match (talks.get(id), client.as_mut()) {
+                (Some(talk @ Talk::New), Some(c)) => {
                     if unsaid.take().is_some_and(|s| c.session.as_ref() == Some(&s)) {
                         // A new talk must not begin with the old one's words.
                         let _ = if busy { c.cancel() } else { c.forget_audio() };
                     }
-                    talk = if c.send_audio(&pcm).is_ok() { Talk::Whole(c.session.clone()) } else { Talk::Cut };
+                    *talk = if c.send_audio(&pcm).is_ok() { Talk::Whole(c.session.clone()) } else { Talk::Cut };
                 }
-                (Talk::Whole(session), Some(c)) if *session == c.session => {
+                (Some(talk), Some(c)) if *talk == Talk::Whole(c.session.clone()) => {
                     if c.send_audio(&pcm).is_err() {
-                        talk = Talk::Cut;
+                        *talk = Talk::Cut;
                     }
                 }
-                _ => talk = Talk::Cut,
+                (Some(talk), _) => *talk = Talk::Cut,
+                (None, _) => {}
             },
-            Some(Cmd::Unsaid) => {
-                unsaid = match std::mem::replace(&mut talk, Talk::New) {
-                    Talk::Whole(session) => session,
-                    _ => unsaid,
+            Some(Cmd::Unsaid(id)) => {
+                if let Some((talk, held)) = talks.end(id) {
+                    let whole = if let Talk::Whole(session) = talk { session } else { None };
+                    unsaid = whole.or(held).or(unsaid);
                 }
             }
-            Some(Cmd::AudioEnd) => match (std::mem::replace(&mut talk, Talk::New), client.as_mut()) {
-                (Talk::Stopped, _) => {}
+            Some(Cmd::AudioEnd(id)) => match (
+                talks.end(id).map(|(talk, held)| {
+                    unsaid = held.or(unsaid.take());
+                    talk
+                }),
+                client.as_mut(),
+            ) {
+                (None, _) => {} // stopped
                 (_, None) => {
                     let why = no_session(&st.missing, st.target.is_some() || st.prepared.is_some());
                     // The connection that comes must not wipe it: this talk
@@ -828,11 +979,11 @@ fn session<T: Transport>(
                     }
                     notify(Event::Error(why));
                 }
-                (Talk::Cut, Some(_)) => notify(Event::Error(TALK_CUT.into())),
-                (Talk::Whole(session), Some(c)) if session != c.session => notify(Event::Error(TALK_CUT.into())),
+                (Some(Talk::Cut), Some(_)) => notify(Event::Error(TALK_CUT.into())),
+                (Some(Talk::Whole(session)), Some(c)) if session != c.session => notify(Event::Error(TALK_CUT.into())),
                 // Not a sound in this one, and the brain still holds the words
                 // of one that was cut off: its end would run those.
-                (Talk::New, Some(c)) if unsaid.is_some() && unsaid == c.session => {
+                (Some(Talk::New), Some(c)) if unsaid.is_some() && unsaid == c.session => {
                     notify(Event::Error(NOTHING_HEARD.into()));
                 }
                 (_, Some(c)) => {
@@ -868,7 +1019,7 @@ fn session<T: Transport>(
                 None => {}
                 Some(c) if live.ask(on) => {
                     if on {
-                        talk = Talk::Stopped; // Live takes the microphone over
+                        unsaid = talks.stop().or(unsaid); // Live takes the microphone over
                     }
                     // The brain's own Live model (Settings > Live model).
                     let r = if on {
@@ -909,7 +1060,8 @@ fn session<T: Transport>(
                 busy = false;
                 looks.start(begun.elapsed());
                 // (The brain forgets what it heard on a stop.)
-                (talk, unsaid) = (Talk::Stopped, None);
+                talks.stop();
+                unsaid = None;
                 pill.stop_flag().clear();
                 if cmds.told_dropped() {
                     notify(Event::Error(DROPPED.into()));
@@ -926,6 +1078,7 @@ fn session<T: Transport>(
         if restore_at.is_some_and(|at| Instant::now() >= at)
             && let Some(user) = st.restore.take()
         {
+            late |= escaped(&mut client);
             reopen(&user, &mut client, st, notify, pill, connect, &mut live);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
@@ -1100,6 +1253,7 @@ fn session<T: Transport>(
             },
             Ok(None) => {}
             Err(e) => {
+                late |= c.stopped();
                 report_steps(c, &mut lines, &mut reported, &mut failed, &mut secrets, &mut tasks, &target_mode(&st.target), notify);
                 client = None;
                 busy = false;
@@ -1157,38 +1311,8 @@ fn session<T: Transport>(
         if c.results_mark() > ran {
             looks.command_ran(begun.elapsed()); // the brain waits to see what it did
         }
-        if c.stopped() {
-            // Esc twice ends this session for good (and Live with it, at the
-            // brain too): start a fresh one.
-            if live.end() {
-                notify(Event::Live { on: false, error: None });
-            }
-            notify(Event::Stopped);
-            notify(Event::EndTalk);
-            notify(Event::Label("Stopped".into()));
-            // What was asked for before the stop never runs after it. (A Stop
-            // pressed as well is done with this.)
-            cmds.stop();
-            pill.stop_flag().clear();
-            (talk, unsaid) = (Talk::Stopped, None);
-            looks.start(begun.elapsed());
-            if cmds.told_dropped() {
-                notify(Event::Note(DROPPED.into()));
-            }
-            client = None;
-            busy = false;
-            tasks.clear();
-            notify(Event::Tasks(vec![]));
-            if let Some(user) = st.restore.take() {
-                // Stopped during a replay: the fresh session is the user's own.
-                (st.target, restore_at) = (Some(user), None);
-            }
-            if let Some(t) = st.target.clone() {
-                client = open(&t, st, notify, pill, connect);
-                send_memory(&mut client, &st.memory, notify);
-                (lines, reported) = (BTreeMap::new(), 0);
-            }
-            continue;
+        if c.stopped() || escapes() != st.escapes {
+            continue; // told above, before anything else is begun
         }
         let now = begun.elapsed();
         // An extra look, after a command, waits for what the brain and the
@@ -1791,7 +1915,7 @@ fn no_answer(t: &Target, st: &mut Standing, notify: &Notify, why: String) {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
 
     use skynet_client_core::backend::Input;
@@ -2393,8 +2517,9 @@ mod tests {
         brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
         tx.send(Cmd::Connect(target())).unwrap();
         recv(&mut brain, "session.create");
-        tx.send(Cmd::Audio(vec![1, 0, 2, 0])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0, 2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         // The audio, a frame to plan on, then the end of the request.
         let (mut audio, mut order) = (vec![], vec![]);
         let end = Instant::now() + Duration::from_secs(5);
@@ -2748,15 +2873,16 @@ mod tests {
     #[test]
     fn no_screen_is_sent_after_a_stop_without_a_task() {
         let (tx, seen, mut brain, session) = connected();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         recv(&mut brain, "input.audio.end");
         assert!(frames(&mut brain) >= 1, "the brain is listening: frames flow");
         tx.send(Cmd::Stop).unwrap();
         recv(&mut brain, "computer.input.nack");
         assert_eq!(frames(&mut brain), 0, "after Stop");
 
-        tx.send(Cmd::Talk).unwrap(); // the end of the one that was stopped is no request
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::AudioEnd(2)).unwrap();
         recv(&mut brain, "input.audio.end");
         assert!(frames(&mut brain) >= 1);
         brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 90, &json!({"label": "Paused"}))).unwrap();
@@ -2771,14 +2897,16 @@ mod tests {
     #[test]
     fn a_talk_that_was_cut_off_is_forgotten() {
         let (tx, _seen, mut brain, session) = connected();
-        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
-        tx.send(Cmd::Unsaid).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![0; 960])).unwrap();
+        tx.send(Cmd::Unsaid(1)).unwrap();
         recv(&mut brain, "computer.input.nack");
 
         tx.send(Cmd::Ask("open the settings".into())).unwrap();
         recv(&mut brain, "input.text.append");
-        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
-        tx.send(Cmd::Unsaid).unwrap();
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::Said(2, vec![0; 960])).unwrap();
+        tx.send(Cmd::Unsaid(2)).unwrap();
         let stops = |brain: &mut MemTransport| {
             let end = Instant::now() + Duration::from_millis(400);
             let mut n = 0;
@@ -2791,7 +2919,8 @@ mod tests {
         };
         assert_eq!(stops(&mut brain), 0, "the task goes on");
         // The next talk never starts with the old words.
-        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
+        tx.send(Cmd::Talk(3)).unwrap();
+        tx.send(Cmd::Said(3, vec![0; 960])).unwrap();
         assert_eq!(stops(&mut brain), 1);
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
@@ -3141,8 +3270,9 @@ mod tests {
         let s2 = seen.clone();
         let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
         let session = std::thread::spawn(move || run::<MemTransport>(rx, notify, Pill::default(), |_t| Err("no brain".into())));
-        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         let seen = seen.lock().unwrap();
@@ -3345,20 +3475,22 @@ mod tests {
     #[test]
     fn a_push_to_talk_the_brain_refuses_keeps_the_session() {
         let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Talk(1)).unwrap();
         for i in 0..30u8 {
-            tx.send(Cmd::Audio(vec![i, 0, i, 0])).unwrap();
+            tx.send(Cmd::Said(1, vec![i, 0, i, 0])).unwrap();
         }
         // While the audio streams: the label, and an event this app does not know.
         brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 2, &json!({"label": "Listening"}))).unwrap();
         brain.send_text(encode("speech.model.progress", Some("s_1"), 1.0, 3, &json!({"percent": 5}))).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         recv(&mut brain, "input.audio.end");
         let missing = "The speech model parakeet:v3 is not downloaded. Download it in Settings > Voice.";
         brain.send_text(encode(ev::ERROR, Some("s_1"), 2.0, 4, &json!({"code": "audio", "message": missing}))).unwrap();
         assert!(told(&seen, &Event::Error(missing.into())));
         // Again, with nothing heard.
-        tx.send(Cmd::Audio(vec![0; 960])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::Said(2, vec![0; 960])).unwrap();
+        tx.send(Cmd::AudioEnd(2)).unwrap();
         recv(&mut brain, "input.audio.end");
         let nothing = json!({"code": "audio", "message": "No speech heard"});
         brain.send_text(encode(ev::ERROR, Some("s_1"), 3.0, 5, &nothing)).unwrap();
@@ -3749,7 +3881,7 @@ mod tests {
         }
         for (ask, sent) in [
             (Cmd::Ask("save it".into()), "input.text.append"),
-            (Cmd::AudioEnd, ev::INPUT_AUDIO_END),
+            (Cmd::AudioEnd(1), ev::INPUT_AUDIO_END),
             (Cmd::Live { on: true, speak: false }, "live.start"),
         ] {
             let (transport, mut brain) = mem_pair();
@@ -3771,6 +3903,7 @@ mod tests {
             brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
             tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
             recv(&mut brain, "session.create");
+            tx.send(Cmd::Talk(1)).unwrap(); // (only the end of a talk needs it)
             tx.send(ask).unwrap();
             until_sent(&mut brain, sent);
             // The pictures go on during the task.
@@ -3810,7 +3943,7 @@ mod tests {
                 self.0 = stop;
             }
         }
-        for ask in [Cmd::Ask("save it".into()), Cmd::AudioEnd, Cmd::Live { on: true, speak: false }] {
+        for ask in [Cmd::Ask("save it".into()), Cmd::AudioEnd(1), Cmd::Live { on: true, speak: false }] {
             let (transport, mut brain) = mem_pair();
             let mut transport = Some(transport);
             let (tx, rx) = channel();
@@ -3833,6 +3966,7 @@ mod tests {
             brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
             tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
             recv(&mut brain, "session.create");
+            tx.send(Cmd::Talk(1)).unwrap(); // (only the end of a talk needs it)
             tx.send(ask).unwrap();
             assert!(until(|| reading.load(Ordering::SeqCst)), "the app's elements are read");
             // As the Stop button does (`main::on_stop`).
@@ -3940,12 +4074,13 @@ mod tests {
         // Typed, said and Live: the picture is there before the words.
         for (ask, sent) in [
             (Cmd::Ask("save it".into()), "input.text.append"),
-            (Cmd::AudioEnd, ev::INPUT_AUDIO_END),
+            (Cmd::AudioEnd(1), ev::INPUT_AUDIO_END),
             (Cmd::Live { on: true, speak: false }, "live.start"),
         ] {
             let (tx, _seen, mut brain, session, minimized, shown) = minimized_notepad(true);
             std::thread::sleep(skynet_client_core::looks::FRAME_EVERY * 2);
             assert_eq!(shown.load(Ordering::SeqCst), 0, "left alone while nothing is asked");
+            tx.send(Cmd::Talk(1)).unwrap(); // (only the end of a talk needs it)
             tx.send(ask).unwrap();
             let before = until_sent(&mut brain, sent);
             assert!(before.iter().any(|k| k == ev::FRAME_META), "{sent}: no picture first, only {before:?}");
@@ -4882,8 +5017,9 @@ mod tests {
                 Cmd::Replay("two".into()),
                 Cmd::Memory("m".into()),
                 Cmd::Live { on: true, speak: false },
-                Cmd::Audio(vec![1, 0]),
-                Cmd::AudioEnd,
+                Cmd::Talk(1),
+                Cmd::Said(1, vec![1, 0]),
+                Cmd::AudioEnd(1),
             ]
         };
         // Stop: nothing before it is begun, what comes after it is.
@@ -4934,7 +5070,7 @@ mod tests {
                     }
                     // Asked for just before, and not taken by the session yet.
                     queue.send(Cmd::Ask("delete it".into())).unwrap();
-                    queue.send(Cmd::Audio(vec![2, 0])).unwrap();
+                    queue.send(Cmd::Said(1, vec![2, 0])).unwrap();
                     let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
                     vec![key(10.0), key(10.3)]
                 });
@@ -4943,15 +5079,15 @@ mod tests {
         });
         tx.send(Cmd::Connect(target())).unwrap();
         recv(&mut brains[0], "session.create");
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::Audio(vec![1, 0])).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
         assert_eq!(asked(&mut brains[0]), ["audio 1"]);
         esc.store(true, Ordering::SeqCst);
         recv(&mut brains[1], "session.create");
         assert!(!asked(&mut brains[0]).iter().any(|a| a.contains("delete")));
         // The microphone's thread had more on its way, and its end.
-        tx.send(Cmd::Audio(vec![3, 0])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Said(1, vec![3, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         assert!(asked(&mut brains[1]).is_empty());
         assert!(told(&seen, &Event::EndTalk) && told(&seen, &Event::Note(DROPPED.into())));
         tx.send(Cmd::Ask("open the notes".into())).unwrap();
@@ -4977,26 +5113,26 @@ mod tests {
         let (mut first, mut second) = (brains.next().unwrap(), brains.next().unwrap());
         tx.send(Cmd::Connect(target())).unwrap();
         recv(&mut first, "session.create");
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::Audio(vec![1, 0])).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
         assert_eq!(asked(&mut first), ["audio 1"]);
         drop(first);
         recv(&mut second, "session.create");
-        tx.send(Cmd::Audio(vec![2, 0])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Said(1, vec![2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
         assert!(asked(&mut second).is_empty());
         assert!(told(&seen, &Event::Error(TALK_CUT.into())));
         // Said again, whole.
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::Audio(vec![3, 0])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(3)).unwrap();
+        tx.send(Cmd::Said(3, vec![3, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(3)).unwrap();
         assert_eq!(asked(&mut second), ["audio 3", "input.audio.end"]);
         // And one that ends while there is no brain is told, and not sent later.
         drop(second);
         assert!(until(|| seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Disconnected(_))).count() >= 2));
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::Audio(vec![4, 0])).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(4)).unwrap();
+        tx.send(Cmd::Said(4, vec![4, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(4)).unwrap();
         assert!(told(&seen, &Event::Note(TALK_CUT.into())));
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
@@ -5147,11 +5283,11 @@ mod tests {
         let (tx, seen, mut brain, session) = connected();
         tx.send(Cmd::Ask("click around".into())).unwrap();
         recv(&mut brain, "input.text.append");
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::Audio(vec![1, 0])).unwrap();
-        tx.send(Cmd::Unsaid).unwrap();
-        tx.send(Cmd::Talk).unwrap();
-        tx.send(Cmd::AudioEnd).unwrap();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
+        tx.send(Cmd::Unsaid(1)).unwrap();
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::AudioEnd(2)).unwrap();
         assert_eq!(asked(&mut brain), ["audio 1"]);
         assert!(told(&seen, &Event::Error(NOTHING_HEARD.into())));
         tx.send(Cmd::Quit).unwrap();
@@ -5170,5 +5306,192 @@ mod tests {
         assert_eq!(told(), 0, "two each");
         no_answer(&at("b"), &mut st, &notify, "handshake failed".into());
         assert_eq!(seen.lock().unwrap().last(), Some(&Event::BrainSilent("b".into())));
+    }
+
+    fn seen_times(seen: &Mutex<Vec<Event>>, e: &Event) -> usize {
+        seen.lock().unwrap().iter().filter(|x| *x == e).count()
+    }
+
+    /// What took the place of the session while Esc was pressed twice.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Switch {
+        Prepare,
+        Connect,
+        /// Asked during a replay: the user's own session comes back first.
+        Replay,
+    }
+
+    /// Esc twice while one session takes the place of another, seen by the
+    /// app's own hook only (`hook`) or by the session that goes, just before:
+    /// the request behind the switch never runs, and the next one does.
+    fn esc_twice_during(switch: Switch, hook: bool) {
+        let n = if switch == Switch::Replay { 3 } else { 2 };
+        let (mut transports, mut brains) = brains(n);
+        let (seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let (escapes, press) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (count, by_hook, by_client) = (escapes.clone(), press.clone(), press.clone());
+        let session = std::thread::spawn(move || {
+            run_with(rx, notify, Pill::default(), move || count.load(Ordering::SeqCst), move |_t| {
+                if hook && by_hook.swap(false, Ordering::SeqCst) {
+                    escapes.fetch_add(1, Ordering::SeqCst); // while this one opens
+                }
+                let transport = transports.pop().ok_or("no more connections in this test")?;
+                let press = by_client.clone();
+                let monitor: UserMonitor = Box::new(move || {
+                    if hook || !press.load(Ordering::SeqCst) {
+                        return vec![];
+                    }
+                    press.store(false, Ordering::SeqCst);
+                    let key = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+                    vec![key(10.0), key(10.3)]
+                });
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let guide = || Target { mode: Mode::Guide, ..target() };
+        tx.send(Cmd::Connect(guide())).unwrap();
+        recv(&mut brains[0], "session.create");
+        let last = n - 1;
+        if switch == Switch::Replay {
+            tx.send(Cmd::Replay("open the notes".into())).unwrap();
+            recv(&mut brains[1], "session.create");
+            assert!(asked(&mut brains[1]).iter().any(|a| a.contains("open the notes")));
+        }
+        press.store(true, Ordering::SeqCst);
+        match switch {
+            Switch::Prepare => tx.send(Cmd::Prepare(Box::new(move || Ok(Some(guide()))))).unwrap(),
+            Switch::Connect => tx.send(Cmd::Connect(guide())).unwrap(),
+            Switch::Replay => {}
+        }
+        tx.send(Cmd::Ask("delete it".into())).unwrap();
+        recv(&mut brains[last], "session.create");
+        assert!(told(&seen, &Event::EndTalk), "{switch:?}, hook {hook}");
+        let sent = asked(&mut brains[last]);
+        assert!(sent.is_empty(), "{switch:?}, hook {hook}: {sent:?}");
+        // (Seen by the session that goes, it may be a request asked for since.)
+        tx.send(Cmd::Ask("look at the notes".into())).unwrap();
+        assert_eq!(asked(&mut brains[last]), ["input.text.append: look at the notes"], "{switch:?}, hook {hook}");
+        assert_eq!(seen_times(&seen, &Event::EndTalk), 1, "{switch:?}, hook {hook}: one stop");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn esc_twice_while_the_brain_or_a_mode_changes_drops_what_waits_behind_it() {
+        esc_twice_during(Switch::Prepare, true);
+        esc_twice_during(Switch::Connect, true);
+    }
+
+    #[test]
+    fn esc_twice_while_the_users_session_comes_back_after_a_replay_drops_the_request() {
+        esc_twice_during(Switch::Replay, true);
+    }
+
+    /// Without the app's hook (Windows refused it).
+    #[test]
+    fn esc_twice_just_before_a_switch_is_asked_of_the_session_that_goes() {
+        esc_twice_during(Switch::Prepare, false);
+        esc_twice_during(Switch::Connect, false);
+    }
+
+    /// The connection is made again, the brain takes its time, and a request
+    /// waits for it: Esc twice drops it though no session is there.
+    #[test]
+    fn esc_twice_without_a_session_drops_the_request_that_waits() {
+        let (mut transports, mut brains) = brains(1);
+        let (seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let (escapes, count, queue) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)), tx.clone());
+        let e2 = escapes.clone();
+        let session = std::thread::spawn(move || {
+            run_with(rx, notify, Pill::default(), move || e2.load(Ordering::SeqCst), move |_t| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("no brain".into());
+                }
+                queue.send(Cmd::Ask("delete it".into())).unwrap();
+                escapes.fetch_add(1, Ordering::SeqCst);
+                let transport = transports.pop().ok_or("one connection in this test")?;
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brains[0], "session.create");
+        assert!(told(&seen, &Event::Note(DROPPED.into())));
+        assert!(asked(&mut brains[0]).is_empty());
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// The microphone does not know yet that a panic ended its talk: what
+    /// still comes of it is no talk for the session that follows.
+    #[test]
+    fn after_a_panic_the_tail_of_a_talk_is_not_a_new_one() {
+        let (mut transports, mut brains) = brains(2);
+        let (_seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let fail = Arc::new(AtomicBool::new(false));
+        let (f2, queue) = (fail.clone(), tx.clone());
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let transport = transports.pop().ok_or("two connections in this test")?;
+                let (f3, queue) = (f2.clone(), queue.clone());
+                let monitor: UserMonitor = Box::new(move || {
+                    if f3.swap(false, Ordering::SeqCst) {
+                        queue.send(Cmd::Connect(target())).unwrap(); // connects at once
+                        panic!("a panic this test asked for");
+                    }
+                    vec![]
+                });
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: Some(monitor), binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
+        assert_eq!(asked(&mut brains[0]), ["audio 1"]);
+        fail.store(true, Ordering::SeqCst);
+        recv(&mut brains[1], "session.create");
+        tx.send(Cmd::Said(1, vec![2, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
+        assert!(asked(&mut brains[1]).is_empty());
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::Said(2, vec![3, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(2)).unwrap();
+        assert_eq!(asked(&mut brains[1]), ["audio 3", "input.audio.end"]);
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// Stop after the keys came up, before the microphone's thread has handed
+    /// over what was said: none of it is a request.
+    #[test]
+    fn a_stop_ends_a_talk_whose_words_are_still_on_their_way() {
+        let (tx, seen, mut brain, session) = connected();
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(1)).unwrap();
+        assert!(!asked(&mut brain).iter().any(|a| a.starts_with("audio") || a == "input.audio.end"));
+        assert!(told(&seen, &Event::Stopped));
+        // The next talk begins while the one before still hands over its last words.
+        tx.send(Cmd::Talk(2)).unwrap();
+        tx.send(Cmd::Said(2, vec![2, 0])).unwrap();
+        tx.send(Cmd::Talk(3)).unwrap();
+        tx.send(Cmd::Said(2, vec![3, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(2)).unwrap();
+        tx.send(Cmd::Said(3, vec![4, 0])).unwrap();
+        tx.send(Cmd::AudioEnd(3)).unwrap();
+        assert_eq!(asked(&mut brain), ["audio 2", "audio 3", "input.audio.end", "audio 4", "input.audio.end"]);
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn only_words_the_person_typed_go_back_to_the_field() {
+        assert_eq!(Event::NotSent("save it".into()).gives_back(), Some("save it"));
+        assert_eq!(Event::NotSent(crate::onboarding::TRY_TEXT.into()).gives_back(), None, "setup's own request");
+        assert_eq!(Event::Error("no brain".into()).gives_back(), None);
     }
 }
