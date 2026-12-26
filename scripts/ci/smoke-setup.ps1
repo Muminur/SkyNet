@@ -41,6 +41,8 @@ Set-StrictMode -Version 3
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'this installs and removes SkyNet: it only runs on GitHub Actions' }
 
 . (Join-Path $PSScriptRoot 'msi.ps1')
+# What is piped to a program: UTF-8 without the mark that would break its first line.
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 
 $Setup = (Resolve-Path $Setup).Path
 $Msi = (Resolve-Path $Msi).Path
