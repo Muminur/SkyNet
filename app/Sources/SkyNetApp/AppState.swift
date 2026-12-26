@@ -377,6 +377,7 @@ final class AppState: ObservableObject {
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
+    private let heard = HeardAudio()
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
@@ -566,8 +567,15 @@ final class AppState: ObservableObject {
         MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
     }
 
-    /// The streaming indicator line, while connected.
-    var sendingText: String {
+    /// Connected, but the screen is not captured: the user stopped it, or it
+    /// failed. With no app picked in Private mode, the usual lines say that.
+    var screenNotShared: Bool { sharingStopped || (captureDown && !(captureMode == .app && sharedApp == nil)) }
+
+    /// The streaming indicator line, while connected: what is sent now.
+    var sendingText: String { screenNotShared ? Disclosure.sharingOff : sharingPlan }
+
+    /// What sharing sends, and to whom, for the pages that ask for it.
+    var sharingPlan: String {
         Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
                              active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
     }
@@ -593,6 +601,8 @@ final class AppState: ObservableObject {
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        // An open session shares again too: nothing below would restart it.
+        if sharingStopped { if session == nil { sharingStopped = false } else { shareAgain() } }
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -607,8 +617,9 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
-        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+        if screenNotShared { return Disclosure.sharingOffTitle }
+        return Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+                                       active: menuBarActivity.isActive)
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
@@ -644,6 +655,31 @@ final class AppState: ObservableObject {
 
     private var connectionAttempt = UUID()
 
+    /// The user, or macOS, stopped the screen sharing. Kept here, not in a
+    /// session: no reconnect may share again. Only the user does, with "Share
+    /// again", by accepting what is shared, or by starting a dry run. In
+    /// memory only: opening SkyNet anew shares again.
+    @Published private(set) var sharingStopped = false {
+        // The companion keeps saying so: the brain's "Paused" comes right after.
+        didSet { overlay.model.standing = sharingStopped ? ClientSession.sharingStoppedMessage : nil }
+    }
+
+    /// The open session captures nothing now, for whatever reason.
+    @Published private(set) var captureDown = false
+
+    /// Asked for something while the sharing is off: nothing is sent, as the
+    /// brain would plan on the last picture it got.
+    private func sayShareFirst() { overlay.model.showError(ClientSession.sharingStoppedMessage) }
+
+    /// Opens the microphone; tests replace it.
+    lazy var startMicrophone: () throws -> Void = { [unowned self] in try self.mic.start() }
+
+    /// "Share again" in the popover.
+    func shareAgain() {
+        sharingStopped = false
+        if let session, status == .connected { session.shareAgain() } else { connect() }
+    }
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
         reconnectWork?.cancel()  // a connect now replaces a scheduled retry
@@ -652,6 +688,7 @@ final class AppState: ObservableObject {
         connectionAttempt = attempt
         session?.close()
         session = nil
+        captureDown = false
         brainReportsVoiceLocal = nil  // the next brain says for itself
         // Nothing is captured or sent before the user accepted the disclosure.
         guard disclosureAccepted else {
@@ -759,6 +796,14 @@ final class AppState: ObservableObject {
 
     func openSession(at url: URL) {
         session?.close()
+        let s = ClientSession(config: sessionConfig(for: url), overlay: overlay)
+        wire(s)
+        status = .connecting
+        session = s
+        s.start()
+    }
+
+    func sessionConfig(for url: URL) -> SessionConfig {
         var cfg = SessionConfig()
         cfg.brainURL = url
         cfg.ownerToken = brain.ownerToken(for: url)  // only the brain this app started
@@ -768,7 +813,8 @@ final class AppState: ObservableObject {
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = Double(countdown)
-        cfg.captureEnabled = disclosureAccepted
+        cfg.captureEnabled = disclosureAccepted && !sharingStopped
+        cfg.sharingStopped = sharingStopped
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeSkyNet
         overlay.setVisibleToCapture(letModelSeeSkyNet)
@@ -787,11 +833,7 @@ final class AppState: ObservableObject {
             cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
             cfg.speechKey = { nil }
         }
-        let s = ClientSession(config: cfg, overlay: overlay)
-        wire(s)
-        status = .connecting
-        session = s
-        s.start()
+        return cfg
     }
 
     /// What the app does with a session's events. Separate from opening it,
@@ -803,7 +845,12 @@ final class AppState: ObservableObject {
             self.brainSession = created.session
             self.brainReportsVoiceLocal = created.voice_local
             self.rememberedTaskIDs.removeAll()
+            self.captureDown = !s.capturing && !self.quietSessions
             self.sendMemory()  // before any queued request, so its plan gets it
+            if self.sharingStopped, !self.pendingText.isEmpty {
+                self.failPending(ClientSession.sharingStoppedMessage)
+                self.sayShareFirst()
+            }
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
@@ -830,6 +877,26 @@ final class AppState: ObservableObject {
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
         }
+        s.events.sharingStopped = { [weak self, weak s] in
+            // Also from a session that a reconnect replaced meanwhile: the
+            // new one stops sharing too.
+            guard let self else { return }
+            self.sharingStopped = true
+            if let now = self.session, now !== s { now.stopSharing() }
+            // The session told the brain to stop, which ends Live and drops
+            // what the user was saying. The microphone closes at once.
+            self.endLive(notify: false)
+            if self.listening {
+                self.listening = false
+                self.mic.stop()
+                self.sendHeard()  // dropped
+            }
+            self.insertFinished(ok: false, dryRun: false)
+        }
+        s.events.capturing = { [weak self, weak s] on in
+            guard let self, let s, self.session === s else { return }
+            self.captureDown = !on
+        }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
@@ -846,11 +913,15 @@ final class AppState: ObservableObject {
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self] e in
-            if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
+            // These end an Insert. The answer stays in its card, to be
+            // inserted again; the reason goes next to it.
+            let endsInsert = self?.insertPending == true && ["insert", "bad_event", "input_access"].contains(e.code)
+            if endsInsert { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
-            if n.full != n.short { self?.showProblem(n.full) }
+            guard n.full != n.short else { return }
+            if endsInsert { self?.answerNote = n.full } else { self?.showProblem(n.full) }
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
         s.events.log = { NSLog("SkyNet: %@", $0) }
@@ -862,6 +933,10 @@ final class AppState: ObservableObject {
     func ask(_ text: String, replay: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        if sharingStopped {  // the draft stays, to be sent after "Share again"
+            sayShareFirst()
+            return
+        }
         if let session, status == .connected, disclosureAccepted {
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
@@ -870,6 +945,17 @@ final class AppState: ObservableObject {
             if status != .connecting { connect() }
         }
         draft = ""
+    }
+
+    /// History's "Replay in Dry-run". The mode, and with it the session,
+    /// changes only when the request is taken.
+    func replayInDryRun(_ title: String) {
+        if sharingStopped {
+            sayShareFirst()
+            return
+        }
+        mode = .dryRun
+        ask(title, replay: true)  // never remembered: the title may be model text
     }
 
     // MARK: - First-run dry run
@@ -895,6 +981,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        sharingStopped = false  // the user started it, and it looks at the screen
         pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
         connect()
     }
@@ -911,6 +998,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        sharingStopped = false
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }
@@ -955,15 +1043,14 @@ final class AppState: ObservableObject {
             showDisclosure()
             return
         }
-        if listening { stopListening() }
-        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self, self.live else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+        if sharingStopped {
+            sayShareFirst()
+            return
         }
+        if listening { stopListening() }
+        followMicrophone()
         mic.deviceID = chosenMicrophone
-        do { try mic.start() } catch {
+        do { try startMicrophone() } catch {
             overlay.model.showError("Microphone unavailable")
             return
         }
@@ -978,6 +1065,7 @@ final class AppState: ObservableObject {
         live = false
         liveDetail = nil
         mic.stop()
+        sendHeard()  // Live is off: dropped
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
         overlay.model.set(state: .idle)
@@ -988,17 +1076,16 @@ final class AppState: ObservableObject {
         session?.stopSpeaking()  // the talk shortcut silences SkyNet at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
+        if sharingStopped {
+            sayShareFirst()
+            return
+        }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
-        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
-        }
+        followMicrophone()
         mic.deviceID = chosenMicrophone
         do {
-            try mic.start()
+            try startMicrophone()
             listening = true
             overlay.model.set(state: .listening)
         } catch {
@@ -1009,9 +1096,31 @@ final class AppState: ObservableObject {
     func stopListening() {
         guard listening, !live else { return }
         mic.stop()
+        sendHeard()  // up to the last word, and only then the end
         listening = false
         session?.endAudio()
         overlay.model.set(state: .thinking)
+    }
+
+    /// What the microphone hears comes on the audio thread. The session and
+    /// the numbering belong to the main one, so chunks are handed over.
+    func followMicrophone() {
+        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
+        mic.onChunk = { [weak self, heard] c in
+            heard.add(c)
+            DispatchQueue.main.async { self?.sendHeard() }
+        }
+    }
+
+    /// Sends the chunks handed over so far, in order; drops them when nobody
+    /// is meant to hear them any more.
+    func sendHeard() {
+        let chunks = heard.take()
+        guard listening || live else { return }
+        for c in chunks {
+            audioSeq &+= 1
+            session?.sendAudio(c, seq: audioSeq)
+        }
     }
 
     // MARK: - Companion: microphone, answer, memory
@@ -1090,9 +1199,17 @@ final class AppState: ObservableObject {
             answerNote = "Not connected to the brain."
             return
         }
+        if sharingStopped {
+            answerNote = ClientSession.sharingStoppedMessage
+            return
+        }
         NSApp.deactivate()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.session === session else { return }
+            if self.sharingStopped {  // meanwhile
+                self.answerNote = ClientSession.sharingStoppedMessage
+                return
+            }
             self.insertPending = session.insertAnswer(answer)
             self.answerNote = self.insertPending ? "Inserting" : "Nothing to insert"
         }
@@ -1235,6 +1352,22 @@ extension Step {
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return "Cleared the drawings"
         default: return line
+        }
+    }
+}
+
+/// Microphone chunks on their way from the audio thread to the main one.
+final class HeardAudio: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data] = []
+
+    func add(_ c: Data) { lock.withLock { chunks.append(c) } }
+
+    /// Everything so far, oldest first.
+    func take() -> [Data] {
+        lock.withLock {
+            defer { chunks = [] }
+            return chunks
         }
     }
 }

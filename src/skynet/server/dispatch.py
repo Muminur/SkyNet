@@ -344,12 +344,19 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
     "no_shortcut_key": "a key is held down, and a character of that text has no key of its own, so nothing was "
     "typed. Release the held key first, then type the text.",
+    "selection_unverified": "Cmd+A could not be confirmed there (the app may be busy), so its text may not be "
+    "selected: anything typed now could be added to the text instead of replacing it. Look at the new screenshot, "
+    "then select again before you type, or say what is blocking you.",
 }
 STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 # This many lines in a row refused as stale_target end the task: what is drawn
 # at the target never holds still (a video). planner.rs MAX_STALE.
 MAX_STALE = 5
+# After a stale_target the next turn waits this long for a newer picture. A
+# client whose capture is starting has its first one within about 5 s.
+# planner.rs FRESH_FRAME.
+FRESH_FRAME_S = 10
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -369,10 +376,13 @@ def recoverable(error, mode):
 
 def posted_nothing(error, mode, reply=None):
     """Whether the client's refusal is one it gives before it posts anything.
-    Everything else may have acted (planner.rs `hands_off`)."""
+    Everything else may have acted (planner.rs `hands_off`), also
+    selection_unverified: Cmd+A on macOS fails so after it tried to select."""
     observed = (reply or {}).get("observed")
     if isinstance(observed, dict) and observed.get("typed"):
         return False  # part of the text went out first
+    if error == "selection_unverified":
+        return False
     return error == "stale_target" or recoverable(error, mode) is not None
 
 
@@ -523,7 +533,7 @@ class SessionBrain(Brain):
                         f"command failed or denied: {line}: the screen kept changing at its target, "
                         f"{MAX_STALE} tries in a row"
                     )
-                elif not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                elif not await s.ring.wait_for(lambda f: f.seq > frame.seq, FRESH_FRAME_S):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the

@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use skynet_client_core::backend::{Capture, Frame, Input};
@@ -16,10 +15,12 @@ use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::cookie::Cookie;
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::res::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
@@ -31,10 +32,10 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
+use crate::pixels::{self, Canvas, Encoder, PixelFormat};
 use crate::proc::ProcProbe;
 use crate::target::Candidate;
-use crate::windows::{self, Owned, PaintTracker, X11Window};
+use crate::windows::{self, Owned, PaintTracker, ServerPid, X11Window};
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("x11: {err}")
@@ -54,6 +55,41 @@ pub struct X11 {
     screen: usize,
     root: Window,
     atoms: Atoms,
+    /// The server tells which process made a window (XRes 1.2).
+    tells_pids: bool,
+}
+
+type Reply<'c, R> = Cookie<'c, RustConnection, R>;
+
+/// The questions about one window, sent but not answered yet: all windows are
+/// asked at once, so a listing takes a few round trips and not several for
+/// each window.
+struct Asked<'c> {
+    id: Window,
+    attrs: Reply<'c, xproto::GetWindowAttributesReply>,
+    geo: Reply<'c, xproto::GetGeometryReply>,
+    at: Reply<'c, xproto::TranslateCoordinatesReply>,
+    tree: Reply<'c, xproto::QueryTreeReply>,
+    pid: Reply<'c, xproto::GetPropertyReply>,
+    state: Reply<'c, xproto::GetPropertyReply>,
+    maker: Option<Reply<'c, res::QueryClientIdsReply>>,
+}
+
+fn values32(reply: Reply<'_, xproto::GetPropertyReply>) -> Vec<u32> {
+    reply
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().map(|v| v.collect()))
+        .unwrap_or_default()
+}
+
+/// The pid in an answer to `X11::ask_maker`.
+fn maker_pid(reply: Reply<'_, res::QueryClientIdsReply>) -> Option<u32> {
+    let pid = u32::from(res::ClientIdMask::LOCAL_CLIENT_PID);
+    let ids = reply.reply().ok()?.ids;
+    ids.iter()
+        .find(|id| u32::from(id.spec.mask) & pid != 0)
+        .and_then(|id| id.value.first().copied())
 }
 
 impl X11 {
@@ -70,58 +106,97 @@ impl X11 {
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
         };
-        Ok(X11 {
+        let mut x = X11 {
             conn,
             screen,
             root,
             atoms,
-        })
+            tells_pids: false,
+        };
+        x.tells_pids = x.server_tells_pids();
+        Ok(x)
+    }
+
+    /// Whether the X server says which process made a window, and says it as
+    /// this process sees pids: it must know our own connection.
+    fn server_tells_pids(&self) -> bool {
+        let known = self.conn.extension_information(res::X11_EXTENSION_NAME);
+        let version = || self.conn.res_query_version(1, 2).ok()?.reply().ok();
+        let ours = || maker_pid(self.ask_maker(self.conn.setup().resource_id_base)?);
+        known.ok().flatten().is_some()
+            && version().is_some_and(|v| (v.server_major, v.server_minor) >= (1, 2))
+            && ours() == Some(std::process::id())
+    }
+
+    /// Whether a window's pid comes from the X server (`windows::trusted_pid`)
+    /// and not only from the window itself.
+    pub fn tells_pids(&self) -> bool {
+        self.tells_pids
+    }
+
+    /// Ask which process made the window `id`.
+    fn ask_maker(&self, id: Window) -> Option<Reply<'_, res::QueryClientIdsReply>> {
+        let spec = res::ClientIdSpec {
+            client: id,
+            mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+        };
+        self.conn.res_query_client_ids(&[spec]).ok()
     }
 
     fn prop32(&self, w: Window, prop: u32, kind: impl Into<u32>, max: u32) -> Vec<u32> {
         self.conn
             .get_property(false, w, prop, kind.into(), 0, max)
             .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|v| v.collect()))
+            .map(values32)
             .unwrap_or_default()
     }
 
-    /// Top-level ancestor (child of the root) of `w`.
-    fn frame_of(&self, mut w: Window) -> Option<Window> {
+    /// Top-level ancestor (child of the root) of `w`, whose tree was asked.
+    fn frame_of(&self, mut w: Window, asked: Reply<'_, xproto::QueryTreeReply>) -> Option<Window> {
+        let mut tree = asked.reply().ok()?;
         for _ in 0..32 {
-            let tree = self.conn.query_tree(w).ok()?.reply().ok()?;
             if tree.parent == self.root || tree.parent == x11rb::NONE {
                 return Some(w);
             }
             w = tree.parent;
+            tree = self.conn.query_tree(w).ok()?.reply().ok()?;
         }
         None
     }
 
-    fn describe(&self, id: Window) -> Option<X11Window> {
-        let attrs = self.conn.get_window_attributes(id).ok()?.reply().ok()?;
-        let geo = self.conn.get_geometry(id).ok()?.reply().ok()?;
-        let at = self
-            .conn
-            .translate_coordinates(id, self.root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
-        let frame = self.frame_of(id)?;
+    fn ask(&self, id: Window) -> Option<Asked<'_>> {
+        let c = &self.conn;
+        Some(Asked {
+            id,
+            attrs: c.get_window_attributes(id).ok()?,
+            geo: c.get_geometry(id).ok()?,
+            at: c.translate_coordinates(id, self.root, 0, 0).ok()?,
+            tree: c.query_tree(id).ok()?,
+            pid: c.get_property(false, id, self.atoms.wm_pid, AtomEnum::CARDINAL, 0, 1).ok()?,
+            state: c.get_property(false, id, self.atoms.wm_state, AtomEnum::ATOM, 0, 64).ok()?,
+            maker: if self.tells_pids { Some(self.ask_maker(id)?) } else { None },
+        })
+    }
+
+    fn describe(&self, asked: Asked) -> Option<X11Window> {
+        let id = asked.id;
+        let attrs = asked.attrs.reply().ok()?;
+        let geo = asked.geo.reply().ok()?;
+        let at = asked.at.reply().ok()?;
+        let frame = self.frame_of(id, asked.tree)?;
         let offset = if frame == id {
             [0, 0]
         } else {
             let o = self.conn.translate_coordinates(id, frame, 0, 0).ok()?.reply().ok()?;
             [o.dst_x as i32, o.dst_y as i32]
         };
-        let pid = self
-            .prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
-            .first()
-            .copied();
-        let hidden = self
-            .prop32(id, self.atoms.wm_state, AtomEnum::ATOM, 64)
-            .contains(&self.atoms.wm_state_hidden);
+        let server = match asked.maker.map(maker_pid) {
+            None => ServerPid::CannotTell,
+            Some(None) => ServerPid::None,
+            Some(Some(pid)) => ServerPid::Pid(pid),
+        };
+        let pid = windows::trusted_pid(values32(asked.pid).first().copied(), server);
+        let hidden = values32(asked.state).contains(&self.atoms.wm_state_hidden);
         Some(X11Window {
             id,
             frame,
@@ -151,26 +226,29 @@ impl X11 {
             .map(|t| t.children)
             .unwrap_or_default();
         let mut seen: HashSet<Window> = ids.iter().copied().collect();
-        for c in children {
-            if seen.contains(&c) {
-                continue;
-            }
-            let extra = if managed {
-                self.conn
-                    .get_window_attributes(c)
+        // Asked all at once too (`Asked`).
+        let children: Vec<_> = children
+            .into_iter()
+            .filter(|c| !seen.contains(c))
+            .map(|c| (c, managed.then(|| self.conn.get_window_attributes(c))))
+            .collect();
+        for (c, attrs) in children {
+            let extra = match attrs {
+                Some(a) => a
                     .ok()
                     .and_then(|a| a.reply().ok())
-                    .is_some_and(|a| a.override_redirect)
-            } else {
-                true
+                    .is_some_and(|a| a.override_redirect),
+                None => true,
             };
-            if extra {
+            if extra && !seen.contains(&c) {
                 ids.push(c);
                 seen.insert(c);
             }
         }
-        ids.into_iter()
-            .filter_map(|id| self.describe(id))
+        let asked: Vec<Asked> = ids.into_iter().filter_map(|id| self.ask(id)).collect();
+        asked
+            .into_iter()
+            .filter_map(|a| self.describe(a))
             .filter(|w| w.pid.is_some())
             .collect()
     }
@@ -322,6 +400,7 @@ pub struct X11Capture {
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
+    encoder: Encoder,
 }
 
 impl X11Capture {
@@ -342,6 +421,12 @@ impl X11Capture {
         if target.is_some() && !private_ok {
             return Err("Private mode needs the X Composite and Damage extensions, which this X server lacks".into());
         }
+        if target.is_some() && !x.tells_pids() {
+            eprintln!(
+                "note: this X server cannot tell which process made a window (XRes 1.2), \
+                 so Private mode trusts the pid each window gives itself"
+            );
+        }
         Ok(X11Capture {
             x,
             probe: ProcProbe,
@@ -349,6 +434,7 @@ impl X11Capture {
             redirected: RefCell::new(HashMap::new()),
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
+            encoder: Encoder::default(),
         })
     }
 
@@ -572,15 +658,7 @@ impl Capture for X11Capture {
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let (canvas, owner) = self.grab_canvas(display, plan)?;
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
-        Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-            // No change gate on Linux yet: every frame is sent.
-            grid: None,
-        })
+        self.encoder.frame(canvas, owner)
     }
 }
 
@@ -725,7 +803,7 @@ impl Input for XTestInput {
 // ------------------------------------------------------------------ monitor
 
 /// Start the XInput2 raw-event monitor on its own connection and thread.
-pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_monitor(tx: monitor::SignalSender) -> Result<(), String> {
     let x = X11::connect()?;
     let v = x.conn.xinput_xi_query_version(2, 2).map_err(e)?.reply().map_err(e)?;
     if (v.major_version, v.minor_version) < (2, 0) {

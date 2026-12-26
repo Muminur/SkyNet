@@ -5,15 +5,17 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use skynet_client_core::safety::StopFlag;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{NodeInfo, ObjRef, Source};
+use crate::atspi::{
+    NO_ANSWER, NodeInfo, ObjRef, Source, act_error, has_state, optional, state,
+};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -22,6 +24,7 @@ const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
+const APPLICATION: &str = "org.a11y.atspi.Application";
 /// ATSPI_COORD_TYPE_SCREEN.
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
@@ -31,8 +34,18 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
 
+/// [`e`], with a call that was not answered in time told apart.
+fn failed(err: zbus::Error) -> String {
+    match &err {
+        zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => NO_ANSWER.into(),
+        _ => e(err),
+    }
+}
+
 pub struct DbusSource {
     conn: Connection,
+    /// No call begins from then on, or once the stop is raised (`Source::bound`).
+    until: Option<(Instant, StopFlag)>,
 }
 
 impl DbusSource {
@@ -68,7 +81,7 @@ impl DbusSource {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(DbusSource { conn })
+        Ok(DbusSource { conn, until: None })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -76,9 +89,14 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
+        if let Some((end, stop)) = &self.until
+            && (stop.raised() || Instant::now() >= *end)
+        {
+            return Err(NO_ANSWER.into());
+        }
         self.conn
             .call_method(Some(dest), path, Some(iface), method, body)
-            .map_err(e)?
+            .map_err(failed)?
             .body()
             .deserialize::<R>()
             .map_err(e)
@@ -109,6 +127,10 @@ impl DbusSource {
 }
 
 impl Source for DbusSource {
+    fn bound(&mut self, within: Option<(Duration, StopFlag)>) {
+        self.until = within.map(|(within, stop)| (Instant::now() + within, stop));
+    }
+
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
         let kids: Vec<(String, OwnedObjectPath)> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
@@ -133,20 +155,28 @@ impl Source for DbusSource {
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
+        let states: Vec<u32> = self.call(b, p, ACCESSIBLE, "GetState", &())?;
+        // The walk skips what is hidden (never an application's root): no
+        // need to ask the rest of it.
+        if p != ROOT && !has_state(&states, state::SHOWING) {
+            return Ok(NodeInfo {
+                states,
+                ..Default::default()
+            });
+        }
         let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
         let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h])
+            let extents = self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,));
+            optional(extents.map(|(x, y, w, h)| Some([x, y, w, h])))?
         } else {
             None
         };
         Ok(NodeInfo {
             role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
             role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            name: self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default(),
-            description: self.prop(b, p, ACCESSIBLE, "Description").unwrap_or_default(),
-            states: self.call(b, p, ACCESSIBLE, "GetState", &())?,
+            name: optional(self.prop(b, p, ACCESSIBLE, "Name"))?,
+            description: optional(self.prop(b, p, ACCESSIBLE, "Description"))?,
+            states,
             interfaces,
             extents,
         })
@@ -163,36 +193,21 @@ impl Source for DbusSource {
             .collect())
     }
 
-    fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {
-        self.call(&o.bus, &o.path, TEXT, "GetText", &(0i32, max)).ok()
+    fn text(&mut self, o: &ObjRef, max: i32) -> Result<String, String> {
+        self.call(&o.bus, &o.path, TEXT, "GetText", &(0i32, max))
     }
 
-    fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
+    fn actions(&mut self, o: &ObjRef) -> Result<Vec<String>, String> {
         let actions: Vec<(String, String, String)> = self.call(&o.bus, &o.path, ACTION, "GetActions", &())?;
-        if actions.is_empty() {
-            return Err("bad_command: the element has no action".into());
-        }
-        let names: HashMap<String, i32> = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
-            .collect();
-        // Only a known press-like action: the first action of an unknown
-        // element could do anything (delete, expand, open a menu).
-        let index = preferred
-            .iter()
-            .find_map(|p| names.get(*p).copied())
-            .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
-        let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the action was refused".into())
-        }
+        Ok(actions.into_iter().map(|a| a.0).collect())
+    }
+
+    fn do_action(&mut self, o: &ObjRef, index: i32) -> Result<bool, String> {
+        self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))
     }
 
     fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
-        let ok: bool = self.call(&o.bus, &o.path, COMPONENT, "GrabFocus", &())?;
+        let ok: bool = self.call(&o.bus, &o.path, COMPONENT, "GrabFocus", &()).map_err(act_error)?;
         if ok {
             Ok(())
         } else {
@@ -200,19 +215,31 @@ impl Source for DbusSource {
         }
     }
 
-    fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
-        let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
-        let position = if caret >= 0 {
-            caret
-        } else {
-            self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
-        };
-        let length = text.chars().count() as i32;
-        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the field refused the text".into())
-        }
+    fn caret(&mut self, o: &ObjRef) -> Result<i32, String> {
+        self.prop(&o.bus, &o.path, TEXT, "CaretOffset")
+    }
+
+    fn text_length(&mut self, o: &ObjRef) -> Result<i32, String> {
+        self.prop(&o.bus, &o.path, TEXT, "CharacterCount")
+    }
+
+    fn toolkit(&mut self, o: &ObjRef) -> Result<String, String> {
+        self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName")
+    }
+
+    fn role(&mut self, o: &ObjRef) -> Result<u32, String> {
+        self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
+    }
+
+    fn role_name(&mut self, o: &ObjRef) -> Result<String, String> {
+        self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
+    }
+
+    fn insert_text(&mut self, o: &ObjRef, at: i32, text: &str, length: i32) -> Result<bool, String> {
+        self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(at, text, length))
+    }
+
+    fn text_between(&mut self, o: &ObjRef, from: i32, to: i32) -> Result<String, String> {
+        self.call(&o.bus, &o.path, TEXT, "GetText", &(from, to))
     }
 }

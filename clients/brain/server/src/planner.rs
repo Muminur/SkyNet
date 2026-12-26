@@ -70,6 +70,9 @@ const MAX_RECOVERIES: u32 = 2;
 /// This many lines in a row refused as `stale_target` end the task: what is
 /// drawn at the target never holds still (a video).
 const MAX_STALE: u32 = 5;
+/// After a `stale_target` the next turn waits this long for a newer picture.
+/// A client whose capture is starting has its first one within about 5 s.
+const FRESH_FRAME: Duration = Duration::from_secs(10);
 /// `dispatch.STALE_HINT`.
 const STALE_HINT: &str = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting.";
 /// `loop.REST_NOT_RUN`.
@@ -129,6 +132,12 @@ const RECOVERY_HINTS: &[(&str, &str)] = &[
         "no_shortcut_key",
         "a key is held down, and a character of that text has no key of its own, so nothing was typed. Release the \
          held key first, then type the text.",
+    ),
+    (
+        "selection_unverified",
+        "Cmd+A could not be confirmed there (the app may be busy), so its text may not be selected: anything typed \
+         now could be added to the text instead of replacing it. Look at the new screenshot, then select again before \
+         you type, or say what is blocking you.",
     ),
     (
         "off_target_window",
@@ -1250,7 +1259,7 @@ impl Brain {
                     return Ok(());
                 }
                 let seq = frame.seq;
-                if s.wait_until(self.cancel(), Duration::from_secs(5), |st| st.ring.newest().filter(|f| f.seq > seq).map(|_| ()))?
+                if s.wait_until(self.cancel(), FRESH_FRAME, |st| st.ring.newest().filter(|f| f.seq > seq).map(|_| ()))?
                     .is_none()
                 {
                     self.trigger("no fresh frame");
@@ -2042,7 +2051,8 @@ impl Brain {
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
                 let error = said.unwrap_or("no acknowledgement").to_string();
-                if hands_off(&error, &mode) && self.last_typed.unwrap_or(0) == 0 {
+                // `selection_unverified` (Cmd+A on macOS) comes after the client tried to select.
+                if hands_off(&error, &mode) && error != "selection_unverified" && self.last_typed.unwrap_or(0) == 0 {
                     self.line_posted = posted_before; // refused before anything was posted
                 }
                 return Ok((Some(error), None));
@@ -3974,6 +3984,9 @@ mod tests {
         for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
             assert!(!may_have_posted(e), "{e}");
         }
+        // The macOS client's Cmd+A in an app that does not answer.
+        assert!(recoverable("selection_unverified", "background").is_some());
+        assert!(!may_have_posted("selection_unverified"));
         // Every message that is matched by its start and may have posted has a hint.
         for p in ["uia: act:", "input: post:"] {
             assert!(recoverable(&format!("{p} x"), "background").is_some(), "{p}");

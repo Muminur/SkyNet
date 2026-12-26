@@ -958,10 +958,28 @@ fn a_line_that_was_never_posted_does_not_wait_for_the_screen() {
         let t = took(line, error);
         assert!(t < Duration::from_millis(1200), "{line}: {t:?}");
     }
-    for error in ["uia: act: The element is not available.", "input: post: Access is denied."] {
+    // The macOS client's Cmd+A may have set the selection before it could not confirm it.
+    for error in ["uia: act: The element is not available.", "input: post: Access is denied.", "selection_unverified"] {
         let t = took("click 500 500", error);
         assert!(t >= Duration::from_millis(1500), "{error}: {t:?}");
     }
+}
+
+/// A client whose capture is starting has no picture yet and refuses every
+/// line until the first one, about five seconds later: one refusal, one wait.
+#[test]
+fn a_capture_that_takes_seconds_to_start_does_not_end_the_task() {
+    let replies = vec![chat("press return\n"), chat("press return\n"), chat("done \"ok\"\n")];
+    let (m, _b, mut raw) = start(replies, "background", "windows");
+    raw.refuse = vec![("press", "stale_target")];
+    raw.send("input.text.append", json!({"text": "send it"}));
+    raw.run(|m| m["type"] == "computer.commands").expect("a line");
+    std::thread::sleep(Duration::from_millis(5500));
+    assert_eq!(requests(&m), 1, "no new request without a new picture");
+    raw.refuse.clear();
+    raw.later_frame(Frame::Other);
+    assert_eq!(raw.run(ended).expect("an end")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 3);
 }
 
 /// A click that shows nothing is waited for once, not after every turn that

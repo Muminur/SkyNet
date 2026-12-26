@@ -855,7 +855,8 @@ All offline; every URL is http://127.0.0.1.
   `copy`, the frame guard and a late pixel line). A pixel line planned on a
   frame over 1.5 s old is refused as `stale_target` only when the picture
   changed at its target; five such refusals in a row, the client's own
-  included, end the task. Both as in Python.
+  included, end the task. After each the next turn waits up to 10 s for a
+  newer picture (a capture that is starting needs about 5 s). As in Python.
 - A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
   bytes differ (a blinking caret), as in Python. Such a frame only ends the
   wait after a line (the caret in a field just clicked), and then a click,

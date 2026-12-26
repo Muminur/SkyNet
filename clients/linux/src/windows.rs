@@ -1,7 +1,7 @@
 //! Top-level windows as X11 lists them, and which of them a Private-mode
 //! frame may be built from. Pure: the X11 backend fills `X11Window` from
 //! `_NET_CLIENT_LIST_STACKING` (or the root's children without a window
-//! manager), `_NET_WM_PID`, the geometry and the map state.
+//! manager), the pid ([`trusted_pid`]), the geometry and the map state.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,7 @@ use skynet_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct X11Window {
-    /// The client window (holds `_NET_WM_PID`).
+    /// The client window.
     pub id: u32,
     /// Its top-level ancestor (the window manager's frame, or the window
     /// itself without one). Composite names a pixmap for this one.
@@ -22,6 +22,30 @@ pub struct X11Window {
     pub viewable: bool,
     /// `_NET_WM_STATE_HIDDEN` (minimized).
     pub hidden: bool,
+}
+
+/// What the X server says about the process that made a window (XRes
+/// `QueryClientIds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerPid {
+    /// This server cannot tell pids (no XRes 1.2).
+    CannotTell,
+    /// It can, but knows no process on this machine for this window.
+    None,
+    Pid(u32),
+}
+
+/// The process a window counts as. The window itself sets `_NET_WM_PID`
+/// (`claimed`), so it can name any process: another program, or one on another
+/// machine (`ssh -X`), could pass as the Private-mode target and be captured
+/// as it. Only a claim the X server confirms counts; any other window has no
+/// owner. Without a server that can tell, the claim is all there is.
+pub fn trusted_pid(claimed: Option<u32>, server: ServerPid) -> Option<u32> {
+    match server {
+        ServerPid::CannotTell => claimed,
+        ServerPid::None => None,
+        ServerPid::Pid(pid) => claimed.filter(|c| *c == pid),
+    }
 }
 
 /// A window with its owning app instance (pid plus /proc start time).
@@ -350,6 +374,24 @@ mod tests {
             viewable: true,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn a_window_cannot_name_another_process_as_its_own() {
+        let app = Some(10);
+        assert_eq!(trusted_pid(app, ServerPid::Pid(10)), app);
+        assert_eq!(trusted_pid(app, ServerPid::Pid(20)), None, "made by process 20");
+        assert_eq!(trusted_pid(app, ServerPid::None), None, "not from this machine");
+        assert_eq!(trusted_pid(None, ServerPid::Pid(10)), None, "no claim: not an app's window");
+        assert_eq!(trusted_pid(app, ServerPid::CannotTell), app, "as before");
+        assert_eq!(trusted_pid(None, ServerPid::CannotTell), None);
+        // So it is no source of the target's Private-mode frame.
+        let probe = Probe(HashMap::from([(10, 100), (20, 200)]));
+        let list = [
+            win(1, trusted_pid(app, ServerPid::Pid(10)), [0, 0, 50, 50]),
+            win(2, trusted_pid(app, ServerPid::Pid(20)), [0, 0, 50, 50]),
+        ];
+        assert_eq!(owned(&list, &probe).iter().map(|o| o.win.id).collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]

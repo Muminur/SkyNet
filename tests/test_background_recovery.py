@@ -230,10 +230,39 @@ def test_a_target_that_never_holds_still_ends_the_task(monkeypatch, line):
     assert len(seen) == MAX_STALE
 
 
+def test_a_capture_that_takes_seconds_to_start_does_not_end_the_task(monkeypatch):
+    """A client whose capture is starting refuses every line until its first
+    picture, about five seconds later: one refusal, one wait."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ["click 10 10"], ['done "ok"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            await send(ws, "input.text.append", text="send it")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "stale_target")
+            await asyncio.sleep(5.5)
+            assert len(seen) == 1 and not s.stopped
+            await ws.send(frame(18, "red"))
+            for line in ("click 10 10", 'done "ok"'):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == 3
+
+
 def test_only_a_known_refusal_is_said_to_have_posted_nothing():
     for error in ("stale_target", "no_target_app", "element_disabled", "no_shortcut_key: nothing was typed"):
         assert posted_nothing(error, "background"), error
     assert posted_nothing("stale_target", "drive")
+    # Cmd+A on macOS: the selection may have been set before it could not be confirmed.
+    assert not posted_nothing("selection_unverified", "background")
     for error in ("no acknowledgement", "uia: act: gone", "input: post: denied", "no_accessibility: x", "boom"):
         assert not posted_nothing(error, "background"), error
     assert not posted_nothing("no_target_app", "drive")
@@ -295,6 +324,7 @@ def test_recoverable_table_and_prompts():
         recoverable("background_focus: focusing would steal the foreground", "background")
         == (RECOVERY_HINTS["background_focus"])
     )
+    assert recoverable("selection_unverified", "background") == RECOVERY_HINTS["selection_unverified"]
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None
