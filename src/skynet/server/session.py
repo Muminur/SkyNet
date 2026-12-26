@@ -807,7 +807,8 @@ class Session:
                     raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                await self.start(d["text"], user=not replay)
+                if replay or required or not await self._typed_to_live(d["text"]):
+                    await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1095,6 +1096,28 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
+    async def _typed_to_live(self, text):
+        """Live is on and stopped: what the user types wakes it, and its model
+        does it instead of the planner (never both). A saved routine is no
+        matter of a model. False: it is a task like any other."""
+        live = self.live
+        if live is None or not live.wakes or not text.strip() or routines.match(self.routines, text):
+            return False
+        self.idle()
+        stops = live.stops
+        # The client waits for what becomes of its request: no task, and Live
+        # listens again. Before the words: Listening drops pending commands.
+        self.status = "Paused"
+        await self.emit("computer.label.updated", label="Paused")
+        await self.label("Listening")
+
+        async def tell():
+            if not await live.typed(text, stops):
+                await self.start(text, user=True)
+
+        await self._aside(tell)  # a stop must not wait for the provider
+        return True
+
     async def fresh(self):
         if self.fresh_after is not None:
             if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
@@ -1347,7 +1370,7 @@ class Session:
         await self._aside(start)
 
     async def _aside(self, work):
-        """Start or end Live in a task of its own: a server that does not
+        """Start or end Live, or tell it something, in a task of its own: a server that does not
         answer can take a minute to connect and seconds to say goodbye, and
         neither the read loop nor a stop may wait for that."""
 
@@ -1472,8 +1495,9 @@ class Session:
         if not self.turn_busy():
             await self.label("Listening")
 
-    async def live_stop(self, notify=True, *, disconnected=False):
-        """End Live, or its start while it still connects."""
+    async def live_stop(self, notify=True, *, disconnected=False, why=None):
+        """End Live, or its start while it still connects. `why`: it ended by
+        itself, and the client hears the reason."""
         agent, self.live = self.live, None
         starting, self.live_starting = self.live_starting, None
         self.live_early.clear()
@@ -1488,7 +1512,8 @@ class Session:
         finally:
             # A replacement may have started while the old backend was closing.
             if notify and self.live is None and self.live_starting is None:
-                detail = {"error": "live session closed"} if disconnected else {}
+                why = why or ("live session closed" if disconnected else None)
+                detail = {"error": why} if why else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
     async def ax_query(self):
