@@ -167,9 +167,10 @@ struct CompanionRecoveryTests {
         defer { s.close() }
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         func said() -> Bool {
-            defer { state.overlay.model.set(state: .idle) }
+            defer { state.overlay.model.labelText = "" }
             return state.overlay.model.labelText == ClientSession.sharingStoppedMessage
         }
+        #expect(said())
         state.draft = "press save"
         state.ask(state.draft)
         #expect(said() && state.draft == "press save" && state.pendingText.isEmpty)
@@ -177,16 +178,68 @@ struct CompanionRecoveryTests {
         #expect(said() && !state.listening)
         state.setLive(true)
         #expect(said() && !state.live)
-        state.listening = true  // it was stopped while the user talked
-        state.stopListening()
-        #expect(said() && !state.listening)
         for type in [EventType.inputTextAppend, EventType.inputAudioEnd, EventType.liveStart] {
             #expect(!sent.types.contains(type), "\(type)")
         }
-        #expect(sent.types.contains(EventType.inputNack))  // the brain drops what it heard
+        #expect(state.mode != .dryRun)
+        state.replayInDryRun("press save")  // refused, so the mode and the session stay
+        #expect(said() && state.mode != .dryRun && state.session === s)
         state.shareAgain()
         state.ask(state.draft)
         #expect(sent.types.contains(EventType.inputTextAppend) && state.draft.isEmpty)
+    }
+
+    /// Stopped while the user talks, or while Live is on: one path for both.
+    /// The microphone closes, the brain hears one stop, and no end of the
+    /// audio, so it drops what it heard.
+    @Test func theEndOfTheSharingEndsTalkingAndLive() throws {
+        for talking in [true, false] {
+            let (state, _, _) = app()
+            state.startMicrophone = {}
+            state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+            let s = session(state), sent = Sent()
+            defer { s.close() }
+            s.launchCapture = { _ in }
+            s.connection.sentTap = { sent.types.append($0.type) }
+            state.status = .connected
+            s.startCapture()
+            if talking { state.startListening() } else { state.setLive(true) }
+            #expect(state.listening == talking && state.live == !talking)
+            s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
+            #expect(!state.listening && !state.live)
+            state.stopListening()  // the talk keys are let go
+            #expect(sent.types.filter { $0 == EventType.inputNack }.count == 1)
+            #expect(!sent.types.contains(EventType.inputAudioEnd))
+        }
+    }
+
+    /// The brain answers the stop with "Paused", and Live says that it ended.
+    @Test func theHintStaysUntilTheScreenIsSharedAgain() throws {
+        let (state, _, _) = app()
+        let model = state.overlay.model
+        let s = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        defer { s.close() }
+        state.session = s
+        state.wire(s)
+        s.launchCapture = { _ in }
+        state.status = .connected
+        s.startCapture()
+        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
+        for label in ["Paused", "Idle"] {
+            s.handle(try Envelope(type: EventType.labelUpdated, ts: 0, data: JSONValue.from(LabelUpdated(label: label))))
+            #expect(model.state == .error && model.labelText == ClientSession.sharingStoppedMessage, "\(label)")
+        }
+        model.advance(pointer: .zero, now: BuddyModel.now + 5)  // an error goes after 4 s
+        #expect(model.labelText == ClientSession.sharingStoppedMessage)
+        // Something newer is still shown, and the hint comes back after it.
+        model.showError("Microphone unavailable")
+        #expect(model.labelText == "Microphone unavailable")
+        model.advance(pointer: .zero, now: BuddyModel.now + 5)
+        #expect(model.labelText == ClientSession.sharingStoppedMessage)
+        state.shareAgain()
+        #expect(model.state == .idle && model.labelText.isEmpty)
+        s.handle(try Envelope(type: EventType.labelUpdated, ts: 0, data: JSONValue.from(LabelUpdated(label: "Paused"))))
+        #expect(model.state == .paused)
     }
 
     /// Not a stop, but the popover and the menu bar must not say it is sent.

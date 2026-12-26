@@ -454,11 +454,13 @@ public final class ClientSession {
 
     /// The user stopped the sharing, while it ran or while it started. That
     /// may arrive after a restart replaced that capturer, or after the session
-    /// was closed: it counts for whatever captures now.
+    /// was closed: it counts for whatever captures now. It is a Stop as well:
+    /// the running line, the task and Live end, and held keys are let go.
     private func userEndedSharing(_ source: ScreenCapturer, permitted: Bool) {
         guard source !== userEnded else { return }
         userEnded = source
         if !closed {
+            userStop()  // nothing goes on without a picture
             endCapture(.sharingStopped, message: permitted ? Self.sharingStoppedMessage : "Check Screen Recording permission")
         }
         events.sharingStopped()
@@ -468,6 +470,7 @@ public final class ClientSession {
     /// also when it has not opened yet.
     public func stopSharing() {
         guard !closed, captureEnd != .sharingStopped else { return }
+        userStop()
         endCapture(.sharingStopped, message: Self.sharingStoppedMessage)
     }
 
@@ -1209,10 +1212,15 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
-        // Nobody sees the screen: the brain would act on an old picture. Keys,
-        // typing and `open` need no frame, so they are refused here.
-        if captureEnd == .sharingStopped, backend.mode == .background || backend.mode == .drive, Self.acts(command) {
-            finish(cmd, ExecOutcome(ok: false, error: "no_frame_mapping: screen sharing is off", via: "none"))
+        // No picture since the capture started or ended: the brain would act
+        // on an old one. Keys, typing and `open` need no frame, so they are
+        // refused here. While a capture runs, the brain waits for its first
+        // frame and plans again. With no capture at all (`--no-capture`) the
+        // lines run.
+        if backend.mode == .background || backend.mode == .drive, Self.acts(command),
+           captureEnd == .sharingStopped || (captureRun > 0 && latest == nil) {
+            let why = capturing ? "stale_target" : "no_frame_mapping: screen sharing is off"
+            finish(cmd, ExecOutcome(ok: false, error: why, via: "none"))
             return
         }
         if command.element != nil {

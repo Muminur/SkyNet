@@ -140,7 +140,93 @@ import Testing
         let (dry, dryDone) = session()  // a dry run acts on nothing
         defer { dry.close() }
         dry.captureEnded(try #require(dry.capturer), .sharingStopped, permitted: true)
+        dry.resumeInput()  // the end of the sharing was a Stop too
         #expect(await run(dry, dryDone, "press return", frame: nil)?.ok == true)
+    }
+
+    /// "Share again" is no picture yet, and it may fail: until a frame comes,
+    /// the brain still has the one from before the stop.
+    @Test func noLineActsBetweenShareAgainAndTheFirstFrame() async throws {
+        var config = SessionConfig()
+        config.mode = .background
+        config.inputTap = false
+        let s = ClientSession(config: config), seen = Seen()
+        defer { s.close() }
+        s.launchCapture = { _ in }
+        s.events.commandDone = { seen.done.append($1) }
+        s.executor.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
+        s.executor.runningPID = { _ in nil }
+        s.executor.performOpen = { _, _ in nil }
+        let open = #"open "FixtureApp""#
+        // No capture was ever started (`skynet-client --no-capture`): lines run.
+        #expect(await run(s, seen, open, frame: nil, mode: .background)?.ok == true)
+
+        s.startCapture()
+        s.latest = Self.mapping
+        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
+        s.shareAgain()
+        s.resumeInput()  // as the next request does
+        #expect(s.capturing)
+        let lines = [open, "type \"x\"", "press return", "hold shift", "press #1", "click 5 5"]
+        for line in lines {
+            #expect(await run(s, seen, line, frame: nil, mode: .background)?.error == "stale_target", "\(line)")
+        }
+        // The shared app is minimised.
+        s.captureStartFailed(try #require(s.capturer), error: NSError(domain: "SkyNet", code: 2), permitted: true)
+        #expect(!s.capturing && s.captureEnd == nil)
+        for line in lines {
+            let out = await run(s, seen, line, frame: nil, mode: .background)
+            #expect(out?.error == "no_frame_mapping: screen sharing is off", "\(line)")
+        }
+        // An ordinary failure of a running capture is the same.
+        s.shareAgain()
+        s.latest = Self.mapping  // its first frame
+        #expect(await run(s, seen, open, frame: nil, mode: .background)?.ok == true)
+        s.captureEnded(try #require(s.capturer), .failed(domain: "x", code: 1), permitted: true)
+        #expect(await run(s, seen, open, frame: nil, mode: .background)?.error == "no_frame_mapping: screen sharing is off")
+        #expect(s.executor.postedCount == 0)
+    }
+
+    /// Crosses from the executor queue to the test; the semaphore orders the accesses.
+    final class Opened: @unchecked Sendable {
+        var count = 0
+        var sawTheStop = false
+    }
+
+    /// The line that runs is cut short and the one behind it never runs, as
+    /// with Stop. `open` runs a stub, so nothing is opened or posted.
+    @Test func theEndOfTheSharingStopsWhatRuns() throws {
+        var config = SessionConfig()
+        config.mode = .background
+        config.inputTap = false
+        let s = ClientSession(config: config)
+        defer { s.close() }
+        s.launchCapture = { _ in }
+        var nacks: [InputNack] = []
+        s.connection.sentTap = { if $0.type == EventType.inputNack, let n = try? $0.payload(InputNack.self) { nacks.append(n) } }
+        s.startCapture()
+        s.latest = Self.mapping
+        #expect(s.simulation.execute(.hold(key: "shift"), mapping: nil).ok)
+
+        let ex = s.executor, opened = Opened(), started = DispatchSemaphore(value: 0)
+        ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
+        ex.runningPID = { _ in nil }
+        ex.performOpen = { [unowned ex] _, _ in
+            opened.count += 1
+            started.signal()
+            let end = Date().addingTimeInterval(30)
+            while !ex.cancelled() && Date() < end { usleep(1_000) }
+            opened.sawTheStop = ex.cancelled()
+            return nil
+        }
+        s.queue = ["c1", "c2"].map { WireCommand(cmdID: $0, line: #"open "FixtureApp""#, frameSeq: nil, mode: "background") }
+        s.pump()
+        #expect(started.wait(timeout: .now() + 30) == .success)
+        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)  // returns once the line has ended
+        #expect(opened.sawTheStop && opened.count == 1)
+        #expect(s.queue.isEmpty && s.inFlight == nil && s.stopped)
+        #expect(s.simulation.held.isEmpty)
+        #expect(nacks.count == 1 && nacks.first?.scope == .escape && nacks.first?.cmd_ids == ["c1", "c2"])
     }
 
     /// A display change can be handled before the stop that came first.

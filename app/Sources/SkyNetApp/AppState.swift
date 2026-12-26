@@ -659,7 +659,10 @@ final class AppState: ObservableObject {
     /// session: no reconnect may share again. Only the user does, with "Share
     /// again", by accepting what is shared, or by starting a dry run. In
     /// memory only: opening SkyNet anew shares again.
-    @Published private(set) var sharingStopped = false
+    @Published private(set) var sharingStopped = false {
+        // The companion keeps saying so: the brain's "Paused" comes right after.
+        didSet { overlay.model.standing = sharingStopped ? ClientSession.sharingStoppedMessage : nil }
+    }
 
     /// The open session captures nothing now, for whatever reason.
     @Published private(set) var captureDown = false
@@ -855,13 +858,11 @@ final class AppState: ObservableObject {
                 self.reconnectAttempt = 0
                 self.notify(.reconnected, state: .done)
             }
-            // A reconnect keeps Live on, unless the voice now stays on this
-            // Mac or the sharing was stopped.
-            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal && !self.sharingStopped {
+            // A reconnect keeps Live on, unless the voice now stays on this Mac.
+            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
-                if self.sharingStopped { self.sayShareFirst() }
             }
         }
         s.events.disconnected = { [weak self, weak s] why in
@@ -882,6 +883,15 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.sharingStopped = true
             if let now = self.session, now !== s { now.stopSharing() }
+            // The session told the brain to stop, which ends Live and drops
+            // what the user was saying. The microphone closes at once.
+            self.endLive(notify: false)
+            if self.listening {
+                self.listening = false
+                self.mic.stop()
+                self.sendHeard()  // dropped
+            }
+            self.insertFinished(ok: false, dryRun: false)
         }
         s.events.capturing = { [weak self, weak s] on in
             guard let self, let s, self.session === s else { return }
@@ -935,6 +945,17 @@ final class AppState: ObservableObject {
             if status != .connecting { connect() }
         }
         draft = ""
+    }
+
+    /// History's "Replay in Dry-run". The mode, and with it the session,
+    /// changes only when the request is taken.
+    func replayInDryRun(_ title: String) {
+        if sharingStopped {
+            sayShareFirst()
+            return
+        }
+        mode = .dryRun
+        ask(title, replay: true)  // never remembered: the title may be model text
     }
 
     // MARK: - First-run dry run
@@ -1075,13 +1096,6 @@ final class AppState: ObservableObject {
     func stopListening() {
         guard listening, !live else { return }
         mic.stop()
-        if sharingStopped {  // stopped while the user talked
-            listening = false
-            sendHeard()  // dropped
-            session?.userStop()  // the brain drops what it heard so far
-            sayShareFirst()
-            return
-        }
         sendHeard()  // up to the last word, and only then the end
         listening = false
         session?.endAudio()
@@ -1192,6 +1206,10 @@ final class AppState: ObservableObject {
         NSApp.deactivate()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.session === session else { return }
+            if self.sharingStopped {  // meanwhile
+                self.answerNote = ClientSession.sharingStoppedMessage
+                return
+            }
             self.insertPending = session.insertAnswer(answer)
             self.answerNote = self.insertPending ? "Inserting" : "Nothing to insert"
         }
