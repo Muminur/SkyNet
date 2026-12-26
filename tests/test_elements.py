@@ -387,6 +387,8 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await until(ws, "task.updated", state="done")
             # The replanned turn saw the stale_target feedback.
             assert "stale_target" in planner.calls[1]["messages"][1].content
+            assert "The screen changed at the target of that line" in planner.calls[1]["messages"][1].content
+            assert "The user interrupted" not in planner.calls[1]["messages"][1].content
 
     asyncio.run(run())
 

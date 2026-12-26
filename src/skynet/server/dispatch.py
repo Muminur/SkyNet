@@ -10,7 +10,7 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import COMMAND_REJECTED, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
@@ -154,15 +154,16 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        with s.time_paused():  # the user's time to answer is not the task's
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
         await s.label("Working")
         return approved is True
 
@@ -233,6 +234,8 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        # Letting go of a held mouse button (Brain._releasing).
+        self.releasing = lambda: False
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -251,7 +254,8 @@ class WireSink(Executor):
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
-        s.validate_mode(s.mode)
+        if not self.releasing():  # letting go needs no consent, also when it was just taken back
+            s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
@@ -338,6 +342,7 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -375,6 +380,7 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.releasing = lambda: self._releasing
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -485,8 +491,9 @@ class SessionBrain(Brain):
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
-            self.interrupt("command rejected")
+            self.interrupt(COMMAND_REJECTED)
             if error == "stale_target":
+                self.feedback.append(STALE_HINT)
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:

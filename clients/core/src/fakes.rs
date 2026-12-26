@@ -334,6 +334,8 @@ pub struct LauncherState {
     pub launched: Vec<(OpenTarget, bool)>,
     /// Bring answers this (in front); default true in the foreground.
     pub stays_behind: bool,
+    /// Bring leaves a minimized window minimized (its app hangs).
+    pub stays_minimized: bool,
     pub fail: Option<String>,
 }
 
@@ -388,6 +390,10 @@ impl Launcher for FakeLauncher {
             return Err(e);
         }
         s.brought.push((window.clone(), foreground));
+        let stays = s.stays_minimized;
+        for w in s.windows.iter_mut().filter(|w| w.hwnd == window.hwnd) {
+            w.minimized &= stays;
+        }
         Ok(foreground && !s.stays_behind)
     }
     fn launch(&mut self, target: &OpenTarget, foreground: bool) -> Result<Option<u32>, String> {

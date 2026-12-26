@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import deque
 
 from ..types import Frame
+
+
+# How long a client that says what changed in its frames is waited for: its
+# word (media.frame.meta) comes right behind the pixels.
+META_WAIT_S = 0.25
 
 
 class FrameRing:
@@ -19,18 +25,53 @@ class FrameRing:
         # Counts frames marked changed. Unlike last_changed_t it never ties
         # with a clock reading taken just before (coarse clocks on Windows).
         self.changes = 0
+        # The newest frame, its bytes different, while the client has not said
+        # yet whether it only is a heartbeat (`told`), and when it came.
+        self._pending: tuple[Frame, float] | None = None
+        self._tells = False  # this client sends the metadata of its frames
+        # The frames whose bytes differ from the one before, counted or not.
+        self._differ: deque[int] = deque(maxlen=size)
 
     def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
         with self._lock:
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
+            self._settle_pending()
             self._frames.append(frame)
             if frame.changed:
-                self.last_changed_t = frame.t
-                self.changes += 1
+                self._differ.append(frame.seq)
+                if self._tells:
+                    frame.changed = False
+                    self._pending = (frame, time.monotonic())
+                else:
+                    self._count(frame)
             waiters = self._take_waiters()
         self._wake(waiters)
         return frame
+
+    def told(self, frame: Frame) -> None:
+        """The client's metadata of `frame` is in: `changed_rect: []` is a
+        heartbeat, no screen change, though its JPEG bytes may differ (a caret
+        under the client's threshold). Without a rect the bytes decide."""
+        with self._lock:
+            self._tells = True
+            if self._pending is not None and self._pending[0] is frame:
+                if frame.meta.get("changed_rect") == []:
+                    self._pending = None
+                else:
+                    self._settle_pending()
+
+    def _count(self, frame: Frame) -> None:
+        frame.changed = True
+        self.last_changed_t = frame.t
+        self.changes += 1
+
+    def _settle_pending(self, after: float = 0.0) -> None:
+        """Under the lock: the frame still waiting for its metadata after this
+        many seconds counts as changed, as its bytes say."""
+        if self._pending is not None and time.monotonic() - self._pending[1] >= after:
+            frame, self._pending = self._pending[0], None
+            self._count(frame)
 
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
@@ -80,6 +121,7 @@ class FrameRing:
         deadline = loop.time() + timeout
         while True:
             with self._lock:
+                self._settle_pending(META_WAIT_S)
                 for f in self._frames:
                     if predicate(f):
                         return f
@@ -90,11 +132,13 @@ class FrameRing:
                     # Register under the scan lock so a frame cannot arrive in the gap.
                     ready = asyncio.Event()
                     self._waiters.add((loop, ready))
+                    # Look again once a frame's metadata is overdue.
+                    wake = deadline if self._pending is None else min(deadline, loop.time() + META_WAIT_S)
             if poll is not None:
                 await asyncio.sleep(min(poll, remaining))
                 continue
             try:
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(wake):
                     await ready.wait()
             except TimeoutError:
                 # A push may have won the lock just before the timeout callback.
@@ -117,6 +161,25 @@ class FrameRing:
         before the acknowledgement does, and one captured before the input
         never counts, however late it arrives."""
         return await self.wait_for(lambda f: f.changed and shows_after(f, t, client_t), timeout)
+
+    async def wait_reaction_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+        """`wait_change_after` for the wait after an action: a frame with other
+        bytes ends it too when the client calls it a heartbeat (the caret in a
+        field just clicked), though it is no screen change (`changes`)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            found = await self.wait_for(
+                lambda f: (f.changed or f.seq in self._differ) and shows_after(f, t, client_t),
+                max(0.0, deadline - loop.time()),
+            )
+            if found is None:
+                return None
+            # Whether it counts, and when it was captured, is in its metadata,
+            # right behind the pixels: one from before the action ends nothing.
+            await self.wait_for(lambda _: self._pending is None, META_WAIT_S)
+            if shows_after(found, t, client_t):
+                return found
 
 
 def shows_after(f: Frame, t: float, client_t: float | None) -> bool:

@@ -201,7 +201,8 @@ struct PillContent: View {
     }
 }
 
-/// Owns the overlay windows and steps the model at 60 Hz.
+/// Owns the overlay windows and steps the model at 60 Hz. The windows redraw
+/// only when a step changes the picture (`BuddyModel.changesPicture`).
 public final class OverlayController {
     public let model: BuddyModel
     /// The drawing layer: shapes, ink and the answer card (DrawOverlay.swift).

@@ -6,7 +6,12 @@ normalized 0-999 grid coordinates into screenshot pixel space, and streams
 SkyNet line commands as each action arrives.
 
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
-become `say "..."` lines and are never silently dropped.
+become `say "..."` lines and are never silently dropped. The actions after one
+of them in the same reply do not run (but for letting go of a key that reply
+holds): they were meant for the screen it would have made, and their keys would
+go to whatever has focus instead. A refused action and `yield_to_user` wait for
+the user; after an unsupported one the model gets another turn, at most
+`UNSUPPORTED_TURNS` in a row. The model is told what did not run.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
-from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .gemini import _drop_thinking_for_retry, default_thinking
@@ -26,6 +31,11 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ENVIRONMENT = "ENVIRONMENT_DESKTOP"
 GRID_SIZE = 1000
 DEFAULT_SCROLL_MAGNITUDE = 300
+# Actions with no line of their own that only look: the actions after them do
+# not depend on them (the next turn brings a new screenshot anyway).
+LOOKS_ONLY = frozenset({"take_screenshot", "list_apps"})
+# Replies in a row with nothing SkyNet can run that still get another turn.
+UNSUPPORTED_TURNS = 2
 
 # Extra key aliases emitted by Gemini Computer Use (X11 / Playwright / W3C names)
 # mapped into canonical `skynet.act.keys` names.
@@ -142,6 +152,9 @@ def _unsupported_say(name: str, args: Mapping[str, Any], detail: str = "") -> st
     bits: list[str] = [f"Unsupported Gemini action {name}"]
     if detail:
         bits.append(detail)
+    if name not in LOOKS_ONLY:
+        # The planner reads its own lines back as "Confirmed commands".
+        bits.append("it did not run, nor did any action after it in that reply")
     intent = args.get("intent")
     if isinstance(intent, str) and intent.strip():
         bits.append(f"intent: {intent.strip()}")
@@ -155,8 +168,10 @@ def action_to_lines(
     width: int,
     height: int,
     require_confirmation_blocks: bool = True,
+    can_open: bool = False,
 ) -> list[str]:
     """Convert one Gemini Computer Use function call into SkyNet command lines.
+    `can_open`: the client runs `open "Name"` (the CLI does not).
 
     Every returned line conforms to the command grammar and parses
     cleanly with `skynet.commands.parse_line(..., width=width, height=height)`.
@@ -332,6 +347,16 @@ def action_to_lines(
         lines.append(f"hold mouse {button}" if action == "mouse_down" else "release mouse")
         return lines
 
+    if action == "open_app" and can_open and isinstance(data.get("app_name"), str):
+        line = f"open {quote_arg(data['app_name'].strip())}"
+        if isinstance(parse_line(line), Command):
+            return [line]
+
+    if action == "yield_to_user":
+        intent = data.get("intent")
+        why = f": {intent.strip()}" if isinstance(intent, str) and intent.strip() else ""
+        return [format_say(f"Over to you (yield_to_user){why}")]
+
     # Known Gemini actions without a direct command grammar equivalent, plus any unknown action:
     # always produce a `say` line so nothing is silently dropped.
     detail_parts: list[str] = []
@@ -344,6 +369,13 @@ def action_to_lines(
     elif action == "open_app" and isinstance(data.get("app_name"), str):
         detail_parts.append(f"app={data['app_name']}")
     return [_unsupported_say(action or "unknown", data, ", ".join(detail_parts))]
+
+
+def refused(args: Any, require_confirmation_blocks: bool = True) -> bool:
+    """Whether Gemini's own safety decision keeps this action from running."""
+    safety = args.get("safety_decision") if isinstance(args, Mapping) else None
+    decision = str(safety.get("decision", "")).strip().lower() if isinstance(safety, Mapping) else ""
+    return decision == "blocked" or (decision == "require_confirmation" and require_confirmation_blocks)
 
 
 def build_payload(
@@ -444,6 +476,7 @@ class GeminiComputerUseProvider:
             self.thinking_level = thinking_level
         self.require_confirmation_blocks = require_confirmation_blocks
         self.timing = StreamTiming()
+        self._unsupported_replies = 0  # in a row, with no action that ran
 
     async def stream(
         self,
@@ -456,6 +489,8 @@ class GeminiComputerUseProvider:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
 
+        # The planner's prompt offers `open "Name"` only where the client runs it.
+        can_open = any(m.role == "system" and 'open "Name"' in m.content for m in messages)
         width = images[-1].width if images else self.default_width
         height = images[-1].height if images else self.default_height
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
@@ -476,6 +511,12 @@ class GeminiComputerUseProvider:
         while True:
             text_buffer: list[str] = []
             yielded = False
+            blocked = False  # an action of this reply was held back: none after it runs
+            another_turn = False  # an action SkyNet cannot run: the model has to find another way
+            to_user = ""  # the line that hands over to the user, kept for the end of the reply
+            dropped = False  # an action after that one did not run
+            acted = False  # this reply has a line that acts
+            holding: set[str] = set()  # keys this reply holds down
 
             # This attempt's buffer, bound here: each retry gets a new one.
             def flush_text_buffer(buf: list[str] = text_buffer) -> str | None:
@@ -514,14 +555,39 @@ class GeminiComputerUseProvider:
                                     self.timing.mark_token()
                                     yielded = True
                                     yield pending
+                                name = str(fc.get("name", ""))
                                 lines = action_to_lines(
-                                    str(fc.get("name", "")),
+                                    name,
                                     fc.get("args"),
                                     width=width,
                                     height=height,
                                     require_confirmation_blocks=self.require_confirmation_blocks,
+                                    can_open=can_open,
                                 )
+                                if blocked:
+                                    # A held key must not stay down into the next turn. A
+                                    # held button may: letting go here would drop its drag.
+                                    kept = [ln for ln in lines if ln.removeprefix("release ") in holding]
+                                    dropped |= kept != lines and name.strip().lower() not in LOOKS_ONLY
+                                    lines = kept
+                                elif (
+                                    refused(fc.get("args"), self.require_confirmation_blocks)
+                                    or name.strip().lower() == "yield_to_user"
+                                ):
+                                    # Up to the user: a turn that only says so hands over to them.
+                                    blocked, another_turn = True, False
+                                    to_user, lines = lines[0], []
+                                elif any(ln.startswith("say ") for ln in lines):  # unsupported or unreadable
+                                    another_turn = True
+                                    blocked = name.strip().lower() not in LOOKS_ONLY
+                                for ln in lines:
+                                    verb, _, key = ln.partition(" ")
+                                    if verb == "hold" and not key.startswith("mouse"):
+                                        holding.add(key)
+                                    elif verb == "release":
+                                        holding.discard(key)
                                 for line in lines:
+                                    acted |= not line.startswith(("say ", "wait "))
                                     self.timing.mark_token()
                                     yielded = True
                                     yield line + "\n"
@@ -547,6 +613,17 @@ class GeminiComputerUseProvider:
                 self.timing.mark_token()
                 yielded = True
                 yield pending
+            if to_user:
+                if dropped:  # the model reads this back on its next turn
+                    to_user = to_user[:-1] + '; the actions after it in that reply did not run"'
+                self.timing.mark_token()
+                yielded = True
+                yield to_user + "\n"
+            self._unsupported_replies = self._unsupported_replies + 1 if another_turn and not acted else 0
+            if another_turn and self._unsupported_replies <= UNSUPPORTED_TURNS:
+                # A turn that only says something ends the run as a question to
+                # the user; one that also waits goes on to the next turn.
+                yield "wait 0\n"
             if retried and yielded:
                 self.thinking_level = None
             self.timing.mark_done()

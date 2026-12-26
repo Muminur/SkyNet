@@ -59,8 +59,11 @@ struct Raw {
     seq: u32,
     /// Every brain event so far, in order.
     seen: Vec<Value>,
-    /// Send a different frame while a `wait` line runs.
-    change_on_wait: bool,
+    /// Send a different frame while a line that starts so runs.
+    change_on: Option<&'static str>,
+    /// Send this picture while a `wait` line runs, which then lasts long
+    /// enough for the frame the turn was planned on to be an old one.
+    picture_on_wait: Option<Vec<u8>>,
 }
 
 impl Raw {
@@ -75,7 +78,8 @@ impl Raw {
             ws,
             seq: 0,
             seen: vec![],
-            change_on_wait: false,
+            change_on: None,
+            picture_on_wait: None,
         }
     }
 
@@ -119,10 +123,17 @@ impl Raw {
             self.seen.push(msg.clone());
             match msg["type"].as_str().unwrap() {
                 "computer.commands" => {
-                    if self.change_on_wait && msg["data"]["cmds"][0]["line"].as_str().is_some_and(|l| l.starts_with("wait")) {
-                        // The screen changes on its own while the client waits.
+                    let line = msg["data"]["cmds"][0]["line"].as_str().unwrap_or_default().to_string();
+                    if self.change_on.is_some_and(|start| line.starts_with(start)) {
+                        // The screen changes on its own while the client runs the line.
                         self.changed_frame();
                         std::thread::sleep(Duration::from_millis(700));
+                    }
+                    if line.starts_with("wait")
+                        && let Some(jpeg) = self.picture_on_wait.clone()
+                    {
+                        std::thread::sleep(Duration::from_millis(1700));
+                        self.picture(&jpeg, json!([100, 100, 8, 8]));
                     }
                     let results: Vec<Value> = msg["data"]["cmds"]
                         .as_array()
@@ -158,6 +169,20 @@ impl Raw {
             "media.frame.meta",
             json!({"seq": self.seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0,
                    "changed_rect": [100, 100, 800, 500]}),
+        );
+    }
+
+    /// A frame of `jpeg`, 1280 x 800, with what the client says changed.
+    fn picture(&mut self, jpeg: &[u8], changed_rect: Value) {
+        self.seq += 1;
+        let mut bin = vec![1u8];
+        bin.extend((self.seq as f64 * 0.1).to_be_bytes());
+        bin.extend(self.seq.to_be_bytes());
+        bin.extend(jpeg);
+        self.ws.send(Message::binary(bin)).unwrap();
+        self.send(
+            "media.frame.meta",
+            json!({"seq": self.seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0, "changed_rect": changed_rect}),
         );
     }
 
@@ -344,7 +369,7 @@ done \"x\"
         home(),
     );
     let mut raw = Raw::connect(&b);
-    raw.change_on_wait = true;
+    raw.change_on = Some("wait");
     shop_session(&mut raw, "background", json!({}));
     raw.frame(Some(&table()));
     raw.send("input.text.append", json!({"text": "check the cart"}));
@@ -357,4 +382,65 @@ done \"x\"
     assert_eq!(reqs.len(), 2, "planned again");
     let ctx = reqs[1].json()["messages"][1]["content"][1]["text"].as_str().unwrap().to_string();
     assert!(ctx.contains("The screen changed unexpectedly; re-plan from the new screenshot."), "{ctx}");
+    assert!(!ctx.contains("The user interrupted"), "nobody did: {ctx}");
+}
+
+#[test]
+fn saying_before_a_replan_does_not_end_the_task() {
+    let m = serve(vec![chat("say \"I will click Go\"\nclick 230 20\n"), chat("done \"y\"\n")]);
+    let b = brain(
+        &["--provider", "ollama:test", "--decider", "fake"],
+        &[
+            ("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base)),
+            ("SKYNET_FAKE_ANSWERS", r#"{"needs_replan": 0.9, "step_done": 0.9}"#.into()),
+        ],
+        home(),
+    );
+    let mut raw = Raw::connect(&b);
+    raw.change_on = Some("say");
+    shop_session(&mut raw, "background", json!({}));
+    raw.frame(Some(&table()));
+    raw.send("input.text.append", json!({"text": "check the cart"}));
+    raw.run(ended).expect("ended");
+    assert_eq!(m.requests.lock().unwrap().len(), 2, "the click never ran, so the model is asked again: {:?}", raw.lines());
+}
+
+/// A 1280 x 800 picture with an 8 x 8 mark at `at`.
+fn screen(at: (usize, usize), luma: u8) -> Vec<u8> {
+    let mut data = vec![200u8; 1280 * 800 * 3];
+    for y in at.1..at.1 + 8 {
+        data[(y * 1280 + at.0) * 3..(y * 1280 + at.0 + 8) * 3].fill(luma);
+    }
+    skynet_brain::image::encode(&skynet_brain::image::Rgb { width: 1280, height: 800, data }, 80)
+}
+
+#[test]
+fn a_late_click_is_refused_only_when_the_screen_changed_at_its_target() {
+    for (mark, clicked) in [((100, 100), true), ((640, 400), false)] {
+        let m = serve(vec![chat("wait 1000\nclick 642 402\n"), chat("done \"y\"\n")]);
+        let b = brain(
+            &["--provider", "ollama:test", "--decider", "fake"],
+            &[
+                ("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base)),
+                ("SKYNET_FAKE_ANSWERS", r#"{"needs_replan": 0.1, "step_done": 0.6}"#.into()),
+            ],
+            home(),
+        );
+        let mut raw = Raw::connect(&b);
+        shop_session(&mut raw, "background", json!({}));
+        raw.picture(&screen(mark, 200), json!([0, 0, 1280, 800]));
+        raw.picture_on_wait = Some(screen(mark, 0));
+        raw.send("input.text.append", json!({"text": "check the cart"}));
+        // The brain waits for a newer frame before it plans again.
+        raw.run(|m| m["type"] == "computer.safety.started" && m["data"]["target"]["x"] == 642).expect("the click was planned");
+        if !clicked {
+            raw.picture(&screen(mark, 0), json!([]));
+        }
+        raw.run(ended).expect("ended");
+        assert_eq!(raw.lines().iter().any(|l| l.starts_with("click")), clicked, "{mark:?}: {:?}", raw.lines());
+        let reqs = m.requests.lock().unwrap().clone();
+        let ctx = reqs[1].json()["messages"][1]["content"][1]["text"].as_str().unwrap().to_string();
+        assert_eq!(ctx.contains("The screen changed at the target of that line"), !clicked, "{ctx}");
+        assert!(!ctx.contains("The user interrupted"), "{ctx}");
+    }
 }

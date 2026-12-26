@@ -7,6 +7,7 @@ import SwiftUI
 /// State of the companion and everything around it (label pill, bubble,
 /// confirmation pill, ink). Positions are Quartz global points. Advanced at
 /// 60 Hz by `OverlayController`; views read `pose` and the published fields.
+/// Observers hear about a step only when it changes the picture.
 public final class BuddyModel: ObservableObject {
     public struct Pose: Equatable {
         public var tip: CGPoint = .zero
@@ -92,7 +93,11 @@ public final class BuddyModel: ObservableObject {
 
     @Published public var state: BuddyState = .idle
     @Published public var labelText: String = ""
-    @Published public private(set) var pose = Pose()
+    /// Where the companion is now. Not `@Published`: it moves on (its clock at
+    /// least) with every step, and `advance` tells the views when to redraw.
+    public private(set) var pose = Pose()
+    /// The pose the views were last told to draw.
+    private var shown = Pose()
     @Published public var bubble: Bubble?
     @Published public var confirm: Confirm?
     @Published public var micLevel: Double = 0
@@ -351,7 +356,32 @@ public final class BuddyModel: ObservableObject {
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
+        if changesPicture(from: shown, to: p) {
+            shown = p
+            objectWillChange.send()
+        }
         pose = p
+    }
+
+    /// Whether the overlay drawn at `b` looks different from the one drawn at
+    /// `a`. Ink, ripples and the trail show even while the companion is
+    /// hidden. Steps too small to see wait until they add up, which also
+    /// makes idle breathing redraw about ten times a second, not sixty.
+    func changesPicture(from a: Pose, to b: Pose) -> Bool {
+        if a.trail != b.trail || ripple != nil { return true }
+        if ink.contains(where: { $0.opacity(at: a.time) != $0.opacity(at: b.time) }) { return true }
+        guard visible else { return false }
+        if abs(a.tip.x - b.tip.x) > 0.1 || abs(a.tip.y - b.tip.y) > 0.1 || abs(a.breath - b.breath) > 0.05 { return true }
+        if a.tilt != b.tilt || a.scale != b.scale || a.shake != b.shake { return true }
+        // Moving on their own: the done burst, the thinking shimmer, the
+        // pulsing dot of the listening pill, the confirmation countdown.
+        if burstStart != nil || state == .thinking || (state == .listening && !labelText.isEmpty) { return true }
+        if let c = confirm, c.hoverStart == nil { return true }
+        guard let bub = bubble else { return false }
+        if bub.style == .transcript {  // its caret blinks every half second
+            return Int(a.time * 2) != Int(b.time * 2)
+        }
+        return bub.visible(at: a.time) != bub.visible(at: b.time) || bub.opacity(at: a.time) != bub.opacity(at: b.time)
     }
 }
 

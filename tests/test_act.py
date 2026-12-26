@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 
@@ -325,3 +326,49 @@ def test_input_monitor_logic():
     assert not ks.stopped
     mon.handle("key_down", ESC_KEYCODE, tagged=False, now=3.2)
     assert ks.stopped and killed == [1]
+
+
+@pytest.mark.parametrize("by", ["kill switch", "user input"])
+def test_a_local_wait_ends_and_lets_go_when_the_user_stops_or_takes_over(by):
+    ks = KillSwitch()
+    monitor = UserInputMonitor(ks)
+    backend = DryRunBackend()
+    executor = Executor(backend, SessionClock(), ks, live=True)
+    executor.user_event_count = lambda: monitor.user_events
+
+    def user():
+        if by == "kill switch":
+            ks.trigger("Esc pressed twice")
+        else:
+            monitor.handle("mouse_down", None, tagged=False)
+
+    async def go():
+        await executor.execute(parse_line("hold shift"), None)
+        asyncio.get_running_loop().call_later(0.02, user)
+        async with asyncio.timeout(5):
+            return await executor.execute(parse_line("wait 10000"), None)
+
+    result = asyncio.run(go())
+    assert by in result.error and not result.injected
+    assert [(e.kind, e.key) for e in backend.posted] == [("key_down", "shift"), ("key_up", "shift")]
+    assert not executor.held.keys
+
+
+def test_a_local_wait_lasts_as_long_as_it_says(monkeypatch):
+    slept, sleep = [], asyncio.sleep
+
+    async def slice_(s):
+        slept.append(s)
+        await sleep(s)
+
+    monkeypatch.setattr("skynet.act.executor.asyncio.sleep", slice_)
+
+    async def go():
+        t0 = time.perf_counter()
+        result = await Executor(DryRunBackend(), SessionClock()).execute(parse_line("wait 300"), None)
+        return result, time.perf_counter() - t0
+
+    result, took = asyncio.run(go())
+    assert result.error is None and max(slept) <= 0.05
+    # Late timers (15.6 ms ticks on Windows) must not add up over the slices.
+    assert 0.27 <= took < 2 and sum(slept) <= 0.35

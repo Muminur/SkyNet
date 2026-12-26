@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SkyNetCore
 
@@ -99,5 +100,43 @@ import Testing
         #expect(Keys.parseCombo("cmd+plus") == ["cmd", "+"])
         #expect(Keys.flags(for: ["cmd", "shift"]) == 0x0012_0000)
         #expect(Keys.codes["return"] == 36)
+        #expect(cmd("hold rightctrl") == .hold(key: "rightcontrol"))
+        #expect(cmd("press rightalt+a") == .press(keys: ["rightoption", "a"]))
+        #expect(cmd("press rightwin+c") == .press(keys: ["rightcmd", "c"]))
+    }
+
+    /// The entries of one `NAME: dict[...] = { ... }` table in src/skynet/act/keys.py.
+    static func pythonTable(_ name: String) throws -> [String] {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("src/skynet/act/keys.py"), encoding: .utf8)
+        let lines = source.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        let start = try #require(lines.firstIndex { $0.hasPrefix(name + ": dict[") })
+        return lines[(start + 1)...].prefix { $0 != "}" }.filter { !$0.hasPrefix("#") }
+            .map { $0.hasSuffix(",") ? String($0.dropLast()) : $0 }
+    }
+
+    static func jsonTable<V>(_ name: String, of: V.Type) throws -> [String: V] {
+        let entries = try pythonTable(name)
+        let json = "{" + entries.joined(separator: ",") + "}"
+        return try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: V])
+    }
+
+    /// Every key name the brain accepts is accepted here and means the same key.
+    @Test func keyNamesMatchPython() throws {
+        let codes = try Self.jsonTable("KEY_CODES", of: Int.self)
+        #expect(codes.count > 80)
+        #expect(codes == Keys.codes.mapValues { Int($0) })
+        let aliases = try Self.jsonTable("ALIASES", of: String.self)
+        #expect(aliases.count > 40)
+        #expect(aliases == Keys.aliases)
+        for (alias, key) in aliases { #expect(Keys.normalize(alias) == key, "\(alias)") }
+        var flags: [String: UInt64] = [:]
+        for line in try Self.pythonTable("MODIFIER_FLAGS") {
+            let parts = line.components(separatedBy: ": 0x")
+            try #require(parts.count == 2)
+            flags[parts[0].replacingOccurrences(of: "\"", with: "")] = UInt64(parts[1], radix: 16)
+        }
+        #expect(flags == Keys.modifierFlags)
     }
 }

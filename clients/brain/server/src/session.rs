@@ -574,6 +574,7 @@ impl Session {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return Err(Cancelled);
             }
+            st.ring.overdue(self.now());
             if let Some(v) = f(&mut st) {
                 return Ok(Some(v));
             }
@@ -826,6 +827,8 @@ impl Session {
                     {
                         f.captured = Some(cap);
                     }
+                    let rect = f.changed_rect.clone();
+                    st.ring.told(m.seq, rect.as_deref());
                 }
                 drop(st);
                 self.notify();
