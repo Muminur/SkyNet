@@ -95,7 +95,7 @@
                 <Text Condition="WixBundleAction = 8">#(loc.SuccessRepairHeader)</Text>
             </Label>
             <Label X="11" Y="122" Width="-11" Height="85" FontId="3" DisablePrefix="yes" VisibleCondition="WixBundleAction = 6 AND NOT WixStdBARestartRequired">#(loc.SuccessInstallText)</Label>
-            <Label X="11" Y="122" Width="-11" Height="51" FontId="3" DisablePrefix="yes" VisibleCondition="(WixBundleAction = 3 OR WixBundleAction = 4) AND NOT WixStdBARestartRequired">
+            <Label X="11" Y="122" Width="-11" Height="85" FontId="3" DisablePrefix="yes" VisibleCondition="(WixBundleAction = 3 OR WixBundleAction = 4) AND NOT WixStdBARestartRequired">
                 <Text>#(loc.SuccessUninstallText)</Text>
                 <Text Condition="RemoveUserData = 1">#(loc.SuccessUninstallDataText)</Text>
             </Label>

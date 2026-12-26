@@ -141,7 +141,7 @@ gh attestation verify SkyNet-Setup.exe --repo Muminur/SkyNet
 ### Update, uninstall, install without a window (Windows)
 
 - **Update:** SkyNet cannot update itself yet, because this version has no update key. Download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys.
-- **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good.
+- **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good (the last page names a list of what was removed and of any file that was in use and stays).
 - **Without a window:** this installs everything by default, the speech model included. Add `InstallSpeechModel=0` to leave the model out.
 
   ```powershell
@@ -417,7 +417,7 @@ skynet-brain --version                                      # the version (--hel
 skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live (and whether its company is allowed); pings each keyed vendor
 skynet-brain models openrouter                              # list a provider's models (also vercel)
 skynet-brain models ollama                                  # what a local server serves (also lmstudio, vllm, openai-compatible; --json)
-skynet-brain notes list                                     # per-app notes (also: add APP TEXT, remove APP, clear)
+skynet-brain notes list                                     # per-app notes (also: add APP TEXT, replace APP OLD [NEW], remove APP, clear; replace without NEW removes that note, an empty NEW is an error)
 skynet-brain speech-model install parakeet:v3               # download an on-device speech model (status, remove)
 skynet-brain replay runs/                                   # timing table of a run log (--runs-dir DIR writes them)
 skynet-brain bench --provider anthropic:<model>             # time a provider

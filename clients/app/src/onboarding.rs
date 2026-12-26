@@ -6,7 +6,7 @@
 //! onboarding with new steps runs again. Keys go straight to the key store and
 //! are never kept or shown.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Settings;
 use crate::accounts::{self, Account, Cli, Route};
@@ -15,6 +15,7 @@ use crate::login::{self, RunKey};
 use crate::providers::{self, KeyKind};
 use crate::secrets::KeyStore;
 use crate::session::Event;
+use crate::speech_model::{self, LocalModel};
 
 /// Raise it when the steps change enough to show them again.
 pub const VERSION: u32 = 1;
@@ -407,7 +408,7 @@ pub struct Flow {
     pub trial: Trial,
     /// Live is on (or comes back after a restart) as setup finishes: the
     /// Live model then stays as it is (`Settings::pick_planner`). The app
-    /// sets it before `finish`.
+    /// sets it before `next` and `finish`.
     pub live_active: bool,
 }
 
@@ -416,18 +417,21 @@ impl Flow {
     pub fn new(s: &Settings) -> Flow {
         let have = vendor(&s.provider);
         let first = s.onboarding == 0;
-        // The Demo is where a fresh install starts; offer a real model first.
-        // Any other model in Settings was chosen: it shows as it is.
+        // The Demo is where a fresh install starts: offer a real model first,
+        // unless setup was closed early after the Demo was picked. Any other
+        // model in Settings was chosen: it shows as it is.
+        let offer = first && !s.provider_chosen;
         let provider = PROVIDERS
             .iter()
-            .position(|p| vendor(p.planner) == have && (p.env().is_some() || !first))
-            .unwrap_or(if have.is_empty() || (first && s.provider.trim() == DEMO) { 0 } else { KEPT_PROVIDER });
+            .position(|p| vendor(p.planner) == have && (p.env().is_some() || !offer))
+            .unwrap_or(if have.is_empty() || (offer && s.provider.trim() == DEMO) { 0 } else { KEPT_PROVIDER });
         Flow {
             step: Step::Welcome,
             provider,
             key: String::new(),
-            // A first run offers voice on this PC; a run again keeps the choice.
-            voice: if first { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(KEPT_VOICE) },
+            // A first run offers voice on this PC; a run again, or one after
+            // setup was closed early, keeps the choice.
+            voice: if first && !s.stt_chosen { 0 } else { VOICES.iter().position(|v| v.1 == s.stt.trim()).unwrap_or(KEPT_VOICE) },
             at_login: s.launch_at_login,
             skipped_key: false,
             chatgpt: is_chatgpt(&s.provider),
@@ -569,8 +573,11 @@ impl Flow {
 
     /// Continue: check what this step needs and keep what it gives. The
     /// disclosure is accepted on its own step (in `s`, for the caller to
-    /// save); a pasted key goes to `keys` and is dropped from memory. On the
-    /// last step this does nothing: [`Flow::finish`] ends it.
+    /// save); a pasted key goes to `keys` and is dropped from memory. In a
+    /// first run the model and the voice go to `s` with their own step, so
+    /// closing setup early loses neither; run again, `s` stays as it is until
+    /// the end (`leave_note` says so). On the last step this does nothing:
+    /// [`Flow::finish`] ends it.
     pub fn next(&mut self, s: &mut Settings, keys: &dyn KeyStore) -> Result<(), String> {
         match self.step {
             Step::Share => s.disclosure = disclosure::VERSION,
@@ -586,6 +593,9 @@ impl Flow {
                     }
                 }
                 self.skipped_key = false;
+                if s.onboarding < VERSION {
+                    self.keep_model(s, keys);
+                }
             }
             // A cloud voice's key, pasted and not saved yet. None pasted: it
             // can still be added in Settings.
@@ -597,12 +607,29 @@ impl Flow {
                     keys.set(k.env, &key)?;
                 }
                 self.key.clear();
+                if s.onboarding < VERSION {
+                    self.keep_voice(s);
+                }
             }
             Step::Finish => return Ok(()),
             _ => {}
         }
         self.step = Step::ALL[self.step.index() + 1];
         Ok(())
+    }
+
+    fn keep_model(&self, s: &mut Settings, keys: &dyn KeyStore) {
+        // Live follows to the same company, unless the person chose it.
+        let planner = self.planner(s, keys);
+        s.pick_planner(&planner, self.live_active);
+        s.provider_chosen = true;
+    }
+
+    fn keep_voice(&self, s: &mut Settings) {
+        if let Some((_, stt)) = VOICES.get(self.voice) {
+            s.stt = stt.to_string();
+        }
+        s.stt_chosen = true;
     }
 
     /// "Skip, I'll add it in Settings": no key now, on to Voice.
@@ -635,12 +662,8 @@ impl Flow {
         run: &dyn RunKey,
         exe: &Path,
     ) -> Result<(), String> {
-        // Live follows to the same company, unless the person chose it.
-        let planner = self.planner(s, keys);
-        s.pick_planner(&planner, self.live_active);
-        if let Some((_, stt)) = VOICES.get(self.voice) {
-            s.stt = stt.to_string();
-        }
+        self.keep_model(s, keys);
+        self.keep_voice(s);
         s.launch_at_login = self.at_login;
         s.disclosure = s.disclosure.max(disclosure::VERSION);
         s.onboarding = VERSION;
@@ -650,16 +673,18 @@ impl Flow {
         saved.and(login)
     }
 
-    /// What closing setup now means, asked before it closes.
-    pub fn leave_note(&self, s: &Settings) -> &'static str {
+    /// What closing setup now means, asked before it closes. `download`: the
+    /// speech model that closing it starts to download ([`left_download`]).
+    pub fn leave_note(&self, s: &Settings, download: Option<&LocalModel>) -> String {
         if disclosure::needed(s.disclosure) {
-            "Nothing has been shared. SkyNet quits, and setup comes back next time."
+            "Nothing has been shared. SkyNet quits, and setup comes back next time.".into()
         } else if s.onboarding < VERSION {
-            "SkyNet starts with what you chose so far. Setup comes back next time."
+            let model = download.map(|m| format!(" and downloads its speech model (about {})", m.size));
+            format!("SkyNet starts with what you chose so far{}. Setup comes back next time.", model.unwrap_or_default())
         } else if self.trial.state != TrialState::Idle {
-            "Your choices are saved, and setup is finished." // Try it saved them
+            "Your choices are saved, and setup is finished.".into() // Try it saved them
         } else {
-            "Your settings stay as they were."
+            "Your settings stay as they were.".into()
         }
     }
 
@@ -668,6 +693,15 @@ impl Flow {
         self.key.clear();
         if disclosure::needed(s.disclosure) { Leave::Quit } else { Leave::Close }
     }
+}
+
+/// The speech model to download when setup is closed early: voice on this PC
+/// was picked (the voice step was passed) and its model is not here yet.
+pub fn left_download(s: &Settings, models: impl FnOnce() -> PathBuf) -> Option<&'static LocalModel> {
+    if !s.stt_chosen || s.onboarding >= VERSION || disclosure::needed(s.disclosure) {
+        return None;
+    }
+    speech_model::after_setup(&s.stt, &models())
 }
 
 /// "a" or "an" before `word`, by its sound: "an Anthropic key", "an
@@ -694,7 +728,6 @@ pub fn article(word: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::secrets::{KEYS, MemoryStore};
@@ -799,16 +832,84 @@ mod tests {
     fn leaving_says_what_happens_next() {
         let (mut s, keys) = (Settings::default(), MemoryStore::default());
         let mut f = Flow::new(&s);
-        assert!(f.leave_note(&s).contains("quits"));
+        assert!(f.leave_note(&s, None).contains("quits"));
         s.disclosure = disclosure::VERSION;
-        assert!(f.leave_note(&s).contains("comes back"));
+        assert!(f.leave_note(&s, None).contains("comes back"));
         f.use_demo();
         let path = temp("leave-note");
         f.finish(&mut s, &path, &keys, &FakeRun::default(), Path::new(EXE)).unwrap();
         assert!(f.trial.start(&s, &keys));
-        assert!(!f.leave_note(&s).contains("comes back") && f.leave_note(&s).contains("saved"));
-        assert_eq!(Flow::new(&s).leave_note(&s), "Your settings stay as they were.", "run again, nothing done yet");
+        assert!(!f.leave_note(&s, None).contains("comes back") && f.leave_note(&s, None).contains("saved"));
+        assert_eq!(Flow::new(&s).leave_note(&s, None), "Your settings stay as they were.", "run again, nothing done yet");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Setup closed early keeps what its steps gave, and still comes back.
+    #[test]
+    fn closing_setup_early_keeps_what_was_chosen() {
+        let (mut s, keys) = (Settings { disclosure: disclosure::VERSION, ..Settings::default() }, MemoryStore::default());
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.pick_provider(2);
+        f.key = "sk-ant-api03-abcdefghijklmnop".into();
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.provider, "anthropic:claude-haiku-5-5");
+        assert!(f.leave_note(&s, None).contains("what you chose so far"));
+        f.pick_voice(1); // Groq
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.stt, VOICES[1].1);
+        assert_eq!(f.leave(&s), Leave::Close);
+        assert!(needed(&s), "setup comes back");
+        for (i, (_, stt)) in VOICES.iter().enumerate() {
+            s.stt = stt.to_string();
+            let again = Flow::new(&s);
+            assert_eq!((again.chosen().label, again.voice), ("Anthropic", i), "with the same choices");
+        }
+        // Going back and choosing another counts, too: the Demo is shown as
+        // the choice it is, also from the settings file.
+        f.step = Step::Model;
+        f.use_demo();
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!(s.provider, DEMO);
+        let s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let again = Flow::new(&s);
+        assert!(needed(&s) && again.demo_chosen() && again.provider_index() >= 0);
+    }
+
+    /// Leaving after the voice step with voice on this PC starts a big
+    /// download: the question says so.
+    #[test]
+    fn leaving_says_that_a_speech_model_is_downloaded() {
+        let root = temp("left-download").with_file_name("models"); // not there
+        let (mut s, keys) = (Settings { disclosure: disclosure::VERSION, ..Settings::default() }, MemoryStore::default());
+        let mut f = Flow { step: Step::Voice, ..Flow::new(&s) };
+        assert!(left_download(&s, || unreachable!()).is_none(), "not chosen yet");
+        f.next(&mut s, &keys).unwrap();
+        let m = left_download(&s, || root.clone());
+        let note = f.leave_note(&s, m);
+        assert!(note.contains("downloads its speech model (about 670 MB)"), "{note}");
+        f.step = Step::Voice;
+        f.pick_voice(1); // Groq
+        f.next(&mut s, &keys).unwrap();
+        assert!(left_download(&s, || root.clone()).is_none());
+        // A finished setup, run again and closed, starts none.
+        (s.stt, s.onboarding) = (STT_LOCAL.into(), VERSION);
+        assert!(left_download(&s, || unreachable!()).is_none());
+    }
+
+    /// "Your settings stay as they were" is true for setup run again.
+    #[test]
+    fn closing_setup_run_again_changes_nothing() {
+        let keys = MemoryStore::default();
+        let mut s = Settings { onboarding: VERSION, disclosure: disclosure::VERSION, ..Settings::default() };
+        s.provider = "openai:gpt-6-luna".into();
+        let before = s.clone();
+        let mut f = Flow { step: Step::Model, ..Flow::new(&s) };
+        f.use_demo();
+        f.next(&mut s, &keys).unwrap();
+        f.pick_voice(1);
+        f.next(&mut s, &keys).unwrap();
+        assert_eq!((f.step, s == before), (Step::Finish, true));
+        assert_eq!(f.leave_note(&s, None), "Your settings stay as they were.");
     }
 
     #[test]

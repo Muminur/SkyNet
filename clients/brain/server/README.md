@@ -310,7 +310,7 @@ skynet-brain models openrouter|vercel [--refresh] [--all] [--json]    # a public
 skynet-brain models ollama|lmstudio|vllm|openai-compatible [--json]   # what a local server serves
 skynet-brain speech-model install|status|remove [parakeet:v3|canary:180m-flash|whisper:small|whisper:turbo]
 skynet-brain doctor [--ping] [--ping-spec SPEC]...
-skynet-brain notes [--json] [list | add APP TEXT | remove APP | clear]
+skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]   # replace without NEW removes the note OLD; an empty NEW is an error
 skynet-brain replay [RUN.jsonl | runs/]
 skynet-brain bench [--provider SPEC] [--provider-n N]
 skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH]   # needs the developer client skynet-windows.exe

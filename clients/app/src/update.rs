@@ -764,6 +764,9 @@ pub enum Trigger {
     Daily,
 }
 
+/// How long the automatic check waits after one that failed.
+const RETRY_S: u64 = 3600;
+
 /// Whether to ask GitHub now. A click always checks; the automatic check
 /// only when turned on and at most once a day (or when the clock went back).
 pub fn should_check(trigger: Trigger, auto: bool, last_check: u64, now: u64) -> bool {
@@ -808,6 +811,11 @@ pub struct Updates {
     pub phase: Phase,
     /// The last thing worth saying (an outcome or a failure).
     pub note: String,
+    /// When a check last started, in this run only: the automatic check does
+    /// not ask again at once after one that failed.
+    tried: Option<u64>,
+    /// What the card could not save.
+    unsaved: String,
 }
 
 /// What the Updates card shows.
@@ -824,7 +832,7 @@ pub const STOP_TASK_FIRST: &str = "Stop the current task first. SkyNet closes to
 
 impl Updates {
     pub fn new(current: &str) -> Updates {
-        Updates { current: current.into(), phase: Phase::Idle, note: String::new() }
+        Updates { current: current.into(), phase: Phase::Idle, note: String::new(), tried: None, unsaved: String::new() }
     }
 
     fn quiet(&self) -> bool {
@@ -837,14 +845,22 @@ impl Updates {
         if !self.quiet() || !should_check(trigger, auto, last_check, now) {
             return false;
         }
+        // (The clock went back: no reason to wait.)
+        let soon = |t: u64| now >= t && now - t < RETRY_S;
+        if trigger == Trigger::Daily && self.tried.is_some_and(soon) {
+            return false;
+        }
+        self.tried = Some(now);
         self.phase = Phase::Checking;
         true
     }
 
     /// A check's result. Never downloads or installs on its own; an
-    /// automatic check stays quiet about failures.
-    pub fn checked(&mut self, result: Result<Outcome, String>, trigger: Trigger) {
+    /// automatic check stays quiet about failures. True when GitHub was asked
+    /// and answered: only then is it "Last checked" now.
+    pub fn checked(&mut self, result: Result<Outcome, String>, trigger: Trigger) -> bool {
         self.phase = Phase::Idle;
+        let answered = !matches!(result, Err(_) | Ok(Outcome::Unverifiable(_)));
         match result {
             Ok(Outcome::Available(o)) => {
                 self.note = format!(
@@ -861,6 +877,13 @@ impl Updates {
             Err(e) if trigger == Trigger::User => self.note = e,
             Err(_) => {}
         }
+        answered
+    }
+
+    /// How saving what the card changed went. `what` says it when it failed,
+    /// until a save works.
+    pub fn saved(&mut self, result: Result<(), String>, what: impl FnOnce(&str) -> String) {
+        self.unsaved = result.err().map(|e| what(&e)).unwrap_or_default();
     }
 
     /// "Install and restart": the offer to download and install, unless a
@@ -904,6 +927,8 @@ impl Updates {
                 o.version
             ),
         };
+        let said = [status, self.unsaved.clone()];
+        let status = said.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         View {
             version: format!("SkyNet {}", self.current),
             last_checked: ago(last_check, now),
@@ -1526,5 +1551,36 @@ mod tests {
         assert_eq!(u.note, "Could not reach GitHub.");
         u.checked(Ok(Outcome::UpToDate), Trigger::User);
         assert_eq!(u.view(now, now).status, "SkyNet is up to date.");
+    }
+
+    /// "Last checked" is when GitHub answered, and a check that failed is
+    /// not repeated every second.
+    #[test]
+    fn only_an_answer_counts_as_checked() {
+        let now = 1_800_000_000;
+        let mut u = Updates::new("0.2.0");
+        assert!(u.begin_check(Trigger::Daily, true, 0, now));
+        assert!(!u.checked(Err("Could not reach GitHub.".into()), Trigger::Daily));
+        assert_eq!(u.view(0, now).last_checked, "Never");
+        assert!(!u.begin_check(Trigger::Daily, true, 0, now + 1));
+        assert!(!u.begin_check(Trigger::Daily, true, 0, now + RETRY_S - 1));
+        assert!(u.begin_check(Trigger::Daily, true, 0, now + RETRY_S), "an hour later");
+        assert!(!u.checked(Ok(Outcome::Unverifiable("no key".into())), Trigger::Daily), "nothing was asked");
+        assert!(u.begin_check(Trigger::User, false, 0, now + RETRY_S + 1), "a click always asks");
+        assert!(u.checked(Ok(Outcome::UpToDate), Trigger::User));
+        assert!(u.begin_check(Trigger::Daily, true, 0, now), "the clock went back");
+        for o in [Outcome::NoBuild("x".into()), Outcome::Unsigned("x".into())] {
+            assert!(u.checked(Ok(o), Trigger::Daily));
+        }
+    }
+
+    #[test]
+    fn the_card_says_what_is_not_saved() {
+        let mut u = Updates::new("0.2.0");
+        u.checked(Ok(Outcome::UpToDate), Trigger::User);
+        u.saved(Err("disk full".into()), |e| format!("Not saved: {e}"));
+        assert_eq!(u.view(0, 0).status, "SkyNet is up to date.\nNot saved: disk full");
+        u.saved(Ok(()), |_| unreachable!());
+        assert_eq!(u.view(0, 0).status, "SkyNet is up to date.");
     }
 }

@@ -2,9 +2,17 @@
 //! ran) and Memory (the user's own tasks, when Memory is on). The session's
 //! events come in; the `memory.set` text to send goes out whenever memory
 //! changes. Plain data, shared between the session thread and the windows.
+//!
+//! A thread of its own writes `history.json` (`autosave`), at most about
+//! once a second while a task runs, so neither the session nor a window waits
+//! for the disk. The end of a task is written at once, a learned password
+//! before anything else happens, and closing (or a panic) writes the rest: a
+//! crash or a power loss costs about the last second.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use crate::history::{History, Step, TaskUpdate};
 use crate::memory::{self, MemoryStore};
@@ -14,12 +22,185 @@ use crate::userfile::{Trouble, UserFile};
 /// The least time between two tries at a file there was trouble with.
 pub const RETRY_MS: u64 = 5_000;
 
+/// The least time between two saves of a running task's steps.
+pub const SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// When a change to History is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Save {
+    /// By the writer thread, with what else changes until its next turn.
+    Soon,
+    /// By the writer thread, now.
+    Now,
+    /// Here, before anything else happens.
+    Here,
+}
+
+/// What of `history.json` is on the disk. Its lock is held for a write, and
+/// nothing else is locked while waiting for one but the journal.
+#[derive(Default)]
+struct Disk {
+    /// The number of the newest state written (`Journal::taken`).
+    written: u64,
+    /// The newest one tried, written or not: none older is written after it
+    /// (it may hold a password that was learned in between).
+    tried: u64,
+    writes: u64,
+}
+
+/// One state of History, to be written without holding the journal.
+struct Snapshot {
+    n: u64,
+    path: PathBuf,
+    history: History,
+    disk: Arc<Mutex<Disk>>,
+}
+
+impl Snapshot {
+    /// None when a newer state was written, or tried and is still to come.
+    fn write(&self) -> Option<Result<(), String>> {
+        let text = self.history.text();
+        let mut disk = lock(&self.disk);
+        if self.n <= disk.tried {
+            return None;
+        }
+        disk.tried = self.n;
+        let saved = text.and_then(|t| crate::paths::write_atomic(&self.path, t));
+        if saved.is_ok() {
+            disk.written = self.n;
+            disk.writes += 1;
+        }
+        Some(saved)
+    }
+}
+
+/// What the writer thread is asked for. Dropped, it ends the thread.
+#[derive(Default)]
+struct Writer(Arc<(Mutex<Ask>, Condvar)>);
+
+#[derive(Default)]
+struct Ask {
+    soon: bool,
+    now: bool,
+    over: bool,
+}
+
+impl Writer {
+    fn ask(&self, change: impl FnOnce(&mut Ask)) {
+        change(&mut lock(&self.0.0));
+        self.0.1.notify_one();
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.ask(|a| a.over = true);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// From now on a thread of its own saves `journal`'s History, a running
+/// task's steps at most every `every`. When the thread cannot be started,
+/// each change is written as it comes.
+pub fn autosave(journal: &Arc<Mutex<Journal>>, every: Duration) {
+    let (writer, weak) = (Writer::default(), Arc::downgrade(journal));
+    let ask = writer.0.clone();
+    let started = std::thread::Builder::new().name("history".into()).spawn(move || write_loop(&weak, &ask, every));
+    match started {
+        Ok(_) => lock(journal).writer = Some(writer),
+        Err(e) => crate::applog::line(&format!("history is saved without its own thread: {e}")),
+    }
+}
+
+fn write_loop(journal: &Weak<Mutex<Journal>>, (ask, asked): &(Mutex<Ask>, Condvar), every: Duration) {
+    let mut last: Option<Instant> = None;
+    loop {
+        let mut a = lock(ask);
+        while !a.now {
+            if a.over {
+                return;
+            }
+            let left = last.map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
+            if !a.soon {
+                a = asked.wait(a).unwrap_or_else(|e| e.into_inner());
+            } else if left.is_zero() {
+                break;
+            } else {
+                a = asked.wait_timeout(a, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        (a.soon, a.now) = (false, false);
+        drop(a);
+        let Some(j) = journal.upgrade() else { return };
+        let snapshot = lock(&j).snapshot();
+        if let Some(s) = snapshot
+            && let Some(saved) = s.write()
+        {
+            lock(&j).wrote(s.n, saved);
+        }
+        last = Some(Instant::now());
+    }
+}
+
+static ON_PANIC: OnceLock<Weak<Mutex<Journal>>> = OnceLock::new();
+
+/// `save_on_panic` saves this one.
+pub fn keep_on_panic(journal: &Arc<Mutex<Journal>>) {
+    let _ = ON_PANIC.set(Arc::downgrade(journal));
+}
+
+/// For the panic hook: what is not on the disk yet is written. Not when the
+/// thread that panics is the one changing the journal.
+pub fn save_on_panic() {
+    if let Some(j) = ON_PANIC.get().and_then(Weak::upgrade) {
+        flush_if_free(&j, Duration::from_millis(300));
+    }
+}
+
+/// False when `journal` or its file stays locked for `wait` (perhaps by this
+/// thread, so neither is waited for longer).
+fn flush_if_free(journal: &Mutex<Journal>, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    loop {
+        if let Some(mut j) = try_lock(journal) {
+            let disk = j.disk.clone();
+            // (The thread that panics may be the one that writes.)
+            if let Some(mut disk) = try_lock(&disk) {
+                j.flush_to(&mut disk);
+                return true;
+            }
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 pub struct Journal {
     pub history: History,
     pub memory: MemoryStore,
     pub memory_on: bool,
     /// `history.json`: never written over while it holds something unread.
     history_file: Option<UserFile>,
+    /// The thread that writes it; None: written with each change.
+    writer: Option<Writer>,
+    /// `history` has changed since the last state taken for a write.
+    dirty: bool,
+    /// The number of that state, and what is on the disk.
+    taken: u64,
+    disk: Arc<Mutex<Disk>>,
     /// Runs already remembered ("<session>/<task>"; ids restart per
     /// session), with the title they were remembered under.
     remembered: HashMap<String, String>,
@@ -40,6 +221,10 @@ impl Journal {
             memory,
             memory_on,
             history_file: history_path.as_deref().map(UserFile::new),
+            writer: None,
+            dirty: false,
+            taken: 0,
+            disk: Arc::default(),
             remembered: HashMap::new(),
             serial: 0,
             tried_ms: 0,
@@ -86,20 +271,30 @@ impl Journal {
     /// before, at most every `RETRY_MS`. Touches no file while nothing is
     /// wrong. Returns the new `memory.set` text when memory changed.
     pub fn retry(&mut self, now_ms: u64) -> Option<String> {
-        let pending = self.history_pending() || self.memory.file.pending();
+        let unmasked = self.memory.file.unmasked() || self.history_file.as_ref().is_some_and(UserFile::unmasked);
+        let pending = unmasked || self.history_pending() || self.memory.file.pending();
         if !pending || now_ms.abs_diff(self.tried_ms) < RETRY_MS {
             return None;
         }
         self.tried_ms = now_ms;
-        self.retry_now()
+        self.try_again(Save::Now)
     }
 
-    /// `retry` without the wait, for when SkyNet closes.
+    /// `retry` without the wait, for when SkyNet closes: what is not saved
+    /// yet is on the disk when this returns, if it can be.
     pub fn retry_now(&mut self) -> Option<String> {
+        let sent = self.try_again(Save::Here);
+        self.flush();
+        sent
+    }
+
+    fn try_again(&mut self, save: Save) -> Option<String> {
+        self.history_file.iter_mut().for_each(UserFile::mask_copies);
+        self.memory.file.mask_copies();
         if self.history_pending() {
             let before = self.history_trouble().cloned();
             match self.read_history() {
-                Ok(read) if read || !self.history.tasks.is_empty() => self.save_history(),
+                Ok(read) if read || !self.history.tasks.is_empty() => self.save_history(save),
                 // Nothing to save: no file is made for it.
                 _ if self.history_trouble() != before.as_ref() => self.serial += 1,
                 _ => {}
@@ -148,7 +343,8 @@ impl Journal {
     /// password entry, `session::retitle`) is remembered under those instead.
     pub fn task(&mut self, t: &TaskUpdate, now_ms: u64) -> Option<String> {
         self.history.update(t, now_ms);
-        self.save_history();
+        // How a task ended is not left to the next turn.
+        self.save_history(if matches!(t.state.as_str(), "done" | "stopped") { Save::Now } else { Save::Soon });
         let run = crate::history::run_key(&t.session, &t.task_id);
         if let Some(old) = self.remembered.get(&run).filter(|old| **old != t.title).cloned() {
             self.remembered.insert(run, t.title.clone());
@@ -165,7 +361,7 @@ impl Journal {
     /// A finished command of `session`'s active task.
     pub fn step(&mut self, session: &str, step: Step) {
         if self.history.record(session, step) {
-            self.save_history();
+            self.save_history(Save::Soon);
         }
     }
 
@@ -196,7 +392,7 @@ impl Journal {
             Event::Step { session, step } => self.step(session, step.clone()),
             Event::Clock { session, cmd_id, ms } => {
                 if self.history.clock(session, cmd_id, *ms) {
-                    self.save_history();
+                    self.save_history(Save::Soon);
                 }
             }
             Event::Secret(s) => return self.forget_secret(s.text()),
@@ -210,7 +406,8 @@ impl Journal {
     }
 
     /// A password entry's text became known: masked in every History record
-    /// (earlier sessions' too) and in Memory, both saved. Returns the new
+    /// (earlier sessions' too), in Memory and in the copies of either set
+    /// aside, all saved when this returns. Returns the new
     /// `memory.set` text when memory changed.
     pub fn forget_secret(&mut self, secret: &str) -> Option<String> {
         // What the file holds must be masked too, now or once it can be read.
@@ -219,7 +416,9 @@ impl Journal {
             f.secret(secret);
         }
         if self.history.scrub(secret) || read == Ok(true) {
-            self.save_history();
+            self.save_history(Save::Here);
+        } else {
+            self.flush(); // the file may hold it still
         }
         let secrets = [secret.to_string()];
         for title in self.remembered.values_mut() {
@@ -231,8 +430,8 @@ impl Journal {
     /// The session is gone, and what it was running with it.
     fn session_over(&mut self, now_ms: u64) {
         self.set_busy(false);
-        if self.history.stop_unfinished(now_ms) {
-            self.save_history();
+        if self.history.stop_unfinished(now_ms) || self.dirty {
+            self.save_history(Save::Now);
         }
     }
 
@@ -243,14 +442,76 @@ impl Journal {
         }
     }
 
-    fn save_history(&mut self) {
+    fn save_history(&mut self, when: Save) {
         self.serial += 1;
         // A file that cannot be read is not written: `history_trouble`.
         if self.read_history().is_err() {
             return;
         }
-        if let (Some(f), Ok(text)) = (&mut self.history_file, self.history.text()) {
-            let _ = f.write(&text);
+        self.dirty = true;
+        match &self.writer {
+            // (The first save of a new file is made here: it must not replace
+            // one that is there after all.)
+            Some(w) if when != Save::Here && self.history_file.as_ref().is_some_and(UserFile::known) => {
+                w.ask(|a| if when == Save::Now { a.now = true } else { a.soon = true });
+            }
+            _ => self.write_now(),
+        }
+    }
+
+    /// Write what the disk does not have yet, after a write under way.
+    pub fn flush(&mut self) {
+        let disk = self.disk.clone();
+        self.flush_to(&mut lock(&disk));
+    }
+
+    fn flush_to(&mut self, disk: &mut Disk) {
+        let behind = disk.written < self.taken;
+        // (Never over a file that holds something unread. A save that failed
+        // is tried again.)
+        let known = self.history_file.as_ref().is_some_and(UserFile::known);
+        if (self.dirty || behind) && known {
+            self.write_to(disk);
+        }
+    }
+
+    fn write_now(&mut self) {
+        let disk = self.disk.clone();
+        self.write_to(&mut lock(&disk));
+    }
+
+    fn write_to(&mut self, disk: &mut Disk) {
+        self.dirty = false;
+        let (Some(f), Ok(text)) = (&mut self.history_file, self.history.text()) else { return };
+        self.taken += 1;
+        disk.tried = self.taken;
+        if f.write(&text).is_ok() {
+            disk.written = self.taken;
+            disk.writes += 1;
+        }
+    }
+
+    /// The state to write, if it changed since the last one.
+    fn snapshot(&mut self) -> Option<Snapshot> {
+        let path = self.history_file.as_ref()?.path().to_path_buf();
+        std::mem::take(&mut self.dirty).then(|| {
+            self.taken += 1;
+            Snapshot { n: self.taken, path, history: self.history.clone(), disk: self.disk.clone() }
+        })
+    }
+
+    /// How the write of state `n` went. A later state's own result counts
+    /// instead, when there is one.
+    fn wrote(&mut self, n: u64, saved: Result<(), String>) {
+        if n != self.taken {
+            return;
+        }
+        if let Some(f) = &mut self.history_file {
+            let before = f.trouble().cloned();
+            let _ = f.wrote(saved.map(|()| true));
+            if f.trouble() != before.as_ref() {
+                self.serial += 1;
+            }
         }
     }
 }
@@ -541,6 +802,17 @@ mod tests {
             assert!(text.contains("log in with") && !text.contains("hunter2x"), "{text}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Typed before, in a field that was none for a password: a step's line
+    /// holds it with its quotes and backslashes escaped.
+    #[test]
+    fn a_password_with_quotes_is_masked_in_a_steps_line() {
+        let mut j = Journal::new(None, MemoryStore::open(&temp("quotes").join("memory.json")), false);
+        j.task(&up("1", "active", "log in", Some("user")), 1);
+        j.step("s_1", Step { line: r#"type "hun\"ter\\2x""#.into(), ..wait_step(1) });
+        j.forget_secret("hun\"ter\\2x");
+        assert_eq!(j.history.tasks[0].steps[0].line, format!("type \"{}\"", crate::session::PASSWORD_MASK));
     }
 
     /// Clearing Memory forgets the copies set aside too, and what a file that
@@ -912,6 +1184,202 @@ mod tests {
         assert_eq!(j.take_notices().len(), 1);
         j.task(&up("1", "active", "open paint", Some("user")), 50);
         assert!(j.take_solved().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn wait_for(what: &str, ok: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_step(n: usize) -> Step {
+        Step { cmd_id: format!("c{n}"), line: format!("wait {n}"), ok: true, error: None, ms: None }
+    }
+
+    /// A journal whose thread writes, with a task running whose first save
+    /// is over.
+    fn running(name: &str, every: Duration) -> (PathBuf, PathBuf, Arc<Mutex<Journal>>) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.json");
+        let j = Arc::new(Mutex::new(Journal::new(Some(path.clone()), MemoryStore::open(&dir.join("memory.json")), false)));
+        autosave(&j, every);
+        lock(&j).task(&up("1", "active", "save it", Some("user")), 1); // a new file: written here
+        assert!(path.is_file());
+        lock(&j).step("s_1", wait_step(0));
+        wait_for("the first step", || writes(&j) == 2);
+        (dir, path, j)
+    }
+
+    fn writes(j: &Mutex<Journal>) -> u64 {
+        let disk = lock(j).disk.clone();
+        lock(&disk).writes
+    }
+
+    fn on_disk(path: &std::path::Path) -> History {
+        History::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    /// 50 actions, each with its clock, are not 100 saves; the task's end is
+    /// written at once, with all of them.
+    #[test]
+    fn a_running_task_is_not_saved_with_every_step() {
+        let (dir, path, j) = running("few", NEVER);
+        for n in 1..50 {
+            lock(&j).step("s_1", wait_step(n));
+            lock(&j).on_event(&Event::Clock { session: "s_1".into(), cmd_id: format!("c{n}"), ms: 5.0 }, 2);
+        }
+        assert_eq!(writes(&j), 2, "none of them is due");
+        lock(&j).task(&up("1", "done", "save it", Some("user")), 9);
+        wait_for("the end of the task", || writes(&j) == 3);
+        let t = on_disk(&path).tasks[0].clone();
+        assert_eq!((t.state.as_str(), t.steps.len(), t.steps[49].ms), ("done", 50, Some(5.0)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nothing else happens, and the step is on the disk after `every`.
+    #[test]
+    fn a_step_is_saved_within_the_interval() {
+        let (dir, path, j) = running("soon", Duration::from_millis(50));
+        let start = Instant::now();
+        for n in 1..=20 {
+            lock(&j).step("s_1", wait_step(n));
+        }
+        // (The file may be on its way into place at the moment of a read.)
+        let steps = || {
+            let read = std::fs::read_to_string(&path).ok().and_then(|t| History::parse(&t).ok());
+            read.and_then(|h| h.tasks.first().map(|t| t.steps.len()))
+        };
+        wait_for("the steps", || steps() == Some(21));
+        // Between two writes the interval passes, however slow the machine is.
+        let (n, most) = (writes(&j), 2 + 2 + start.elapsed().as_millis() as u64 / 50);
+        assert!(n <= most, "{n} writes, at most {most} are due");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Everything that ends a run writes what is left.
+    #[test]
+    fn what_is_left_is_saved_at_every_end() {
+        type End = fn(&Arc<Mutex<Journal>>);
+        let ends: [(&str, End); 6] = [
+            ("quit", |j| drop(lock(j).retry_now())),
+            ("windows-closes", |j| lock(j).flush()),
+            ("panic", |j| assert!(flush_if_free(j, Duration::ZERO))),
+            ("esc", |j| drop(lock(j).on_event(&Event::Tasks(vec![]), 9))),
+            ("lost", |j| drop(lock(j).on_event(&Event::Disconnected("x".into()), 9))),
+            ("secret", |j| drop(lock(j).forget_secret("hunter2x"))),
+        ];
+        for (name, end) in ends {
+            let (dir, path, j) = running(&format!("end-{name}"), NEVER);
+            lock(&j).step("s_1", wait_step(1));
+            assert_eq!(on_disk(&path).tasks[0].steps.len(), 1);
+            end(&j);
+            if matches!(name, "esc" | "lost") {
+                wait_for(name, || writes(&j) == 3); // by its thread
+            }
+            assert_eq!(on_disk(&path).tasks[0].steps.len(), 2, "{name}");
+            let n = writes(&j);
+            lock(&j).retry_now();
+            assert_eq!(writes(&j), n, "{name}: nothing is left for later");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The panic is in the thread that holds the journal: the hook gives up
+    /// instead of waiting for ever.
+    #[test]
+    fn a_panic_with_the_journal_locked_does_not_hang() {
+        let j = Mutex::new(Journal::new(None, MemoryStore::open(&temp("hang").join("memory.json")), false));
+        let _held = lock(&j);
+        assert!(!flush_if_free(&j, Duration::from_millis(20)));
+    }
+
+    /// Nor when the thread that writes the file is the one that panics.
+    #[test]
+    fn a_panic_while_the_file_is_written_does_not_hang() {
+        let (dir, path, j) = running("hang-disk", NEVER);
+        lock(&j).step("s_1", wait_step(1));
+        let disk = lock(&j).disk.clone();
+        let held = lock(&disk);
+        assert!(!flush_if_free(&j, Duration::from_millis(20)));
+        drop(held);
+        assert!(flush_if_free(&j, Duration::ZERO));
+        assert_eq!(on_disk(&path).tasks[0].steps.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The masked state could not be saved (a scanner holds the file), and
+    /// the thread is only now done with the one from before the password.
+    #[test]
+    fn an_older_state_is_not_written_after_a_newer_one_failed() {
+        let (dir, path, j) = running("floor", NEVER);
+        lock(&j).step("s_1", Step { line: "say hunter2x".into(), ..wait_step(1) });
+        let old = lock(&j).snapshot().unwrap();
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap(); // no save can take its place
+        lock(&j).forget_secret("hunter2x");
+        assert!(matches!(lock(&j).history_trouble(), Some(Trouble::Unsaved(_))));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!(old.write(), None);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("hunter2x"));
+        // The masked one is still made up for.
+        lock(&j).retry_now();
+        assert!(lock(&j).history_trouble().is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("say ") && !text.contains("hunter2x"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A state taken before a password was learned never replaces the masked
+    /// one, nor does its late result hide newer trouble.
+    #[test]
+    fn an_older_state_never_replaces_a_newer_one() {
+        let (dir, path, j) = running("order", NEVER);
+        lock(&j).step("s_1", Step { line: "say hunter2x".into(), ..wait_step(1) });
+        let old = lock(&j).snapshot().unwrap();
+        lock(&j).forget_secret("hunter2x");
+        assert_eq!(old.write(), None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("say ") && !text.contains("hunter2x"), "{text}");
+        lock(&j).wrote(old.n, Err("late".into()));
+        assert!(lock(&j).history_trouble().is_none());
+        // A write that is still to come when SkyNet closes is made there.
+        lock(&j).step("s_1", wait_step(2));
+        let under_way = lock(&j).snapshot().unwrap();
+        lock(&j).retry_now();
+        assert_eq!((under_way.write(), on_disk(&path).tasks[0].steps.len()), (None, 3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The thread's save fails: History says so, and the timer makes it up.
+    #[test]
+    fn a_save_the_thread_could_not_make_is_made_up_for() {
+        let (dir, path, j) = running("thread-fails", NEVER);
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        lock(&j).task(&up("1", "done", "save it", Some("user")), 9);
+        wait_for("the trouble", || matches!(lock(&j).history_trouble(), Some(Trouble::Unsaved(_))));
+        std::fs::remove_dir(&path).unwrap();
+        lock(&j).retry(10_000);
+        wait_for("the retry", || lock(&j).history_trouble().is_none());
+        assert_eq!(on_disk(&path).tasks[0].state, "done");
+        // Windows closes SkyNet before that retry: made up for there.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        lock(&j).task(&up("2", "done", "and this", Some("user")), 10);
+        wait_for("trouble again", || lock(&j).history_trouble().is_some());
+        std::fs::remove_dir(&path).unwrap();
+        lock(&j).flush();
+        assert!(lock(&j).history_trouble().is_none());
+        assert_eq!(on_disk(&path).tasks[0].title, "and this");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -98,7 +98,15 @@ its uninstall page, with **Remove my data too** (off by default): ticked,
 `skynet.exe --remove-user-data` also removes `%APPDATA%\SkyNet`,
 `%LOCALAPPDATA%\SkyNet` (history, memory, logs), every `SkyNet/...` key in
 Credential Manager and the brain's own files in `%USERPROFILE%\.skynet`
-(not `models`). Without a window: `/uninstall /quiet RemoveUserData=1`.
+(not `models`). It goes file by file, so a file another program holds costs
+only that file, and it never follows a link out of these folders. What it
+removed, and what stays and why, is in
+`%LOCALAPPDATA%\Temp\SkyNet-data-removal.txt`, with the date and time; the
+last page names that file, because the setup cannot learn the result itself.
+Where the folders are is asked of Windows, not read from environment
+variables; without an answer, or with one that cannot be a user's own folder,
+nothing is removed. A SkyNet folder that only a changed variable leads to is
+named in the list and stays. Without a window: `/uninstall /quiet RemoveUserData=1`.
 It never runs on an upgrade. Otherwise your data stays, so a reinstall
 picks up where you left off (the table under "Install, uninstall" below
 says how to remove it by hand). If you had downloaded the model in
@@ -147,7 +155,9 @@ last two for each `v*` tag, tries the result on a clean runner
 `SHA256SUMS.txt`. The trial installs the setup, gives the installed app a dry
 run with the Demo model, and removes it. Then it installs the previous
 release, makes an upgrade of it fail and checks that it is back unchanged, and
-upgrades it while it runs.
+upgrades it while it runs. Last, it removes the data too: once with one of
+SkyNet's files held open (the rest goes, the list names that file), once with
+nothing in the way (no folder is left).
 
 To sign the setups, sign the programs and the MSIs first (see "Code
 signing"), then each bundle's engine and the bundle:

@@ -212,6 +212,8 @@ class AppNotes:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:  # mkstemp makes it 0600
                 json.dump({"version": 1, "apps": notes}, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())  # on the disk before it takes the old file's place
             _while_shared(lambda: os.replace(tmp, self.path))
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -243,6 +245,34 @@ class AppNotes:
             notes[stored].append(line)
             self._write(notes)
         return stored, notes[stored]
+
+    def replace(self, app: str, old: str, new: str | None = None) -> tuple[str, list[str]]:
+        """The note `old` of `app` becomes `new`, in its place, or goes when
+        `new` is None; returns the app's stored name and its notes. One change
+        of the file: no failure leaves the app without its other notes."""
+        app, old = _check_app(app), old.strip()
+        if new is not None:
+            new = _check_line(new)
+        with self._locked():
+            notes = self._read()
+            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if stored is None:
+                raise AppNotesError(f"no notes for {app}")
+            lines = notes[stored]
+            if old not in lines:
+                raise AppNotesError(f"{stored} does not have that note any more")
+            if new == old:
+                return stored, lines
+            if new is None:
+                lines.remove(old)
+            elif new in lines:
+                raise AppNotesError(f"{stored} already has that note")
+            else:
+                lines[lines.index(old)] = new
+            if not lines:
+                del notes[stored]
+            self._write(notes)
+        return stored, lines
 
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
