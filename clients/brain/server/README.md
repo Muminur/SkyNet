@@ -627,8 +627,8 @@ All offline; every URL is http://127.0.0.1.
   (field names, reading, resolving, catalog, recording).
 - `tests/session_b3.rs`: over the wire, a routine replayed through the gate
   and handed to the planner, a second acting agent refused, memory, history
-  and app notes in the prompt, needs_replan stopping a stale plan, and the
-  Decisions request.
+  and app notes in the prompt, needs_replan stopping a stale plan, a late
+  click refused only when its target changed, and the Decisions request.
 - B4: `audio_parity.rs` (levels, VAD, stop words, WAV, resampling against
   Python) and `voice_e2e.rs` (push to talk over the wire, `whisper-local`
   against a mock, the 120 s cap).
@@ -777,6 +777,19 @@ All offline; every URL is http://127.0.0.1.
   sends what the session queues, in order and as soon as it is queued. A
   client that lets one write to the socket wait for 30 seconds counts as
   gone (a big message can take several writes).
-- Frames: the JPEG header is read, not decoded (except for `inspect` and
-  the frame guard). A pixel line planned on an
-  older frame counts as stale whenever the newer picture differs.
+- Frames: the JPEG header is read, not decoded (except for `inspect`,
+  `copy`, the frame guard and a late pixel line). A pixel line planned on a
+  frame over 1.5 s old is refused as `stale_target` only when the picture
+  changed at its target, as in Python; five such refusals in a row end the
+  task (Python has no such limit).
+- A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
+  bytes differ (a blinking caret), as in Python. Such a frame only ends the
+  wait after a line (the caret in a field just clicked), and then a click,
+  Return or typing is not called a failure. A change that comes later still
+  counts for the turn before: a line is skipped as a repeat, or the task ended,
+  only when the screen did not move up to that moment.
+- After a rejected line (`click #99`) the rest of the reply does not run, as
+  in Python, except letting go of what is held and the moves of a drag under
+  way. A rejected drawing, `say`, `note` or `inspect` stops nothing, nor does
+  a sentence that starts like a command ("Scroll down to the prices."). A
+  turn that lost a line never ends the task as a question to the user.

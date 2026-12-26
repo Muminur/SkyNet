@@ -88,3 +88,104 @@ def test_dropped_jpeg_is_not_reused(session):
         session.media(packet(2, jpeg))
     assert decode.call_count == 1
     assert session.ring.newest().changed
+
+
+def meta(seq, **data):
+    return json.dumps({"type": "media.frame.meta", "data": {"seq": seq, **data}})
+
+
+def pictures(n):
+    return [encode_jpeg(Image.new("RGB", (32, 32), (40 * i, 0, 0))) for i in range(n)]
+
+
+def test_a_heartbeat_with_other_bytes_is_no_screen_change(session):
+    """A caret blink under the client's threshold gives the heartbeat other
+    JPEG bytes; the client still says nothing changed (`changed_rect: []`)."""
+    a, b, c = pictures(3)
+
+    async def go():
+        session.media(packet(1, a))
+        await session.receive(meta(1, changed_rect=[0, 0, 32, 32]))
+        waiting = asyncio.create_task(session.ring.wait_change_after(session.ring.newest().t, 2.0))
+        await asyncio.sleep(0)
+        session.media(packet(2, b))
+        await asyncio.sleep(0.02)  # the pixels are in, what changed is not
+        assert session.ring.changes == 1 and not waiting.done()
+        await session.receive(meta(2, changed_rect=[]))
+        await asyncio.sleep(0.02)
+        assert session.ring.changes == 1 and not waiting.done()
+        session.media(packet(3, c))
+        await session.receive(meta(3, changed_rect=[0, 0, 8, 8]))
+        found = await waiting
+        assert found.seq == 3 and session.ring.changes == 2 and session.ring.last_changed_t == found.t
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("rect, counted", [([], 0), ([0, 0, 8, 8], 1)])
+def test_other_bytes_end_the_wait_after_an_action(session, rect, counted):
+    """The caret in a field just clicked ends that wait, though the client
+    calls its frame a heartbeat. A real change is counted when it returns."""
+    a, b = pictures(2)
+
+    async def go():
+        session.media(packet(1, a))
+        await session.receive(meta(1, changed_rect=[0, 0, 32, 32]))
+        # The same bytes again are no reaction, however short the wait.
+        session.media(packet(2, a))
+        await session.receive(meta(2, changed_rect=[]))
+        t = session.ring.newest().t
+        assert await session.ring.wait_reaction_after(t, 0.01) is None
+        # An hour to react: only the frame can end the wait.
+        waiting = asyncio.create_task(session.ring.wait_reaction_after(t, 3600))
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        session.media(packet(3, b))
+        await session.receive(meta(3, changed_rect=rect))
+        async with asyncio.timeout(20):
+            assert (await waiting).seq == 3
+        assert session.ring.changes == 1 + counted
+
+    asyncio.run(go())
+
+
+def test_a_frame_captured_before_the_action_does_not_end_the_wait(session):
+    """Its pixels come after the acknowledgement; its metadata says how old they are."""
+    a, b, c = pictures(3)
+
+    async def go():
+        session.media(packet(1, a))
+        await session.receive(meta(1, changed_rect=[0, 0, 32, 32]))
+        t = session.ring.newest().t
+        waiting = asyncio.create_task(session.ring.wait_reaction_after(t, 3600, client_t=0.4))
+        await asyncio.sleep(0.02)
+        session.media(packet(2, b))
+        await asyncio.sleep(0.02)  # the pixels end the first wait
+        await session.receive(meta(2, changed_rect=[0, 0, 8, 8], captured=0.3))
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        session.media(packet(3, c))
+        await session.receive(meta(3, changed_rect=[0, 0, 8, 8], captured=0.7))
+        async with asyncio.timeout(20):
+            assert (await waiting).seq == 3
+
+    asyncio.run(go())
+
+
+def test_a_changed_frame_counts_when_the_client_does_not_say_what_changed(session):
+    a, b, c, d = pictures(4)
+
+    async def go():
+        session.media(packet(1, a))
+        await session.receive(meta(1))
+        session.media(packet(2, b))
+        await session.receive(meta(2, display=3))  # it cannot tell: the bytes decide
+        assert session.ring.changes == 2
+        # No word at all: the next frame settles it, or a short while does.
+        session.media(packet(3, c))
+        session.media(packet(4, d))
+        assert session.ring.changes == 3
+        assert (await session.ring.wait_for(lambda f: f.seq == 4 and f.changed, 2.0)) is not None
+        assert session.ring.changes == 4
+
+    asyncio.run(go())

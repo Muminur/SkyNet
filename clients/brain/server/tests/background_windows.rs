@@ -84,12 +84,20 @@ struct Raw {
     after_type: Option<Frame>,
     /// Every click changes the picture, as in an app that works.
     clicks_show: bool,
+    /// After every click, the client's heartbeat with other JPEG bytes.
+    clicks_blink: bool,
+    /// After every click a caret at once, and the new picture only a moment
+    /// later: after the wait for the screen, in the pause before the next turn.
+    clicks_late: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Frame {
     /// The same picture again, as the client's heartbeat sends it.
     Same,
+    /// A heartbeat with other JPEG bytes: a change too small for the client
+    /// to count (a caret, one thin letter).
+    Tiny,
     /// A different picture, as when the typed text appeared.
     Other,
 }
@@ -101,7 +109,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -139,6 +147,7 @@ impl Raw {
     fn later_frame(&mut self, which: Frame) {
         match which {
             Frame::Same => self.send_frame(5.0, b"", json!({"captured": 5.0, "changed_rect": []})),
+            Frame::Tiny => self.send_frame(5.0, b"caret", json!({"captured": 5.0, "changed_rect": []})),
             Frame::Other => self.send_frame(5.0, b"changed", json!({"captured": 5.0, "changed_rect": [100, 100, 800, 500]})),
         }
     }
@@ -176,6 +185,19 @@ impl Raw {
                     self.send("computer.command.results", json!({"results": results}));
                     if let (true, Some(which)) = (typed, self.after_type) {
                         self.later_frame(which);
+                    }
+                    let late = self.clicks_late && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click")));
+                    if late {
+                        let at = 5.0 + self.seq as f64;
+                        self.send_frame(at, format!("caret {}", self.seq).as_bytes(), json!({"captured": at, "changed_rect": []}));
+                        std::thread::sleep(Duration::from_millis(150));
+                        let meta = json!({"captured": at + 0.5, "changed_rect": [100, 100, 800, 500]});
+                        self.send_frame(at + 0.5, format!("picture {}", self.seq).as_bytes(), meta);
+                    }
+                    if self.clicks_blink && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click"))) {
+                        let at = 5.0 + self.seq as f64;
+                        let caret = format!("caret {}", self.seq);
+                        self.send_frame(at, caret.as_bytes(), json!({"captured": at, "changed_rect": []}));
                     }
                     if self.clicks_show && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click"))) {
                         let at = 5.0 + self.seq as f64;
@@ -652,6 +674,170 @@ fn actions_that_change_nothing_on_screen_stop_the_task() {
     let (code, said) = stop_message(&raw);
     assert_eq!(code, "stuck", "{said}");
     assert!(said.contains("changed nothing on screen"), "{said}");
+}
+
+/// The client's heartbeat may carry other JPEG bytes (a blinking caret) for a
+/// screen it says did not change.
+#[test]
+fn a_heartbeat_is_no_screen_change() {
+    let (m, _b, mut raw) =
+        start((0..12).map(|i| chat(&format!("click {} 300\n", 200 + i * 40))).collect(), "background", "windows");
+    raw.clicks_blink = true;
+    let end = ask(&mut raw, "find the cheapest flight");
+    assert_eq!(end["data"]["state"], "stopped");
+    assert_eq!(requests(&m), 5, "a caret is no progress");
+    // It did react, though: it is not said that nothing changed, and the
+    // `done` after it is checked, not refused.
+    assert!(!context(&m, 1).contains("screen change after"), "{}", context(&m, 1));
+    let (m, _b, mut raw) = start(vec![chat("click 200 300\ndone \"in the field\"\n")], "background", "windows");
+    raw.clicks_blink = true;
+    assert_eq!(ask(&mut raw, "click into the notes field")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1);
+}
+
+#[test]
+fn a_model_that_writes_only_rejected_lines_is_stopped_after_three() {
+    let (m, _b, mut raw) = start(vec![chat("click #99\ntype \"x\"\n")], "background", "windows");
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "stopped");
+    assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (3, "stuck"));
+}
+
+#[test]
+fn a_sentence_that_starts_like_a_command_stops_nothing() {
+    let reply = "Scroll down to find the prices.\nclick 300 300\n";
+    let (_m, _b, mut raw) = start(vec![chat(reply), chat("done \"ok\"\n")], "background", "windows");
+    raw.clicks_show = true;
+    ask(&mut raw, "find the prices");
+    assert_eq!(raw.acted(), ["click 300 300"]);
+    // And a question stays a question.
+    let reply = "say \"Which account?\"\nTask paused until you answer.\n";
+    let (m, _b, mut raw) = start(vec![chat(reply)], "background", "windows");
+    assert_eq!(ask(&mut raw, "log in")["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 1);
+}
+
+/// A caret ends the wait after a click, and the page it opened comes later.
+#[test]
+fn a_page_that_comes_after_the_caret_is_progress() {
+    // A wizard's Next, the same click each turn; and other places each turn, for the count of turns without a change.
+    for step in [0, 40] {
+        let mut replies: Vec<Reply> = (0..7).map(|i| chat(&format!("click {} 300\n", 200 + i * step))).collect();
+        replies.push(chat("done \"finished\"\n"));
+        let (m, _b, mut raw) = start(replies, "background", "windows");
+        raw.clicks_late = true;
+        assert_eq!(ask(&mut raw, "finish the setup")["data"]["state"], "done", "{step}: {:?}", raw.seen.last());
+        assert_eq!((requests(&m), raw.acted().len()), (8, 7), "{step}");
+    }
+}
+
+#[test]
+fn a_change_too_small_for_the_client_does_not_prove_that_typing_failed() {
+    let (m, _b, mut raw) = start(vec![chat("type \"i\"\ndone \"typed it\"\n")], "background", "windows");
+    raw.after_type = Some(Frame::Tiny);
+    let end = ask(&mut raw, "type i into the notes");
+    assert_eq!(end["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 1, "it is not told to type it again");
+}
+
+#[test]
+fn lines_after_a_rejected_line_do_not_run() {
+    for bad in ["press #99", "click 5000 20", "press nosuchkey"] {
+        let reply = format!("click 300 300\n{bad}\ntype \"x\"\npress return\ndone \"saved\"\n");
+        let (m, _b, mut raw) = start(vec![chat(&reply), chat("done \"ok\"\n")], "background", "windows");
+        raw.clicks_show = true;
+        let end = ask(&mut raw, "save it");
+        assert_eq!(end["data"]["state"], "done", "{bad}: {:?}", raw.seen);
+        assert_eq!(raw.acted(), ["click 300 300"], "{bad}");
+        assert_eq!(requests(&m), 2, "{bad}: the model was asked again");
+        let ctx = context(&m, 1);
+        assert!(ctx.contains(&format!("rejected '{bad}'")), "{ctx}");
+        assert!(ctx.contains("The lines after the rejected line did not run"), "{ctx}");
+        assert!(!ctx.contains("no valid command lines"), "{ctx}");
+    }
+}
+
+#[test]
+fn a_held_key_is_let_go_and_a_rejected_drawing_stops_nothing() {
+    let (_m, _b, mut raw) =
+        start(vec![chat("hold shift\nclick 5000 20\nclick 5 5\nrelease shift\n"), chat("done \"ok\"\n")], "drive", "windows");
+    ask(&mut raw, "select it");
+    assert_eq!(raw.acted(), ["hold shift", "release shift"]);
+    // A drag under way goes on to where it was to end.
+    let drag = "move 100 100\nhold mouse\nmove 5000 300\nclick 7 7\nmove 400 300\nrelease mouse\nmove 9 9\n";
+    let (_m, _b, mut raw) = start(vec![chat(drag), chat("done \"ok\"\n")], "drive", "windows");
+    ask(&mut raw, "drag it");
+    assert_eq!(raw.acted(), ["move 100 100", "hold mouse", "move 400 300", "release mouse"]);
+    let (m, _b, mut raw) =
+        start(vec![chat("circle 5000 10 5\nnote \"cut\nclick 300 300\n"), chat("done \"ok\"\n")], "background", "windows");
+    raw.clicks_show = true;
+    ask(&mut raw, "show it");
+    assert_eq!(raw.acted(), ["click 300 300"]);
+    assert!(!context(&m, 1).contains("The lines after the rejected line did not run"), "{}", context(&m, 1));
+}
+
+#[test]
+fn saying_with_a_rejected_action_does_not_end_the_task() {
+    for reply in ["say \"I will click Save\"\nclick 5000 20\n", "click 5000 20\nsay \"Clicked it\"\n"] {
+        let (m, _b, mut raw) = start(vec![chat(reply), chat("done \"ok\"\n")], "background", "windows");
+        assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+        assert_eq!(requests(&m), 2, "{reply}: the model was told of the rejection");
+        assert!(context(&m, 1).contains("rejected 'click 5000 20'"), "{}", context(&m, 1));
+    }
+}
+
+#[test]
+fn a_line_refused_as_stale_is_no_repeat() {
+    // A caret blinks at the target: no screen change, and no click ever ran.
+    let (m, _b, mut raw) = start(vec![chat("click 200 300\n")], "background", "windows");
+    (raw.clicks_blink, raw.refuse) = (true, vec![("click", "stale_target")]);
+    assert_eq!(ask(&mut raw, "press play")["data"]["state"], "stopped");
+    assert_eq!((requests(&m), raw.acted().len()), (5, 5), "each was tried, up to the cap");
+    let (_, said) = stop_message(&raw);
+    assert!(said.contains("the screen kept changing at its target, 5 tries in a row"), "{said}");
+    assert!((1..5).all(|i| !context(&m, i).contains("exactly the same actions")), "{}", context(&m, 2));
+}
+
+#[test]
+fn a_question_with_a_malformed_wait_is_still_a_question() {
+    let question = "say \"Which account?\"\nwait for the user\n";
+    let (m, _b, mut raw) = start(vec![chat(question)], "background", "windows");
+    assert_eq!(ask(&mut raw, "log in")["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 1);
+    // A wait that is too long is one: the model is told, and goes on waiting.
+    let (m, _b, mut raw) =
+        start(vec![chat("say \"Downloading\"\nwait 60000\n"), chat("done \"ok\"\n")], "background", "windows");
+    ask(&mut raw, "download it");
+    assert_eq!(requests(&m), 2);
+    assert!(context(&m, 1).contains("rejected 'wait 60000'"), "{}", context(&m, 1));
+    // Not when an action after it did not run.
+    let reply = format!("{question}click 300 300\n");
+    let (m, _b, mut raw) = start(vec![chat(&reply), chat("done \"ok\"\n")], "background", "windows");
+    ask(&mut raw, "log in");
+    assert_eq!(requests(&m), 2);
+}
+
+#[test]
+fn a_target_that_never_holds_still_ends_the_task() {
+    let stale = || chat("click 200 300\n");
+    let (m, _b, mut raw) = start(vec![stale()], "background", "windows");
+    (raw.clicks_show, raw.refuse) = (true, vec![("click", "stale_target")]);
+    assert_eq!(ask(&mut raw, "press play")["data"]["state"], "stopped");
+    assert_eq!(requests(&m), 5);
+    let (code, said) = stop_message(&raw);
+    assert_eq!(code, "stopped", "{said}");
+    assert!(said.contains("click 200 300: the screen kept changing at its target, 5 tries in a row"), "{said}");
+    let ctx = context(&m, 1);
+    assert!(ctx.contains("The screen changed at the target of that line") && !ctx.contains("The user interrupted"), "{ctx}");
+
+    // A line that ran in between starts the count again.
+    let mut replies: Vec<Reply> = (0..4).map(|_| stale()).collect();
+    replies.push(chat("click 900 300\n"));
+    replies.extend((0..4).map(|_| stale()));
+    replies.push(chat("done \"ok\"\n"));
+    let (m, _b, mut raw) = start(replies, "background", "windows");
+    (raw.clicks_show, raw.refuse) = (true, vec![("click 2", "stale_target")]);
+    assert_eq!(ask(&mut raw, "press play")["data"]["state"], "done", "{:?}", raw.seen.last());
+    assert_eq!(requests(&m), 10);
 }
 
 /// The model says done, the check says no, again and again: with room for 400

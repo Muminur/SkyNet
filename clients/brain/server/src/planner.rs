@@ -66,6 +66,13 @@ const STOP_WHY_CHARS: usize = 160;
 /// the logs when it is at least this long (a shorter run would hit ordinary words).
 const MIN_SCRUBBED_SECRET: usize = 3;
 const MAX_RECOVERIES: u32 = 2;
+/// This many lines in a row refused as `stale_target` end the task: what is
+/// drawn at the target never holds still (a video).
+const MAX_STALE: u32 = 5;
+/// `dispatch.STALE_HINT`.
+const STALE_HINT: &str = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting.";
+/// `loop.REST_NOT_RUN`.
+const REST_NOT_RUN: &str = "The lines after the rejected line did not run. Look at the new screenshot and write again the ones still needed.";
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
 const DONE_THRESHOLD: f64 = 0.5;
 const EARLY_DONE_THRESHOLD: f64 = 0.8;
@@ -189,6 +196,32 @@ fn moves_focus(cmd: &Command) -> bool {
 /// element, `type #N`): it is shown masked until the client acknowledged it.
 fn enters_keys(cmd: &Command) -> bool {
     cmd.verb == "el_type" || crate::gate::types_into_focus(&crate::gate::rule_command(cmd))
+}
+
+/// The verb of a rejected line (`point_at` for Guide's `point X Y`, `wait_for`
+/// for a wait without a number, "wait for the user"), or None for a sentence that only starts with one ("Scroll down to the prices."): no
+/// line of the plan was lost with it (`lost_verb`).
+fn lost_verb(rejected: &str) -> Option<String> {
+    let end = rejected.find(|c: char| !c.is_ascii_alphabetic() && c != '_').unwrap_or(rejected.len());
+    let (word, rest) = (&rejected[..end], rejected[end..].trim_start());
+    let place = rest.starts_with(|c: char| c == '#' || c == '-' || c.is_ascii_digit());
+    let sentence = rest.split_whitespace().count() > 1 && !place && !rest.starts_with(['"', '\''])
+        && word.starts_with(|c: char| c.is_ascii_uppercase());
+    if word.is_empty() || sentence {
+        return None;
+    }
+    let verb = skynet_lines::commands::alias(&word.to_ascii_lowercase());
+    Some(match verb.as_str() {
+        "point" if place => "point_at".into(),
+        "wait" if !rest.contains(|c: char| c.is_ascii_digit()) => "wait_for".into(),
+        _ => verb,
+    })
+}
+
+/// A line that acts on nothing (`HARMLESS_VERBS`): the lines after a rejected
+/// one still run.
+fn harmless(verb: &str) -> bool {
+    matches!(verb, "say" | "note" | "task" | "inspect" | "ink" | "point_at") || skynet_lines::draw::is_draw_verb(verb)
 }
 
 /// What the planner is told when a password field refused a line it will
@@ -346,6 +379,8 @@ pub struct Brain {
     /// The client's `observed.typed` of the last line it refused.
     last_typed: Option<usize>,
     recoveries: u32,
+    /// Lines in a row refused as `stale_target`.
+    stale_streak: u32,
     table: Option<ElementTable>,
     focus: Option<Map<String, Value>>,
     pointer_at: Option<(i64, i64)>,
@@ -359,6 +394,10 @@ pub struct Brain {
     last_dispatch_client_t: Option<f64>,
     changes_at_mutation: u64,
     repeat_streak: u32,
+    /// The words about a repeat for the next prompt, unless the screen moves first.
+    repeat_warning: Option<String>,
+    /// The ring's change count when `moved` last read it.
+    changes_checked: u64,
     /// Turns in a row whose actions changed nothing on screen, and turns in a
     /// row without any command, with what the model said in the last one.
     still_streak: u32,
@@ -379,6 +418,13 @@ pub struct Brain {
     turn_verbs: BTreeSet<String>,
     turn_mutated: bool,
     refused_turn: bool,
+    /// This turn lost a line the model wrote: rejected, skipped after a
+    /// rejected one, or cut off with its stream. And whether a rejected line
+    /// stopped the rest of it.
+    turn_dropped: bool,
+    turn_halted: bool,
+    /// A line of this turn was refused as `stale_target`.
+    turn_stale: bool,
     showed: bool,
     inspected: bool,
     /// Run-log clocks of this turn (`ActionTiming`): the turn, the request
@@ -532,6 +578,7 @@ impl Brain {
             from_client: false,
             last_typed: None,
             recoveries: 0,
+            stale_streak: 0,
             table: None,
             focus: None,
             pointer_at: None,
@@ -554,6 +601,8 @@ impl Brain {
             draw_lane: Arc::new(Mutex::new(DrawLane::default())),
             clipboard_said: false,
             repeat_streak: 0,
+            repeat_warning: None,
+            changes_checked: 0,
             still_streak: 0,
             wait_streak: 0,
             talk_streak: 0,
@@ -568,6 +617,9 @@ impl Brain {
             turn_verbs: BTreeSet::new(),
             turn_mutated: false,
             refused_turn: false,
+            turn_dropped: false,
+            turn_halted: false,
+            turn_stale: false,
             showed: false,
             inspected: false,
             s,
@@ -945,15 +997,48 @@ impl Brain {
         }
     }
 
-    fn repeats(&mut self, cmd: &Command) -> bool {
+    fn repeats(&mut self, cmd: &Command) -> Result<bool, Cancelled> {
         let i = self.turn_actions.len();
         self.turn_actions.push(cmd.as_written().to_string());
         // As it may be shown (a line that enters keys, masked): for the words about repeats.
         let shown = self.shown(cmd);
         self.turn_shown.push(shown);
-        self.repeat_streak >= 1
-            && self.prev_actions.len() > i
-            && self.turn_actions[..] == self.prev_actions[..i + 1]
+        if self.repeat_streak == 0 || self.prev_actions.len() <= i || self.turn_actions[..] != self.prev_actions[..i + 1] {
+            return Ok(false);
+        }
+        if self.moved_late()? {
+            self.repeat_streak = 0; // the change still counts for this turn: `moved` was not asked
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The screen changed since this was last asked. Every change falls in
+    /// one such window, however late it comes: a caret can end the wait after
+    /// an action (`settle`) before the app has drawn its answer. Then the
+    /// actions before it were no repeats, and did change something.
+    fn moved(&mut self) -> bool {
+        let now = self.s.lock().ring.changes;
+        let since = std::mem::replace(&mut self.changes_checked, now);
+        if now <= since {
+            return false;
+        }
+        (self.repeat_streak, self.still_streak, self.wait_streak) = (0, 0, 0);
+        self.repeat_warning = None;
+        true
+    }
+
+    /// Before a line is skipped, or the task ended, because nothing moved:
+    /// whether the screen did after all, given the rest of the time the last
+    /// action has to show.
+    fn moved_late(&self) -> Result<bool, Cancelled> {
+        let left = match self.last_dispatch_t {
+            Some(t) if !self.dry_run => (t + self.s.cfg.app_response_timeout_s - self.s.now()).max(0.0),
+            _ => 0.0,
+        };
+        let since = self.changes_checked;
+        let moved = self.s.wait_until(self.cancel(), Duration::from_secs_f64(left), |st| (st.ring.changes > since).then_some(()))?;
+        Ok(moved.is_some())
     }
 
     fn next_cmd_id(&self) -> String {
@@ -1091,6 +1176,19 @@ impl Brain {
             self.interrupt();
             let e = error.unwrap_or_default();
             if e == "stale_target" {
+                self.feedback.push(STALE_HINT.into());
+                if mutating {
+                    // `repeats` recorded a line that never ran: writing it again is no repeat.
+                    self.turn_actions.pop();
+                    self.turn_shown.pop();
+                }
+                self.turn_stale = true;
+                self.stale_streak += 1;
+                if self.stale_streak >= MAX_STALE {
+                    let why = self.stop_why(&cmd, &format!("the screen kept changing at its target, {MAX_STALE} tries in a row"));
+                    self.trigger(&why);
+                    return Ok(());
+                }
                 let seq = frame.seq;
                 if s.wait_until(self.cancel(), Duration::from_secs(5), |st| st.ring.newest().filter(|f| f.seq > seq).map(|_| ()))?
                     .is_none()
@@ -1119,7 +1217,7 @@ impl Brain {
         } else if cmd.verb == "note" {
             s.publish_tasks();
         } else if mutating {
-            self.recoveries = 0;
+            (self.recoveries, self.stale_streak) = (0, 0);
             if self.recording.is_some() && matches!(out.verdict, Some(Action::Allow | Action::Confirm)) {
                 let hit = if is(&cmd.verb, COORD_VERBS) {
                     let (x, y) = if cmd.verb == "drag" { ("x1", "y1") } else { ("x", "y") };
@@ -1139,7 +1237,7 @@ impl Brain {
         let s = self.s.clone();
         self.turn_verbs.insert(cmd.verb.clone());
         self.denial = None;
-        if is(&cmd.verb, MUTATING) && self.repeats(cmd) {
+        if is(&cmd.verb, MUTATING) && self.repeats(cmd)? {
             s.emit(
                 ev::SAFETY_FINISHED,
                 json!({"cmd_id": cmd_id, "outcome": "block", "reason": "repeated action"}),
@@ -1869,22 +1967,39 @@ impl Brain {
         Ok((None, at))
     }
 
-    /// A pixel line planned on a frame the screen has moved on from. B1 does
-    /// not decode JPEG: a different picture counts as changed under the
-    /// target (Python compares the pixels around it).
+    /// A pixel line planned on a frame over 1.5 s old whose target has changed
+    /// since (`dispatch.stale`): the pixels round its points are compared, so
+    /// a clock or a video elsewhere refuses nothing. Pictures that cannot be
+    /// compared count as changed.
     fn stale(&self, cmd: &Command, frame: &Frame) -> bool {
-        if command_element(cmd).is_some() || cmd.verb == "inspect" || target(cmd, frame).is_none() {
+        if command_element(cmd).is_some() || cmd.verb == "inspect" {
             return false;
         }
-        let st = self.s.lock();
-        let Some(latest) = st.ring.newest() else { return false };
+        let Some(point) = target(cmd, frame) else { return false };
+        let Some(latest) = self.s.lock().ring.newest().cloned() else { return false };
         if latest.seq == frame.seq || self.s.now() - frame.t <= 1.5 {
             return false;
         }
         if (frame.width, frame.height, frame.display) != (latest.width, latest.height, latest.display) {
             return true;
         }
-        frame.jpeg != latest.jpeg
+        if frame.jpeg == latest.jpeg {
+            return false;
+        }
+        let at = |v: &Value| v.as_i64().unwrap_or(0);
+        let (x, y) = (at(&point["x"]), at(&point["y"]));
+        let (u, v) = (cmd.args.get("x2").map_or(x, at), cmd.args.get("y2").map_or(y, at));
+        let pixels = |f: &Frame| {
+            let px = |v: i64| v.max(0) as u32;
+            crate::image::decode(&f.jpeg).map(|img| {
+                let (left, top) = (px(x.min(u) - 8).min(img.width), px(y.min(v) - 8).min(img.height));
+                img.crop(left, top, px(x.max(u) + 9), px(y.max(v) + 9))
+            })
+        };
+        match (pixels(frame), pixels(&latest)) {
+            (Ok(was), Ok(is)) => (was.width, was.height) != (is.width, is.height) || was.data != is.data,
+            _ => true,
+        }
     }
 
     // ---------------------------------------------------------------- turns
@@ -2019,6 +2134,8 @@ impl Brain {
                 zooms.join(". ")
             ));
         }
+        self.moved(); // a change that came after the last turn's check: no warning
+        self.feedback.extend(self.repeat_warning.take());
         let mut req = self.prompt(&frames, turn);
         req.images.extend(std::mem::take(&mut self.extra_images).into_iter().map(|(img, _)| img));
         self.feedback.clear();
@@ -2063,9 +2180,10 @@ impl Brain {
                 let chunk = guard.feed(&chunk.map_err(TurnError::Model)?);
                 if guard.diverged.is_some() {
                     self.feedback.push(
-                        "Your reply started over with different lines after some had already run. Look at the                          new screenshot and plan from there."
+                        "Your reply started over with different lines after some had already run. Look at the new screenshot and plan from there."
                             .into(),
                     );
+                    self.turn_dropped = true;
                     stopped = true;
                     break;
                 }
@@ -2092,6 +2210,7 @@ impl Brain {
             if !stopped && guard.missing() > 0 {
                 // A gap that was never filled: the lines after it never run.
                 self.feedback.push("Part of your reply was lost in transit; the lines after it did not run.".into());
+                self.turn_dropped = true;
                 stopped = true;
             }
             if !stopped {
@@ -2136,7 +2255,9 @@ impl Brain {
         }
         self.check()?; // a stop is no model error
         result?;
-        if n == 0 {
+        // Cut short, or stopped by a rejected line: the feedback says why nothing ran.
+        let cut = stopped || self.stopping() || self.turn_halted;
+        if n == 0 && !cut {
             self.feedback
                 .push("Your last reply had no valid command lines. Reply with commands only.".into());
         }
@@ -2151,6 +2272,23 @@ impl Brain {
             Parsed::Rejected(r) => {
                 let raw = skynet_pycompat::text::repr(&r.raw);
                 self.feedback.push(format!("rejected {raw}: {}", r.reason));
+                if let Some(verb) = lost_verb(&r.raw) {
+                    // These lose no action: a question before "wait for the user" stays one.
+                    self.turn_dropped |= !matches!(verb.as_str(), "note" | "task" | "wait_for");
+                    if !self.guide && !harmless(&verb) {
+                        // The lines after it were written for a screen it was to change
+                        // (`click #99`, then `type "x"`): they do not run (Guide never acts).
+                        // Nor is the task done yet, whatever ran before it.
+                        (self.turn_halted, self.refused_turn) = (true, true);
+                    }
+                }
+                Ok(())
+            }
+            Parsed::Command(cmd) if self.turn_halted && !self.lets_go(&cmd) => {
+                self.turn_dropped |= !matches!(cmd.verb.as_str(), "say" | "note" | "task");
+                if !self.feedback.iter().any(|f| f == REST_NOT_RUN) {
+                    self.feedback.push(REST_NOT_RUN.into());
+                }
                 Ok(())
             }
             Parsed::Command(cmd) => {
@@ -2165,49 +2303,69 @@ impl Brain {
         }
     }
 
+    /// A line that still runs after a rejected one (`_lets_go`): letting go of
+    /// what is held, and the moves of a drag under way, so it ends where it
+    /// was to.
+    fn lets_go(&self, cmd: &Command) -> bool {
+        let dragging = self.planned_held.contains("mouse");
+        match cmd.verb.as_str() {
+            "release" => dragging || cmd.args.get("key").and_then(Value::as_str) != Some("mouse"),
+            "move" => dragging,
+            _ => false,
+        }
+    }
+
+    /// This turn said something and did nothing else (`_asked`). Never when a
+    /// line it wrote did not run (rejected, skipped, or cut off by a replan):
+    /// then it was saying what it does, and the next turn has to do it.
     fn asked(&self) -> bool {
+        if self.turn_dropped || self.stopping() {
+            return false;
+        }
         self.turn_verbs.contains("say")
             && self.turn_verbs.iter().all(|v| matches!(v.as_str(), "say" | "note" | "task"))
     }
 
-    fn after_repeat(&mut self, changes0: u64, result: &mut RunResult) -> bool {
+    fn after_repeat(&mut self, moved: bool, result: &mut RunResult) -> Result<bool, Cancelled> {
         if self.turn_actions.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let moved = self.s.lock().ring.changes > changes0;
         if self.turn_actions == self.prev_actions && !moved {
             self.repeat_streak += 1;
         } else {
             self.repeat_streak = 0;
         }
         self.prev_actions = self.turn_actions.clone();
-        if self.repeat_blocked.len() == self.turn_actions.len() {
+        if self.repeat_blocked.len() == self.turn_actions.len() && !moved && !self.moved_late()? {
             result.status = "stuck".into();
             let why = format!("skipped a third attempt at the same actions: {}", self.repeat_blocked.join("; "));
             result.error = why.chars().take(300).collect();
-            return true;
+            return Ok(true);
         }
         if self.repeat_streak == 1 {
-            self.feedback.push(format!(
+            self.repeat_warning = Some(format!(
                 "You wrote exactly the same actions as last turn: {}. They did not finish the task. Do something \
                  different, or say what is blocking you. The same actions again will be skipped.",
                 self.turn_shown.join("; ")
             ));
         }
-        false
+        Ok(false)
     }
 
     /// At the end of a turn: whether the task repeats itself
     /// (`after_repeat`), or several turns in a row changed nothing on
     /// screen. A turn that only waits (a download, an install) counts apart,
     /// with far more room.
-    fn goes_nowhere(&mut self, changes0: u64, result: &mut RunResult) -> bool {
-        if self.after_repeat(changes0, result) {
-            return true;
+    fn goes_nowhere(&mut self, result: &mut RunResult) -> Result<bool, Cancelled> {
+        let moved = self.moved();
+        if self.after_repeat(moved, result)? {
+            return Ok(true);
         }
-        if self.s.lock().ring.changes > changes0 {
-            (self.still_streak, self.wait_streak) = (0, 0);
-            return false;
+        if moved {
+            return Ok(false);
+        }
+        if self.turn_stale && self.turn_actions.is_empty() {
+            return Ok(false); // nothing ran that could change it: `stale_streak` counts these
         }
         let only_waits = self.turn_actions.is_empty() && self.turn_verbs.contains("wait");
         let (streak, limit) = if only_waits {
@@ -2216,20 +2374,23 @@ impl Brain {
             (&mut self.still_streak, if self.dry_run { DRY_TURNS } else { STILL_TURNS })
         };
         *streak += 1;
-        if *streak < limit {
-            return false;
+        if *streak < limit || self.moved_late()? {
+            return Ok(false); // a late change resets the count at the next `moved`
         }
         result.status = "stuck".into();
         result.summary = format!("the last {limit} steps changed nothing on screen");
-        true
+        Ok(true)
     }
 
     /// After a turn of `n` commands: the model has only talked, several
     /// times in a row. It may be saying why it cannot do the task, so the
-    /// person is told its words.
-    fn only_talks(&mut self, n: u32, result: &mut RunResult) -> bool {
-        if n > 0 || self.interrupted {
+    /// person is told its words. A turn cut short (`cut`) before its first
+    /// line says nothing about that.
+    fn only_talks(&mut self, n: u32, cut: bool, result: &mut RunResult) -> bool {
+        if n > 0 {
             self.talk_streak = 0;
+        }
+        if n > 0 || cut || self.stopping() {
             return false;
         }
         self.talk_streak += 1;
@@ -2249,6 +2410,9 @@ impl Brain {
     /// click or a Return changed nothing on screen, or, in Background on
     /// Windows, typing did (it posts characters to whatever control has
     /// focus, and a control that does not take them says nothing).
+    /// A frame with other bytes ends the wait even when the client calls it a
+    /// heartbeat (the caret in a field just clicked), and then it is not said
+    /// that nothing changed; it still counts as no screen change (`changes`).
     fn settle(&mut self) -> Result<bool, Cancelled> {
         let mut no_change = false;
         if !self.dry_run
@@ -2256,11 +2420,26 @@ impl Brain {
         {
             let client_t = self.last_dispatch_client_t;
             let timeout = Duration::from_secs_f64(self.s.cfg.app_response_timeout_s);
-            let changed = self
-                .s
-                .wait_until(self.cancel(), timeout, |st| st.ring.changed_after(t, client_t).map(|_| ()))?;
+            let deadline = Instant::now() + timeout;
+            let reacted = |ring: &crate::frames::FrameRing| {
+                ring.changed_after(t, client_t).is_some() || ring.differs_after(t, client_t)
+            };
+            let changed = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.s.wait_until(self.cancel(), left, |st| reacted(&st.ring).then_some(()))?.is_none() {
+                    break false;
+                }
+                // Whether it counts, and when it was captured, is in its
+                // metadata, right behind the pixels: a frame from before the
+                // line ends nothing.
+                let word = Duration::from_secs_f64(crate::frames::META_WAIT_S);
+                self.s.wait_until(self.cancel(), word, |st| (!st.ring.pending()).then_some(()))?;
+                if reacted(&self.s.lock().ring) {
+                    break true;
+                }
+            };
             let moved = self.s.lock().ring.changes > self.changes_at_mutation;
-            if changed.is_none()
+            if !changed
                 && !moved
                 && let Some(cmd) = &self.last_mutating
             {
@@ -2441,6 +2620,7 @@ impl Brain {
             return Ok(r);
         }
         let mut result = RunResult::new("max_turns");
+        self.changes_checked = self.s.lock().ring.changes;
         let mut turn = 0;
         // This turn was already planned again after an unreadable reply (#1060).
         let mut reread = false;
@@ -2455,10 +2635,9 @@ impl Brain {
                 break;
             }
             self.take_replan();
-            if self.interrupted {
-                self.interrupted = false;
-                self.feedback.push("The user interrupted; re-check the screen before acting.".into());
-            }
+            // Only the brain itself interrupts a turn here (a refused line, a
+            // replan), and the feedback has its reason: a person's stop ends the task.
+            self.interrupted = false;
             turn += 1;
             let verified = |p: f64| format!("verified complete by step_done (p={p:.2}) without another planner turn");
             if self.turn_mutated && !self.refused_turn && !self.dry_run {
@@ -2474,11 +2653,11 @@ impl Brain {
             self.inspected = false;
             self.showed = false;
             self.refused_turn = false;
+            (self.turn_dropped, self.turn_halted, self.turn_stale) = (false, false, false);
             self.turn_verbs.clear();
             self.turn_actions.clear();
             self.turn_shown.clear();
             self.repeat_blocked.clear();
-            let changes0 = self.s.lock().ring.changes;
             self.turn_commands = 0;
             let planned = self.turn(turn);
             if !matches!(planned, Err(TurnError::Cancelled)) {
@@ -2492,8 +2671,8 @@ impl Brain {
                 turn -= 1;
                 break;
             }
-            let n = match planned {
-                Ok((n, _)) => n,
+            let (n, cut) = match planned {
+                Ok(planned) => planned,
                 Err(TurnError::Cancelled) => return Err(Cancelled),
                 Err(TurnError::Model(e)) => {
                     let unreadable = unreadable_reply(&e);
@@ -2528,7 +2707,7 @@ impl Brain {
                 result.summary = why.clone();
                 break;
             }
-            if self.only_talks(n, &mut result) {
+            if self.only_talks(n, cut, &mut result) {
                 break;
             }
             if self.guide && self.showed && (self.done_summary.is_some() || !self.inspected) {
@@ -2562,7 +2741,7 @@ impl Brain {
                             .into(),
                     );
                     if !last_done {
-                        if self.goes_nowhere(changes0, &mut result) {
+                        if self.goes_nowhere(&mut result)? {
                             break;
                         }
                         self.done_summary = None;
@@ -2584,7 +2763,7 @@ impl Brain {
                     && p < DONE_THRESHOLD
                 {
                     if !self.dry_run && !last_done {
-                        if self.goes_nowhere(changes0, &mut result) {
+                        if self.goes_nowhere(&mut result)? {
                             break;
                         }
                         self.feedback.push(format!(
@@ -2607,7 +2786,7 @@ impl Brain {
                 break;
             }
             self.settle()?;
-            if self.goes_nowhere(changes0, &mut result) {
+            if self.goes_nowhere(&mut result)? {
                 break;
             }
         }
@@ -3482,8 +3661,13 @@ mod tests {
     /// A session of a client in `mode` bound to an app, its first frame in,
     /// and the channel everything the brain says to that client leaves on.
     fn client_in(mode: &str) -> (Arc<Session>, std::sync::mpsc::Receiver<crate::session::Out>) {
+        client_waiting(mode, 0.2)
+    }
+
+    /// `client_in`, its screen given `response_s` to react to a line.
+    fn client_waiting(mode: &str, response_s: f64) -> (Arc<Session>, std::sync::mpsc::Receiver<crate::session::Out>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let cfg = crate::Config { drive_allowed: true, app_response_timeout_s: 0.2, ..Default::default() };
+        let cfg = crate::Config { drive_allowed: true, app_response_timeout_s: response_s, ..Default::default() };
         let s = Session::new(cfg, Arc::new(crate::session::Hub::default()), tx);
         s.create(json!({"client": "t/0", "modes": ["dry-run", "guide", mode], "mode": mode, "target_app": "Shop",
                         "platform": "windows", "drive_consent": mode == "drive", "capture": "app"}))
@@ -3626,6 +3810,198 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1200));
             Ok(Box::new(std::iter::once(Ok(self.0.to_string().into()))))
         }
+    }
+
+    /// Its turn is stopped by the needs_replan watch before the first line.
+    struct ReplannedPlanner(Arc<Mutex<Replan>>, Arc<Mutex<Vec<String>>>);
+    impl crate::provider::Provider for ReplannedPlanner {
+        fn name(&self) -> &str {
+            "test:replanned"
+        }
+        fn stream(&mut self, r: &Request) -> Result<crate::provider::Stream<'_>, String> {
+            self.1.lock().unwrap().push(format!("{:?}", r.messages));
+            let mut watch = self.0.lock().unwrap();
+            watch.fired = true;
+            watch.feedback.push("The screen changed unexpectedly; re-plan from the new screenshot.".into());
+            Ok(Box::new(std::iter::once(Ok("click 10 10\n".to_string().into()))))
+        }
+    }
+
+    #[test]
+    fn a_replan_before_the_first_line_is_not_a_model_that_only_talks() {
+        let (s, rx) = client_in("background");
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let mut b = Brain::new(s, None, decider, Arc::default());
+        let told = Arc::new(Mutex::new(vec![]));
+        b.provider = Some(Box::new(ReplannedPlanner(b.replan.clone().expect("a watch"), told.clone())));
+        b.max_turns = TALK_TURNS + 1;
+        let r = b.run("open the page").unwrap();
+        assert_eq!(r.status, "max_turns", "{r:?}");
+        assert_eq!(sent_lines(&rx), Vec::<String>::new());
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), TALK_TURNS as usize + 1);
+        assert!(told[1].contains("The screen changed unexpectedly"), "{}", told[1]);
+        assert!(!told[1].contains("no valid command lines") && !told[1].contains("The user interrupted"), "{}", told[1]);
+    }
+
+    /// A click into a text field shows a caret and nothing else: the wait for
+    /// the screen ends with that frame, which still is no screen change.
+    #[test]
+    fn a_caret_ends_the_wait_after_a_click_but_is_no_screen_change() {
+        // An hour to react: only the frame can end the wait. If it does not, the stop does.
+        let (s, _rx) = client_waiting("background", 3600.0);
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut b = Brain::new(s.clone(), None, decider, cancel.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let mut click = |seq: u64, jpeg: &[u8], rect: &[i64]| {
+            let t = s.now();
+            let changes = {
+                let mut st = s.lock();
+                let newest = st.ring.seq;
+                st.ring.told(newest, None);
+                let changes = st.ring.changes;
+                st.ring.push(crate::frames::tests::frame(seq, t + 0.001, jpeg, true));
+                changes
+            };
+            (b.last_dispatch_t, b.last_mutating, b.changes_at_mutation) = (Some(t), Some(parsed("click 200 300")), changes);
+            // What changed is said a little after the pixels came.
+            let (client, rect) = (s.clone(), rect.to_vec());
+            let meta = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                client.lock().ring.told(seq, Some(&rect));
+            });
+            assert!(!b.settle().expect("the frame did not end the wait"));
+            meta.join().unwrap();
+            assert!(b.feedback.is_empty(), "{:?}", b.feedback);
+            s.lock().ring.changes - changes
+        };
+        assert_eq!(click(2, b"a window", &[0, 0, 900, 700]), 1, "counted before the wait returns");
+        assert_eq!(click(3, b"a caret", &[]), 0, "a heartbeat");
+    }
+
+    /// The change a click made comes after the turn was checked: it counts at
+    /// the next look, whenever that is, for the repeats and for the turns
+    /// that changed nothing.
+    #[test]
+    fn a_late_change_is_counted_by_the_next_look() {
+        let (s, _rx) = client_in("background");
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let mut b = Brain::new(s.clone(), None, decider, Arc::default());
+        let next = parsed("click 900 700");
+        let page = || s.lock().ring.changes += 1;
+        let mut result = RunResult::new("max_turns");
+        b.changes_checked = s.lock().ring.changes;
+        for turn in 0..3 * STILL_TURNS {
+            (b.turn_actions, b.turn_shown, b.repeat_blocked) = (vec![], vec![], vec![]);
+            assert!(!b.repeats(&next).unwrap(), "turn {turn}: it would be skipped");
+            assert!(!b.goes_nowhere(&mut result).unwrap(), "turn {turn}: {result:?}");
+            page();
+            if turn % 2 == 0 {
+                // Before the next prompt is built; else while the model writes.
+                b.moved();
+                assert_eq!(b.repeat_warning, None, "turn {turn}");
+            }
+        }
+        // While nothing comes, the third copy is skipped, and that ends the task.
+        b.moved();
+        b.prev_actions.clear();
+        for (turn, skipped) in [false, false, true].into_iter().enumerate() {
+            (b.turn_actions, b.turn_shown) = (vec![], vec![]);
+            assert_eq!(b.repeats(&next).unwrap(), skipped, "{turn}");
+            b.repeat_blocked = if skipped { vec!["click 900 700".into()] } else { vec![] };
+            assert_eq!(b.goes_nowhere(&mut result).unwrap(), skipped, "{turn}");
+        }
+        assert_eq!(result.status, "stuck");
+    }
+
+    /// Pixels that come after the acknowledgement but were captured before the
+    /// line: the metadata says so, and the wait goes on.
+    #[test]
+    fn a_frame_captured_before_the_line_does_not_end_the_wait() {
+        let (s, _rx) = client_waiting("background", 3600.0);
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut b = Brain::new(s.clone(), None, decider, cancel.clone());
+        let t = s.now();
+        (b.last_dispatch_t, b.last_dispatch_client_t) = (Some(t), Some(2.0));
+        let newest = s.lock().ring.seq;
+        s.lock().ring.told(newest, None);
+        let client = s.clone();
+        std::thread::spawn(move || {
+            for (seq, captured) in [(2, 1.0), (3, 3.0)] {
+                client.lock().ring.push(crate::frames::tests::frame(seq, client.now(), &[seq as u8], true));
+                std::thread::sleep(Duration::from_millis(20));
+                let mut st = client.lock();
+                st.ring.get_mut(seq).unwrap().captured = Some(captured);
+                st.ring.told(seq, Some(&[0, 0, 900, 700]));
+                drop(st);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_secs(20));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        b.settle().expect("the second frame did not end the wait");
+        assert_eq!(s.lock().ring.seq, 3);
+    }
+
+    /// 1280 x 720 with an 8 x 8 mark at `at`.
+    fn picture(at: (usize, usize), luma: u8) -> Vec<u8> {
+        let mut data = vec![200u8; 1280 * 720 * 3];
+        for y in at.1..at.1 + 8 {
+            data[(y * 1280 + at.0) * 3..(y * 1280 + at.0 + 8) * 3].fill(luma);
+        }
+        crate::image::encode(&crate::image::Rgb { width: 1280, height: 720, data }, 80)
+    }
+
+    /// `dispatch.stale`: an old frame is compared round the line's points only.
+    #[test]
+    fn a_late_line_is_stale_only_when_its_target_changed() {
+        let stale = |line: &str, at: (usize, usize), age: f64| {
+            let (s, _rx) = client_in("background");
+            // Drawn first: that takes a while, and the frame ages meanwhile.
+            let (was, is) = (picture(at, 200), picture(at, 0));
+            let now = s.now();
+            let old = crate::frames::tests::frame(2, now - age, &was, true);
+            let new = crate::frames::tests::frame(3, now, &is, true);
+            s.lock().ring.push(old.clone());
+            s.lock().ring.push(new);
+            let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+            Brain::new(s, None, decider, Arc::default()).stale(&parsed(line), &old)
+        };
+        assert!(!stale("click 640 400", (100, 100), 5.0), "a clock far from it");
+        assert!(stale("click 640 400", (636, 396), 5.0), "right under it");
+        assert!(!stale("click 640 400", (636, 396), 1.0), "a fresh frame is not compared");
+        // A drag: the box round both its ends.
+        assert!(stale("drag 200 200 600 600", (400, 400), 5.0));
+        assert!(!stale("drag 200 200 600 600", (800, 400), 5.0));
+        // At the edge, part of the box lies outside the picture.
+        assert!(stale("click 1279 719", (1270, 710), 5.0));
+        assert!(!stale("click 0 0", (100, 100), 5.0));
+        // Posts nothing, or no place on screen.
+        assert!(!stale("inspect 600 380 80 80", (636, 396), 5.0) && !stale("press return", (636, 396), 5.0));
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_compared_is_stale() {
+        let (s, _rx) = client_in("background");
+        let now = s.now();
+        let old = crate::frames::tests::frame(2, now - 5.0, &picture((0, 0), 200), true);
+        s.lock().ring.push(old.clone());
+        let decider = crate::decider::get_decider("fake", &s.cfg).unwrap();
+        let b = Brain::new(s.clone(), None, decider, Arc::default());
+        let click = parsed("click 640 400");
+        s.lock().ring.push(crate::frames::tests::frame(3, now, b"not a picture", true));
+        assert!(b.stale(&click, &old));
+        let mut other = crate::frames::tests::frame(4, now, &old.jpeg, false);
+        other.display = 2;
+        s.lock().ring.push(other);
+        assert!(b.stale(&click, &old), "another monitor");
+        s.lock().ring.push(crate::frames::tests::frame(5, now, &old.jpeg, false));
+        assert!(!b.stale(&click, &old), "the same picture");
     }
 
     struct SlowDecider(f64);
