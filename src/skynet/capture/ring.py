@@ -166,14 +166,20 @@ class FrameRing:
         """`wait_change_after` for the wait after an action: a frame with other
         bytes ends it too when the client calls it a heartbeat (the caret in a
         field just clicked), though it is no screen change (`changes`)."""
-        found = await self.wait_for(
-            lambda f: (f.changed or f.seq in self._differ) and shows_after(f, t, client_t), timeout
-        )
-        if found is not None:
-            # Whether it counts is in its metadata, right behind the pixels:
-            # the brain reads `changes` next.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            found = await self.wait_for(
+                lambda f: (f.changed or f.seq in self._differ) and shows_after(f, t, client_t),
+                max(0.0, deadline - loop.time()),
+            )
+            if found is None:
+                return None
+            # Whether it counts, and when it was captured, is in its metadata,
+            # right behind the pixels: one from before the action ends nothing.
             await self.wait_for(lambda _: self._pending is None, META_WAIT_S)
-        return found
+            if shows_after(found, t, client_t):
+                return found
 
 
 def shows_after(f: Frame, t: float, client_t: float | None) -> bool:

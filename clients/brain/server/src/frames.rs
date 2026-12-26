@@ -143,8 +143,15 @@ impl FrameRing {
     }
 }
 
+/// The frame shows the screen after session time `t`. When the client said
+/// when it posted the input and when it captured the frame (one clock), that
+/// decides (`ring.shows_after`): a frame captured before the input never
+/// counts, however late it arrives.
 fn shows_after(f: &Frame, t: f64, client_t: Option<f64>) -> bool {
-    f.t > t || matches!((client_t, f.captured), (Some(c), Some(cap)) if cap > c)
+    match (client_t, f.captured) {
+        (Some(c), Some(cap)) => cap > c,
+        _ => f.t > t,
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +239,6 @@ pub(crate) mod tests {
         assert!(r.seen_after(9.0, Some(4.0)));
         assert!(!r.seen_after(9.0, Some(6.0)));
         assert!(!r.seen_after(9.0, None));
+        assert!(!r.seen_after(0.22, Some(6.0)), "it came after the line but was captured before it");
     }
 }

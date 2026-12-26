@@ -86,6 +86,9 @@ struct Raw {
     clicks_show: bool,
     /// After every click, the client's heartbeat with other JPEG bytes.
     clicks_blink: bool,
+    /// After every click a caret at once, and the new picture only a moment
+    /// later: after the wait for the screen, in the pause before the next turn.
+    clicks_late: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +109,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -182,6 +185,14 @@ impl Raw {
                     self.send("computer.command.results", json!({"results": results}));
                     if let (true, Some(which)) = (typed, self.after_type) {
                         self.later_frame(which);
+                    }
+                    let late = self.clicks_late && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click")));
+                    if late {
+                        let at = 5.0 + self.seq as f64;
+                        self.send_frame(at, format!("caret {}", self.seq).as_bytes(), json!({"captured": at, "changed_rect": []}));
+                        std::thread::sleep(Duration::from_millis(150));
+                        let meta = json!({"captured": at + 0.5, "changed_rect": [100, 100, 800, 500]});
+                        self.send_frame(at + 0.5, format!("picture {}", self.seq).as_bytes(), meta);
                     }
                     if self.clicks_blink && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click"))) {
                         let at = 5.0 + self.seq as f64;
@@ -705,6 +716,20 @@ fn a_sentence_that_starts_like_a_command_stops_nothing() {
     assert_eq!(requests(&m), 1);
 }
 
+/// A caret ends the wait after a click, and the page it opened comes later.
+#[test]
+fn a_page_that_comes_after_the_caret_is_progress() {
+    // A wizard's Next, the same click each turn; and other places each turn, for the count of turns without a change.
+    for step in [0, 40] {
+        let mut replies: Vec<Reply> = (0..7).map(|i| chat(&format!("click {} 300\n", 200 + i * step))).collect();
+        replies.push(chat("done \"finished\"\n"));
+        let (m, _b, mut raw) = start(replies, "background", "windows");
+        raw.clicks_late = true;
+        assert_eq!(ask(&mut raw, "finish the setup")["data"]["state"], "done", "{step}: {:?}", raw.seen.last());
+        assert_eq!((requests(&m), raw.acted().len()), (8, 7), "{step}");
+    }
+}
+
 #[test]
 fn a_change_too_small_for_the_client_does_not_prove_that_typing_failed() {
     let (m, _b, mut raw) = start(vec![chat("type \"i\"\ndone \"typed it\"\n")], "background", "windows");
@@ -778,6 +803,12 @@ fn a_question_with_a_malformed_wait_is_still_a_question() {
     let (m, _b, mut raw) = start(vec![chat(question)], "background", "windows");
     assert_eq!(ask(&mut raw, "log in")["data"]["state"], "done", "{:?}", raw.seen.last());
     assert_eq!(requests(&m), 1);
+    // A wait that is too long is one: the model is told, and goes on waiting.
+    let (m, _b, mut raw) =
+        start(vec![chat("say \"Downloading\"\nwait 60000\n"), chat("done \"ok\"\n")], "background", "windows");
+    ask(&mut raw, "download it");
+    assert_eq!(requests(&m), 2);
+    assert!(context(&m, 1).contains("rejected 'wait 60000'"), "{}", context(&m, 1));
     // Not when an action after it did not run.
     let reply = format!("{question}click 300 300\n");
     let (m, _b, mut raw) = start(vec![chat(&reply), chat("done \"ok\"\n")], "background", "windows");

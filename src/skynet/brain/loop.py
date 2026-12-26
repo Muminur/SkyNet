@@ -123,8 +123,8 @@ def moves_focus(cmd: Command) -> bool:
 
 
 def lost_verb(rejected: Rejected) -> str | None:
-    """The verb of a rejected line (`point_at` for Guide's `point X Y`), or
-    None for a sentence that only starts with one ("Scroll down to the
+    """The verb of a rejected line (`point_at` for Guide's `point X Y`,
+    `wait_for` for a wait without a number, "wait for the user"), or None for a sentence that only starts with one ("Scroll down to the
     prices."): no line of the plan was lost with it."""
     m = re.match(r"([A-Za-z_]+)\s*(.*)$", rejected.raw, re.S)
     if m is None:
@@ -133,6 +133,8 @@ def lost_verb(rejected: Rejected) -> str | None:
     if word[0].isupper() and len(rest.split()) > 1 and not re.match(r"[-#0-9\"']", rest):
         return None
     verb = VERB_ALIASES.get(word.lower(), word.lower())
+    if verb == "wait" and not re.search(r"[0-9]", rest):
+        return "wait_for"
     return "point_at" if verb == "point" and re.match(r"[-#0-9]", rest) else verb
 
 
@@ -424,6 +426,8 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._repeat_warning: str | None = None  # for the next prompt, unless the screen moves first
+        self._changes_checked: int | None = None  # the ring's change count when `_moved` last read it
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1181,7 +1185,7 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
-        if cmd.verb in MUTATING and self._repeats(cmd):
+        if cmd.verb in MUTATING and await self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
                 assessment.cancel()
@@ -1554,6 +1558,10 @@ class Brain:
                 f"Use image {len(frames)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
+        self._moved()  # a change that came after the last turn's check: no warning
+        if self._repeat_warning:
+            self.feedback.append(self._repeat_warning)
+            self._repeat_warning = None
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -1662,7 +1670,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     verb = lost_verb(p)
-                    if verb not in (None, "note", "task", "wait"):  # a rejected `wait` loses no action
+                    if verb not in (None, "note", "task", "wait_for"):  # these lose no action
                         self._turn_dropped = True
                     if verb is not None and verb not in HARMLESS_VERBS and not self.cfg.guide:  # Guide never acts
                         # The lines after it were written for a screen it was to
@@ -1672,7 +1680,7 @@ class Brain:
                 if self._turn_halted and not self._lets_go(p):
                     self.print(f"skipped after a rejected line: {p.raw}")
                     self._log("after_rejected", turn=turn, raw=p.raw)
-                    if p.verb not in ("say", "note", "task", "wait"):
+                    if p.verb not in ("say", "note", "task"):
                         self._turn_dropped = True
                     if REST_NOT_RUN not in self.feedback:
                         self.feedback.append(REST_NOT_RUN)
@@ -1809,37 +1817,66 @@ class Brain:
             return False
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
-    def _repeats(self, cmd: Command) -> bool:
+    async def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
-        turns ran these same actions and this turn is starting a third copy."""
+        turns ran these same actions and this turn is starting a third copy,
+        and the screen has not moved since."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        if self._repeat_streak < 1 or self._turn_actions != self._prev_actions[: i + 1]:
+            return False
+        if await self._moved_late():
+            self._repeat_streak = 0  # the change still counts for this turn: `_moved` was not asked
+            return False
+        return True
 
-    def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
+    def _moved(self) -> bool:
+        """The screen changed since this was last asked. Every change falls in
+        one such window, however late it comes: a caret can end the wait after
+        an action (`_settle`) before the app has drawn its answer. Then the
+        actions before it were no repeats of each other."""
+        # Counted, not timed: a changed frame can carry the same clock reading
+        # as the turn's start where the clock is coarse.
+        since, self._changes_checked = self._changes_checked, getattr(self.ring, "changes", None)
+        if since is None or self._changes_checked is None or self._changes_checked <= since:
+            return False
+        self._repeat_streak, self._repeat_warning = 0, None
+        return True
+
+    async def _moved_late(self) -> bool:
+        """Before a line is skipped, or the run ended, because nothing moved:
+        whether the screen did after all, given the rest of the time the last
+        action has to show."""
+        since = self._changes_checked
+        if since is None or getattr(self.ring, "changes", None) is None:
+            return False
+        left = 0.0
+        if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            left = max(0.0, self._last_dispatch_t + self.cfg.app_response_timeout_s - self.clock.now())
+        return await self.ring.wait_for(lambda _: self.ring.changes > since, left) is not None
+
+    async def _after_repeat(self, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
         was skipped): the run is stuck. A repeat counts only when the screen
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
+        moved = self._moved()
         acts = self._turn_actions
         if not acts:
-            return False  # a turn without actions (say, wait) neither repeats nor resets
-        # Counted, not timed: a changed frame pushed during the turn can carry
-        # the same clock reading as the turn's start where the clock is coarse.
-        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+            return False  # a turn without actions (say, wait) is no repeat
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
         self._prev_actions = list(acts)
-        if len(self._repeat_blocked) == len(acts):
+        if len(self._repeat_blocked) == len(acts) and not moved and not await self._moved_late():
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
         if self._repeat_streak == 1:
-            self.feedback.append(
+            self._repeat_warning = (
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
@@ -2102,6 +2139,7 @@ class Brain:
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
+        self._changes_checked = getattr(self.ring, "changes", None)
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         while turn < self.cfg.max_turns:
@@ -2146,7 +2184,6 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
-            changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
             turn_task = asyncio.create_task(self._turn(turn))
@@ -2228,7 +2265,7 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
-                    if self._after_repeat(changes0, result):
+                    if await self._after_repeat(result):
                         break
                     if turn < self.cfg.max_turns:
                         self._done_summary = None
@@ -2246,7 +2283,7 @@ class Brain:
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
-                    if not self.cfg.dry_run and self._after_repeat(changes0, result):
+                    if not self.cfg.dry_run and await self._after_repeat(result):
                         break
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
@@ -2267,7 +2304,7 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
-            if self._after_repeat(changes0, result):
+            if await self._after_repeat(result):
                 break
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.

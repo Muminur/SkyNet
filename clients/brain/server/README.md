@@ -785,7 +785,9 @@ All offline; every URL is http://127.0.0.1.
 - A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
   bytes differ (a blinking caret), as in Python. Such a frame only ends the
   wait after a line (the caret in a field just clicked), and then a click,
-  Return or typing is not called a failure.
+  Return or typing is not called a failure. A change that comes later still
+  counts for the turn before: a line is skipped as a repeat, or the task ended,
+  only when the screen did not move up to that moment.
 - After a rejected line (`click #99`) the rest of the reply does not run, as
   in Python, except letting go of what is held and the moves of a drag under
   way. A rejected drawing, `say`, `note` or `inspect` stops nothing, nor does

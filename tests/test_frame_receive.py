@@ -149,6 +149,29 @@ def test_other_bytes_end_the_wait_after_an_action(session, rect, counted):
     asyncio.run(go())
 
 
+def test_a_frame_captured_before_the_action_does_not_end_the_wait(session):
+    """Its pixels come after the acknowledgement; its metadata says how old they are."""
+    a, b, c = pictures(3)
+
+    async def go():
+        session.media(packet(1, a))
+        await session.receive(meta(1, changed_rect=[0, 0, 32, 32]))
+        t = session.ring.newest().t
+        waiting = asyncio.create_task(session.ring.wait_reaction_after(t, 3600, client_t=0.4))
+        await asyncio.sleep(0.02)
+        session.media(packet(2, b))
+        await asyncio.sleep(0.02)  # the pixels end the first wait
+        await session.receive(meta(2, changed_rect=[0, 0, 8, 8], captured=0.3))
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        session.media(packet(3, c))
+        await session.receive(meta(3, changed_rect=[0, 0, 8, 8], captured=0.7))
+        async with asyncio.timeout(20):
+            assert (await waiting).seq == 3
+
+    asyncio.run(go())
+
+
 def test_a_changed_frame_counts_when_the_client_does_not_say_what_changed(session):
     a, b, c, d = pictures(4)
 

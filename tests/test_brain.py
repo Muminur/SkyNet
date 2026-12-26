@@ -584,6 +584,65 @@ def test_a_caret_after_a_click_ends_the_wait_and_is_no_screen_change():
     assert "screen change after" not in _context(provider, 1)
 
 
+def _caret_then_page(brain, page_after):
+    """Each click shows a caret at once, which ends the wait for the screen, and
+    the new page only later: `page_after(push)` says when."""
+    run = brain.executor.execute
+
+    def push(what, rect):
+        jpeg = b"\xff\xd8" + what + bytes([brain.ring.seq])
+        f = brain.ring.push(Frame(jpeg, 1280, 831, brain.clock.now() + 0.05, display=DISPLAY))
+        f.meta["changed_rect"] = rect
+        brain.ring.told(f)
+        brain.ring.notify()
+
+    async def execute(cmd, frame):
+        res = await run(cmd, frame)
+        if cmd.verb == "click":
+            brain.ring.told(brain.ring.newest())
+            push(b"caret", [])
+            page_after(lambda: push(b"page", [0, 0, 900, 700]))
+        return res
+
+    brain.executor.execute = execute
+
+
+def test_a_page_that_comes_after_the_caret_is_progress():
+    """A wizard: the same click each turn. The turn's check runs before the
+    page is there, but the page counts before the next turn is judged."""
+    brain, provider, backend, _ = _live(["click 900 700\n"] * 5 + ['done "ok"\n'], max_turns=8)
+    brain.cfg.verify_done, brain.cfg.app_response_timeout_s = False, 60
+    waiting = []
+    _caret_then_page(brain, waiting.append)
+    check = brain._after_repeat
+
+    async def then_page(result):
+        ended = await check(result)
+        while waiting:
+            waiting.pop()()
+        return ended
+
+    brain._after_repeat = then_page
+    result = asyncio.run(brain.run("finish the setup wizard"))
+    assert result.status == "done" and _clicks(backend) == 5
+    assert not any("exactly the same actions" in _context(provider, i) for i in range(len(provider.calls)))
+
+
+def test_a_click_is_not_skipped_while_the_page_may_still_come():
+    brain, _, backend, _ = _live(["click 900 700\n"] * 5 + ['done "ok"\n'], max_turns=8)
+    brain.cfg.verify_done, brain.cfg.app_response_timeout_s = False, 60
+    # A model faster than the app: the page comes when the next turn is under way.
+    _caret_then_page(brain, lambda push: asyncio.get_running_loop().call_later(0.05, push))
+    result = asyncio.run(brain.run("finish the setup wizard"))
+    assert result.status == "done" and _clicks(backend) == 5
+
+
+def test_a_wait_that_is_too_long_is_not_a_question():
+    brain, provider, _, _ = make(['say "Waiting for the download"\nwait 60000\n', 'done "ok"\n'])
+    result = asyncio.run(brain.run("download it"))
+    assert result.status == "done" and "rejected 'wait 60000'" in _context(provider, 1)
+
+
 def test_a_held_key_is_still_let_go_after_a_rejected_line():
     brain, provider, backend, _ = make(["hold shift\nclick 99999 1\nclick 5 5\nrelease shift\n", 'done "ok"\n'])
     asyncio.run(brain.run("t"))
