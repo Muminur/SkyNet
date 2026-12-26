@@ -1661,6 +1661,31 @@
    "plain message with nothing secret",
    "plain message with nothing secret",
    "plain message with nothing secret"
+  ],
+  [
+   "密钥sk-abcdefghijklmnop无效",
+   "密钥[redacted]无效",
+   "密钥[redacted]无效"
+  ],
+  [
+   "éBearer abcdef123456é éxoxb-123456789012 ſbasic abcdef123456",
+   "éBearer [redacted]é é[redacted] ſbasic [redacted]",
+   "éBearer [redacted]é é[redacted] ſbasic [redacted]"
+  ],
+  [
+   "密AQ.Ab3dEf6hIj9kLm2nOp5qRs8t密AIzaSyA1234567890123456789012345678901密",
+   "密[redacted]密[redacted]密",
+   "密[redacted]密[redacted]密"
+  ],
+  [
+   "密Signature=abcdef123456密eyJhbGciOiJI.eyJzdWIi.abcdEFGH密vck_abcdefghijklmnopqrst",
+   "密Signature=[redacted]",
+   "密Signature=[redacted]"
+  ],
+  [
+   "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
+   "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
+   "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx"
   ]
  ],
  "local": [

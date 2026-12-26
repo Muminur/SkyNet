@@ -8,13 +8,17 @@ import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from skynet.config import Config, ConfigError, load_config
-from skynet.decide import Question
+from skynet.decide import Question, structured
 from skynet.decide.jev import JevDecider
+from skynet.decide.nemotron import NemotronDecider
+from skynet.decide.openai_decisions import OpenAIDecisions
 from skynet.providers import _http, chatgpt
 from skynet.providers._http import aclose_all, sse_json
 from skynet.providers.anthropic import AnthropicProvider
@@ -24,7 +28,11 @@ from skynet.providers.gemini_computer_use import GeminiComputerUseProvider
 from skynet.providers.openai_compatible import OpenAICompatibleProvider
 from skynet.providers.openai_responses import OpenAIResponses
 from skynet.providers.vercel import VercelProvider
+from skynet.redact import MARK, error_text, redact
+from skynet.server import session
+from skynet.types import Frame
 
+from test_brain import make as make_brain
 from test_chatgpt_provider import MemoryTransport, fake_codex
 
 MSGS = [Message("user", "hi")]
@@ -272,9 +280,17 @@ def test_a_sign_in_is_noticed_by_the_next_task():
         try:
             with pytest.raises(ProviderError, match="not signed in"):
                 await p.warm()
+            # The checks of a decider take that as it is for a while.
+            check = chatgpt.ChatGPTProvider("", argv=["codex", "sign-in"], transport_factory=factory)
+            check.for_checks = True
+            for _ in range(3):
+                with pytest.raises(ProviderError, match="not signed in"):
+                    await check.warm()
+            assert len(started) == 1
             account["now"] = {"type": "chatgpt"}
             await p.warm()
             await p.warm()
+            await check.warm()
         finally:
             for peer in peers:
                 peer.cancel()
@@ -284,29 +300,121 @@ def test_a_sign_in_is_noticed_by_the_next_task():
     assert len(started) == 2, "one before the sign-in, one after"
 
 
-TIMES = ["risk_timeout_s", "app_response_timeout_s", "partial_every_s", "pointer_max_seconds"]
-
-
-@pytest.mark.parametrize("name", TIMES)
-def test_a_time_setting_that_cannot_be_waited_for_is_refused_by_name(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("name", ["risk_timeout_s", "app_response_timeout_s"])
+def test_a_wait_no_brain_can_keep_is_refused_by_name_and_file(tmp_path, monkeypatch, name):
     file = tmp_path / "c.toml"
-    for bad in ("-1", "1e300", "inf", "nan"):
+    for bad in ("-1", "1e300", "inf", "-inf", "nan"):
         file.write_text(f"{name} = {bad}\n", encoding="utf-8")
-        with pytest.raises(ConfigError, match=name):
+        with pytest.raises(ConfigError, match=name) as e:
             load_config(file)
-    for good in (0.5, 0.0):
-        file.write_text(f"{name} = {good}\n", encoding="utf-8")
-        assert getattr(load_config(file), name) == good
+        assert str(file) in str(e.value)
+    for given, used in ((0.5, 0.5), (0.0, 0.0), (1e12, 1e9)):
+        file.write_text(f"{name} = {given}\n", encoding="utf-8")
+        assert getattr(load_config(file), name) == used
     monkeypatch.setenv(f"SKYNET_{name.upper()}", "-1")
     with pytest.raises(ConfigError, match=name):
         load_config(file)
 
 
-def test_an_endless_task_time_is_refused(tmp_path):
+@pytest.mark.parametrize("name", ["partial_every_s", "pointer_max_seconds", "max_seconds"])
+def test_a_time_that_is_only_compared_may_be_anything_but_no_number(tmp_path, name):
     file = tmp_path / "c.toml"
-    for bad in ("1e300", "inf", "nan"):
-        file.write_text(f"max_seconds = {bad}\n", encoding="utf-8")
-        with pytest.raises(ConfigError, match="max_seconds"):
+    for bad in ("inf", "-inf", "nan"):
+        file.write_text(f"{name} = {bad}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match=name):
             load_config(file)
-    file.write_text("max_seconds = -1\n", encoding="utf-8")
-    assert load_config(file).max_seconds == -1 and Config().max_seconds > 0
+    for odd in ("-1", "0", "1e300"):
+        file.write_text(f"{name} = {odd}\n", encoding="utf-8")
+        assert getattr(load_config(file), name) == float(odd)
+
+
+KEYS = [
+    "sk-abcdefghijklmnop",
+    "xoxb-123456789012",
+    "vck_abcdefghijklmnopqrst",
+    "AIzaSyA1234567890123456789012345678901",
+    "AQ.Ab3dEf6hIj9kLm2nOp5qRs8t",
+    "eyJhbGciOiJI.eyJzdWIi.abcdEFGH",
+    "Bearer abcdef123456",
+    "Signature=abcdef123456",
+]
+
+
+@pytest.mark.parametrize("beside", ["\u5bc6\u94a5", "\u00e9", "e\u0301", "\u017f", " "])
+def test_a_key_or_url_beside_a_letter_of_any_script_is_found(beside):
+    for key in KEYS:
+        text = f"{beside}{key}{beside}{beside}{key}\u65e0"
+        for out in (redact(text), error_text(text)):
+            assert MARK in out and key.split("=")[-1].split(" ")[-1] not in out, (text, out)
+    out = error_text(f"{beside}https://h/v1/x?session=abc{beside}")
+    assert "https://h/" in out and "session" not in out
+    assert redact("task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx") == "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx"
+
+
+def test_a_decider_that_uses_codex_is_one_of_checks():
+    decider = structured.create("chatgpt:", Config())
+    assert decider.provider.for_checks and not chatgpt.ChatGPTProvider("").for_checks
+
+
+def test_a_key_at_the_cut_of_a_codex_message_is_not_left_half():
+    t = chatgpt.ProcessTransport(["codex"])
+    t._err.append("sk-" + "a1" * 20 + " y" * 190)
+    assert "a1" not in t.stderr_tail()
+    assert "sk-a" not in chatgpt.shown("x" * 190 + " sk-abcdefghijklmnopqrstuvwxyz")
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda url: JevDecider(api_key="fake", base_url=url),
+        lambda url: OpenAIDecisions(api_key="fake", base_url=url),
+        lambda url: NemotronDecider(base_url=url),
+    ],
+    ids=["jev", "openai", "nemotron"],
+)
+def test_where_a_decider_is_redirected_to_is_not_told(make):
+    """Not in the line the brain prints, nor in the run log."""
+    to = "https://login.invalid/in?ticket=hunter2hunter2"
+    with server(lambda h: send(h, b"", status=302, Location=to)) as (url, _):
+        brain, *_ = make_brain("", decider=make(url))
+        printed, logged = [], []
+        brain.print = printed.append
+        brain.telemetry = SimpleNamespace(event=lambda kind, **kw: logged.append((kind, kw)))
+        question = Question("done", "predicate", "Open?")
+        assert run(lambda: brain._decide([question], text="hi")) is None
+    assert "302" in printed[0] and logged[0][0] == "decision_error"
+    assert "hunter2" not in f"{printed}{logged}" and "login.invalid" not in f"{printed}{logged}"
+
+
+class SlowDecider:
+    """Never answers; notes whether a server may take minutes to begin."""
+
+    def __init__(self):
+        self.asked = asyncio.Event()
+
+    async def decide(self, questions, **_):
+        self.loaded = _http._loaded.get()
+        self.asked.set()
+        await asyncio.Event().wait()
+
+
+def test_a_decide_call_waits_no_minutes_and_ends_on_stop(monkeypatch):
+    async def go():
+        slow = SlowDecider()
+        monkeypatch.setattr(session, "get_decider", lambda *_: slow)
+        s = session.Session(Config(decider="fake"))
+        s.emit = AsyncMock()
+        s.capture = SimpleNamespace(stop=Mock())
+        s.ring.push(Frame(b"jpeg", 64, 40, s.clock.now()))
+        try:
+            question = {"name": "q", "kind": "predicate", "instructions": "Open?"}
+            call = asyncio.create_task(s.call("decide", questions=[question]))
+            await asyncio.wait_for(slow.asked.wait(), 20)
+            await s.stop()
+            with pytest.raises(ValueError, match="interrupted"):
+                await asyncio.wait_for(call, 20)
+            assert slow.loaded and not _http._loaded.get() and not s.asks
+        finally:
+            await s.close()
+
+    asyncio.run(go())

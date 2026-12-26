@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use common::{Reply, error, serve, serve_full, sse};
 use serde_json::{Value, json};
-use skynet_brain::decider::{Decider, StructuredDecider, risk, step_done, structured_payload, target};
+use skynet_brain::decider::{
+    Decider, JevDecider, NemotronDecider, OpenAIDecisions, StructuredDecider, risk, step_done, structured_payload, target,
+};
 use skynet_brain::http::CallError;
 use skynet_brain::provider::{
     Anthropic, ChatCompletions, Cut, Gemini, Image, Message, OpenAIResponses, Provider, Request, Served, anthropic_payload,
@@ -232,6 +234,22 @@ fn a_redirect_and_a_reply_that_is_no_stream_are_clear_errors() {
             assert!(!e.transient(), "{api}: {e:?}");
         }
         assert_eq!(m.requests.lock().unwrap().len(), 4, "{api}: nothing is followed or sent again");
+    }
+}
+
+/// The decider services say it as clearly.
+#[test]
+fn a_decider_says_that_it_was_redirected() {
+    for kind in ["openai", "jev", "nemotron"] {
+        let page = Reply { status: 302, content_type: "text/html", body: "<html>Sign in</html>".into(), chunk: 4096 };
+        let m = serve_full(vec![(page, "Location: https://login.example/?token=abcdefghijklmnop1234567890\r\n", false)]);
+        let mut d: Box<dyn Decider> = match kind {
+            "openai" => Box::new(OpenAIDecisions { key: Some(KEY.into()), base_url: m.base.clone() }),
+            "jev" => Box::new(JevDecider::new("m", Some(KEY.into()), &m.base, false)),
+            _ => Box::new(NemotronDecider::new("m", &m.base)),
+        };
+        let e = d.decide(&[step_done()], "x", &[], None).unwrap_err().to_string();
+        assert!(e.contains("HTTP 302 from 127.0.0.1: a redirect") && !e.contains("login"), "{kind}: {e}");
     }
 }
 

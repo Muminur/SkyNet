@@ -581,6 +581,9 @@ impl Decider for OpenAIDecisions {
         let timeout = timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30));
         let resp = crate::http::post_json(&url, &headers, &body, Some(timeout))
             .map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
+        if let Some(e) = crate::http::redirected(resp.status, &resp.host) {
+            return Err(DecideError::Failed(e));
+        }
         if resp.status >= 400 {
             let (status, host) = (resp.status, resp.host.clone());
             let reason = crate::redact::safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), 200);
@@ -712,6 +715,9 @@ fn post_systemone(url: &str, headers: &[(&str, String)], body: &Value, timeout: 
     let resp = crate::http::post_json(url, &h, &body.to_string(), Some(timeout))
         .map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
     let (status, host) = (resp.status, resp.host.clone());
+    if let Some(e) = crate::http::redirected(status, &host) {
+        return Err(DecideError::Failed(e));
+    }
     let bytes = resp.bytes(1 << 20).map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
     Ok((status, host, bytes))
 }

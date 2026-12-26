@@ -8,6 +8,7 @@
 //! (`cancel::scope`) or under a `cancel::deadline` the network runs on a
 //! helper thread, so neither ever waits for a silent server.
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read};
 #[cfg(not(feature = "tls"))]
 use std::io::Write;
@@ -278,6 +279,24 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout: Option<Duration>) -> 
     request("GET", url, headers, None, timeout)
 }
 
+thread_local! {
+    static LOADED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, whose requests on this thread wait no longer for a server at an
+/// `http://` address than for any other: no `LOADING_TIMEOUT`.
+pub fn no_loading<T>(f: impl FnOnce() -> T) -> T {
+    let before = LOADED.replace(true);
+    let r = f();
+    LOADED.set(before);
+    r
+}
+
+/// How long a server at an `http://` address may take to begin, and then each read.
+fn local_limits() -> (Duration, Option<Duration>) {
+    if LOADED.get() { (READ_TIMEOUT, None) } else { (LOADING_TIMEOUT, Some(READ_TIMEOUT)) }
+}
+
 /// One request. In a job's `cancel::scope` a stop ends it at once, and under a
 /// `cancel::deadline` the time does, whatever the server does; the helper
 /// thread then goes with the next bytes that come, or when its read times out.
@@ -292,7 +311,8 @@ fn request(
         return Err(format!("header {k} {LINE_BREAK}"));
     }
     if timeout.is_none() && url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
-        return request_relayed(method, url, headers, body, Some(LOADING_TIMEOUT), Some(READ_TIMEOUT));
+        let (first, then) = local_limits();
+        return request_relayed(method, url, headers, body, Some(first), then);
     }
     if crate::cancel::current().is_none() && crate::cancel::left().is_none() {
         return request_here(method, url, headers, body, timeout);
@@ -329,14 +349,19 @@ fn request_relayed(
     }
     // Bounded: a reader that falls behind slows the server down, as a socket does.
     let (tx, rx) = sync_channel::<Piece>(16);
-    // Set when nobody waits any more, for whatever reason: the helper then
-    // hangs up, and does not send again.
-    let gone = Gone(Arc::new(AtomicBool::new(false)));
-    let (job, service, t0) = (gone.0.clone(), url.clone(), std::time::Instant::now());
+    // When nobody waits any more, for whatever reason, the helper's connection
+    // is shut down, and it does not send again.
+    let gone = Gone(Default::default());
+    let (call, service, t0) = (gone.0.clone(), url.clone(), std::time::Instant::now());
     std::thread::Builder::new()
         .name("skynet-http".into())
         .spawn(move || {
-            let _job = crate::cancel::scope(job);
+            let _job = crate::cancel::scope(call.gone.clone());
+            let ended = call.clone();
+            #[cfg(feature = "tls")]
+            let request_here = |m: &str, u: &str, h: &[(&str, String)], b: Option<&[u8]>, t| {
+                crate::keepalive::during(call, || request_here(m, u, h, b, t))
+            };
             let headers: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             let mut resp = match request_here(&method, &url, &headers, body.as_deref(), timeout) {
                 Ok(r) => r,
@@ -356,6 +381,9 @@ fn request_relayed(
                     r => r.map(|n| buf[..n].to_vec()),
                 };
                 let last = !matches!(&piece, Ok(b) if !b.is_empty());
+                if last {
+                    ended.over();
+                }
                 if tx.send(Piece::Body(piece)).is_err() || last {
                     return;
                 }
@@ -395,12 +423,31 @@ fn gave_up(service: &str) {
     let _ = service;
 }
 
-/// Set when it drops.
-struct Gone(Arc<AtomicBool>);
+#[cfg(feature = "tls")]
+use crate::keepalive::Call;
+
+/// Without a client that keeps connections, only the flag.
+#[cfg(not(feature = "tls"))]
+#[derive(Default)]
+struct Call {
+    gone: Arc<AtomicBool>,
+}
+
+#[cfg(not(feature = "tls"))]
+impl Call {
+    fn give_up(&self) {
+        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn over(&self) {}
+}
+
+/// Gives the call up when it drops.
+struct Gone(Arc<Call>);
 
 impl Drop for Gone {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.give_up();
     }
 }
 
@@ -799,6 +846,13 @@ pub fn retry_info(err: &serde_json::Value) -> Option<Duration> {
     (0.0..1e9).contains(&seconds).then(|| Duration::from_secs_f64(seconds))
 }
 
+/// What to say of a reply that is a redirect, None for any other.
+pub fn redirected(status: u16, host: &str) -> Option<String> {
+    (300..400)
+        .contains(&status)
+        .then(|| format!("HTTP {status} from {host}: a redirect, which is not followed; check the server's address in the settings"))
+}
+
 /// What a reply with an error status says: `HTTP <status> from <host>:
 /// <scrubbed reason>`, the reason cut to `limit`. A redirect (a moved or wrong
 /// address, a sign-in page) is one too: it is never followed, and where it
@@ -806,8 +860,7 @@ pub fn retry_info(err: &serde_json::Value) -> Option<Duration> {
 pub fn refused(resp: Response, limit: usize) -> CallError {
     let (status, host, retry_after) = (resp.status, resp.host.clone(), resp.retry_after());
     let body = resp.bytes(1 << 20).unwrap_or_default();
-    if (300..400).contains(&status) {
-        let text = format!("HTTP {status} from {host}: a redirect, which is not followed; check the server's address in the settings");
+    if let Some(text) = redirected(status, &host) {
         return CallError { text, status: Some(status), ..Default::default() };
     }
     let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -947,6 +1000,8 @@ mod tests {
             assert_eq!(r.read_chunk(100), Err("timed out".into()));
             assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
         }
+        assert_eq!(no_loading(local_limits), (READ_TIMEOUT, None));
+        assert_eq!(local_limits(), (LOADING_TIMEOUT, Some(READ_TIMEOUT)));
         const { assert!(LOADING_TIMEOUT.as_secs() >= 300 && READ_TIMEOUT.as_secs() <= 60) };
     }
 

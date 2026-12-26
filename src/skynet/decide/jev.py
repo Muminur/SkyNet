@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..providers._http import client
+from ..providers._http import client, http_error
 from .structured import answers, levels, validate
 
 
@@ -97,7 +97,8 @@ class JevDecider:
             headers=headers,
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
-        response.raise_for_status()
+        if not response.is_success:
+            raise http_error(response, response.content, limit=200)
         return systemone_answers(questions, response.json(), self.name, start)
 
 

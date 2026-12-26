@@ -291,10 +291,10 @@ fn tool_called(msg: &Value) -> &str {
     msg["params"]["name"].as_str().filter(|_| called).unwrap_or_default()
 }
 
-/// Whether a stop that comes after `msg` is meant for it too: it acts, or
-/// starts something that does.
+/// Whether a stop that comes after `msg` is meant for it too: it acts, starts
+/// something that does, or asks a model about the screen.
 fn acts(msg: &Value) -> bool {
-    ["skynet_act", "skynet_point", "skynet_run_task"].contains(&tool_called(msg))
+    ["skynet_act", "skynet_point", "skynet_run_task", "skynet_decide"].contains(&tool_called(msg))
 }
 
 /// The messages of one stdio client. They are answered one after another, in
@@ -328,18 +328,29 @@ impl Line {
 
     fn stop(&self, msg: &Value) -> Option<Value> {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        let doing = self.acting.load(Ordering::SeqCst);
         let mut reply = handle(&self.bridge, msg);
-        // A call that had begun, but reached the brain after this stop did,
-        // goes on: stopped again, until none does.
-        for _ in 0..5 {
-            let end = Instant::now() + Duration::from_millis(300);
-            while self.acting.load(Ordering::SeqCst) && Instant::now() < end {
+        // The call that was on its way may have reached the brain only after
+        // this stop did: stopped once more if it does not end now. Only once
+        // and soon, for the brain stops whatever runs: also what the person
+        // starts in the app in that moment. A call that goes on even then is
+        // not called stopped.
+        let ends = |within: u64| {
+            let end = Instant::now() + Duration::from_millis(within);
+            while doing && self.acting.load(Ordering::SeqCst) {
+                if Instant::now() >= end {
+                    return false;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !self.acting.load(Ordering::SeqCst) {
-                break;
-            }
+            true
+        };
+        if !ends(250) {
             reply = handle(&self.bridge, msg);
+            if !ends(1000) {
+                let result = tool_error("The stop was sent, but the call before it has not ended yet: send skynet_stop again");
+                return Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}));
+            }
         }
         reply
     }
@@ -357,17 +368,16 @@ fn say(reply: Option<Value>) {
 /// what came is answered.
 pub fn serve_stdio(cfg: Config) {
     let line = Arc::new(Line { bridge: Bridge::new(cfg), stops: AtomicU64::new(0), acting: AtomicBool::new(false) });
-    let (tx, rx) = channel::<(Value, u64)>();
+    // A line's messages, each with the stops that came before it, or with its
+    // answer when it is a stop; and whether they came as a batch.
+    type Came = (Value, Result<u64, Option<Value>>);
+    let (tx, rx) = channel::<(Vec<Came>, bool)>();
     let worker = line.clone();
     let work = std::thread::spawn(move || {
-        for (msg, stops) in rx {
-            say(match &msg {
-                Value::Array(batch) => {
-                    let replies: Vec<Value> = batch.iter().filter_map(|m| worker.work(m, stops)).collect();
-                    (!replies.is_empty()).then_some(Value::Array(replies))
-                }
-                one => worker.work(one, stops),
-            });
+        for (came, batch) in rx {
+            let answer = |(msg, stops): Came| stops.map_or_else(|answered| answered, |n| worker.work(&msg, n));
+            let mut replies: Vec<Value> = came.into_iter().filter_map(answer).collect();
+            say(if batch { (!replies.is_empty()).then_some(Value::Array(replies)) } else { replies.pop() });
         }
     });
     let mut stdin = std::io::stdin().lock();
@@ -383,7 +393,14 @@ pub fn serve_stdio(cfg: Config) {
             Err(_) => say(Some(rpc_error(Value::Null, -32700, "Parse error"))),
             Ok(msg) if tool_called(&msg) == "skynet_stop" => say(line.stop(&msg)),
             Ok(msg) => {
-                let _ = tx.send((msg, line.stops.load(Ordering::SeqCst)));
+                let batch = msg.is_array();
+                let msgs = if let Value::Array(all) = msg { all } else { vec![msg] };
+                let came = msgs.into_iter().map(|m| {
+                    // Done now; in a batch the answer comes with the others.
+                    let stops = if tool_called(&m) == "skynet_stop" { Err(line.stop(&m)) } else { Ok(line.stops.load(Ordering::SeqCst)) };
+                    (m, stops)
+                });
+                let _ = tx.send((came.collect(), batch));
             }
         }
     }
@@ -496,6 +513,17 @@ mod tests {
     fn bridge() -> Bridge {
         // No brain: every call goes to the local session.
         Bridge { cfg: Config::default(), target: Target::Local, local: Mutex::new(None) }
+    }
+
+    #[test]
+    fn a_stop_is_for_a_decide_too_and_never_claims_what_did_not_happen() {
+        let call = |name: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}});
+        let line = Line { bridge: bridge(), stops: AtomicU64::new(1), acting: AtomicBool::new(false) };
+        let late = line.work(&call("skynet_decide"), 0).unwrap().to_string();
+        assert!(late.contains("stopped before it began"), "{late}");
+        assert_eq!(line.stop(&call("skynet_stop")).unwrap()["result"]["isError"], false);
+        line.acting.store(true, Ordering::SeqCst); // a call that does not end
+        assert_eq!(line.stop(&call("skynet_stop")).unwrap()["result"]["isError"], true);
     }
 
     #[test]

@@ -4,15 +4,16 @@
 //! headers, and the timeouts, are given with each request (`http.rs`). A
 //! connection is kept once its reply was read to the end.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, ShutdownHandle, Transport};
 
 use crate::http::{CONNECT_TIMEOUT, USER_AGENT, WRITE_TIMEOUT};
 
@@ -121,6 +122,79 @@ pub fn send<R>(url: &str, send: impl Fn(Duration) -> Result<R, ureq::Error>) -> 
     if lost && !sent.opened && !sent.answered && wanted { send(Duration::ZERO) } else { r }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One call, for the thread that waits for it: another thread (`during`)
+/// does the reading, in one long wait, and `give_up` ends that wait by
+/// shutting the socket down. (Not by reading in short steps: a socket is not
+/// to be used again once a receive on it timed out.)
+#[derive(Default)]
+pub struct Call {
+    pub gone: Arc<AtomicBool>,
+    wire: Mutex<Option<Arc<Wire>>>,
+}
+
+/// A connection, and the call it serves now.
+#[derive(Default)]
+struct Wire {
+    socket: Mutex<Option<Weak<dyn ShutdownHandle>>>,
+    call: Mutex<Weak<Call>>,
+}
+
+impl std::fmt::Debug for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wire")
+    }
+}
+
+thread_local! {
+    static CALL: RefCell<Option<Arc<Call>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, whose requests on this thread belong to `call`.
+pub fn during<T>(call: Arc<Call>, f: impl FnOnce() -> T) -> T {
+    CALL.set(Some(call));
+    let r = f();
+    CALL.set(None);
+    r
+}
+
+impl Call {
+    /// Nobody waits any more: hang up, now or as soon as there is a connection.
+    pub fn give_up(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        let Some(wire) = lock(&self.wire).take() else { return };
+        // Locked until it is shut down: no other call takes it over meanwhile.
+        let user = lock(&wire.call);
+        if std::ptr::eq(user.as_ptr(), self)
+            && let Some(socket) = lock(&wire.socket).as_ref().and_then(Weak::upgrade)
+        {
+            socket.shutdown();
+        }
+    }
+
+    /// The reply was read to its end: its connection may serve others now.
+    pub fn over(&self) {
+        lock(&self.wire).take();
+    }
+}
+
+impl Wire {
+    /// This thread's call, if any, uses the connection from now on.
+    fn used_here(self: &Arc<Wire>) {
+        let call = CALL.with_borrow(Clone::clone);
+        *lock(&self.call) = call.as_ref().map(Arc::downgrade).unwrap_or_default();
+        if let Some(call) = call {
+            *lock(&call.wire) = Some(self.clone());
+            if call.gone.load(Ordering::SeqCst) {
+                call.give_up();
+            }
+        }
+    }
+}
+
 /// ureq's own connector, noting for `send` what the connections do. ureq
 /// opens and uses them on the thread that calls it, or that reads the reply.
 #[derive(Debug)]
@@ -131,12 +205,32 @@ impl Connector for Watch {
 
     fn connect(&self, details: &ConnectionDetails, chained: Option<()>) -> Result<Option<Watched>, ureq::Error> {
         SENT.set(Sent { opened: true, ..SENT.get() });
-        Ok(self.0.connect(details, chained)?.map(|t| Watched(t, origin(details.uri))))
+        let wire = Arc::new(Wire::default());
+        let (mine, agents) = (wire.clone(), details.register_shutdown.clone());
+        // As soon as there is a socket: before the TLS handshake too.
+        let register = move |socket: Weak<dyn ShutdownHandle>| {
+            *lock(&mine.socket) = Some(socket.clone());
+            mine.used_here();
+            agents(socket)
+        };
+        let details = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: Arc::new(register),
+        };
+        Ok(self.0.connect(&details, chained)?.map(|t| Watched(t, origin(details.uri), wire)))
     }
 }
 
 #[derive(Debug)]
-struct Watched(Box<dyn Transport>, String);
+struct Watched(Box<dyn Transport>, String, Arc<Wire>);
 
 impl Watched {
     /// Passes `r` on, noting a service that did not take or send a byte in time.
@@ -146,35 +240,6 @@ impl Watched {
         }
         r
     }
-
-    /// `await_input` that ends soon after nobody waits for the reply any more
-    /// (`cancel::scope`), and with it the connection: a model server of the
-    /// person's own works on a request for as long as someone listens, and
-    /// the next one waits behind it. Not under TLS, where a read is not taken
-    /// up again once it stopped half way.
-    fn await_wanted(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let job = crate::cancel::current();
-        if job.is_none() || self.0.is_tls() {
-            return self.0.await_input(timeout);
-        }
-        const STEP: Duration = Duration::from_millis(250);
-        let whole = NextTimeout { per_read: None, ..timeout.for_read() };
-        let start = std::time::Instant::now();
-        loop {
-            let left = whole.after.saturating_sub(start.elapsed());
-            if left <= STEP {
-                // 0 would be no limit at all.
-                return self.0.await_input(NextTimeout { after: left.max(Duration::from_millis(1)).into(), ..whole });
-            }
-            match self.0.await_input(NextTimeout { after: STEP.into(), ..whole }) {
-                Err(ureq::Error::Timeout(_)) if crate::cancel::is_set(&job) => {
-                    return Err(ureq::Error::Io(ErrorKind::ConnectionAborted.into()));
-                }
-                Err(ureq::Error::Timeout(_)) => {}
-                came => return came,
-            }
-        }
-    }
 }
 
 impl Transport for Watched {
@@ -183,12 +248,13 @@ impl Transport for Watched {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.2.used_here(); // a kept connection may serve another call now
         let sent = self.0.transmit_output(amount, timeout);
         self.noted(sent)
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let came = self.await_wanted(timeout);
+        let came = self.0.await_input(timeout);
         let came = self.noted(came)?;
         if came {
             SENT.set(Sent { answered: true, ..SENT.get() });
@@ -213,6 +279,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use super::{DefaultResolver, Lookup, NextTimeout, Resolver, Uri, agent};
     use crate::http;
     use crate::provider::{Anthropic, ChatCompletions, Gemini, Message, OpenAIResponses, Provider, Request};
     use crate::stt::{GeminiTranscription, Stt};
@@ -341,13 +408,14 @@ mod tests {
     fn a_server_on_this_computer_is_found_at_once_and_keeps_its_connection() {
         let s = serve(|_| answer(OK));
         let url = s.url.replace("127.0.0.1", "localhost");
-        let t0 = Instant::now();
+        let uri: Uri = url.parse().unwrap();
+        let found = Lookup(DefaultResolver::default()).resolve(&uri, agent().config(), NextTimeout::default()).unwrap();
+        assert!(found[0].is_ipv4(), "{found:?}");
         for in_job in [false, true, true] {
             let _scope = in_job.then(|| crate::cancel::scope(Arc::new(AtomicBool::new(false))));
             assert_eq!(http::post_json(&url, &[], "{}", None).unwrap().bytes(9).unwrap(), b"ok");
             gap();
         }
-        assert!(t0.elapsed() < Duration::from_millis(1800), "{:?}", t0.elapsed());
         assert_eq!((s.accepted(), s.requests().len()), (1, 3));
     }
 
@@ -371,6 +439,31 @@ mod tests {
             assert_eq!(r, Err("timed out".into()), "{reply:?}");
             assert!(hung_up.recv_timeout(Duration::from_secs(5)).is_ok(), "{reply:?}");
         }
+    }
+
+    /// The long wait itself ends, not only the caller's; and what a call that
+    /// is over gives up is not the connection the next one uses.
+    #[test]
+    fn giving_up_ends_the_wait_and_only_its_own_connection() {
+        let s = serve(|n| if n == 0 { Act(vec![], false) } else { answer(OK) });
+        let call = Arc::new(super::Call::default());
+        let (theirs, url) = (call.clone(), s.url.clone());
+        let waits = std::thread::spawn(move || {
+            super::during(theirs, || agent().get(&url).config().proxy(None).build().call().map(|_| ()))
+        });
+        while s.requests().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        call.give_up();
+        assert!(crate::cancel::join_within(waits, Duration::from_secs(20)), "still reading");
+
+        let old = Arc::new(super::Call::default());
+        super::during(old.clone(), || post(&s, "k", Some(Duration::from_secs(20))).unwrap());
+        let next = Arc::new(super::Call::default());
+        super::during(next, || post(&s, "k", Some(Duration::from_secs(20))).unwrap());
+        old.give_up();
+        assert!(post(&s, "k", None).is_ok());
+        assert_eq!((s.accepted(), s.requests().len()), (2, 4), "one connection for the last three");
     }
 
     #[test]

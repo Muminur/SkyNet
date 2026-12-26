@@ -324,6 +324,22 @@ fn a_stop_does_not_wait_for_the_call_it_stops() {
     let never = &replies[place(102)]["result"];
     assert_eq!(never["isError"], true, "{never}");
     assert!(text(never).contains("stopped"), "{never}");
+    // In a batch it is no slower, and what follows it there runs.
+    send(&mut m, 105, "skynet_act", json!({"lines": ["click 30 30"]}));
+    std::thread::sleep(Duration::from_millis(700));
+    let call = |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let batch = json!([
+        call(106, "skynet_act", json!({"lines": ["click 20 20"]})),
+        call(107, "skynet_stop", json!({})),
+        call(108, "skynet_tasks", json!({})),
+    ]);
+    writeln!(m.stdin, "{batch}").unwrap();
+    m.stdin.flush().unwrap();
+    assert_eq!(next(&m, 5)["id"], 105);
+    let all = next(&m, 5);
+    assert_eq!((&all[0]["id"], &all[0]["result"]["isError"]), (&json!(106), &json!(true)), "{all}");
+    assert_eq!(all[1]["result"]["structuredContent"], json!({"stopped": true}), "{all}");
+    assert_eq!(all[2]["result"]["isError"], false, "{all}");
     // What comes after the stop runs again.
     assert_eq!(m.tool("skynet_tasks", json!({}))["isError"], false);
     end.store(true, Ordering::SeqCst);

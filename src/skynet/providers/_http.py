@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
@@ -116,10 +117,24 @@ def http_error(resp: httpx.Response, body: bytes, limit: int = 400) -> ProviderE
     )
 
 
+_loaded: ContextVar[bool] = ContextVar("skynet_loaded", default=False)
+
+
+@contextmanager
+def no_loading() -> Iterator[None]:
+    """In here a server at an http:// address gets no longer than any other: no
+    LOADING_TIMEOUT_S."""
+    token = _loaded.set(True)
+    try:
+        yield
+    finally:
+        _loaded.reset(token)
+
+
 def _not_begun(url: httpx.URL, exc: httpx.ReadTimeout) -> Exception:
     """The error of a reply that did not begin in time. A server that had
     LOADING_TIMEOUT_S is not worth another try, which would wait as long again."""
-    if url.scheme != "http":
+    if url.scheme != "http" or _loaded.get():
         return exc
     return ProviderError(f"{url.host} did not begin to answer in time; it may be stuck loading the model")
 
@@ -130,7 +145,7 @@ async def post_stream(
 ) -> AsyncIterator[httpx.Response]:
     """POST `payload`; the reply is for `reply_lines` to read."""
     t = DEFAULT_TIMEOUT
-    if httpx.URL(url).scheme == "http":
+    if httpx.URL(url).scheme == "http" and not _loaded.get():
         t = httpx.Timeout(connect=t.connect, read=LOADING_TIMEOUT_S, write=t.write, pool=t.pool)
     request = c.build_request("POST", url, headers=headers, json=payload, timeout=t)
     try:

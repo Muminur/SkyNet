@@ -89,6 +89,11 @@ pub fn recv<T>(rx: &Receiver<T>, wait: Duration, flag: &Option<Arc<AtomicBool>>)
         if is_set(flag) {
             return Ok(None);
         }
+        // Even when something is there: a sender that never pauses would be
+        // heard for ever.
+        if self::left().is_some_and(|l| l.is_zero()) {
+            return Err(RecvTimeoutError::Timeout);
+        }
         let left = wait.saturating_sub(start.elapsed());
         match rx.recv_timeout(if flag.is_some() { left.min(STEP) } else { left }) {
             Ok(v) => return Ok(Some(v)),
@@ -144,6 +149,9 @@ mod tests {
                 }
             }
             assert!(over());
+            let (tx, full) = std::sync::mpsc::channel();
+            tx.send(1u8).unwrap();
+            assert_eq!(recv(&full, Duration::from_secs(60), &None), Err(RecvTimeoutError::Timeout), "not even what is there");
         }
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
         assert_eq!(left(), None, "what was there before");

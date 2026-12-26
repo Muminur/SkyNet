@@ -466,17 +466,35 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# Settings somebody waits for, and the longest wait (some 30 years) they take.
-TIME_SETTINGS = ("risk_timeout_s", "app_response_timeout_s", "partial_every_s", "pointer_max_seconds", "max_seconds")
-MAX_TIME_S = 1e9
+MAX_WAIT_S = 1e9  # the longest wait there is, some 30 years: more means the same
+
+
+def _check_times(cfg: Config, files: list[Path]) -> None:
+    """Refuse what no brain can wait for. The Rust brain reads the same file and
+    cannot hold a wait below 0 or without end; the other time settings are only
+    compared (below 0 is as 0, and has always been taken), but nan and inf are
+    no numbers there."""
+    waits = ("risk_timeout_s", "app_response_timeout_s")
+    for name in (*waits, "partial_every_s", "pointer_max_seconds", "max_seconds"):
+        value = getattr(cfg, name)
+        if not math.isfinite(value) or (name in waits and not 0 <= value < 1e18):
+            where = "".join(f" or {f}" for f in files)
+            raise ConfigError(
+                f"{name} must be a number of seconds{', 0 or more' if name in waits else ''}, not {value} "
+                f"(check SKYNET_{name.upper()}{where})"
+            )
+        if name in waits:
+            setattr(cfg, name, min(value, MAX_WAIT_S))
 
 
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
+    files = []
     for p in paths:
         if path is None and not p.is_file():
             continue
+        files.append(p)
         try:
             # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
@@ -511,15 +529,7 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN or the config file)")
-    for name in TIME_SETTINGS:
-        value = getattr(cfg, name)
-        if name == "max_seconds" and value < 0:
-            continue
-        if not 0 <= value <= MAX_TIME_S:  # nan too
-            raise ConfigError(
-                f"{name} must be a number of seconds from 0 to {MAX_TIME_S:.0f} "
-                f"(check SKYNET_{name.upper()} or the config file)"
-            )
+    _check_times(cfg, files)
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(
