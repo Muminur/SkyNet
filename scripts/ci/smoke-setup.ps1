@@ -224,7 +224,7 @@ function Invoke-DryRun {
 if ((Test-Path $installed) -or @(Get-AppEntry).Count -ne 0) { throw 'SkyNet is already installed here' }
 
 Write-Host '== 1. The MSI removes an older SkyNet inside its transaction'
-try { Assert-RemovalInTransaction $Msi } catch { Write-Warning $_ } # until the MSI is fixed
+Assert-RemovalInTransaction $Msi
 
 Write-Host '== 2. A first install'
 Install-Setup 'Installing' $Setup 'install' @('InstallSpeechModel=0')

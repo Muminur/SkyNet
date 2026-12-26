@@ -40,6 +40,19 @@ def test_the_next_speech_model_rolls_back_too():
     assert model.get("ProductCode") == first or schedule(model) == "afterInstallInitialize"
 
 
+def test_cancelling_the_speech_model_keeps_the_new_skynet():
+    """Without a boundary the setup would undo the finished app upgrade too: it
+    can only uninstall the new version then, not bring the old one back."""
+    chain = ET.parse(ROOT / "packaging/windows/bundle.wxs").getroot().find(f"{W}Bundle/{W}Chain")
+    assert chain is not None
+    parts = [(part.tag.removeprefix(W), part.get("Id"), part.get("Vital")) for part in chain]
+    assert parts == [
+        ("MsiPackage", "SkyNet", "yes"),
+        ("RollbackBoundary", "BeforeSpeechModel", "no"),
+        ("MsiPackage", "SpeechModel", "no"),
+    ]
+
+
 def test_wix_is_installed_only_from_checked_packages():
     pins = re.findall(r"^    '([\w.]+)'\s+= '([0-9a-f]{64})'$", INSTALL_WIX, re.M)
     assert [name for name, _ in pins] == ["wix", "WixToolset.Bal.wixext", "WixToolset.Util.wixext"]

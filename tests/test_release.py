@@ -95,6 +95,22 @@ def test_a_tag_that_is_not_on_main_is_refused(repo):
         plan(repo)
 
 
+def test_a_commit_of_a_merged_branch_is_refused(repo):
+    """Its checks are green, but they tried it together with main as it was then."""
+    git(repo, "checkout", "-q", "-b", "work")
+    git(repo, "commit", "-qm", "work", "--allow-empty")
+    git(repo, "tag", "-f", TAG)
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request", "work")
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    git(repo, "checkout", "-q", "--detach", TAG)
+    with pytest.raises(release.Refused, match="merged branch"):
+        plan(repo)
+    git(repo, "tag", "-f", TAG, "main")
+    git(repo, "checkout", "-q", "--detach", TAG)
+    assert plan(repo)["version"] == "1.2.3"
+
+
 def test_without_main_nothing_is_released(repo):
     """A shallow checkout must not read as "on main"."""
     git(repo, "update-ref", "-d", "refs/remotes/origin/main")

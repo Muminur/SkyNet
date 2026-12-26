@@ -78,6 +78,10 @@ def check_tag(root: Path, ref: str, tag: str) -> None:
         raise Refused(f"{tag} is {head}, which is not on main: merge it first")
     if on_main.returncode != 0:
         raise Refused(f"cannot tell whether {tag} is on main: {on_main.stderr.strip()}")
+    # A pull request's checks try its commits merged with main, never alone.
+    line = git(root, "rev-list", "--first-parent", main)
+    if line.returncode != 0 or head not in line.stdout.split():
+        raise Refused(f"{tag} is {head}, a commit of a merged branch, not of main itself: tag the merge commit")
 
 
 def ci_jobs(text: str) -> list[str]:

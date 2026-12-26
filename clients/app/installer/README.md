@@ -61,6 +61,34 @@ upgrade or a repair of a SkyNet without the setup's model
 (`HKCU\Software\SkyNet\Installer` there, `...\SpeechModel` not) leaves it out
 too, unless you tick the option or pass `InstallSpeechModel=1`.
 
+An upgrade that fails or is cancelled while SkyNet itself is installed puts
+the installed version back (see "Version and upgrades" below). Cancelled
+later, while the speech model is installed, it leaves out only the model: the
+new SkyNet stays.
+
+**Errors in the log of an upgrade that worked.** Every upgrade writes these
+four lines to its log, although nothing is wrong:
+
+```
+e000: Error 0x80070003: CreateProcessW failed with return code: 3
+e000: Error 0x80070003: Failed to create embedded process at path: ...\Package Cache\{...}\SkyNet-Setup.exe
+e000: Error 0x80070003: Failed to run bundle as embedded from path: ...\Package Cache\{...}\SkyNet-Setup.exe
+e000: Error 0x80070003: Failed to configure per-user related bundle.
+```
+
+WiX's engine finds the older per-user setup twice (in the 32-bit and the
+64-bit view of the registry, which are one place for a user's own keys),
+removes it, and then cannot start it a second time because it is gone:
+[WiX issue 7675](https://github.com/wixtoolset/issues/issues/7675), not
+something `bundle.wxs` can switch off. The line that says how the upgrade
+ended comes after them:
+
+```
+i399: Apply complete, result: 0x0, restart: None, ba requested restart:  No
+```
+
+`0x0` is success. Any other result, or another `e...` line, is a real problem.
+
 **Uninstall** (Settings > Apps > SkyNet > Uninstall, or `/uninstall`)
 removes SkyNet, the shortcut, the launch-at-login value and the speech
 model the setup installed. From Apps & features the setup window opens on
@@ -98,6 +126,9 @@ wix extension add -g WixToolset.Util.wixext/5.0.2
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Jobs 3
 ```
 
+`scripts\ci\install-wix.ps1` does the first three lines for a release: it
+checks each package's SHA-256 and installs from those files only.
+
 `build-setup.ps1` runs `build-msi.ps1 -Speech`, checks with `dumpbin
 /dependents` (when Visual Studio's C++ tools are there; with `CI` set they
 must be) that every DLL the programs import comes with Windows or ships
@@ -109,8 +140,12 @@ model files in your models folder (or `-ModelDir`) against
 `SHA256SUMS.txt`, printing sizes and SHA-256s. `-NoAppBuild` reuses the
 last MSI, `-OnlineOnly` builds `SkyNet-Setup.exe` alone and `-Toolchain`
 names the rustup toolchain. `.github/workflows/release.yml` runs it with the
-last two for each `v*` tag, installs and removes the result on a clean
-runner, and publishes `SkyNet-Setup.exe` and `SHA256SUMS.txt`.
+last two for each `v*` tag, tries the result on a clean runner
+(`scripts/ci/smoke-setup.ps1`) and publishes `SkyNet-Setup.exe` and
+`SHA256SUMS.txt`. The trial installs the setup, gives the installed app a dry
+run with the Demo model, and removes it. Then it installs the previous
+release, makes an upgrade of it fail and checks that it is back unchanged, and
+upgrades it while it runs.
 
 To sign the setups, sign the programs and the MSIs first (see "Code
 signing"), then each bundle's engine and the bundle:
@@ -186,7 +221,11 @@ passes.
 The MSI version is the workspace version in `clients/Cargo.toml`
 (`major.minor.patch`; a pre-release suffix is refused, an MSI cannot carry
 one). The UpgradeCode never changes: a newer MSI removes the older version
-(`MajorUpgrade`) and keeps the user's settings, keys and login item. An
+(`MajorUpgrade`) and keeps the user's settings, keys and login item. It does
+so inside its own transaction (`Schedule="afterInstallInitialize"`): when the
+upgrade fails or is cancelled, Windows Installer puts the older version back.
+(The MSIs up to 0.3.1 removed it first, and a failed upgrade left no SkyNet;
+what counts is the newer MSI, so upgrading from those is safe too.) An
 older MSI over a newer install stops with a message. Windows Installer
 compares only the first three parts, so every release needs a new
 `major.minor.patch`.
