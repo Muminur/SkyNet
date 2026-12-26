@@ -337,7 +337,12 @@ The real microphone is checked by an ignored test:
   newest first, 25 to a page with search, and one task's actions (plain
   words, the line, ok or not). Kept only on this PC in
   `%LOCALAPPDATA%\SkyNet\history.json`: the newest 200 finished tasks plus
-  this session's unfinished ones, at most 300 actions each (`history.rs`).
+  this session's unfinished ones, at most 300 actions each: the first 100 and
+  the newest 200, with a line that says how many are missing in between
+  (`history.rs`). While a task runs, a thread of its own saves it about once
+  a second; the end of a task, Stop, Esc twice, a new session, closing SkyNet
+  (Windows closing it too) and a crash's own message save what is left, so a
+  power loss costs about the last second (`journal.rs`).
   A task whose session ended under it (a new session, a lost brain, SkyNet
   closed) is *Stopped*.
   A Dry-run task that ran to its end is *Planned*, not Done, and its
@@ -355,6 +360,10 @@ The real microphone is checked by an ignored test:
   time as the Mac copies it (`click 712 116<TAB>0.42 s`; the time
   is the command's clocks from `clock.report`, 0.00 s when none came)
   (`panels.rs`, `session.rs`).
+- *Every save* of settings, History and Memory writes a new file beside the
+  old one, puts it on the disk and then swaps it in, so a power loss leaves
+  the old file or the new one, whole. A file another program holds is waited
+  for, a quarter of a second (`paths.rs`).
 - *A history or memory file SkyNet cannot use* is never written over
   (`userfile.rs`); only a file that is not there counts as empty (a link to
   a file that is not there does not). At start a file another program holds
@@ -378,8 +387,9 @@ The real microphone is checked by an ignored test:
   the only full one, and the newest four. The popover and `app.log` say when
   a file cannot be read or was set aside, and the History window says when
   earlier tasks cannot be read or new ones are not saved yet. Copies set aside
-  stay as they were, so a password masked in History later is not masked in
-  them; delete History's by hand when you do not need them. Clearing Memory
+  stay as they were, except that a password SkyNet learns later is masked in
+  them too (one that is held is tried again every five seconds and when
+  SkyNet closes). Delete History's by hand when you do not need them. Clearing Memory
   deletes `memory.json` and its copies. What it cannot delete is named in the
   Memory window and tried again every five seconds and when SkyNet closes.
   Clearing it while the file is away is final too: one that comes back is
@@ -395,8 +405,8 @@ The real microphone is checked by an ignored test:
   (`memory.rs`, `journal.rs`).
 - *Notes for one app*: pick a running app (named as Windows shows it, with
   its executable when that differs), then add, edit or remove its notes,
-  one at a time or all of them. When a change fails halfway, the notes are
-  put back as they were.
+  one at a time or all of them. Each change is one step of the brain's
+  (`notes --json replace`): it is made whole or not at all.
   The brain stores them (`app-notes.json`) and sends them only while
   SkyNet works in that app; the app runs `skynet-brain notes --json` for
   every change and never edits the file itself. Notes are keyed by the
@@ -404,8 +414,9 @@ The real microphone is checked by an ignored test:
   (`notes.rs`; the app list is `skynet-windows`' `apps.rs` and
   `win/desktop.rs`).
 
-**Updates.** Settings > General > Updates shows this version, when updates were last
-checked and what was found, with "Check now", "Install and restart" and a
+**Updates.** Settings > General > Updates shows this version, when GitHub last
+answered a check and what was found (an automatic check that failed is tried
+again after an hour), with "Check now", "Install and restart" and a
 daily check toggle (off by default). Same scheme as the Mac app and
 `src/skynet/update.py`: the GitHub releases of `Muminur/SkyNet` (drafts
 never, pre-releases only with `"update_prereleases": true` in

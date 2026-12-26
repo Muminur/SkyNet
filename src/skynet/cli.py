@@ -1380,6 +1380,10 @@ def build_parser() -> argparse.ArgumentParser:
     na = nsub.add_parser("add", help='add a note for an app: skynet notes add Mail "Sign emails with Best, Sam"')
     na.add_argument("app")
     na.add_argument("text")
+    np = nsub.add_parser("replace", help="change one note of an app, or remove it when NEW is left out")
+    np.add_argument("app")
+    np.add_argument("old", help="the note as it is now")
+    np.add_argument("new", nargs="?", help="the new text; left out, the note is removed; empty is an error")
     nr = nsub.add_parser("remove", help="forget every note for an app")
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
@@ -1430,6 +1434,9 @@ def cmd_notes(args) -> int:
                         f'so these will not be used. Add them under it: skynet notes add "{shown}" "..."',
                         file=sys.stderr,
                     )
+            case "replace":
+                app, lines = store.replace(args.app, args.old, args.new)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes")
             case "remove":
                 app = store.remove(args.app)
                 if app is None:
@@ -1471,6 +1478,8 @@ def _notes_json(args, cfg, store) -> int:
         match args.notes_cmd or "list":
             case "add":
                 out["app"], _ = store.add(args.app, args.text)
+            case "replace":
+                out["app"], _ = store.replace(args.app, args.old, args.new)
             case "remove":
                 out["app"] = store.remove(args.app)
                 if out["app"] is None:

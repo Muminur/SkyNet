@@ -151,6 +151,11 @@ fn remove_my_data_only_when_asked_and_never_on_an_upgrade() {
     assert!(BUNDLE.contains(r#"<Variable Name="RemoveUserData" Type="numeric" Value="0""#));
     let modify = between(THEME, r#"<Page Name="Modify">"#, "</Page>");
     assert!(modify.contains(r#"<Checkbox Name="RemoveUserData""#));
+    // The last page cannot know how it went: it claims nothing and names the list.
+    let words = include_str!("../../../packaging/windows/theme.wxl");
+    let said = between(words, r#"Id="SuccessUninstallDataText" Value=""#, "\" />");
+    let list = format!(r"[LocalAppDataFolder]Temp\{}", forget::LIST_NAME);
+    assert!(said.ends_with(&list) && !said.contains("were removed"), "{said}");
 }
 
 #[test]
