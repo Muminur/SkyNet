@@ -101,4 +101,18 @@ import Testing
         let small = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: -5), mapping: m, held: &held)
         #expect(small[1].dy == 1)
     }
+
+    /// Half a line goes to the even line, as in Python (`round`) and Rust (`plan.rs`).
+    @Test func scrollRoundsHalfLinesToEven() throws {
+        var held = HeldState()
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        for (px, lines) in [(100, 2), (60, 2), (140, 4), (180, 4), (260, 6), (20, 1), (0, 0)] {
+            for sign in [1, -1] {
+                let y = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: sign * px), mapping: m, held: &held)
+                #expect(y[1].dy == -sign * lines && y[1].dx == 0, "dy \(sign * px)")
+                let x = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: sign * px, dy: 0), mapping: m, held: &held)
+                #expect(x[1].dx == -sign * lines && x[1].dy == 0, "dx \(sign * px)")
+            }
+        }
+    }
 }

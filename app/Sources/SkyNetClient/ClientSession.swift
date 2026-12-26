@@ -1043,7 +1043,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let out = backend.cancellable(by: { self.generation != ticket }) { backend.execute(command, mapping: mapping) }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1068,8 +1068,10 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+            let out = backend.cancellable(by: { self.generation != ticket }) {
+                backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                       axOnly: cmd.ax_only == true)
+            }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -1103,6 +1105,11 @@ public final class ClientSession {
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
             if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+        }
+        if out.error == PostError.noPostAccess.description {
+            overlay?.model.showError("Check Accessibility permission")
+            events.error(ErrorEvent(code: "input_access", message: "SkyNet may not click or type on this Mac. Allow it in "
+                + "System Settings > Privacy & Security > Accessibility, then try again."))
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {

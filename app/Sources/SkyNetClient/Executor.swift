@@ -151,6 +151,10 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    /// The user stopped while the command ran (`cancelled`).
+    struct Stopped: Error, CustomStringConvertible {
+        let description = "stopped: the user stopped this command; held keys and buttons were released"
+    }
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
@@ -160,6 +164,26 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+
+    /// The two pauses between posted events, as in the Python executor: the
+    /// target sees the hover before the press, and slow apps keep up with typing.
+    static let hoverPause: useconds_t = 15_000
+    static let chunkPause: useconds_t = 4_000
+    var pause: (useconds_t) -> Void = { usleep($0) }
+
+    /// Asked between events: true once the user stopped the running command.
+    /// Read and set only on the queue that runs commands.
+    private(set) var cancelled: () -> Bool = { false }
+    /// What a cut-short command let go of, for the stop that cut it (`releaseAll`).
+    private var releasedByStop: [String] = []
+
+    /// Runs `body` (one command); it ends early once `stop` is true.
+    func cancellable<T>(by stop: @escaping () -> Bool, _ body: () -> T) -> T {
+        let before = cancelled
+        cancelled = stop
+        defer { cancelled = before }
+        return body()
+    }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -277,10 +301,17 @@ public final class Executor {
     }
 
     /// `beforeKey`: checked before each key down and unicode chunk; false
-    /// stops the batch (held keys are released) with `TargetLeftFront`.
+    /// stops the batch (held keys are released) with `TargetLeftFront`. A stop
+    /// is noticed between events, and ends the batch the same way (`Stopped`).
     func postAll(_ evs: [OSEvent], to target: PostTarget, beforeKey: (() -> Bool)? = nil) throws {
+        var previous: OSEvent.Kind?
         do {
             for e in evs {
+                if cancelled() { throw Stopped() }
+                if previous == .mouseMove, e.kind == .mouseDown {
+                    pause(Self.hoverPause)
+                    if cancelled() { throw Stopped() }
+                }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 try poster.post(e, to: target)
                 if e.kind != .sleep { postedCount += 1 }
@@ -299,11 +330,23 @@ public final class Executor {
                 default: break
                 }
                 if let at { lastPoint = at }
+                if e.kind == .unicode { pause(Self.chunkPause) }
+                previous = e.kind
             }
         } catch {
-            releaseAll()
+            let released = releaseAll()
+            if error is Stopped { releasedByStop = released }
             throw error
         }
+    }
+
+    /// Whether accessibility may stand in for input events. It cannot carry a
+    /// held key or button: with Shift held, Return would confirm (and could
+    /// send a message) and a click would be a plain press. The events do
+    /// carry it. `focus #N` only moves the keyboard focus, held keys or not.
+    static func usesAX(_ cmd: Command, held: HeldState) -> Bool {
+        if case .focusElement = cmd { return true }
+        return held.isEmpty
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
@@ -334,8 +377,8 @@ public final class Executor {
         }
         let app = AXNode.application(pid: pid)
 
-        // AX first.
-        switch preferAX ? cmd : .wait(ms: 0) {
+        // AX first, unless something is held.
+        switch preferAX && Self.usesAX(cmd, held: held) ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -522,6 +565,7 @@ public final class Executor {
         let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
         for attempt in 0...maxPolls {
             if let after = field.readValue(), accept(after) { return after }
+            if cancelled() { return nil }
             if attempt < maxPolls { axTypeSleep(stepUs) }
         }
         return nil
@@ -549,6 +593,7 @@ public final class Executor {
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
         }
+        if cancelled() { return nil }  // stopped while the field settled: write nothing more
         // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
         // fields report `"\n"` as their empty-block sentinel; drop it so we do
         // not prepend a stray leading newline/space before the dictated text.
@@ -815,7 +860,9 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
-            if node.isText {
+            if !Self.usesAX(cmd, held: held) {
+                // A click at the centre, which carries what is held.
+            } else if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
@@ -862,7 +909,7 @@ public final class Executor {
             guard c.ok else { return c }
             clicked = true
         }
-        if let out = axInsert() { return out }
+        if Self.usesAX(.type(text: text), held: held), let out = axInsert() { return out }
         if mode == .drive && frontmostPID() != pid {
             if !clicked {
                 if axOnly { return Self.axFocusFailed }
@@ -884,7 +931,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if Date() >= deadline { return false }
+            if cancelled() || Date() >= deadline { return false }
             usleep(20_000)
         }
     }
@@ -896,8 +943,10 @@ public final class Executor {
     @discardableResult
     public func releaseAll() -> [String] {
         selectedAll = nil
+        let earlier = releasedByStop
+        releasedByStop = []
         let names = held.names
-        guard !names.isEmpty else { return [] }
+        guard !names.isEmpty else { return earlier }
         // Esc twice, a takeover, a closed connection or a crash: the button
         // goes back to where it went down before it is let go.
         let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
@@ -908,6 +957,6 @@ public final class Executor {
         case .background:
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }
-        return names
+        return earlier + names
     }
 }

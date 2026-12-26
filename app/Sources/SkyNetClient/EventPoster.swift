@@ -37,17 +37,20 @@ public final class RecordingPoster: EventPoster {
 /// Builds CGEvents tagged with `SkyNet.eventTag` and posts them.
 public final class CGEventPoster: EventPoster {
     let source: CGEventSource?
+    /// macOS drops posted events without a word when SkyNet has no
+    /// Accessibility permission, so it is asked before every event (the user
+    /// can take it away while a command runs). Replaceable in tests.
+    let hasAccess: () -> Bool
     /// Last position we sent to each target, used for button events without coordinates.
     var lastPoint: [PostTarget: CGPoint] = [:]
 
-    public init() {
+    public init(hasAccess: @escaping () -> Bool = { AXPermission.trusted }) {
+        self.hasAccess = hasAccess
         source = CGEventSource(stateID: .privateState)
         source?.userData = SkyNet.eventTag
         // Let our events through right after real user input.
         source?.localEventsSuppressionInterval = 0
     }
-
-    public static var canPost: Bool { CGPreflightPostEventAccess() }
 
     /// kCGMouseEventWindowUnderMousePointer(ThatCanHandleThisEvent).
     static let windowUnderPointer = CGEventField(rawValue: 91)!
@@ -99,6 +102,7 @@ public final class CGEventPoster: EventPoster {
     private var downStrokes: [String: KeyStroke] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
+        if e.kind != .sleep, !hasAccess() { throw PostError.noPostAccess }
         let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
         switch e.kind {
         case .sleep:

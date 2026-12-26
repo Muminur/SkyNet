@@ -60,18 +60,22 @@ import Testing
     }
 
     @Test func aHangingCLITimesOutAndDoesNotHoldUpTheOthers() throws {
-        try fake("codex", "exec sleep 30")
+        // Both hang past the deadline, each leaving its process id behind.
+        try fake("codex", "echo $$ > '\(root)/codex.pid'\nexec sleep 60")
         // A child that keeps the output pipe open after its parent is stopped.
-        try fake("claude", "sleep 30 &\nwait")
-        try fake("agy", "exit 0")
-        let start = Date()
-        // One after another the two hanging ones take 12 s, and their `sleep` 30 s.
-        let found = detect(timeout: 6)
-        let took = Date().timeIntervalSince(start)
+        try fake("claude", "echo $$ > '\(root)/claude.pid'\nsleep 60 &\nwait")
+        // Signed in only once it sees both of them running. A CLI that ran
+        // out of time was stopped, so this proves that all three overlapped,
+        // on a machine of any speed.
+        try fake("agy", """
+        running() { read -r pid < "$1" && kill -0 "$pid"; } 2>/dev/null
+        until running '\(root)/codex.pid' && running '\(root)/claude.pid'; do sleep 0.05; done
+        exit 0
+        """)
+        let found = detect(timeout: 10)
         #expect(found[.codex] == .timedOut)
         #expect(found[.claude] == .timedOut)
-        #expect(found[.antigravity] == .signedIn)
-        #expect(took < 11, "probes ran one after another or waited past the deadline: \(took) s")
+        #expect(found[.antigravity] == .signedIn, "the probes did not run at the same time")
     }
 
     /// True once no process has this id (a stopped child is reaped by launchd soon after).
@@ -100,12 +104,11 @@ import Testing
     @Test func aChildLeftBehindAfterANormalExitIsStoppedToo() throws {
         let pidFile = root + "/child.pid"
         try fake("codex", "sleep 30 &\necho $! > \(pidFile)\necho 'Logged in using ChatGPT'\nexit 0")
-        let start = Date()
+        // Waiting for the child (30 s) would run into the timeout and return nil.
         let r = CLIProbe.run(bin + "/codex", ["login", "status"], environment: ["PATH": "/usr/bin:/bin"],
                              directory: root, timeout: 20)
         #expect(r?.exitCode == 0)
         #expect(r?.output.contains("Logged in using ChatGPT") == true)
-        #expect(Date().timeIntervalSince(start) < 15)  // neither the timeout nor the child's 30 s
         #expect(gone(pidFile))
     }
 
