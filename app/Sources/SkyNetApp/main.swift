@@ -88,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.show()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
+            .combineLatest(state.$sharingStopped, state.$captureDown)
             .sink { [weak self] _ in
                 // Published emits before the properties are set.
                 DispatchQueue.main.async { self?.refreshIndicator() }
@@ -239,11 +240,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
         stopPanelWatch()
         let center = NotificationCenter.default
+        let visible = screen.visibleFrame
         panelWatch = [
             center.addObserver(forName: NSWindow.didResizeNotification, object: p, queue: .main) { [weak p] _ in
                 MainActor.assumeIsolated {
                     guard let p else { return }
-                    let inside = CommandBox.clamped(p.frame, to: (p.screen ?? screen).visibleFrame)
+                    let inside = CommandBox.clamped(p.frame, to: p.screen?.visibleFrame ?? visible)
                     if inside != p.frame { p.setFrame(inside, display: true) }
                 }
             },

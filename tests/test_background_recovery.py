@@ -253,6 +253,7 @@ def test_recoverable_table_and_prompts():
         recoverable("background_focus: focusing would steal the foreground", "background")
         == (RECOVERY_HINTS["background_focus"])
     )
+    assert recoverable("selection_unverified", "background") == RECOVERY_HINTS["selection_unverified"]
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None

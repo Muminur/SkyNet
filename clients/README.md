@@ -10,6 +10,7 @@ make test-windows       # Windows crate only
 make check-windows      # type-check the real Windows backends from any OS (needs the msvc target in rustup)
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
+make lint-linux         # Linux only: clippy, with Wayland capture (libpipewire-0.3-dev and clang)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (publishes nothing)
 make build-clients      # release binaries
@@ -23,7 +24,9 @@ accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
 never capture the real screen or touch the real pointer or keyboard. The
 end-to-end tests start the brain with the scripted fake model
 (`scripts/fake_brain.py`, loopback only, no key) when `SKYNET_PYTHON` points
-at a Python with the brain installed; `make test-clients` sets it.
+at a Python with the brain installed; `make test-clients` sets it. Without
+it they print "skipped: ..." and pass, unless `SKYNET_REQUIRE_E2E=1` is set
+(the Windows CI job sets it): then they fail.
 
 Try a client against a local brain, with the fakes:
 
@@ -51,11 +54,11 @@ skynet-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--pr
 | Part | X11 | Wayland |
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
-| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
-| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
+| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows whose `_NET_WM_PID` the X server confirms (XRes 1.2; without it the window's own word is taken, and a note says so) plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
+| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; one read takes about 2 s at most (an app that hangs costs one more call timeout, 1.5 s), and what was not read by then is marked `truncated`; full-screen runs never touch AT-SPI | same |
+| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText (the text is read back, and an error says when the field did not take all of it), Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
-| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
+| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound; the portal closing its session or restarting is a stop too |
 
 In Drive a `scroll` line's pixels become wheel lines, 40 pixels each, and
 three lines are one wheel click: at least one for an amount that is not zero,
@@ -63,7 +66,18 @@ and at most 100 on each axis for one command.
 
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
-Portal calls time out (10 s for a call, 120 s for a dialog answer).
+Portal calls time out (10 s for a call, 120 s for a dialog answer, 10 s for the
+first picture of the shared screen).
+
+While a task runs the client looks at the screen every 250 ms and right after
+each command. An unchanged picture is sent again only once a second, and
+frames are at most 1920 pixels wide. A capture that fails is skipped and tried
+again; the run ends when at least 5 in a row failed over at least 5 s, or at
+once when the screen is no longer shared (Wayland). When the app of `--private`
+exits, the brain has 10 s to end the task (it may have been to close the app);
+a minimized app is waited for. A window that names another process as its own (an app
+shown over `ssh -X`, or one in a sandbox with its own pids, such as some
+Flatpak apps) cannot be used with `--private` on X11.
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
@@ -74,7 +88,8 @@ What has run where:
 
 - macOS: every pure part (pixels and JPEG, window ownership, paint tracking,
   the AT-SPI walk over a scripted bus, key maps, XInput2 mapping, portal
-  parsing, target resolution, the stop-monitor rule) is unit-tested;
+  parsing, the end of a portal session and of a shared picture, target
+  resolution, the stop-monitor rule) is unit-tested;
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
