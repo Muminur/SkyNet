@@ -415,6 +415,7 @@ public final class ClientSession {
 
     public func resumeInput() {
         stopped = false
+        inputRefusalShown = false
         tap?.resetKillSwitch()
     }
 
@@ -433,6 +434,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        inputRefusalShown = false
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
@@ -481,6 +483,7 @@ public final class ClientSession {
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
         stopped = false
+        inputRefusalShown = false
         tap?.resetKillSwitch()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
@@ -1093,6 +1096,10 @@ public final class ClientSession {
         return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
     }
 
+    /// The missing permission was shown for this request; reset by the next
+    /// one, or once input works again.
+    private var inputRefusalShown = false
+
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
@@ -1106,10 +1113,15 @@ public final class ClientSession {
             events.log("cmd \(cmd.cmd_id): \(note)")
             if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
         }
-        if out.error == PostError.noPostAccess.description {
-            overlay?.model.showError("Check Accessibility permission")
-            events.error(ErrorEvent(code: "input_access", message: "SkyNet may not click or type on this Mac. Allow it in "
-                + "System Settings > Privacy & Security > Accessibility, then try again."))
+        if out.error == PostError.noPostAccess.description || out.error == Executor.noAccessibility {
+            if !inputRefusalShown {  // once, not for every line of a plan
+                inputRefusalShown = true
+                overlay?.model.showError("Check Accessibility permission")
+                events.error(ErrorEvent(code: "input_access", message: "SkyNet may not click or type on this Mac. Allow it in "
+                    + "System Settings > Privacy & Security > Accessibility, then try again."))
+            }
+        } else if out.ok, out.provesInputAccess {
+            inputRefusalShown = false
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {

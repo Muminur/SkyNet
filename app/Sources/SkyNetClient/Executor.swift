@@ -44,6 +44,15 @@ public struct ExecOutcome: Sendable {
     }
 }
 
+extension ExecOutcome {
+    /// It could only succeed with the permission to post or to use
+    /// accessibility.
+    var provesInputAccess: Bool {
+        if via.hasPrefix("ax-") { return via != "ax-read" }
+        return planned.contains { $0.kind != .sleep }
+    }
+}
+
 /// Runs parsed commands in one of three modes.
 ///
 /// * dry-run: plans OS events, posts nothing.
@@ -155,6 +164,8 @@ public final class Executor {
     struct Stopped: Error, CustomStringConvertible {
         let description = "stopped: the user stopped this command; held keys and buttons were released"
     }
+    static let noShortcutKey = "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed"
+    static let noAccessibility = "no_accessibility: SkyNet has no Accessibility permission"
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
@@ -170,6 +181,14 @@ public final class Executor {
     static let hoverPause: useconds_t = 15_000
     static let chunkPause: useconds_t = 4_000
     var pause: (useconds_t) -> Void = { usleep($0) }
+
+    /// The current layout's key for a key name.
+    var resolveStroke: (String) -> KeyStroke? = { KeyboardLayout.shared.resolveStroke($0) }
+    /// Whether macOS lets SkyNet read and press other apps' elements.
+    var axTrusted: () -> Bool = { AXPermission.trusted }
+    /// Tests only: answers in place of the accessibility half of a background
+    /// command, where that half would run.
+    var axStandIn: ((Command) -> ExecOutcome?)?
 
     /// Asked between events: true once the user stopped the running command.
     /// Read and set only on the queue that runs commands.
@@ -244,6 +263,7 @@ public final class Executor {
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
+        if mode == .drive || mode == .background, case .type(let text) = cmd, let refused = refusedChord(text) { return refused }
         switch mode {
         case .guide:
             // Only guide-safe commands get here, and they plan no input
@@ -341,12 +361,21 @@ public final class Executor {
     }
 
     /// Whether accessibility may stand in for input events. It cannot carry a
-    /// held key or button: with Shift held, Return would confirm (and could
-    /// send a message) and a click would be a plain press. The events do
-    /// carry it. `focus #N` only moves the keyboard focus, held keys or not.
+    /// held key: with Shift held, Return would confirm (and could send a
+    /// message) and a click would be a plain press. The events do carry it.
+    /// `focus #N` only moves the keyboard focus, held keys or not. A held
+    /// mouse button changes neither a key nor a press, so it does not count.
     static func usesAX(_ cmd: Command, held: HeldState) -> Bool {
         if case .focusElement = cmd { return true }
-        return held.isEmpty
+        return held.keys.isEmpty
+    }
+
+    /// Text typed with Cmd or Control held goes down as shortcuts. The whole
+    /// line is refused, before any click or key, when one of its characters
+    /// has no key that the safety gate checked (`CGEventPoster.chordStrokes`).
+    func refusedChord(_ text: String) -> ExecOutcome? {
+        guard CGEventPoster.isChord(held.flags), CGEventPoster.chordStrokes(text, resolve: resolveStroke) == nil else { return nil }
+        return ExecOutcome(ok: false, error: Self.noShortcutKey, via: "none")
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
@@ -377,8 +406,10 @@ public final class Executor {
         }
         let app = AXNode.application(pid: pid)
 
-        // AX first, unless something is held.
-        switch preferAX && Self.usesAX(cmd, held: held) ? cmd : .wait(ms: 0) {
+        // AX first, unless a key is held.
+        let useAX = preferAX && Self.usesAX(cmd, held: held)
+        if useAX, let out = axStandIn?(cmd) { return out }
+        switch useAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -820,7 +851,7 @@ public final class Executor {
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
-        if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
+        if let why = elementRefusal(expected, now) { return fail(why.error, why.detail) }
         guard let now else { return fail("stale_target", "element gone") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
         if cmd.isShow {
@@ -846,37 +877,21 @@ public final class Executor {
             lastFocused = node
             return true
         }
-        // The pixel path at the element's centre, for elements without the AX action.
-        func atCenter(_ c: Command) -> ExecOutcome {
-            if axOnly { return Self.axFocusFailed }
-            guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
-                return fail("no_frame_mapping")
-            }
-            // With something held this stands in for a press that would have
-            // reached the element behind any window: the click must land on
-            // the target app too, even when the whole screen is shared.
-            let restricted = restrictClicksToTarget
-            if !held.isEmpty { restrictClicksToTarget = true }
-            defer { restrictClicksToTarget = restricted }
-            switch c {
-            case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
-            default: return execute(c, mapping: m)
-            }
-        }
+        func atCenter() -> ExecOutcome { clickElement(at: center, mapping: mapping, axOnly: axOnly) }
 
         switch cmd {
         case .pressElement:
-            if !Self.usesAX(cmd, held: held) {
-                // A click at the centre, which carries what is held.
-            } else if node.isText {
-                if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            return pressElement(cmd, axPress: {
+                if node.isText {
+                    guard focus() else { return nil }
+                    return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center)
+                }
+                guard node.actions.contains(kAXPressAction), node.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
-            }
-            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+            }, clickCenter: atCenter)
         case .focusElement:
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+            return atCenter()
         case .typeElement(_, let text):
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
@@ -885,12 +900,48 @@ public final class Executor {
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
                                       axInsert: { self.axType(text, app: app, planned: []) },
-                                      clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
+                                      clickCenter: atCenter)
             if out.ok { out.cursor = center }
             return out
         default:
             return fail("bad_command: not an element command")
         }
+    }
+
+    /// Why an element may not be acted on now, or nil. Without the
+    /// Accessibility permission every element reads as gone: that is said as
+    /// it is, so the user hears of it and the brain does not just try again.
+    func elementRefusal(_ expected: ElementSnapshot, _ now: ElementSnapshot?) -> (error: String, detail: String)? {
+        if now == nil, !axTrusted() { return (error: Self.noAccessibility, detail: "element unreadable") }
+        guard let why = ElementCheck.changed(expected, now) else { return nil }
+        return (error: "stale_target", detail: why)
+    }
+
+    /// `press #N`: the accessibility action, or a click at the element's
+    /// centre when it has none or a key is held (the click carries the key).
+    func pressElement(_ cmd: Command, axPress: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        if Self.usesAX(cmd, held: held), let out = axPress() { return out }
+        return clickCenter()
+    }
+
+    /// The pixel path at an element's centre, for elements without the AX action.
+    func clickElement(at center: CGPoint?, mapping: Mapping?, axOnly: Bool) -> ExecOutcome {
+        if axOnly { return Self.axFocusFailed }
+        guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
+            return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")
+        }
+        return onTargetWhileKeysAreHeld { execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m) }
+    }
+
+    /// With a key held, events stand in for an accessibility action that only
+    /// ever reaches the target app. They must reach that app too, even when
+    /// the whole screen is shared: the click its window, and every typed
+    /// chunk only while it is in front.
+    func onTargetWhileKeysAreHeld(_ body: () -> ExecOutcome) -> ExecOutcome {
+        let restricted = restrictClicksToTarget
+        if !held.keys.isEmpty { restrictClicksToTarget = true }
+        defer { restrictClicksToTarget = restricted }
+        return body()
     }
 
     /// `type #N`: focus the field (or click it), insert the text through AX,
@@ -908,6 +959,7 @@ public final class Executor {
 
     func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
                          axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        if let refused = refusedChord(text) { return refused }  // before the field is clicked
         var clicked = false
         if !focus() {
             if axOnly { return Self.axFocusFailed }
@@ -930,7 +982,7 @@ public final class Executor {
         let prevPreferAX = preferAX
         preferAX = false
         defer { preferAX = prevPreferAX }
-        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
+        return onTargetWhileKeysAreHeld { execute(.type(text: text), mapping: mapping) }  // keys to the focused field
     }
 
     func waitFrontmost(_ pid: pid_t) -> Bool {

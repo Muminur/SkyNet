@@ -5,8 +5,8 @@ import Testing
 @testable import SkyNetCore
 
 /// Held keys in Background mode, missing Accessibility permission, input
-/// pacing and Stop. Nothing is posted: every poster here only records, or
-/// refuses before it creates an event.
+/// pacing and Stop. Nothing is posted: every poster here only records, and
+/// the one real poster hands its events to the test instead of to macOS.
 @Suite struct InputParityTests {
     /// Records events and pauses in one list, in the order they happened.
     final class Trace: EventPoster {
@@ -31,9 +31,33 @@ import Testing
         return (ex, trace)
     }
 
+    /// A US keyboard: some characters need Shift or Option, and a Cyrillic
+    /// letter sits on the D key, as on a Russian layout.
+    static func usStroke(_ name: String) -> KeyStroke? {
+        switch name {
+        case "?": return KeyStroke(code: 44, flags: Keys.flags(for: ["shift"]))
+        case "+": return KeyStroke(code: 24, flags: Keys.flags(for: ["shift"]))
+        case "\u{2211}": return KeyStroke(code: 13, flags: Keys.flags(for: ["option"]))
+        case "\u{432}": return KeyStroke(code: 2)
+        default: return Keys.codes[name].map { KeyStroke(code: $0) }
+        }
+    }
+
+    /// The real poster; its finished events land in `sent`, never in macOS.
+    final class Outbox {
+        var sent: [CGEvent] = []
+        var access = true
+        func poster() -> CGEventPoster {
+            let p = CGEventPoster(hasAccess: { self.access })
+            p.resolveStroke = InputParityTests.usStroke
+            p.deliver = { ev, _ in self.sent.append(ev) }
+            return p
+        }
+    }
+
     // MARK: held keys and accessibility
 
-    @Test func accessibilityStandsInForInputOnlyWhenNothingIsHeld() {
+    @Test func accessibilityStandsInForInputOnlyWhenNoKeyIsHeld() {
         let commands: [Command] = [.click(x: 1, y: 1, button: .left, count: 1), .type(text: "d"), .press(keys: ["return"]),
                                    .pressElement(n: 1), .typeElement(n: 1, text: "d")]
         let free = HeldState()
@@ -43,14 +67,96 @@ import Testing
         for cmd in commands {
             #expect(Executor.usesAX(cmd, held: free))
             #expect(!Executor.usesAX(cmd, held: key))
-            #expect(!Executor.usesAX(cmd, held: button))
+            #expect(Executor.usesAX(cmd, held: button))  // a held button changes no key or press
         }
         // Moving the keyboard focus means the same with a key held.
         #expect(Executor.usesAX(.focusElement(n: 1), held: key))
     }
 
+    /// The Background call site: the stand-in answers only where accessibility
+    /// would have been used.
+    @Test func aBackgroundCommandSkipsAccessibilityWhileAKeyIsHeld() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.pause = { _ in }
+        ex.resolveStroke = Self.usStroke
+        ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
+        ex.performOpen = { _, _ in nil }
+        ex.runningPID = { _ in 999_999 }  // no such process
+        _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)  // keys go to that pid now
+        var asked = 0
+        ex.axStandIn = { _ in asked += 1; return ExecOutcome(ok: true, via: "ax-confirm") }
+        #expect(ex.execute(.press(keys: ["return"]), mapping: nil).via == "ax-confirm")
+        #expect(asked == 1 && poster.log.isEmpty)
+
+        ex.axStandIn = { _ in asked += 1; return nil }  // `hold` itself falls through to events
+        #expect(ex.execute(.hold(key: "shift"), mapping: nil).ok)
+        asked = 0
+        ex.axStandIn = { _ in asked += 1; return ExecOutcome(ok: true, via: "ax-confirm") }
+        poster.clear()
+        for cmd in [Command.press(keys: ["return"]), .type(text: "d")] {
+            #expect(ex.execute(cmd, mapping: nil).via == "pid-events", "\(cmd)")
+        }
+        #expect(asked == 0)
+        #expect(poster.log.map(\.0.kind) == [.keyDown, .keyUp, .unicode])
+        #expect(poster.log.allSatisfy { $0.0.flags & Keys.flags(for: ["shift"]) != 0 && $0.1 == .process(999_999) })
+    }
+
+    @Test func pressingAnElementWithAKeyHeldClicksInsteadOfTheAccessibilityPress() {
+        let (ex, _) = drive()
+        var presses = 0
+        func press() -> String {
+            ex.pressElement(.pressElement(n: 1), axPress: { presses += 1; return ExecOutcome(ok: true, via: "ax-press") },
+                            clickCenter: { ExecOutcome(ok: true, via: "click") }).via
+        }
+        #expect(press() == "ax-press" && presses == 1)
+        #expect(ex.execute(.holdMouse(button: .left), mapping: nil).ok)
+        #expect(press() == "ax-press" && presses == 2)  // only a button is held
+        #expect(ex.execute(.release(key: "all"), mapping: nil).ok)
+        #expect(ex.execute(.hold(key: "shift"), mapping: nil).ok)
+        #expect(press() == "click" && presses == 2)
+    }
+
+    /// The whole screen is shared, so clicks and keys may go to any app. A
+    /// click or typing that stands in for an accessibility action may not.
+    @Test func anElementClickWithAKeyHeldMustLandOnTheTargetApp() {
+        let (ex, trace) = drive()
+        ex.targetApp = "FixtureApp"
+        ex.restrictClicksToTarget = false
+        ex.windowStack = { [StackedWindow(x: 0, y: 0, w: 100, h: 100, isTarget: false, owner: "Mail")] }
+        func click() -> ExecOutcome { ex.clickElement(at: CGPoint(x: 50, y: 50), mapping: Self.mapping, axOnly: false) }
+        #expect(click().ok)  // nothing held: as before
+        #expect(ex.execute(.hold(key: "shift"), mapping: nil).ok)
+        trace.events = []
+        let out = click()
+        #expect(!out.ok && out.error?.hasPrefix("off_target_window") == true)
+        #expect(trace.events.isEmpty)
+        #expect(!ex.restrictClicksToTarget)  // back to what the session chose
+        ex.windowStack = { [StackedWindow(x: 0, y: 0, w: 100, h: 100, isTarget: true)] }
+        #expect(click().ok && trace.events.contains { $0.kind == .mouseDown })
+    }
+
+    @Test func elementTypingWithAKeyHeldStopsWhenTheTargetLeavesTheFront() {
+        let (ex, trace) = drive()
+        ex.targetApp = "FixtureApp"
+        ex.restrictClicksToTarget = false
+        ex.frontmostWait = 0
+        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        ex.targetAlive = { _ in true }
+        #expect(ex.execute(.hold(key: "shift"), mapping: nil).ok)
+        var typed = 0
+        trace.afterPost = { if $0.kind == .unicode { typed += 1 } }
+        ex.frontmostPID = { typed == 0 ? 42 : 999 }  // another app comes forward after the first chunk
+        let out = ex.typeIntoElement(String(repeating: "a", count: 100), pid: 42, mapping: nil, focus: { true },
+                                     axInsert: { Issue.record("a key is held"); return nil },
+                                     clickCenter: { ExecOutcome(ok: false, error: "no click needed", via: "none") })
+        #expect(!out.ok && out.error == Executor.targetChanged)
+        #expect(typed == 1 && ex.held.isEmpty && !ex.restrictClicksToTarget)
+    }
+
     @Test func typingIntoAnElementWithAKeyHeldSendsKeysNotAccessibilityText() {
         let (ex, trace) = drive()
+        ex.resolveStroke = Self.usStroke
         ex.frontmostPID = { 42 }
         var inserts = 0
         func enterText() -> ExecOutcome {
@@ -65,14 +171,64 @@ import Testing
         #expect(enterText().via == "ax-insert" && inserts == 1)
     }
 
-    @Test func typingWithCmdHeldUsesTheKeysOfTheCharacters() {
+    @Test func onlyKeysTheGateCheckedAreTypedAsShortcuts() {
         let cmd = Keys.flags(for: ["cmd"]), shift = Keys.flags(for: ["shift"])
         #expect(CGEventPoster.isChord(cmd) && CGEventPoster.isChord(shift | Keys.flags(for: ["control"])))
         #expect(!CGEventPoster.isChord(0) && !CGEventPoster.isChord(shift))  // Shift still types text
-        let resolve: (String) -> KeyStroke? = { name in Keys.codes[name].map { KeyStroke(code: $0) } }
-        let want = [KeyStroke(code: 2), KeyStroke(code: 2, flags: shift), KeyStroke(code: 36)]
-        #expect(CGEventPoster.chordStrokes("dD\n", resolve: resolve) == want)
-        #expect(CGEventPoster.chordStrokes("d\u{1F600}", resolve: resolve) == nil)
+        // The gate read "D" as d: Cmd+D goes down, not Cmd+Shift+D.
+        let want: [UInt16] = [2, 2, 49, 48, 36]
+        #expect(CGEventPoster.chordStrokes("dD \t\n", resolve: Self.usStroke) == want.map { KeyStroke(code: $0) })
+        // Needs Shift; needs Option; a key under a name the gate does not know;
+        // the sign that is another name for Cmd; no key at all; e plus an accent.
+        for text in ["?", "+", "\u{2211}", "\u{432}", "\u{2318}", "\u{1F600}", "e\u{301}"] {
+            #expect(CGEventPoster.chordStrokes("d" + text, resolve: Self.usStroke) == nil, "\(text)")
+        }
+    }
+
+    @Test func theRealPosterSendsExactlyTheCheckedKeysWithTheHeldModifiers() {
+        let box = Outbox()
+        let ex = Executor(mode: .drive, poster: box.poster())
+        ex.pause = { _ in }
+        ex.resolveStroke = Self.usStroke
+        #expect(ex.execute(.hold(key: "cmd"), mapping: nil).ok)
+        box.sent = []
+        #expect(ex.execute(.type(text: "aD"), mapping: nil).ok)
+        #expect(box.sent.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [0, 0, 2, 2])
+        #expect(box.sent.map(\.type) == [.keyDown, .keyUp, .keyDown, .keyUp])
+        for ev in box.sent {
+            #expect(ev.flags.contains(.maskCommand))
+            #expect(!ev.flags.contains(.maskShift) && !ev.flags.contains(.maskAlternate))
+        }
+        // Without Cmd or Control the text travels as text, whatever its keys are.
+        #expect(ex.execute(.release(key: "cmd"), mapping: nil).ok)
+        box.sent = []
+        #expect(ex.execute(.type(text: "D?"), mapping: nil).ok)
+        #expect(box.sent.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [0, 0])
+    }
+
+    @Test func aLineWithAnUncheckedShortcutIsRefusedBeforeAnythingIsPosted() {
+        for key in ["cmd", "control"] {
+            for last in ["?", "\u{2211}", "\u{432}"] {
+                let (ex, trace) = drive()
+                ex.resolveStroke = Self.usStroke
+                ex.frontmostPID = { 42 }
+                #expect(ex.execute(.hold(key: key), mapping: nil).ok)
+                trace.events = []
+                let text = String(repeating: "a", count: 45) + last  // in the third chunk
+                let out = ex.execute(.type(text: text), mapping: nil)
+                #expect(!out.ok && out.error == Executor.noShortcutKey, "\(key) \(last)")
+                // `type #N` neither focuses nor clicks the field first.
+                let element = ex.typeIntoElement(text, pid: 42, mapping: nil, focus: { Issue.record("focused"); return true },
+                                                 axInsert: { nil }, clickCenter: { Issue.record("clicked"); return ExecOutcome(ok: true, via: "x") })
+                #expect(!element.ok && element.error == Executor.noShortcutKey)
+                #expect(trace.events.isEmpty && ex.held.keys == [key])
+            }
+        }
+        // Shift alone still types text.
+        let (ex, trace) = drive()
+        ex.resolveStroke = Self.usStroke
+        #expect(ex.execute(.hold(key: "shift"), mapping: nil).ok)
+        #expect(ex.execute(.type(text: "\u{2211}"), mapping: nil).ok && trace.events.last?.kind == .unicode)
     }
 
     // MARK: Accessibility permission
@@ -80,12 +236,50 @@ import Testing
     @Test func withoutAccessibilityPermissionInputIsRefusedNotReportedAsDone() {
         for cmd in [Command.click(x: 5, y: 5, button: .left, count: 1), .type(text: "hello"), .press(keys: ["cmd", "a"]),
                     .scroll(x: 5, y: 5, dx: 0, dy: 80), .hold(key: "shift"), .holdMouse(button: .left)] {
-            let ex = Executor(mode: .drive, poster: CGEventPoster(hasAccess: { false }))
+            let box = Outbox()
+            box.access = false
+            let ex = Executor(mode: .drive, poster: box.poster())
             ex.pause = { _ in }
             let out = ex.execute(cmd, mapping: Self.mapping)
             #expect(!out.ok && out.error == PostError.noPostAccess.description, "\(cmd)")
-            #expect(ex.postedCount == 0 && ex.held.isEmpty, "\(cmd)")
+            #expect(ex.postedCount == 0 && ex.held.isEmpty && box.sent.isEmpty, "\(cmd)")
         }
+    }
+
+    @Test func aStopStillSendsTheReleasesWhenThePermissionIsGone() {
+        let box = Outbox()
+        let ex = Executor(mode: .drive, poster: box.poster())
+        ex.pause = { _ in }
+        #expect(ex.execute(.hold(key: "a"), mapping: nil).ok)
+        #expect(ex.execute(.holdMouse(button: .left), mapping: nil).ok)
+        box.access = false
+        box.sent = []
+        #expect(ex.releaseAll() == ["a", "mouse_left"])
+        let types = box.sent.map(\.type)
+        #expect(types.contains(.keyUp) && types.contains(.leftMouseUp))
+        #expect(!types.contains(.keyDown) && !types.contains(.leftMouseDown))
+
+        // A release line is sent too, but not reported as done.
+        box.access = true
+        #expect(ex.execute(.hold(key: "a"), mapping: nil).ok)
+        box.access = false
+        box.sent = []
+        let out = ex.execute(.release(key: "a"), mapping: nil)
+        #expect(!out.ok && out.error == PostError.noPostAccess.description)
+        #expect(box.sent.contains { $0.type == .keyUp } && ex.held.isEmpty)
+    }
+
+    @Test func anUnreadableElementIsBlamedOnTheMissingPermission() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        let then = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 42)
+        ex.axTrusted = { false }
+        #expect(ex.elementRefusal(then, nil)?.error == Executor.noAccessibility)
+        #expect(ex.elementRefusal(then, then) == nil)
+        ex.axTrusted = { true }
+        #expect(ex.elementRefusal(then, nil)?.error == "stale_target")
+        var renamed = then
+        renamed.name = "Delete"
+        #expect(ex.elementRefusal(then, renamed)?.error == "stale_target")
     }
 
     @MainActor @Test func aMissingPermissionIsShownToTheUser() {
@@ -93,17 +287,31 @@ import Testing
         let s = ClientSession(config: SessionConfig(), overlay: overlay)
         var errors: [ErrorEvent] = []
         s.events.error = { errors.append($0) }
-        func finish(_ error: String) {
+        func finish(_ out: ExecOutcome) {
             let cmd = WireCommand(cmdID: "c1", line: "press a", frameSeq: nil, mode: "background")
             s.inFlight = cmd
-            s.finish(cmd, ExecOutcome(ok: false, error: error, via: "none"))
+            s.finish(cmd, out)
         }
+        func finish(_ error: String) { finish(ExecOutcome(ok: false, error: error, via: "none")) }
         finish("stale_target")
         #expect(errors.isEmpty)
         finish(PostError.noPostAccess.description)
         #expect(errors.map(\.code) == ["input_access"])
         #expect(errors.first?.message.contains("Accessibility") == true)
         #expect(overlay.model.state == .error && overlay.model.labelText == "Check Accessibility permission")
+        // Once, not for every refused line; a wait proves nothing.
+        finish(PostError.noPostAccess.description)
+        finish(ExecOutcome(ok: true, via: "noop", planned: [OSEvent(.sleep, ms: 5)]))
+        finish(Executor.noAccessibility)
+        #expect(errors.count == 1)
+        // Input worked, then the permission was taken away again.
+        finish(ExecOutcome(ok: true, via: "pid-events", planned: [OSEvent(.keyDown, key: "a"), OSEvent(.keyUp, key: "a")]))
+        finish(Executor.noAccessibility)
+        #expect(errors.map(\.code) == ["input_access", "input_access"])
+        // The next request is told again.
+        s.resumeInput()
+        finish(PostError.noPostAccess.description)
+        #expect(errors.count == 3)
     }
 
     // MARK: pacing
