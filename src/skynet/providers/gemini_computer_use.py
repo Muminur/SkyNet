@@ -6,7 +6,10 @@ normalized 0-999 grid coordinates into screenshot pixel space, and streams
 SkyNet line commands as each action arrives.
 
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
-become `say "..."` lines and are never silently dropped.
+become `say "..."` lines and are never silently dropped. The actions after one
+of them in the same reply do not run (but for letting go of a key that reply
+holds): they were meant for the screen it would have made, and their keys would
+go to whatever has focus instead.
 """
 
 from __future__ import annotations
@@ -26,6 +29,9 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ENVIRONMENT = "ENVIRONMENT_DESKTOP"
 GRID_SIZE = 1000
 DEFAULT_SCROLL_MAGNITUDE = 300
+# Actions with no line of their own that only look: the actions after them do
+# not depend on them (the next turn brings a new screenshot anyway).
+LOOKS_ONLY = frozenset({"take_screenshot", "list_apps"})
 
 # Extra key aliases emitted by Gemini Computer Use (X11 / Playwright / W3C names)
 # mapped into canonical `skynet.act.keys` names.
@@ -346,6 +352,14 @@ def action_to_lines(
     return [_unsupported_say(action or "unknown", data, ", ".join(detail_parts))]
 
 
+def held_back(name: str, lines: Sequence[str]) -> bool:
+    """Whether this action was turned into words instead of input (blocked,
+    waiting for a confirmation, unsupported or unreadable), so nothing after
+    it in the same reply may run. `lines`: from `action_to_lines`, which
+    writes `say` for nothing else."""
+    return any(line.startswith("say ") for line in lines) and name.strip().lower() not in LOOKS_ONLY
+
+
 def build_payload(
     messages: list[Message],
     images: Sequence[Frame],
@@ -476,6 +490,8 @@ class GeminiComputerUseProvider:
         while True:
             text_buffer: list[str] = []
             yielded = False
+            blocked = False  # an action of this reply was held back: none after it runs
+            holding: set[str] = set()  # keys this reply holds down
 
             # This attempt's buffer, bound here: each retry gets a new one.
             def flush_text_buffer(buf: list[str] = text_buffer) -> str | None:
@@ -514,13 +530,26 @@ class GeminiComputerUseProvider:
                                     self.timing.mark_token()
                                     yielded = True
                                     yield pending
+                                name = str(fc.get("name", ""))
                                 lines = action_to_lines(
-                                    str(fc.get("name", "")),
+                                    name,
                                     fc.get("args"),
                                     width=width,
                                     height=height,
                                     require_confirmation_blocks=self.require_confirmation_blocks,
                                 )
+                                if blocked:
+                                    # A held key must not stay down into the next turn. A
+                                    # held button may: letting go here would drop its drag.
+                                    lines = [ln for ln in lines if ln.removeprefix("release ") in holding]
+                                else:
+                                    blocked = held_back(name, lines)
+                                for ln in lines:
+                                    verb, _, key = ln.partition(" ")
+                                    if verb == "hold" and not key.startswith("mouse"):
+                                        holding.add(key)
+                                    elif verb == "release":
+                                        holding.discard(key)
                                 for line in lines:
                                     self.timing.mark_token()
                                     yielded = True

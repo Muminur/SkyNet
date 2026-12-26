@@ -429,6 +429,67 @@ def test_computer_use_stream_sse_and_request_shape():
     assert provider.timing.output_tokens == 45
 
 
+def computer_use_lines(*events):
+    """The lines of one reply; each event is a list of parts."""
+
+    class SSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for parts in events:
+                ev = {"candidates": [{"content": {"parts": parts}}], "usageMetadata": {"candidatesTokenCount": 7}}
+                yield f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+
+    async def _run():
+        provider = GeminiComputerUseProvider(api_key="k")
+        out = [c async for c in provider.stream([Message("user", "go")], images=[FRAME_1280])]
+        assert provider.timing.output_tokens == 7 and provider.timing.done_at is not None
+        return "".join(out).splitlines()
+
+    with mock_http(lambda request: httpx.Response(200, stream=SSEStream())):
+        return asyncio.run(_run())
+
+
+def call(name, **args):
+    return {"functionCall": {"name": name, "args": args}}
+
+
+@pytest.mark.parametrize(
+    "blocked",
+    [
+        call("click", x=500, y=500, safety_decision={"decision": "blocked"}),
+        call("click", x=500, y=500, safety_decision={"decision": "require_confirmation"}),
+        call("navigate", url="https://example.com"),
+        call("open_app", app_name="Notes"),
+        call("click", x=500),
+        call("yield_to_user"),
+    ],
+)
+def test_nothing_runs_after_a_blocked_action_of_the_same_reply(blocked):
+    # What follows was meant for the screen the blocked action would have
+    # made: its keys would go to whatever has focus instead.
+    lines = computer_use_lines(
+        [call("move", x=0, y=0), blocked, call("type", text="secret", press_enter=True)],
+        [call("press_key", key="Enter"), {"text": "Waiting for you."}],
+    )
+    assert lines[0] == "move 0 0" and lines[1].startswith("say ")
+    assert lines[2:] == ['say "Waiting for you."']
+
+
+def test_a_key_the_reply_holds_is_still_let_go_after_a_blocked_action():
+    # Else the next turn's click would be a Ctrl+click.
+    lines = computer_use_lines(
+        [call("key_down", key="Control_L"), call("navigate", url="https://example.com")],
+        [call("key_up", key="Shift_L"), call("key_up", key="Control_L"), call("press_key", key="Enter")],
+    )
+    assert lines[0] == "hold control" and lines[1].startswith("say ")
+    assert lines[2:] == ["release control"]
+
+
+def test_a_screenshot_request_does_not_hold_back_what_follows():
+    # A new screenshot comes every turn anyway: nothing was blocked.
+    lines = computer_use_lines([call("take_screenshot"), call("click", x=500, y=500)])
+    assert lines[0].startswith("say ") and lines[1:] == ["click 640 400"]
+
+
 def test_computer_use_error_does_not_leak_key():
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, json={"error": {"status": "PERMISSION_DENIED"}})
