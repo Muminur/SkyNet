@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -267,6 +268,7 @@ import Testing
         let out = ex.execute(.release(key: "a"), mapping: nil)
         #expect(!out.ok && out.error == PostError.noPostAccess.description)
         #expect(box.sent.contains { $0.type == .keyUp } && ex.held.isEmpty)
+        #expect(box.sent.filter { $0.type == .keyUp }.count == 1)  // once, not again while cleaning up
     }
 
     @Test func anUnreadableElementIsBlamedOnTheMissingPermission() {
@@ -312,6 +314,22 @@ import Testing
         s.resumeInput()
         finish(PostError.noPostAccess.description)
         #expect(errors.count == 3)
+        #expect(errors.last?.message.contains("may not click or type") == true)
+    }
+
+    /// Dry-run and Guide read elements but never click or type.
+    @MainActor @Test func theMissingPermissionIsNamedForWhatTheModeDoes() {
+        for mode in [InputMode.dryRun, .guide] {
+            var config = SessionConfig()
+            config.mode = mode
+            let s = ClientSession(config: config)
+            var message = ""
+            s.events.error = { message = $0.message }
+            let cmd = WireCommand(cmdID: "c1", line: "point #1", frameSeq: nil, mode: mode.rawValue)
+            s.inFlight = cmd
+            s.finish(cmd, ExecOutcome(ok: false, error: Executor.noAccessibility, via: "none"))
+            #expect(message.contains("may not read the buttons") && !message.contains("click or type"), "\(mode)")
+        }
     }
 
     // MARK: pacing
@@ -349,6 +367,21 @@ import Testing
         #expect(ex.execute(.type(text: "b"), mapping: nil).ok)
     }
 
+    /// Text typed with Cmd held is a run of shortcuts: each is its own event,
+    /// so a stop, or another app in front, ends it at once.
+    @Test func aStopEndsTypedShortcutsBetweenKeys() {
+        let (ex, trace) = drive()
+        ex.resolveStroke = Self.usStroke
+        #expect(ex.execute(.hold(key: "cmd"), mapping: nil).ok)
+        var typed: [String] = []
+        trace.afterPost = { if $0.kind == .unicode { typed.append($0.text ?? "") } }
+        let out = ex.cancellable(by: { typed.count >= 2 }) { ex.execute(.type(text: "abcdef"), mapping: nil) }
+        #expect(!out.ok && typed == ["a", "b"])
+        #expect(ex.held.isEmpty)
+        // Plain text still travels in chunks.
+        #expect(Executor.oneShortcutEach(OSEvent(.unicode, text: "abc")).map(\.text) == ["abc"])
+    }
+
     @Test func aStopDuringADragLetsGoWhereItStarted() {
         let (ex, trace) = drive()
         var drags = 0
@@ -373,6 +406,35 @@ import Testing
             ex.execute(.click(x: 5, y: 5, button: .left, count: 1), mapping: Self.mapping)
         }
         #expect(!out.ok && trace.events.map(\.kind) == [.mouseMove])
+    }
+
+    /// The first question to an app can take two seconds. A stop meanwhile:
+    /// the element is not even read, and no click stands in for it.
+    @Test func aStopDuringTheFirstQuestionEndsAnElementLine() throws {
+        // Any running app: nothing in it is read or pressed.
+        let app = try #require(NSWorkspace.shared.runningApplications.first { a in
+            a.bundleIdentifier.map { Apps.find($0)?.processIdentifier == a.processIdentifier } ?? false
+        })
+        let pid = app.processIdentifier
+        let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: pid)
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: app.bundleIdentifier, poster: poster)
+        var stopped = false
+        ex.axTrusted = { true }
+        ex.appAnswers = { _ in stopped = true; return true }
+        for cmd in [Command.pressElement(n: 1), .focusElement(n: 1), .typeElement(n: 1, text: "x")] {
+            stopped = false
+            let out = ex.cancellable(by: { stopped }) {
+                ex.executeElement(cmd, node: AXNode.application(pid: pid), expected: snap, mapping: Self.mapping)
+            }
+            #expect(!out.ok && out.error?.hasPrefix("stopped") == true, "\(cmd)")
+        }
+        // The same when the stop is seen right before the press.
+        let click = ex.cancellable(by: { true }) {
+            ex.pressElement(.pressElement(n: 1), axPress: { nil },
+                            clickCenter: { ex.clickElement(at: CGPoint(x: 5, y: 5), mapping: Self.mapping, axOnly: false) })
+        }
+        #expect(click.error?.hasPrefix("stopped") == true && poster.log.isEmpty)
     }
 
     /// Crosses from the executor queue to the test; the semaphore orders the accesses.

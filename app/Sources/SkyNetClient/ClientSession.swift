@@ -26,6 +26,9 @@ public struct SessionConfig {
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
+    /// The user stopped the sharing in an earlier session: this one starts
+    /// with it off, until `shareAgain`.
+    public var sharingStopped = false
     /// Without an overlay (skynet-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
@@ -90,6 +93,11 @@ public struct SessionEvents {
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
+    /// The user, or macOS, ended the screen sharing. It counts beyond this
+    /// session, so it is told even when the session is already closed.
+    public var sharingStopped: () -> Void = {}
+    /// The screen capture runs now, or no longer does.
+    public var capturing: (Bool) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
     public var safety: (SafetyEvent, Bool) -> Void = { _, _ in }  // (event, finished)
     public var frame: (CapturedFrame) -> Void = { _ in }
@@ -126,7 +134,13 @@ public final class ClientSession {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
     }
-    var capturer: ScreenCapturer?
+    /// Replaced on the main thread, read on the executor's queue too.
+    var capturer: ScreenCapturer? {
+        get { capturerLock.withLock { _capturer } }
+        set { capturerLock.withLock { _capturer = newValue } }
+    }
+    private var _capturer: ScreenCapturer?
+    private let capturerLock = NSLock()
     var tap: UserInputTap?
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
@@ -188,6 +202,7 @@ public final class ClientSession {
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
+        if config.sharingStopped { captureEnd = .sharingStopped }
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
             let bound = self.capturer?.bound
@@ -290,6 +305,7 @@ public final class ClientSession {
     }
 
     public func close() {
+        closed = true
         stopped = true
         connection.onEvent = nil
         connection.onOpen = nil
@@ -297,6 +313,8 @@ public final class ClientSession {
         halt(nack: nil)
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        if let o = displayObserver { NotificationCenter.default.removeObserver(o) }
+        displayObserver = nil
         capturing = true  // no more retries
         capturer?.stop()
         tap?.stop()
@@ -306,7 +324,8 @@ public final class ClientSession {
     }
 
     func opened() {
-        let displays = Displays.all().map(Displays.info)
+        announced = Displays.all()
+        let displays = announced.map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
@@ -317,7 +336,9 @@ public final class ClientSession {
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
         events.log("connected to brain, mode \(config.mode.rawValue)")
-        if config.captureEnabled {
+        if captureEnd == .sharingStopped {
+            events.log("capture: off, the sharing was stopped")
+        } else if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
             startBlankFrames()
@@ -325,27 +346,185 @@ public final class ClientSession {
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
 
-    func startCapture() {
-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+    private var closed = false
+
+    /// Starts a capturer. Tests replace it, so they never record the screen.
+    var launchCapture: (ScreenCapturer) async throws -> Void = { try await $0.start() }
+
+    /// `display`: the one to stay on after a restart; nil picks it anew.
+    func startCapture(on display: CGDirectDisplayID? = nil) {
+        captureRun += 1
+        captureEnd = nil
+        let run = captureRun
+        var options = configCapture()
+        if let display { options.displayID = display }
+        let c = ScreenCapturer(options: options, clock: clock) { [weak self] f in
+            DispatchQueue.main.async { self?.captured(f, run: run) }
         }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
-        c.onError = { [weak self] e in
+        c.onEnd = { [weak self, weak c] end in
+            // Both are kept until it is told: a reconnect meanwhile must not lose it.
+            guard let self, let c else { return }
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                self.captureEnded(c, end, permitted: ScreenCapturer.hasPermission)
             }
         }
         capturer = c
         capturing = true
+        let launch = launchCapture
         Task {
-            do { try await c.start() } catch {
+            do { try await launch(c) } catch {
                 await MainActor.run {
                     self.captureStartFailed(c, error: error, permitted: ScreenCapturer.hasPermission)
                 }
             }
         }
         watchTargetApp()
+        watchDisplays()
+    }
+
+    /// Counts captures, started and ended: what an older one still delivers is dropped.
+    private(set) var captureRun = 0
+    /// Frame numbers go on rising over a restart; the brain refuses a frame
+    /// whose number does not.
+    private(set) var frameSeq: UInt32 = 0
+    /// The oldest frame number whose points still mean something: a line
+    /// written for an earlier frame is not placed on a newer one instead.
+    private var firstFrame: UInt32 = 0
+
+    /// Where the points of a line written for frame `seq` lie; nil = nowhere.
+    private func frameMapping(for seq: UInt32?) -> Mapping? {
+        if let seq, seq < firstFrame { return nil }
+        return seq.flatMap { frames[$0] } ?? latest
+    }
+
+    func captured(_ f: CapturedFrame, run: Int) {
+        guard run == captureRun, capturing else { return }
+        frameSeq &+= 1
+        var f = f
+        f.seq = frameSeq
+        // The brain places the pointer of a spoken "click" with the displays
+        // it was told of at the start. On any other one, the frame itself
+        // says which area it shows.
+        if !announced.contains(f.display) { f.cropped = true }
+        sendFrame(f)
+    }
+
+    /// The displays as `session.create` listed them.
+    private var announced: [DisplayGeometry] = []
+
+    /// The last picture and its elements no longer show where things are:
+    /// pointer and element lines are refused until the next frame.
+    private func forgetFrames() {
+        captureRun += 1
+        firstFrame = frameSeq &+ 1
+        frames.removeAll()
+        latest = nil
+        pendingElements = nil
+        tables.removeAll()
+        lastTable = nil
+    }
+
+    /// Why the last capture ended by itself, until the next one is started.
+    private(set) var captureEnd: CaptureEnd?
+
+    /// A capture that was running ended by itself. The user hears of it: the
+    /// connection stays up, but the model sees nothing any more.
+    func captureEnded(_ source: ScreenCapturer, _ end: CaptureEnd, permitted: Bool) {
+        if end == .sharingStopped {
+            userEndedSharing(source, permitted: permitted)
+            return
+        }
+        guard capturer === source, !closed, capturing else { return }
+        if end == .targetOnAnotherDisplay {
+            restartCapture("the app moved to another display")
+            return
+        }
+        if end == .targetExited {
+            endCapture(end, message: "The shared app closed")
+        } else {
+            endCapture(end, message: permitted ? "Screen capture failed. Try reconnecting." : "Check Screen Recording permission")
+        }
+    }
+
+    public static let sharingStoppedMessage = "Sharing stopped. Share again in the menu"
+
+    /// The capturer whose sharing the user ended: told once.
+    private weak var userEnded: ScreenCapturer?
+
+    /// The user stopped the sharing, while it ran or while it started. That
+    /// may arrive after a restart replaced that capturer, or after the session
+    /// was closed: it counts for whatever captures now. It is a Stop as well:
+    /// the running line, the task and Live end, and held keys are let go.
+    private func userEndedSharing(_ source: ScreenCapturer, permitted: Bool) {
+        guard source !== userEnded else { return }
+        userEnded = source
+        if !closed {
+            userStop()  // nothing goes on without a picture
+            endCapture(.sharingStopped, message: permitted ? Self.sharingStoppedMessage : "Check Screen Recording permission")
+        }
+        events.sharingStopped()
+    }
+
+    /// The user ended the sharing of an earlier session: this one ends too,
+    /// also when it has not opened yet.
+    public func stopSharing() {
+        guard !closed, captureEnd != .sharingStopped else { return }
+        userStop()
+        endCapture(.sharingStopped, message: Self.sharingStoppedMessage)
+    }
+
+    /// The user asked to share again.
+    public func shareAgain() {
+        guard !closed, !capturing else { return }
+        lastCaptureFailure = nil  // asked for: say why, even when it is the same reason again
+        capturer?.stop()
+        startCapture()
+    }
+
+    private func endCapture(_ end: CaptureEnd, message: String) {
+        capturing = false
+        captureEnd = end
+        capturer?.stop()
+        forgetFrames()
+        events.log("capture ended: \(end)")
+        overlay?.model.showError(message)
+        events.error(ErrorEvent(code: "capture_stopped", message: message))
+    }
+
+    /// Capture again after a change, on the same display while there is one.
+    private func restartCapture(_ why: String) {
+        let old = capturer?.fullDisplay.id
+        capturer?.stop()
+        forgetFrames()
+        events.log("capture: restarting, \(why)")
+        startCapture(on: Displays.all().first { $0.id == old }?.id)
+    }
+
+    private var displayObserver: NSObjectProtocol?
+
+    private func watchDisplays() {
+        guard displayObserver == nil else { return }
+        displayObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            // One change can send several of these.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.displaysChanged(Displays.all()) }
+        }
+    }
+
+    /// A capture keeps the size and place its display had when it started, so
+    /// a changed display needs a new one. So does a capture that failed or
+    /// never began (its display may be back), but not one that the user
+    /// stopped or whose app closed.
+    func displaysChanged(_ displays: [DisplayGeometry]) {
+        guard !closed, let c = capturer, !displays.isEmpty else { return }
+        if capturing {
+            guard CaptureSource.displayChanged(c.fullDisplay, in: displays) else { return }
+        } else {
+            guard captureEnd != .sharingStopped, captureEnd != .targetExited else { return }
+        }
+        restartCapture("the displays changed")
     }
 
     private var lastCaptureFailure: String?
@@ -353,11 +532,15 @@ public final class ClientSession {
     /// The socket can be healthy even when capture never produced a frame.
     /// Keep system error text and private app names out of the overlay.
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+        if CaptureEnd(error) == .sharingStopped {
+            userEndedSharing(source, permitted: permitted)
+            return
+        }
         guard capturer === source, !source.stopped else { return }
         capturing = false
         let cause = error as NSError
         let message: String
-        if !permitted {
+        if !permitted || CaptureEnd.isMissingPermission(error) {
             message = "Check Screen Recording permission"
         } else if cause.domain == "SkyNet", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
@@ -374,7 +557,9 @@ public final class ClientSession {
 
     /// False when target-app capture refused (app not on screen yet) or the
     /// bound process exited.
-    var capturing = false
+    public internal(set) var capturing = false {
+        didSet { if capturing != oldValue, !closed { events.capturing(capturing) } }
+    }
     var appObservers: [NSObjectProtocol] = []
 
     /// Private mode: when the target app launches (or relaunches) after the
@@ -385,7 +570,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing else { return }
+                guard let self, self.connection.isOpen, !self.capturing, self.retriesOnItsOwn else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -394,8 +579,19 @@ public final class ClientSession {
         appObservers = [
             ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: retry),
             ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: retry),
+            // Its window may be back from the Dock.
+            ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+                let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard let target = self?.config.targetApp, let pid = app?.processIdentifier,
+                      ScreenCapturer.targetProcess(target)?.processIdentifier == pid else { return }
+                retry(n)
+            },
         ]
     }
+
+    /// Another app's launch or a switch of Space may start a capture that
+    /// never began, or whose app quit; not one that the user or macOS ended.
+    var retriesOnItsOwn: Bool { captureEnd == nil || captureEnd == .targetExited }
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
@@ -500,6 +696,7 @@ public final class ClientSession {
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
+        let run = captureRun
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
@@ -507,6 +704,13 @@ public final class ClientSession {
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
+                guard run == self.captureRun else {
+                    // The capture restarted: those places are on the old
+                    // display. Answered all the same, as the brain waits.
+                    self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: []))
+                    self.events.axQuery(q, 0, Date().timeIntervalSince(t0) * 1000)
+                    return
+                }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
@@ -562,7 +766,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], truncated: Bool)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -582,6 +786,7 @@ public final class ClientSession {
             return
         }
         readingElements = true
+        let run = captureRun
         let target = config.targetApp
         axWork.async { [weak self] in
             let t0 = Date()
@@ -593,7 +798,7 @@ public final class ClientSession {
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                if run == self.captureRun { self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated) }
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -602,15 +807,22 @@ public final class ClientSession {
         }
     }
 
+    /// The last table sent still says it all. Not when only one of the two was
+    /// cut short: the brain reads that from a full table only.
+    func lastTableHolds(size: [Int], entries: [ElementEntry<AXNode>], truncated: Bool) -> Bool {
+        guard let last = lastTable else { return false }
+        return last.size == size && last.truncated == truncated && ElementOrdering.sameTable(last.entries, entries)
+    }
+
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
+        if let last = lastTable, lastTableHolds(size: size, entries: entries, truncated: truncated) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size)
+        lastTable = (id, entries, size, truncated)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
                                               truncated: truncated ? true : nil))
     }
@@ -992,12 +1204,23 @@ public final class ClientSession {
             return
         }
         let ticket = generation
-        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
+        let mapping = frameMapping(for: cmd.frame_seq)
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
             var reason = "unparsed"
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
+            return
+        }
+        // No picture since the capture started or ended: the brain would act
+        // on an old one. Keys, typing and `open` need no frame, so they are
+        // refused here. While a capture runs, the brain waits for its first
+        // frame and plans again. With no capture at all (`--no-capture`) the
+        // lines run.
+        if backend.mode == .background || backend.mode == .drive, Self.acts(command),
+           captureEnd == .sharingStopped || (captureRun > 0 && latest == nil) {
+            let why = capturing ? "stale_target" : "no_frame_mapping: screen sharing is off"
+            finish(cmd, ExecOutcome(ok: false, error: why, via: "none"))
             return
         }
         if command.element != nil {
@@ -1008,6 +1231,18 @@ public final class ClientSession {
             // No screen point to act on, so no stale check: the picture is the
             // frame region the model chose, cut by the brain.
             finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
+            return
+        }
+        // Written for a picture from before a restart of the capture: nothing
+        // is lost, so the brain waits for the next frame and plans again.
+        if capturing, firstFrame > 0, Self.needsFrame(command), latest == nil || (cmd.frame_seq ?? firstFrame) < firstFrame {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
+        // The other pointer lines need a frame to be planned at all; this one
+        // presses wherever the pointer is.
+        if case .holdMouse = command, captureRun > 0, latest == nil {
+            finish(cmd, ExecOutcome(ok: false, error: "no_frame_mapping", via: "none"))
             return
         }
         // inspect posts no input, and the brain cuts its zoom from the turn's
@@ -1051,6 +1286,24 @@ public final class ClientSession {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
             }
+        }
+    }
+
+    /// The line does something to the Mac. Letting go of a key or button is
+    /// always allowed.
+    static func acts(_ c: Command) -> Bool {
+        switch c {
+        case .release, .releaseMouse: return false
+        default: return !c.isGuideSafe
+        }
+    }
+
+    /// The line acts, or shows something, where the frame says.
+    static func needsFrame(_ c: Command) -> Bool {
+        switch c {
+        case .holdMouse: return true
+        case .draw(let d): return !d.nums.isEmpty
+        default: return c.point != nil
         }
     }
 
@@ -1117,7 +1370,9 @@ public final class ClientSession {
             if !inputRefusalShown {  // once, not for every line of a plan
                 inputRefusalShown = true
                 overlay?.model.showError("Check Accessibility permission")
-                events.error(ErrorEvent(code: "input_access", message: "SkyNet may not click or type on this Mac. Allow it in "
+                // Dry-run and Guide never click or type; they do read elements.
+                let what = config.mode == .dryRun || config.mode == .guide ? "read the buttons and fields of other apps" : "click or type"
+                events.error(ErrorEvent(code: "input_access", message: "SkyNet may not \(what) on this Mac. Allow it in "
                     + "System Settings > Privacy & Security > Accessibility, then try again."))
             }
         } else if out.ok, out.provesInputAccess {
