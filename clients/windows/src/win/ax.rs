@@ -174,6 +174,10 @@ impl WinAx {
 
 impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        // Before the reader is given away: it stays good for the next call.
+        if self.stop.raised() {
+            return Err(STOPPED_BY_USER.into());
+        }
         let reader = match self.reader.take() {
             Some(r) => r,
             None => Reader::new(self.background)?,
@@ -183,6 +187,9 @@ impl Accessibility for WinAx {
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if self.stop.raised() {
+            return Err(STOPPED_BY_USER.into());
+        }
         let reader = self.reader.take().ok_or("stale_target")?;
         let (element, action) = (element.clone(), action.clone());
         let claim = Claim::default();
@@ -1602,22 +1609,38 @@ pub(super) mod tests {
         })
     }
 
+    /// The app is held by the test inside the call, so that it does not
+    /// matter which calls Windows answers for an app that hangs (Windows
+    /// Server 2022 presses a classic button of one).
     #[test]
-    fn a_stop_ends_a_read_and_an_action_at_once_while_the_app_hangs_and_other_apps_are_read() {
+    fn a_stop_ends_a_read_and_an_action_at_once_and_other_apps_are_read() {
+        use std::sync::mpsc::{Receiver, channel};
         let window = TestWindow::open();
         let mut ax = WinAx::new(true).unwrap();
         let nodes = window.tree(&mut ax).unwrap();
         assert!(!ax.cut(), "all of it was read");
         let (table, _) = element_table(&nodes, window.target, [400, 300]);
-        let button = table.iter().find(|e| e.id.as_deref() == Some("4")).expect("the button is listed");
+        let field = table.iter().find(|e| e.id.as_deref() == Some("1")).expect("the field is listed");
+        let held = |until: Receiver<()>| -> Option<Box<dyn FnOnce()>> {
+            Some(Box::new(move || {
+                let _ = until.recv();
+            }))
+        };
 
-        window.hang(60_000);
+        let (_release_act, until) = channel();
+        ax.reader.as_mut().unwrap().before_value = held(until);
         let raised = stop_soon(&mut ax);
-        let acted = ax.act(window.target, button, &AxAction::Press);
+        let acted = ax.act(window.target, field, &AxAction::Insert("x".into()));
         let took = raised.join().unwrap().elapsed();
-        assert_eq!(acted, Err(STOPPED_BY_USER.into()), "the app was still being asked: nothing is pressed");
+        assert_eq!(acted, Err(STOPPED_BY_USER.into()), "the app was still being asked: nothing is typed");
         assert!(took < Duration::from_millis(300), "the action held on for {took:?}");
+        let mut releases = Vec::new();
         for _ in 0..2 {
+            let (release, until) = channel();
+            releases.push(release);
+            let mut reader = Reader::new(true).unwrap();
+            reader.after_request = held(until);
+            ax.reader = Some(reader);
             let raised = stop_soon(&mut ax);
             let read = window.tree(&mut ax);
             let took = raised.join().unwrap().elapsed();
@@ -1635,6 +1658,24 @@ pub(super) mod tests {
         assert!(node(&nodes, &PLAIN_ID.to_string()).is_some());
     }
 
+    /// An app that really hangs: whatever Windows makes of it, the read does
+    /// not hold on after the stop, and is no app without elements.
+    #[test]
+    fn a_stop_ends_a_read_of_an_app_that_hangs() {
+        let window = TestWindow::open();
+        let mut ax = WinAx::new(true).unwrap();
+        window.hang(60_000);
+        let raised = stop_soon(&mut ax);
+        let read = window.tree(&mut ax);
+        let took = raised.join().unwrap().elapsed();
+        assert!(took < Duration::from_millis(300), "the read held on for {took:?}");
+        let why = read.unwrap_err();
+        assert!(why == STOPPED_BY_USER || why.starts_with("uia: "), "{why}");
+        // Stopped already: nothing is asked, and the reader is kept.
+        ax.reader = Some(Reader::new(true).unwrap());
+        assert_eq!(window.tree(&mut ax).unwrap_err(), STOPPED_BY_USER);
+        assert!(ax.reader.is_some());
+    }
     #[test]
     fn an_action_that_began_before_the_stop_may_have_taken_effect() {
         let said = |why, begun: bool| {
