@@ -2,11 +2,14 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
+use std::time::Instant;
+
 use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use skynet_client_core::protocol::AxElement;
+use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 
-use crate::atspi::{self, Listed, PRESS_ACTIONS, Source};
+use crate::atspi::{self, Listed, PRESS_ACTIONS, Source, Until, WALK_DEADLINE};
 
 pub struct AtspiAx<S: Source> {
     pub src: S,
@@ -14,6 +17,10 @@ pub struct AtspiAx<S: Source> {
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
+    /// The last read left elements out (`Accessibility::cut`).
+    cut: bool,
+    /// The user's stop, raised by the monitor's thread while a read runs.
+    stop: StopFlag,
 }
 
 impl<S: Source> AtspiAx<S> {
@@ -23,19 +30,39 @@ impl<S: Source> AtspiAx<S> {
             probe,
             listed: Vec::new(),
             last_target: None,
+            cut: false,
+            stop: StopFlag::default(),
         }
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
-        self.listed = listed;
+        let began = Instant::now();
+        let until = Until {
+            deadline: WALK_DEADLINE,
+            elapsed: &|| began.elapsed(),
+            stop: &self.stop,
+        };
+        let read = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame, &until)?;
+        self.listed = read.listed;
+        self.cut = read.cut;
         self.last_target = Some(target);
-        Ok(roots)
+        Ok(read.roots)
+    }
+
+    fn cut(&self) -> bool {
+        self.cut
+    }
+
+    fn watch_stop(&mut self, stop: StopFlag) {
+        self.stop = stop;
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if self.stop.raised() {
+            return Err(STOPPED_BY_USER.into());
+        }
         if self.last_target != Some(target) || self.probe.start_time(target.pid) != Some(target.start_time) {
             return Err("stale_target".into());
         }
@@ -51,9 +78,9 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         .obj
         .clone();
         match action {
-            AxAction::Press => self.src.do_action(&found, &PRESS_ACTIONS).map(|_| "ax-press"),
+            AxAction::Press => atspi::press(&mut self.src, &found, &PRESS_ACTIONS, &self.stop).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
-            AxAction::Insert(text) => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+            AxAction::Insert(text) => atspi::insert(&mut self.src, &found, text, &self.stop).map(|_| "ax-insert"),
         }
     }
 }
@@ -108,5 +135,31 @@ mod tests {
             ax.act(target, &pw, &AxAction::Insert("x".into())),
             Err("stale_target".into())
         );
+    }
+
+    #[test]
+    fn a_stop_reaches_reads_and_actions_and_a_read_that_left_elements_out_says_so() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut ax = AtspiAx::new(FakeBus::fixture(), Box::new(Alive(HashMap::from([(10, 7)]))));
+        let (region, frame) = ([100.0, 100.0, 400.0, 300.0], [400, 300]);
+        let roots = ax.tree(target, region, frame).unwrap();
+        assert!(!ax.cut());
+        let (table, _) = element_table(&roots, target, frame);
+        let go = table.iter().find(|e| e.title.as_deref() == Some("Go")).unwrap().clone();
+        ax.src.hung = vec![obj(":1.5", "/hidden")];
+        ax.tree(target, region, frame).unwrap();
+        assert!(ax.cut(), "the app stopped answering part way");
+        ax.src.hung.clear();
+        ax.tree(target, region, frame).unwrap();
+        assert!(!ax.cut());
+
+        let stop = StopFlag::default();
+        ax.watch_stop(stop.clone());
+        stop.raise();
+        let reads = ax.src.info_reads.len();
+        assert_eq!(ax.tree(target, region, frame), Err(STOPPED_BY_USER.into()));
+        assert_eq!(ax.src.info_reads.len(), reads);
+        assert_eq!(ax.act(target, &go, &AxAction::Press), Err(STOPPED_BY_USER.into()));
+        assert!(ax.src.acted.is_empty(), "nothing is done after the stop");
     }
 }

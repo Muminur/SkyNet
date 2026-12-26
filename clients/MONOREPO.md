@@ -107,7 +107,7 @@ Windows, in order:
 Linux, in order (all six are built; the end-to-end job is their first run on
 real Linux, see `clients/README.md`):
 
-1. X11: the window list (`_NET_WM_PID` plus the /proc start time), full-screen
+1. X11: the window list (the pid the X server confirms plus the /proc start time), full-screen
    capture from the root window, Private mode from the target's windows only.
 2. Accessibility over AT-SPI, only the application whose pid is the target,
    then `atspi::to_ax`.

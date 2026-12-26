@@ -8,22 +8,21 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Capture, Frame, Input};
 use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::{DisplayInfo, Mode};
-use zbus::blocking::Connection;
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
-use crate::portal::{self, DESTINATION, OBJECT, Stream};
+use crate::pixels::{self, Canvas, Encoder};
+use crate::portal::{self, DESTINATION, OBJECT, SessionEvent, Sharing, Stream};
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
@@ -41,6 +40,8 @@ pub struct Portal {
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Response may take: the user may be looking at a picker.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the first frame may take once sharing has started.
+const FIRST_FRAME: Duration = Duration::from_secs(10);
 
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
@@ -133,12 +134,33 @@ impl Portal {
         Self::session_handle(&r)
     }
 
+    /// Everything that arrives on this connection from now on, with the
+    /// signals that tell the end of `session` among it ([`read_event`]). Read
+    /// it soon: what is not read queues up.
+    fn watch(&self, session: &OwnedObjectPath) -> Result<MessageIterator, String> {
+        let messages = MessageIterator::from(&self.conn);
+        for rule in portal::match_rules(session.as_str()) {
+            self.conn
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "AddMatch",
+                    &(rule.as_str(),),
+                )
+                .map_err(e)?;
+        }
+        Ok(messages)
+    }
+
     /// Start a screencast (and, for drive mode, remote input in the same
     /// session). Shows the compositor's picker.
     pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
         let session = self.create_session(if remote { RD } else { SC })?;
+        // From here on, so no end of the session is missed.
+        let messages = self.watch(&session)?;
         let handle = ObjectPath::from(&session);
         if remote {
             let token = self.token();
@@ -189,7 +211,34 @@ impl Portal {
             handle: session,
             stream,
             fd: Some(fd),
+            messages: Some(messages),
         })
+    }
+}
+
+/// What `msg` tells about a portal session, handed to `with`; None for
+/// anything else that arrives (replies, other signals).
+fn read_event<T>(msg: &zbus::Message, with: impl FnOnce(SessionEvent) -> T) -> Option<T> {
+    let header = msg.header();
+    let body = msg.body();
+    match (header.interface()?.as_str(), header.member()?.as_str()) {
+        ("org.freedesktop.portal.Session", "Closed") => Some(with(SessionEvent::Closed {
+            session: header.path()?.as_str(),
+        })),
+        ("org.freedesktop.DBus", "NameOwnerChanged") => {
+            let (name, _old, _new) = body.deserialize::<(String, String, String)>().ok()?;
+            Some(with(SessionEvent::OwnerChanged { name: &name }))
+        }
+        ("org.freedesktop.portal.GlobalShortcuts", "Activated") => {
+            let (session, id, _ts, _o) = body
+                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                .ok()?;
+            Some(with(SessionEvent::Activated {
+                session: session.as_str(),
+                id: &id,
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -261,9 +310,32 @@ pub struct PortalSession {
     pub stream: Stream,
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
+    /// Taken by [`PortalSession::end_with`].
+    messages: Option<MessageIterator>,
 }
 
 impl PortalSession {
+    /// End `sharing` when this session ends: the user stopped sharing, the
+    /// compositor closed it, or the portal or the bus went away. Watched from
+    /// a thread of its own for as long as the client runs.
+    pub fn end_with(&mut self, sharing: Sharing) -> Result<(), String> {
+        let messages = self.messages.take().ok_or("the session is watched already")?;
+        let ours = self.handle.to_string();
+        std::thread::Builder::new()
+            .name("skynet-sharing".into())
+            .spawn(move || {
+                for msg in messages {
+                    let Ok(msg) = msg else { break };
+                    if let Some(why) = read_event(&msg, |event| portal::session_over(event, &ours)).flatten() {
+                        return sharing.end(why);
+                    }
+                }
+                sharing.end("the connection to the desktop was lost");
+            })
+            .map_err(|err| format!("sharing thread: {err}"))?;
+        Ok(())
+    }
+
     fn notify<B>(&self, method: &str, body: &B) -> Result<(), String>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -295,39 +367,43 @@ impl Drop for PortalSession {
 
 // ------------------------------------------------------------------ frames
 
-/// The newest frame PipeWire delivered.
-#[derive(Debug, Clone)]
-pub struct RawFrame {
-    pub width: u32,
-    pub height: u32,
-    pub stride: usize,
-    pub format: PixelFormat,
-    pub data: Vec<u8>,
-}
-
+/// What fills a [`Sharing`]; dropped with the capture, which ends the stream.
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
+    fn sharing(&self) -> Sharing;
 }
 
 /// Capture over a portal stream.
 pub struct PortalCapture {
     session: Rc<PortalSession>,
-    frames: Box<dyn FrameSource>,
+    sharing: Sharing,
+    _frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
+    encoder: Encoder,
 }
 
 impl PortalCapture {
     pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
         PortalCapture {
             session,
-            frames,
+            sharing: frames.sharing(),
+            _frames: frames,
             target,
+            encoder: Encoder::default(),
         }
     }
 
+    /// Wait for the first picture, so the session starts with a screen of a
+    /// known size.
+    pub fn wait_first_frame(&self) -> Result<(), String> {
+        let start = Instant::now();
+        portal::wait_first_frame(&self.sharing, FIRST_FRAME, || start.elapsed(), || {
+            std::thread::sleep(Duration::from_millis(20))
+        })
+    }
+
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.sharing.size()
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
@@ -366,7 +442,7 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
+        let f = self.sharing.frame()?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
@@ -382,23 +458,20 @@ impl Capture for PortalCapture {
             plan.region[3],
         ];
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
-        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let canvas = if r == [0, 0, full.width as i64, full.height as i64] {
+            full
+        } else {
+            let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
+            canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+            canvas
+        };
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
             (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
-        Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-            // No change gate on Linux yet: every frame is sent.
-            grid: None,
-        })
+        self.encoder.frame(canvas, owner)
     }
 }
 
@@ -472,11 +545,14 @@ impl Input for RemoteInput {
 // ------------------------------------------------------------------ stop shortcut
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+/// activations from a thread. Fails when the portal backend lacks it. The end
+/// of its session is reported as a stop: the shortcut would be dead.
+pub fn start_shortcut_monitor(tx: monitor::SignalSender) -> Result<(), String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     let session = p.create_session(GS)?;
+    // Before the bind, so neither an activation nor an end is missed.
+    let messages = p.watch(&session)?;
     let token = p.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
@@ -493,35 +569,18 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
     monitor::bound_trigger(&bound)?;
-    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
-        .destination(DESTINATION)
-        .map_err(e)?
-        .path(OBJECT)
-        .map_err(e)?
-        .interface(GS)
-        .map_err(e)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .map_err(e)?;
-    let activated = proxy.receive_signal("Activated").map_err(e)?;
     std::thread::Builder::new()
         .name("skynet-stop-shortcut".into())
         .spawn(move || {
-            let _keep = (p, session.clone());
-            for msg in activated {
-                let Ok((handle, id, _ts, _o)) = msg
-                    .body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
-                else {
-                    continue;
-                };
-                if handle != session {
-                    continue;
-                }
-                if let Some(ev) = monitor::shortcut_activated(&id)
-                    && tx.send(ev).is_err()
+            let _keep = p;
+            // Returning drops `tx`, which is a stop too.
+            for msg in messages {
+                let Ok(msg) = msg else { return };
+                let signal = read_event(&msg, |event| portal::shortcut_signal(event, session.as_str())).flatten();
+                if let Some(signal) = signal
+                    && tx.send(signal).is_err()
                 {
-                    return;
+                    return; // the session ended
                 }
             }
         })
