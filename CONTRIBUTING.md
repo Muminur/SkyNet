@@ -64,11 +64,19 @@ issue, never the whole job.
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
 that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
 `cargo update --workspace --offline --manifest-path clients/Cargo.toml`
-updates the lock), merge, and push the tag `vX.Y.Z`. The tag must name a
-commit on `main`.
+updates the lock), merge, wait until CI is green on `main`, and push the tag
+`vX.Y.Z`. The tag must name a commit of `main` itself (a merge commit, not a
+commit of the merged branch) whose own CI run succeeded:
+while one of its jobs still runs, or if one failed or was cancelled, the
+release stops before it builds anything. Once CI is green, run the failed job
+again.
 `.github/workflows/release.yml` then builds three files:
 
-- `SkyNet-Setup.exe`, installed, run and removed on a clean Windows runner;
+- `SkyNet-Setup.exe`, installed, used for a dry run and removed on a clean
+  Windows runner, then installed over the previous release, once with a
+  failure on purpose (the previous release must be back) and once for real.
+  WiX comes from packages with a pinned SHA-256
+  (`scripts/ci/install-wix.ps1`);
 - `SkyNet-macOS.dmg` for Apple silicon, mounted and its app's self-test run.
   It is unsigned: an ad-hoc signature, no Apple developer identity, not
   notarized. macOS blocks a copy downloaded with a browser until the user

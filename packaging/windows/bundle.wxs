@@ -99,6 +99,13 @@
         <MsiProperty Name="REMOVEUSERDATA" Value="[RemoveUserData]" />
       </MsiPackage>
 
+      <!--
+        SkyNet is installed for good here. Without this, cancelling while the
+        model is installed would undo the step above too, and undoing an
+        upgrade means uninstalling the new version: the old one is gone.
+      -->
+      <RollbackBoundary Id="BeforeSpeechModel" Vital="no" />
+
       <MsiPackage
           Id="SpeechModel"
           SourceFile="$(var.ModelMsi)"
