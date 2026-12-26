@@ -637,7 +637,12 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
-            return client
+            if client.account:
+                return client
+            # `codex login` may have run since, and Codex reads who is signed
+            # in when it starts: only a new one would know. No turn runs here.
+            del _CLIENTS[key]
+            await client.close()
         if transport_factory is not None:
             transport = transport_factory(argv, cwd)
         else:

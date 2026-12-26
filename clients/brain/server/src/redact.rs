@@ -109,7 +109,6 @@ struct Patterns {
     keyish: Regex,
     support_id: Regex,
     id_label: Regex,
-    split: Regex,
     url: Regex,
 }
 
@@ -160,7 +159,6 @@ fn patterns() -> &'static Patterns {
             id_label: re(
                 r#"(?i)\b(?:request[\s_-]?id|cf[\s_-]?ray|trace[\s_-]?id|trace|correlation[\s_-]?id)["']?\s*(?:[:=]|is)?\s*["'`(]?\s*$"#,
             ),
-            split: re(r"[-_*+/=]"),
             url: re(r#"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"<>]+"#),
         }
     })
@@ -173,8 +171,13 @@ fn cut(text: &str, n: usize) -> &str {
     }
 }
 
+/// `text` with every match of `re` replaced. The engine gives up on a text it
+/// would need too long for: what cannot be checked is not shown at all.
 fn sub(re: &Regex, text: &str, f: impl Fn(&Captures<'_, str>) -> String) -> String {
-    re.replace_all(text, |c: &Captures<'_, str>| f(c)).into_owned()
+    match re.try_replacen(text, 0, |c: &Captures<'_, str>| f(c)) {
+        Ok(t) => t.into_owned(),
+        Err(_) => MARK.to_string(),
+    }
 }
 
 /// A line that sends text or keys into a password field, as it may be shown,
@@ -306,7 +309,9 @@ pub fn scrub_long_tokens(text: &str) -> String {
     let p = patterns();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for m in p.keyish.find_iter(text).flatten() {
+    for m in p.keyish.find_iter(text) {
+        // As in `sub`: not checked, so not shown.
+        let Ok(m) = m else { return MARK.to_string() };
         let run = m.as_str();
         let before_start = text[..m.start()]
             .char_indices()
@@ -317,7 +322,7 @@ pub fn scrub_long_tokens(text: &str) -> String {
             || p.id_label.is_match(&text[before_start..m.start()]).unwrap_or(false);
         let scrub = !support
             && ((run.contains("****") && run.chars().any(|c| c.is_ascii_alphanumeric()))
-                || p.split.split(run).filter_map(Result::ok).any(looks_random)
+                || run.split(['-', '_', '*', '+', '/', '=']).any(looks_random)
                 || (run.contains(['+', '/', '=']) && looks_base64(run)));
         out.push_str(&text[last..m.start()]);
         out.push_str(if scrub { MARK } else { run });
@@ -406,9 +411,7 @@ fn url_origin(whole: &str) -> String {
     {
         end = first;
     }
-    while end > 0 && ".,;:!?".contains(&whole[..end][end - 1..]) {
-        end -= 1;
-    }
+    end = whole[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']).len();
     let (url, tail) = whole.split_at(end);
     let tail = if tail.contains("://") { cut_urls(tail) } else { tail.to_string() };
     let scheme_end = url.find("://").unwrap_or(0);
@@ -436,7 +439,7 @@ fn url_origin(whole: &str) -> String {
 }
 
 fn cut_urls(text: &str) -> String {
-    patterns().url.replace_all(text, |c: &Captures<'_, str>| url_origin(&c[0])).into_owned()
+    sub(&patterns().url, text, |c| url_origin(&c[0]))
 }
 
 /// One line naming what went wrong, safe to show and log (`error_text`):
@@ -570,5 +573,43 @@ mod tests {
         assert_eq!(error_text("failed: https://api.example.com/v1/x?key=1 (retry)", 300), "failed: https://api.example.com/… (retry)");
         assert_eq!(error_text("see http://localhost:8000.", 300), "see http://localhost:8000.");
         assert_eq!(error_text("a\nb", 300), "a b");
+    }
+
+    /// A URL is cut a character at a time, never in the middle of one: this
+    /// text comes from servers and from apps in every language.
+    #[test]
+    fn a_url_next_to_letters_of_more_than_one_byte_is_cut_and_never_panics() {
+        for (text, want) in [
+            ("échec: https://h.example/v1/clé", "échec: https://h.example/…"),
+            ("见 https://h.example/v1/x。", "见 https://h.example/…"),
+            ("https://h.example/v1/モデル", "https://h.example/…"),
+            ("https://h.example/🙂", "https://h.example/…"),
+            ("🙂https://h.example/v1🙂.", "🙂https://h.example/…."),
+            ("https://h.example/é...", "https://h.example/…..."),
+            ("(https://h.example/é)é", "(https://h.example/…)é"),
+            ("https://h.example/v1?key=é", "https://h.example/…"),
+        ] {
+            assert_eq!(error_text(text, 300), want, "{text}");
+        }
+        // Every end a URL can have, its scheme alone too: some answer, no panic, and no secret in it.
+        let secret = "sk-abcdefghijklmnop";
+        for end in ["", ".", "...", ":", "é", "é.", "。", "🙂", "🙂!", "(é", "é)", "@é", "/é?", "#é", ":é", "]é", "[é", "(🙂)", "@"] {
+            for head in ["http://", "https://h", "https://[::1", "https://h:80", "https://é", "a://(", "https://u:p@h"] {
+                let text = format!("{head}{end}");
+                error_text(&text, 300);
+                let out = error_text(&format!("{text} {secret} {head}/{secret}{end}"), 300);
+                assert!(!out.contains("abcdefgh"), "{text} -> {out}");
+            }
+        }
+    }
+
+    /// The pattern engine gives up on a text it would need too long for.
+    /// Nothing of such a text is shown: it could not be checked.
+    #[test]
+    fn a_text_that_cannot_be_checked_is_redacted_whole() {
+        let hard = Regex::new(r"^(?:(a+)\1?)+$").unwrap();
+        let text = format!("{}! fake-secret", "a".repeat(200));
+        assert!(hard.is_match(&text).is_err(), "the test needs a text the engine gives up on");
+        assert_eq!(sub(&hard, &text, |c| c[0].to_string()), MARK);
     }
 }

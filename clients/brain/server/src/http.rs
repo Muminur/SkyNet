@@ -1,16 +1,21 @@
 //! A small blocking HTTP/1.1 client for the model adapters: POST a body,
 //! then read the reply as it streams (Server-Sent Events) or whole.
-//! `http://` (local model servers, the offline mock servers of the tests)
-//! runs on std alone; `https://` goes through ureq with rustls on ring (the
-//! `tls` feature, on by default). Redirects are never followed and status
-//! codes come back as they are, for both. Inside a job (`cancel::scope`) the
-//! network runs on a helper thread, so a stop never waits for a silent server.
+//! Both `http://` (model servers on this computer, the mock servers of the
+//! tests) and `https://` (rustls on ring) go through ureq and one pool of
+//! connections (`keepalive.rs`; the `tls` feature, on by default: without it
+//! `http://` alone runs, on std, a connection for each request). Redirects
+//! are never followed and status codes come back as they are. Inside a job
+//! (`cancel::scope`) or under a `cancel::deadline` the network runs on a
+//! helper thread, so neither ever waits for a silent server.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
+#[cfg(not(feature = "tls"))]
+use std::io::Write;
+#[cfg(not(feature = "tls"))]
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 use crate::config::parse_url;
@@ -22,7 +27,12 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// no timeout: longer than `READ_TIMEOUT`, since a reasoning model can think
 /// for minutes between its headers and its first words.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a model server of the person's own (`http://`) may take to its
+/// first words when the caller gives no timeout: it loads the model from disk
+/// first, which takes minutes for a large one. From then on `READ_TIMEOUT`.
+pub const LOADING_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(feature = "tls"))]
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// The most `Response::finish` reads.
 const MAX_END_BYTES: u64 = 64 * 1024;
@@ -33,6 +43,10 @@ pub const NO_TLS: &str = "https:// needs TLS, which this skynet-brain build does
 const BAD_URL: &str = "not a valid URL";
 const BAD_SCHEME: &str = "only http:// and https:// URLs";
 const LINE_BREAK: &str = "holds a line break";
+const TIMED_OUT: &str = "timed out";
+/// Ends the error of a server that had `LOADING_TIMEOUT` and said nothing.
+/// Not worth another try: that would wait as long again.
+const NOT_BEGUN: &str = "did not begin to answer in time; it may be stuck loading the model";
 
 /// The HTTP statuses of a failure that passes: the same request can work a
 /// moment later (`providers/base.RETRY_STATUSES`).
@@ -55,7 +69,8 @@ pub struct CallError {
 
 impl CallError {
     pub fn dropped(text: impl Into<String>) -> CallError {
-        CallError { text: text.into(), dropped: true, ..Default::default() }
+        let text = text.into();
+        CallError { dropped: !text.ends_with(NOT_BEGUN), text, ..Default::default() }
     }
 
     pub fn ended(text: impl Into<String>) -> CallError {
@@ -65,7 +80,7 @@ impl CallError {
     /// The error of a request that got no reply: worth another try, unless
     /// it could not be sent at all.
     fn no_reply(text: String) -> CallError {
-        let never = [BAD_URL, BAD_SCHEME, NO_TLS, crate::cancel::STOPPED].contains(&text.as_str()) || text.ends_with(LINE_BREAK);
+        let never = [BAD_URL, BAD_SCHEME, NO_TLS, crate::cancel::STOPPED].contains(&text.as_str()) || [LINE_BREAK, NOT_BEGUN].iter().any(|end| text.ends_with(end));
         CallError { dropped: !never, text, ..Default::default() }
     }
 
@@ -110,6 +125,15 @@ impl Response {
 
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// What to say of this reply when not one stream event was in it: None for
+    /// an event stream, which may be empty; else what it was instead (a
+    /// sign-in page, say).
+    pub fn not_a_stream(&self) -> Option<String> {
+        let kind = self.header("content-type").and_then(|c| c.split(';').next()).map(str::trim).filter(|c| !c.is_empty());
+        (!kind.is_some_and(|k| k.eq_ignore_ascii_case("text/event-stream")))
+            .then(|| format!("{} sent no stream events (reply type {})", self.host, kind.unwrap_or("no content type")))
     }
 
     /// `Retry-After` in seconds.
@@ -164,24 +188,31 @@ impl Response {
 }
 
 fn io_err(e: std::io::Error) -> String {
+    let own = e.to_string();
+    if own.ends_with(NOT_BEGUN) {
+        return own;
+    }
+    if is_timeout(&e) { TIMED_OUT.into() } else { format!("network error ({})", e.kind()) }
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
     // ureq wraps its own timeouts of a body read in an error of no kind.
     #[cfg(feature = "tls")]
     if e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()).is_some_and(|e| matches!(e, ureq::Error::Timeout(_))) {
-        return "timed out".into();
+        return true;
     }
-    match e.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out".into(),
-        _ => format!("network error ({})", e.kind()),
-    }
+    matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
 }
 
 /// Reads a `Transfer-Encoding: chunked` body.
+#[cfg(not(feature = "tls"))]
 struct Chunked<R> {
     inner: R,
     left: usize,
     done: bool,
 }
 
+#[cfg(not(feature = "tls"))]
 impl<R: BufRead> Read for Chunked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.done {
@@ -247,8 +278,9 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout: Option<Duration>) -> 
     request("GET", url, headers, None, timeout)
 }
 
-/// One request. In a job's `cancel::scope` a stop ends it at once, whatever
-/// the server does; the helper thread then goes when its read times out.
+/// One request. In a job's `cancel::scope` a stop ends it at once, and under a
+/// `cancel::deadline` the time does, whatever the server does; the helper
+/// thread then goes with the next bytes that come, or when its read times out.
 fn request(
     method: &str,
     url: &str,
@@ -256,10 +288,16 @@ fn request(
     body: Option<&[u8]>,
     timeout: Option<Duration>,
 ) -> Result<Response, String> {
-    match crate::cancel::current() {
-        None => request_here(method, url, headers, body, timeout),
-        Some(stop) => request_stoppable(method, url, headers, body, timeout, stop),
+    if let Some((k, _)) = headers.iter().find(|(_, v)| v.contains(['\r', '\n'])) {
+        return Err(format!("header {k} {LINE_BREAK}"));
     }
+    if timeout.is_none() && url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        return request_relayed(method, url, headers, body, Some(LOADING_TIMEOUT), Some(READ_TIMEOUT));
+    }
+    if crate::cancel::current().is_none() && crate::cancel::left().is_none() {
+        return request_here(method, url, headers, body, timeout);
+    }
+    request_relayed(method, url, headers, body, timeout, None)
 }
 
 /// A reply's status, headers and host.
@@ -272,30 +310,33 @@ enum Piece {
     Body(std::io::Result<Vec<u8>>),
 }
 
-fn request_stoppable(
+/// `request_here` on a helper thread. `then`: the most each read may wait once
+/// the body began, when that is less than `timeout`.
+fn request_relayed(
     method: &str,
     url: &str,
     headers: &[(&str, String)],
     body: Option<&[u8]>,
     timeout: Option<Duration>,
-    stop: Arc<AtomicBool>,
+    then: Option<Duration>,
 ) -> Result<Response, String> {
     let (method, url) = (method.to_string(), url.to_string());
     let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let body = body.map(<[u8]>::to_vec);
-    let stop = Some(stop);
-    if crate::cancel::is_set(&stop) {
-        return Err(crate::cancel::STOPPED.into());
+    let stop = crate::cancel::current();
+    if crate::cancel::over() {
+        return Err(if crate::cancel::is_set(&stop) { crate::cancel::STOPPED } else { TIMED_OUT }.into());
     }
     // Bounded: a reader that falls behind slows the server down, as a socket does.
     let (tx, rx) = sync_channel::<Piece>(16);
-    let job = stop.clone();
-    #[cfg(feature = "tls")]
-    let service = url.clone();
+    // Set when nobody waits any more, for whatever reason: the helper then
+    // hangs up, and does not send again.
+    let gone = Gone(Arc::new(AtomicBool::new(false)));
+    let (job, service, t0) = (gone.0.clone(), url.clone(), std::time::Instant::now());
     std::thread::Builder::new()
         .name("skynet-http".into())
         .spawn(move || {
-            let _job = job.map(crate::cancel::scope); // a stopped request is not sent again
+            let _job = crate::cancel::scope(job);
             let headers: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             let mut resp = match request_here(&method, &url, &headers, body.as_deref(), timeout) {
                 Ok(r) => r,
@@ -321,19 +362,45 @@ fn request_stoppable(
             }
         })
         .map_err(|e| e.to_string())?;
-    // The request has its own timeouts: this waits for it, or for a stop.
+    // The request has its own timeouts: this waits for it, for a stop, or
+    // until the caller's time is up.
     match crate::cancel::recv(&rx, Duration::MAX, &stop) {
         Ok(Some(Piece::Head(Ok((status, headers, host))))) => {
-            let body = Relayed { rx, stop, have: vec![], at: 0, ended: false };
+            let late = then.map(|_| format!("{host} {NOT_BEGUN}"));
+            let body = Relayed { rx, stop, service, then, late, begun: false, have: vec![], at: 0, ended: false, _gone: gone };
             Ok(Response { status, headers, host, body: Box::new(BufReader::new(body)) })
+        }
+        Ok(Some(Piece::Head(Err(e)))) if e == TIMED_OUT && then.is_some() && timeout.is_some_and(|t| t0.elapsed() >= t) => {
+            let host = parse_url(&service).map_or_else(|_| "the server".into(), |u| u.host);
+            Err(format!("{host} {NOT_BEGUN}"))
         }
         Ok(Some(Piece::Head(Err(e)))) => Err(e),
         Ok(None) => {
-            #[cfg(feature = "tls")]
-            crate::keepalive::gave_up(&service);
+            gave_up(&service);
             Err(crate::cancel::STOPPED.into())
         }
+        Err(RecvTimeoutError::Timeout) => {
+            gave_up(&service);
+            Err(TIMED_OUT.into())
+        }
         Ok(Some(Piece::Body(_))) | Err(_) => Err("network error (the request ended early)".into()),
+    }
+}
+
+/// Nobody waits for `service` any more: its kept connections are not trusted.
+fn gave_up(service: &str) {
+    #[cfg(feature = "tls")]
+    crate::keepalive::gave_up(service);
+    #[cfg(not(feature = "tls"))]
+    let _ = service;
+}
+
+/// Set when it drops.
+struct Gone(Arc<AtomicBool>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -341,20 +408,38 @@ fn request_stoppable(
 struct Relayed {
     rx: Receiver<Piece>,
     stop: Option<Arc<AtomicBool>>,
+    service: String,
+    then: Option<Duration>,
+    /// What to say when none of it came in time, when that is a case of its own.
+    late: Option<String>,
+    /// Some of it came.
+    begun: bool,
     have: Vec<u8>,
     at: usize,
     ended: bool,
+    _gone: Gone,
 }
 
 impl Read for Relayed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.at == self.have.len() && !self.ended {
-            let piece = match crate::cancel::recv(&self.rx, Duration::MAX, &self.stop) {
+            let wait = self.then.filter(|_| self.begun).unwrap_or(Duration::MAX);
+            let piece = match crate::cancel::recv(&self.rx, wait, &self.stop) {
                 Ok(Some(Piece::Body(b))) => b,
                 Ok(None) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, crate::cancel::STOPPED)),
+                Err(RecvTimeoutError::Timeout) => {
+                    gave_up(&self.service);
+                    Err(std::io::ErrorKind::TimedOut.into())
+                }
                 _ => Err(std::io::ErrorKind::UnexpectedEof.into()),
             };
             self.ended = !matches!(&piece, Ok(b) if !b.is_empty());
+            let late = self.late.take().filter(|_| !self.begun);
+            let piece = piece.map_err(|e| match late {
+                Some(text) if is_timeout(&e) => std::io::Error::other(text),
+                _ => e,
+            });
+            self.begun = true;
             (self.have, self.at) = (piece?, 0);
         }
         let n = (&self.have[self.at..]).read(buf)?;
@@ -372,13 +457,23 @@ fn request_here(
 ) -> Result<Response, String> {
     let u = parse_url(url).map_err(|_| BAD_URL.to_string())?;
     match u.scheme.as_str() {
-        // The tests of the HTTPS client run it over plain HTTP on loopback.
-        #[cfg(all(test, feature = "tls"))]
-        "http" if u.path.starts_with("/ureq/") => return tls_request(method, url, headers, body, timeout, &u.host),
-        "http" => {}
-        "https" => return tls_request(method, url, headers, body, timeout, &u.host),
-        _ => return Err(BAD_SCHEME.into()),
+        "http" => plain_request(method, url, headers, body, timeout, u),
+        "https" => tls_request(method, url, headers, body, timeout, &u.host),
+        _ => Err(BAD_SCHEME.into()),
     }
+}
+
+/// One `http://` request on a connection of its own: a build without the
+/// `tls` feature has no client that keeps them.
+#[cfg(not(feature = "tls"))]
+fn plain_request(
+    method: &str,
+    _url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    u: crate::config::Url,
+) -> Result<Response, String> {
     let addrs: Vec<_> = (u.host.as_str(), u.port)
         .to_socket_addrs()
         .map_err(|_| format!("cannot resolve {}", u.host))?
@@ -397,9 +492,6 @@ fn request_here(
     let host = if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() };
     let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}:{}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n", u.path, u.port);
     for (k, v) in headers {
-        if v.contains(['\r', '\n']) {
-            return Err(format!("header {k} {LINE_BREAK}"));
-        }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(b) = body {
@@ -457,6 +549,20 @@ fn request_here(
     })
 }
 
+/// One `http://` request through the same client, so that a model server on
+/// this computer keeps its connection too. Never through a proxy.
+#[cfg(feature = "tls")]
+fn plain_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    u: crate::config::Url,
+) -> Result<Response, String> {
+    agent_request(method, url, headers, body, timeout, &u.host, &format!("{}:{}", u.host, u.port), None)
+}
+
 #[cfg(not(feature = "tls"))]
 fn tls_request(
     _method: &str,
@@ -469,31 +575,8 @@ fn tls_request(
     Err(NO_TLS.into())
 }
 
-/// What belongs to one request and never to the shared client: its headers
-/// (the key is one), its timeouts, how long the connection it goes on may
-/// have been `idle`, and the proxy the environment names now.
-#[cfg(feature = "tls")]
-fn for_this_call<B>(
-    mut r: ureq::RequestBuilder<B>,
-    headers: &[(&str, String)],
-    timeout: Option<Duration>,
-    idle: Duration,
-) -> ureq::RequestBuilder<B> {
-    for (k, v) in headers {
-        r = r.header(*k, v.as_str());
-    }
-    r.config()
-        .proxy(ureq::Proxy::try_from_env())
-        .max_idle_age(idle)
-        .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
-        // Each read of the body too, or a server that goes silent mid-reply
-        // would hold its reader for ever.
-        .timeout_per_read(Some(timeout.unwrap_or(BODY_TIMEOUT)))
-        .build()
-}
-
-/// One HTTPS request through ureq (rustls on ring, Mozilla's roots), on a
-/// connection an earlier one left open when there is one.
+/// One HTTPS request through ureq (rustls on ring, Mozilla's roots), through
+/// the proxy the environment names now.
 #[cfg(feature = "tls")]
 fn tls_request(
     method: &str,
@@ -503,17 +586,70 @@ fn tls_request(
     timeout: Option<Duration>,
     host: &str,
 ) -> Result<Response, String> {
+    agent_request(method, url, headers, body, timeout, host, host, ureq::Proxy::try_from_env())
+}
+
+/// What belongs to one request and never to the shared client: its headers
+/// (the key is one), its timeouts, how long the connection it goes on may
+/// have been `idle`, and its proxy.
+#[cfg(feature = "tls")]
+fn for_this_call<B>(
+    mut r: ureq::RequestBuilder<B>,
+    headers: &[(&str, String)],
+    timeout: Option<Duration>,
+    idle: Duration,
+    proxy: Option<ureq::Proxy>,
+) -> ureq::RequestBuilder<B> {
+    for (k, v) in headers {
+        r = r.header(*k, v.as_str());
+    }
+    r.config()
+        .proxy(proxy)
+        .max_idle_age(idle)
+        .timeout_recv_response(Some(timeout.unwrap_or(READ_TIMEOUT)))
+        // Each read of the body too, or a server that goes silent mid-reply
+        // would hold its reader for ever.
+        .timeout_per_read(Some(timeout.unwrap_or(BODY_TIMEOUT)))
+        .build()
+}
+
+/// One request through the shared client (`keepalive.rs`), on a connection an
+/// earlier one left open when there is one. `place`: what an error calls a
+/// server that is not there.
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
+fn agent_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    host: &str,
+    place: &str,
+    proxy: Option<ureq::Proxy>,
+) -> Result<Response, String> {
+    use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
     let agent = crate::keepalive::agent();
     let map = |e: ureq::Error| match e {
+        ureq::Error::ConnectionFailed | ureq::Error::Timeout(ureq::Timeout::Connect) => format!("no server answered at {place}"),
+        ureq::Error::Io(e)
+            if [ConnectionRefused, HostUnreachable, NetworkUnreachable, NetworkDown, AddrNotAvailable].contains(&e.kind()) =>
+        {
+            format!("no server answered at {place}")
+        }
         ureq::Error::Timeout(_) => "timed out".to_string(),
         ureq::Error::Io(e) => io_err(e),
         ureq::Error::HostNotFound => format!("cannot resolve {host}"),
-        ureq::Error::ConnectionFailed => format!("no server answered at {host}"),
+        ureq::Error::Protocol(_) => format!("{host} did not answer with HTTP"),
         other => format!("network error ({})", crate::redact::redact(&other.to_string(), &[])),
     };
     let resp = match method {
-        "GET" => crate::keepalive::send(url, |idle| for_this_call(agent.get(url), headers, timeout, idle).call()),
-        _ => crate::keepalive::send(url, |idle| for_this_call(agent.post(url), headers, timeout, idle).send(body.unwrap_or_default())),
+        "GET" => crate::keepalive::send(url, |idle| {
+            for_this_call(agent.get(url), headers, timeout, idle, proxy.clone()).call()
+        }),
+        _ => crate::keepalive::send(url, |idle| {
+            for_this_call(agent.post(url), headers, timeout, idle, proxy.clone()).send(body.unwrap_or_default())
+        }),
     }
     .map_err(map)?;
     let status = resp.status().as_u16();
@@ -533,11 +669,14 @@ fn tls_request(
 
 /// Server-Sent Events: each `data:` JSON object as it arrives
 /// (`providers/_http.sse_json`). Multi-line data joins until it parses; some
-/// compatible servers omit the blank line between complete objects.
+/// compatible servers omit the blank line between complete objects. A reply
+/// that is no event stream and held no event is an error that says so.
 pub struct Sse {
     resp: Response,
     pending: Vec<String>,
     ended: bool,
+    /// An event came, or it was said that none did.
+    any: bool,
     /// `[DONE]` came: the reply is whole.
     pub done: bool,
 }
@@ -548,6 +687,7 @@ impl Sse {
             resp,
             pending: vec![],
             ended: false,
+            any: false,
             done: false,
         }
     }
@@ -596,7 +736,10 @@ impl Iterator for Sse {
         loop {
             let data = match self.data() {
                 Err(e) => return Some(Err(CallError::dropped(e))),
-                Ok(None) => return None,
+                Ok(None) => {
+                    let none = !std::mem::replace(&mut self.any, true) && !self.done;
+                    return self.resp.not_a_stream().filter(|_| none).map(|e| Err(e.into()));
+                }
                 Ok(Some(d)) => d,
             };
             let raw = match &data {
@@ -615,7 +758,10 @@ impl Iterator for Sse {
                 Some(d) => d.clone(),
             };
             match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(v @ serde_json::Value::Object(_)) => return Some(Ok(v)),
+                Ok(v @ serde_json::Value::Object(_)) => {
+                    self.any = true;
+                    return Some(Ok(v));
+                }
                 Ok(_) => continue,
                 Err(e) => {
                     // Only an incomplete first line can continue after a newline.
@@ -629,11 +775,11 @@ impl Iterator for Sse {
     }
 }
 
-/// POST and stream the reply as SSE JSON events; an HTTP error becomes
+/// POST and stream the reply as SSE JSON events; any status but a 2xx becomes
 /// `HTTP <status> from <host>: <scrubbed reason>`.
 pub fn sse_json(url: &str, headers: &[(&str, String)], payload: &serde_json::Value, timeout: Option<Duration>) -> Result<Sse, CallError> {
     let resp = post_model(url, headers, &payload.to_string(), timeout)?;
-    if resp.status >= 400 {
+    if !resp.is_success() {
         return Err(refused(resp, 400));
     }
     Ok(Sse::new(resp))
@@ -654,10 +800,16 @@ pub fn retry_info(err: &serde_json::Value) -> Option<Duration> {
 }
 
 /// What a reply with an error status says: `HTTP <status> from <host>:
-/// <scrubbed reason>`, the reason cut to `limit`.
+/// <scrubbed reason>`, the reason cut to `limit`. A redirect (a moved or wrong
+/// address, a sign-in page) is one too: it is never followed, and where it
+/// points is not told, since such a link may hold a secret.
 pub fn refused(resp: Response, limit: usize) -> CallError {
     let (status, host, retry_after) = (resp.status, resp.host.clone(), resp.retry_after());
     let body = resp.bytes(1 << 20).unwrap_or_default();
+    if (300..400).contains(&status) {
+        let text = format!("HTTP {status} from {host}: a redirect, which is not followed; check the server's address in the settings");
+        return CallError { text, status: Some(status), ..Default::default() };
+    }
     let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     // Gemini says it in the body.
     let retry_after = retry_after.max(retry_info(said.get(0).unwrap_or(&said).get("error").unwrap_or(&serde_json::Value::Null)));
@@ -683,6 +835,7 @@ pub fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[test]
@@ -708,8 +861,8 @@ mod tests {
                 if let Some(end) = text.find("\r\n\r\n") {
                     let len = text
                         .lines()
-                        .find_map(|l| l.strip_prefix("Content-Length: "))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case("content-length")))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
                         .unwrap_or(0);
                     if got.len() >= end + 4 + len {
                         break;
@@ -758,17 +911,61 @@ mod tests {
 
     const FIRST_CHUNK: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
 
-    /// The HTTPS client (ureq), here over plain HTTP on loopback: a body that
-    /// goes silent ends with the read timeout instead of never.
-    #[cfg(feature = "tls")]
+    /// A body that goes silent ends with the read timeout instead of never.
     #[test]
-    fn a_silent_https_body_times_out() {
+    fn a_silent_body_times_out() {
         let (url, _hold) = stalls_after(FIRST_CHUNK);
         let t0 = std::time::Instant::now();
-        let mut r = tls_request("GET", &url, &[], None, Some(Duration::from_millis(300)), "h").unwrap();
+        let mut r = get(&url, &[], Some(Duration::from_millis(300))).unwrap();
         assert_eq!(r.read_chunk(100).unwrap(), b"hello");
         assert_eq!(r.read_chunk(100), Err("timed out".into()));
         assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    /// A server of the person's own that loads its model first has long for
+    /// that, before its headers or after them; once it speaks, a silence is
+    /// one again.
+    #[test]
+    fn a_slow_start_is_waited_for_and_a_silence_after_it_is_not() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (at_once, later) in [("", FIRST_CHUNK), (HEAD, "5\r\nhello\r\n")] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1/x", l.local_addr().unwrap());
+            let (_hold, held) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                s.write_all(at_once.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(900));
+                s.write_all(later.as_bytes()).unwrap();
+                let _ = held.recv();
+            });
+            let (load, then) = (Some(Duration::from_secs(30)), Some(Duration::from_millis(300)));
+            let mut r = request_relayed("GET", &url, &[], None, load, then).unwrap();
+            assert_eq!(r.read_chunk(100).unwrap(), b"hello");
+            let t0 = std::time::Instant::now();
+            assert_eq!(r.read_chunk(100), Err("timed out".into()));
+            assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        }
+        const { assert!(LOADING_TIMEOUT.as_secs() >= 300 && READ_TIMEOUT.as_secs() <= 60) };
+    }
+
+    /// A server that had all that time and said nothing is not asked again,
+    /// which would take as long again; the error says what is wrong.
+    #[test]
+    fn a_server_that_never_begins_is_not_worth_another_try() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let short = Some(Duration::from_millis(300));
+        for (what, then, again) in [("", short, false), (HEAD, short, false), ("", None, true), (HEAD, None, true)] {
+            let (url, _hold) = stalls_after(what);
+            let e = match request_relayed("GET", &url, &[], None, short, then) {
+                Err(e) => CallError::no_reply(e),
+                Ok(mut r) => CallError::dropped(r.next_line().unwrap_err()),
+            };
+            assert_eq!(e.transient(), again, "{what:?}: {e:?}");
+            assert_eq!(e.text == "timed out", again, "{what:?}: {e:?}");
+            assert!(again || e.text.starts_with("127.0.0.1 did not begin to answer"), "{e:?}");
+        }
     }
 
     #[test]

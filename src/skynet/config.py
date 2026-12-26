@@ -466,6 +466,11 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# Settings somebody waits for, and the longest wait (some 30 years) they take.
+TIME_SETTINGS = ("risk_timeout_s", "app_response_timeout_s", "partial_every_s", "pointer_max_seconds", "max_seconds")
+MAX_TIME_S = 1e9
+
+
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
@@ -506,6 +511,15 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN or the config file)")
+    for name in TIME_SETTINGS:
+        value = getattr(cfg, name)
+        if name == "max_seconds" and value < 0:
+            continue
+        if not 0 <= value <= MAX_TIME_S:  # nan too
+            raise ConfigError(
+                f"{name} must be a number of seconds from 0 to {MAX_TIME_S:.0f} "
+                f"(check SKYNET_{name.upper()} or the config file)"
+            )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

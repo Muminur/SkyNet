@@ -372,9 +372,9 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
 | `groq:<model>` | Groq's OpenAI-compatible endpoint |
-| `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed |
+| `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
-| `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines |
+| `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
 | `fake:demo` | the scripted Demo: no key, no network. It only shows a plan; outside Dry-run it says so and does nothing |
 
 **Live models:** `gemini-live:` (default) and `openai-realtime:` (each needs that provider's API key, and SkyNet asks before the first use of each; a Gemini subscription cannot be signed in), and the **Offline try-out** (`fake:fixture`), a fixed script of clicks and typing that never acts in your apps, with no key and no Live provider contacted (a cloud safety-checker model you chose still sees the screen while it runs); it starts in Dry-run only. **Decision models** for the quick yes/no questions: `local` (offline), `structured:<provider>`, `openai`, `jev`, `nemotron`. **Speech to text:** on-device Parakeet or Whisper, or a cloud model.
@@ -402,7 +402,7 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_act` | Send command lines, through the safety gate |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
-| `skynet_stop` | Stop the planner and cancel pending commands. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
+| `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
 | `skynet_set_mode` | Switch between dry-run, background, drive and guide |
 
 </details>

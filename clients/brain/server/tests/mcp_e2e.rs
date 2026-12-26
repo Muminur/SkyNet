@@ -113,6 +113,11 @@ fn plant_stale(home: &Path) -> (PathBuf, Vec<PathBuf>) {
 /// A scripted app: session.create, one frame, then it acknowledges every
 /// command batch until told to stop. Returns the lines it was sent.
 fn app(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<String>> {
+    app_that(port, stop, true)
+}
+
+/// `app`, which acknowledges what it is sent only when it `answers`.
+fn app_that(port: u16, stop: Arc<AtomicBool>, answers: bool) -> std::thread::JoinHandle<Vec<String>> {
     std::thread::spawn(move || {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -140,7 +145,9 @@ fn app(port: u16, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<String>>
                             lines.push(c["line"].as_str().unwrap_or_default().to_string());
                             results.push(json!({"cmd_id": c["cmd_id"], "ok": true, "at": 1.0}));
                         }
-                        send(&mut ws, "computer.command.results", json!({"results": results}));
+                        if answers {
+                            send(&mut ws, "computer.command.results", json!({"results": results}));
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -283,6 +290,65 @@ fn mcp_tools_reach_the_running_brain_and_its_app() {
     stop.store(true, Ordering::SeqCst);
     let lines = client.join().unwrap();
     assert!(lines.iter().any(|l| l.starts_with("click 10 10")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A stop is worth nothing if it waits for the call it is to stop: it is
+/// answered at once, that call ends, and the ones still waiting behind it
+/// never begin.
+#[test]
+fn a_stop_does_not_wait_for_the_call_it_stops() {
+    let home = home();
+    let (_brain, port) = brain(&home);
+    let mut m = Mcp::start(&home, port);
+    let end = Arc::new(AtomicBool::new(false));
+    let client = app_that(port, end.clone(), false);
+    std::thread::sleep(Duration::from_millis(300));
+    let send = |m: &mut Mcp, id: u64, name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        writeln!(m.stdin, "{call}").unwrap();
+        m.stdin.flush().unwrap();
+    };
+    let next = |m: &Mcp, secs| -> Value {
+        serde_json::from_str(&m.lines.recv_timeout(Duration::from_secs(secs)).expect("a reply in time")).unwrap()
+    };
+    send(&mut m, 101, "skynet_act", json!({"lines": ["click 10 10"]}));
+    std::thread::sleep(Duration::from_millis(700)); // it waits for the app, which says nothing
+    send(&mut m, 102, "skynet_act", json!({"lines": ["click 20 20"]}));
+    send(&mut m, 103, "skynet_tasks", json!({}));
+    send(&mut m, 104, "skynet_stop", json!({}));
+    let replies: Vec<Value> = (0..4).map(|_| next(&m, 5)).collect();
+    let place = |id: u64| replies.iter().position(|r| r["id"] == id).unwrap();
+    assert!(place(101) < place(102) && place(102) < place(103), "{replies:?}");
+    assert_eq!(replies[place(104)]["result"]["structuredContent"], json!({"stopped": true}));
+    let never = &replies[place(102)]["result"];
+    assert_eq!(never["isError"], true, "{never}");
+    assert!(text(never).contains("stopped"), "{never}");
+    // What comes after the stop runs again.
+    assert_eq!(m.tool("skynet_tasks", json!({}))["isError"], false);
+    end.store(true, Ordering::SeqCst);
+    let lines = client.join().unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("click 10 10")) && !lines.iter().any(|l| l.starts_with("click 20 20")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// One bad line is one bad line: it is answered, and the next one is read.
+#[test]
+fn a_line_that_is_not_utf8_is_answered_and_the_server_goes_on() {
+    let home = home();
+    let mut m = Mcp::start_with(&home, None);
+    m.stdin.write_all(b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"\xff\xfe\"}\n").unwrap();
+    m.stdin.flush().unwrap();
+    let bad: Value = serde_json::from_str(&m.lines.recv_timeout(Duration::from_secs(10)).expect("an answer")).unwrap();
+    assert_eq!((&bad["id"], &bad["error"]["code"]), (&Value::Null, &json!(-32700)));
+    assert_eq!(m.rpc("ping", json!({}))["result"], json!({}));
+    // The last line needs no line break, and is answered before the end.
+    write!(m.stdin, "{}", json!({"jsonrpc": "2.0", "id": 77, "method": "tools/list"})).unwrap();
+    m.stdin.flush().unwrap();
+    let Mcp { _p, stdin, lines, .. } = m;
+    drop(stdin);
+    let last: Value = serde_json::from_str(&lines.recv_timeout(Duration::from_secs(10)).expect("the last answer")).unwrap();
+    assert_eq!(last["id"], 77);
     let _ = std::fs::remove_dir_all(home);
 }
 

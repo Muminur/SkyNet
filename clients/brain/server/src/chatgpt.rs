@@ -28,8 +28,10 @@
 //!   tool stops the step (fail closed).
 //!
 //! One app-server process is shared per command line (Python: per event loop
-//! and command line). A stream that ends early (stopped, an error) interrupts
-//! the Codex turn, fire and forget.
+//! and command line). It is started when a session that plans with it opens
+//! (`warm_up`), and replaced while it says that nobody is signed in: Codex
+//! reads who is when it starts. A stream that ends early (stopped, an error)
+//! interrupts the Codex turn, fire and forget.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -505,7 +507,8 @@ pub type Run<'a> = &'a dyn Fn(&[String]) -> Option<Output>;
 
 /// Run a Codex CLI command: trimmed environment, home folder as the working
 /// folder (no project config from wherever the brain was started), stdin
-/// closed, 15 s at most. None when it cannot start or takes too long.
+/// closed, 15 s at most. None when it cannot start or takes too long, and
+/// when the job it is for is over (`cancel::over`).
 pub fn run(argv: &[String]) -> Option<Output> {
     run_with_timeout(argv, Duration::from_secs(15))
 }
@@ -537,7 +540,7 @@ pub fn run_with_timeout(argv: &[String], timeout: Duration) -> Option<Output> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline && !crate::cancel::over() => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -629,6 +632,52 @@ pub fn launch_argv(codex: &str, run: Run) -> Result<Vec<String>, String> {
         argv.extend(["-c".to_string(), format!("mcp_servers.{name}.enabled=false")]);
     }
     Ok(argv)
+}
+
+/// When a file was written and how long it is, to see that it changed. None
+/// when there is no such file.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+fn stamp(file: &Path) -> Stamp {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// The command line `launch_argv` found, by Codex, and the stamps of that Codex
+/// and of its config at the time.
+type Known = std::collections::BTreeMap<String, ([Stamp; 2], Vec<String>)>;
+static KNOWN: Mutex<Known> = Mutex::new(Known::new());
+
+/// `launch_argv`, which runs Codex twice (seconds), but not again while the
+/// app-server it was found for is `running` and neither the Codex nor its
+/// `config` file changed. What starts an app-server is always found anew: an
+/// upgrade may not show in the file (a version manager's shim), and a new
+/// Codex can have new tools to turn off.
+fn known_argv(codex: &str, config: &Path, run: Run, running: &dyn Fn(&[String]) -> bool) -> Result<Vec<String>, String> {
+    let mut known = lock_in_time(&KNOWN)?;
+    let now = [stamp(Path::new(codex)), stamp(config)];
+    if let Some((then, argv)) = known.get(codex)
+        && now[0].is_some()
+        && *then == now
+        && running(argv)
+    {
+        return Ok(argv.clone());
+    }
+    known.remove(codex);
+    let argv = launch_argv(codex, run)?;
+    known.insert(codex.to_string(), (now, argv.clone()));
+    Ok(argv)
+}
+
+/// Whether a signed-in app-server for `argv` runs.
+fn running(argv: &[String]) -> bool {
+    lock_in_time(clients()).is_ok_and(|all| all.get(argv).is_some_and(|c| !c.closed() && c.signed_in()))
+}
+
+/// Codex's own config file.
+fn codex_config() -> PathBuf {
+    let home = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    home.unwrap_or_else(|| crate::config::home().join(".codex")).join("config.toml")
 }
 
 /// The MCP server names `launch_argv` turned off.
@@ -1044,14 +1093,35 @@ fn clients() -> &'static Mutex<HashMap<Vec<String>, Arc<CodexClient>>> {
     CLIENTS.get_or_init(Default::default)
 }
 
+/// A lock for a job: another one may hold it while Codex starts, which takes
+/// seconds, and a stop or the job's deadline ends the wait for it.
+fn lock_in_time<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>, String> {
+    loop {
+        match lock.try_lock() {
+            Ok(all) => return Ok(all),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) if crate::cancel::is_set(&crate::cancel::current()) => {
+                return Err(crate::cancel::STOPPED.into());
+            }
+            Err(TryLockError::WouldBlock) if crate::cancel::over() => return Err("the Codex CLI did not start in time".into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 /// The running app-server for `argv`, started (and checked: handshake, no MCP
-/// server on) when there is none.
+/// server on) when there is none, or none that anyone is signed in to.
 pub fn shared_client(argv: &[String], cwd: Option<&Path>, factory: Option<&TransportFactory>) -> Result<Arc<CodexClient>, String> {
-    let mut all = clients().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = all.get(argv)
-        && !c.closed()
-    {
-        return Ok(c.clone());
+    let mut all = lock_in_time(clients())?;
+    if let Some(c) = all.get(argv).filter(|c| !c.closed()) {
+        if c.signed_in() {
+            return Ok(c.clone());
+        }
+        // `codex login` may have run since: only a new one would know. No
+        // turn runs on this one, so it goes, and nobody waits for that.
+        let old = c.clone();
+        std::thread::spawn(move || old.close());
+        all.remove(argv);
     }
     let transport: Arc<dyn Transport> = match factory {
         Some(f) => f(argv, cwd)?,
@@ -1059,6 +1129,7 @@ pub fn shared_client(argv: &[String], cwd: Option<&Path>, factory: Option<&Trans
     };
     let client = CodexClient::new(transport);
     if let Err(e) = client.start().and_then(|_| verify_no_mcp(&client, &disabled_mcp_servers(argv))) {
+        drop(all); // the next one need not wait until this one has gone
         client.close();
         return Err(e);
     }
@@ -1129,6 +1200,7 @@ pub fn build_input(messages: &[Message], images: &[Image]) -> (String, Vec<Value
 }
 
 /// Plans with the user's ChatGPT plan through their own Codex CLI.
+#[derive(Clone)]
 pub struct ChatGPTProvider {
     pub model: String,
     name: String,
@@ -1181,6 +1253,10 @@ impl ChatGPTProvider {
         let data_dir = expanduser(&cfg.data_dir, &crate::config::home());
         p.workdir = Some(Path::new(&data_dir).join("chatgpt-workdir"));
         p.effort = cfg.codex_effort.clone();
+        #[cfg(test)]
+        if let Some((argv, factory)) = tests::STAND_INS.lock().unwrap().get(&cfg.codex_bin) {
+            (p.argv, p.factory, p.workdir) = (Some(argv.clone()), Some(factory.clone()), None);
+        }
         p
     }
 
@@ -1192,12 +1268,37 @@ impl ChatGPTProvider {
                 }
                 return Err(ownership_issue().unwrap_or(INSTALL_HINT).into());
             };
-            self.argv = Some(launch_argv(codex, &run)?);
+            self.argv = Some(known_argv(codex, &codex_config(), &run, &running)?);
         }
         Ok(self.argv.clone().unwrap_or_default())
     }
 
+    /// The running app-server. A caller with a `cancel::deadline` waits no
+    /// longer than that, but a start goes on without it: ended with each such
+    /// call, it would never be done for the next one.
     fn client(&mut self) -> Result<Arc<CodexClient>, String> {
+        if crate::cancel::left().is_none() {
+            return self.client_here();
+        }
+        let (mut other, (tx, rx)) = (self.clone(), mpsc::channel());
+        std::thread::Builder::new()
+            .name("skynet-codex-start".into())
+            .spawn(move || {
+                let client = other.client_here();
+                let _ = tx.send((client, other.argv));
+            })
+            .map_err(|e| e.to_string())?;
+        match crate::cancel::recv(&rx, Duration::MAX, &crate::cancel::current()) {
+            Ok(Some((client, argv))) => {
+                self.argv = argv;
+                client
+            }
+            Ok(None) => Err(crate::cancel::STOPPED.into()),
+            Err(_) => Err("the Codex CLI did not start in time".into()),
+        }
+    }
+
+    fn client_here(&mut self) -> Result<Arc<CodexClient>, String> {
         let argv = self.launch()?;
         if let Some(dir) = &self.workdir {
             make_private_dir(dir);
@@ -1233,6 +1334,27 @@ impl ChatGPTProvider {
         }
         p
     }
+}
+
+/// Start the shared app-server for a session that has just opened, on a thread
+/// of its own, when the person chose it to plan with or to decide with
+/// (`structured:chatgpt:`): the first task then need not wait seconds for it. Nothing is asked of a model. Ends when
+/// `stop` is set (the session closed). A failure is for the first task to
+/// report, which meets it again.
+pub fn warm_up(cfg: &Config, stop: Arc<AtomicBool>) {
+    let decider = match crate::config::split_spec(&cfg.decider) {
+        (kind, spec) if kind == "structured" => spec,
+        _ => String::new(),
+    };
+    let chosen = [&cfg.provider, &decider].map(|spec| crate::config::split_spec(spec));
+    let Some((_, model)) = chosen.into_iter().find(|(vendor, _)| vendor == "chatgpt" || vendor == "codex") else {
+        return;
+    };
+    let cfg = cfg.clone();
+    let _ = std::thread::Builder::new().name("skynet-codex-warm".into()).spawn(move || {
+        let _job = crate::cancel::scope(stop);
+        let _ = ChatGPTProvider::from_config(&model, &cfg).warm();
+    });
 }
 
 /// `mkdir(mode=0o700, parents=True, exist_ok=True)`.
@@ -1492,5 +1614,228 @@ impl Iterator for CodexStream<'_> {
 impl Drop for CodexStream<'_> {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::session::Session;
+
+    /// What `from_config` takes instead of a real Codex, by `codex_bin`.
+    pub(super) static STAND_INS: Mutex<std::collections::BTreeMap<String, (Vec<String>, TransportFactory)>> =
+        Mutex::new(std::collections::BTreeMap::new());
+
+    /// An app-server in memory that takes `slow` to answer `initialize`.
+    struct Slow {
+        slow: Duration,
+        asked: Arc<Mutex<Vec<String>>>,
+        closed: Arc<AtomicUsize>,
+        tx: Mutex<Sender<Option<Value>>>,
+        rx: Mutex<Receiver<Option<Value>>>,
+    }
+
+    impl Transport for Slow {
+        fn send(&self, msg: &Value) -> Result<(), String> {
+            let method = msg["method"].as_str().unwrap_or_default().to_string();
+            let result = match method.as_str() {
+                "account/read" => json!({"account": {"type": "chatgpt"}}),
+                "mcpServerStatus/list" => json!({"data": [], "nextCursor": null}),
+                _ => json!({}),
+            };
+            let wait = if method == "initialize" { self.slow } else { Duration::ZERO };
+            self.asked.lock().unwrap().push(method);
+            let (tx, id) = (self.tx.lock().unwrap().clone(), msg["id"].clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                let _ = tx.send(Some(json!({"id": id, "result": result})));
+            });
+            Ok(())
+        }
+
+        fn recv(&self) -> Option<Map<String, Value>> {
+            match self.rx.lock().unwrap().recv() {
+                Ok(Some(Value::Object(m))) => Some(m),
+                _ => None,
+            }
+        }
+
+        fn close(&self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            let _ = self.tx.lock().unwrap().send(None);
+        }
+    }
+
+    struct Stub {
+        cfg: Config,
+        argv: Vec<String>,
+        starts: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Stub {
+        fn new(provider: &str, slow: Duration) -> Stub {
+            let name = format!("stand-in-{}", crate::ids::hex128());
+            let argv = vec!["codex".to_string(), name.clone()];
+            let (starts, closed, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::default());
+            let s = Stub {
+                cfg: Config { provider: provider.into(), codex_bin: name.clone(), ..Default::default() },
+                argv: argv.clone(),
+                starts: starts.clone(),
+                closed: closed.clone(),
+                asked: Arc::clone(&asked),
+            };
+            let factory: TransportFactory = Arc::new(move |_: &[String], _: Option<&Path>| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                let (asked, closed) = (asked.clone(), closed.clone());
+                Ok(Arc::new(Slow { slow, asked, closed, tx: Mutex::new(tx), rx: Mutex::new(rx) }) as Arc<dyn Transport>)
+            });
+            STAND_INS.lock().unwrap().insert(name, (argv, factory));
+            s
+        }
+
+        fn starts(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+
+        /// A session as an app opens it, and how long that took.
+        fn session(&self) -> (Arc<Session>, Duration) {
+            let session = Session::new(self.cfg.clone(), Default::default(), mpsc::channel().0);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(self.starts(), 0, "nothing before the session is opened");
+            let t0 = Instant::now();
+            session.create(json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+            (session, t0.elapsed())
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            close(&self.argv);
+        }
+    }
+
+    fn soon(what: &str, is: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !is() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_command_line_is_found_once_for_a_codex_and_its_config() {
+        let dir = std::env::temp_dir().join(format!("skynet-codex-known-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (codex, config) = (dir.join("codex"), dir.join("config.toml"));
+        let runs = AtomicUsize::new(0);
+        let run = |argv: &[String]| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let features: String = REQUIRED_DISABLED.iter().map(|f| format!("{f} stable true\n")).collect();
+            let stdout = if argv.iter().any(|a| a == "features") { features } else { "[]".into() };
+            Some(Output { code: 0, stdout, stderr: String::new() })
+        };
+        let up = AtomicBool::new(true);
+        let find = || {
+            known_argv(&codex.to_string_lossy(), &config, &run, &|_| up.load(Ordering::SeqCst)).unwrap();
+            runs.swap(0, Ordering::SeqCst)
+        };
+        assert!(find() > 0 && find() > 0, "a Codex that cannot be looked at is asked each time");
+        std::fs::write(&codex, "one").unwrap();
+        assert!(find() > 0);
+        assert_eq!((find(), find()), (0, 0));
+        std::fs::write(&config, "[mcp_servers.x]").unwrap();
+        assert!(find() > 0, "a config that came");
+        assert_eq!(find(), 0);
+        std::fs::write(&config, "[mcp_servers.other]").unwrap();
+        assert!(find() > 0, "a config that changed");
+        std::fs::write(&codex, "another").unwrap();
+        assert!(find() > 0, "another Codex");
+        assert_eq!(find(), 0);
+        up.store(false, Ordering::SeqCst);
+        assert!(find() > 0, "a new app-server never starts with an old command line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// These hold the one lock there is while an app-server starts.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_session_that_opens_starts_codex_and_the_first_task_finds_it_running() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for provider in ["chatgpt:", "codex:some-model"] {
+            let stub = Stub::new(provider, Duration::from_millis(600));
+            let (session, took) = stub.session();
+            assert!(took < Duration::from_millis(400), "the session does not wait for it: {took:?}");
+            let running = || clients().try_lock().is_ok_and(|all| all.contains_key(&stub.argv));
+            soon("Codex was not started", running);
+            assert!(!stub.asked.lock().unwrap().iter().any(|m| m.contains("thread") || m.contains("turn")), "nothing is asked of it");
+            let t0 = Instant::now();
+            ChatGPTProvider::from_config("", &stub.cfg).client().unwrap();
+            assert!(t0.elapsed() < Duration::from_millis(300), "{:?}", t0.elapsed());
+            session.close();
+            assert_eq!((stub.starts(), stub.closed.load(Ordering::SeqCst)), (1, 0), "kept for the next session");
+        }
+        // Chosen for the quick questions only.
+        let mut stub = Stub::new("fake:demo", Duration::ZERO);
+        stub.cfg.decider = "structured:chatgpt:".into();
+        let (session, _) = stub.session();
+        soon("Codex was not started", || stub.starts() == 1);
+        session.close();
+        // Nothing for a person who chose another provider.
+        for provider in ["fake:demo", "ollama:chatgpt", "openai:codex"] {
+            let stub = Stub::new(provider, Duration::ZERO);
+            let (session, _) = stub.session();
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(stub.starts(), 0, "{provider}");
+            session.close();
+        }
+    }
+
+    /// A safety check has little time: it gives up on a start that takes
+    /// longer, and the start goes on for the next one.
+    #[test]
+    fn a_check_out_of_time_leaves_the_start_to_the_next_one() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let stub = Stub::new("fake:demo", Duration::from_millis(800));
+        let check = |ms| {
+            let _d = crate::cancel::deadline(Duration::from_millis(ms));
+            ChatGPTProvider::from_config("", &stub.cfg).client().map(|_| ())
+        };
+        let t0 = Instant::now();
+        assert_eq!(check(100), Err("the Codex CLI did not start in time".into()));
+        assert!(t0.elapsed() < Duration::from_millis(600), "{:?}", t0.elapsed());
+        soon("the start did not go on", || running(&stub.argv));
+        assert_eq!(check(500), Ok(()));
+        assert_eq!((stub.starts(), stub.closed.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn a_start_nobody_waits_for_any_more_ends_and_holds_nobody_up() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let stub = Stub::new("chatgpt:", Duration::from_secs(60));
+        let (session, _) = stub.session();
+        soon("Codex was not started", || stub.starts() == 1);
+        // A task that waits for it is stopped.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cfg, flag) = (stub.cfg.clone(), stop.clone());
+        let task = std::thread::spawn(move || {
+            let _job = crate::cancel::scope(flag);
+            ChatGPTProvider::from_config("", &cfg).client().err()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(task.join().unwrap().as_deref(), Some(crate::cancel::STOPPED));
+        // The session closes: so does what was started for it.
+        session.close();
+        soon("Codex was not stopped", || stub.closed.load(Ordering::SeqCst) == 1);
+        assert!(lock_in_time(clients()).is_ok());
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert_eq!(stub.starts(), 1);
     }
 }

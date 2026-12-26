@@ -806,6 +806,31 @@ fn read_toml(p: &Path) -> Result<Map<String, Value>, String> {
     crate::toml::parse(&text).map_err(|e| format!("cannot read config {}: {e}", p.display()))
 }
 
+/// The longest time a setting may name, in seconds (some 30 years: as good as
+/// no limit). `Duration` and `Instant` panic on what they cannot hold.
+const MAX_TIME_S: f64 = 1e9;
+
+/// Refuses a time setting nobody can wait for: below 0, endless or no number.
+fn check_times(cfg: &Config) -> Result<(), String> {
+    for (name, value) in [
+        ("risk_timeout_s", cfg.risk_timeout_s),
+        ("app_response_timeout_s", cfg.app_response_timeout_s),
+        ("partial_every_s", cfg.partial_every_s),
+        ("pointer_max_seconds", cfg.pointer_max_seconds),
+        // 0 or less: the default.
+        ("max_seconds", if cfg.max_seconds < 0.0 { 0.0 } else { cfg.max_seconds }),
+        ("live_idle_s", cfg.live_idle_s),
+    ] {
+        if !(0.0..=MAX_TIME_S).contains(&value) {
+            return Err(format!(
+                "{name} must be a number of seconds from 0 to {MAX_TIME_S:.0} (check SKYNET_{} or the config file)",
+                name.to_ascii_uppercase()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `load_config`: defaults, the user config (or `path`), `./skynet.toml`
 /// (untrusted keys dropped with a warning), then SKYNET_* variables.
 /// `cwd`: where to look for skynet.toml (None: the working directory).
@@ -849,6 +874,7 @@ pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, St
     if cfg.frames_per_turn < 1 {
         return Err("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN or the config file)".into());
     }
+    check_times(&cfg)?;
     let early = cfg.stt_early.trim().to_lowercase();
     if !["auto", "on", "off"].contains(&early.as_str()) {
         return Err(format!(
@@ -957,6 +983,34 @@ mod load_tests {
             assert!(!e.contains("madeupsecret"), "{doc}: {e}");
             assert!(e.contains(doc.split(' ').next().unwrap()), "it names the setting: {e}");
         }
+    }
+
+    /// A time that is no time (below 0, endless, not a number) stops the brain
+    /// at its start with the setting's name, not a task in its middle.
+    #[test]
+    fn a_time_setting_that_cannot_be_waited_for_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("skynet-config-times-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.toml");
+        let load = |doc: String| {
+            std::fs::write(&file, doc).unwrap();
+            load_config(Some(&file), Some(&dir))
+        };
+        for name in ["risk_timeout_s", "app_response_timeout_s", "partial_every_s", "pointer_max_seconds"] {
+            for bad in ["-1", "-0.5", "1e300", "inf", "-inf", "nan"] {
+                let e = load(format!("{name} = {bad}\n")).err().unwrap_or_else(|| panic!("{name} = {bad} was taken"));
+                assert!(e.contains(name) || e.contains("line 1: inf and nan are not allowed"), "{e}");
+            }
+            assert!(load(format!("{name} = 0.5\n")).is_ok() && load(format!("{name} = 0\n")).is_ok(), "{name}");
+        }
+        for bad in ["1e300", "inf", "nan"] {
+            let e = load(format!("max_seconds = {bad}\n")).unwrap_err();
+            assert!(e.contains("max_seconds") || e.contains("line 1: inf and nan are not allowed"), "{e}");
+        }
+        // 0 or less: the default, as before.
+        assert_eq!(load("max_seconds = -1\n".into()).unwrap().seconds(), 400.0 * 3600.0);
+        assert!(load("max_seconds = 1e8\n".into()).is_ok(), "years are fine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

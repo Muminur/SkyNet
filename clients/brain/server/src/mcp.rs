@@ -16,8 +16,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -284,21 +285,110 @@ pub fn handle_text(bridge: &Bridge, body: &str) -> Option<Value> {
     }
 }
 
-/// stdio: one message per line in, one per line out, until stdin closes.
-pub fn serve_stdio(cfg: Config) {
-    let bridge = Bridge::new(cfg);
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+/// The tool a message calls ("" for any other message).
+fn tool_called(msg: &Value) -> &str {
+    let called = msg["method"] == "tools/call" && msg.get("id").is_some();
+    msg["params"]["name"].as_str().filter(|_| called).unwrap_or_default()
+}
+
+/// Whether a stop that comes after `msg` is meant for it too: it acts, or
+/// starts something that does.
+fn acts(msg: &Value) -> bool {
+    ["skynet_act", "skynet_point", "skynet_run_task"].contains(&tool_called(msg))
+}
+
+/// The messages of one stdio client. They are answered one after another, in
+/// the order they came, on a thread of their own (`work`); only a stop is
+/// answered at once (`stop`), for it is no use behind the call it is to end.
+struct Line {
+    bridge: Bridge,
+    /// How many stops came. What came before a stop and has not begun by then
+    /// never does.
+    stops: AtomicU64,
+    /// A call that acts is on its way.
+    acting: AtomicBool,
+}
+
+impl Line {
+    /// Answer `msg`, which came after `stops` stops.
+    fn work(&self, msg: &Value, stops: u64) -> Option<Value> {
+        if !acts(msg) {
+            return handle(&self.bridge, msg);
         }
-        if let Some(reply) = handle_text(&bridge, &line) {
-            let _ = writeln!(out, "{reply}");
-            let _ = out.flush();
+        self.acting.store(true, Ordering::SeqCst);
+        let reply = if self.stops.load(Ordering::SeqCst) == stops {
+            handle(&self.bridge, msg)
+        } else {
+            let result = tool_error(&format!("Error executing tool {}: stopped before it began", tool_called(msg)));
+            Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+        };
+        self.acting.store(false, Ordering::SeqCst);
+        reply
+    }
+
+    fn stop(&self, msg: &Value) -> Option<Value> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        let mut reply = handle(&self.bridge, msg);
+        // A call that had begun, but reached the brain after this stop did,
+        // goes on: stopped again, until none does.
+        for _ in 0..5 {
+            let end = Instant::now() + Duration::from_millis(300);
+            while self.acting.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !self.acting.load(Ordering::SeqCst) {
+                break;
+            }
+            reply = handle(&self.bridge, msg);
+        }
+        reply
+    }
+}
+
+fn say(reply: Option<Value>) {
+    if let Some(reply) = reply {
+        let mut out = std::io::stdout().lock(); // a whole line at a time
+        let _ = out.write_all(format!("{reply}\n").as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// stdio: one message per line in, one per line out, until stdin closes and
+/// what came is answered.
+pub fn serve_stdio(cfg: Config) {
+    let line = Arc::new(Line { bridge: Bridge::new(cfg), stops: AtomicU64::new(0), acting: AtomicBool::new(false) });
+    let (tx, rx) = channel::<(Value, u64)>();
+    let worker = line.clone();
+    let work = std::thread::spawn(move || {
+        for (msg, stops) in rx {
+            say(match &msg {
+                Value::Array(batch) => {
+                    let replies: Vec<Value> = batch.iter().filter_map(|m| worker.work(m, stops)).collect();
+                    (!replies.is_empty()).then_some(Value::Array(replies))
+                }
+                one => worker.work(one, stops),
+            });
+        }
+    });
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        let mut raw = vec![];
+        match stdin.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if raw.trim_ascii().is_empty() => continue,
+            Ok(_) => {}
+        }
+        // Bytes that are no text are no JSON either: that line is answered, and the next one read.
+        match serde_json::from_slice::<Value>(&raw) {
+            Err(_) => say(Some(rpc_error(Value::Null, -32700, "Parse error"))),
+            Ok(msg) if tool_called(&msg) == "skynet_stop" => say(line.stop(&msg)),
+            Ok(msg) => {
+                let _ = tx.send((msg, line.stops.load(Ordering::SeqCst)));
+            }
         }
     }
+    drop(tx);
+    let _ = work.join();
 }
 
 /// SKYNET_MCP_TOKEN: 32+ printable ASCII characters, no spaces.

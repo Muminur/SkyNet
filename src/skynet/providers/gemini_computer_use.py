@@ -532,8 +532,8 @@ class GeminiComputerUseProvider:
                 async for event in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
-                    if "error" in event:
-                        err = event["error"]
+                    if event.get("error") is not None:
+                        err = event["error"] if isinstance(event["error"], dict) else {}
                         status = err.get("status") or err.get("code") or "unknown"
                         raise ProviderError(
                             f"Gemini Computer Use error: {status}", status=status_of(err), retry_after=retry_info(err)

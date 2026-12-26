@@ -402,6 +402,8 @@ pub struct Session {
     /// Optional per-frame privacy check (`privacy::FrameGuard`), for benches
     /// against one fixture app; None for the app's sessions.
     pub frame_guard: Mutex<Option<crate::privacy::FrameGuard>>,
+    /// Set when the session closes: ends `chatgpt::warm_up`.
+    closed: Arc<AtomicBool>,
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -435,6 +437,7 @@ impl Session {
             id,
             telemetry,
             frame_guard: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
             cfg,
             clock: SessionClock::new(),
             hub,
@@ -722,6 +725,7 @@ impl Session {
         self.emit(ev::SESSION_CREATED, created);
         let status = self.lock().status.clone();
         self.emit(ev::LABEL_UPDATED, json!({ "label": status }));
+        crate::chatgpt::warm_up(&self.cfg, self.closed.clone());
         Ok(())
     }
 
@@ -1603,6 +1607,7 @@ impl Session {
     }
 
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.stop(false);
         self.live_stop(false);
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 import httpx
@@ -13,6 +14,12 @@ from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, retry_info
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# What a server of the person's own (http://) gets until its first byte: it
+# may have a model to load first. After that the read timeout counts again.
+LOADING_TIMEOUT_S = 300.0
+# A connection nobody used for longer is not trusted: something on the way may
+# have dropped it without a word. Under it, the next call saves the handshake.
+KEEP_S = 30.0
 USER_AGENT = "skynet/0.1"
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
@@ -36,6 +43,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
             timeout=DEFAULT_TIMEOUT,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEP_S),
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
         )
@@ -79,7 +87,16 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
 
 def http_error(resp: httpx.Response, body: bytes, limit: int = 400) -> ProviderError:
     """What a reply with an error status says: `HTTP <status> from <host>:
-    <scrubbed reason>`, with what the brain needs to decide on another try."""
+    <scrubbed reason>`, with what the brain needs to decide on another try.
+    A redirect (a mistyped address, a sign-in page) is one too: it is never
+    followed, and where it points is not told, since such a link may hold a
+    secret."""
+    if 300 <= resp.status_code < 400:
+        return ProviderError(
+            f"HTTP {resp.status_code} from {resp.request.url.host}: a redirect, which is not followed; "
+            "check the server's address in the settings",
+            status=resp.status_code,
+        )
     reason = _safe_error_text(body, limit)
     try:
         # Its other form, a date, is not read.
@@ -99,19 +116,94 @@ def http_error(resp: httpx.Response, body: bytes, limit: int = 400) -> ProviderE
     )
 
 
+def _not_begun(url: httpx.URL, exc: httpx.ReadTimeout) -> Exception:
+    """The error of a reply that did not begin in time. A server that had
+    LOADING_TIMEOUT_S is not worth another try, which would wait as long again."""
+    if url.scheme != "http":
+        return exc
+    return ProviderError(f"{url.host} did not begin to answer in time; it may be stuck loading the model")
+
+
+@asynccontextmanager
+async def post_stream(
+    c: httpx.AsyncClient, url: str, *, headers: dict[str, str], payload: dict[str, Any]
+) -> AsyncIterator[httpx.Response]:
+    """POST `payload`; the reply is for `reply_lines` to read."""
+    t = DEFAULT_TIMEOUT
+    if httpx.URL(url).scheme == "http":
+        t = httpx.Timeout(connect=t.connect, read=LOADING_TIMEOUT_S, write=t.write, pool=t.pool)
+    request = c.build_request("POST", url, headers=headers, json=payload, timeout=t)
+    try:
+        resp = await c.send(request, stream=True)
+    except httpx.ReadTimeout as exc:
+        raise _not_begun(request.url, exc) from None
+    try:
+        yield resp
+    finally:
+        await resp.aclose()
+
+
+async def reply_lines(resp: httpx.Response) -> AsyncIterator[str]:
+    """The reply's lines. Once it has begun, it may not be silent for longer
+    than any other (`post_stream` gave it the time to begin)."""
+    lines = resp.aiter_lines()
+    wait = None
+    while True:
+        try:
+            async with asyncio.timeout(wait):
+                line = await anext(lines, None)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("the reply went silent", request=resp.request) from exc
+        except httpx.ReadTimeout as exc:
+            if wait is None:
+                raise _not_begun(resp.request.url, exc) from None
+            raise
+        if line is None:
+            return
+        wait = DEFAULT_TIMEOUT.read
+        yield line
+
+
+async def finish(rest: AsyncIterator[Any]) -> None:
+    """Read what follows the last event, which is only the reply's end: a
+    connection is kept for the next call once its reply was read to the end.
+    A server that does not end it at once loses the connection, as before."""
+    try:
+        async with asyncio.timeout(0.1):
+            async for _ in rest:
+                pass
+    except (TimeoutError, httpx.HTTPError):
+        pass
+
+
+def not_a_stream(resp: httpx.Response) -> ProviderError | None:
+    """What to say of a reply without one stream event: None for an event
+    stream, which may be empty; else what it was instead (a sign-in page)."""
+    kind = resp.headers.get("content-type", "").split(";")[0].strip()
+    if kind.lower() == "text/event-stream":
+        return None
+    return ProviderError(f"{resp.request.url.host} sent no stream events (reply type {kind or 'no content type'})")
+
+
 async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
-    async for line in resp.aiter_lines():
+    empty = True
+    lines = reply_lines(resp)
+    async for line in lines:
         if not line:
             yield None
         elif line.startswith("data:"):
+            empty = False
             data = line[5:].strip()
             if data == "[DONE]":
                 if timing:
                     timing.finished = True
+                await finish(lines)
                 break
             if data:
                 yield data
+    if empty and (wrong := not_a_stream(resp)):
+        raise wrong
     yield None
 
 
@@ -125,10 +217,10 @@ async def sse_json(
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
+    async with post_stream(c, url, headers=headers, payload=payload) as resp:
         if timing:
             timing.mark_headers()
-        if resp.status_code >= 400:
+        if not resp.is_success:
             raise http_error(resp, await resp.aread())
         pending: list[str] = []
         async for data in _sse_data(resp, timing):
@@ -159,6 +251,6 @@ async def post_json(
 ) -> dict[str, Any]:
     c = client(base_url or _origin(url))
     resp = await c.post(url, headers=headers, json=payload, timeout=timeout or DEFAULT_TIMEOUT)
-    if resp.status_code >= 400:
+    if not resp.is_success:
         raise http_error(resp, resp.content)
     return resp.json()
