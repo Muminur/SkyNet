@@ -105,13 +105,13 @@ impl Input for ElementsOnly {
 mod tests {
     use super::*;
 
-    /// "scroll down" as the brain sends it: nine lines, nine clicks down.
+    /// "scroll down" as the brain sends it: nine lines, three clicks down.
     #[test]
     fn a_scroll_line_goes_the_way_it_names() {
         use skynet_client_core::plan::{Mapping, plan};
         let map = Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
         for (amount, x_button, count) in
-            [("0 360", 5, 9), ("0 -240", 4, 6), ("200 0", 7, 5), ("-200 0", 6, 5), ("0 2147483647", 5, 100)]
+            [("0 360", 5, 3), ("0 -240", 4, 2), ("0 5", 5, 1), ("200 0", 7, 2), ("-200 0", 6, 2), ("0 2147483647", 5, 100)]
         {
             let line = skynet_client_core::lines::parse(&format!("scroll 960 540 {amount}")).unwrap();
             let o = ops(&plan(&line, &map).unwrap()).unwrap();
@@ -125,7 +125,7 @@ mod tests {
             PlannedEvent::MouseMove { x: 10.5, y: 20.5 },
             PlannedEvent::MouseDown { button: Button::Left },
             PlannedEvent::MouseUp { button: Button::Left },
-            PlannedEvent::Scroll { dx: 0, dy: -2 },
+            PlannedEvent::Scroll { dx: 0, dy: -6 },
             PlannedEvent::KeyDown { key: "ctrl".into() },
             PlannedEvent::KeyUp { key: "ctrl".into() },
             PlannedEvent::Unicode { text: "é\n".into() },

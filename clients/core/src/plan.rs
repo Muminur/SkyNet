@@ -231,6 +231,11 @@ impl Held {
 /// Pixels per wheel line, in the screenshot the model sees: the brain's own
 /// planner and the macOS client use the same.
 pub const SCROLL_PX_PER_LINE: i64 = 40;
+/// Wheel lines per notch: Windows' default, taken for Linux too.
+pub const SCROLL_LINES_PER_NOTCH: u64 = 3;
+/// The most notches one command scrolls on each axis; a longer scroll is
+/// cut to it.
+pub const MAX_SCROLL_NOTCHES: i64 = 100;
 
 /// A `scroll` line's pixels (positive: down or right) as wheel lines with
 /// CGEvent's signs (negative: down or right), rounded half to even like
@@ -240,6 +245,15 @@ pub fn scroll_lines(px: i64) -> i64 {
         0 => -px.signum(),
         n => -n,
     }
+}
+
+/// Wheel lines ([`PlannedEvent::Scroll`]) as whole wheel notches of the same
+/// sign, to the nearest: at least one for a non-zero amount, at most
+/// [`MAX_SCROLL_NOTCHES`]. The Windows and Linux backends scroll in these.
+pub fn scroll_notches(lines: i64) -> i64 {
+    // Thirds have no ties, so adding one before dividing rounds to the nearest.
+    let n = (lines.unsigned_abs() + 1) / SCROLL_LINES_PER_NOTCH;
+    lines.signum() * n.clamp(1, MAX_SCROLL_NOTCHES as u64) as i64
 }
 
 /// Events for a pixel line. Element lines go through accessibility instead.
@@ -389,6 +403,18 @@ mod tests {
         // What a dry run reports.
         let e = plan(&parse("scroll 640 360 0 360").unwrap(), &MAP).unwrap();
         assert_eq!(e.iter().map(ToString::to_string).collect::<Vec<_>>(), ["mouse_move 420.2 230.2", "scroll 0 -9"]);
+    }
+
+    #[test]
+    fn wheel_lines_become_whole_notches_up_to_one_commands_limit() {
+        assert_eq!(scroll_notches(0), 0);
+        for (lines, notches) in
+            [(1, 1), (2, 1), (4, 1), (5, 2), (9, 3), (15, 5), (69, 23), (298, 99), (299, 100), (302, 100), (i64::MAX, 100)]
+        {
+            assert_eq!(scroll_notches(lines), notches, "{lines}");
+            assert_eq!(scroll_notches(-lines), -notches, "-{lines}");
+        }
+        assert_eq!(scroll_notches(i64::MIN), -MAX_SCROLL_NOTCHES);
     }
 
     #[test]

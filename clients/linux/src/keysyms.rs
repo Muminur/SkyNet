@@ -6,6 +6,7 @@
 //! the keysym itself.
 
 use skynet_client_core::lines::Button;
+use skynet_client_core::plan::scroll_notches;
 
 const NAMED: &[(&str, u32)] = &[
     // The brain names keys the macOS way: "delete" is backspace.
@@ -93,14 +94,15 @@ pub fn x_button(b: Button) -> u8 {
 }
 
 /// Scroll clicks as X buttons, from planned wheel lines (`PlannedEvent::Scroll`:
-/// dy < 0 is down, dx < 0 is right): one press and release per line, at most 100.
+/// dy < 0 is down, dx < 0 is right): one press and release per notch
+/// ([`scroll_notches`]).
 pub fn scroll_buttons(dx: i64, dy: i64) -> Vec<(u8, u32)> {
     let mut out = Vec::new();
     if dy != 0 {
-        out.push((if dy < 0 { 5 } else { 4 }, dy.unsigned_abs().min(100) as u32));
+        out.push((if dy < 0 { 5 } else { 4 }, scroll_notches(dy).unsigned_abs() as u32));
     }
     if dx != 0 {
-        out.push((if dx < 0 { 7 } else { 6 }, dx.unsigned_abs().min(100) as u32));
+        out.push((if dx < 0 { 7 } else { 6 }, scroll_notches(dx).unsigned_abs() as u32));
     }
     out
 }
@@ -132,10 +134,11 @@ mod tests {
         assert_eq!(char_keysym('é'), Some(0xe9));
         assert_eq!(char_keysym('€'), Some(0x0100_20ac));
         assert_eq!(char_keysym('\u{7}'), None);
-        // Wheel lines as the core plans them: negative is down and right.
-        assert_eq!(scroll_buttons(0, -3), vec![(5, 3)]);
-        assert_eq!(scroll_buttons(2, 1), vec![(4, 1), (6, 2)]);
-        assert_eq!(scroll_buttons(-2, 0), vec![(7, 2)]);
+        // Wheel lines as the core plans them (negative is down and right),
+        // three to a click.
+        assert_eq!(scroll_buttons(0, -9), vec![(5, 3)]);
+        assert_eq!(scroll_buttons(6, 1), vec![(4, 1), (6, 2)]);
+        assert_eq!(scroll_buttons(-6, 0), vec![(7, 2)]);
         assert_eq!(scroll_buttons(0, 0), vec![]);
         assert_eq!(scroll_buttons(i64::MAX, i64::MIN), vec![(5, 100), (6, 100)]);
         assert_eq!(x_button(Button::Right), 3);
