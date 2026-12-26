@@ -203,6 +203,7 @@ mod tests {
     /// The one test of `ESC` and `ESCAPES`, which are shared by the process.
     #[test]
     fn only_two_presses_of_esc_end_a_background_line() {
+        let _turn = crate::win::ax::tests::turn(); // tests that wait on a window would stop
         let key = |vk, wparam, extra, t| {
             esc_presses(hooks::keyboard(wparam, vk, extra, t).unwrap(), vk == hooks::VK_ESCAPE);
             ESCAPES.load(Ordering::SeqCst)

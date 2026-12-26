@@ -94,6 +94,9 @@ const KEEP_FRAMES: usize = 16;
 /// An unchanged screen is sent again this often (s), as on macOS: an empty
 /// `changed_rect` says it is the same picture.
 pub const HEARTBEAT_S: f64 = 1.0;
+/// How many reads of an app's elements must fail in a row before the brain's
+/// last list of them is emptied and the app is left alone for a while.
+const FAILED_READS_EMPTY: u32 = 3;
 /// The most frames that go out without a new try to read the elements of an
 /// app whose reads fail.
 const SKIP_READS_MOST: u32 = 8;
@@ -510,11 +513,15 @@ impl<T: Transport> Client<T> {
     }
 
     /// The element table of the frame `seq`. When the app's elements cannot be
-    /// read the session goes on from the picture: an empty table marked
-    /// `truncated` (there may be elements, none are listed). The app is then
-    /// left alone for 1, 2, 4 and at most [`SKIP_READS_MOST`] frames, longer
-    /// with each failure in a row: it may hang, and each try waits for it.
-    /// Only a read the person stopped is an error.
+    /// read the session goes on from the picture. The brain asks before a
+    /// click on a "Delete" by the name in its last table, so one that lists
+    /// something is kept at first: the frame goes out without a table, and the
+    /// next one is read again. From the [`FAILED_READS_EMPTY`]th failure in a
+    /// row, or without such a table, an empty one marked `truncated` is sent
+    /// (there may be elements, none are listed). From that failure on the app
+    /// is also left alone for 1, 2, 4 and at most [`SKIP_READS_MOST`] frames:
+    /// it may hang, and each try waits for it. Only a read the person stopped
+    /// is an error.
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let read = if self.skip_reads > 0 {
             self.skip_reads -= 1;
@@ -531,9 +538,14 @@ impl<T: Transport> Client<T> {
                     return Err(why);
                 }
                 Err(why) => {
-                    self.skip_reads = (1 << self.failed_reads.min(16)).min(SKIP_READS_MOST);
                     self.failed_reads += 1;
                     self.log.push(format!("{ELEMENTS_NOT_READ}: {why}"));
+                    if self.failed_reads >= FAILED_READS_EMPTY {
+                        let more = (self.failed_reads - FAILED_READS_EMPTY).min(16);
+                        self.skip_reads = (1 << more).min(SKIP_READS_MOST);
+                    } else if self.last_table.as_ref().is_some_and(|(listed, _)| !listed.is_empty()) {
+                        return Ok(());
+                    }
                     None
                 }
             }
@@ -1219,7 +1231,15 @@ impl<T: Transport> Client<T> {
         {
             observed["opened_app"] = json!(app);
         }
-        self.log.push(format!("open {kind}: {}", found.plan()));
+        // Asked to show itself again; an app that hangs does not.
+        let shown = match &found {
+            crate::open::OpenTarget::Window(w) if w.minimized => {
+                let stays = launcher.windows().iter().any(|now| now.hwnd == w.hwnd && now.minimized);
+                if stays { ": still minimized" } else { ": shown again" }
+            }
+            _ => "",
+        };
+        self.log.push(format!("open {kind}: {}{shown}", found.plan()));
         Ok(observed)
     }
 

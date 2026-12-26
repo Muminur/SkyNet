@@ -1204,6 +1204,19 @@ fn background_restores_its_own_app_without_taking_focus() {
 }
 
 #[test]
+fn the_log_tells_a_window_that_was_shown_again_from_one_that_stayed_minimized() {
+    for (stays, said) in [(false, "shown again"), (true, "still minimized")] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.launcher.borrow_mut().windows.push(app_window(APP.pid, "FixtureApp", "Fixture", true));
+        h.launcher.borrow_mut().stays_minimized = stays;
+        let r = command(&mut brain, &mut c, open("FixtureApp", Mode::Background));
+        assert_eq!(r[0]["ok"], json!(true));
+        let line = c.log.iter().find(|l| l.starts_with("open app: ")).expect("it is logged");
+        assert!(line.ends_with(said), "{line}");
+    }
+}
+
+#[test]
 fn drive_brings_a_running_app_forward_or_launches_it() {
     let (mut c, mut brain, h) = drive_session();
     h.launcher.borrow_mut().windows.push(app_window(77, "claude", "Claude", true));
@@ -1901,9 +1914,9 @@ fn a_failed_element_read_costs_only_the_list_and_backs_off() {
     assert!(!h.posted.borrow().is_empty());
 
     // Every frame still says where its list stands; the app is asked at
-    // frame 1, then after 1, 2, 4, 8 and 8 frames without a read.
+    // frames 1, 2 and 3, then after 1, 2, 4, 8 and 8 frames without a read.
     let mut asked = Vec::new();
-    for frame in 2..=29 {
+    for frame in 2..=31 {
         let before = reads.get();
         assert_eq!(c.capture_once(), Ok(true));
         assert_eq!(table(&mut brain)["unchanged"], json!(true), "frame {frame}");
@@ -1911,7 +1924,7 @@ fn a_failed_element_read_costs_only_the_list_and_backs_off() {
             asked.push(frame);
         }
     }
-    assert_eq!(asked, [3, 6, 11, 20, 29]);
+    assert_eq!(asked, [2, 3, 5, 8, 13, 22, 31]);
 
     // A new request asks at once, and an app that answers is read every time.
     fails.set(None);
@@ -1923,13 +1936,63 @@ fn a_failed_element_read_costs_only_the_list_and_backs_off() {
     c.capture_once().unwrap();
     assert_eq!(reads.get(), before + 2);
     table(&mut brain);
-    // The next failure begins with the shortest wait again.
+    // The count begins again: the good list is kept twice, then emptied, and
+    // the shortest wait comes first.
     fails.set(Some("uia: access denied"));
-    for _ in 0..3 {
+    for _ in 0..2 {
         c.capture_once().unwrap();
-        table(&mut brain);
+        frame_meta(&mut brain);
+        assert!(brain.idle(), "the brain keeps the list it has");
     }
-    assert_eq!(reads.get(), before + 4);
+    for unchanged in [json!(null), json!(true)] {
+        c.capture_once().unwrap();
+        assert_eq!(table(&mut brain)["unchanged"], unchanged);
+    }
+    assert_eq!(reads.get(), before + 5, "two frames, the third failure, and one frame without a read");
+    c.capture_once().unwrap();
+    assert_eq!(reads.get(), before + 6);
+}
+
+/// The brain looks up what a click by position hits in the last list it got,
+/// to ask before a "Delete": a read that fails now and then must not empty it.
+#[test]
+fn the_brain_keeps_a_good_list_until_the_third_failed_read_in_a_row() {
+    let ax = Unreadable::default();
+    let theirs = ax.clone();
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    c.capture_for_request().unwrap();
+    assert_eq!(frame_table(&mut brain)["elements"][0]["title"], "OK");
+    // Once, and twice in a row, also when the second is a new request's; the
+    // next frame is read each time.
+    for failures in [1, 2, 1, 2] {
+        ax.fails.set(Some("uia: the app did not answer"));
+        for i in 0..failures {
+            let sent = if i == 0 { c.capture_once() } else { c.capture_for_request() };
+            assert_eq!(sent, Ok(true));
+            frame_meta(&mut brain);
+            assert!(brain.idle(), "no list replaces the good one");
+        }
+        ax.fails.set(None);
+        let before = ax.reads.get();
+        c.capture_once().unwrap();
+        assert_eq!(ax.reads.get(), before + 1, "read on the very next frame");
+        let list = frame_table(&mut brain);
+        assert_eq!((&list["table"], &list["unchanged"]), (&json!("t1"), &json!(true)));
+    }
+    // The third in a row empties it.
+    ax.fails.set(Some("uia: the app did not answer"));
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        frame_meta(&mut brain);
+        assert!(brain.idle());
+    }
+    c.capture_once().unwrap();
+    let list = frame_table(&mut brain);
+    assert_eq!((&list["elements"], &list["truncated"]), (&json!([]), &json!(true)));
+    let before = ax.reads.get();
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    assert_eq!(ax.reads.get(), before, "the back-off began");
 }
 
 /// Counts the reads of its elements; each fails with `fails` while that is set.

@@ -150,10 +150,13 @@ all be done when it wakes, also after a stop.
 **Elements that were not read.** One read takes at most 3,000 elements, 40
 levels deep. When there are more, or a window of the app cannot be read, the
 list the model gets says "more not listed" (`truncated`). When no window can be
-read the read fails. A request goes on from the picture then: the list is sent
-empty and marked `truncated`, which an app without elements is not, the reason is
-logged, and the app is tried again after 1, 2, 4 and then every 8 frames, and at
-once for a new request. A line by element number gets `stale_target`, so the
+read the read fails. A request goes on from the picture then, and the reason is
+logged. The brain keeps its last list for the first two failures in a row, and
+the next frame is read again. From the third, or when it has no list yet, it gets
+an empty one marked `truncated`, which that of an app without elements is not.
+From the third on the app is tried again after 1, 2, 4 and then every 8 frames,
+and at once for a new request. While the list is empty a click by position has no
+element name for the rule that asks before a "Delete" or "Send". A line by element number gets `stale_target`, so the
 brain takes a fresh frame and goes on. The answer to `ax.query` has no such mark:
 its list is just empty, and only the log says why.
 

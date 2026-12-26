@@ -957,12 +957,17 @@ pub(super) mod tests {
         }
     }
 
+    /// One test with a window at a time: when threads of a process start UI
+    /// Automation for the first time at once, CreateCacheRequest fails
+    /// (0x80004005). Also held by the test of Esc twice, which these see.
+    pub(in crate::win) fn turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     impl TestWindow {
-        /// One at a time: when threads of a process start UI Automation for
-        /// the first time at once, CreateCacheRequest fails (0x80004005).
         pub(in crate::win) fn open() -> TestWindow {
-            static TURN: Mutex<()> = Mutex::new(());
-            Self::start(Some(TURN.lock().unwrap_or_else(|e| e.into_inner())))
+            Self::start(Some(turn()))
         }
 
         /// A second app, while this one (and its turn) is there.
