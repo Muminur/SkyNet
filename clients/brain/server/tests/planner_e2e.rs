@@ -248,6 +248,33 @@ fn a_cut_guide_answer_goes_on_in_the_next_turn() {
 }
 
 #[test]
+fn replies_that_are_always_cut_off_after_a_line_end_the_task() {
+    let half = "say \"Opening the report\"\nclick 64";
+    for (reply, says) in [
+        ((ending(half, ""), "", true), "the connection to the model keeps breaking"),
+        ((ending(half, "length"), "", false), "the model reached its length limit 3 times in a row"),
+    ] {
+        let lost = reply.2;
+        let m = serve_full(vec![reply]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        let start = Instant::now();
+        let (c, state) = run(&b.1);
+        assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("stopped", 3), "{:?}", c.log);
+        assert!(c.log.iter().any(|l| l.contains(says)), "{:?}", c.log);
+        assert!(!lost || start.elapsed() >= Duration::from_secs(2), "it waits before each next call");
+    }
+}
+
+#[test]
+fn a_whole_reply_starts_the_count_of_cut_ones_again() {
+    let cut = || (ending("say \"Opening the report\"\nclick 64", ""), "", true);
+    let m = serve_full(vec![cut(), cut(), (chat("move 640 360\n"), "", false), cut(), cut(), (chat("done \"ok\"\n"), "", false)]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("done", 6), "{:?}", c.log);
+}
+
+#[test]
 fn a_model_that_hits_its_limit_every_turn_is_stopped() {
     let m = serve(vec![ending("I will think about this for a very long", "length")]);
     let b = brain("ollama:test-vl", &format!("{}/v1", m.base));

@@ -90,14 +90,18 @@ RETRY_WAITS_S = (1.0, 3.0)
 # The longest Retry-After that is waited for: a server that asks for more ends
 # the task, and the user is told how long.
 RETRY_AFTER_MAX_S = 10.0
-# So many turns in a row cut off before their first whole line end the task,
-# and the user is told why (planner.rs TALK_TURNS).
+# So many turns in a row whose reply was cut off, whatever ran in them, end the
+# task, and the user is told why (planner.rs CUT_TURNS). A whole reply starts
+# the count again.
 CUT_TURNS = 3
 CUT_STUCK = {
-    "length": f"the model reached its length limit {CUT_TURNS} times before it wrote one whole line. Try a simpler "
-    "request, or pick another model",
-    "blocked": f"the model service's content filter stopped the reply {CUT_TURNS} times. Try another request or model",
-    "": f"the model gave no usable answer {CUT_TURNS} times. Try again, or pick another model",
+    "length": f"the model reached its length limit {CUT_TURNS} times in a row. Try a simpler request, or pick "
+    "another model",
+    "closed": f"the connection to the model keeps breaking: its last {CUT_TURNS} replies were cut off. Check the "
+    "network, or pick another model",
+    "blocked": f"the model service's content filter stopped the reply {CUT_TURNS} times in a row. Try another "
+    "request or model",
+    "": f"the model's last {CUT_TURNS} replies were cut off. Try again, or pick another model",
 }
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
@@ -2278,7 +2282,7 @@ class Brain:
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
         retry_at = 0.0  # when the next of these is due (time.monotonic())
-        cuts: list[str] = []  # why, for the turns in a row whose reply was cut off before a whole line
+        cuts: list[str] = []  # why, for the turns in a row whose reply was cut off (CUT_TURNS)
         self._answer_s = 0.0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
@@ -2393,12 +2397,20 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            cuts = [*cuts, self._turn_cut] if self._turn_cut and n == 0 else []
+            if self._turn_cut:
+                cuts.append(self._turn_cut)
+            elif not stopped:  # by a replan, say: how its reply would have ended is not known
+                cuts = []
             if len(cuts) >= CUT_TURNS:
                 result.status = "stuck"
                 result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
                 break
             goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
+            if goes_on and self._turn_cut == "closed":
+                # Not at once: the connection may be gone for a moment.
+                retry_at = time.monotonic() + RETRY_WAITS_S[0]
+                self._retry_shown = True
+                await self._detail("The connection to the model was lost. Going on with the next step")
             if (
                 self.cfg.guide
                 and self._showed

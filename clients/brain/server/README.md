@@ -122,8 +122,10 @@ A reply that was cut off, at its length limit, by the service's filter or by
 a connection that was lost after a whole line, runs the whole lines that
 came. The line it broke off in never runs, and the next turn tells the model
 to go on from there. (An error the service itself sends after a line has run
-still ends the task.) Three such replies in a row without one whole line end
-the task, and the message says why. A retry that the task's time limit leaves
+still ends the task.) After a lost connection the app says so, and the next
+turn waits 1 second. Three cut replies in a row, whatever ran in them, end
+the task, and the message says why; a whole reply starts the count again.
+A retry that the task's time limit leaves
 no room for is not made. The Python brain does the same. Not covered: the
 ChatGPT plan (`chatgpt:`) and the Live models.
 

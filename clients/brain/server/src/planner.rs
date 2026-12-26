@@ -432,7 +432,7 @@ pub struct Brain {
     turn_halted: bool,
     /// The model's reply ended before it was done.
     turn_cut: Option<Cut>,
-    /// Why, for the turns in a row whose reply was cut off before a whole line.
+    /// Why, for the turns in a row whose reply was cut off (`CUT_TURNS`).
     cuts: Vec<Cut>,
     /// The user is told that the model is called again.
     retry_shown: bool,
@@ -2430,19 +2430,49 @@ impl Brain {
         Ok(true)
     }
 
+    /// After a turn: the model's replies were cut off several times in a
+    /// row, whatever ran in them. A whole reply starts the count again; a turn
+    /// that was `stopped` (a replan) does not say how its reply would have ended.
+    fn always_cut(&mut self, stopped: bool, result: &mut RunResult) -> bool {
+        match self.turn_cut {
+            Some(why) => self.cuts.push(why),
+            None if !stopped => self.cuts.clear(),
+            None => {}
+        }
+        if self.cuts.len() < CUT_TURNS {
+            return false;
+        }
+        result.status = "stuck".into();
+        let why = self.cuts[0];
+        result.summary = match why {
+            _ if self.cuts.iter().any(|c| *c != why) => {
+                format!("the model's last {CUT_TURNS} replies were cut off. Try again, or pick another model")
+            }
+            Cut::Length => format!(
+                "the model reached its length limit {CUT_TURNS} times in a row. Try a simpler request, or pick another \
+                 model"
+            ),
+            Cut::Closed => format!(
+                "the connection to the model keeps breaking: its last {CUT_TURNS} replies were cut off. Check the \
+                 network, or pick another model"
+            ),
+            Cut::Blocked => format!(
+                "the model service's content filter stopped the reply {CUT_TURNS} times in a row. Try another request \
+                 or model"
+            ),
+        };
+        true
+    }
+
     /// After a turn of `n` commands: the model has only talked, several
     /// times in a row. It may be saying why it cannot do the task, so the
     /// person is told its words. A turn cut short (`cut`) before its first
     /// line says nothing about that.
     fn only_talks(&mut self, n: u32, cut: bool, result: &mut RunResult) -> bool {
-        match self.turn_cut {
-            Some(why) if n == 0 => self.cuts.push(why),
-            _ => self.cuts.clear(),
-        }
         if n > 0 {
             self.talk_streak = 0;
         }
-        if n > 0 || cut || self.stopping() {
+        if n > 0 || cut || self.turn_cut.is_some() || self.stopping() {
             return false;
         }
         self.talk_streak += 1;
@@ -2450,15 +2480,7 @@ impl Brain {
             return false;
         }
         result.status = "stuck".into();
-        let always = |why| self.cuts.len() >= TALK_TURNS as usize && self.cuts.iter().all(|c| *c == why);
-        result.summary = if always(Cut::Length) {
-            format!(
-                "the model reached its length limit {TALK_TURNS} times before it wrote one whole line. Try a simpler \
-                 request, or pick another model"
-            )
-        } else if always(Cut::Blocked) {
-            format!("the model service's content filter stopped the reply {TALK_TURNS} times. Try another request or model")
-        } else if self.talked.is_empty() {
+        result.summary = if self.talked.is_empty() {
             format!("the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model")
         } else {
             format!("the model answered {TALK_TURNS} times without doing anything. It said: \"{}\"", self.talked)
@@ -2704,6 +2726,15 @@ impl Brain {
         Ok(())
     }
 
+    /// Before the turn that follows a connection lost mid-reply: say so and
+    /// wait, for it may be gone for a moment. A stop ends the wait.
+    fn wait_to_go_on(&mut self) -> Result<(), Cancelled> {
+        self.retry_shown = true;
+        self.s.label_detail("The connection to the model was lost. Going on with the next step");
+        self.s.wait_until(self.cancel(), RETRY_WAITS[0], |_| None::<()>)?;
+        Ok(())
+    }
+
     /// Run a task (`Brain._run`).
     pub fn run(&mut self, task: &str) -> Result<RunResult, Cancelled> {
         self.task = task.to_string();
@@ -2729,6 +2760,9 @@ impl Brain {
             if self.s.now() - start > self.max_seconds {
                 result.status = "timeout".into();
                 break;
+            }
+            if self.turn_cut == Some(Cut::Closed) {
+                self.wait_to_go_on()?;
             }
             self.take_replan();
             // Only the brain itself interrupts a turn here (a refused line, a
@@ -2820,7 +2854,7 @@ impl Brain {
                 result.summary = why.clone();
                 break;
             }
-            if self.only_talks(n, cut, &mut result) {
+            if self.always_cut(cut, &mut result) || self.only_talks(n, cut, &mut result) {
                 break;
             }
             // The rest of an answer that was cut off is due in the next turn.
@@ -3296,6 +3330,9 @@ const STILL_TURNS: u32 = 5;
 const DRY_TURNS: u32 = 20;
 const WAIT_TURNS: u32 = 60;
 const TALK_TURNS: u32 = 3;
+/// So many turns in a row whose reply was cut off, whatever ran in them, end
+/// the task (`loop.CUT_TURNS`).
+const CUT_TURNS: usize = 3;
 const DONE_TURNS: u32 = 4;
 /// How much of the model's words `only_talks` tells.
 const TALKED_CHARS: usize = 200;
@@ -4026,23 +4063,61 @@ mod tests {
     }
 
     #[test]
-    fn the_length_limit_is_named_only_when_every_turn_hit_it() {
+    fn cut_replies_in_a_row_end_the_task_and_say_why() {
         let (mut b, _rx, _) = shaky(vec![]);
-        let mut said = |cuts: [Option<Cut>; 3]| {
-            (b.talk_streak, b.cuts) = (0, vec![]);
-            let mut r = RunResult::new("stuck");
-            let ends = cuts.map(|c| {
-                b.turn_cut = c;
-                b.only_talks(0, false, &mut r)
-            });
-            assert_eq!(ends, [false, false, true]);
-            r.summary
+        let mut after = |turns: &[(Option<Cut>, bool)]| {
+            b.cuts.clear();
+            let mut r = RunResult::new("max_turns");
+            let ends: Vec<bool> = turns
+                .iter()
+                .map(|(cut, stopped)| {
+                    b.turn_cut = *cut;
+                    b.always_cut(*stopped, &mut r)
+                })
+                .collect();
+            (ends.iter().position(|e| *e).map(|i| i + 1), r.summary)
         };
-        assert!(said([Some(Cut::Length); 3]).contains("length limit 3 times"));
-        assert!(said([Some(Cut::Blocked); 3]).contains("content filter"));
-        for mixed in [[None, None, Some(Cut::Length)], [Some(Cut::Length), Some(Cut::Length), Some(Cut::Blocked)]] {
-            assert!(said(mixed).contains("no usable answer 3 times"));
+        let (length, closed, blocked) = ((Some(Cut::Length), false), (Some(Cut::Closed), false), (Some(Cut::Blocked), false));
+        for (turns, says) in [
+            ([length; 3], "length limit 3 times in a row"),
+            ([closed; 3], "the connection to the model keeps breaking"),
+            ([blocked; 3], "content filter stopped the reply 3 times"),
+            ([length, length, blocked], "the model's last 3 replies were cut off"),
+        ] {
+            let (end, summary) = after(&turns);
+            assert!(end == Some(3) && summary.contains(says), "{end:?} {summary}");
         }
+        assert_eq!(after(&[closed, closed, (None, false), closed, closed]).0, None, "a whole reply starts it again");
+        assert_eq!(after(&[closed, (None, true), closed, closed]).0, Some(4), "a stopped turn says nothing");
+        // A cut reply is no talk: two of those and a cut one end nothing.
+        let mut r = RunResult::new("max_turns");
+        let talks = [None, None, Some(Cut::Length), None].map(|c| {
+            b.turn_cut = c;
+            b.only_talks(0, false, &mut r)
+        });
+        assert_eq!(talks, [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_user_is_told_that_the_task_goes_on_after_a_lost_connection() {
+        let (mut b, rx, _) = shaky(vec![]);
+        let start = Instant::now();
+        assert!(b.wait_to_go_on().is_ok());
+        assert!(start.elapsed() >= RETRY_WAITS[0]);
+        b.retry_over();
+        let details: Vec<Value> = rx
+            .try_iter()
+            .filter_map(|out| match out {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .filter(|m| m["type"] == ev::LABEL_UPDATED)
+            .map(|m| m["data"]["detail"].clone())
+            .collect();
+        // The first is the session's own label.
+        assert_eq!(details[1..], [json!("The connection to the model was lost. Going on with the next step"), Value::Null]);
+        b.cancel.store(true, Ordering::SeqCst);
+        assert!(b.wait_to_go_on().is_err(), "a stop ends it");
     }
 
     #[test]

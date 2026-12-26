@@ -248,10 +248,58 @@ def test_a_model_that_is_always_cut_off_before_a_line_is_stopped_and_named_why(w
     assert says in failure_message(result) and says in result.error
 
 
+@pytest.mark.parametrize(
+    "end, says",
+    [
+        (DROPPED, "the connection to the model keeps breaking"),
+        ({"cut": "closed"}, "the connection to the model keeps breaking"),
+        ({"cut": "length"}, "the model reached its length limit 3 times in a row"),
+    ],
+)
+def test_replies_that_are_always_cut_off_after_a_line_end_the_task(end, says):
+    result, provider, _, _ = run(*[['say "Opening the report"\nclick 1', end]] * 9, max_turns=9)
+    assert result.status == "stuck" and len(provider.calls) == 3
+    assert failure_message(result).startswith(f"Stopped: {says}")
+
+
+def test_a_whole_reply_starts_the_count_of_cut_ones_again():
+    cut = ['say "Opening the report"\nclick 1', DROPPED]
+    result, provider, _, _ = run(cut, cut, "wait 1\n", cut, cut, 'done "ok"\n', max_turns=9)
+    assert result.status != "stuck" and len(provider.calls) == 6, result.error
+
+
 def test_a_mix_of_cut_replies_names_neither_reason():
     replies = [["I will", {"cut": why}] for why in ("length", "length", "blocked")]
     result, _, _, _ = run(*replies, max_turns=9)
-    assert failure_message(result).startswith("Stopped: the model gave no usable answer 3 times")
+    assert failure_message(result).startswith("Stopped: the model's last 3 replies were cut off")
+
+
+def test_after_a_lost_connection_the_user_is_told_and_the_next_call_waits(monkeypatch):
+    monkeypatch.setattr(loop, "RETRY_WAITS_S", (0.4, 0.4))
+    brain, _, _ = planning(["wait 1\nclick 1", DROPPED], 'done "ok"\n')
+    shown = []
+
+    async def detail(text):
+        shown.append((text, time.monotonic()))
+
+    brain._detail = detail
+    asyncio.run(brain.run("open the report"))
+    assert [t for t, _ in shown] == ["The connection to the model was lost. Going on with the next step", ""]
+    assert brain.provider.at[1] - shown[0][1] >= 0.39
+
+
+def test_a_stop_ends_the_wait_after_a_lost_connection(monkeypatch):
+    monkeypatch.setattr(loop, "RETRY_WAITS_S", (9.0, 9.0))
+    brain, _, _ = planning(["wait 1\nclick 1", DROPPED], 'done "ok"\n')
+
+    async def detail(text):
+        if text:
+            asyncio.get_running_loop().call_later(0.1, brain.killswitch.trigger, "esc")
+
+    brain._detail = detail
+    start = time.monotonic()
+    result = asyncio.run(brain.run("open the report"))
+    assert result.status == "stopped" and len(brain.provider.calls) == 1 and time.monotonic() - start < 5
 
 
 def test_the_repeated_lines_are_still_never_told():
