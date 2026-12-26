@@ -30,6 +30,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    VERB_ALIASES,
     Command,
     LineParser,
     Rejected,
@@ -66,6 +67,16 @@ LET_GO_TIMEOUT_S = 3.0
 ANSWER_KEY = "user key_down"
 ANSWER_GRACE_S = 0.1
 RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({36, 76})
+# Interrupts that are not the user taking over: the model is told their own
+# reason where they are raised, not that the user interrupted.
+NEEDS_REPLAN = "needs_replan"
+COMMAND_REJECTED = "command rejected"
+OWN_INTERRUPTS = frozenset({NEEDS_REPLAN, COMMAND_REJECTED})
+# Lines that act on nothing: the lines after a rejected one still run.
+HARMLESS_VERBS = frozenset({"say", "note", "task", "inspect", "ink", "point_at"}) | draw.DRAW_VERBS
+REST_NOT_RUN = (
+    "The lines after the rejected line did not run. Look at the new screenshot and write again the ones still needed."
+)
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
@@ -109,6 +120,20 @@ def moves_focus(cmd: Command) -> bool:
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+
+
+def lost_verb(rejected: Rejected) -> str | None:
+    """The verb of a rejected line (`point_at` for Guide's `point X Y`), or
+    None for a sentence that only starts with one ("Scroll down to the
+    prices."): no line of the plan was lost with it."""
+    m = re.match(r"([A-Za-z_]+)\s*(.*)$", rejected.raw, re.S)
+    if m is None:
+        return None
+    word, rest = m[1], m[2]
+    if word[0].isupper() and len(rest.split()) > 1 and not re.match(r"[-#0-9\"']", rest):
+        return None
+    verb = VERB_ALIASES.get(word.lower(), word.lower())
+    return "point_at" if verb == "point" and re.match(r"[-#0-9]", rest) else verb
 
 
 def sends_keys(cmd: Command) -> bool:
@@ -350,6 +375,7 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._user_interrupted = False  # an interrupt since the last turn was the user's, not the brain's own
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
@@ -381,6 +407,11 @@ class Brain:
         self._turn_strokes = 0
         self._stroke_points = 0
         self._stroke_capped = False
+        # This turn lost a line the model wrote: rejected, skipped after a
+        # rejected one, or cut off with its stream. And whether a rejected
+        # line stopped the rest of it.
+        self._turn_dropped = False
+        self._turn_halted = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
@@ -440,6 +471,8 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        if reason not in OWN_INTERRUPTS:
+            self._user_interrupted = True
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1129,6 +1162,7 @@ class Brain:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
         if self._stopping():
+            self._turn_dropped = True
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
@@ -1584,6 +1618,7 @@ class Brain:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if self.killswitch.stopped or timing.extra.get("skipped"):
+                    self._turn_dropped = True
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
@@ -1619,6 +1654,19 @@ class Brain:
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    verb = lost_verb(p)
+                    if verb not in (None, "note", "task"):
+                        self._turn_dropped = True
+                    if verb is not None and verb not in HARMLESS_VERBS and not self.cfg.guide:  # Guide never acts
+                        # The lines after it were written for a screen it was to
+                        # change (`click #99`, then `type "x"`): they do not run.
+                        self._turn_halted = True
+                    continue
+                if self._turn_halted and not self._lets_go(p):
+                    self.print(f"skipped after a rejected line: {p.raw}")
+                    self._log("after_rejected", turn=turn, raw=p.raw)
+                    if REST_NOT_RUN not in self.feedback:
+                        self.feedback.append(REST_NOT_RUN)
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
@@ -1646,7 +1694,7 @@ class Brain:
             async for raw_chunk in stream:
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
-                    stopped = True
+                    self._turn_dropped = stopped = True
                     break
                 # Each part of the reply once, in order: a repeated or
                 # reordered chunk, or a retried reply, never runs a line twice.
@@ -1658,6 +1706,7 @@ class Brain:
                         "Your reply started over with different lines after some had already run. "
                         "Look at the new screenshot and plan from there."
                     )
+                    self._turn_dropped = True
                     stopped = True
                     break
                 if not chunk:
@@ -1677,6 +1726,7 @@ class Brain:
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
                     self._log("stream_gap", turn=turn, waiting=guard.missing)
                     self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                    self._turn_dropped = True
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
@@ -1722,7 +1772,8 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        if n_cmds == 0:
+        cut = stopped or self.interrupted.is_set() or self._turn_halted  # the feedback says why nothing ran
+        if n_cmds == 0 and not cut:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -1731,9 +1782,22 @@ class Brain:
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
 
+    def _lets_go(self, cmd: Command) -> bool:
+        """A line that still runs after a rejected one: letting go of what is
+        held, and the moves of a drag under way, so it ends where it was to."""
+        dragging = "mouse" in self._planned_held
+        if cmd.verb == "release":
+            return cmd.args.get("key") != "mouse" or dragging
+        return cmd.verb == "move" and dragging
+
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
-        no pointing or inspecting, no done."""
+        no pointing or inspecting, no done. Never when a line it wrote did not
+        run (rejected, skipped, or cut off by an interrupt): then it was
+        saying what it does, and the next turn has to do it. A question that
+        came whole stays one when the user moves the mouse just after it."""
+        if self._turn_dropped or (self.interrupted.is_set() and not self._user_interrupted):
+            return False
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
     def _repeats(self, cmd: Command) -> bool:
@@ -1805,7 +1869,7 @@ class Brain:
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
-                self.interrupt("needs_replan")
+                self.interrupt(NEEDS_REPLAN)
                 return
 
     def _already_changing(self, f: Frame, margin: int = 8) -> bool:
@@ -1879,7 +1943,18 @@ class Brain:
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
-                if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                enters = cmd.verb == "press" and "return" in cmd.args.get("keys", [])
+                differs = getattr(self.ring, "differs_after", None)
+                if (enters or cmd.verb in ("click", "double", "el_press")) and (
+                    differs is not None and differs(self._last_dispatch_t, self._last_dispatch_client_t)
+                ):
+                    # A caret's blink, or a thin focus ring the client's
+                    # samples missed: it cannot be told which.
+                    self.feedback.append(
+                        f"No clear screen change after {cmd.as_written}: at most something very small changed. "
+                        "Check the new screenshot before you rely on it or repeat it."
+                    )
+                elif cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
@@ -2047,12 +2122,15 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._user_interrupted:  # else the feedback already has the reason
+                    self._user_interrupted = False
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             turn += 1
             early = None
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
+                and not self._turn_halted  # nor when lines it wrote never ran
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
@@ -2064,6 +2142,7 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
+            self._turn_dropped = self._turn_halted = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()

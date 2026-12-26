@@ -57,7 +57,7 @@ pub fn is_verb(v: &str) -> bool {
 }
 
 /// `VERB_ALIASES`: the command aliases, then the drawing aliases (`rect` ...).
-fn alias(v: &str) -> String {
+pub fn alias(v: &str) -> String {
     VERB_ALIASES
         .iter()
         .find(|(a, _)| *a == v)

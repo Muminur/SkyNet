@@ -26,6 +26,10 @@ pub struct Frame {
     pub windows: Option<u32>,
 }
 
+/// How long (seconds) a client that says what changed in its frames is waited
+/// for: its word (`media.frame.meta`) comes right behind the pixels.
+pub const META_WAIT_S: f64 = 0.25;
+
 #[derive(Debug, Default)]
 pub struct FrameRing {
     frames: VecDeque<Frame>,
@@ -34,6 +38,11 @@ pub struct FrameRing {
     pub seq: u64,
     /// How many accepted frames differed from the one before.
     pub changes: u64,
+    /// The newest frame (seq and arrival), its bytes different, while the
+    /// client has not said yet whether it is only a heartbeat (`told`).
+    pending: Option<(u64, f64)>,
+    /// This client sends the metadata of its frames.
+    tells: bool,
 }
 
 impl FrameRing {
@@ -43,17 +52,59 @@ impl FrameRing {
             cap: cap.max(1),
             seq: 0,
             changes: 0,
+            pending: None,
+            tells: false,
         }
     }
 
-    pub fn push(&mut self, frame: Frame) {
+    /// `frame.changed`: its bytes differ from the frame before.
+    pub fn push(&mut self, mut frame: Frame) {
         self.seq = frame.seq;
-        if frame.changed {
+        self.count_pending();
+        if frame.changed && self.tells {
+            frame.changed = false;
+            self.pending = Some((frame.seq, frame.t));
+        } else if frame.changed {
             self.changes += 1;
         }
         self.frames.push_back(frame);
         while self.frames.len() > self.cap {
             self.frames.pop_front();
+        }
+    }
+
+    /// The client's metadata of frame `seq` is in. An empty rect is a
+    /// heartbeat, no screen change, though its JPEG bytes may differ (a caret
+    /// under the client's threshold); without a rect the bytes decide.
+    pub fn told(&mut self, seq: u64, changed_rect: Option<&[i64]>) {
+        self.tells = true;
+        if self.pending.is_some_and(|(s, _)| s == seq) {
+            if changed_rect.is_some_and(<[i64]>::is_empty) {
+                self.pending = None;
+            } else {
+                self.count_pending();
+            }
+        }
+    }
+
+    /// A frame whose metadata never came counts as its bytes say.
+    pub fn overdue(&mut self, now: f64) {
+        if self.pending.is_some_and(|(_, t)| now - t >= META_WAIT_S) {
+            self.count_pending();
+        }
+    }
+
+    /// The metadata of the newest frame may still be on its way.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn count_pending(&mut self) {
+        if let Some((seq, _)) = self.pending.take() {
+            self.changes += 1;
+            if let Some(f) = self.get_mut(seq) {
+                f.changed = true;
+            }
         }
     }
 
@@ -75,6 +126,13 @@ impl FrameRing {
     /// with the client's post time, one captured after it).
     pub fn changed_after(&self, t: f64, client_t: Option<f64>) -> Option<&Frame> {
         self.frames.iter().rev().find(|f| f.changed && shows_after(f, t, client_t))
+    }
+
+    /// Whether the bytes of any frame after `t` differ from the frame before
+    /// it: also a change too small for the client to count, so it cannot be
+    /// said that nothing at all happened.
+    pub fn differs_after(&self, t: f64, client_t: Option<f64>) -> bool {
+        self.frames.iter().zip(self.frames.iter().skip(1)).any(|(a, b)| shows_after(b, t, client_t) && a.jpeg != b.jpeg)
     }
 
     /// Whether any frame, changed or not, shows the screen after `t` (the
@@ -120,6 +178,40 @@ pub(crate) mod tests {
         assert_eq!((r.seq, r.changes), (3, 2));
         assert_eq!(r.changed_after(0.25, None).map(|f| f.seq), Some(3));
         assert!(r.changed_after(0.3, None).is_none());
+    }
+
+    #[test]
+    fn a_heartbeat_with_other_bytes_is_no_change_but_differs() {
+        let mut r = FrameRing::new(8);
+        r.push(frame(1, 0.1, b"a", true));
+        assert_eq!(r.changes, 1, "a client that has not said anything is judged by the bytes");
+        r.told(1, None);
+        r.push(frame(2, 0.2, b"b", true));
+        assert_eq!(r.changes, 1, "not before the client said what changed");
+        assert!(r.changed_after(0.1, None).is_none());
+        r.told(2, Some(&[]));
+        assert_eq!(r.changes, 1);
+        assert!(r.changed_after(0.1, None).is_none() && r.differs_after(0.1, None));
+        r.push(frame(3, 0.3, b"b", false));
+        r.told(3, Some(&[]));
+        assert!(!r.differs_after(0.2, None), "the same bytes");
+        r.push(frame(4, 0.4, b"c", true));
+        r.told(4, Some(&[0, 0, 9, 9]));
+        assert_eq!(r.changes, 2);
+        assert_eq!(r.changed_after(0.3, None).map(|f| f.seq), Some(4));
+        // It cannot tell what changed: the bytes decide.
+        r.push(frame(5, 0.5, b"d", true));
+        r.told(5, None);
+        assert_eq!(r.changes, 3);
+        // It said nothing at all: the next frame settles it, or a short while does.
+        r.push(frame(6, 0.6, b"e", true));
+        r.push(frame(7, 0.7, b"f", true));
+        assert_eq!(r.changes, 4);
+        r.overdue(0.75);
+        assert_eq!(r.changes, 4);
+        r.overdue(0.7 + META_WAIT_S);
+        assert_eq!(r.changes, 5);
+        assert_eq!(r.changed_after(0.6, None).map(|f| f.seq), Some(7));
     }
 
     #[test]

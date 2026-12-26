@@ -568,16 +568,19 @@ impl Session {
         timeout: Duration,
         mut f: impl FnMut(&mut State) -> Option<T>,
     ) -> Result<Option<T>, Cancelled> {
-        let end = Instant::now() + timeout;
+        let asked = Instant::now() + timeout;
         let mut st = self.lock();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return Err(Cancelled);
             }
+            st.ring.overdue(self.now());
             if let Some(v) = f(&mut st) {
                 return Ok(Some(v));
             }
-            let now = Instant::now();
+            // What the last frame shows may still be on its way.
+            let more = if st.ring.pending() { crate::frames::META_WAIT_S } else { 0.0 };
+            let (now, end) = (Instant::now(), asked + Duration::from_secs_f64(more));
             if now >= end {
                 return Ok(None);
             }
@@ -826,6 +829,8 @@ impl Session {
                     {
                         f.captured = Some(cap);
                     }
+                    let rect = f.changed_rect.clone();
+                    st.ring.told(m.seq, rect.as_deref());
                 }
                 drop(st);
                 self.notify();

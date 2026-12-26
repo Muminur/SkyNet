@@ -20,10 +20,10 @@ import pytest
 from skynet.brain.prompt import BACKGROUND_HINT, system_prompt
 from skynet.decide.fake import FakeDecider
 from skynet.providers.fake import FakeProvider
-from skynet.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from skynet.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, STALE_HINT, recoverable
 from skynet.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
-from test_server import ack, client, send, until
+from test_server import ack, client, frame, send, until
 
 import base64
 from io import BytesIO
@@ -144,6 +144,29 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     result = asyncio.run(run())
     assert lines == [*sent, 'open "Safari"', 'done "opened Safari"']
     assert result.status == "done" and result.summary == "opened Safari"
+
+
+def test_a_stale_target_is_told_as_a_screen_change(monkeypatch):
+    # The brain interrupted its own turn: the user did nothing.
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ['done "ok"']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="press it")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ws.send(frame(18, "red"))
+            await refuse(ws, c, "stale_target")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert "click 10 10 failed: stale_target" in feedback and STALE_HINT in feedback
+    assert "The user interrupted" not in feedback
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

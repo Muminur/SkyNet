@@ -516,3 +516,124 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+REST_SKIPPED = "The lines after the rejected line did not run"
+
+
+def _context(provider, i):
+    return provider.calls[i]["messages"][1].content
+
+
+def test_lines_after_a_rejected_line_do_not_run():
+    # The click that was to focus the field never ran: the text and the Return
+    # would go to whatever has the focus.
+    for bad in ("click 99999 1", "press #99", "press nosuchkey", "wait 99999"):
+        brain, provider, backend, _ = make(
+            [f'click 10 10\n{bad}\ntype "x"\npress return\ndone "saved"\n', 'done "ok"\n'],
+            dry_run=False,
+            app_response_timeout_s=0.01,
+            early_done_threshold=None,
+        )
+        result = asyncio.run(brain.run("t"))
+        assert result.status == "done" and result.summary == "ok" and result.turns == 2, bad
+        assert len(clicks(backend)) == 1, bad  # the line before it ran
+        assert not any(e.kind in ("unicode", "key_down") for e in backend.posted), bad
+        assert f"rejected '{bad}'" in _context(provider, 1) and REST_SKIPPED in _context(provider, 1), bad
+
+
+def test_a_held_key_is_still_let_go_after_a_rejected_line():
+    brain, provider, backend, _ = make(["hold shift\nclick 99999 1\nclick 5 5\nrelease shift\n", 'done "ok"\n'])
+    asyncio.run(brain.run("t"))
+    assert clicks(backend) == [] and "Held modifiers: none" in _context(provider, 1)
+
+
+def test_a_drag_under_way_goes_on_after_a_rejected_line():
+    script = "move 100 100\nhold mouse\nmove 5000 300\nclick 7 7\nmove 400 300\nrelease mouse\nmove 9 9\n"
+    brain, _, _, _ = make([script, 'done "ok"\n'])
+    result = asyncio.run(brain.run("drag it"))
+    ran = [t.command for t in result.timings]
+    assert ran == ["move 100 100", "hold mouse", "move 400 300", "release mouse", 'done "ok"']
+
+
+def test_a_sentence_that_starts_like_a_command_stops_nothing():
+    brain, _, backend, _ = make(["Scroll down to find the prices.\nclick 10 10\n", 'done "ok"\n'])
+    asyncio.run(brain.run("t"))
+    assert len(clicks(backend)) == 1
+    brain, provider, _, _ = make('say "Which account?"\nTask paused until you answer.\n')
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "asked" and len(provider.calls) == 1
+
+
+def test_lines_after_a_rejected_drawing_or_note_still_run():
+    for bad in ("circle 99999 10 5", 'note "cut', "inspect 10 10 0 0", 'say "cut'):
+        brain, provider, backend, _ = make([f"{bad}\nclick 10 10\n", 'done "ok"\n'])
+        asyncio.run(brain.run("t"))
+        assert len(clicks(backend)) == 1, bad
+        assert "rejected" in _context(provider, 1) and REST_SKIPPED not in _context(provider, 1), bad
+
+
+def test_a_task_with_a_rejected_line_is_not_judged_done_early():
+    brain, provider, _, _ = make(
+        ['click 10 10\nclick 99999 1\ntype "x"\n', 'done "ok"\n'], dry_run=False, app_response_timeout_s=0.01
+    )
+    result = asyncio.run(brain.run("t"))
+    assert result.summary == "ok" and len(provider.calls) == 2
+
+
+def test_saying_with_a_rejected_action_is_not_a_question():
+    for turn in ('say "Opening Settings"\nclick 99999 20\n', 'click 99999 20\nsay "Clicked"\n'):
+        brain, provider, _, _ = make([turn, 'done "ok"\n'], dry_run=False, app_response_timeout_s=0.01)
+        result = asyncio.run(brain.run("open settings"))
+        assert result.status == "done" and result.turns == 2, turn
+        assert "rejected 'click 99999 20'" in _context(provider, 1)
+
+
+def _replan_during(script, reason="needs_replan"):
+    """Interrupt the first turn while its reply streams, once `say` ran."""
+    brain, provider, backend, _ = make([script, 'done "ok"\n'], delay=0.005, dry_run=False, replan_check=False)
+
+    async def go():
+        async def stop():
+            while script.startswith("say") and not brain.said or not provider.calls:
+                await asyncio.sleep(0)
+            if reason == "needs_replan":
+                brain.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
+            brain.interrupt(reason)
+
+        stopper = asyncio.create_task(stop())
+        result = await brain.run("t")
+        await stopper
+        return result
+
+    return asyncio.run(go()), provider, backend
+
+
+def test_saying_before_a_replan_is_not_a_question():
+    result, provider, backend = _replan_during('say "I will click Save"\n' + "x" * 400 + "\nclick 10 10\n")
+    assert result.status == "done" and len(provider.calls) == 2 and clicks(backend) == []
+
+
+def test_a_whole_question_stays_one_when_the_user_moves_the_mouse():
+    brain, provider, _, _ = make(['say "Which account?"\n', 'done "ok"\n'], dry_run=False, replan_check=False)
+    turn = brain._turn
+
+    async def then_mouse(n):
+        ended = await turn(n)
+        brain.interrupt("user mouse_down")
+        return ended
+
+    brain._turn = then_mouse
+    result = asyncio.run(brain.run("log in"))
+    assert result.status == "asked" and len(provider.calls) == 1
+
+
+def test_the_model_is_told_who_interrupted():
+    script = "x" * 400 + "\nclick 10 10\n"
+    _, provider, _ = _replan_during(script)
+    assert "The screen changed unexpectedly" in _context(provider, 1)
+    assert "The user interrupted" not in _context(provider, 1)
+    # The reply was cut before its first line: it was not a reply without commands.
+    assert "no valid command lines" not in _context(provider, 1)
+    _, provider, _ = _replan_during(script, "user mouse_down")
+    assert "The user interrupted; re-check the screen before acting." in _context(provider, 1)

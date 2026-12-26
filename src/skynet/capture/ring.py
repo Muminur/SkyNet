@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import deque
 
 from ..types import Frame
+
+
+# How long a client that says what changed in its frames is waited for: its
+# word (media.frame.meta) comes right behind the pixels.
+META_WAIT_S = 0.25
 
 
 class FrameRing:
@@ -19,18 +25,50 @@ class FrameRing:
         # Counts frames marked changed. Unlike last_changed_t it never ties
         # with a clock reading taken just before (coarse clocks on Windows).
         self.changes = 0
+        # The newest frame, its bytes different, while the client has not said
+        # yet whether it only is a heartbeat (`told`), and when it came.
+        self._pending: tuple[Frame, float] | None = None
+        self._tells = False  # this client sends the metadata of its frames
 
     def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
         with self._lock:
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
+            self._settle_pending()
             self._frames.append(frame)
             if frame.changed:
-                self.last_changed_t = frame.t
-                self.changes += 1
+                if self._tells:
+                    frame.changed = False
+                    self._pending = (frame, time.monotonic())
+                else:
+                    self._count(frame)
             waiters = self._take_waiters()
         self._wake(waiters)
         return frame
+
+    def told(self, frame: Frame) -> None:
+        """The client's metadata of `frame` is in: `changed_rect: []` is a
+        heartbeat, no screen change, though its JPEG bytes may differ (a caret
+        under the client's threshold). Without a rect the bytes decide."""
+        with self._lock:
+            self._tells = True
+            if self._pending is not None and self._pending[0] is frame:
+                if frame.meta.get("changed_rect") == []:
+                    self._pending = None
+                else:
+                    self._settle_pending()
+
+    def _count(self, frame: Frame) -> None:
+        frame.changed = True
+        self.last_changed_t = frame.t
+        self.changes += 1
+
+    def _settle_pending(self, after: float = 0.0) -> None:
+        """Under the lock: the frame still waiting for its metadata after this
+        many seconds counts as changed, as its bytes say."""
+        if self._pending is not None and time.monotonic() - self._pending[1] >= after:
+            frame, self._pending = self._pending[0], None
+            self._count(frame)
 
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
@@ -74,27 +112,40 @@ class FrameRing:
                     return f
         return None
 
+    def differs_after(self, t: float, client_t: float | None = None) -> bool:
+        """Whether the bytes of a frame after an action (`shows_after`) differ
+        from the frame before it: also a change too small for the client to
+        count, so it cannot be said that nothing at all happened."""
+        with self._lock:
+            frames = list(self._frames)
+        return any(shows_after(b, t, client_t) and a.jpeg != b.jpeg for a, b in zip(frames, frames[1:]))
+
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
         """Wait for a matching frame. Pass poll for predicates that can change without a push."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
             with self._lock:
+                self._settle_pending(META_WAIT_S)
                 for f in self._frames:
                     if predicate(f):
                         return f
-                remaining = deadline - loop.time()
+                # The last frame's metadata may still be on its way.
+                pending = self._pending is not None
+                remaining = deadline + (META_WAIT_S if pending else 0) - loop.time()
                 if remaining <= 0:
                     return None
                 if poll is None:
                     # Register under the scan lock so a frame cannot arrive in the gap.
                     ready = asyncio.Event()
                     self._waiters.add((loop, ready))
+                    # Look again once a frame's metadata is overdue.
+                    wake = loop.time() + (min(remaining, META_WAIT_S) if pending else remaining)
             if poll is not None:
                 await asyncio.sleep(min(poll, remaining))
                 continue
             try:
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(wake):
                     await ready.wait()
             except TimeoutError:
                 # A push may have won the lock just before the timeout callback.
