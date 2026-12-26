@@ -106,6 +106,29 @@ line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<p
 server at `SKYNET_NEMOTRON_BASE_URL`, default http://127.0.0.1:8000/v1;
 text only, no key), `fake`.
 
+### When a model call fails
+
+A rate limit (429), a server error (408, 500, 502, 503, 504, 529), a failed
+connection, or a reply that breaks off before its first whole line does not
+end the task: the call is made again, at most twice, after 1 and 3 seconds.
+`Retry-After` (in seconds; for Gemini also `RetryInfo` in the error's body)
+is honoured up to 10 seconds; a service that asks for more ends the task with
+a message that says how long to wait. The app
+shows the reason under the running task, and Stop ends the wait. Once a line
+of the reply has run, the call is never made again. Any other error (a bad
+key, an unknown model) ends the task at once.
+
+A reply that was cut off, at its length limit, by the service's filter or by
+a connection that was lost after a whole line, runs the whole lines that
+came. The line it broke off in never runs, and the next turn tells the model
+to go on from there. (An error the service itself sends after a line has run
+still ends the task.) After a lost connection the app says so, and the next
+turn waits 1 second. Three cut replies in a row, whatever ran in them, end
+the task, and the message says why; a whole reply starts the count again.
+A retry that the task's time limit leaves
+no room for is not made. The Python brain does the same. Not covered: the
+ChatGPT plan (`chatgpt:`) and the Live models.
+
 ### OpenRouter provider order
 
 OpenRouter often has several companies that run the same model, and picks
@@ -362,12 +385,27 @@ turn and goes through the gate, the mode and the acting lock like an
 Insert. A call the provider delivers again after a reconnect is answered
 from memory, never run twice.
 
+Calls run in order. The calls of one model turn (one Gemini message, one
+OpenAI or Qwen response) run one after another as the model gave them, and so
+do all `act`, `draw` and `check` calls. When one fails, the rest of its turn is
+answered `not run: the step before failed`. After a turn that acted, its last
+answer waits up to one second for a frame taken after the action, and that
+frame goes out first, so the model sees what it did. OpenAI and Qwen run one
+response at a time: every answer goes out at once, and the next response is
+asked for once, when the running one is done and all its calls are answered.
+A request that is refused because another response runs is made again after that
+one. One that fails otherwise, or has not begun after 10 seconds, is made again
+up to three times.
+
 Stop means stop. A stop that does not end Live (`computer.input.nack` with
 scope `user-input`, `skynet_stop` over MCP) cancels every running tool, and
 Live stays on. A call that was waiting then does not run, and neither does one
 that comes later, until the user says something new. The model is
 told `stopped by the user` for each of them, so it does not wait, and
-OpenAI and Qwen are not asked for another reply (no `response.create`). The
+OpenAI and Qwen are not asked for another reply (no `response.create`).
+A response of theirs that runs or was asked for before the stop is cancelled
+(`response.cancel`), and its calls do not run. A model that still calls 20 tools
+in a row is turned off, and `live.state` says why. The
 rare exceptions are under Limits below. New input is:
 
 - speech that starts after the stop, as the provider reports it
@@ -381,10 +419,17 @@ rare exceptions are under Limits below. New input is:
   for the end-of-speech time (`SKYNET_LIVE_SILENCE_MS`, 300 ms by default),
   and is refused if they do not come or the model's turn is cut off. A call
   that comes while the user is still speaking belongs to something older and
-  is refused.
+  is refused. If the user was speaking when the stop came, a pause must come
+  first, and a model turn that was running then must have ended (or 10 seconds
+  have passed);
+- text the user types while Live is stopped (`input.text.append`). It goes to
+  the Live model instead of starting a task, so it is done once, and only the
+  reply to it may act. Qwen takes no text: there, and for a saved routine or
+  while a task runs, typing is what it always is.
 
 The model's own `task stop` ("stop that and open the mail") cancels what
-runs in the same way, but its next call may run at once. It is also the one
+it called before that, but a later call may run at once, also one of the same
+message. It is also the one
 call that runs while the others are refused, and they still are after it.
 
 Limits:
@@ -397,12 +442,20 @@ Limits:
   Live off and on.
 - In a room with constant noise, a Gemini call that comes before its words
   is refused. Say it again.
-- In rare cases a call from before the stop can still run: when it arrives
-  only after new speech or new words were noticed; when Gemini does not
+- In rare cases a Gemini call from before the stop can still run: when it
+  arrives only after new speech or new words were noticed; when Gemini does not
   report the start of speech and the call comes in a pause (300 ms by
   default) before the new words; or when old words or an old start of speech
   arrive late and count as new. The safety checks still apply to it.
-- Typing starts a normal task but does not wake Live.
+- The same can happen in one case with OpenAI and Qwen: the server had noticed
+  that you were speaking just before the stop, and its message about that came
+  just after. The answer to that speech then counts as new.
+- What you type right after a stop may not be acted on by Gemini when it takes
+  the stopped call and your text together: until a turn of the model has ended
+  or 10 seconds have passed, its calls may still be about what you stopped.
+  Type it again.
+- "Stop" and another action in one Gemini message, while calls are refused:
+  the stop runs and the action does not. Say it again.
 - Nothing here was tried with a real Live service or microphone.
 
 Backends: `gemini-live:` (setup, tool calls, session resumption across

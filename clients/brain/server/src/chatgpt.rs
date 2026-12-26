@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::Config;
+use crate::http::CallError;
 use crate::provider::{Delta, Image, Message, Provider, Request, Stream};
 use crate::redact::redact;
 
@@ -1254,7 +1255,7 @@ impl Provider for ChatGPTProvider {
         &self.name
     }
 
-    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, String> {
+    fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError> {
         self.input_tokens = None;
         self.output_tokens = None;
         let client = self.client().map_err(|e| redact(&e, &[]))?;
@@ -1295,7 +1296,7 @@ impl Provider for ChatGPTProvider {
             Ok(t) => t,
             Err(e) => {
                 s.cleanup();
-                return Err(redact(&e, &[]));
+                return Err(redact(&e, &[]).into());
             }
         };
         s.turn_id = text_or(field(field(Some(&turn), "turn"), "id"), "");
@@ -1348,10 +1349,10 @@ impl CodexStream<'_> {
         }
     }
 
-    fn fail(&mut self, msg: String) -> Option<Result<Delta, String>> {
+    fn fail(&mut self, msg: String) -> Option<Result<Delta, CallError>> {
         self.done = true;
         self.cleanup();
-        Some(Err(redact(&msg, &[])))
+        Some(Err(redact(&msg, &[]).into()))
     }
 
     fn deny(&self, msg: &Map<String, Value>) {
@@ -1367,7 +1368,7 @@ impl CodexStream<'_> {
 }
 
 impl Iterator for CodexStream<'_> {
-    type Item = Result<Delta, String>;
+    type Item = Result<Delta, CallError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {

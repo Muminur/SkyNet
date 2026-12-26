@@ -7,8 +7,8 @@ from dataclasses import asdict
 
 import httpx
 
-from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming
+from ._http import _safe_error_text, http_error
+from .base import Frame, Message, ProviderError, StreamTiming, status_of
 
 
 def image_part(frame: Frame):
@@ -63,10 +63,11 @@ class OpenAIResponses:
                 if not response.is_success:
                     # The body says why (invalid_api_key, model_not_found,
                     # rate_limit_exceeded); keys are scrubbed from it.
-                    reason = _safe_error_text(await response.aread(), limit=200)
-                    raise ProviderError(f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""))
-                saw_event = False
+                    raise http_error(response, await response.aread(), limit=200)
+                saw_event = broken = False
                 async for line in response.aiter_lines():
+                    if broken:
+                        raise ProviderError(f"{host} sent a reply that is not valid JSON")
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -76,7 +77,8 @@ class OpenAIResponses:
                     try:
                         event = json.loads(data)
                     except json.JSONDecodeError:
-                        raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
+                        broken = True  # unless it is the last line, where the stream broke off
+                        continue
                     saw_event = True
                     kind = event.get("type") if isinstance(event, dict) else None
                     if kind == "response.output_text.delta":
@@ -88,26 +90,35 @@ class OpenAIResponses:
                         self.timing.input_tokens = usage.get("input_tokens")
                         self.timing.output_tokens = usage.get("output_tokens")
                         return
-                    elif kind in (
-                        "error",
-                        "response.failed",
-                        "response.incomplete",
-                        "response.refusal.done",
-                    ):
-                        raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
-                if not saw_event:
-                    kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
+                    elif kind == "response.incomplete":
+                        details = (event.get("response") or {}).get("incomplete_details") or {}
+                        self.timing.finish(details.get("reason") or "max_output_tokens")
+                        self.timing.mark_done()
+                        return
+                    elif kind in ("error", "response.failed", "response.refusal.done"):
+                        raise ProviderError(
+                            f"OpenAI Responses: {kind}" + _event_reason(event),
+                            status=status_of(_event_error(event) or event),
+                        )
+                kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
+                if not saw_event and not broken and kind != "text/event-stream":
                     raise ProviderError(f"{host} sent no stream events (reply type {kind})")
-                raise ProviderError("Responses stream ended prematurely")
+                raise ProviderError("Responses stream ended prematurely", ended=True)
+
+
+def _event_error(event: dict) -> dict | None:
+    """The error object of an event, or of the response in it."""
+    err = event.get("error")
+    if not isinstance(err, dict):
+        response = event.get("response")
+        err = response.get("error") if isinstance(response, dict) else None
+    return err if isinstance(err, dict) else None
 
 
 def _event_reason(event: dict) -> str:
     """ ": <code>: <message>" of an error event, scrubbed, or ""."""
-    err = event.get("error")
-    if not isinstance(err, dict):
-        response = event.get("response")
-        err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
-    if not isinstance(err, dict):
+    err = _event_error(event)
+    if err is None:
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
     return f": {text}" if text else ""

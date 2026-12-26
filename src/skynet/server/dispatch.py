@@ -396,6 +396,11 @@ class SessionBrain(Brain):
         else the app the client reports in front."""
         return self.executor.s.target_app or self.frontmost_app()
 
+    async def _detail(self, text):
+        # The label's second line in the client, until the next label.
+        s = self.executor.s
+        await s.emit("computer.label.updated", label=s.status, **({"detail": text} if text else {}))
+
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)
         # gets a new brain, and the client's report may predate any of them.
