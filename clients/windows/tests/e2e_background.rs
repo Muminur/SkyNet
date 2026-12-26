@@ -11,8 +11,8 @@
 //! No Python, no brain, no network.
 //!
 //! These take the desktop for a few seconds each, so they only run when
-//! SKYNET_WINDOWS_E2E=1. Elsewhere they return at once. Run them one at a
-//! time:
+//! SKYNET_WINDOWS_E2E=1. Elsewhere they skip, or fail if SKYNET_REQUIRE_E2E=1
+//! (CI sets both). They run one at a time:
 //!
 //! ```text
 //! SKYNET_WINDOWS_E2E=1 cargo test -p skynet-windows --test e2e_background -- --test-threads=1
@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{AxAction, Backends};
@@ -46,6 +46,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+#[path = "../../core/tests/gated/mod.rs"]
+mod gated;
+
 const SECRET: &str = "fixture-secret-7f3a";
 const NAME_ID: i32 = 1;
 const PASSWORD_ID: i32 = 2;
@@ -62,12 +65,17 @@ const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const BM_GETCHECK: u32 = 0x00F0;
 const MODIFIERS_REFUSED: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
 
-fn enabled() -> bool {
+/// One test at a time has the desktop, also without `--test-threads=1`.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+/// The desktop, for as long as the test keeps the guard; None to skip.
+fn enabled() -> Option<MutexGuard<'static, ()>> {
     if std::env::var("SKYNET_WINDOWS_E2E").as_deref() != Ok("1") {
-        eprintln!("skipped: set SKYNET_WINDOWS_E2E=1 on a Windows desktop you can give to the test");
-        return false;
+        gated::skip("set SKYNET_WINDOWS_E2E=1 on a Windows desktop you can give to the test");
+        return None;
     }
-    true
+    // A test that failed poisons the lock; the next one still runs.
+    Some(DESKTOP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// This thread's COM apartment and DPI awareness (`win::init`), on a desktop
@@ -670,9 +678,7 @@ const HELPER_ASIDE: [i32; 4] = [640, 120, 220, 120];
 /// 1. Uncovered, not foreground.
 #[test]
 fn uncovered_fixture_takes_click_type_and_press_without_focus_or_pointer() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -698,9 +704,7 @@ fn uncovered_fixture_takes_click_type_and_press_without_focus_or_pointer() {
 /// 2. Covered by another window.
 #[test]
 fn covered_fixture_takes_input_and_a_point_off_it_is_refused() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let mut fx = Fixture::start(&["--report"]);
     let r = rect_of(fx.hwnd);
@@ -776,9 +780,7 @@ fn minimized_round(mut fx: Fixture, helper: &Helper, maximized: bool, text: &str
 /// 3a. Minimized.
 #[test]
 fn a_minimized_fixture_is_restored_without_focus_and_takes_input() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let fx = Fixture::start(&["--report"]);
@@ -789,9 +791,7 @@ fn a_minimized_fixture_is_restored_without_focus_and_takes_input() {
 /// 3b. Maximized, then minimized.
 #[test]
 fn a_maximized_then_minimized_fixture_comes_back_maximized_without_focus() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let fx = Fixture::start(&["--report", "--maximized"]);
@@ -805,9 +805,7 @@ fn a_maximized_then_minimized_fixture_comes_back_maximized_without_focus() {
 /// minimized and restored.
 #[test]
 fn a_fixture_minimized_long_after_launch_is_restored_without_focus() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let fx = Fixture::start(&["--report"]);
@@ -824,9 +822,7 @@ fn a_fixture_minimized_long_after_launch_is_restored_without_focus() {
 /// 4. Plain keys work; modifier chords are refused and post nothing.
 #[test]
 fn plain_keys_reach_the_field_and_modifier_chords_are_refused() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost", "--multiline"]);
@@ -863,9 +859,7 @@ fn plain_keys_reach_the_field_and_modifier_chords_are_refused() {
 /// `secure::enters` counts them as typing all the same.
 #[test]
 fn alt_messages_put_no_text_in_a_field() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let mut fx = Fixture::start(&["--report", "--topmost"]);
     const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -892,9 +886,7 @@ fn alt_messages_put_no_text_in_a_field() {
 /// 5. A double click is a double click; a held button is let go of.
 #[test]
 fn double_click_selects_a_word_and_held_buttons_are_let_go() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -981,9 +973,7 @@ fn children(h: HWND) -> Vec<HWND> {
 /// 6. A radio button inside a group box, uncovered and covered.
 #[test]
 fn a_radio_button_inside_a_group_box_is_checked_uncovered_and_covered() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost", "--group"]);
@@ -1028,9 +1018,7 @@ fn walk<'a>(nodes: &'a [AxNode], out: &mut Vec<&'a AxNode>) {
 /// 7. The password field: never read, never listed, never acted on by element.
 #[test]
 fn the_password_field_is_never_read_listed_or_acted_on() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -1112,9 +1100,7 @@ fn the_password_field_is_never_read_listed_or_acted_on() {
 /// confirmed that line for it. The Name field still takes typing.
 #[test]
 fn keys_into_the_password_field_clicked_by_position_need_the_users_yes() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -1164,9 +1150,7 @@ fn keys_into_the_password_field_clicked_by_position_need_the_users_yes() {
 /// again as its own line and confirmed, lands in the password field.
 #[test]
 fn a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost", "--dialog-keys"]);
@@ -1200,9 +1184,7 @@ fn a_tab_in_typed_text_that_reaches_the_password_field_stops_the_line_there() {
 /// is now a plain field (it moved during the pill): refused, nothing posted.
 #[test]
 fn a_line_confirmed_for_a_password_field_is_refused_at_a_plain_field() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -1273,9 +1255,7 @@ fn assert_no_control_has_the_focus(fx: &Fixture) {
 /// line; a classic edit still says for itself.
 #[test]
 fn keys_where_the_focused_element_is_unknown_are_refused_in_a_window_with_a_password_field() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -1327,9 +1307,7 @@ fn keys_where_the_focused_element_is_unknown_are_refused_in_a_window_with_a_pass
 /// that failed, on a real UI Automation: what `secure` relies on.)
 #[test]
 fn keys_where_the_focused_element_is_unknown_are_typed_in_a_window_without_a_password_field() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost", "--no-password"]);
@@ -1376,9 +1354,7 @@ fn keys_where_the_focused_element_is_unknown_are_typed_in_a_window_without_a_pas
 /// backend gave the questions a deadline of their own.)
 #[test]
 fn keys_are_refused_where_ui_automation_does_not_answer() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let fx = Fixture::start(&["--report", "--topmost", "--no-password", "--hang-uia"]);
@@ -1406,9 +1382,7 @@ fn keys_are_refused_where_ui_automation_does_not_answer() {
 /// on its (now stale) entry is refused before anything is read or written.
 #[test]
 fn an_element_that_became_a_password_field_since_the_tree_was_read_is_never_typed_into() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost"]);
@@ -1462,9 +1436,7 @@ fn password_style(h: HWND) -> bool {
 /// 2000 more controls in it; only the plain fixture has a bound.
 #[test]
 fn the_unknown_focus_check_costs_one_search_of_the_window() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     for extra in [0usize, 500, 2000] {
@@ -1503,9 +1475,7 @@ fn timings(bg: &mut Bg, line: &str, n: u32) -> (Duration, Duration, Duration) {
 /// 8a. A restarted app is a new binding; the old one is dead.
 #[test]
 fn a_restarted_fixture_is_a_new_binding_and_the_old_one_is_dead() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut old = Fixture::start(&["--report"]);
@@ -1542,9 +1512,7 @@ fn a_restarted_fixture_is_a_new_binding_and_the_old_one_is_dead() {
 /// 8b. Two instances: input bound to A never reaches B, even with B in front.
 #[test]
 fn input_bound_to_one_fixture_never_reaches_another_in_front() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut a = Fixture::start(&["--report", "--topmost"]);
@@ -1572,9 +1540,7 @@ fn input_bound_to_one_fixture_never_reaches_another_in_front() {
 /// the first thread's COM apartment went away with it.)
 #[test]
 fn backends_are_made_again_on_a_new_thread() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     for round in 0..2 {
         std::thread::spawn(move || {
             win::init().unwrap();
@@ -1679,11 +1645,9 @@ impl skynet_client_core::backend::Capture for FrameSizes {
 /// skynet-brain binary).
 #[test]
 fn a_background_session_with_the_real_brain_types_and_presses_by_coordinates() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     if std::env::var_os("SKYNET_BRAIN_EXE").is_none() {
-        eprintln!("skipped: set SKYNET_BRAIN_EXE to the skynet-brain binary");
+        gated::skip("set SKYNET_BRAIN_EXE to the skynet-brain binary");
         return;
     }
     use skynet_client_core::privacy::CaptureScope;
@@ -1793,11 +1757,9 @@ fn a_background_session_with_the_real_brain_types_and_presses_by_coordinates() {
 /// task; yes types it. Also needs SKYNET_BRAIN_EXE.
 #[test]
 fn the_real_brain_asks_before_typing_into_the_password_field() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     if std::env::var_os("SKYNET_BRAIN_EXE").is_none() {
-        eprintln!("skipped: set SKYNET_BRAIN_EXE to the skynet-brain binary");
+        gated::skip("set SKYNET_BRAIN_EXE to the skynet-brain binary");
         return;
     }
     use skynet_client_core::privacy::CaptureScope;

@@ -5,10 +5,15 @@ the system Python: nothing is installed. Packages whose __init__ pulls in
 the network stack (skynet.brain, skynet.audio) are stubbed, and httpx is
 a stand-in object: no request is ever made.
 
-    python clients/brain/server/tests/fixtures/gen_fixtures.py
+    python clients/brain/server/tests/fixtures/gen_fixtures.py [--check]
 
-Writes:
+Writes these files. With --check it writes nothing: it exits with 1 and names
+each file that is not what the Python code gives now (`make ci-generated`).
+That needs the brain's dependencies, since a section it cannot make fails it.
 - clients/brain/server/src/prompt_text.rs: the prompt texts, verbatim.
+- clients/brain/server/src/decide_text.rs: the offline decider's word lists
+  and the deciders' questions.
+- clients/brain/server/src/live_text.rs: the Live mode prompt and tools.
 - clients/brain/server/tests/fixtures/python.json: inputs and Python's
   outputs for system_prompt, build_context, plain_note, provider payloads,
   model_space, default_thinking, redact and the offline decider.
@@ -21,9 +26,15 @@ import sys
 import types
 from pathlib import Path
 
+if sys.argv[1:] not in ([], ["--check"]):
+    sys.exit(f"usage: {sys.argv[0]} [--check]")
+CHECK = sys.argv[1:] == ["--check"]
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
 SRC = ROOT / "src"
+RUST = HERE.parents[1] / "src"
+FILES = {}  # path -> its new text, written or compared at the end
 sys.path.insert(0, str(SRC))
 
 
@@ -98,7 +109,7 @@ for name in NAMES:
         hashes += "#"
     rust = name.lstrip("_")
     lines.append(f'pub const {rust}: &str = r{hashes}"{value}"{hashes};')
-(HERE.parents[1] / "src" / "prompt_text.rs").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+FILES[RUST / "prompt_text.rs"] = "\n".join(lines) + "\n"
 
 # ---------------------------------------------------------------- fixtures
 out = {"system_prompt": [], "build_context": [], "plain_note": [], "payloads": [], "model_space": [],
@@ -217,7 +228,6 @@ for q in (DB.addressed_to_agent(), DB.step_done(), DB.risk(5), DB.needs_replan()
     v = q.instructions
     dl.append(f'pub const Q_{q.name.upper()}: &str = r#"{v}"#;')
 dl.append(f'pub const STRUCTURED_PROMPT: &str = r#"{DS._PROMPT}"#;')
-(HERE.parents[1] / "src" / "decide_text.rs").write_text("\n".join(dl) + "\n", encoding="utf-8", newline="\n")
 
 qs = [DB.risk(5), DB.step_done(), DB.target(["Send", "Cancel"])]
 payload = {
@@ -418,10 +428,10 @@ from skynet.elements import ACTIONABLE  # noqa: E402
 from skynet.safety import gate as G  # noqa: E402
 from skynet.tasks import routines as TR  # noqa: E402
 
-with open(HERE.parents[1] / "src" / "decide_text.rs", "a", encoding="utf-8", newline="\n") as fh:
-    pat = "".join(c if c.isprintable() else r"\x{%X}" % ord(c) for c in G.SENSITIVE_FIELD.pattern)
-    fh.write(f'pub const SENSITIVE_FIELD: &str = r#"{pat}"#;\n')
-    fh.write("pub const ACTIONABLE: &[&str] = &[" + ", ".join(json.dumps(r) for r in sorted(ACTIONABLE)) + "];\n")
+pat = "".join(c if c.isprintable() else r"\x{%X}" % ord(c) for c in G.SENSITIVE_FIELD.pattern)
+dl.append(f'pub const SENSITIVE_FIELD: &str = r#"{pat}"#;')
+dl.append("pub const ACTIONABLE: &[&str] = &[" + ", ".join(json.dumps(r) for r in sorted(ACTIONABLE)) + "];")
+FILES[RUST / "decide_text.rs"] = "\n".join(dl) + "\n"
 
 # server/routines.py needs the brain loop at import; its pure helpers run on their own.
 _rsrc = (SRC / "skynet" / "server" / "routines.py").read_text(encoding="utf-8")
@@ -629,7 +639,7 @@ for plat, name in (("win32", "LIVE_PROMPT_WINDOWS"), ("darwin", "LIVE_PROMPT_MAC
     lt.append(f"pub const {name}: &str = r{hashes}\"{v}\"{hashes};")
 tj = json.dumps(tools, ensure_ascii=False)
 lt.append(f'pub const TOOLS_JSON: &str = r###"{tj}"###;')
-(HERE.parents[1] / "src" / "live_text.rs").write_text("\n".join(lt) + "\n", encoding="utf-8", newline="\n")
+FILES[RUST / "live_text.rs"] = "\n".join(lt) + "\n"
 
 # The resolver's matcher on a sample AX list (live/resolve.py imports no Pillow).
 stub_package("skynet.live", SRC / "skynet" / "live")  # its __init__ imports the Pillow agent
@@ -942,5 +952,36 @@ try:
 except Exception as exc:  # noqa: BLE001
     out["draw"] = {"skipped": repr(exc)}
 
-(HERE / "python.json").write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-print("wrote", HERE / "python.json")
+# ---------------------------------------------------------------- write or check
+def fixture_text(data):
+    return json.dumps(data, indent=1, ensure_ascii=False) + "\n"
+
+
+FIXTURE = HERE / "python.json"
+if not CHECK:
+    FILES[FIXTURE] = fixture_text(out)
+    for path, text in FILES.items():
+        path.write_text(text, encoding="utf-8", newline="\n")
+        print("wrote", path)
+    sys.exit()
+
+problems = [f"the section {name!r} could not be made: {part['skipped']}"
+            for name, part in out.items() if isinstance(part, dict) and "skipped" in part]
+if not problems:
+    # The picture the crops are cut from is Pillow's JPEG, whose bytes may
+    # differ from build to build: the one in the file stands.
+    kept = json.loads(FIXTURE.read_text(encoding="utf-8")).get("draw", {}).get("copy", {}).get("jpeg")
+    out["draw"]["copy"]["jpeg"] = kept
+    FILES[FIXTURE] = fixture_text(out)
+for path, text in FILES.items():
+    name = path.relative_to(ROOT).as_posix()
+    # A checkout on Windows may have CRLF; read_text gives the lines as written.
+    old, new = (path.read_text(encoding="utf-8") if path.is_file() else "").split("\n"), text.split("\n")
+    if old != new:
+        at = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+        problems.append(f"{name}: not what the Python code gives now, from line {at + 1} on")
+for problem in problems:
+    print(problem, file=sys.stderr)
+if problems:
+    sys.exit("run clients/brain/server/tests/fixtures/gen_fixtures.py and commit what it writes")
+print("up to date:", ", ".join(path.name for path in FILES))

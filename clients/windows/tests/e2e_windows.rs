@@ -7,7 +7,8 @@
 //!
 //! These inject input and capture the screen, so they only run when
 //! SKYNET_WINDOWS_E2E=1 (CI sets it) and SKYNET_PYTHON points at a Python
-//! with the brain installed. Elsewhere they return at once.
+//! with the brain installed. Elsewhere they skip, or fail if
+//! SKYNET_REQUIRE_E2E=1 (CI sets it).
 #![cfg(windows)]
 
 use std::cell::RefCell;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Accessibility, AxAction, Capture, Frame};
@@ -26,14 +28,22 @@ use skynet_client_core::transport::WsTransport;
 use skynet_client_core::{Client, ClientConfig};
 use skynet_windows::{CLIENT_NAME, win};
 
+#[path = "../../core/tests/gated/mod.rs"]
+mod gated;
+
 const SECRET: &str = "fixture-secret-7f3a";
 
-fn enabled() -> bool {
+/// One test at a time has the desktop, also without `--test-threads=1`.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+/// The desktop, for as long as the test keeps the guard; None to skip.
+fn enabled() -> Option<MutexGuard<'static, ()>> {
     if std::env::var("SKYNET_WINDOWS_E2E").as_deref() != Ok("1") {
-        eprintln!("skipped: set SKYNET_WINDOWS_E2E=1 on a Windows desktop you can give to the test");
-        return false;
+        gated::skip("set SKYNET_WINDOWS_E2E=1 on a Windows desktop you can give to the test");
+        return None;
     }
-    true
+    // A test that failed poisons the lock; the next one still runs.
+    Some(DESKTOP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn repo() -> PathBuf {
@@ -66,7 +76,7 @@ fn lines(child: &mut Child) -> Receiver<String> {
 /// The real brain with the scripted fake model, reading its replies from `script`.
 fn brain(script: &PathBuf) -> Option<(Proc, String)> {
     let Ok(python) = std::env::var("SKYNET_PYTHON") else {
-        eprintln!("skipped: set SKYNET_PYTHON to a Python with the brain installed");
+        gated::skip("set SKYNET_PYTHON to a Python with the brain installed");
         return None;
     };
     let root = repo();
@@ -181,9 +191,7 @@ fn values(nodes: &[AxNode], out: &mut Vec<String>) {
 
 #[test]
 fn private_background_session_types_and_presses_through_ui_automation() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     let script = repo().join(".scratch").join("windows-e2e-script.txt");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
@@ -307,9 +315,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
 
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     // Each step is logged first, so a crash in native code names its call.
     eprintln!("capture e2e: backends");
     win::init().unwrap();
@@ -326,9 +332,7 @@ fn full_screen_capture_sends_the_primary_display() {
 
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE,
     };
@@ -371,9 +375,7 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
 /// this drives the real input backend directly on the runner's desktop.
 #[test]
 fn drive_holds_are_tracked_released_and_kept_on_the_target() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     use skynet_client_core::plan::PlannedEvent;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     win::init().unwrap();
