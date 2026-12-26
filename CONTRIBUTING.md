@@ -26,9 +26,13 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 
 Nothing merges unless `make ci` passes. On every pull request and push to
 `main`, `.github/workflows/ci.yml` runs its Python, types and security parts
-on Linux, and clippy and the tests of the Windows app, client and Rust brain
-on Windows. Its macOS job runs the Swift lint and tests, then builds and
-checks the DMG; its Linux job runs `make check-linux`, `make test-linux` and
+on Linux. On Windows it runs clippy and the tests of the Windows app, client
+and Rust brain, with the end-to-end tests on the runner's desktop, and the
+Python tests again. There a test that would skip fails: `SKYNET_REQUIRE_E2E=1`
+for the Rust tests, and `SKYNET_REQUIRE_TESTS=1` for a Python test whose reason
+is not listed in `tests/conftest.py`. Its macOS job runs the Swift lint and tests, then builds and
+checks the DMG; its Linux job runs `make check-linux`, `make lint-linux`
+(clippy, with the Wayland capture), `make test-linux` and
 `make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
 `cargo fmt --check` runs only in `make ci` on your machine. It stops at the
 first problem:
@@ -37,6 +41,7 @@ first problem:
 | --- | --- | --- |
 | Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy finds no more errors than the ceiling in the Makefile |
 | Schema | `make ci-schema` | the protocol schema is valid, its examples validate, the brain's frames match it |
+| Generated files | `make ci-generated` | the Rust brain's prompt texts and parity fixture are what the Python code gives now; if not, run `clients/brain/server/tests/fixtures/gen_fixtures.py` and commit what it writes |
 | Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile |
 | Rust | `make ci-rust` | `cargo clippy -D warnings` (also for the Windows backends), every client test |
 | Swift | `make ci-swift` | `swift build` and `swift test` (macOS only) |

@@ -10,6 +10,7 @@ make test-windows       # Windows crate only
 make check-windows      # type-check the real Windows backends from any OS (needs the msvc target in rustup)
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
+make lint-linux         # Linux only: clippy, with Wayland capture (libpipewire-0.3-dev and clang)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (publishes nothing)
 make build-clients      # release binaries
@@ -23,7 +24,9 @@ accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
 never capture the real screen or touch the real pointer or keyboard. The
 end-to-end tests start the brain with the scripted fake model
 (`scripts/fake_brain.py`, loopback only, no key) when `SKYNET_PYTHON` points
-at a Python with the brain installed; `make test-clients` sets it.
+at a Python with the brain installed; `make test-clients` sets it. Without
+it they print "skipped: ..." and pass, unless `SKYNET_REQUIRE_E2E=1` is set
+(the Windows CI job sets it): then they fail.
 
 Try a client against a local brain, with the fakes:
 

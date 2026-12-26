@@ -1384,9 +1384,7 @@ fn keys_are_refused_where_ui_automation_does_not_answer() {
 /// be checked), with nothing typed; so does a read of the elements.
 #[test]
 fn a_stop_ends_the_wait_where_ui_automation_does_not_answer() {
-    if !enabled() {
-        return;
-    }
+    let Some(_desktop) = enabled() else { return };
     desktop();
     let helper = Helper::new(HELPER_ASIDE);
     let mut fx = Fixture::start(&["--report", "--topmost", "--no-password", "--hang-uia"]);
