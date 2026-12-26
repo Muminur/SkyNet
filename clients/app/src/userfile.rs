@@ -220,7 +220,7 @@ impl UserFile {
     }
 
     /// The passwords of `unmasked` replaced in every copy set aside; the rest
-    /// of a copy stays as it was. A copy that is held is tried again later.
+    /// of a copy says what it did. A copy that is held is tried again later.
     pub fn mask_copies(&mut self) {
         if self.unmasked.is_empty() {
             return;
@@ -433,16 +433,26 @@ pub mod testclock {
     }
 }
 
+/// `text` as a line of History holds it (`type "..."`): quotes and
+/// backslashes escaped.
+pub fn in_line(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// `bytes`, a file that may be damaged, with each of `secrets` replaced by
 /// the mask as it is and as JSON writes it. None when it holds none of them.
+/// JSON that is whole (a newer SkyNet's) stays readable: only its text values
+/// are masked, so a password like "123" does not break a number.
 fn masked_bytes(bytes: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
+    if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let forms: Vec<String> = secrets.iter().flat_map(|s| [s.clone(), in_line(s)]).collect();
+        return mask_values(&mut v, &forms).then(|| serde_json::to_vec(&v).ok()).flatten();
+    }
     let json = |s: &str| serde_json::to_string(s).map(|q| q[1..q.len() - 1].to_string()).unwrap_or_default();
-    // In a line of History (`type "..."`) quotes and backslashes are escaped once more.
-    let line = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let mut forms: Vec<String> = secrets
         .iter()
         .filter(|s| s.chars().count() >= skynet_client_core::protocol::MIN_SECRET_CHARS)
-        .flat_map(|s| [s.clone(), json(s), json(&line(s))])
+        .flat_map(|s| [s.clone(), json(s), json(&in_line(s))])
         .filter(|f| !f.is_empty())
         .collect();
     forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
@@ -461,6 +471,22 @@ fn masked_bytes(bytes: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
         }
     }
     changed.then_some(out)
+}
+
+/// The text values in `v` masked. True when any changed.
+fn mask_values(v: &mut serde_json::Value, forms: &[String]) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            let new = crate::session::scrubbed(s, forms);
+            let changed = new != *s;
+            *s = new;
+            changed
+        }
+        Value::Array(a) => a.iter_mut().fold(false, |c, v| mask_values(v, forms) | c),
+        Value::Object(o) => o.values_mut().fold(false, |c, v| mask_values(v, forms) | c),
+        _ => false,
+    }
 }
 
 /// Another program has it open, which may pass in a moment. No permission may
@@ -574,6 +600,19 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A copy that is whole, a newer SkyNet's, can still be read after it.
+    #[test]
+    fn masking_a_whole_copy_leaves_it_whole() {
+        let old = r#"{"version": 9, "tasks": [{"title": "pin 123", "ended_ms": 1712345678, "line": "type \"a\\\"b\""}]}"#;
+        let mask = |s: &str| masked_bytes(old.as_bytes(), &[s.to_string()]);
+        let m = crate::session::PASSWORD_MASK;
+        let read = |b: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tasks"][0].clone();
+        let t = read(mask("123").unwrap());
+        assert_eq!((t["title"].as_str().unwrap(), t["ended_ms"].as_u64()), (format!("pin {m}").as_str(), Some(1712345678)));
+        assert_eq!(read(mask("a\"b").unwrap())["line"], format!("type \"{m}\""));
+        assert_eq!(mask("title"), None, "a name is not a text");
     }
 
     /// Learned before the damaged file was set aside: its copy is masked.

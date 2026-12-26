@@ -804,6 +804,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Typed before, in a field that was none for a password: a step's line
+    /// holds it with its quotes and backslashes escaped.
+    #[test]
+    fn a_password_with_quotes_is_masked_in_a_steps_line() {
+        let mut j = Journal::new(None, MemoryStore::open(&temp("quotes").join("memory.json")), false);
+        j.task(&up("1", "active", "log in", Some("user")), 1);
+        j.step("s_1", Step { line: r#"type "hun\"ter\\2x""#.into(), ..wait_step(1) });
+        j.forget_secret("hun\"ter\\2x");
+        assert_eq!(j.history.tasks[0].steps[0].line, format!("type \"{}\"", crate::session::PASSWORD_MASK));
+    }
+
     /// Clearing Memory forgets the copies set aside too, and what a file that
     /// could not be read held never comes back.
     #[test]

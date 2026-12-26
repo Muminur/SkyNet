@@ -271,7 +271,8 @@ impl History {
     /// wherever a record holds it: titles, notes, step lines and errors, in
     /// every session's records. True when anything changed.
     pub fn scrub(&mut self, secret: &str) -> bool {
-        let secrets = [secret.to_string()];
+        // (A step's line holds it with quotes and backslashes escaped.)
+        let secrets = [secret.to_string(), crate::userfile::in_line(secret)];
         let mut changed = false;
         let mut fix = |s: &mut String| {
             let new = crate::session::scrubbed(s, &secrets);
