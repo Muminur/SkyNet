@@ -7,8 +7,16 @@
 //! - RemoteDesktop (drive mode): keyboard and pointer, in the same session
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
+//! - A session ends when the portal closes it, or when the portal's service
+//!   goes away: then the shortcut no longer works, and no new picture comes.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use skynet_client_core::privacy::{TargetBinding, WindowInfo};
+
+use crate::monitor::{self, Signal};
+use crate::pixels::PixelFormat;
 
 pub const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 pub const OBJECT: &str = "/org/freedesktop/portal/desktop";
@@ -80,9 +88,253 @@ pub fn private_window(stream: &Stream, target: TargetBinding, frame: Option<[u32
     }
 }
 
+// ------------------------------------------------------------------ the end of a session
+
+/// What the portal and the bus tell about a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent<'a> {
+    /// Session.Closed: the user stopped sharing, or the compositor ended it.
+    Closed { session: &'a str },
+    /// NameOwnerChanged: the service behind `name` started, went or was
+    /// replaced. The connection to the bus stays open, and a new service
+    /// knows nothing of the old one's sessions.
+    OwnerChanged { name: &'a str },
+    /// GlobalShortcuts.Activated.
+    Activated { session: &'a str, id: &'a str },
+}
+
+/// Whether `event` means that the session `ours` is over.
+pub fn session_over(event: SessionEvent, ours: &str) -> bool {
+    match event {
+        SessionEvent::Closed { session } => session == ours,
+        SessionEvent::OwnerChanged { name } => name == DESTINATION,
+        SessionEvent::Activated { .. } => false,
+    }
+}
+
+/// What `event` means to the stop shortcut bound in the session `ours`: its
+/// keys, and the end of the session (nothing would hear the keys any more),
+/// both stop the agent.
+pub fn shortcut_signal(event: SessionEvent, ours: &str) -> Option<Signal> {
+    match event {
+        SessionEvent::Activated { session, id } if session == ours => monitor::shortcut_activated(id),
+        other => session_over(other, ours).then_some(Signal::Stop),
+    }
+}
+
+/// The D-Bus match rules for the events above.
+pub fn match_rules(session: &str) -> [String; 3] {
+    [
+        format!(
+            "type='signal',sender='{DESTINATION}',interface='org.freedesktop.portal.Session',member='Closed',path='{session}'"
+        ),
+        format!(
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{DESTINATION}'"
+        ),
+        format!(
+            "type='signal',sender='{DESTINATION}',interface='org.freedesktop.portal.GlobalShortcuts',member='Activated'"
+        ),
+    ]
+}
+
+// ------------------------------------------------------------------ the shared picture
+
+/// One frame as PipeWire delivered it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+/// The states of a PipeWire stream (pw_stream_state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    Error,
+    Unconnected,
+    Connecting,
+    Paused,
+    Streaming,
+}
+
+/// Whether a stream that changed to `state` gives no picture any more. Paused
+/// is no end: a compositor pauses a stream while nothing moves or the format
+/// changes. A stream only changes to Unconnected after it was connected.
+pub fn stream_over(state: StreamState) -> bool {
+    matches!(state, StreamState::Error | StreamState::Unconnected)
+}
+
+#[derive(Debug, Default)]
+struct Feed {
+    frame: Option<Arc<RawFrame>>,
+    /// The size of the last frame, kept when the sharing ends.
+    size: Option<[u32; 2]>,
+    /// Why there is no picture any more.
+    ended: Option<String>,
+}
+
+/// The newest frame of a shared screen, between the threads that fill it and
+/// the capture that reads it. Once the sharing ends the frame is gone for
+/// good: it would show a screen the user no longer shares. The age of a frame
+/// says nothing, since a screen where nothing moves sends no new ones.
+#[derive(Debug, Clone, Default)]
+pub struct Sharing(Arc<Mutex<Feed>>);
+
+impl Sharing {
+    fn feed(&self) -> MutexGuard<'_, Feed> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn put(&self, frame: RawFrame) {
+        let mut feed = self.feed();
+        if feed.ended.is_none() {
+            feed.size = Some([frame.width, frame.height]);
+            feed.frame = Some(Arc::new(frame));
+        }
+    }
+
+    /// The sharing is over; the first reason stays.
+    pub fn end(&self, why: &str) {
+        let mut feed = self.feed();
+        feed.frame = None;
+        feed.ended.get_or_insert_with(|| why.to_string());
+    }
+
+    pub fn stream_changed(&self, state: StreamState, why: &str) {
+        if stream_over(state) {
+            self.end(why);
+        }
+    }
+
+    pub fn latest(&self) -> Option<Arc<RawFrame>> {
+        self.feed().frame.clone()
+    }
+
+    pub fn ended(&self) -> Option<String> {
+        self.feed().ended.clone()
+    }
+
+    /// The size of the newest frame. After the end it is never None: the
+    /// session asks for a screen's bounds before it asks for its picture, and
+    /// must get as far as the error that says why there is none.
+    pub fn size(&self) -> Option<[u32; 2]> {
+        let feed = self.feed();
+        feed.size.or(feed.ended.is_some().then_some([1, 1]))
+    }
+}
+
+/// Wait for the first frame, `limit` at most. The compositor sends one when
+/// the stream starts, a moment after the user picked what to share.
+pub fn wait_first_frame(
+    sharing: &Sharing,
+    limit: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut pause: impl FnMut(),
+) -> Result<(), String> {
+    loop {
+        if sharing.latest().is_some() {
+            return Ok(());
+        }
+        if let Some(why) = sharing.ended() {
+            return Err(format!("the shared screen gave no picture: {why}"));
+        }
+        if elapsed() >= limit {
+            return Err(format!("the shared screen gave no picture within {} s", limit.as_secs()));
+        }
+        pause();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::STOP_SHORTCUT_ID;
+
+    #[test]
+    fn the_stop_shortcut_stops_the_agent_when_the_portal_drops_it() {
+        let ours = "/org/freedesktop/portal/desktop/session/1_42/s";
+        let other = "/org/freedesktop/portal/desktop/session/1_43/s";
+        let signal = |e| shortcut_signal(e, ours);
+        let id = STOP_SHORTCUT_ID;
+        assert_eq!(signal(SessionEvent::Activated { session: ours, id }), Some(Signal::Stop));
+        assert_eq!(signal(SessionEvent::Activated { session: other, id }), None);
+        assert_eq!(signal(SessionEvent::Activated { session: ours, id: "x" }), None);
+        // The session closed, or the portal's service restarted.
+        assert_eq!(signal(SessionEvent::Closed { session: ours }), Some(Signal::Stop));
+        assert_eq!(signal(SessionEvent::Closed { session: other }), None);
+        assert_eq!(signal(SessionEvent::OwnerChanged { name: DESTINATION }), Some(Signal::Stop));
+        assert_eq!(signal(SessionEvent::OwnerChanged { name: "org.example.App" }), None);
+        // The same end for a shared screen; its keys are none of its business.
+        assert!(session_over(SessionEvent::Closed { session: ours }, ours));
+        assert!(!session_over(SessionEvent::Activated { session: ours, id }, ours));
+        let rules = match_rules(ours);
+        assert!(rules[0].contains("member='Closed'") && rules[0].ends_with(&format!("path='{ours}'")));
+        assert!(rules[1].contains("NameOwnerChanged") && rules[1].ends_with("arg0='org.freedesktop.portal.Desktop'"));
+        assert!(rules[2].contains("member='Activated'"));
+    }
+
+    fn frame(width: u32) -> RawFrame {
+        RawFrame {
+            width,
+            height: 1,
+            stride: width as usize * 4,
+            format: PixelFormat::BGRX,
+            data: vec![7; width as usize * 4],
+        }
+    }
+
+    #[test]
+    fn no_picture_is_left_once_the_sharing_ends() {
+        for state in [StreamState::Error, StreamState::Unconnected] {
+            let s = Sharing::default();
+            assert_eq!((s.latest(), s.size()), (None, None));
+            s.put(frame(2));
+            for state in [StreamState::Connecting, StreamState::Paused, StreamState::Streaming] {
+                s.stream_changed(state, "x");
+            }
+            assert_eq!(s.latest().unwrap().width, 2, "a stream that pauses keeps its picture");
+            s.stream_changed(state, "the stream ended");
+            assert_eq!((s.latest(), s.ended().as_deref()), (None, Some("the stream ended")));
+            // A frame still under way does not bring it back.
+            s.put(frame(3));
+            s.end("later");
+            assert_eq!((s.latest(), s.ended().as_deref()), (None, Some("the stream ended")));
+            assert_eq!(s.size(), Some([2, 1]), "the bounds stay");
+        }
+        let s = Sharing::default();
+        s.end("closed");
+        assert_eq!(s.size(), Some([1, 1]), "also without any frame before");
+    }
+
+    #[test]
+    fn the_first_frame_is_waited_for_within_a_limit() {
+        let limit = Duration::from_secs(10);
+        let clock = std::cell::Cell::new(0);
+        let elapsed = || Duration::from_secs(clock.get());
+        let s = Sharing::default();
+        let late = s.clone();
+        let pause = || {
+            clock.set(clock.get() + 1);
+            if clock.get() == 4 {
+                late.put(frame(2));
+            }
+        };
+        assert_eq!(wait_first_frame(&s, limit, elapsed, pause), Ok(()));
+        assert_eq!(clock.get(), 4);
+
+        clock.set(0);
+        let tick = || clock.set(clock.get() + 1);
+        let e = wait_first_frame(&Sharing::default(), limit, elapsed, tick).unwrap_err();
+        assert!(e.contains("within 10 s"), "{e}");
+        assert_eq!(clock.get(), 10);
+
+        let s = Sharing::default();
+        s.end("no more input formats");
+        let e = wait_first_frame(&s, limit, elapsed, || panic!("over already")).unwrap_err();
+        assert!(e.contains("no more input formats"), "{e}");
+    }
 
     #[test]
     fn paths_codes_and_streams() {

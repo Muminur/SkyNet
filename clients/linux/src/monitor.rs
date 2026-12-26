@@ -8,14 +8,19 @@
 //!
 //! Wayland: a client can not see global keys. The GlobalShortcuts portal
 //! binds a stop shortcut the user confirms in the compositor; any activation
-//! stops everything at once.
+//! stops everything at once. When the portal goes away or ends the shortcut's
+//! session, the shortcut no longer works: that is a stop too
+//! (`portal::shortcut_signal`).
 //!
-//! The OS side runs on its own thread and sends here through a channel.
+//! The OS side runs on its own thread and sends here through a channel. The
+//! session drains it between messages; the stop flag beside it is raised at
+//! once, so a stop also ends a read of the app that is under way.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::cell::RefCell;
+use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError, channel};
 use std::time::Instant;
 
-use skynet_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
+use skynet_client_core::safety::{EVENT_TAG, KillSwitch, StopFlag, UserEvent, UserEventKind};
 
 /// XInput2 raw event types (XI2.h).
 pub const XI_RAW_KEY_PRESS: u16 = 13;
@@ -89,30 +94,80 @@ pub fn stop_events(t: f64) -> [UserEvent; 2] {
     [esc, esc]
 }
 
-/// The session's end of the monitor thread. A thread that dies (lost X
-/// connection, portal closed) is reported as a stop: the user would
-/// otherwise have no way to stop the agent.
+/// The OS side's end: what the user did goes to the session, and a stop also
+/// raises the flag at once. Dropped with the thread that has it, which is a
+/// stop as well.
+#[derive(Debug)]
+pub struct SignalSender {
+    tx: Sender<Signal>,
+    stop: StopFlag,
+    /// Esc twice, as the core's arbiter will tell it from the same events.
+    kill: RefCell<KillSwitch>,
+}
+
+impl SignalSender {
+    /// An error once the session has ended.
+    pub fn send(&self, signal: Signal) -> Result<(), SendError<Signal>> {
+        let stops = match &signal {
+            Signal::Stop => true,
+            Signal::User(e) => {
+                e.tag != EVENT_TAG
+                    && e.kind == (UserEventKind::KeyDown { escape: true })
+                    && self.kill.borrow_mut().on_escape(e.t)
+            }
+        };
+        let sent = self.tx.send(signal);
+        if stops {
+            self.stop.raise();
+        }
+        sent
+    }
+}
+
+impl Drop for SignalSender {
+    fn drop(&mut self) {
+        self.stop.raise();
+    }
+}
+
+/// The session's end of the monitor thread. A thread that ends (a lost X or
+/// D-Bus connection) is reported as a stop: the user would otherwise have no
+/// way to stop the agent. A thread that waits for a shortcut the portal
+/// dropped does not end by itself: `portal_dbus` watches for that.
 #[derive(Debug)]
 pub struct ChannelMonitor {
     rx: Receiver<Signal>,
     start: Instant,
     dead: bool,
+    stop: StopFlag,
     /// `idle()` keeps its own sender, so the channel never disconnects.
     _keep: Option<Sender<Signal>>,
 }
 
 impl ChannelMonitor {
-    pub fn new() -> (ChannelMonitor, Sender<Signal>) {
+    pub fn new() -> (ChannelMonitor, SignalSender) {
         let (tx, rx) = channel();
+        let stop = StopFlag::default();
         (
             ChannelMonitor {
                 rx,
                 start: Instant::now(),
                 dead: false,
+                stop: stop.clone(),
                 _keep: None,
             },
-            tx,
+            SignalSender {
+                tx,
+                stop,
+                kill: RefCell::new(KillSwitch::new()),
+            },
         )
+    }
+
+    /// Raised as soon as the user stops the agent, before the session drains
+    /// it: for a backend that waits on an app (`Accessibility::watch_stop`).
+    pub fn stop_flag(&self) -> StopFlag {
+        self.stop.clone()
     }
 
     /// A monitor with no OS side, for modes that post nothing (dry-run,
@@ -124,6 +179,7 @@ impl ChannelMonitor {
             rx,
             start: Instant::now(),
             dead: false,
+            stop: StopFlag::default(),
             _keep: Some(tx),
         }
     }
@@ -213,6 +269,34 @@ mod tests {
             "a dead monitor stops everything"
         );
         assert!(m.drain().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn a_stop_raises_the_flag_before_the_session_looks() {
+        let esc = |t: f64, tag: i64| {
+            Signal::User(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag,
+                t,
+            })
+        };
+        let (m, tx) = ChannelMonitor::new();
+        let flag = m.stop_flag();
+        tx.send(esc(1.0, 0)).unwrap();
+        tx.send(esc(1.1, EVENT_TAG)).unwrap();
+        tx.send(esc(3.0, 0)).unwrap();
+        assert!(!flag.raised(), "one Esc, the agent's own, and one much later");
+        tx.send(esc(3.5, 0)).unwrap();
+        assert!(flag.raised(), "Esc twice");
+
+        let (m, tx) = ChannelMonitor::new();
+        tx.send(Signal::Stop).unwrap();
+        assert!(m.stop_flag().raised(), "the stop shortcut");
+        let (m, tx) = ChannelMonitor::new();
+        assert!(!m.stop_flag().raised());
+        drop(tx);
+        assert!(m.stop_flag().raised(), "a monitor that died");
+        assert!(!ChannelMonitor::idle().stop_flag().raised());
     }
 
     #[test]

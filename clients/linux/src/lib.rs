@@ -4,10 +4,10 @@
 //! `skynet-client-core`. This crate adds the Linux backends:
 //!
 //! - X11 ([`x11`]): full screen from the root window (the default); Private
-//!   mode pastes only the bound process's own window pixmaps (Composite,
-//!   `_NET_WM_PID` plus the /proc start time) onto a black frame, and fails
-//!   closed: a window shows only after the Damage extension reports the app
-//!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
+//!   mode pastes only the bound process's own window pixmaps (Composite, the
+//!   pid the X server confirms plus the /proc start time) onto a black frame,
+//!   and fails closed: a window shows only after the Damage extension reports
+//!   the app drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
 //!   screen, window source for Private mode) with frames from PipeWire
 //!   (`pipewire` feature); drive-mode input through the RemoteDesktop portal;
@@ -206,7 +206,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, monitor.as_ref()),
                         input,
                         probe: Box::new(ProcProbe),
                         launcher: None,
@@ -222,8 +222,10 @@ mod linux {
                 };
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
+                session.end_with(frames.sharing())?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
+                capture.wait_first_frame()?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(portal_dbus::RemoteInput::new(session))
                 } else {
@@ -234,7 +236,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, monitor.as_ref()),
                         input,
                         probe: Box::new(ProcProbe),
                         launcher: None,
@@ -246,9 +248,16 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
+    /// `monitor`: its stop ends a read of the app that is under way.
+    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>, monitor: Option<&ChannelMonitor>) -> Box<dyn Accessibility> {
         match atspi {
-            Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
+            Some(src) => {
+                let mut ax = ax::AtspiAx::new(src, Box::new(ProcProbe));
+                if let Some(m) = monitor {
+                    ax.watch_stop(m.stop_flag());
+                }
+                Box::new(ax)
+            }
             None => Box::new(NoAccessibility),
         }
     }

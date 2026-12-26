@@ -10,10 +10,16 @@
 //! - Password text is never read: no Text call is made on it, and nothing
 //!   under it is walked or listed.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
+//! - The whole walk has one deadline ([`WALK_DEADLINE`]) and ends at the first
+//!   call the app does not answer in time, or at the user's stop: an app that
+//!   hangs never holds the client, or its stop key, for long. What was read
+//!   until then is used, and the table says there is more (`truncated`).
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use skynet_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
 /// value is true for protected text, which is never listed.
@@ -65,6 +71,8 @@ pub struct Accessible {
     pub description: String,
     /// Text interface contents; never read for protected text.
     pub text: Option<String>,
+    /// A text field the app gave no text for in time.
+    pub unread: bool,
     /// STATE_ENABLED / STATE_SENSITIVE.
     pub enabled: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
@@ -84,7 +92,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         placeholder: None,
         id: None,
         value: if secure { None } else { a.text.clone() },
-        unread: false,
+        unread: a.unread && !secure,
         enabled: a.enabled,
         secure,
         owner: Some(app),
@@ -134,9 +142,92 @@ impl NodeInfo {
     }
 }
 
+/// The error of a call the app did not answer in time, or that was not made
+/// because the time of the walk was over. Any other error is the object's own
+/// (it is gone, say), and the walk goes on.
+pub const NO_ANSWER: &str = "at-spi: the app did not answer in time";
+/// The error of a read that got nothing out of the app.
+pub const NO_TREE: &str = "at-spi: the app did not answer in time, so its elements could not be read";
+/// "uia: act:" is what the brain knows as an action that may have happened,
+/// on every system (`Accessibility::watch_stop`).
+pub const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
+pub const TEXT_CUT: &str = "uia: act: the field did not take all of the text";
+
+/// The error of an action whose call failed with `why`.
+pub fn act_error(why: String) -> String {
+    if why == NO_ANSWER { MAYBE_ACTED.into() } else { why }
+}
+
+/// How a toolkit counts the length of the text in EditableText.InsertText.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextUnits {
+    /// AT-SPI's own definition of the length, as GTK and everything built on
+    /// ATK (Firefox, LibreOffice) take it. Offsets are characters.
+    Bytes,
+    /// Qt cuts or pads its UTF-16 string to the length (`text.resize(length)`
+    /// in atspiadaptor.cpp, 5.15 to 6.8 and later): a byte count would add
+    /// garbage after accented text. Its offsets are UTF-16 units too.
+    Utf16,
+}
+
+impl TextUnits {
+    /// By the application's ToolkitName.
+    pub fn of(toolkit: &str) -> TextUnits {
+        if toolkit.eq_ignore_ascii_case("qt") { TextUnits::Utf16 } else { TextUnits::Bytes }
+    }
+    /// The `length` of InsertText for all of `text`.
+    pub fn length(self, text: &str) -> i32 {
+        let n = match self {
+            TextUnits::Bytes => text.len(),
+            TextUnits::Utf16 => text.encode_utf16().count(),
+        };
+        n.try_into().unwrap_or(i32::MAX)
+    }
+    /// How far `text` moves an offset.
+    pub fn offsets(self, text: &str) -> i32 {
+        let n = match self {
+            TextUnits::Bytes => text.chars().count(),
+            TextUnits::Utf16 => text.encode_utf16().count(),
+        };
+        n.try_into().unwrap_or(i32::MAX)
+    }
+}
+
+/// Whether the field took all of `text`, from the text read back where it was
+/// put (`back`) and how much longer the field got (`grew`, in offsets; the
+/// text is `wanted` long). A field may change what it takes (capitals, spaces
+/// in a card number), so only text that is missing counts.
+pub fn took_all(text: &str, wanted: i32, back: &str, grew: i32) -> bool {
+    (back.starts_with(text) && grew > 0) || grew >= wanted
+}
+
+/// What reading the text back says about an insert: Ok(true) when the field
+/// took it all, or does not tell its text; Ok(false) when some is missing (it
+/// may still come). `count`: the field's length now, `before` it was.
+pub fn read_back(
+    text: &str,
+    wanted: i32,
+    back: Result<String, String>,
+    before: i32,
+    count: Result<i32, String>,
+) -> Result<bool, String> {
+    for why in [back.as_ref().err(), count.as_ref().err()].into_iter().flatten() {
+        if why == NO_ANSWER {
+            return Err(MAYBE_ACTED.into());
+        }
+    }
+    let Ok(count) = count else { return Ok(true) };
+    Ok(took_all(text, wanted, &back.unwrap_or_default(), count - before))
+}
+
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
-/// not password text.
+/// not password text. A call that is not answered in time fails with
+/// [`NO_ANSWER`].
 pub trait Source {
+    /// From now on no call begins once `within` is over or `stop` is raised
+    /// (it fails with [`NO_ANSWER`] at once), and none waits much longer;
+    /// None: no such bound any more.
+    fn bound(&mut self, _within: Option<(Duration, StopFlag)>) {}
     /// Applications registered with the AT-SPI registry (their root objects).
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
@@ -144,7 +235,7 @@ pub trait Source {
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
-    fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
+    fn text(&mut self, obj: &ObjRef, max: i32) -> Result<String, String>;
     /// Application name (the root accessible's Name), for `--private`.
     fn app_name(&mut self, app: &ObjRef) -> Option<String> {
         self.info(app).ok().map(|i| i.name)
@@ -153,13 +244,16 @@ pub trait Source {
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
-    /// EditableText.InsertText at the caret (the end when there is none).
+    /// EditableText.InsertText at the caret (the end when there is none), read
+    /// back: an error when the field did not take all of it.
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
 }
 
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
+/// How long one read of the app's elements may take.
+pub const WALK_DEADLINE: Duration = Duration::from_secs(2);
 /// Actions tried in order for `press #N`.
 pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
 
@@ -201,6 +295,25 @@ pub fn target_apps(
     Ok(out)
 }
 
+/// When a walk must end, whatever is left of the tree.
+pub struct Until<'a> {
+    pub deadline: Duration,
+    /// The time since the walk began; a test sets its own.
+    pub elapsed: &'a dyn Fn() -> Duration,
+    pub stop: &'a StopFlag,
+}
+
+/// What one walk read.
+#[derive(Debug, Default)]
+pub struct Read {
+    pub roots: Vec<AxNode>,
+    /// The objects behind every listable node.
+    pub listed: Vec<Listed>,
+    /// Elements were left out: past [`MAX_NODES`] or [`MAX_DEPTH`], or the app
+    /// did not answer in time (`Accessibility::cut`).
+    pub cut: bool,
+}
+
 struct Walk<'a> {
     src: &'a mut dyn Source,
     target: TargetBinding,
@@ -211,9 +324,30 @@ struct Walk<'a> {
     frame: [u32; 2],
     nodes: usize,
     listed: Vec<Listed>,
+    until: &'a Until<'a>,
+    /// Nothing more is asked of the app: it did not answer, or time is up.
+    over: bool,
+    cut: bool,
 }
 
 impl Walk<'_> {
+    /// Whether the walk ends here, with the rest of the tree left out.
+    fn ends(&mut self) -> bool {
+        self.over |= self.until.stop.raised() || (self.until.elapsed)() >= self.until.deadline;
+        let ends = self.over || self.nodes >= MAX_NODES;
+        self.cut |= ends;
+        ends
+    }
+
+    /// The answer to one call. The first the app does not give in time ends the walk.
+    fn answer<T>(&mut self, r: Result<T, String>) -> Option<T> {
+        if r.as_ref().is_err_and(|why| why == NO_ANSWER) {
+            self.over = true;
+            self.cut = true;
+        }
+        r.ok()
+    }
+
     /// A child can live on another connection (an embedded plug, a
     /// misbehaving toolkit): it is walked only when that connection's pid
     /// is the target too.
@@ -228,11 +362,16 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
-        if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
+        if depth > MAX_DEPTH {
+            self.cut = true;
+            return None;
+        }
+        if self.ends() {
             return None;
         }
         self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
+        let info = self.src.info(obj);
+        let info = self.answer(info)?;
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
@@ -250,8 +389,10 @@ impl Walk<'_> {
         };
         let (norm, _) = role(&role_name);
         // Password text: no Text call, no children, never listed.
-        let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
-            self.src.text(obj, MAX_TEXT)
+        let has_text = !secure && matches!(norm, "field" | "terminal") && info.has("Text");
+        let text = if has_text {
+            let text = self.src.text(obj, MAX_TEXT);
+            self.answer(text)
         } else {
             None
         };
@@ -260,6 +401,7 @@ impl Walk<'_> {
             role_name,
             name: info.name.clone(),
             description: info.description.clone(),
+            unread: has_text && text.is_none(),
             text,
             enabled,
             rect,
@@ -275,7 +417,15 @@ impl Walk<'_> {
             rect,
             obj: obj.clone(),
         });
-        for child in self.src.children(obj).unwrap_or_default() {
+        if self.ends() {
+            return Some(a);
+        }
+        let children = self.src.children(obj);
+        self.cut |= children.is_err();
+        for child in self.answer(children).unwrap_or_default() {
+            if self.ends() {
+                break;
+            }
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
@@ -287,15 +437,37 @@ impl Walk<'_> {
     }
 }
 
-/// Walk the target's applications into nodes (rects in frame pixels), and
-/// the objects behind every listable node.
+/// Walk the target's applications into nodes (rects in frame pixels). An error
+/// when the user stopped it, or the app gave nothing at all in time: that is
+/// not an app without elements.
 pub fn read_tree(
     src: &mut dyn Source,
     target: TargetBinding,
     probe: &dyn ProcessProbe,
     region: [f64; 4],
     frame: [u32; 2],
-) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
+    until: &Until,
+) -> Result<Read, String> {
+    if until.stop.raised() {
+        return Err(STOPPED_BY_USER.into());
+    }
+    src.bound(Some((until.deadline, until.stop.clone())));
+    let read = walk(src, target, probe, region, frame, until);
+    src.bound(None);
+    if until.stop.raised() {
+        return Err(STOPPED_BY_USER.into());
+    }
+    read
+}
+
+fn walk(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    until: &Until,
+) -> Result<Read, String> {
     let apps = target_apps(src, target, probe)?;
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
@@ -307,6 +479,9 @@ pub fn read_tree(
         frame,
         nodes: 0,
         listed: Vec::new(),
+        until,
+        over: false,
+        cut: false,
     };
     let mut roots = Vec::new();
     for app in &apps {
@@ -314,7 +489,16 @@ pub fn read_tree(
             roots.push(to_ax(&a, target));
         }
     }
-    Ok((roots, w.listed))
+    // Also when the time ran out before the target's applications were known.
+    w.ends();
+    if w.over && w.listed.len() <= roots.len() {
+        return Err(NO_TREE.into());
+    }
+    Ok(Read {
+        roots,
+        listed: w.listed,
+        cut: w.cut,
+    })
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -335,7 +519,9 @@ pub fn find<'a>(
 pub mod tests {
     use super::*;
     use skynet_client_core::privacy::element_table;
+    use std::cell::Cell;
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     #[test]
     fn a_terminal_is_not_a_text_field() {
@@ -380,6 +566,15 @@ pub mod tests {
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
+        /// The app answers these objects never, and the walk's clock.
+        pub hung: Vec<ObjRef>,
+        pub clock: Rc<Cell<Duration>>,
+        /// What one answer takes.
+        pub slow: Duration,
+        /// How many calls the app got (`info`, `children` and `text`).
+        pub calls: usize,
+        /// Raised at that call, as a person who presses Esc twice meanwhile.
+        pub stop_at: Option<(usize, StopFlag)>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -397,6 +592,20 @@ pub mod tests {
     }
 
     impl FakeBus {
+        /// One call to the app: its time passes, and a hung object costs a timeout.
+        fn call(&mut self, o: &ObjRef) -> Result<(), String> {
+            self.calls += 1;
+            if let Some((at, stop)) = &self.stop_at
+                && *at == self.calls
+            {
+                stop.raise();
+            }
+            let hung = self.hung.contains(o);
+            let took = if hung { Duration::from_secs(1) } else { self.slow };
+            self.clock.set(self.clock.get() + took);
+            if hung { Err(NO_ANSWER.into()) } else { Ok(()) }
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn add(
             &mut self,
@@ -569,14 +778,17 @@ pub mod tests {
         }
         fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
             self.info_reads.push(o.clone());
+            self.call(o)?;
             self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
         }
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
+            self.call(o)?;
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
         }
-        fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
+        fn text(&mut self, o: &ObjRef, _max: i32) -> Result<String, String> {
             self.text_reads.push(o.clone());
-            self.nodes.get(o).and_then(|n| n.2.clone())
+            self.call(o)?;
+            self.nodes.get(o).and_then(|n| n.2.clone()).ok_or("no text".into())
         }
         fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
             self.acted.push(("press".into(), o.clone()));
@@ -605,7 +817,9 @@ pub mod tests {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
         // Frame shows global [100,100,400,300] at 800x600 (scale 2).
-        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        let all = read(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        let (roots, listed) = (all.roots, all.listed);
+        assert!(!all.cut, "all of it was read");
         assert!(
             bus.info_reads.iter().all(|o| o.bus != ":1.9"),
             "the other app's objects are never read, even embedded"
@@ -657,8 +871,158 @@ pub mod tests {
             pid: 10,
             start_time: 99,
         };
-        let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
-        assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+        let all = read(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
+        assert!(all.roots.is_empty() && all.listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    /// [`read_tree`] on the fake bus's clock.
+    fn read(
+        bus: &mut FakeBus,
+        target: TargetBinding,
+        probe: &dyn ProcessProbe,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Read, String> {
+        let (clock, began) = (bus.clock.clone(), bus.clock.get());
+        let stop = bus.stop_at.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
+        let until = Until {
+            deadline: WALK_DEADLINE,
+            elapsed: &|| clock.get() - began,
+            stop: &stop,
+        };
+        read_tree(bus, target, probe, region, frame, &until)
+    }
+
+    const TARGET: TargetBinding = TargetBinding { pid: 10, start_time: 7 };
+
+    /// The fixture window with 500 more buttons after its own elements.
+    fn big() -> (FakeBus, Alive) {
+        let mut bus = FakeBus::fixture();
+        for i in 0..500 {
+            let o = obj(":1.5", &format!("/b{i}"));
+            bus.add(o.clone(), "push button", 43, &format!("B{i}"), [0, i, 9, 1], vec![], None);
+            bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(o);
+        }
+        (bus, Alive(HashMap::from([(10, 7)])))
+    }
+
+    fn read_all(bus: &mut FakeBus, probe: &Alive) -> Result<Read, String> {
+        read(bus, TARGET, probe, [0.0, 0.0, 800.0, 600.0], [800, 600])
+    }
+
+    #[test]
+    fn a_slow_app_gives_what_it_answered_within_the_deadline() {
+        let (mut bus, probe) = big();
+        bus.slow = Duration::from_millis(100);
+        let got = read_all(&mut bus, &probe).unwrap();
+        assert!(got.cut, "the table says there is more");
+        assert!(got.listed.iter().any(|l| l.title.as_deref() == Some("Go")));
+        let took = bus.clock.get();
+        assert!(
+            took >= WALK_DEADLINE && took <= WALK_DEADLINE + bus.slow,
+            "one call past the deadline at most: {took:?}"
+        );
+        // An app that answers is read to its end.
+        let (mut bus, probe) = big();
+        bus.slow = Duration::from_micros(100);
+        let got = read_all(&mut bus, &probe).unwrap();
+        assert!(!got.cut && got.listed.len() > 500);
+    }
+
+    #[test]
+    fn the_first_call_an_app_does_not_answer_ends_the_walk() {
+        // The app hangs in the middle: each sibling left would cost a timeout.
+        let (mut bus, probe) = big();
+        bus.hung = (0..500).map(|i| obj(":1.5", &format!("/b{i}"))).collect();
+        let got = read_all(&mut bus, &probe).unwrap();
+        assert!(got.cut);
+        assert_eq!(bus.clock.get(), Duration::from_secs(1), "one timeout, not 500");
+        assert!(got.listed.iter().any(|l| l.title.as_deref() == Some("Go")), "what was read is kept");
+
+        // Nothing but the empty root: the read failed, the app is not empty.
+        for hung in ["/org/a11y/atspi/accessible/root", "/w"] {
+            let (mut bus, probe) = big();
+            bus.hung = vec![obj(":1.5", hung)];
+            assert_eq!(read_all(&mut bus, &probe).unwrap_err(), NO_TREE, "{hung}");
+            assert_eq!(bus.clock.get(), Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn a_field_whose_text_did_not_come_says_so() {
+        let (mut bus, probe) = big();
+        bus.nodes.get_mut(&obj(":1.5", "/name")).unwrap().2 = None;
+        let got = read_all(&mut bus, &probe).unwrap();
+        let (table, _) = element_table(&got.roots, TARGET, [800, 600]);
+        let name = table.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        assert_eq!((name.value.as_ref(), name.unread), (None, Some(true)));
+    }
+
+    #[test]
+    fn an_object_that_is_gone_does_not_end_the_walk() {
+        let (mut bus, probe) = big();
+        bus.nodes.remove(&obj(":1.5", "/name"));
+        let got = read_all(&mut bus, &probe).unwrap();
+        assert!(!got.cut && got.listed.len() > 500);
+    }
+
+    #[test]
+    fn a_tree_past_the_limits_is_cut() {
+        let (mut bus, probe) = big();
+        for i in 0..MAX_NODES {
+            let o = obj(":1.5", &format!("/c{i}"));
+            bus.add(o.clone(), "push button", 43, "C", [0, 0, 9, 9], vec![], None);
+            bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(o);
+        }
+        assert!(read_all(&mut bus, &probe).unwrap().cut);
+        // A window that is its own child: the depth ends it.
+        let (mut bus, probe) = big();
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/w")];
+        assert!(read_all(&mut bus, &probe).unwrap().cut);
+    }
+
+    #[test]
+    fn a_stop_ends_the_walk_at_once() {
+        let (mut bus, probe) = big();
+        bus.stop_at = Some((10, StopFlag::default()));
+        assert_eq!(read_all(&mut bus, &probe).unwrap_err(), STOPPED_BY_USER);
+        assert_eq!(bus.calls, 10, "nothing is asked after the stop");
+        // Raised before: the app is not asked at all.
+        assert_eq!(read_all(&mut bus, &probe).unwrap_err(), STOPPED_BY_USER);
+        assert_eq!(bus.calls, 10);
+    }
+
+    #[test]
+    fn inserted_text_is_measured_as_the_toolkit_counts() {
+        let text = "Ádá € 😀";
+        assert_eq!(text.chars().count(), 7);
+        let gtk = TextUnits::of("gtk");
+        assert_eq!((gtk.length(text), gtk.offsets(text)), (14, 7), "bytes, and characters for offsets");
+        let qt = TextUnits::of("Qt");
+        assert_eq!((qt.length(text), qt.offsets(text)), (8, 8), "UTF-16 units");
+        assert_eq!(TextUnits::of(""), TextUnits::Bytes, "AT-SPI's definition unless known otherwise");
+        for units in [gtk, qt] {
+            assert_eq!((units.length("Ada"), units.length("")), (3, 0));
+        }
+    }
+
+    #[test]
+    fn text_that_is_missing_from_the_field_is_noticed() {
+        assert!(took_all("Ádá €", 5, "Ádá € and more", 5));
+        assert!(!took_all("Ádá €", 5, "Ádá", 3), "the end was lost");
+        assert!(!took_all("Ádá €", 5, "", 0));
+        assert!(!took_all("12345", 5, "12345", 0), "that text was there before");
+        let none = || Err("no such range".to_string());
+        assert_eq!(read_back("Ádá", 3, none(), 4, Ok(7)), Ok(true), "the length tells");
+        assert_eq!(read_back("Ádá", 3, none(), 4, Ok(6)), Ok(false));
+        assert_eq!(read_back("Ádá", 3, none(), 4, Err("no Text".into())), Ok(true), "it cannot be checked");
+        let hung = || NO_ANSWER.to_string();
+        assert_eq!(read_back("Ádá", 3, Err(hung()), 4, Ok(7)), Err(MAYBE_ACTED.into()));
+        assert_eq!(read_back("Ádá", 3, Ok("Ádá".into()), 4, Err(hung())), Err(MAYBE_ACTED.into()));
+        assert!(took_all("ada", 3, "ADA", 3), "a field that writes capitals took it");
+        assert!(took_all("12345", 5, "1234 5", 6), "or one that adds spaces");
+        assert_eq!(act_error(NO_ANSWER.into()), MAYBE_ACTED);
+        assert_eq!(act_error("bad_command: x".into()), "bad_command: x");
     }
 
     #[test]

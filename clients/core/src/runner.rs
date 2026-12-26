@@ -202,9 +202,11 @@ pub fn run_with_output(
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    c.capture_once()?;
+    let start = Instant::now();
+    first_frame(&mut c, || start.elapsed())?;
     let outcome = match &a.text {
         None => Ok(()), // a connection check
+        Some(_) if c.stopped() => Ok(()), // Esc twice before the request went out
         Some(text) => {
             c.send_text(text)?;
             let start = Instant::now();
@@ -243,17 +245,18 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    let mut last_frame = Duration::ZERO;
+    let mut captures = Captures::default();
     loop {
-        let remaining = budget.saturating_sub(elapsed());
-        if remaining.is_zero() {
+        let now = elapsed();
+        if now >= budget {
             break;
         }
         c.poll_user()?;
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let done = c.results.len();
+        let event = c.pump(captures.wait(now, budget))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -269,17 +272,150 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
-            last_frame = elapsed();
+        if c.results.len() > done {
+            captures.command_ran(now);
+        }
+        if now >= captures.due {
+            captures.look(c, now, &mut elapsed)?;
         }
     }
     Err(TASK_TIMEOUT.into())
 }
 
+/// The first picture, which the request goes with. A backend may not have one
+/// yet (a stream that just started, a window that moved), so it is tried
+/// again for a while. An app with no window to show (minimized, or not drawn
+/// yet) gets a shorter while; then the request goes without a picture. Also
+/// over once the user pressed Esc twice.
+fn first_frame<T: Transport>(c: &mut Client<T>, mut elapsed: impl FnMut() -> Duration) -> Result<(), String> {
+    let mut captures = Captures::default();
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        match captures.look(c, now, &mut elapsed)? {
+            Some(true) => return Ok(()),
+            Some(false) if now >= NOTHING_TO_SHOW => return Ok(()),
+            _ => {}
+        }
+        c.pump(PUMP)?;
+    }
+}
+
+/// How often a running task looks at the screen, as the Windows app does.
+/// Unchanged frames are not sent again when the backend can tell
+/// (`Frame::grid`).
+const FRAME_EVERY: Duration = Duration::from_millis(250);
+/// After a command the next look comes this soon: the brain waits to see what
+/// it did, and the app needs a moment to draw it.
+const AFTER_COMMAND: Duration = Duration::from_millis(50);
+/// One wait for the brain, so Esc twice is seen soon.
+const PUMP: Duration = Duration::from_millis(100);
+/// Captures may fail for this long before the run ends, and this often: a
+/// long command between two looks does not make two failures a lasting one.
+const FAILING_AT_MOST: Duration = Duration::from_secs(5);
+const FAILURES_AT_LEAST: u32 = 5;
+/// How long the first picture of an app without a window to show is waited for.
+const NOTHING_TO_SHOW: Duration = Duration::from_secs(2);
+
+/// A capture error no later look gets over: the person stopped sharing the
+/// screen (Wayland), so the run ends at once instead of trying again.
+pub const SHARING_ENDED: &str = "screen sharing was stopped, so SkyNet can no longer see the screen";
+
+/// When to look at the screen next, and since when that has been failing.
+/// One capture that fails is an ordinary race (a window moved between the
+/// listing and the grab): it is skipped, and only a run of them ends the task.
+struct Captures {
+    due: Duration,
+    /// When the failures since the last picture began, how many there were,
+    /// and the last reason.
+    failing: Option<(Duration, u32, String)>,
+}
+
+impl Default for Captures {
+    fn default() -> Self {
+        Captures {
+            due: FRAME_EVERY,
+            failing: None,
+        }
+    }
+}
+
+impl Captures {
+    /// How long to wait for the brain at `now`: not past the next look, nor
+    /// past the budget.
+    fn wait(&self, now: Duration, budget: Duration) -> Duration {
+        PUMP.min(self.due.saturating_sub(now)).min(budget.saturating_sub(now))
+    }
+
+    fn command_ran(&mut self, now: Duration) {
+        self.due = self.due.min(now + AFTER_COMMAND);
+    }
+
+    /// A look took from `began` to `now`. One that took long (an app slow to
+    /// tell its elements) is followed by as long a break, so the brain and
+    /// the user are not kept waiting by one look after another.
+    fn looked(&mut self, began: Duration, now: Duration) {
+        self.due = now + FRAME_EVERY.max(now.saturating_sub(began));
+    }
+
+    /// Note how a look at `now` went, and hand its result back.
+    fn seen(&mut self, looked: Result<bool, String>, now: Duration) -> Result<bool, String> {
+        match &looked {
+            Ok(_) => self.failing = None,
+            Err(why) => {
+                let (since, before) = self.failing.as_ref().map_or((now, 0), |(since, n, _)| (*since, *n));
+                self.failing = Some((since, before + 1, why.clone()));
+            }
+        }
+        looked
+    }
+
+    /// Why the run cannot go on, once no look has worked for long enough.
+    fn given_up(&self, now: Duration) -> Option<String> {
+        let (since, times, why) = self.failing.as_ref()?;
+        if why == SHARING_ENDED {
+            return Some(why.clone());
+        }
+        (now.saturating_sub(*since) >= FAILING_AT_MOST && *times >= FAILURES_AT_LEAST)
+            .then(|| format!("no picture of the screen for {} s: {why}", FAILING_AT_MOST.as_secs()))
+    }
+
+    /// Capture once: whether a frame was sent. Ok(None): it failed, and the
+    /// next look tries again.
+    fn look<T: Transport>(
+        &mut self,
+        c: &mut Client<T>,
+        began: Duration,
+        elapsed: &mut impl FnMut() -> Duration,
+    ) -> Result<Option<bool>, String> {
+        let looked = c.capture_once();
+        let now = elapsed();
+        self.looked(began, now);
+        match self.seen(looked, now) {
+            Ok(sent) => Ok(Some(sent)),
+            Err(why) => {
+                c.log.push(format!("no frame: {why}"));
+                self.given_up(now).map_or(Ok(None), Err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use crate::backend::{Capture, Frame};
+    use crate::privacy::{CapturePlan, WindowInfo};
+    use crate::protocol::{DisplayInfo, encode, ev};
+    use crate::transport::{MemTransport, mem_pair};
+    use serde_json::json;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -287,10 +423,6 @@ mod tests {
 
     #[test]
     fn refresh_only_while_the_task_is_pending() {
-        use crate::protocol::{encode, ev};
-        use crate::transport::mem_pair;
-        use serde_json::json;
-
         let check = |states: &[&str], seconds, expected, frames| {
             let (transport, mut brain) = mem_pair();
             let (backends, h) = fakes::backends(Some(FAKE_TARGET));
@@ -313,7 +445,7 @@ mod tests {
                     .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 + 2, &task))
                     .unwrap();
             }
-            // The first read reaches the one-second refresh boundary.
+            // The first read passes the refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
             let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
@@ -325,6 +457,203 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    /// A capture that fails with these errors first, one a grab.
+    struct Flaky {
+        screen: fakes::FakeCapture,
+        errors: VecDeque<String>,
+    }
+
+    impl Capture for Flaky {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.screen.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.screen.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.screen.windows()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            let frame = self.screen.grab(display, plan)?;
+            self.errors.pop_front().map_or(Ok(frame), Err)
+        }
+    }
+
+    /// A connected dry-run client whose first grabs fail with `errors`, the
+    /// brain's end, and how many grabs there were.
+    fn flaky(errors: &[&str]) -> (Client<MemTransport>, MemTransport, Rc<RefCell<u32>>) {
+        let (transport, mut brain) = mem_pair();
+        let (mut backends, h) = fakes::backends(None);
+        let mut screen = fakes::FakeCapture::new();
+        screen.grabs = h.grabs.clone();
+        backends.capture = Box::new(Flaky {
+            screen,
+            errors: s(errors).into(),
+        });
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        (c, brain, h.grabs)
+    }
+
+    fn task(brain: &mut MemTransport, state: &str) {
+        let task = json!({"task_id": 1, "state": state, "title": "test"});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 9, &task))
+            .unwrap();
+    }
+
+    /// A clock that moves on by `step` ms each time it is read.
+    fn ticking(step: u64) -> impl FnMut() -> Duration {
+        let mut now = 0;
+        move || {
+            now += step;
+            Duration::from_millis(now)
+        }
+    }
+
+    #[test]
+    fn one_failed_capture_does_not_end_the_run() {
+        let (mut c, mut brain, grabs) = flaky(&["the window moved"]);
+        for state in ["active", "active", "active", "active", "active", "done"] {
+            task(&mut brain, state);
+        }
+        assert_eq!(
+            wait_for_task(&mut c, Duration::from_secs(60), ticking(300)),
+            Ok(())
+        );
+        assert!(*grabs.borrow() >= 2, "looked again after the failure");
+        assert_eq!(c.log.iter().filter(|l| l.contains("the window moved")).count(), 1);
+    }
+
+    #[test]
+    fn a_screen_that_stays_unreadable_ends_the_run_after_a_while() {
+        let (mut c, _brain, grabs) = flaky(&["no window"; 1000]);
+        let e = wait_for_task(&mut c, Duration::from_secs(600), ticking(300)).unwrap_err();
+        assert!(e.contains("no window") && e.contains("5 s"), "{e}");
+        assert!((2..=20).contains(&*grabs.borrow()), "{} tries", grabs.borrow());
+    }
+
+    #[test]
+    fn a_picture_starts_the_count_of_failures_again() {
+        // Every other look fails, for far longer than the limit.
+        let mut captures = Captures::default();
+        for i in 0..100u64 {
+            let at = Duration::from_secs(i);
+            let looked = if i % 2 == 0 { Err("busy".into()) } else { Ok(true) };
+            assert_eq!(captures.seen(looked, at).is_ok(), i % 2 == 1);
+            assert_eq!(captures.given_up(at), None, "at {i} s");
+        }
+        for at in 100..104 {
+            assert!(captures.seen(Err("busy".into()), Duration::from_secs(at)).is_err());
+        }
+        assert_eq!(captures.given_up(Duration::from_secs(109)), None, "a few, with a long command between them");
+        assert!(captures.seen(Err("busy".into()), Duration::from_secs(104)).is_err());
+        assert_eq!(captures.given_up(Duration::from_millis(104_999)), None);
+        assert!(captures.given_up(Duration::from_secs(105)).unwrap().contains("busy"));
+    }
+
+    #[test]
+    fn sharing_that_stopped_ends_the_run_at_once() {
+        let (mut c, _brain, grabs) = flaky(&[SHARING_ENDED]);
+        assert_eq!(
+            wait_for_task(&mut c, Duration::from_secs(600), ticking(300)),
+            Err(SHARING_ENDED.into())
+        );
+        assert_eq!(*grabs.borrow(), 1);
+        let (mut c, _brain, _) = flaky(&[SHARING_ENDED]);
+        assert_eq!(first_frame(&mut c, ticking(100)), Err(SHARING_ENDED.into()));
+    }
+
+    #[test]
+    fn the_first_picture_is_waited_for_but_not_for_ever() {
+        let (mut c, _brain, grabs) = flaky(&["no frame yet", "no frame yet"]);
+        assert_eq!(first_frame(&mut c, ticking(100)), Ok(()));
+        assert_eq!(*grabs.borrow(), 3);
+        let (mut c, _brain, _) = flaky(&["no frame yet"; 1000]);
+        assert!(first_frame(&mut c, ticking(1000)).unwrap_err().contains("no frame yet"));
+    }
+
+    #[test]
+    fn a_window_that_is_not_drawn_yet_is_waited_for_before_the_request() {
+        /// The target's window shows from the third listing on.
+        struct Late(fakes::FakeCapture, std::cell::Cell<u32>, u32);
+        impl Capture for Late {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                self.0.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.0.display_bounds(display)
+            }
+            fn windows(&self) -> Vec<WindowInfo> {
+                self.1.set(self.1.get() + 1);
+                if self.1.get() > self.2 { self.0.windows() } else { Vec::new() }
+            }
+            fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                self.0.grab(display, plan)
+            }
+        }
+        for (late, grabs) in [(2, 1), (u32::MAX, 0)] {
+            let (transport, _brain) = mem_pair();
+            let (mut backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let mut screen = fakes::FakeCapture::new();
+            screen.grabs = h.grabs.clone();
+            screen.owner = Some(FAKE_TARGET);
+            screen.windows = backends.capture.windows();
+            backends.capture = Box::new(Late(screen, Default::default(), late));
+            let mut cfg = ClientConfig::new("test");
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut c = Client::new(cfg, transport, backends);
+            // Minimized for good: the request goes out all the same.
+            assert_eq!(first_frame(&mut c, ticking(400)), Ok(()));
+            assert_eq!(*h.grabs.borrow(), grabs);
+        }
+    }
+
+    #[test]
+    fn the_screen_is_looked_at_every_250_ms_and_right_after_a_command() {
+        let ms = Duration::from_millis;
+        let mut captures = Captures::default();
+        assert_eq!(captures.due, ms(250));
+        assert_eq!(captures.wait(ms(200), ms(1000)), ms(50), "not past the next look");
+        assert_eq!(captures.wait(ms(0), ms(1000)), ms(100));
+        assert_eq!(captures.wait(ms(0), ms(30)), ms(30), "nor past the budget");
+        assert_eq!(captures.wait(ms(300), ms(1000)), ms(0));
+        captures.looked(ms(250), ms(260));
+        assert_eq!(captures.due, ms(510));
+        // A look that took long (an app slow to answer) is not repeated at once.
+        captures.looked(ms(510), ms(1510));
+        assert_eq!(captures.due, ms(2510));
+        captures.command_ran(ms(1600));
+        assert_eq!(captures.due, ms(1650));
+        captures.command_ran(ms(1640));
+        assert_eq!(captures.due, ms(1650), "never later than it was due");
+    }
+
+    #[test]
+    fn a_command_brings_the_next_look_forward() {
+        let (mut c, mut brain, grabs) = flaky(&[]);
+        c.capture_once().unwrap();
+        let cmd = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1}]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 9, &cmd))
+            .unwrap();
+        task(&mut brain, "active");
+        task(&mut brain, "done");
+        // 60 ms pass between any two readings of the clock: without the
+        // command the first look would come at 250 ms, after the task ended.
+        assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
+        assert_eq!(c.results.len(), 1);
+        assert_eq!(*grabs.borrow(), 2);
     }
 
     #[test]

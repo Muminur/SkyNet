@@ -2,6 +2,10 @@
 //! that only the target's windows are pasted on (Private mode), downscaling
 //! and JPEG. Pure, so it is tested on any OS.
 
+use skynet_client_core::backend::Frame;
+use skynet_client_core::frame_gate::{COLS, FrameGate, ROWS};
+use skynet_client_core::privacy::TargetBinding;
+
 /// How one pixel is laid out in the source image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelFormat {
@@ -132,39 +136,73 @@ impl Canvas {
         n * (y2 - y1) as usize
     }
 
-    /// Box-average down by an integer factor so the width is at most `max_w`.
+    /// Scale down to `max_w` wide when it is wider: each new pixel is the
+    /// average of the area it covers, parts of pixels at its edges included.
     pub fn fit_width(self, max_w: u32) -> Canvas {
-        if self.width <= max_w || max_w == 0 {
+        if self.width <= max_w || max_w == 0 || self.height == 0 {
             return self;
         }
-        let k = self.width.div_ceil(max_w) as usize;
-        let (w, h) = (self.width as usize / k, self.height as usize / k);
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 3];
-                for yy in 0..k {
-                    let row = (y * k + yy) * self.width as usize;
-                    for xx in 0..k {
-                        let p = (row + x * k + xx) * 3;
-                        for (s, v) in sum.iter_mut().zip(&self.rgb[p..p + 3]) {
-                            *s += *v as u32;
+        let (sw, sh, w) = (self.width as usize, self.height as usize, max_w as usize);
+        let h = ((sh * w + sw / 2) / sw).max(1);
+        let (columns, rows) = (spans(sw, w), spans(sh, h));
+        // One source row at the new width, 8.8 fixed point; the row where two
+        // new rows meet is used by both.
+        let mut line = vec![0u16; w * 3];
+        let mut line_of = usize::MAX;
+        let mut sums = vec![0u64; w * 3];
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for (first, shares) in &rows {
+            sums.fill(0);
+            for (i, &share) in shares.iter().enumerate() {
+                let y = first + i;
+                if line_of != y {
+                    let source = &self.rgb[y * sw * 3..(y + 1) * sw * 3];
+                    for (out, (first, shares)) in line.chunks_exact_mut(3).zip(&columns) {
+                        let mut sum = [0u64; 3];
+                        for (px, &share) in source[first * 3..].chunks_exact(3).zip(shares) {
+                            for (s, &v) in sum.iter_mut().zip(px) {
+                                *s += v as u64 * share;
+                            }
+                        }
+                        for (o, s) in out.iter_mut().zip(sum) {
+                            *o = (s * 256 / sw as u64) as u16;
                         }
                     }
+                    line_of = y;
                 }
-                let d = (y * w + x) * 3;
-                for (out, s) in rgb[d..d + 3].iter_mut().zip(sum) {
-                    *out = (s / (k * k) as u32) as u8;
+                for (sum, &v) in sums.iter_mut().zip(&line) {
+                    *sum += v as u64 * share;
                 }
             }
+            let whole = sh as u64 * 256;
+            rgb.extend(sums.iter().map(|s| ((s + whole / 2) / whole) as u8));
         }
         Canvas {
-            width: w as u32,
+            width: max_w,
             height: h as u32,
             rgb,
         }
     }
 
+    /// The luma samples the session's change gate compares (`FrameGate::grid`
+    /// on this picture): an unchanged screen is not sent again and again.
+    pub fn grid(&self) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 || self.rgb.len() < w * h * 3 {
+            return Vec::new();
+        }
+        // The gate reads BGRA: give it just the points it would look at.
+        let mut points = Vec::with_capacity(COLS * ROWS * 4);
+        for r in 0..ROWS {
+            let y = (h - 1).min((r * h + h / 2) / ROWS);
+            for c in 0..COLS {
+                let x = (w - 1).min((c * w + w / 2) / COLS);
+                let p = (y * w + x) * 3;
+                points.extend_from_slice(&[self.rgb[p + 2], self.rgb[p + 1], self.rgb[p], 0]);
+            }
+        }
+        FrameGate::grid(&points, COLS, ROWS, COLS * 4)
+    }
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
         let (w, h) = (u16::try_from(self.width), u16::try_from(self.height));
         let (Ok(w), Ok(h)) = (w, h) else {
@@ -175,6 +213,49 @@ impl Canvas {
             .encode(&self.rgb, w, h, jpeg_encoder::ColorType::Rgb)
             .map_err(|e| format!("jpeg: {e}"))?;
         Ok(out)
+    }
+}
+
+/// How `to` pixels share out `from` larger ones: for each, the first source
+/// pixel it covers and its share of that and the following ones. The shares
+/// of one pixel add up to `from`.
+fn spans(from: usize, to: usize) -> Vec<(usize, Vec<u64>)> {
+    (0..to)
+        .map(|i| {
+            // Every source pixel is `to` units long, every new one `from`.
+            let (start, end) = (i * from, (i + 1) * from);
+            let first = start / to;
+            let shares = (first..end.div_ceil(to))
+                .map(|p| (end.min((p + 1) * to) - start.max(p * to)) as u64)
+                .collect();
+            (first, shares)
+        })
+        .collect()
+}
+
+/// Canvases to frames. The screen is looked at four times a second and mostly
+/// has not changed: the same picture is not compressed again.
+#[derive(Default)]
+pub struct Encoder {
+    last: Option<(Canvas, Vec<u8>)>,
+}
+
+impl Encoder {
+    pub fn frame(&mut self, canvas: Canvas, owner: Option<TargetBinding>) -> Result<Frame, String> {
+        let canvas = canvas.fit_width(MAX_FRAME_WIDTH);
+        let jpeg = match &self.last {
+            Some((last, jpeg)) if *last == canvas => jpeg.clone(),
+            _ => canvas.jpeg(JPEG_QUALITY)?,
+        };
+        let frame = Frame {
+            jpeg: jpeg.clone(),
+            width: canvas.width,
+            height: canvas.height,
+            owner,
+            grid: Some(canvas.grid()),
+        };
+        self.last = Some((canvas, jpeg));
+        Ok(frame)
     }
 }
 
@@ -278,6 +359,67 @@ mod tests {
         assert_eq!(lit, vec![5, 6, 9, 10]);
         assert_eq!(c.paste(&white, 3, 3, 10, 10, [0, 0, 4, 4]), 0, "outside the canvas");
         assert_eq!(c.paste(&white[..5], 3, 3, 0, 0, [0, 0, 4, 4]), 0, "short source");
+    }
+
+    #[test]
+    fn a_wide_screen_keeps_the_full_frame_width() {
+        // 2560 x 1440 became 1280 x 720 when only whole factors were used.
+        let big = Canvas::black(2560, 1440).fit_width(MAX_FRAME_WIDTH);
+        assert_eq!((big.width, big.height), (1920, 1080));
+        assert_eq!(big.rgb.len(), 1920 * 1080 * 3);
+        assert_eq!(Canvas::black(1920, 1200).fit_width(MAX_FRAME_WIDTH).height, 1200, "left as it is");
+        // Three pixels on two: each takes one and a half.
+        let row = |v: &[u8]| Canvas {
+            width: v.len() as u32,
+            height: 1,
+            rgb: v.iter().flat_map(|v| [*v; 3]).collect(),
+        };
+        assert_eq!(row(&[0, 90, 240]).fit_width(2).rgb, [30, 30, 30, 190, 190, 190]);
+        assert_eq!(row(&[255; 7]).fit_width(3).rgb, [255; 9], "white stays white");
+        // Down a column too, and the colours stay apart.
+        let tall = Canvas {
+            width: 2,
+            height: 4,
+            rgb: [[10, 0, 200]; 4].iter().chain(&[[30, 0, 100]; 4]).flatten().copied().collect(),
+        };
+        let small = tall.fit_width(1);
+        assert_eq!((small.width, small.height), (1, 2));
+        assert_eq!(small.rgb, [10, 0, 200, 30, 0, 100]);
+        for (from, to) in [(2560, 1920), (3840, 1920), (1921, 1920), (7, 3)] {
+            let spans = spans(from, to);
+            assert_eq!(spans.len(), to);
+            assert!(spans.iter().all(|(_, s)| s.iter().sum::<u64>() == from as u64), "{from} on {to}");
+            let (first, shares) = spans.last().unwrap();
+            assert_eq!(first + shares.len(), from, "to the last pixel, not past it");
+        }
+    }
+
+    #[test]
+    fn frames_carry_the_samples_the_change_gate_compares() {
+        let mut canvas = Canvas::black(872, 576);
+        canvas.rgb.fill(240);
+        // The same samples as the core takes from the BGRA pixels.
+        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+            p[0] = (i % 251) as u8;
+            p[2] = (i % 13) as u8;
+        }
+        let bgra: Vec<u8> = canvas.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 0]).collect();
+        assert_eq!(canvas.grid(), FrameGate::grid(&bgra, 872, 576, 872 * 4));
+        assert!(Canvas::black(0, 0).grid().is_empty());
+
+        let mut encoder = Encoder::default();
+        let mut gate = FrameGate::default();
+        let a = encoder.frame(canvas.clone(), None).unwrap();
+        let b = encoder.frame(canvas.clone(), None).unwrap();
+        assert_eq!(a.jpeg, b.jpeg);
+        assert!(gate.feed(a.grid.as_deref().unwrap(), 872, 576).is_some());
+        assert_eq!(gate.feed(b.grid.as_deref().unwrap(), 872, 576), None, "unchanged");
+        for y in 100..140 {
+            canvas.rgb[(y * 872 + 100) * 3..(y * 872 + 160) * 3].fill(0);
+        }
+        let c = encoder.frame(canvas, None).unwrap();
+        assert_ne!(c.jpeg, a.jpeg, "a new picture is compressed anew");
+        assert!(gate.feed(c.grid.as_deref().unwrap(), 872, 576).is_some());
     }
 
     #[test]
