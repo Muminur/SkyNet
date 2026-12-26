@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::AxAction;
+use skynet_client_core::backend::{Accessibility, AxAction, Backends};
 use skynet_client_core::fakes::{self, FakeHandles};
 use skynet_client_core::media;
 use skynet_client_core::open::{AppWindow, Shortcut};
@@ -52,8 +52,18 @@ impl Brain {
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    session_on(mode, private, |_| {})
+}
+
+/// [`session`] with some of the fake backends changed.
+fn session_on(
+    mode: Mode,
+    private: bool,
+    change: impl FnOnce(&mut Backends),
+) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let (mut backends, handles) = fakes::backends(private.then_some(APP));
+    change(&mut backends);
     let mut cfg = ClientConfig::new("skynet-test/0.1");
     cfg.mode = mode;
     if private {
@@ -1194,6 +1204,19 @@ fn background_restores_its_own_app_without_taking_focus() {
 }
 
 #[test]
+fn the_log_tells_a_window_that_was_shown_again_from_one_that_stayed_minimized() {
+    for (stays, said) in [(false, "shown again"), (true, "still minimized")] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.launcher.borrow_mut().windows.push(app_window(APP.pid, "FixtureApp", "Fixture", true));
+        h.launcher.borrow_mut().stays_minimized = stays;
+        let r = command(&mut brain, &mut c, open("FixtureApp", Mode::Background));
+        assert_eq!(r[0]["ok"], json!(true));
+        let line = c.log.iter().find(|l| l.starts_with("open app: ")).expect("it is logged");
+        assert!(line.ends_with(said), "{line}");
+    }
+}
+
+#[test]
 fn drive_brings_a_running_app_forward_or_launches_it() {
     let (mut c, mut brain, h) = drive_session();
     h.launcher.borrow_mut().windows.push(app_window(77, "claude", "Claude", true));
@@ -1772,6 +1795,323 @@ fn a_raised_stop_ends_the_batch_until_cancel() {
     assert!(!stop.raised(), "handled");
     let r = command(&mut brain, &mut c, json!([click("c")]));
     assert_eq!(r[0]["ok"], json!(true), "the next request runs");
+}
+
+/// An app that hangs: after the first `answers` reads each one takes 8 s,
+/// unless the session handed over its stop and it is raised.
+struct HungApp {
+    answers: usize,
+    stop: skynet_client_core::safety::StopFlag,
+}
+
+impl Accessibility for HungApp {
+    fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        if self.answers > 0 {
+            self.answers -= 1;
+            return Ok(vec![button("OK", [10, 10, 80, 24], true)]);
+        }
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if self.stop.raised() {
+                return Err(skynet_client_core::safety::STOPPED_BY_USER.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err("uia: the app did not answer in time, so its elements could not be read".into())
+    }
+    fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+        panic!("nothing is pressed after a stop");
+    }
+    fn watch_stop(&mut self, stop: skynet_client_core::safety::StopFlag) {
+        self.stop = stop;
+    }
+}
+
+/// Raises `stop` 100 ms from now; when it did.
+fn stop_soon(stop: &skynet_client_core::safety::StopFlag) -> std::thread::JoinHandle<Instant> {
+    let stop = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        stop.raise();
+        Instant::now()
+    })
+}
+
+#[test]
+fn a_stop_while_the_app_hangs_reaches_the_brain_at_once() {
+    use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
+    let hung = |answers| {
+        let ax = HungApp { answers, stop: StopFlag::default() };
+        let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(ax));
+        let stop = StopFlag::default();
+        c.set_stop_flag(stop.clone());
+        if answers > 0 {
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect(ev::FRAME_META);
+            brain.expect(ev::AX_ELEMENTS);
+        }
+        (c, brain, stop)
+    };
+
+    // In the read for a frame: no error, the frame was sent.
+    let (mut c, mut brain, stop) = hung(0);
+    let raised = stop_soon(&stop);
+    assert_eq!(c.capture_once(), Ok(true), "a stop is no failed capture");
+    c.cancel().unwrap();
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::INPUT_NACK);
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_secs(4), "the brain heard of the stop after {took:?}");
+
+    // In the read for a request: the caller is told, so it does not send it.
+    let (mut c, _brain, stop) = hung(0);
+    let raised = stop_soon(&stop);
+    assert_eq!(c.capture_for_request(), Err(STOPPED_BY_USER.into()));
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_secs(4), "the read held on for {took:?}");
+
+    // In the read before an element line, with another line waiting.
+    let (mut c, mut brain, stop) = hung(1);
+    let line = |id: &str| {
+        json!({"cmd_id": id, "line": "press #1", "frame_seq": 1, "mode": "background",
+               "element": {"table": "t1", "n": 1}})
+    };
+    brain.say(ev::COMMANDS, json!({"cmds": [line("a"), line("b")]}));
+    let raised = stop_soon(&stop);
+    c.pump(T).unwrap();
+    c.cancel().unwrap();
+    let results = brain.expect(ev::COMMAND_RESULTS);
+    assert_eq!(results["results"][0]["error"], json!(STOPPED_BY_USER));
+    assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["b"]));
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_secs(4), "the brain heard of the stop after {took:?}");
+}
+
+/// An app whose elements cannot be read costs the request its element list,
+/// not the request: the frame goes out with an empty list marked as not
+/// whole, commands run, and the app is asked less and less often.
+#[test]
+fn a_failed_element_read_costs_only_the_list_and_backs_off() {
+    let ax = Unreadable::default();
+    ax.fails.set(Some("uia: access denied"));
+    let theirs = ax.clone();
+    let (mut c, mut brain, h) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    let (reads, fails, table) = (ax.reads, ax.fails, frame_table);
+
+    assert_eq!(c.capture_for_request(), Ok(true), "the request may go out");
+    c.send_text("save it").unwrap();
+    let list = table(&mut brain);
+    assert_eq!((&list["elements"], &list["truncated"]), (&json!([]), &json!(true)));
+    assert_eq!(brain.expect("input.text.append")["text"], "save it");
+    let failed = |c: &Client<MemTransport>| c.log.iter().filter(|l| l.contains("uia: access denied")).count();
+    assert_eq!(failed(&c), 1);
+
+    // A line by coordinates runs.
+    let click = json!([{"cmd_id": "a", "line": "click 10 20", "frame_seq": 1, "mode": "background"}]);
+    assert_eq!(command(&mut brain, &mut c, click)[0]["ok"], json!(true));
+    assert!(!h.posted.borrow().is_empty());
+
+    // Every frame still says where its list stands; the app is asked at
+    // frames 1, 2 and 3, then after 1, 2, 4, 8 and 8 frames without a read.
+    let mut asked = Vec::new();
+    for frame in 2..=31 {
+        let before = reads.get();
+        assert_eq!(c.capture_once(), Ok(true));
+        assert_eq!(table(&mut brain)["unchanged"], json!(true), "frame {frame}");
+        if reads.get() > before {
+            asked.push(frame);
+        }
+    }
+    assert_eq!(asked, [2, 3, 5, 8, 13, 22, 31]);
+
+    // A new request asks at once, and an app that answers is read every time.
+    fails.set(None);
+    let before = reads.get();
+    c.capture_for_request().unwrap();
+    let list = table(&mut brain);
+    assert_eq!(list["elements"][0]["title"], "OK");
+    assert!(list["truncated"].is_null());
+    c.capture_once().unwrap();
+    assert_eq!(reads.get(), before + 2);
+    table(&mut brain);
+    // The count begins again: the good list is kept twice, then emptied, and
+    // the shortest wait comes first.
+    fails.set(Some("uia: access denied"));
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        frame_meta(&mut brain);
+        assert!(brain.idle(), "the brain keeps the list it has");
+    }
+    for unchanged in [json!(null), json!(true)] {
+        c.capture_once().unwrap();
+        assert_eq!(table(&mut brain)["unchanged"], unchanged);
+    }
+    assert_eq!(reads.get(), before + 5, "two frames, the third failure, and one frame without a read");
+    c.capture_once().unwrap();
+    assert_eq!(reads.get(), before + 6);
+}
+
+/// The brain looks up what a click by position hits in the last list it got,
+/// to ask before a "Delete": a read that fails now and then must not empty it.
+#[test]
+fn the_brain_keeps_a_good_list_until_the_third_failed_read_in_a_row() {
+    let ax = Unreadable::default();
+    let theirs = ax.clone();
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    c.capture_for_request().unwrap();
+    assert_eq!(frame_table(&mut brain)["elements"][0]["title"], "OK");
+    // Once, and twice in a row, also when the second is a new request's; the
+    // next frame is read each time.
+    for failures in [1, 2, 1, 2] {
+        ax.fails.set(Some("uia: the app did not answer"));
+        for i in 0..failures {
+            let sent = if i == 0 { c.capture_once() } else { c.capture_for_request() };
+            assert_eq!(sent, Ok(true));
+            frame_meta(&mut brain);
+            assert!(brain.idle(), "no list replaces the good one");
+        }
+        ax.fails.set(None);
+        let before = ax.reads.get();
+        c.capture_once().unwrap();
+        assert_eq!(ax.reads.get(), before + 1, "read on the very next frame");
+        let list = frame_table(&mut brain);
+        assert_eq!((&list["table"], &list["unchanged"]), (&json!("t1"), &json!(true)));
+    }
+    // The third in a row empties it.
+    ax.fails.set(Some("uia: the app did not answer"));
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        frame_meta(&mut brain);
+        assert!(brain.idle());
+    }
+    c.capture_once().unwrap();
+    let list = frame_table(&mut brain);
+    assert_eq!((&list["elements"], &list["truncated"]), (&json!([]), &json!(true)));
+    let before = ax.reads.get();
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    assert_eq!(ax.reads.get(), before, "the back-off began");
+}
+
+/// Counts the reads of its elements; each fails with `fails` while that is set.
+#[derive(Clone, Default)]
+struct Unreadable {
+    reads: std::rc::Rc<std::cell::Cell<u32>>,
+    fails: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
+}
+
+impl Accessibility for Unreadable {
+    fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.reads.set(self.reads.get() + 1);
+        match self.fails.get() {
+            Some(why) => Err(why.into()),
+            None => Ok(vec![button("OK", [10, 10, 80, 24], true)]),
+        }
+    }
+    fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+        panic!("nothing is pressed that could not be read again");
+    }
+}
+
+fn frame_table(brain: &mut Brain) -> Value {
+    frame_meta(brain);
+    brain.expect(ev::AX_ELEMENTS)
+}
+
+/// An unchanged screen is not sent again at once, but a request that comes
+/// after a read that failed, or that was stopped, gets a list all the same.
+#[test]
+fn a_request_after_a_failed_or_stopped_read_reads_again_on_an_unchanged_screen() {
+    use skynet_client_core::frame_gate::{COLS, ROWS};
+    use skynet_client_core::safety::STOPPED_BY_USER;
+    for why in ["uia: access denied", STOPPED_BY_USER] {
+        let ax = Unreadable::default();
+        let theirs = ax.clone();
+        let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| {
+            b.ax = Box::new(theirs);
+            b.capture = Box::new(desk::Desk {
+                inner: fakes::FakeCapture { owner: Some(APP), ..Default::default() },
+                state: std::rc::Rc::new(std::cell::RefCell::new(desk::State {
+                    window: Some([100.0, 100.0, 400.0, 300.0]),
+                    grid: Some(vec![80u8; COLS * ROWS]),
+                    ..Default::default()
+                })),
+            });
+        });
+        c.cfg.heartbeat_s = 1000.0;
+        ax.fails.set(Some(why));
+        let first = c.capture_for_request();
+        frame_meta(&mut brain);
+        if why == STOPPED_BY_USER {
+            assert_eq!(first, Err(why.into()));
+        } else {
+            assert_eq!(first, Ok(true));
+            assert_eq!(brain.expect(ev::AX_ELEMENTS)["elements"], json!([]));
+            assert_eq!(c.capture_once(), Ok(false), "the same picture is not sent again");
+        }
+        ax.fails.set(None);
+        assert_eq!(c.capture_for_request(), Ok(true), "{why}");
+        assert_eq!(frame_table(&mut brain)["elements"][0]["title"], "OK", "{why}");
+        assert_eq!(ax.reads.get(), 2);
+        // All is told: nothing to send again.
+        assert_eq!(c.capture_for_request(), Ok(false));
+    }
+}
+
+/// The read before an element line fails: the brain hears `stale_target`,
+/// for which it takes a fresh frame and goes on, and the log says why.
+#[test]
+fn an_element_line_whose_app_cannot_be_read_is_stale() {
+    let ax = Unreadable::default();
+    let theirs = ax.clone();
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    ax.fails.set(Some("uia: access denied"));
+    let press = json!([{"cmd_id": "a", "line": "press #1", "frame_seq": 1, "mode": "background",
+                        "element": {"table": "t1", "n": 1}}]);
+    assert_eq!(command(&mut brain, &mut c, press)[0]["error"], json!("stale_target"));
+    assert!(c.log.iter().any(|l| l.contains("uia: access denied")), "{:?}", c.log);
+}
+
+/// The backend read only part of the app: the table says there is more, also
+/// when the part that was read is the same as before.
+#[test]
+fn a_tree_that_was_cut_is_sent_as_truncated() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Cut(Rc<Cell<bool>>);
+    impl Accessibility for Cut {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(vec![button("OK", [10, 10, 80, 24], true)])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            unreachable!()
+        }
+        fn cut(&self) -> bool {
+            self.0.get()
+        }
+    }
+    let cut = Rc::new(Cell::new(false));
+    let ax = Cut(cut.clone());
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(ax));
+    let mut table = |is_cut| {
+        cut.set(is_cut);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        brain.expect(ev::AX_ELEMENTS)
+    };
+    let whole = table(false);
+    assert!(whole["elements"].is_array() && whole["truncated"].is_null());
+    let part = table(true);
+    assert!(part["elements"].is_array(), "sent again: {part}");
+    assert_eq!(part["truncated"], json!(true));
+    assert_eq!(table(true)["unchanged"], json!(true));
+    assert!(table(false)["truncated"].is_null());
+    assert!(c.log.iter().any(|l| l == "not every element of the app was read"));
 }
 
 #[test]
