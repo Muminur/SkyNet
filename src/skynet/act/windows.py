@@ -32,7 +32,9 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
-WHEEL_DELTA = 120
+WHEEL_DELTA = 120  # one wheel notch
+SCROLL_LINES_PER_NOTCH = 3  # Windows' default
+MAX_SCROLL_NOTCHES = 100  # one command's limit on each axis
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -104,6 +106,16 @@ def normalize_absolute(x: float, y: float, left: int, top: int, width: int, heig
         return max(0, min(65535, int(scaled)))
 
     return axis(x, left, width), axis(y, top, height)
+
+
+def wheel_inputs(flags: int, lines: int) -> list[INPUT]:
+    """One wheel input per notch, as a real wheel sends them (positive: up or right).
+    The Rust client's rule (scroll_notches in clients/core/src/plan.rs)."""
+    if not lines:
+        return []
+    notches = min(max((abs(lines) + 1) // SCROLL_LINES_PER_NOTCH, 1), MAX_SCROLL_NOTCHES)
+    delta = WHEEL_DELTA if lines > 0 else -WHEEL_DELTA
+    return [_mouse_input(flags, data=delta) for _ in range(notches)]
 
 
 # Canonical key names from act/keys.py -> Windows virtual-key codes.
@@ -241,10 +253,8 @@ class WindowsBackend:
                 # OSEvent scroll deltas are CGEvent line units: vertical negative
                 # = down (Windows wheel negative = down), horizontal positive =
                 # left (Windows HWHEEL positive = right).
-                if e.dy:
-                    inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=e.dy * WHEEL_DELTA))
-                if e.dx:
-                    inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_DELTA))
+                inputs += wheel_inputs(MOUSEEVENTF_WHEEL, e.dy)
+                inputs += wheel_inputs(MOUSEEVENTF_HWHEEL, -e.dx)
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:

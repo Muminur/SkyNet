@@ -421,6 +421,16 @@ Where a test or an earlier build covers part of an item, that is said.
   apps and WPF apps. Only a classic edit control with the password style and
   a UI Automation search over the fixture are on record.
 - **Drive beyond its consent dialog.**
+- **How far a scroll goes in real apps.** On 2026-12-26 Background `scroll`
+  lines were posted to a classic multi-line edit control in a window of the
+  test's own, behind the other windows (a temporary test, not in the repo;
+  Windows set to three lines a notch). `0 360` moved it 9 lines down, `0 -240`
+  6 lines up, `0 5` 3 lines down and `0 -2760` 69 lines up. The longest scroll
+  a line can ask for moved it 300 lines, down and up, in about 0.14 s. (One
+  big wheel message instead of one per notch moved that control up only 13
+  lines, about a page, for the 69.) The foreground window and the pointer were
+  the same before and after. No other app was tried, no sideways scroll, and
+  no scroll in Drive.
 - **The final tree's gated tests (`e2e_background.rs`).** Started 12 times
   (twice on the evening of 2026-12-19, once on 2026-12-20 at about 02:00, and
   nine times on 2026-12-20 on the final code): every time 22 of 23 stopped on

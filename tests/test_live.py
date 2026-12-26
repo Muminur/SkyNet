@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import math
+import re
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -1316,3 +1317,11 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_the_prompts_scroll_example_is_in_pixels():
+    # The amount is pixels: an example of a few would scroll one notch each time.
+    from skynet.live.agent import LIVE_PROMPT
+
+    amounts = re.findall(r'scroll @"target" (-?\d+) (-?\d+)', LIVE_PROMPT)
+    assert amounts == [("0", "360")]

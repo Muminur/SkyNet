@@ -52,6 +52,8 @@ pub enum PlannedEvent {
     MouseUp {
         button: Button,
     },
+    /// Wheel lines (not pixels) with CGEvent's signs: dy < 0 scrolls down,
+    /// dx < 0 scrolls right. [`scroll_lines`] makes them.
     Scroll {
         dx: i64,
         dy: i64,
@@ -226,6 +228,34 @@ impl Held {
     }
 }
 
+/// Pixels per wheel line, in the screenshot the model sees: the brain's own
+/// planner and the macOS client use the same.
+pub const SCROLL_PX_PER_LINE: i64 = 40;
+/// Wheel lines per notch: Windows' default, taken for Linux too.
+pub const SCROLL_LINES_PER_NOTCH: u64 = 3;
+/// The most notches one command scrolls on each axis; a longer scroll is
+/// cut to it.
+pub const MAX_SCROLL_NOTCHES: i64 = 100;
+
+/// A `scroll` line's pixels (positive: down or right) as wheel lines with
+/// CGEvent's signs (negative: down or right), rounded half to even like
+/// Python's `round`. A non-zero amount is at least one line.
+pub fn scroll_lines(px: i64) -> i64 {
+    match (px as f64 / SCROLL_PX_PER_LINE as f64).round_ties_even() as i64 {
+        0 => -px.signum(),
+        n => -n,
+    }
+}
+
+/// Wheel lines ([`PlannedEvent::Scroll`]) as whole wheel notches of the same
+/// sign, to the nearest: at least one for a non-zero amount, at most
+/// [`MAX_SCROLL_NOTCHES`]. The Windows and Linux backends scroll in these.
+pub fn scroll_notches(lines: i64) -> i64 {
+    // Thirds have no ties, so adding one before dividing rounds to the nearest.
+    let n = (lines.unsigned_abs() + 1) / SCROLL_LINES_PER_NOTCH;
+    lines.signum() * n.clamp(1, MAX_SCROLL_NOTCHES as u64) as i64
+}
+
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
@@ -241,7 +271,7 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             at(*x2, *y2)?,
             MouseUp { button: Button::Left },
         ],
-        Line::Scroll { x, y, dx, dy } => vec![at(*x, *y)?, Scroll { dx: *dx, dy: *dy }],
+        Line::Scroll { x, y, dx, dy } => vec![at(*x, *y)?, Scroll { dx: scroll_lines(*dx), dy: scroll_lines(*dy) }],
         Line::Type { text } => vec![Unicode { text: text.clone() }],
         Line::Press { keys } => keys
             .iter()
@@ -345,6 +375,46 @@ mod tests {
         let typed = plan(&parse(r#"type "secret words""#).unwrap(), &MAP).unwrap();
         assert_eq!(typed[0].to_string(), "unicode 12 chars");
         assert!(plan(&parse("click 5000 5").unwrap(), &MAP).is_err());
+    }
+
+    /// Pixels in the grammar (dy > 0 down), wheel lines with CGEvent signs
+    /// in the plan (dy < 0 down): the numbers the brain's own planner gives
+    /// (`clients/brain/lines/src/events.rs`, `src/skynet/act/events.py`).
+    #[test]
+    fn a_scroll_in_pixels_is_planned_in_wheel_lines() {
+        for (px, lines) in [
+            (0, 0),
+            (1, -1),
+            (20, -1),
+            (60, -2),
+            (100, -2),
+            (360, -9),
+            (612, -15),
+            (i32::MAX as i64, -53_687_091),
+        ] {
+            for (px, lines) in [(px, lines), (-px, -lines)] {
+                assert_eq!(scroll_lines(px), lines, "{px}");
+                let down = plan(&parse(&format!("scroll 640 360 0 {px}")).unwrap(), &MAP).unwrap();
+                assert_eq!(down[1], PlannedEvent::Scroll { dx: 0, dy: lines }, "dy {px}");
+                let across = plan(&parse(&format!("scroll 640 360 {px} 0")).unwrap(), &MAP).unwrap();
+                assert_eq!(across[1], PlannedEvent::Scroll { dx: lines, dy: 0 }, "dx {px}");
+            }
+        }
+        // What a dry run reports.
+        let e = plan(&parse("scroll 640 360 0 360").unwrap(), &MAP).unwrap();
+        assert_eq!(e.iter().map(ToString::to_string).collect::<Vec<_>>(), ["mouse_move 420.2 230.2", "scroll 0 -9"]);
+    }
+
+    #[test]
+    fn wheel_lines_become_whole_notches_up_to_one_commands_limit() {
+        assert_eq!(scroll_notches(0), 0);
+        for (lines, notches) in
+            [(1, 1), (2, 1), (4, 1), (5, 2), (9, 3), (15, 5), (69, 23), (298, 99), (299, 100), (302, 100), (i64::MAX, 100)]
+        {
+            assert_eq!(scroll_notches(lines), notches, "{lines}");
+            assert_eq!(scroll_notches(-lines), -notches, "-{lines}");
+        }
+        assert_eq!(scroll_notches(i64::MIN), -MAX_SCROLL_NOTCHES);
     }
 
     #[test]

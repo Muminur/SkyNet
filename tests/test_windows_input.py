@@ -98,13 +98,30 @@ def test_scroll_directions_and_wheel_units(backend):
     from skynet.act.events import OSEvent
 
     b, sent = backend
-    b.post(OSEvent("scroll", 10, 20, dx=-2, dy=-3))  # CG: dy -3 = down, dx -2 = right
+    b.post(OSEvent("scroll", 10, 20, dx=-5, dy=-9))  # CG: dy -9 = down, dx -5 = right
     inputs = sent[-1]
     assert inputs[0].mi.dwFlags & W.MOUSEEVENTF_MOVE
-    wheels = [i for i in inputs if i.mi.dwFlags in {W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL}]
-    assert [i.mi.dwFlags for i in wheels] == [W.MOUSEEVENTF_WHEEL, W.MOUSEEVENTF_HWHEEL]
-    assert signed32(wheels[0].mi.mouseData) == -360  # 3 lines down
-    assert signed32(wheels[1].mi.mouseData) == 240  # 2 lines right
+    # One input per notch of three lines: 9 lines down are 3, 5 lines right are 2.
+    assert [(i.mi.dwFlags, signed32(i.mi.mouseData)) for i in inputs[1:]] == [
+        *[(W.MOUSEEVENTF_WHEEL, -120)] * 3,
+        *[(W.MOUSEEVENTF_HWHEEL, 120)] * 2,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("lines", "notches"),
+    [(0, 0), (1, 1), (2, 1), (4, 1), (5, 2), (9, 3), (69, 23), (300, 100), (302, 100), (53_687_091, 100)],
+)
+def test_wheel_lines_go_as_that_many_single_notches(backend, lines, notches):
+    """The same numbers as the Rust client (scroll_notches in clients/core/src/plan.rs)."""
+    from skynet.act.events import OSEvent
+
+    b, sent = backend
+    for sign in (1, -1):
+        b.post(OSEvent("scroll", dy=sign * lines))
+        assert [signed32(i.mi.mouseData) for i in sent[-1]] == [sign * 120] * notches
+        b.post(OSEvent("scroll", dx=sign * lines))
+        assert [signed32(i.mi.mouseData) for i in sent[-1]] == [-sign * 120] * notches
 
 
 def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
