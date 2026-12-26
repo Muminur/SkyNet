@@ -10,7 +10,7 @@ use std::sync::Arc;
 use common::{Reply, error, serve, serve_full, sse};
 use serde_json::{Value, json};
 use skynet_brain::decider::{
-    Decider, JevDecider, NemotronDecider, OpenAIDecisions, StructuredDecider, risk, step_done, structured_payload, target,
+    DecideError, Decider, JevDecider, NemotronDecider, OpenAIDecisions, StructuredDecider, risk, step_done, structured_payload, target,
 };
 use skynet_brain::http::CallError;
 use skynet_brain::provider::{
@@ -248,7 +248,10 @@ fn a_decider_says_that_it_was_redirected() {
             "jev" => Box::new(JevDecider::new("m", Some(KEY.into()), &m.base, false)),
             _ => Box::new(NemotronDecider::new("m", &m.base)),
         };
-        let e = d.decide(&[step_done()], "x", &[], None).unwrap_err().to_string();
+        let e = d.decide(&[step_done()], "x", &[], None).unwrap_err();
+        // An answer of no use from Nemotron makes the gate ask, whatever it is.
+        assert_eq!(matches!(e, DecideError::Malformed(_)), kind == "nemotron", "{kind}: {e}");
+        let e = e.to_string();
         assert!(e.contains("HTTP 302 from 127.0.0.1: a redirect") && !e.contains("login"), "{kind}: {e}");
     }
 }
