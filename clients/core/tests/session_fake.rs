@@ -1328,7 +1328,8 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let refused = brain.expect("computer.command.results")["results"].clone();
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
 
-    // The brain ends the task: nothing is sent back, and Shift comes up.
+    // The brain ends the next task: nothing is sent back, and Shift comes up.
+    label(&mut brain, &mut c, "Paused");
     brain.say("computer.commands", batch);
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
@@ -1450,6 +1451,7 @@ fn the_person_moving_the_mouse_takes_over_a_drive_batch() {
     );
     assert!(h.held.borrow().is_empty());
     // The agent's own moves (tagged) never take over.
+    label(&mut brain, &mut c, "Paused");
     command(&mut brain, &mut c, json!([cmd("c4", "hold control")]));
     let ours = |t| UserEvent {
         kind: UserEventKind::MouseMove,
@@ -1793,6 +1795,7 @@ fn a_raised_stop_ends_the_batch_until_cancel() {
     let results = brain.expect(ev::COMMAND_RESULTS);
     assert_eq!(results["results"][0]["error"], json!(STOPPED_BY_USER));
     assert!(!stop.raised(), "handled");
+    label(&mut brain, &mut c, "Paused");
     let r = command(&mut brain, &mut c, json!([click("c")]));
     assert_eq!(r[0]["ok"], json!(true), "the next request runs");
 }
@@ -2176,4 +2179,365 @@ fn copy_puts_the_brains_picture_on_the_clipboard() {
     let (r, clip) = copy(Mode::Background, json!({"png": "aGVsbG8="}));
     assert!(r["error"].as_str().unwrap().starts_with("bad_command: the picture"), "{r}");
     assert!(clip.pictures.borrow().is_empty());
+}
+
+// ------------------------------------------------------------ takeover and stop
+
+/// What the person does next, for the test to fill in: every poll takes all of it.
+fn person(c: &mut Client<MemTransport>) -> fakes::Shared<UserEvent> {
+    let events = fakes::Shared::<UserEvent>::default();
+    let theirs = events.clone();
+    c.set_user_monitor(Box::new(move || std::mem::take(&mut *theirs.borrow_mut())));
+    events
+}
+
+fn label(brain: &mut Brain, c: &mut Client<MemTransport>, label: &str) {
+    brain.say(ev::LABEL_UPDATED, json!({ "label": label }));
+    c.pump(T).unwrap();
+}
+
+const KEY: UserEvent = UserEvent { kind: UserEventKind::KeyDown { escape: false }, tag: 0, t: 1.0 };
+
+/// The app sends one line at a time, so nothing is queued while the model
+/// thinks: the person's input is a takeover all the same, told once, and a
+/// line already on its way is refused.
+#[test]
+fn drive_gives_way_while_the_brain_plans() {
+    use skynet_client_core::safety::STOPPED_BY_USER;
+    for busy in ["Thinking", "Working"] {
+        let (mut c, mut brain, h) = drive_session();
+        let user = person(&mut c);
+        label(&mut brain, &mut c, busy);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "nobody touched anything");
+        user.borrow_mut().push(CLICK);
+        assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "{busy}");
+        let nack = brain.expect(ev::INPUT_NACK);
+        assert_eq!(nack, json!({"scope": "user-input", "cmd_ids": [], "released": []}), "{busy}");
+        user.borrow_mut().extend([KEY, CLICK]);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "told once");
+        assert!(brain.idle(), "{busy}");
+
+        // Sent before the brain read the nack.
+        label(&mut brain, &mut c, "Working");
+        let late = command(&mut brain, &mut c, json!([cmd("late", "press a"), cmd("later", "click 10 10")]));
+        assert!(late.iter().all(|r| r["error"] == json!(STOPPED_BY_USER)), "{late:?}");
+        user.borrow_mut().push(KEY);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "still the same takeover");
+        assert!(h.posted.borrow().is_empty());
+
+        label(&mut brain, &mut c, "Paused");
+        user.borrow_mut().push(KEY);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "nothing runs");
+        label(&mut brain, &mut c, "Thinking");
+        assert_eq!(command(&mut brain, &mut c, json!([cmd("next", "press b")]))[0]["ok"], json!(true));
+        user.borrow_mut().push(KEY);
+        assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "the next task gives way too");
+    }
+}
+
+/// Input during a line, also the last one, is a takeover at once: the line's
+/// own result still says that it ran.
+#[test]
+fn drive_gives_way_between_two_lines() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_user_monitor(monitor(vec![vec![], vec![KEY]]));
+    brain.say(ev::COMMANDS, json!({"cmds": [cmd("c1", "press a")]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::INPUT_NACK), json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], json!(true));
+    let before = h.posted.borrow().len();
+    assert_eq!(command(&mut brain, &mut c, json!([cmd("c2", "press b")]))[0]["ok"], json!(false));
+    assert_eq!(h.posted.borrow().len(), before, "nothing after the takeover");
+}
+
+/// Input that is no takeover: in Background and Guide (the person works in
+/// their own windows), while SkyNet asks or listens, and what came before
+/// the request's own label (the Enter or click that sent it).
+#[test]
+fn input_that_is_no_takeover_goes_on_as_before() {
+    for mode in [Mode::Background, Mode::Guide] {
+        let (mut c, mut brain, _) = session(mode, mode == Mode::Background);
+        for busy in ["Thinking", "Working"] {
+            label(&mut brain, &mut c, busy);
+            assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Ignore, "{mode:?}");
+            assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Ignore, "{mode:?}");
+        }
+        assert!(brain.idle());
+    }
+    let (mut c, mut brain, _) = drive_session();
+    for calm in ["Listening", "Waiting for you", "Paused"] {
+        label(&mut brain, &mut c, "Working");
+        label(&mut brain, &mut c, calm);
+        assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Ignore, "{calm}");
+    }
+    let user = person(&mut c);
+    user.borrow_mut().extend([KEY, CLICK]);
+    label(&mut brain, &mut c, "Thinking");
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "the click that sent the request");
+    assert!(brain.idle());
+}
+
+/// The hand leaves the mouse after the click on Send: in the first moment of
+/// a request, while nothing is posted yet, only a click or key takes over.
+/// Once a line runs the mouse counts as always.
+#[test]
+fn the_mouse_coming_to_rest_after_the_request_is_no_takeover() {
+    let moves = |t: f64| (0..5).map(move |i| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t: t + 0.01 * f64::from(i) });
+    let (mut c, mut brain, _) = drive_session();
+    let user = person(&mut c);
+    c.send_text("open the menu").unwrap();
+    brain.expect("input.text.append");
+    label(&mut brain, &mut c, "Thinking");
+    user.borrow_mut().extend(moves(1.0));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    user.borrow_mut().push(CLICK);
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "a click counts at once");
+
+    let (mut c, mut brain, _) = drive_session();
+    let user = person(&mut c);
+    c.send_text("open the menu").unwrap();
+    label(&mut brain, &mut c, "Thinking");
+    brain.expect("input.text.append");
+    brain.say(ev::COMMANDS, json!({"cmds": [cmd("c1", "press a")]}));
+    user.borrow_mut().extend(moves(1.0));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["c1"]), "a line was about to run");
+
+    let (mut c, mut brain, _) = drive_session();
+    let user = person(&mut c);
+    c.send_text("open the menu").unwrap();
+    label(&mut brain, &mut c, "Thinking");
+    std::thread::sleep(Duration::from_millis(1100));
+    user.borrow_mut().extend(moves(1.0));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "it may be from then: a slow app held up the read");
+    user.borrow_mut().extend(moves(5.0));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "later on the mouse takes over");
+}
+
+/// After Stop (the app's `cancel`) nothing the brain had already sent runs,
+/// in any mode, and it is asked nothing. The brain's word that the task is
+/// over ends that, and so does the person's next request and a new session.
+#[test]
+fn after_a_stop_nothing_on_its_way_runs_until_it_is_over() {
+    use skynet_client_core::safety::STOPPED_BY_USER;
+    type Over = fn(&mut Client<MemTransport>, &mut Brain);
+    let over: [(&str, Over); 8] = [
+        ("Paused", |c, b| label(b, c, "Paused")),
+        ("Listening", |c, b| label(b, c, "Listening")),
+        ("a request", |c, _| c.send_text("go on").unwrap()),
+        ("a replay", |c, _| c.send_replay("again").unwrap()),
+        ("a spoken request", |c, _| c.audio_end().unwrap()),
+        ("Live", |c, _| c.live_start(None, false).unwrap()),
+        ("a new session", |c, b| {
+            b.say(ev::SESSION_CREATED, json!({"session": "s_2", "brain": "skynet/0.2"}));
+            c.pump(T).unwrap();
+        }),
+        ("a request after Paused", |c, b| {
+            label(b, c, "Paused");
+            c.send_text("go on").unwrap();
+        }),
+    ];
+    for (what, over) in over {
+        let (mut c, mut brain, h) = drive_session();
+        c.cfg.confirm = ConfirmPolicy::Approve;
+        label(&mut brain, &mut c, "Working");
+        c.cancel().unwrap();
+        brain.expect(ev::INPUT_NACK);
+        for busy in ["Working", "Thinking"] {
+            label(&mut brain, &mut c, busy);
+            let r = command(&mut brain, &mut c, json!([cmd("late", "press a")]));
+            assert_eq!(r[0]["error"], json!(STOPPED_BY_USER), "{what}");
+        }
+        brain.say("confirm.request", json!({"confirm_id": "k", "summary": "press enter", "countdown_s": 60}));
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("confirm.reply")["approved"], json!(false), "{what}: never yes after a stop");
+        assert!(h.posted.borrow().is_empty(), "{what}");
+
+        over(&mut c, &mut brain);
+        assert!(c.capture_once().unwrap());
+        while !brain.idle() {}
+        let mut next = cmd("next", "press b");
+        next["frame_seq"] = json!(2);
+        let r = command(&mut brain, &mut c, json!([next]));
+        assert_eq!(r[0]["ok"], json!(true), "{what}: {r:?}");
+        assert!(!h.posted.borrow().is_empty(), "{what}");
+    }
+}
+
+/// A new request right after Stop, before the brain has answered it: a line
+/// of the old task, planned on a picture from before the stop, still never
+/// runs, and the new task's own lines do.
+#[test]
+fn a_line_from_before_the_stop_does_not_run_in_the_next_request() {
+    let (mut c, mut brain, h) = drive_session();
+    label(&mut brain, &mut c, "Working");
+    c.cancel().unwrap();
+    assert!(c.capture_for_request().unwrap());
+    c.send_text("do this instead").unwrap();
+    while !brain.idle() {}
+    let old = command(&mut brain, &mut c, json!([cmd("old", "press a")]));
+    assert_eq!(old[0]["ok"], json!(false), "{old:?}");
+    assert!(h.posted.borrow().is_empty());
+    let mut new = cmd("new", "press b");
+    new["frame_seq"] = json!(2);
+    assert_eq!(command(&mut brain, &mut c, json!([new]))[0]["ok"], json!(true));
+}
+
+/// Live's step ends (Listening) and the next one is on its way when the
+/// person takes over: the Listening does not let that line run.
+#[test]
+fn a_listening_from_before_the_takeover_lets_nothing_run() {
+    let (mut c, mut brain, h) = drive_session();
+    label(&mut brain, &mut c, "Working");
+    c.on_user_event(CLICK).unwrap();
+    brain.expect(ev::INPUT_NACK);
+    label(&mut brain, &mut c, "Listening");
+    label(&mut brain, &mut c, "Working");
+    assert_eq!(command(&mut brain, &mut c, json!([cmd("next", "press a")]))[0]["ok"], json!(false));
+    assert!(h.posted.borrow().is_empty());
+}
+
+/// Esc twice ends the session also while a takeover waits for the brain.
+#[test]
+fn esc_twice_still_stops_everything_after_a_takeover() {
+    let (mut c, mut brain, _) = drive_session();
+    label(&mut brain, &mut c, "Working");
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Interrupt);
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], json!("user-input"));
+    assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], json!("escape"));
+    // Nothing brings an ended session back.
+    label(&mut brain, &mut c, "Paused");
+    c.send_text("again").unwrap();
+    brain.expect("input.text.append");
+    assert_eq!(command(&mut brain, &mut c, json!([cmd("c", "press a")]))[0]["ok"], json!(false));
+}
+
+// ------------------------------------------------------------ busy screens
+
+/// The model thinks for many frames on a screen that never stands still:
+/// its lines still run, those by position on the frame it saw.
+#[test]
+fn lines_run_on_a_frame_from_many_frames_ago() {
+    let (mut c, mut brain, h) = drive_session();
+    for _ in 0..60 {
+        assert!(c.capture_once().unwrap());
+    }
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("k", "press a"), cmd("t", "type \"hi\""), cmd("h", "hold shift"), cmd("p", "click 10 20")]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert!(posted.contains(&"mouse_move 10.5 20.5".to_string()), "{posted:?}");
+    // Keys need no frame at all; a position does.
+    let mut key = cmd("k2", "press b");
+    key["frame_seq"] = json!(9999);
+    let mut click = cmd("p2", "click 10 20");
+    click["frame_seq"] = json!(9999);
+    let r = command(&mut brain, &mut c, json!([key, click]));
+    assert_eq!((&r[0]["ok"], &r[1]["error"]), (&json!(true), &json!("no_frame_mapping")));
+}
+
+/// The app's window moved while the model thought: a position on a picture
+/// from long ago is not where it was, so the line is refused as stale.
+#[test]
+fn a_position_on_an_old_frame_of_a_moved_window_is_stale() {
+    use skynet_client_core::displays::DisplayRule;
+    let state = desk::State { window: Some([100.0, 100.0, 400.0, 300.0]), ..Default::default() };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Fixed, true, state);
+    c.capture_once().unwrap();
+    state.borrow_mut().window = Some([300.0, 200.0, 400.0, 300.0]);
+    for _ in 0..30 {
+        c.capture_once().unwrap();
+    }
+    while !brain.idle() {}
+    let click = |seq| json!([{"cmd_id": "p", "line": "click 10 20", "frame_seq": seq}]);
+    assert_eq!(command(&mut brain, &mut c, click(1))[0]["error"], json!("stale_target"));
+    assert_eq!(command(&mut brain, &mut c, click(3))[0]["ok"], json!(true), "the window where it is now");
+}
+
+/// A clock in the app gives every frame a new table: a number from the table
+/// the model saw still means its element, which is read again before it acts.
+#[test]
+fn element_numbers_outlive_a_ticking_value() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let tree = |tick: u32, save: [i64; 4]| {
+        let mut clock = button("Clock", [10, 60, 80, 24], true);
+        clock.value = Some(tick.to_string());
+        vec![button("Save", save, true), clock]
+    };
+    for tick in 0..60 {
+        *h.tree.borrow_mut() = tree(tick, [10, 10, 80, 24]);
+        c.capture_once().unwrap();
+    }
+    while !brain.idle() {}
+    let press = json!([{"cmd_id": "a", "line": "press #1", "frame_seq": 1, "mode": "background",
+                        "element": {"table": "t1", "n": 1}}]);
+    let r = command(&mut brain, &mut c, press.clone());
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(*h.acted.borrow(), [("Save".to_string(), AxAction::Press)]);
+    // It moved: the number says nothing any more.
+    *h.tree.borrow_mut() = tree(60, [10, 200, 80, 24]);
+    assert_eq!(command(&mut brain, &mut c, press)[0]["error"], json!("stale_target"));
+    assert_eq!(h.acted.borrow().len(), 1);
+}
+
+/// Each row of a list has a "Delete": after a while the number of one may
+/// stand for another row that moved to its place, so it is refused.
+#[test]
+fn an_old_number_of_one_of_several_equal_names_is_stale() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    for tick in 0..20 {
+        let mut clock = button("Clock", [10, 200, 80, 24], true);
+        clock.value = Some(tick.to_string());
+        *h.tree.borrow_mut() = vec![button("Delete", [10, 10, 80, 24], true), button("Delete", [10, 40, 80, 24], true), clock];
+        c.capture_once().unwrap();
+    }
+    while !brain.idle() {}
+    let press = |table: &str| {
+        json!([{"cmd_id": "a", "line": "press #2", "frame_seq": 1, "mode": "background",
+                "element": {"table": table, "n": 2}}])
+    };
+    assert_eq!(command(&mut brain, &mut c, press("t1"))[0]["error"], json!("stale_target"));
+    assert!(h.acted.borrow().is_empty());
+    assert_eq!(command(&mut brain, &mut c, press("t19"))[0]["ok"], json!(true), "just seen");
+}
+
+/// Hours with the app minimized, or with a brain that talks a lot, do not
+/// grow the session: the reason for no picture is noted when it changes.
+#[test]
+fn the_sessions_history_stays_bounded() {
+    use skynet_client_core::displays::DisplayRule;
+    let state = desk::State { window: None, ..Default::default() };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Fixed, true, state);
+    let told = |c: &Client<MemTransport>| c.log.iter().filter(|l| l.starts_with("no frame")).count();
+    for _ in 0..1000 {
+        assert!(!c.capture_once().unwrap());
+    }
+    assert_eq!(told(&c), 1, "one reason, one line");
+    assert!(!c.capture_for_request().unwrap());
+    assert_eq!(told(&c), 2, "a request says it again");
+    state.borrow_mut().window = Some([100.0, 100.0, 400.0, 300.0]);
+    assert!(c.capture_once().unwrap());
+    state.borrow_mut().window = None;
+    assert!(!c.capture_once().unwrap());
+    assert_eq!(told(&c), 3, "gone again after a picture");
+
+    while !brain.idle() {}
+    for i in 0..3000 {
+        brain.say("say", json!({"text": format!("s{i}")}));
+        brain.say("error", json!({"code": "x", "message": format!("e{i}")}));
+        brain.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+        brain.say(ev::COMMANDS, json!({"cmds": [{"cmd_id": format!("c{i}"), "line": "say \"x\"", "frame_seq": 1}]}));
+        for _ in 0..4 {
+            c.pump(T).unwrap();
+        }
+    }
+    let sizes = [c.log.len(), c.said.len(), c.labels.len(), c.results.len()];
+    assert!(sizes.iter().all(|n| (500..=1000).contains(n)), "{sizes:?}");
+    assert_eq!(c.said.last().map(String::as_str), Some("s2999"), "the newest stay");
+    assert_eq!(c.results.last().unwrap().cmd_id, "c2999");
 }

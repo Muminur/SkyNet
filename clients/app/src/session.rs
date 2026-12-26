@@ -557,9 +557,9 @@ pub fn run<T: Transport>(
                 None => notify(Event::Error(no_session(&missing, target.is_some() || prepared.is_some()))),
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
-                    let from = c.log.len();
+                    let from = c.log_mark();
                     let frame = c.capture_for_request();
-                    crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", &c.log[from..]));
+                    crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", c.log_since(from)));
                     // The app is gone: a request would run blind.
                     gone = c.target_gone();
                     let sent = if gone { Ok(()) } else { frame.and_then(|_| c.send_text(&text)) };
@@ -598,9 +598,9 @@ pub fn run<T: Transport>(
                 Some(c) => {
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
-                    let from = c.log.len();
+                    let from = c.log_mark();
                     let frame = c.capture_for_request();
-                    crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", &c.log[from..]));
+                    crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", c.log_since(from)));
                     gone = c.target_gone();
                     let sent = if gone { Ok(()) } else { frame.and_then(|_| c.audio_end()) };
                     match sent {
@@ -802,7 +802,7 @@ pub fn run<T: Transport>(
                     // those lines' results are known (not reported yet). A
                     // line that types is shown only once it ran (`masked`):
                     // a password field refuses it before anything is typed.
-                    let fresh = c.results.get(reported..).unwrap_or_default();
+                    let fresh = c.results_since(reported);
                     let result = |id: &str| fresh.iter().rev().find(|r| r.cmd_id == id);
                     let dry = target.as_ref().is_some_and(|t| t.mode == Mode::DryRun);
                     let shown = batch.cmds.iter().map(|w| {
@@ -926,9 +926,9 @@ pub fn run<T: Transport>(
             continue;
         }
         if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
-            let from = c.log.len();
+            let from = c.log_mark();
             let looked = c.capture_once();
-            for line in c.log[from..].iter().filter(|l| l.starts_with(ELEMENTS_NOT_READ)) {
+            for line in c.log_since(from).iter().filter(|l| l.starts_with(ELEMENTS_NOT_READ)) {
                 crate::applog::line(line);
             }
             match looked {
@@ -1248,7 +1248,7 @@ fn report_steps<T: Transport>(
     secrets.follow(c.session.as_deref());
     let dry = mode == Mode::DryRun.as_str();
     let (mut learned, mut unsure) = (false, false);
-    for r in c.results.iter().skip(*reported) {
+    for r in c.results_since(*reported) {
         // History keeps the line and its error as they may be shown.
         let (raw, secure_ok) = lines.remove(&r.cmd_id).unwrap_or_default();
         for text in secrets.learn(&raw, secure_ok, Some(r), c.confirm_reason(&r.cmd_id)) {
@@ -1273,7 +1273,7 @@ fn report_steps<T: Transport>(
         let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error, ms: None };
         notify(Event::Step { session: session.clone(), step });
     }
-    *reported = c.results.len();
+    *reported = c.results_mark();
     if learned {
         retitle(tasks, |t: &str| secrets.scrub_known(t), |_| true, &session, mode, notify);
     }
@@ -2055,7 +2055,9 @@ mod tests {
         assert_eq!((nack["data"]["scope"].clone(), nack["data"]["released"].clone()), (json!("user-input"), json!(["control"])));
         assert!(input.held.lock().unwrap().is_empty());
 
-        // Quitting with a key down lets go of it too.
+        // The brain has read it. Quitting with a key down lets go of it too.
+        let paused = json!({"label": "Paused"});
+        brain.send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 0.0, 9, &paused)).unwrap();
         assert_eq!(drive_cmd(&mut brain, 3, "c2", "hold shift")["ok"], json!(true));
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();

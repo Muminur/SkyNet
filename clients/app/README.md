@@ -487,8 +487,13 @@ changes: the settings never load as Drive, the session tells the brain
 `drive_consent: false` and the core refuses every drive command. Before
 every command the session reads your input first, and on a takeover, Esc
 twice, a failed post or Quit it lets go of every key and button the agent
-holds. The headless `skynet-windows` client still refuses Drive: it has no
-consent dialog.
+holds. It reads it after the last command too, and your input is a takeover
+as long as the brain says Thinking or Working, not only while a command runs;
+in the first second after your request or answer, pointer motion alone is
+not, so the hand can leave the mouse. After a takeover or Stop the session
+refuses commands and confirmations the brain had already sent, until the
+brain says Paused or Listening or you ask for something new. The headless
+`skynet-windows` client still refuses Drive: it has no consent dialog.
 
 First runs on a Windows 10 desktop: the disclosure, brain start-up, mode
 switch and the confirm pill work; the full click-through is still being

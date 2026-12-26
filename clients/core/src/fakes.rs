@@ -25,6 +25,9 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// A screen that never stands still: every picture differs (in bytes
+    /// after the JPEG's end, which no reader looks at).
+    pub busy: bool,
 }
 
 impl FakeCapture {
@@ -40,6 +43,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            busy: false,
         }
     }
 }
@@ -70,8 +74,12 @@ impl Capture for FakeCapture {
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
+        let mut jpeg = FIXTURE_JPEG.to_vec();
+        if self.busy {
+            jpeg.extend(self.grabs.borrow().to_le_bytes());
+        }
         Ok(Frame {
-            jpeg: FIXTURE_JPEG.to_vec(),
+            jpeg,
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
