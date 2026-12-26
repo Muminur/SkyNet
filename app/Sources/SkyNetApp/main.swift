@@ -88,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.show()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
+            .combineLatest(state.$sharingStopped, state.$captureDown)
             .sink { [weak self] _ in
                 // Published emits before the properties are set.
                 DispatchQueue.main.async { self?.refreshIndicator() }

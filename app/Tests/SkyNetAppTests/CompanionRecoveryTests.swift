@@ -110,6 +110,7 @@ struct CompanionRecoveryTests {
         s.events.disconnected("The network connection was lost.")
         #expect(connects == 1)
         #expect(state.sharingStopped && !state.sessionConfig(for: url).captureEnabled)
+        #expect(state.sessionConfig(for: url).sharingStopped)
 
         let back = session(state)
         defer { back.close() }
@@ -118,6 +119,89 @@ struct CompanionRecoveryTests {
         #expect(state.sharingStopped && !back.capturing)
         state.shareAgain()  // the user's own click
         #expect(!state.sharingStopped && back.capturing && state.sessionConfig(for: url).captureEnabled)
+    }
+
+    final class Sent { var types: [String] = [] }
+
+    /// A connected app whose user has just stopped the sharing. No microphone
+    /// opens and nothing is recorded; `Sent` holds the types of what went out.
+    func stoppedApp() throws -> (AppState, ClientSession, Sent) {
+        let (state, _, _) = app()
+        state.startMicrophone = {}
+        let s = session(state), sent = Sent()
+        s.launchCapture = { _ in }
+        s.connection.sentTap = { sent.types.append($0.type) }
+        state.status = .connected
+        s.startCapture()
+        #expect(!state.screenNotShared)
+        s.captureEnded(try #require(s.capturer), .sharingStopped, permitted: true)
+        return (state, s, sent)
+    }
+
+    /// Live with a new company opens the sharing page. Accepting it shares
+    /// again in the session that is still open.
+    @Test func acceptingTheSharingPageForLiveCapturesAgain() throws {
+        let (state, s, sent) = try stoppedApp()
+        defer { s.close() }
+        #expect(state.menuBarTitle == Disclosure.sharingOffTitle && state.sendingText == Disclosure.sharingOff)
+        state.consent = Disclosure.Consent(accepted: [])
+        state.setLive(true)
+        #expect(state.needsDisclosure && !state.live && state.sharingStopped && !s.capturing)
+        state.acceptDisclosure()
+        #expect(!state.sharingStopped && s.capturing && state.session === s)
+        #expect(state.live && sent.types.contains(EventType.liveStart))
+        #expect(!state.screenNotShared && state.menuBarTitle != Disclosure.sharingOffTitle)
+        state.endLive(notify: false)
+    }
+
+    /// Onboarding run again, left after the sharing page: no Live, no new session.
+    @Test func acceptingTheSharingPageAloneCapturesAgain() throws {
+        let (state, s, _) = try stoppedApp()
+        defer { s.close() }
+        state.acceptDisclosure()
+        #expect(!state.sharingStopped && s.capturing && !state.screenNotShared && state.session === s)
+    }
+
+    @Test func aRequestWhileTheSharingIsOffIsAnsweredNotSent() throws {
+        let (state, s, sent) = try stoppedApp()
+        defer { s.close() }
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        func said() -> Bool {
+            defer { state.overlay.model.set(state: .idle) }
+            return state.overlay.model.labelText == ClientSession.sharingStoppedMessage
+        }
+        state.draft = "press save"
+        state.ask(state.draft)
+        #expect(said() && state.draft == "press save" && state.pendingText.isEmpty)
+        state.startListening()
+        #expect(said() && !state.listening)
+        state.setLive(true)
+        #expect(said() && !state.live)
+        state.listening = true  // it was stopped while the user talked
+        state.stopListening()
+        #expect(said() && !state.listening)
+        for type in [EventType.inputTextAppend, EventType.inputAudioEnd, EventType.liveStart] {
+            #expect(!sent.types.contains(type), "\(type)")
+        }
+        #expect(sent.types.contains(EventType.inputNack))  // the brain drops what it heard
+        state.shareAgain()
+        state.ask(state.draft)
+        #expect(sent.types.contains(EventType.inputTextAppend) && state.draft.isEmpty)
+    }
+
+    /// Not a stop, but the popover and the menu bar must not say it is sent.
+    @Test func aCaptureThatFailedIsNotShownAsSharing() throws {
+        let (state, _, _) = app()
+        let s = session(state)
+        defer { s.close() }
+        s.launchCapture = { _ in }
+        state.status = .connected
+        s.startCapture()
+        #expect(!state.screenNotShared)
+        s.captureStartFailed(try #require(s.capturer), error: NSError(domain: "x", code: 1), permitted: false)
+        #expect(state.screenNotShared && !state.sharingStopped && state.menuBarTitle == Disclosure.sharingOffTitle)
+        state.shareAgain()
+        #expect(!state.screenNotShared && s.capturing)
     }
 
     /// The stop was still on its way when a reconnect replaced the session.

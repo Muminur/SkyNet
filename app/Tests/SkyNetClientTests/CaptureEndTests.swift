@@ -38,9 +38,9 @@ import Testing
         CapturedFrame(jpeg: Data(), seq: 1, ts: 0, width: 1000, height: 500, display: Self.display)
     }
 
-    func run(_ s: ClientSession, _ seen: Seen, _ line: String, frame: UInt32?) async -> ExecOutcome? {
+    func run(_ s: ClientSession, _ seen: Seen, _ line: String, frame: UInt32?, mode: InputMode = .dryRun) async -> ExecOutcome? {
         let before = seen.done.count
-        s.queue.append(WireCommand(cmdID: "c\(before)", line: line, frameSeq: frame, mode: InputMode.dryRun.rawValue))
+        s.queue.append(WireCommand(cmdID: "c\(before)", line: line, frameSeq: frame, mode: mode.rawValue))
         s.pump()
         let end = Date().addingTimeInterval(30)
         while seen.done.count == before && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
@@ -89,17 +89,58 @@ import Testing
         NSError(domain: SCStreamError.errorDomain, code: code.rawValue)
     }
 
-    @Test func aStopOrANoWhileTheSharingStartsIsFinalToo() throws {
-        for code in [SCStreamError.Code.userStopped, .userDeclined] {
+    @Test func aStopWhileTheSharingStartsIsFinalToo() throws {
+        let (s, seen) = session()
+        defer { s.close() }
+        let c = try #require(s.capturer)
+        s.captureStartFailed(c, error: Self.systemError(.userStopped), permitted: true)
+        #expect(!s.capturing && s.captureEnd == .sharingStopped && !s.retriesOnItsOwn)
+        #expect(seen.userStops == 1 && seen.errors.count == 1)
+        s.displaysChanged([Self.display])
+        #expect(s.capturer === c && !s.capturing)
+    }
+
+    /// `userDeclined` says that the permission is missing. The user may grant
+    /// it while SkyNet runs, so nothing stays off because of it.
+    @Test func aMissingPermissionIsNoStopOfTheSharing() throws {
+        for permitted in [false, true] {
             let (s, seen) = session()
             defer { s.close() }
+            var states: [Bool] = []
+            s.events.capturing = { states.append($0) }
             let c = try #require(s.capturer)
-            s.captureStartFailed(c, error: Self.systemError(code), permitted: true)
-            #expect(!s.capturing && s.captureEnd == .sharingStopped && !s.retriesOnItsOwn)
-            #expect(seen.userStops == 1 && seen.errors.count == 1)
+            s.captureStartFailed(c, error: Self.systemError(.userDeclined), permitted: permitted)
+            #expect(!s.capturing && s.captureEnd == nil && s.retriesOnItsOwn && seen.userStops == 0)
+            #expect(seen.errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
             s.displaysChanged([Self.display])
-            #expect(s.capturer === c && !s.capturing)
+            #expect(s.capturing && s.capturer !== c && states == [false, true])
         }
+    }
+
+    /// With no picture the brain would act on an old one, also with keys.
+    @Test func noLineActsWhileTheSharingIsStopped() async throws {
+        var config = SessionConfig()
+        config.mode = .background
+        config.inputTap = false
+        config.sharingStopped = true  // stopped in the session before this one
+        let s = ClientSession(config: config), seen = Seen()
+        defer { s.close() }
+        s.launchCapture = { _ in }
+        s.events.commandDone = { seen.done.append($1) }
+        for line in ["type \"x\"", "press return", "hold shift", "open \"Safari\"", "press #1", "click 5 5", "move 5 5"] {
+            let out = await run(s, seen, line, frame: nil, mode: .background)
+            #expect(out?.ok == false && out?.error == "no_frame_mapping: screen sharing is off", "\(line)")
+        }
+        #expect(s.executor.postedCount == 0)
+        #expect(await run(s, seen, "wait 1", frame: nil, mode: .background)?.ok == true)
+        #expect(!ClientSession.acts(.release(key: "all")) && !ClientSession.acts(.releaseMouse))
+        s.shareAgain()
+        #expect(s.capturing && s.captureEnd == nil)
+
+        let (dry, dryDone) = session()  // a dry run acts on nothing
+        defer { dry.close() }
+        dry.captureEnded(try #require(dry.capturer), .sharingStopped, permitted: true)
+        #expect(await run(dry, dryDone, "press return", frame: nil)?.ok == true)
     }
 
     /// A display change can be handled before the stop that came first.
@@ -216,7 +257,7 @@ import Testing
 
     @Test func theUsersOwnStopIsNoFailure() {
         let user = Self.systemError(.userStopped)
-        #expect(CaptureEnd(user) == .sharingStopped && CaptureEnd(Self.systemError(.userDeclined)) == .sharingStopped)
+        #expect(CaptureEnd(user) == .sharingStopped && CaptureEnd(Self.systemError(.userDeclined)) != .sharingStopped)
         let other = Self.systemError(.noCaptureSource)
         #expect(CaptureEnd(other) == .failed(domain: SCStreamError.errorDomain, code: other.code))
         #expect(CaptureEnd(NSError(domain: "Else", code: user.code)) == .failed(domain: "Else", code: user.code))

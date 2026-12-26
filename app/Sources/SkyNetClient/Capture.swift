@@ -66,15 +66,14 @@ public enum CaptureEnd: Equatable, Sendable {
     case targetExited
     /// Private mode: the app's windows are all on another display now.
     case targetOnAnotherDisplay
-    /// The user (or macOS) ended the sharing, or did not allow it. Only the
-    /// user starts it again.
+    /// The user, or macOS, ended the sharing. Only the user starts it again.
     case sharingStopped
     /// Anything else: permission taken away, display lost. For the log.
     case failed(domain: String, code: Int)
 
     init(_ error: Error) {
         if let e = error as? SCStreamError {
-            if e.code == .userStopped || e.code == .userDeclined {
+            if e.code == .userStopped {
                 self = .sharingStopped
                 return
             }
@@ -86,6 +85,10 @@ public enum CaptureEnd: Equatable, Sendable {
         let e = error as NSError
         self = .failed(domain: e.domain, code: e.code)
     }
+
+    /// No Screen Recording permission. Not a stop: the user may still grant
+    /// it, and the next try then works.
+    static func isMissingPermission(_ error: Error) -> Bool { (error as? SCStreamError)?.code == .userDeclined }
 }
 
 /// Continuous ScreenCaptureKit capture of one display, change-gated by

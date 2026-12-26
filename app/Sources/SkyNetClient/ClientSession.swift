@@ -26,6 +26,9 @@ public struct SessionConfig {
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
+    /// The user stopped the sharing in an earlier session: this one starts
+    /// with it off, until `shareAgain`.
+    public var sharingStopped = false
     /// Without an overlay (skynet-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
@@ -93,6 +96,8 @@ public struct SessionEvents {
     /// The user, or macOS, ended the screen sharing. It counts beyond this
     /// session, so it is told even when the session is already closed.
     public var sharingStopped: () -> Void = {}
+    /// The screen capture runs now, or no longer does.
+    public var capturing: (Bool) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
     public var safety: (SafetyEvent, Bool) -> Void = { _, _ in }  // (event, finished)
     public var frame: (CapturedFrame) -> Void = { _ in }
@@ -197,6 +202,7 @@ public final class ClientSession {
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
+        if config.sharingStopped { captureEnd = .sharingStopped }
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
             let bound = self.capturer?.bound
@@ -441,14 +447,14 @@ public final class ClientSession {
         }
     }
 
-    private static let sharingStoppedMessage = "Sharing stopped. Share again in the menu"
+    public static let sharingStoppedMessage = "Sharing stopped. Share again in the menu"
 
     /// The capturer whose sharing the user ended: told once.
     private weak var userEnded: ScreenCapturer?
 
-    /// The user stopped or declined the sharing, while it ran or while it
-    /// started. That may arrive after a restart replaced that capturer, or
-    /// after the session was closed: it counts for whatever captures now.
+    /// The user stopped the sharing, while it ran or while it started. That
+    /// may arrive after a restart replaced that capturer, or after the session
+    /// was closed: it counts for whatever captures now.
     private func userEndedSharing(_ source: ScreenCapturer, permitted: Bool) {
         guard source !== userEnded else { return }
         userEnded = source
@@ -468,6 +474,7 @@ public final class ClientSession {
     /// The user asked to share again.
     public func shareAgain() {
         guard !closed, !capturing else { return }
+        lastCaptureFailure = nil  // asked for: say why, even when it is the same reason again
         capturer?.stop()
         startCapture()
     }
@@ -530,7 +537,7 @@ public final class ClientSession {
         capturing = false
         let cause = error as NSError
         let message: String
-        if !permitted {
+        if !permitted || CaptureEnd.isMissingPermission(error) {
             message = "Check Screen Recording permission"
         } else if cause.domain == "SkyNet", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
@@ -547,7 +554,9 @@ public final class ClientSession {
 
     /// False when target-app capture refused (app not on screen yet) or the
     /// bound process exited.
-    var capturing = false
+    var capturing = false {
+        didSet { if capturing != oldValue, !closed { events.capturing(capturing) } }
+    }
     var appObservers: [NSObjectProtocol] = []
 
     /// Private mode: when the target app launches (or relaunches) after the
@@ -1200,6 +1209,12 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        // Nobody sees the screen: the brain would act on an old picture. Keys,
+        // typing and `open` need no frame, so they are refused here.
+        if captureEnd == .sharingStopped, backend.mode == .background || backend.mode == .drive, Self.acts(command) {
+            finish(cmd, ExecOutcome(ok: false, error: "no_frame_mapping: screen sharing is off", via: "none"))
+            return
+        }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -1263,6 +1278,15 @@ public final class ClientSession {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
             }
+        }
+    }
+
+    /// The line does something to the Mac. Letting go of a key or button is
+    /// always allowed.
+    static func acts(_ c: Command) -> Bool {
+        switch c {
+        case .release, .releaseMouse: return false
+        default: return !c.isGuideSafe
         }
     }
 

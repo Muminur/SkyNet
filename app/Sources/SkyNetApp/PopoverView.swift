@@ -30,8 +30,8 @@ struct PopoverView: View {
             if let note = state.brainNote, state.status != .connected {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }
-            if state.status == .connected {
-                Group { if state.sharingStopped { sharingOff } else { sending } }
+            if state.status == .connected || state.sharingStopped {
+                Group { if state.screenNotShared { sharingOff } else { sending } }
                     .padding(.horizontal, 14).padding(.bottom, 10)
             }
             if let offer = state.modelOffer {
@@ -137,10 +137,10 @@ struct PopoverView: View {
         .onAppear { if state.chatgptSignIn == .unchecked { state.checkChatGPTPlan() } }
     }
 
-    /// The user stopped the screen sharing: only this starts it again.
+    /// The screen is not captured. When the user stopped it, only this starts it again.
     var sharingOff: some View {
         HStack(spacing: 6) {
-            Text("Screen sharing is off. SkyNet does not see your screen.").font(T.callout).foregroundStyle(P.ink2)
+            Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button("Share again") { state.shareAgain() }.buttonStyle(LinkButton())
