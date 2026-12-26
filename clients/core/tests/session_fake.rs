@@ -2378,6 +2378,29 @@ fn after_a_stop_nothing_on_its_way_runs_until_it_is_over() {
     }
 }
 
+/// The app of Private mode exits and the client still listens to the brain
+/// for a while (the runner's `AFTER_CLOSE`), but sends no picture any more. A
+/// stop in that time holds whatever the brain says next.
+#[test]
+fn a_stop_after_the_app_closed_is_not_undone_by_what_the_brain_says() {
+    use skynet_client_core::safety::STOPPED_BY_USER;
+    for said in ["Working", "Thinking", "Listening"] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        assert!(c.capture_once().unwrap());
+        while !brain.idle() {}
+        label(&mut brain, &mut c, "Working");
+        h.alive.borrow_mut().clear();
+        assert!(!matches!(c.capture_once(), Ok(true)), "no picture of an app that is gone");
+        assert!(c.target_gone());
+        c.cancel().unwrap();
+        brain.expect(ev::INPUT_NACK);
+        label(&mut brain, &mut c, said);
+        // Not "the app is gone": the stop is what refuses it.
+        let r = command(&mut brain, &mut c, json!([cmd("late", "press a")]));
+        assert_eq!(r[0]["error"], json!(STOPPED_BY_USER), "{said}");
+        assert!(h.posted.borrow().is_empty(), "{said}");
+    }
+}
 /// A new request right after Stop, before the brain has answered it: a line
 /// of the old task, planned on a picture from before the stop, still never
 /// runs, and the new task's own lines do.
