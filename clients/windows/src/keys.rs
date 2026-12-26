@@ -6,7 +6,7 @@
 //! (<https://github.com/aievolutionpl/Voice-control-agent/blob/main/LICENSE>):
 //! the virtual-key table, extended keys,
 //! the 65536-unit absolute pointer mapping, Unicode typing as UTF-16 units and
-//! the wheel range check.
+//! the limit of the wheel's range (a longer scroll is cut to it).
 //!
 //! SendInput posts system input: it moves the user's pointer and goes to the
 //! foreground window. SkyNet uses it only in drive mode. Background mode
@@ -29,7 +29,11 @@ pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
-pub const WHEEL_DELTA: i64 = 120;
+pub const WHEEL_DELTA: i32 = 120;
+/// Windows scrolls three lines for one wheel notch, unless the user changed it.
+pub const LINES_PER_NOTCH: u64 = 3;
+/// The most whole notches a signed 16-bit wheel delta carries (32,760).
+pub const MAX_NOTCHES: u64 = 273;
 
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
@@ -743,6 +747,18 @@ pub fn layout_vk(_c: char, scan: i16) -> Result<u16, String> {
     Ok(vk as u16)
 }
 
+/// Wheel lines to a wheel delta of the same sign, for Drive and Background:
+/// the nearest number of whole notches (not every app handles a part of
+/// one), at least one, and a longer scroll cut to [`MAX_NOTCHES`].
+pub fn wheel_delta(lines: i64) -> i32 {
+    if lines == 0 {
+        return 0;
+    }
+    // Lines / 3 to the nearest; thirds have no ties.
+    let notches = ((lines.unsigned_abs() + 1) / LINES_PER_NOTCH).clamp(1, MAX_NOTCHES) as i32;
+    lines.signum() as i32 * notches * WHEEL_DELTA
+}
+
 /// Planned events to SendInput records. Keys that need the target's layout
 /// are refused here; the real backend resolves them first.
 pub fn records(events: &[PlannedEvent], screen: VirtualScreen) -> Result<Vec<Record>, String> {
@@ -778,21 +794,13 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
-                    return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                // Positive wheel deltas scroll up or right.
+                for (flags, data) in [(MOUSEEVENTF_WHEEL, wheel_delta(*dy)), (MOUSEEVENTF_HWHEEL, -wheel_delta(*dx))] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data,
                             flags,
                         });
                     }
@@ -929,7 +937,7 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -6 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
@@ -947,20 +955,80 @@ mod tests {
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
-        for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
-            assert!(
-                records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
-                "{dx} {dy}"
+        assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+    }
+
+    /// Three lines a notch, whole notches, at least one, at most what a
+    /// signed 16-bit delta carries: a longer scroll is cut to that, and no
+    /// amount overflows.
+    #[test]
+    fn wheel_lines_become_whole_notches_within_the_wheel_range() {
+        let wheel = |dx, dy| -> Vec<(u32, i32)> {
+            records(&[PlannedEvent::Scroll { dx, dy }], SCREEN)
+                .unwrap()
+                .into_iter()
+                .map(|r| match r {
+                    Record::Mouse { dx: 0, dy: 0, data, flags } => (flags, data),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(wheel(0, 0), []);
+        for (lines, data) in [
+            (1, 120),
+            (2, 120),
+            (4, 120),
+            (5, 240),
+            (9, 360),
+            (819, 32_760),
+            (820, 32_760),
+            (i64::MAX, 32_760),
+        ] {
+            assert_eq!(wheel(0, lines), [(MOUSEEVENTF_WHEEL, data)], "{lines} up");
+            assert_eq!(wheel(0, -lines), [(MOUSEEVENTF_WHEEL, -data)], "{lines} down");
+            assert_eq!(wheel(lines, 0), [(MOUSEEVENTF_HWHEEL, -data)], "{lines} left");
+            assert_eq!(wheel(-lines, 0), [(MOUSEEVENTF_HWHEEL, data)], "{lines} right");
+        }
+        assert_eq!(wheel(i64::MIN, i64::MIN), [(MOUSEEVENTF_WHEEL, -32_760), (MOUSEEVENTF_HWHEEL, 32_760)]);
+    }
+
+    /// A line as the brain sends it ("scroll down" is `0 360`), all the way
+    /// to the Drive records and the Background messages.
+    #[test]
+    fn a_scroll_line_goes_the_way_and_the_distance_it_names() {
+        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, messages};
+        use skynet_client_core::plan::{Mapping, plan};
+        let map = Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
+        for (amount, vertical, data) in [
+            ("0 360", true, -360),
+            ("0 -240", true, 240),
+            ("0 200", true, -240),
+            ("0 5", true, -120),
+            ("200 0", false, 240),
+            ("-200 0", false, -240),
+            // The ends of the parser's range.
+            ("0 2147483647", true, -32_760),
+            ("0 -2147483648", true, 32_760),
+            ("2147483647 0", false, 32_760),
+            ("-2147483648 0", false, -32_760),
+        ] {
+            let line = skynet_client_core::lines::parse(&format!("scroll 960 540 {amount}")).unwrap();
+            let events = plan(&line, &map).unwrap();
+            let (flags, msg) =
+                if vertical { (MOUSEEVENTF_WHEEL, WM_MOUSEWHEEL) } else { (MOUSEEVENTF_HWHEEL, WM_MOUSEHWHEEL) };
+            assert_eq!(
+                records(&events, SCREEN).map(|r| r[1..].to_vec()),
+                Ok(vec![Record::Mouse { dx: 0, dy: 0, data, flags }]),
+                "{amount}"
+            );
+            assert_eq!(
+                messages(&events).map(|m| m[1..].to_vec()),
+                Ok(vec![Msg::Wheel { msg, x: 960.5, y: 540.5, delta: data as i16 }]),
+                "{amount}"
             );
         }
-        assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+        let still = plan(&skynet_client_core::lines::parse("scroll 960 540 0 0").unwrap(), &map).unwrap();
+        assert_eq!((records(&still, SCREEN).unwrap().len(), messages(&still).unwrap().len()), (1, 1), "only the move");
     }
 
     #[test]
