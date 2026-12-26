@@ -33,9 +33,12 @@ def test_listed_reason_elsewhere():
 def test_marked():
     pass
 
-@pytest.mark.xfail(reason="known")
-def test_known_bug():
-    assert False
+@pytest.mark.xfail(reason="known", run=False)
+def test_marked_as_failing():
+    pass
+
+def test_says_it_fails():
+    pytest.xfail("some day")
 """
 
 
@@ -64,17 +67,22 @@ def test_a_skip_that_is_not_listed_fails_where_tests_are_required(tmp_path):
     listed = {"no such thing here": ["test_sample.py::test_listed"]}
     result = run(tmp_path, "1", listed)
     assert result.returncode == 1, result.stdout
-    assert "1 failed, 1 passed, 2 skipped, 1 xfailed, 1 error" in result.stdout, result.stdout
+    assert "2 failed, 1 passed, 2 skipped, 2 errors" in result.stdout, result.stdout
     # A listed reason does not cover another test, nor a listed test another reason.
     assert "ERROR test_sample.py::test_marked" in result.stdout, result.stdout
     assert "FAILED test_sample.py::test_listed_reason_elsewhere" in result.stdout, result.stdout
+    for name in ("test_marked_as_failing", "test_says_it_fails"):
+        assert re.search(rf"(FAILED|ERROR) test_sample.py::{name}", result.stdout), result.stdout
+    # The message says what to do.
+    assert f"to SKIPS[{sys.platform!r}] in tests/ci_skips.py" in " ".join(result.stdout.split()), result.stdout
+    assert "name it in WINDOWS_KNOWN_FAILURES in tests/ci_skips.py" in result.stdout, result.stdout
     result = run(
         tmp_path, "1", {"another reason": ["test_sample.py::test_listed"]}, "-k", "test_listed and not elsewhere"
     )
     assert result.returncode == 1 and "2 failed" in result.stdout, result.stdout
     # Anywhere else a skip is a skip.
     result = run(tmp_path, "0", {})
-    assert result.returncode == 0 and "1 passed, 4 skipped, 1 xfailed" in result.stdout, result.stdout
+    assert result.returncode == 0 and "1 passed, 4 skipped, 2 xfailed" in result.stdout, result.stdout
 
 
 def test_an_entry_that_is_not_needed_any_more_fails(tmp_path):
@@ -107,6 +115,19 @@ def test_the_list_names_only_tests_that_exist(platform):
         tree = ast.parse((ROOT / "tests" / file).read_text(encoding="utf-8"))
         names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         assert not name or name in names, entry
+
+
+def test_a_test_that_no_job_runs_is_written_down():
+    """Skipped on Windows and Linux, a test runs only if the macOS job names its file."""
+    lists = {system: {t for tests in entries.values() for t in tests} for system, entries in ci_skips.SKIPS.items()}
+    nowhere = {
+        test
+        for test in lists["win32"] & lists["linux"]
+        if test in lists["darwin"] or f"tests/{test.partition('::')[0]}" not in job("macos")
+    }
+    assert nowhere == {test for tests in ci_skips.NOT_IN_THIS_REPO.values() for test in tests}
+    guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert [test for test in nowhere if test.rpartition("::")[2] not in guide] == []
 
 
 @pytest.fixture(scope="module")

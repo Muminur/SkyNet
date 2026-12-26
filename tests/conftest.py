@@ -1,12 +1,6 @@
 """Shared test setup.
 
-Windows: the brain's tests below do not pass on Windows yet. Each one is
-expected to fail there, by name, with the reason, so the Windows job stays
-required and blocks every other test (never the whole job). One that passes
-after all fails the run: delete its line. Tracked in issue #63 (Windows and
-Linux: help wanted) on the public repo.
-
-Which tests may skip in CI: ci_skips.py.
+Which tests may skip in CI, and which are known to fail on Windows: ci_skips.py.
 """
 
 from __future__ import annotations
@@ -15,6 +9,7 @@ import sys
 
 import pytest
 from ci_skips import (  # noqa: F401 (hooks: no test skips in CI unless it is listed)
+    WINDOWS_KNOWN_FAILURES,
     pytest_make_collect_report,
     pytest_runtest_makereport,
     pytest_sessionfinish,
@@ -23,25 +18,15 @@ from ci_skips import (  # noqa: F401 (hooks: no test skips in CI unless it is li
 
 ISSUE = "issue #63"
 
-POSIX_MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
-
-WINDOWS_KNOWN_FAILURES: dict[str, str] = {
-    # tests/test_data_dir.py
-    "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": POSIX_MODES,
-    "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": POSIX_MODES,
-    "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": POSIX_MODES,
-    # tests/test_safety_tasks_capture.py
-    "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
-}
-
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if sys.platform != "win32":
         return
     for item in items:
-        reason = WINDOWS_KNOWN_FAILURES.get(item.nodeid.split("[", 1)[0].replace("\\", "/"))
-        if reason:
-            item.add_marker(pytest.mark.xfail(reason=f"Windows: {reason} ({ISSUE})", strict=True))
+        known = WINDOWS_KNOWN_FAILURES.get(item.nodeid.split("[", 1)[0].replace("\\", "/"))
+        if known:
+            reason, error = known
+            item.add_marker(pytest.mark.xfail(reason=f"Windows: {reason} ({ISSUE})", raises=error, strict=True))
 
 
 # Tests may not depend on the OS that runs them through the brain's key names.

@@ -2,7 +2,9 @@
 
 The CI jobs set SKYNET_REQUIRE_TESTS=1. There a test that skips fails, unless
 SKIPS lists it for this OS with the reason it gives, and an entry that is not
-needed any more (its test ran) fails the run too. Elsewhere a skip is a skip.
+needed any more (its test ran) fails the run too. An expected failure (xfail)
+counts as a skip, and only WINDOWS_KNOWN_FAILURES may have one. Elsewhere a
+skip is a skip.
 tests/conftest.py takes the hooks below.
 """
 
@@ -15,7 +17,7 @@ import pytest
 
 # Why a test may skip, as the start of the text it skips with -> the tests, as
 # "file.py::test" or "file.py" when every test in the file skips.
-NOT_IN_THIS_REPO = {
+NOT_IN_THIS_REPO = {  # no CI job runs these: CONTRIBUTING.md names them
     "no cask in this tree (the public export has none)": ["test_ci_gate.py::test_the_real_cask_can_be_filled"],
     # docs/install.sh is the finished script, not its template.
     "rendered copy": ["test_install_script.py::test_unrendered_template_refuses_to_guess_a_repo"],
@@ -105,6 +107,20 @@ SKIPS: dict[str, dict[str, list[str]]] = {
     "darwin": {**NOT_IN_THIS_REPO, **NO_SHELLCHECK},
 }
 
+MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
+
+# Tests that do not pass on Windows yet, each with why and the error it fails
+# with there. They are expected to fail, by name, so the Windows job stays
+# required and blocks every other test (never the whole job). One that passes
+# after all, or fails with another error, fails the run. Tracked in issue #63
+# (Windows and Linux: help wanted) on the public repo.
+WINDOWS_KNOWN_FAILURES: dict[str, tuple[str, type[BaseException]]] = {
+    "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": (MODES, pytest.fail.Exception),
+    "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": (MODES, AssertionError),
+    "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": (MODES, AssertionError),
+    "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": (MODES, AssertionError),
+}
+
 used: set[str] = set()
 
 
@@ -126,7 +142,17 @@ def keys(nodeid: str) -> list[str]:
 
 def refuse_unlisted_skip(report) -> None:
     """Turns a skip that is not listed into a failure."""
-    if not required() or not report.skipped or hasattr(report, "wasxfail"):
+    if not required() or not report.skipped:
+        return
+    if hasattr(report, "wasxfail"):  # pytest counts an expected failure as skipped
+        test = report.nodeid.split("[", 1)[0]
+        if sys.platform != "win32" or test not in WINDOWS_KNOWN_FAILURES:
+            report.outcome = "failed"
+            report.longrepr = (
+                f"SKYNET_REQUIRE_TESTS=1: this may not be expected to fail ({report.wasxfail}). Fix it. If it cannot "
+                "pass on Windows yet, name it in WINDOWS_KNOWN_FAILURES in tests/ci_skips.py; other systems have no list."
+            )
+            del report.wasxfail
         return
     # A skip's longrepr is (file, line, "Skipped: <reason>").
     reason = str(report.longrepr[2]).removeprefix("Skipped: ")
@@ -136,7 +162,11 @@ def refuse_unlisted_skip(report) -> None:
             used.add(key)
             return
     report.outcome = "failed"
-    report.longrepr = f"SKYNET_REQUIRE_TESTS=1: this may not skip here (tests/ci_skips.py): {reason}"
+    report.longrepr = (
+        f"SKYNET_REQUIRE_TESTS=1: this may not skip here: {reason}\n"
+        f"Make it run. If it cannot run on this system, add {keys(report.nodeid)[0]!r} under that reason to "
+        f"SKIPS[{sys.platform!r}] in tests/ci_skips.py, and see that another CI job runs it."
+    )
 
 
 @pytest.hookimpl(wrapper=True)

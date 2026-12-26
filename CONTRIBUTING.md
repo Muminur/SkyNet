@@ -61,9 +61,10 @@ offline, use `sh scripts/ci/test_tools.sh`.
 A Python test, or a Rust test on Windows, cannot pass CI by not running. With
 `SKYNET_REQUIRE_TESTS=1` (every CI step that runs Python tests) a skip fails
 unless `tests/ci_skips.py` lists that test for that OS, and an entry that is
-not needed any more fails too. On Windows, `SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of
-skipping, and `scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same
-way.
+not needed any more fails too. An `xfail` counts as a skip, and only the tests
+in `WINDOWS_KNOWN_FAILURES` there may have one. On Windows,
+`SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of skipping, and
+`scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same way.
 
 No CI job covers these; run them by hand when you change what they test:
 
@@ -72,12 +73,17 @@ No CI job covers these; run them by hand when you change what they test:
   `SKYNET_E2E_TRANSIENT=1` (the Accessibility permission);
 - the Rust tests that need a microphone, a speaker, a speech model, Notepad or
   this PC's own Codex or programs: the last group in
-  `scripts/ci/rust_skips.py` (`cargo test ... -- --ignored`).
+  `scripts/ci/rust_skips.py` (`cargo test ... -- --ignored`);
+- the Python tests of files this repository does not have:
+  `test_the_real_cask_can_be_filled`,
+  `test_unrendered_template_refuses_to_guess_a_repo`,
+  `test_translated_quick_starts_match_the_product` and the two in
+  `test_migrate_monorepo.py`.
 
 Workflow policy (checked by `make ci-workflows`): no `pull_request_target`,
 every action pinned by full commit SHA, a read-only token by default, a
 timeout on every job, no `continue-on-error`. A test that cannot pass on
-Windows yet is marked as a known failure by name in `tests/conftest.py` with
+Windows yet is marked as a known failure by name in `tests/ci_skips.py` with
 its reason and issue, never the whole job.
 
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
