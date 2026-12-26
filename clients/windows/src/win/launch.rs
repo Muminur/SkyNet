@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use skynet_client_core::backend::Launcher;
 use skynet_client_core::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -26,8 +26,9 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic,
+    IsWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_NULL,
 };
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
@@ -37,6 +38,10 @@ use crate::{apps, launch, winlist};
 /// How long a launch may take before `open_timeout` (as on macOS).
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
+/// How long the app in front has to answer before its input is joined
+/// ([`answers`]).
+const ANSWER_WAIT_MS: u32 = 300;
+
 #[derive(Default)]
 pub struct WinLauncher;
 
@@ -45,6 +50,13 @@ fn title(h: HWND) -> String {
     // SAFETY: buf is a valid out buffer; a stale handle yields 0 characters.
     let n = unsafe { GetWindowTextW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Whether the window's app handles messages now. While this thread's input
+/// is joined to an app's that hangs, activating a window waits for that app.
+fn answers(h: HWND) -> bool {
+    // SAFETY: WM_NULL does nothing and carries no pointer; bounded by the timeout.
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, None) }.0 != 0
 }
 
 fn pwstr_take(p: PWSTR) -> String {
@@ -274,16 +286,20 @@ impl Launcher for WinLauncher {
                 return Ok(false);
             }
             if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+                // Asked, not waited for without end: the app may hang.
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+                super::wait_shown(h);
             }
             // Windows gives the foreground only to the process that has it:
-            // join the foreground thread's input for the switch, then leave.
+            // join the foreground thread's input for the switch, then leave
+            // (not that of an app that hangs: this thread would hang with it).
             let front = GetForegroundWindow();
             let me = GetCurrentThreadId();
             let theirs = GetWindowThreadProcessId(front, None);
             let _ = AllowSetForegroundWindow(window.pid);
-            let attached = theirs != 0 && theirs != me && AttachThreadInput(me, theirs, true).as_bool();
-            let _ = BringWindowToTop(h);
+            let attached = theirs != 0 && theirs != me && answers(front) && AttachThreadInput(me, theirs, true).as_bool();
+            // BringWindowToTop, without waiting for the window's app.
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
             let _ = SetForegroundWindow(h);
             if attached {
                 let _ = AttachThreadInput(me, theirs, false);

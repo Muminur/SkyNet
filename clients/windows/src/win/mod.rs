@@ -15,16 +15,32 @@ pub mod monitor;
 pub mod overlay;
 pub mod probe;
 
+use std::time::{Duration, Instant};
+
 use skynet_client_core::backend::Backends;
 use skynet_client_core::privacy::TargetBinding;
+use skynet_client_core::safety::StopFlag;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BOTTOM, IsIconic, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+    HWND_BOTTOM, IsHungAppWindow, IsIconic, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
 };
 
 use crate::winlist;
+
+/// How long a minimized window may take to show itself again before the
+/// session goes on without it.
+const RESTORE_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether the person stopped SkyNet since this was made: the Stop button
+/// (`stop`), or Esc twice (counted on the hook thread). For waits inside a
+/// line or a read, which must end at once then.
+fn stop_watch(stop: StopFlag) -> impl Fn() -> bool {
+    let escapes = monitor::escape_count();
+    move || stop.raised() || monitor::escape_count() != escapes
+}
 
 /// On each thread that runs a session: per-monitor DPI awareness (every
 /// coordinate is a physical pixel) and a COM apartment (the multithreaded
@@ -64,7 +80,7 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 
 /// Background: when none of the target's windows is on screen, shows its
 /// minimized window again so it can be captured and clicked, never
-/// activated: ShowWindow(SW_SHOWNOACTIVATE), as `open` does in Background,
+/// activated: ShowWindowAsync(SW_SHOWNOACTIVATE), as `open` does in Background,
 /// then SetWindowPos(HWND_BOTTOM, SWP_NOACTIVATE) so it sits behind the
 /// user's windows instead of on top of them (just above the desktop). A
 /// window maximized before it was minimized comes back maximized
@@ -76,18 +92,19 @@ pub fn restore_target(target: TargetBinding) -> bool {
         return false;
     };
     let h = probe::hwnd(h);
-    show_behind(h);
-    // SAFETY: a plain query.
-    !unsafe { IsIconic(h) }.as_bool()
+    show_behind(h)
 }
 
 /// Shows a minimized window again behind every other one, never activated
-/// ([`restore_target`], `open` in Background).
-fn show_behind(h: HWND) {
-    // SAFETY: ShowWindow and SetWindowPos only show the window the caller
-    // checked and change its place in the z-order.
+/// ([`restore_target`], `open` in Background). Only asked of the window, in
+/// this order, never waited for as ShowWindow and a plain SetWindowPos do: an
+/// app that hangs would hold the session for as long as it does. True when
+/// the window is shown ([`wait_shown`]).
+fn show_behind(h: HWND) -> bool {
+    // SAFETY: both only show the window the caller checked and change its
+    // place in the z-order.
     unsafe {
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             h,
             Some(HWND_BOTTOM),
@@ -95,9 +112,25 @@ fn show_behind(h: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
+    wait_shown(h)
+}
+
+/// Waits at most [`RESTORE_WAIT`] for a window asked to show itself again;
+/// not at all when Windows knows already that its app hangs. True when it is
+/// not minimized any more.
+fn wait_shown(h: HWND) -> bool {
+    let end = Instant::now() + RESTORE_WAIT;
+    // SAFETY: plain queries on a window handle.
+    while unsafe { IsIconic(h) }.as_bool() {
+        if Instant::now() >= end || unsafe { IsHungAppWindow(h) }.as_bool() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the
@@ -114,4 +147,37 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         probe: Box::new(probe::WinProbe),
         launcher: Some(Box::new(launch::WinLauncher)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ax::tests::TestWindow;
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+
+    #[test]
+    fn a_minimized_window_is_shown_again_and_one_that_hangs_holds_nothing_up() {
+        let window = TestWindow::open();
+        let h = probe::hwnd(window.top);
+        // SAFETY: the test's own window, which answers.
+        let minimize = || unsafe {
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(h).as_bool());
+        };
+        minimize();
+        assert!(show_behind(h), "shown when this returns");
+
+        minimize();
+        window.hang(4000);
+        let begun = Instant::now();
+        assert!(!show_behind(h));
+        assert!(begun.elapsed() < Duration::from_millis(1500), "held for {:?}", begun.elapsed());
+        // It does as asked once it answers again.
+        let end = Instant::now() + Duration::from_secs(20);
+        // SAFETY: a plain query.
+        while unsafe { IsIconic(h) }.as_bool() {
+            assert!(Instant::now() < end, "it was never shown again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

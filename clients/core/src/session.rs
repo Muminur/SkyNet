@@ -120,6 +120,8 @@ pub struct Client<T: Transport> {
     last_sent: Option<f64>,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// Whether that table was sent as `truncated`.
+    last_truncated: bool,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -183,6 +185,7 @@ impl<T: Transport> Client<T> {
             last_sent: None,
             tables: VecDeque::new(),
             last_table: None,
+            last_truncated: false,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -349,13 +352,15 @@ impl<T: Transport> Client<T> {
     /// The picture a request goes with, before its words: Background's app is
     /// shown again first when it was minimized since the session began
     /// (`show_target`), and has a moment to draw itself; then the monitor is
-    /// picked (`choose_display`) and one frame sent (`capture_once`).
+    /// picked (`choose_display`) and one frame sent. The error
+    /// `safety::STOPPED_BY_USER`: the person stopped it meanwhile, so the
+    /// request must not be sent.
     pub fn capture_for_request(&mut self) -> Result<bool, String> {
         if self.show_target() {
             std::thread::sleep(SHOWN_SETTLE);
         }
         self.choose_display();
-        self.capture_once()
+        self.capture()
     }
 
     /// Background: with no window of the app on screen, show its minimized
@@ -388,7 +393,16 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it and something
     /// changed since the last frame sent (or the heartbeat is due), then the
     /// target's element table (Private mode). Returns whether a frame was sent.
+    /// A stop that ends the read of the elements is no failure: the frame went
+    /// out, and the stop itself is handled next (`cancel`, `poll_user`).
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        match self.capture() {
+            Err(why) if why == safety::STOPPED_BY_USER => Ok(true),
+            sent => sent,
+        }
+    }
+
+    fn capture(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -482,7 +496,10 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let cut = self.b.ax.cut();
+        let truncated = truncated || cut;
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
+            && self.last_truncated == truncated
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -502,6 +519,9 @@ impl<T: Transport> Client<T> {
         if unread > 0 {
             self.log.push(format!("text not read of {unread} field(s)"));
         }
+        if cut {
+            self.log.push("not every element of the app was read".into());
+        }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));
@@ -509,6 +529,7 @@ impl<T: Transport> Client<T> {
             self.tables.pop_front();
         }
         self.last_table = Some((elements.clone(), size));
+        self.last_truncated = truncated;
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -891,6 +912,7 @@ impl<T: Transport> Client<T> {
     /// early and no other runs, before `cancel` (which clears it) is called.
     pub fn set_stop_flag(&mut self, stop: StopFlag) {
         self.b.input.watch_stop(stop.clone());
+        self.b.ax.watch_stop(stop.clone());
         self.stop = stop;
     }
 

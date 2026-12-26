@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::AxAction;
+use skynet_client_core::backend::{Accessibility, AxAction, Backends};
 use skynet_client_core::fakes::{self, FakeHandles};
 use skynet_client_core::media;
 use skynet_client_core::open::{AppWindow, Shortcut};
@@ -52,8 +52,18 @@ impl Brain {
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    session_on(mode, private, |_| {})
+}
+
+/// [`session`] with some of the fake backends changed.
+fn session_on(
+    mode: Mode,
+    private: bool,
+    change: impl FnOnce(&mut Backends),
+) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let (mut backends, handles) = fakes::backends(private.then_some(APP));
+    change(&mut backends);
     let mut cfg = ClientConfig::new("skynet-test/0.1");
     cfg.mode = mode;
     if private {
@@ -1772,6 +1782,136 @@ fn a_raised_stop_ends_the_batch_until_cancel() {
     assert!(!stop.raised(), "handled");
     let r = command(&mut brain, &mut c, json!([click("c")]));
     assert_eq!(r[0]["ok"], json!(true), "the next request runs");
+}
+
+/// An app that hangs: after the first `answers` reads each one takes 8 s,
+/// unless the session handed over its stop and it is raised.
+struct HungApp {
+    answers: usize,
+    stop: skynet_client_core::safety::StopFlag,
+}
+
+impl Accessibility for HungApp {
+    fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        if self.answers > 0 {
+            self.answers -= 1;
+            return Ok(vec![button("OK", [10, 10, 80, 24], true)]);
+        }
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if self.stop.raised() {
+                return Err(skynet_client_core::safety::STOPPED_BY_USER.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err("uia: the app did not answer in time, so its elements could not be read".into())
+    }
+    fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+        panic!("nothing is pressed after a stop");
+    }
+    fn watch_stop(&mut self, stop: skynet_client_core::safety::StopFlag) {
+        self.stop = stop;
+    }
+}
+
+/// Raises `stop` 100 ms from now; when it did.
+fn stop_soon(stop: &skynet_client_core::safety::StopFlag) -> std::thread::JoinHandle<Instant> {
+    let stop = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        stop.raise();
+        Instant::now()
+    })
+}
+
+#[test]
+fn a_stop_while_the_app_hangs_reaches_the_brain_at_once() {
+    use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
+    let hung = |answers| {
+        let ax = HungApp { answers, stop: StopFlag::default() };
+        let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(ax));
+        let stop = StopFlag::default();
+        c.set_stop_flag(stop.clone());
+        if answers > 0 {
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect(ev::FRAME_META);
+            brain.expect(ev::AX_ELEMENTS);
+        }
+        (c, brain, stop)
+    };
+
+    // In the read for a frame: no error, the frame was sent.
+    let (mut c, mut brain, stop) = hung(0);
+    let raised = stop_soon(&stop);
+    assert_eq!(c.capture_once(), Ok(true), "a stop is no failed capture");
+    c.cancel().unwrap();
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::INPUT_NACK);
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_millis(300), "the brain heard of the stop after {took:?}");
+
+    // In the read for a request: the caller is told, so it does not send it.
+    let (mut c, _brain, stop) = hung(0);
+    let raised = stop_soon(&stop);
+    assert_eq!(c.capture_for_request(), Err(STOPPED_BY_USER.into()));
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_millis(300), "the read held on for {took:?}");
+
+    // In the read before an element line, with another line waiting.
+    let (mut c, mut brain, stop) = hung(1);
+    let line = |id: &str| {
+        json!({"cmd_id": id, "line": "press #1", "frame_seq": 1, "mode": "background",
+               "element": {"table": "t1", "n": 1}})
+    };
+    brain.say(ev::COMMANDS, json!({"cmds": [line("a"), line("b")]}));
+    let raised = stop_soon(&stop);
+    c.pump(T).unwrap();
+    c.cancel().unwrap();
+    let results = brain.expect(ev::COMMAND_RESULTS);
+    assert_eq!(results["results"][0]["error"], json!(STOPPED_BY_USER));
+    assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["b"]));
+    let took = raised.join().unwrap().elapsed();
+    assert!(took < Duration::from_millis(300), "the brain heard of the stop after {took:?}");
+}
+
+/// The backend read only part of the app: the table says there is more, also
+/// when the part that was read is the same as before.
+#[test]
+fn a_tree_that_was_cut_is_sent_as_truncated() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Cut(Rc<Cell<bool>>);
+    impl Accessibility for Cut {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(vec![button("OK", [10, 10, 80, 24], true)])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            unreachable!()
+        }
+        fn cut(&self) -> bool {
+            self.0.get()
+        }
+    }
+    let cut = Rc::new(Cell::new(false));
+    let ax = Cut(cut.clone());
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(ax));
+    let mut table = |is_cut| {
+        cut.set(is_cut);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        brain.expect(ev::AX_ELEMENTS)
+    };
+    let whole = table(false);
+    assert!(whole["elements"].is_array() && whole["truncated"].is_null());
+    let part = table(true);
+    assert!(part["elements"].is_array(), "sent again: {part}");
+    assert_eq!(part["truncated"], json!(true));
+    assert_eq!(table(true)["unchanged"], json!(true));
+    assert!(table(false)["truncated"].is_null());
+    assert!(c.log.iter().any(|l| l == "not every element of the app was read"));
 }
 
 #[test]

@@ -90,9 +90,10 @@ capability), so the brain asks the user first, with confirmations off too.
   check began stops the line.
 - Unknown counts as a password field: the line is refused, and the brain asks
   the user, unless the user said yes. Each UI Automation search runs on a
-  thread of its own with a 5 s deadline, and at most 3 run at once (more are
-  refused at once), because UI Automation's own timeouts did not bound a
-  window whose app did not answer: one search took 140 s.
+  thread of its own with a 5 s deadline, and at most 3 run at once in one app
+  (more in that app are refused at once; other apps are asked as ever),
+  because UI Automation's own timeouts did not bound a window whose app did
+  not answer: one search took 140 s. Stop and Esc twice end the wait at once.
 - Cost: while the focus is unknown, each line that types costs one search of
   the window's UI Automation tree, measured on the fixture only: about 20 ms
   with no other controls in the window, 0.6 s with 500 more and 1.9 s with
@@ -138,8 +139,18 @@ until then Drive lines are refused.
 
 **An app that does not answer.** Reading an app's elements may take 8 s and an
 element action 5 s, each on a thread of its own, so a hung app never holds the
-session or Stop. An action that ran out of time says whether nothing was done
-or it may have taken effect.
+session longer than that. Stop and Esc twice do not wait for it: they end the
+wait at once (`bounded.rs`). An action that ran out of time, or was stopped,
+says whether nothing was done or it may have taken effect. At most 3 such calls
+run in one app, those given up on included; other apps are not held up. A
+minimized window is asked to show itself again and waited for half a second at
+most.
+
+**Elements that were not read.** One read takes at most 3,000 elements, 40
+levels deep. When there are more, or a window of the app cannot be read, the
+list the model gets says "more not listed" (`truncated`). When no window can be
+read the read fails with the reason; it is never taken for an app without
+elements.
 
 Esc twice stops the session in every mode, and in Background it also releases a mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
@@ -216,7 +227,7 @@ the user confirmed the line, a confirmed line refused at a plain field, a Tab
 inside typed text that reaches it, a field that turned into a password field
 after the tree was read, an unknown focus (typed only where the window holds
 no password field), a window whose UI Automation never answers (refused after
-about 5 s), and what the unknown-focus check costs. With `SKYNET_BRAIN_EXE`
+about 5 s, and stopped at once by Stop), and what the unknown-focus check costs. With `SKYNET_BRAIN_EXE`
 set it also runs the real brain, including its question before typing into
 the password field. Run it with:
 

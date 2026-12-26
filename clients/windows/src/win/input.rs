@@ -24,7 +24,6 @@
 //! the focus (`Input::focus_kind`).
 
 use std::cell::RefCell;
-use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::Input;
@@ -61,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{front, monitor, probe};
 use crate::background::{self, Msg};
-use crate::bounded::bounded;
+use crate::bounded::{Slots, bounded};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::secure;
 use crate::uia::control;
@@ -473,12 +472,11 @@ fn drive_focus(h: HWND) -> secure::Focus {
 /// (about a millisecond per classic control, measured there).
 const SEARCH_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Searches that may run at once, counting those past their deadline, which
-/// cannot be stopped: with that many unanswered, no more are started (their
-/// lines are refused at once, as for any search that fails).
-const MAX_SEARCHES: usize = 3;
-
-static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+/// Searches that may run at once in one app, counting those past their
+/// deadline, which cannot be stopped: with that many unanswered, no more are
+/// started in it (their lines are refused at once, as for any search that
+/// fails). Another app's go on.
+static SEARCHES: Slots = Slots::new(3);
 
 /// What window `h`, which keys would go to, is (or holds the focus on): a
 /// password field, not one, or unknown. A classic edit control says itself
@@ -486,10 +484,11 @@ static SEARCHES: AtomicUsize = AtomicUsize::new(0);
 /// own, within `deadline` (at most [`SEARCH_DEADLINE`]), and what is not
 /// answered in time, or cannot be asked (no free search slot, a null
 /// window), is Unknown ([`secure::receiver_kind`], [`secure::focus_kind`]).
+/// Unknown at once too when `stopped`: a caller that posts then says so.
 /// `background`: the Background rules (any password field in `h` or its
 /// top-level window, then the element of `h` that has the focus), else
 /// Drive's (the system's focus).
-fn receiver_kind(h: HWND, background: bool, deadline: Duration) -> FocusKind {
+fn receiver_kind(h: HWND, background: bool, deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
     if h.0.is_null() {
         return FocusKind::Unknown;
     }
@@ -500,7 +499,7 @@ fn receiver_kind(h: HWND, background: bool, deadline: Duration) -> FocusKind {
         return if password { FocusKind::Password } else { FocusKind::Plain };
     }
     let raw = h.0 as isize;
-    let kind = bounded(&SEARCHES, MAX_SEARCHES, deadline.min(SEARCH_DEADLINE), move || {
+    let kind = bounded(&SEARCHES, probe::pid_of(h), deadline.min(SEARCH_DEADLINE), stopped, move || {
         let _ = super::init(); // this thread's COM apartment
         let h = probe::hwnd(raw);
         if background {
@@ -514,7 +513,7 @@ fn receiver_kind(h: HWND, background: bool, deadline: Duration) -> FocusKind {
 
 /// Drive: what the control that has the keyboard focus now, in the
 /// foreground window's thread (else the foreground window itself), is.
-fn drive_focus_kind(deadline: Duration) -> FocusKind {
+fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
     // SAFETY: plain reads of the foreground window and its thread's focus.
     let h = unsafe {
         let front = GetForegroundWindow();
@@ -529,7 +528,7 @@ fn drive_focus_kind(deadline: Duration) -> FocusKind {
             front
         }
     };
-    receiver_kind(h, false, deadline) // a null window: nothing to tell by, Unknown
+    receiver_kind(h, false, deadline, stopped) // a null window: nothing to tell by, Unknown
 }
 
 /// Before each later part of a typed line is checked again
@@ -783,6 +782,11 @@ fn screen_point(x: f64, y: f64) -> POINT {
 }
 
 impl WinInput {
+    /// Whether the person stopped it from now on: Stop, or Esc twice.
+    fn stop_watch(&self) -> impl Fn() -> bool + use<> {
+        super::stop_watch(self.stop.clone())
+    }
+
     /// A Background click went out moments ago ([`JUST_CLICKED`]).
     fn just_clicked(&self) -> bool {
         self.pressed.is_some_and(|t| t.elapsed() < JUST_CLICKED)
@@ -824,8 +828,7 @@ impl WinInput {
         let mut recheck = Recheck::new(recheck_budget(later_parts(events))).until(line_end);
         let secure_ok = self.secure_ok;
         // Stop and Esc twice end the line between two messages.
-        let (stop, escapes) = (self.stop.clone(), monitor::escape_count());
-        let stopped = || stop.raised() || monitor::escape_count() != escapes;
+        let stopped = self.stop_watch();
         for (m, part) in msgs {
             if stopped() && !background::completes(&m) {
                 return Err(safety::STOPPED_BY_USER.into());
@@ -840,12 +843,16 @@ impl WinInput {
                 let kind = recheck.kind(|left| {
                     let h = focus_window(target, clicked, just);
                     let kind = match &h {
-                        Ok(h) => receiver_kind(*h, true, left),
+                        Ok(h) => receiver_kind(*h, true, left, &stopped),
                         Err(_) => FocusKind::Unknown,
                     };
                     found = Some(h);
                     kind
                 });
+                // A stop ends the check early: it is a stop, not a focus that cannot be checked.
+                if stopped() && !background::completes(&m) {
+                    return Err(safety::STOPPED_BY_USER.into());
+                }
                 // Past the budget the focus was not asked about: still found, to post to.
                 let h = match found {
                     Some(h) => h?,
@@ -867,7 +874,11 @@ impl WinInput {
                     // Before anything is typed there: never into a password
                     // field the user did not confirm this line for.
                     let left = line_end.saturating_duration_since(Instant::now());
-                    if let Err(e) = safety::secure_entry(receiver_kind(h, true, left), secure_ok) {
+                    let kind = receiver_kind(h, true, left, &stopped);
+                    if stopped() && !background::completes(&m) {
+                        return Err(safety::STOPPED_BY_USER.into());
+                    }
+                    if let Err(e) = safety::secure_entry(kind, secure_ok) {
                         self.typed = Some(sent);
                         return Err(e);
                     }
@@ -1079,7 +1090,16 @@ impl WinInput {
         let (screen, layout) = screen_and_layout();
         let (stop, secure_ok) = (self.stop.clone(), self.secure_ok);
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
+        let stopped = self.stop_watch();
         let mut refused_at = None;
+        // The outcome of a password check made after `sent` characters. A
+        // stop ends the check early: it is a stop, and no refusal.
+        let mut allowed = |kind: FocusKind, sent: usize| {
+            if stopped() {
+                return Err(safety::STOPPED_BY_USER.to_string());
+            }
+            safety::secure_entry(kind, secure_ok).inspect_err(|_| refused_at = Some(sent))
+        };
         if safety::enters_keys(events) {
             // Keys go to whatever has the focus: never a password field the
             // user did not confirm this line for (nor a confirmed line to a
@@ -1087,7 +1107,7 @@ impl WinInput {
             // take seconds, so the window it was checked in is looked at
             // again right after it.
             let checked = watch.check_after(&self.held, || {
-                safety::secure_entry(drive_focus_kind(SEARCH_DEADLINE), secure_ok).inspect_err(|_| refused_at = Some(0))
+                allowed(drive_focus_kind(SEARCH_DEADLINE, &stopped), 0)
             });
             if let Err(e) = checked.and_then(|()| running()) {
                 self.typed = refused_at;
@@ -1118,8 +1138,8 @@ impl WinInput {
             },
             &mut |before, held| {
                 watch.borrow_mut().check_after(held, || {
-                    let kind = recheck.kind(drive_focus_kind);
-                    safety::secure_entry(kind, secure_ok).inspect_err(|_| refused_at = Some(before))
+                    let kind = recheck.kind(|left| drive_focus_kind(left, &stopped));
+                    allowed(kind, before)
                 })?;
                 running()
             },
@@ -1159,12 +1179,13 @@ impl Input for WinInput {
         if let Some(wait) = self.focus_moved.map(|t| SEGMENT_SETTLE.saturating_sub(t.elapsed())) {
             std::thread::sleep(wait);
         }
+        let stopped = self.stop_watch();
         match (mode, target) {
             (Mode::Background, Some(target)) => match focus_window(target, self.clicked, self.just_clicked()) {
-                Ok(h) => receiver_kind(h, true, SEARCH_DEADLINE),
+                Ok(h) => receiver_kind(h, true, SEARCH_DEADLINE, &stopped),
                 Err(_) => FocusKind::Unknown,
             },
-            (Mode::Drive, _) => drive_focus_kind(SEARCH_DEADLINE),
+            (Mode::Drive, _) => drive_focus_kind(SEARCH_DEADLINE, &stopped),
             _ => FocusKind::Unknown,
         }
     }
@@ -1383,7 +1404,7 @@ mod tests {
     /// and a search slot that is not free.
     #[test]
     fn what_cannot_be_asked_is_unknown() {
-        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), true, SEARCH_DEADLINE), FocusKind::Unknown);
-        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), false, SEARCH_DEADLINE), FocusKind::Unknown);
+        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), true, SEARCH_DEADLINE, &|| false), FocusKind::Unknown);
+        assert_eq!(receiver_kind(HWND(std::ptr::null_mut()), false, SEARCH_DEADLINE, &|| false), FocusKind::Unknown);
     }
 }
