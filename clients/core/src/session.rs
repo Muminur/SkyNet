@@ -94,6 +94,11 @@ const KEEP_FRAMES: usize = 16;
 /// An unchanged screen is sent again this often (s), as on macOS: an empty
 /// `changed_rect` says it is the same picture.
 pub const HEARTBEAT_S: f64 = 1.0;
+/// The most frames that go out without a new try to read the elements of an
+/// app whose reads fail.
+const SKIP_READS_MOST: u32 = 8;
+/// How the session's log says that a read failed (the reason follows).
+pub const ELEMENTS_NOT_READ: &str = "the app's elements were not read";
 const KEEP_TABLES: usize = 8;
 
 /// How long a window shown again gets before its picture is taken: Windows
@@ -120,6 +125,12 @@ pub struct Client<T: Transport> {
     last_sent: Option<f64>,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// Whether that table was sent as `truncated`.
+    last_truncated: bool,
+    /// Element reads that failed in a row, and how many frames go out
+    /// without another try (`send_table`).
+    failed_reads: u32,
+    skip_reads: u32,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -183,6 +194,9 @@ impl<T: Transport> Client<T> {
             last_sent: None,
             tables: VecDeque::new(),
             last_table: None,
+            last_truncated: false,
+            failed_reads: 0,
+            skip_reads: 0,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -349,13 +363,20 @@ impl<T: Transport> Client<T> {
     /// The picture a request goes with, before its words: Background's app is
     /// shown again first when it was minimized since the session began
     /// (`show_target`), and has a moment to draw itself; then the monitor is
-    /// picked (`choose_display`) and one frame sent (`capture_once`).
+    /// picked (`choose_display`) and one frame sent. The error
+    /// `safety::STOPPED_BY_USER`: the person stopped it meanwhile, so the
+    /// request must not be sent.
     pub fn capture_for_request(&mut self) -> Result<bool, String> {
         if self.show_target() {
             std::thread::sleep(SHOWN_SETTLE);
         }
         self.choose_display();
-        self.capture_once()
+        if self.failed_reads > 0 {
+            // A request is worth a new try, on an unchanged screen too.
+            self.skip_reads = 0;
+            self.last_sent = None;
+        }
+        self.capture()
     }
 
     /// Background: with no window of the app on screen, show its minimized
@@ -388,7 +409,16 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it and something
     /// changed since the last frame sent (or the heartbeat is due), then the
     /// target's element table (Private mode). Returns whether a frame was sent.
+    /// A stop that ends the read of the elements is no failure: the frame went
+    /// out, and the stop itself is handled next (`cancel`, `poll_user`).
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        match self.capture() {
+            Err(why) if why == safety::STOPPED_BY_USER => Ok(true),
+            sent => sent,
+        }
+    }
+
+    fn capture(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -479,10 +509,43 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    /// The element table of the frame `seq`. When the app's elements cannot be
+    /// read the session goes on from the picture: an empty table marked
+    /// `truncated` (there may be elements, none are listed). The app is then
+    /// left alone for 1, 2, 4 and at most [`SKIP_READS_MOST`] frames, longer
+    /// with each failure in a row: it may hang, and each try waits for it.
+    /// Only a read the person stopped is an error.
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let read = if self.skip_reads > 0 {
+            self.skip_reads -= 1;
+            None
+        } else {
+            match self.b.ax.tree(target, region, size) {
+                Ok(tree) => {
+                    self.failed_reads = 0;
+                    Some(tree)
+                }
+                Err(why) if why == safety::STOPPED_BY_USER => {
+                    // This frame has no table: the next is due at once.
+                    self.last_sent = None;
+                    return Err(why);
+                }
+                Err(why) => {
+                    self.skip_reads = (1 << self.failed_reads.min(16)).min(SKIP_READS_MOST);
+                    self.failed_reads += 1;
+                    self.log.push(format!("{ELEMENTS_NOT_READ}: {why}"));
+                    None
+                }
+            }
+        };
+        let cut = read.is_some() && self.b.ax.cut();
+        let (elements, truncated) = match &read {
+            Some(tree) => privacy::element_table(tree, target, size),
+            None => (Vec::new(), true),
+        };
+        let truncated = truncated || cut;
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
+            && self.last_truncated == truncated
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -502,6 +565,9 @@ impl<T: Transport> Client<T> {
         if unread > 0 {
             self.log.push(format!("text not read of {unread} field(s)"));
         }
+        if cut {
+            self.log.push("not every element of the app was read".into());
+        }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));
@@ -509,6 +575,7 @@ impl<T: Transport> Client<T> {
             self.tables.pop_front();
         }
         self.last_table = Some((elements.clone(), size));
+        self.last_truncated = truncated;
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -891,6 +958,7 @@ impl<T: Transport> Client<T> {
     /// early and no other runs, before `cancel` (which clears it) is called.
     pub fn set_stop_flag(&mut self, stop: StopFlag) {
         self.b.input.watch_stop(stop.clone());
+        self.b.ax.watch_stop(stop.clone());
         self.stop = stop;
     }
 
@@ -1169,7 +1237,15 @@ impl<T: Transport> Client<T> {
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let tree = self.b.ax.tree(target, m.region, m.frame).map_err(|why| {
+            if why == safety::STOPPED_BY_USER {
+                return why;
+            }
+            // Nothing was done: as for an element that is gone, the brain
+            // takes a fresh frame and goes on.
+            self.log.push(format!("{ELEMENTS_NOT_READ}: {why}"));
+            "stale_target".into()
+        })?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role

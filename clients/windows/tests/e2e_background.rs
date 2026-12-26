@@ -31,6 +31,7 @@ use skynet_client_core::lines::{self, Line};
 use skynet_client_core::plan::{self, Mapping};
 use skynet_client_core::privacy::{self, AxNode, TargetBinding};
 use skynet_client_core::protocol::{AxElement, Mode};
+use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 use skynet_windows::win::{self, probe};
 use skynet_windows::winlist;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -1400,6 +1401,49 @@ fn keys_are_refused_where_ui_automation_does_not_answer() {
     assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
     watch.check(&[&fx], "ui automation hangs");
     drop(fx);
+}
+
+/// 7e2. The same window, and the person presses Stop 200 ms into the wait:
+/// the line ends at once and says it was stopped (not that the focus cannot
+/// be checked), with nothing typed; so does a read of the elements.
+#[test]
+fn a_stop_ends_the_wait_where_ui_automation_does_not_answer() {
+    if !enabled() {
+        return;
+    }
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report", "--topmost", "--no-password", "--hang-uia"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    let stop = StopFlag::default();
+    bg.b.input.watch_stop(stop.clone());
+    bg.b.ax.watch_stop(stop.clone());
+    let stop_soon = || {
+        stop.clear();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.raise();
+            Instant::now()
+        })
+    };
+    let raised = stop_soon();
+    let line = bg.run("type \"hello\"");
+    let took = raised.join().unwrap().elapsed();
+    eprintln!("the line ended {took:?} after the stop");
+    assert_eq!(line, Err(STOPPED_BY_USER.into()));
+    assert!(took < Duration::from_millis(500), "the line held on for {took:?}");
+    let m = mapping();
+    let raised = stop_soon();
+    let tree = bg.b.ax.tree(fx.target, m.region, m.frame);
+    let took = raised.join().unwrap().elapsed();
+    eprintln!("the read ended {took:?} after the stop");
+    assert_eq!(tree.unwrap_err(), STOPPED_BY_USER);
+    assert!(took < Duration::from_millis(500), "the read held on for {took:?}");
+    assert!(fx.drain(300).is_empty(), "{:?}", fx.seen);
+    watch.check(&[&fx], "a stop while ui automation hangs");
 }
 
 /// 7f. A field that turns into a password field after the tree was read: `type #N`

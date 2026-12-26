@@ -1,47 +1,108 @@
 //! Work that may never come back (a call into another app through UI
 //! Automation, whose own timeouts do not bound it), on a thread of its own
-//! with a deadline. Pure; the calls are in `win::input` and `win::ax`.
+//! with a deadline and a way to stop waiting. Pure; the calls are in
+//! `win::input` and `win::ax`.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
-/// Counts one running thread; the count goes back when the thread ends,
-/// however it does.
-struct Running(&'static AtomicUsize);
+/// How often a wait looks whether it was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+/// The threads that work on each app, by its process id: at most `most` in
+/// one app, those nobody waits for any more included. An app that hangs uses
+/// up its own only.
+pub struct Slots {
+    most: usize,
+    running: Mutex<Vec<(u32, usize)>>,
+}
+
+impl Slots {
+    pub const fn new(most: usize) -> Slots {
+        Slots { most, running: Mutex::new(Vec::new()) }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Vec<(u32, usize)>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(&'static self, app: u32) -> Option<Running> {
+        let mut running = self.running();
+        match running.iter_mut().find(|(a, _)| *a == app) {
+            Some((_, n)) if *n >= self.most => return None,
+            Some((_, n)) => *n += 1,
+            None => running.push((app, 1)),
+        }
+        Some(Running { slots: self, app })
     }
 }
 
-/// `work` on a thread of its own, waited for at most `deadline`: its result,
-/// or None when it does not come in time, when it ends without one (a
-/// panic), when the thread cannot be started, and at once when `max` such
-/// threads are running already (`running` counts them). A thread that is
-/// past its deadline runs on until the call it is in returns.
-pub fn bounded<T: Send + 'static>(
-    running: &'static AtomicUsize,
-    max: usize,
-    deadline: Duration,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    if running.fetch_add(1, Ordering::SeqCst) >= max {
-        running.fetch_sub(1, Ordering::SeqCst);
-        return None;
+/// Counts one running thread; the count goes back when the thread ends,
+/// however it does.
+struct Running {
+    slots: &'static Slots,
+    app: u32,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = self.slots.running();
+        if let Some(i) = running.iter().position(|(a, _)| *a == self.app) {
+            running[i].1 -= 1;
+            if running[i].1 == 0 {
+                running.swap_remove(i);
+            }
+        }
     }
-    let count = Running(running);
+}
+
+/// Why there is no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// `cancelled` said so before it came.
+    Cancelled,
+    /// It did not come in time, or cannot come.
+    Failed,
+}
+
+/// `work` on a thread of its own, waited for at most `deadline`: its result,
+/// or `Failed` when it does not come in time, when it ends without one (a
+/// panic), when the thread cannot be started, and at once when as many
+/// threads as `slots` allows work on `app` already. `Cancelled` within
+/// [`CANCEL_POLL`] or so once `cancelled` says so (nothing is started when
+/// it does from the start). A thread nobody waits for any more runs on until
+/// the call it is in returns.
+pub fn bounded<T: Send + 'static>(
+    slots: &'static Slots,
+    app: u32,
+    deadline: Duration,
+    cancelled: &dyn Fn() -> bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Unanswered> {
+    if cancelled() {
+        return Err(Unanswered::Cancelled);
+    }
+    let count = slots.take(app).ok_or(Unanswered::Failed)?;
     let (tx, rx) = mpsc::channel();
     let started = std::thread::Builder::new().name("skynet-uia".into()).spawn(move || {
         let _count = count;
         let _ = tx.send(work());
     });
     if started.is_err() {
-        return None; // `count` went with the closure
+        return Err(Unanswered::Failed); // `count` went with the closure
     }
-    rx.recv_timeout(deadline).ok()
+    let end = Instant::now() + deadline;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(CANCEL_POLL)) {
+            Ok(answer) => return Ok(answer),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Unanswered::Failed),
+            Err(mpsc::RecvTimeoutError::Timeout) if cancelled() => return Err(Unanswered::Cancelled),
+            Err(mpsc::RecvTimeoutError::Timeout) if left <= CANCEL_POLL => return Err(Unanswered::Failed),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// Who decides about one action on a bounded thread: the thread, which
@@ -58,7 +119,7 @@ impl Claim {
     pub fn begin(&self) -> bool {
         self.take(1)
     }
-    /// The caller, at its deadline: true when the action had not begun, so
+    /// The caller, when it stops waiting: true when the action had not begun, so
     /// it never will; false when it may or may not take effect.
     pub fn give_up(&self) -> bool {
         self.take(2)
@@ -69,11 +130,17 @@ impl Claim {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
 
-    fn wait_for_none(running: &AtomicUsize) {
+    const APP: u32 = 1;
+    const OTHER: u32 = 2;
+
+    fn never() -> bool {
+        false
+    }
+
+    fn wait_for_none(slots: &Slots) {
         let end = Instant::now() + Duration::from_secs(10);
-        while running.load(Ordering::SeqCst) != 0 {
+        while !slots.running().is_empty() {
             assert!(Instant::now() < end, "the count never went back");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -81,70 +148,99 @@ mod tests {
 
     #[test]
     fn work_that_answers_in_time_is_taken_and_work_that_does_not_counts_as_failed() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
-        assert_eq!(bounded(&RUNNING, 3, Duration::from_secs(10), || 7), Some(7));
-        // Slow: None after the deadline, not when the work ends.
+        static SLOTS: Slots = Slots::new(3);
+        assert_eq!(bounded(&SLOTS, APP, Duration::from_secs(10), &never, || 7), Ok(7));
+        // Slow: failed after the deadline, not when the work ends.
         let begun = Instant::now();
-        let slow = bounded(&RUNNING, 3, Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_millis(1500));
+        let (release, held) = mpsc::channel::<()>();
+        let slow = bounded(&SLOTS, APP, Duration::from_millis(100), &never, move || {
+            let _ = held.recv_timeout(Duration::from_secs(10));
             7
         });
-        assert_eq!(slow, None);
-        assert!(begun.elapsed() < Duration::from_millis(1000), "waited for the work: {:?}", begun.elapsed());
+        assert_eq!(slow, Err(Unanswered::Failed));
+        assert!(begun.elapsed() >= Duration::from_millis(100), "gave up early: {:?}", begun.elapsed());
+        assert!(begun.elapsed() < Duration::from_secs(5), "waited for the work: {:?}", begun.elapsed());
         // The thread runs on past its deadline, and counts until it ends.
-        assert_eq!(RUNNING.load(Ordering::SeqCst), 1);
-        wait_for_none(&RUNNING);
+        assert_eq!(*SLOTS.running(), [(APP, 1)]);
+        drop(release);
+        wait_for_none(&SLOTS);
     }
 
     #[test]
-    fn no_more_work_starts_while_the_most_is_unanswered() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    fn a_wait_that_is_cancelled_ends_at_once_and_its_thread_counts_until_it_ends() {
+        static SLOTS: Slots = Slots::new(3);
         let (release, held) = mpsc::channel::<()>();
-        // One that never answers (until released) takes the only place.
-        let first = bounded(&RUNNING, 1, Duration::from_millis(50), move || {
+        let begun = Instant::now();
+        let cancelled = || begun.elapsed() >= Duration::from_millis(100);
+        let got = bounded(&SLOTS, APP, Duration::from_secs(10), &cancelled, move || {
             let _ = held.recv();
         });
-        assert_eq!(first, None);
-        // The next is refused at once, and its work does not start.
+        assert_eq!(got, Err(Unanswered::Cancelled));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert_eq!(*SLOTS.running(), [(APP, 1)]);
+        drop(release);
+        wait_for_none(&SLOTS);
+        // Cancelled from the start: the work never begins.
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let got = bounded(&SLOTS, APP, Duration::from_secs(10), &|| true, move || flag.store(true, Ordering::SeqCst));
+        assert_eq!(got, Err(Unanswered::Cancelled));
+        assert!(SLOTS.running().is_empty() && !started.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn no_more_work_starts_in_an_app_while_the_most_is_unanswered_and_other_apps_go_on() {
+        static SLOTS: Slots = Slots::new(1);
+        let (release, held) = mpsc::channel::<()>();
+        // One that never answers (until released) takes the app's only place.
+        let first = bounded(&SLOTS, APP, Duration::from_millis(50), &never, move || {
+            let _ = held.recv();
+        });
+        assert_eq!(first, Err(Unanswered::Failed));
+        // The next in it is refused at once, and its work does not start.
         let begun = Instant::now();
         let started = Arc::new(AtomicBool::new(false));
         let flag = started.clone();
-        let next = bounded(&RUNNING, 1, Duration::from_secs(10), move || flag.store(true, Ordering::SeqCst));
-        assert_eq!(next, None);
-        assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
+        let next =
+            bounded(&SLOTS, APP, Duration::from_secs(10), &never, move || flag.store(true, Ordering::SeqCst));
+        assert_eq!(next, Err(Unanswered::Failed));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
         assert!(!started.load(Ordering::SeqCst));
+        // Another app is asked as ever.
+        assert_eq!(bounded(&SLOTS, OTHER, Duration::from_secs(10), &never, || "answered"), Ok("answered"));
         // Once the first ends, the place is free again.
         drop(release);
-        wait_for_none(&RUNNING);
-        assert_eq!(bounded(&RUNNING, 1, Duration::from_secs(10), || "answered"), Some("answered"));
+        wait_for_none(&SLOTS);
+        assert_eq!(bounded(&SLOTS, APP, Duration::from_secs(10), &never, || "answered"), Ok("answered"));
     }
 
     #[test]
     fn work_that_panics_counts_as_failed_and_leaves_no_count() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
-        let got = bounded(&RUNNING, 3, Duration::from_secs(10), || -> &'static str { panic!("a provider crashed") });
-        assert_eq!(got, None);
-        wait_for_none(&RUNNING);
+        static SLOTS: Slots = Slots::new(3);
+        let got =
+            bounded(&SLOTS, APP, Duration::from_secs(10), &never, || -> &'static str { panic!("a provider crashed") });
+        assert_eq!(got, Err(Unanswered::Failed));
+        wait_for_none(&SLOTS);
     }
 
     /// An app that hangs while it is asked what the element can do, and
     /// comes back after the deadline: nothing is pressed then.
     #[test]
     fn an_action_given_up_on_before_it_began_never_happens() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static SLOTS: Slots = Slots::new(1);
         let (answer, hangs) = mpsc::channel::<()>();
         let (claim, pressed) = (Claim::default(), Arc::new(AtomicBool::new(false)));
         let (theirs, press) = (claim.clone(), pressed.clone());
-        let done = bounded(&RUNNING, 1, Duration::from_millis(50), move || {
+        let done = bounded(&SLOTS, APP, Duration::from_millis(50), &never, move || {
             let _ = hangs.recv();
             if theirs.begin() {
                 press.store(true, Ordering::SeqCst);
             }
         });
-        assert_eq!(done, None);
+        assert_eq!(done, Err(Unanswered::Failed));
         assert!(claim.give_up(), "it had not begun");
         drop(answer);
-        wait_for_none(&RUNNING);
+        wait_for_none(&SLOTS);
         assert!(!pressed.load(Ordering::SeqCst));
         // One that had begun may or may not take effect.
         let claim = Claim::default();

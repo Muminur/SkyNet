@@ -48,12 +48,13 @@ pub fn user_input_count() -> u64 {
 /// ends at once and not when the session next reads the events.
 static ESCAPES: AtomicU64 = AtomicU64::new(0);
 
-/// The Esc-twice count; `u64::MAX` once the hooks are lost.
-pub fn escape_count() -> u64 {
-    if LOST.load(Ordering::SeqCst) {
-        return u64::MAX;
-    }
-    ESCAPES.load(Ordering::SeqCst)
+/// `ESCAPES` when the session last took the events ([`Monitor::drain`]).
+static TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The user pressed Esc twice and the session has not been told yet; also
+/// once the hooks are lost.
+pub fn escaped() -> bool {
+    LOST.load(Ordering::SeqCst) || ESCAPES.load(Ordering::SeqCst) != TOLD.load(Ordering::SeqCst)
 }
 
 /// The Esc key as the hook thread knows it. Kept for the whole process: a
@@ -117,6 +118,7 @@ impl Monitor {
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
         now();
+        TOLD.store(ESCAPES.load(Ordering::SeqCst), Ordering::SeqCst); // those before are not this session's
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         std::thread::Builder::new()
             .name("skynet-input-monitor".into())
@@ -170,6 +172,7 @@ impl Monitor {
     /// Everything the user did since the last call. If the hook thread died,
     /// Esc twice can no longer be seen: report it as pressed (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {
+        TOLD.store(ESCAPES.load(Ordering::SeqCst), Ordering::SeqCst); // before the events: one that comes now still counts
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
         if LOST.swap(false, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
@@ -202,10 +205,10 @@ mod tests {
     fn only_two_presses_of_esc_end_a_background_line() {
         let key = |vk, wparam, extra, t| {
             esc_presses(hooks::keyboard(wparam, vk, extra, t).unwrap(), vk == hooks::VK_ESCAPE);
-            escape_count()
+            ESCAPES.load(Ordering::SeqCst)
         };
         let esc = |wparam, t| key(hooks::VK_ESCAPE, wparam, 0, t);
-        let start = escape_count();
+        let start = ESCAPES.load(Ordering::SeqCst);
         for i in 0..40 {
             assert_eq!(esc(hooks::WM_KEYDOWN, 1.0 + f64::from(i) * 0.03), start, "held down");
         }
@@ -213,10 +216,18 @@ mod tests {
         for t in [10.0, 10.1] {
             key(hooks::VK_ESCAPE, hooks::WM_KEYDOWN, EVENT_TAG as usize, t);
         }
-        assert_eq!(escape_count(), start, "the agent's own Esc");
+        assert_eq!(ESCAPES.load(Ordering::SeqCst), start, "the agent's own Esc");
+        // A wait that begins after Esc twice ends at once, until the session
+        // has taken the events.
+        let monitor = Monitor { rx: channel().1, thread: 0 };
+        let stopped = || super::super::stop_watch(Default::default())();
+        assert!(!stopped());
         esc(hooks::WM_KEYDOWN, 20.0);
         esc(hooks::WM_KEYUP, 20.1);
-        assert_eq!(esc(hooks::WM_KEYDOWN, 20.3), start + 1);
+        let count = esc(hooks::WM_KEYDOWN, 20.3);
+        let before = stopped();
+        monitor.drain();
+        assert_eq!((count, before, stopped()), (start + 1, true, false));
         esc(hooks::WM_KEYUP, 20.4);
     }
 }

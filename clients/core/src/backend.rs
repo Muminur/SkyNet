@@ -81,6 +81,17 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Whether the last `tree` left some of the app's elements out (more than
+    /// the backend reads at once, or a part that could not be read): the
+    /// table made of it then says there is more (`truncated`).
+    fn cut(&self) -> bool {
+        false
+    }
+    /// The person's Stop (`Client::set_stop_flag`). A backend that waits on
+    /// the app gives up on it once it is raised: `tree`, and an `act` that had
+    /// not begun, fail with `safety::STOPPED_BY_USER`. An action that may
+    /// still take effect says so instead ("uia: act: ...").
+    fn watch_stop(&mut self, _stop: StopFlag) {}
 }
 
 pub trait Input {

@@ -19,8 +19,8 @@ use skynet_client_core::protocol::{
     BrainEvent, CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKED, ClockReport, CommandResult, MIN_SECRET_CHARS, Mode,
     NOT_SECURE_FIELD, SAFE_BAD_COMMANDS, password_refusal, replace_token, safe_key_error,
 };
-use skynet_client_core::safety::{ConfirmPolicy, line_enters_keys};
-use skynet_client_core::session::UserMonitor;
+use skynet_client_core::safety::{ConfirmPolicy, STOPPED_BY_USER, line_enters_keys};
+use skynet_client_core::session::{ELEMENTS_NOT_READ, UserMonitor};
 use skynet_client_core::transport::{Transport, Waker};
 use skynet_client_core::{Client, ClientConfig};
 
@@ -533,8 +533,7 @@ pub fn run<T: Transport>(
                     let sent = match client.as_mut() {
                         None => Err(None), // `open` said why
                         Some(c) => {
-                            c.choose_display();
-                            c.capture_once().and_then(|_| c.send_replay(&text)).map_err(Some)
+                            c.capture_for_request().and_then(|_| c.send_replay(&text)).map_err(unless_stopped)
                         }
                     };
                     match sent {
@@ -572,7 +571,11 @@ pub fn run<T: Transport>(
                                 notify(Event::Error(crate::explain::page_covered(app_name(&target))));
                             }
                         }
-                        Err(e) => notify(Event::Error(e)),
+                        Err(e) => {
+                            if let Some(e) = unless_stopped(e) {
+                                notify(Event::Error(e));
+                            }
+                        }
                     }
                 }
             },
@@ -608,7 +611,11 @@ pub fn run<T: Transport>(
                                 notify(Event::Error(crate::explain::page_covered(app_name(&target))));
                             }
                         }
-                        Err(e) => notify(Event::Error(e)),
+                        Err(e) => {
+                            if let Some(e) = unless_stopped(e) {
+                                notify(Event::Error(e));
+                            }
+                        }
                     }
                 }
             },
@@ -630,7 +637,7 @@ pub fn run<T: Transport>(
                     last_frame = Instant::now();
                     if let Err(e) = r {
                         live.end();
-                        notify(Event::Live { on: false, error: Some(e) });
+                        notify(Event::Live { on: false, error: unless_stopped(e) });
                     }
                 }
                 Some(_) => {}
@@ -919,7 +926,12 @@ pub fn run<T: Transport>(
             continue;
         }
         if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
-            match c.capture_once() {
+            let from = c.log.len();
+            let looked = c.capture_once();
+            for line in c.log[from..].iter().filter(|l| l.starts_with(ELEMENTS_NOT_READ)) {
+                crate::applog::line(line);
+            }
+            match looked {
                 Ok(_) => unseen = None,
                 Err(e) if unseen.as_ref() == Some(&e) => {}
                 Err(e) => {
@@ -939,6 +951,12 @@ pub fn run<T: Transport>(
             }
         }
     }
+}
+
+/// What to say of a request that was not sent: nothing when the person's own
+/// stop ended it (that is told as the stop, `Event::Stopped`).
+fn unless_stopped(why: String) -> Option<String> {
+    (why != STOPPED_BY_USER).then_some(why)
 }
 
 /// The requests from `from`, in order, on a channel of the session's own; after
@@ -3407,6 +3425,128 @@ mod tests {
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
         assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::TargetMissing { .. })));
+    }
+
+    /// An app whose elements cannot be read (it runs as administrator, say):
+    /// what the person asks goes out all the same, and is no error.
+    #[test]
+    fn a_request_goes_out_when_the_elements_cannot_be_read() {
+        use skynet_client_core::backend::{Accessibility, AxAction};
+        use skynet_client_core::privacy::AxNode;
+        use skynet_client_core::protocol::AxElement;
+        struct Unreadable;
+        impl Accessibility for Unreadable {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                Err("uia: access denied".into())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                unreachable!()
+            }
+        }
+        for (ask, sent) in [
+            (Cmd::Ask("save it".into()), "input.text.append"),
+            (Cmd::AudioEnd, ev::INPUT_AUDIO_END),
+            (Cmd::Live { on: true, speak: false }, "live.start"),
+        ] {
+            let (transport, mut brain) = mem_pair();
+            let mut transport = Some(transport);
+            let (tx, rx) = channel();
+            let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+            let s2 = seen.clone();
+            let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+            let session = std::thread::spawn(move || {
+                run(rx, notify, Pill::default(), move |_t| {
+                    let binding = TargetBinding { pid: 40, start_time: 1 };
+                    let (mut backends, _) = fakes::backends(Some(binding));
+                    backends.ax = Box::new(Unreadable);
+                    let transport = transport.take().ok_or("one connection in this test")?;
+                    Ok(Parts { transport, backends, monitor: None, binding: Some(binding), overlay: None, clipboard: None })
+                })
+            });
+            let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+            brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+            tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+            recv(&mut brain, "session.create");
+            tx.send(ask).unwrap();
+            until_sent(&mut brain, sent);
+            // The pictures go on during the task.
+            recv(&mut brain, ev::FRAME_META);
+            tx.send(Cmd::Quit).unwrap();
+            session.join().unwrap();
+            let seen = seen.lock().unwrap();
+            assert!(!seen.iter().any(|e| matches!(e, Event::Error(_) | Event::Live { error: Some(_), .. })), "{sent}");
+        }
+    }
+
+    /// Background's app hangs, so the read of its elements for a request
+    /// takes 8 s: Stop ends that at once, and the request never goes out.
+    #[test]
+    fn a_stop_while_the_app_hangs_ends_the_request_at_once() {
+        use skynet_client_core::backend::{Accessibility, AxAction};
+        use skynet_client_core::privacy::AxNode;
+        use skynet_client_core::protocol::AxElement;
+        use skynet_client_core::safety::StopFlag;
+        struct Hung(StopFlag, Arc<AtomicBool>);
+        impl Accessibility for Hung {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                self.1.store(true, Ordering::SeqCst);
+                let end = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < end {
+                    if self.0.raised() {
+                        return Err(STOPPED_BY_USER.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err("uia: the app did not answer in time".into())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                unreachable!()
+            }
+            fn watch_stop(&mut self, stop: StopFlag) {
+                self.0 = stop;
+            }
+        }
+        for ask in [Cmd::Ask("save it".into()), Cmd::AudioEnd, Cmd::Live { on: true, speak: false }] {
+            let (transport, mut brain) = mem_pair();
+            let mut transport = Some(transport);
+            let (tx, rx) = channel();
+            let seen: Arc<Mutex<Vec<Event>>> = Arc::default();
+            let s2 = seen.clone();
+            let notify: Notify = Arc::new(move |e| s2.lock().unwrap().push(e));
+            let pill = Pill::default();
+            let (p2, reading) = (pill.clone(), Arc::new(AtomicBool::new(false)));
+            let r2 = reading.clone();
+            let session = std::thread::spawn(move || {
+                run(rx, notify, p2, move |_t| {
+                    let binding = TargetBinding { pid: 40, start_time: 1 };
+                    let (mut backends, _) = fakes::backends(Some(binding));
+                    backends.ax = Box::new(Hung(StopFlag::default(), r2.clone()));
+                    let transport = transport.take().ok_or("one connection in this test")?;
+                    Ok(Parts { transport, backends, monitor: None, binding: Some(binding), overlay: None, clipboard: None })
+                })
+            });
+            let created = json!({"session": "s_1", "brain": "skynet/0.2"});
+            brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+            tx.send(Cmd::Prepare(Box::new(|| Ok(Some(notepad()))))).unwrap();
+            recv(&mut brain, "session.create");
+            tx.send(ask).unwrap();
+            assert!(until(|| reading.load(Ordering::SeqCst)), "the app's elements are read");
+            // As the Stop button does (`main::on_stop`).
+            pill.dismiss();
+            pill.stop_flag().raise();
+            tx.send(Cmd::Stop).unwrap();
+            let begun = Instant::now();
+            let before = until_sent(&mut brain, ev::INPUT_NACK);
+            assert!(begun.elapsed() < Duration::from_secs(4), "the brain heard of it after {:?}", begun.elapsed());
+            for request in ["input.text.append", ev::INPUT_AUDIO_END, "live.start"] {
+                assert!(!before.iter().any(|k| k == request), "{request} went out after the stop: {before:?}");
+            }
+            tx.send(Cmd::Quit).unwrap();
+            session.join().unwrap();
+            let seen = seen.lock().unwrap();
+            assert!(seen.iter().any(|e| matches!(e, Event::Stopped)));
+            assert!(!seen.iter().any(|e| matches!(e, Event::Error(_) | Event::Live { error: Some(_), .. })), "a stop is no error");
+        }
     }
 
     /// Background's app, whose window can be minimized while the session runs.

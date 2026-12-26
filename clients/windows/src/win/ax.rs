@@ -16,14 +16,16 @@
 //!
 //! Every read and action runs on a thread of its own with a deadline
 //! ([`crate::bounded`]): an app that does not answer would otherwise hold
-//! the session, Stop and Esc twice with it, for as long as it hangs.
+//! the session for as long as it hangs. Stop and Esc twice end the wait at
+//! once.
 
-use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, TargetBinding};
 use skynet_client_core::protocol::AxElement;
+use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
+use windows::Win32::Foundation::E_ACCESSDENIED;
 #[cfg(test)]
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -38,11 +40,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::BSTR;
 
 use super::input::nothing_found;
 use super::probe;
-use crate::bounded::{Claim, bounded};
+use crate::bounded::{Claim, Slots, Unanswered, bounded};
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
 
@@ -58,7 +61,8 @@ const _: () = {
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
 };
 
-/// Bounds of one read, so a huge app cannot stall the session.
+/// Bounds of one read, so a huge app cannot stall the session. What is past
+/// them is left out, and the read says so ([`Accessibility::cut`]).
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
 
@@ -76,15 +80,35 @@ const SEARCH_UNTIL: Duration = Duration::from_secs(TREE_DEADLINE.as_secs() / 2);
 /// nothing inside still is, which takes a few calls.
 const STEP_UNTIL: Duration = Duration::from_secs(TREE_DEADLINE.as_secs() * 3 / 4);
 
-/// Reads and actions that may run at once, those past their deadline
-/// included (they end when the app answers): past it, the next fail at once.
-const MAX_CALLS: usize = 3;
-static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Reads and actions that may run at once in one app, those nobody waits for
+/// any more included (they end when the app answers): past it, the next in
+/// that app fail at once.
+static CALLS: Slots = Slots::new(3);
 
 const NO_TREE: &str = "uia: the app did not answer in time, so its elements could not be read";
 /// "uia: act:" is what the brain knows as an action that may have happened.
 const NOT_ACTED: &str = "uia: act: the app did not answer in time, so nothing was done";
 const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
+
+const MAYBE_STOPPED: &str =
+    "uia: act: stopped by the user before the app answered; the action may or may not have taken effect";
+
+/// The error of an action that did not come back. Only one that can never
+/// begin any more may say that nothing was done.
+fn not_answered(why: Unanswered, claim: &Claim) -> &'static str {
+    match (why, claim.give_up()) {
+        (Unanswered::Failed, true) => NOT_ACTED,
+        (Unanswered::Failed, false) => MAYBE_ACTED,
+        (Unanswered::Cancelled, true) => STOPPED_BY_USER,
+        (Unanswered::Cancelled, false) => MAYBE_STOPPED,
+    }
+}
+
+/// The error of a read none of the app's windows answered.
+fn unreadable(e: &windows::core::Error) -> String {
+    let why = if e.code() == E_ACCESSDENIED { " (the app may run as administrator)" } else { "" };
+    format!("uia: the app's elements could not be read{why}: {e}")
+}
 
 /// UI Automation's client objects, handed from one thread to another.
 struct InMta<T>(T);
@@ -111,6 +135,8 @@ pub struct WinAx {
     /// None once a call did not come back: its thread still has it. The next
     /// read makes a new one; until then every element is stale.
     reader: Option<Reader>,
+    /// The person's Stop (`Accessibility::watch_stop`).
+    stop: StopFlag,
 }
 
 impl WinAx {
@@ -118,18 +144,23 @@ impl WinAx {
         Ok(WinAx {
             background,
             reader: Some(Reader::new(background)?),
+            stop: StopFlag::default(),
         })
     }
 
-    /// `call` with the reader on a bounded thread; None when it did not come back.
+    /// `call`, which asks the app `pid`, with the reader on a bounded thread.
+    /// When it does not come back, or the person stops it, the reader is
+    /// left to that thread.
     fn on_thread<T: Send + 'static>(
         &mut self,
         reader: Reader,
+        pid: u32,
         deadline: Duration,
         call: impl FnOnce(&mut Reader) -> T + Send + 'static,
-    ) -> Option<T> {
+    ) -> Result<T, Unanswered> {
         let moved = InMta(reader);
-        let (reader, out) = bounded(&CALLS, MAX_CALLS, deadline, move || {
+        let stopped = super::stop_watch(self.stop.clone());
+        let (reader, out) = bounded(&CALLS, pid, deadline, &stopped, move || {
             let _ = super::init(); // this thread's COM apartment
             let mut reader = moved.into_inner();
             let out = call(&mut reader);
@@ -137,27 +168,42 @@ impl WinAx {
         })?
         .into_inner();
         self.reader = Some(reader);
-        Some(out)
+        Ok(out)
     }
 }
 
 impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        // Before the reader is given away: it stays good for the next call.
+        if super::stop_watch(self.stop.clone())() {
+            return Err(STOPPED_BY_USER.into());
+        }
         let reader = match self.reader.take() {
             Some(r) => r,
             None => Reader::new(self.background)?,
         };
-        self.on_thread(reader, TREE_DEADLINE, move |r| r.tree(target, region, frame))
-            .unwrap_or_else(|| Err(NO_TREE.into()))
+        self.on_thread(reader, target.pid, TREE_DEADLINE, move |r| r.tree(target, region, frame))
+            .unwrap_or_else(|why| Err(if why == Unanswered::Cancelled { STOPPED_BY_USER } else { NO_TREE }.into()))
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if super::stop_watch(self.stop.clone())() {
+            return Err(STOPPED_BY_USER.into());
+        }
         let reader = self.reader.take().ok_or("stale_target")?;
         let (element, action) = (element.clone(), action.clone());
         let claim = Claim::default();
         let theirs = claim.clone();
-        self.on_thread(reader, ACT_DEADLINE, move |r| r.act(target, &element, &action, &theirs))
-            .unwrap_or_else(|| Err(if claim.give_up() { NOT_ACTED } else { MAYBE_ACTED }.into()))
+        self.on_thread(reader, target.pid, ACT_DEADLINE, move |r| r.act(target, &element, &action, &theirs))
+            .unwrap_or_else(|why| Err(not_answered(why, &claim).into()))
+    }
+
+    fn cut(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.cut)
+    }
+
+    fn watch_stop(&mut self, stop: StopFlag) {
+        self.stop = stop;
     }
 }
 
@@ -176,6 +222,11 @@ struct Reader {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last read left elements out: past [`MAX_NODES`] or [`MAX_DEPTH`],
+    /// or in a part of the app that could not be read.
+    cut: bool,
+    /// [`MAX_NODES`]; a test sets its own.
+    most: usize,
     limits: SearchLimits,
     /// The time now; a test sets its own.
     now: Box<dyn Fn() -> Instant + Send>,
@@ -229,6 +280,8 @@ type AfterSearch = (&'static str, Box<dyn FnOnce()>);
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failing {
+    /// The request for a window's tree.
+    Windows,
     Searches,
     Steps,
     /// Only those to a further child, not the one to the first.
@@ -427,6 +480,8 @@ impl Reader {
                 any,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut: false,
+                most: MAX_NODES,
                 limits: uia::SEARCH_LIMITS,
                 now: Box::new(Instant::now),
                 began: Instant::now(),
@@ -527,16 +582,23 @@ impl Reader {
                 });
                 out.unread = look == Look::Withhold && !out.is_password;
             }
-            if depth < MAX_DEPTH
-                && self.store.len() < MAX_NODES
-                && let Ok(children) = e.GetCachedChildren()
-            {
-                let n = children.Length().unwrap_or(0);
-                for i in 0..n {
-                    if self.store.len() >= MAX_NODES {
-                        break;
-                    }
-                    if let Ok(c) = children.GetElement(i) {
+            match found(e.GetCachedChildren()) {
+                Ok(None) => {}
+                Err(_) => self.cut = true,
+                Ok(Some(children)) => {
+                    let n = children.Length().unwrap_or_else(|_| {
+                        self.cut = true;
+                        0
+                    });
+                    for i in 0..n {
+                        if depth >= MAX_DEPTH || self.store.len() >= self.most {
+                            self.cut = true;
+                            break;
+                        }
+                        let Ok(c) = children.GetElement(i) else {
+                            self.cut = true;
+                            continue;
+                        };
                         let child = self.read(&c, under_password || out.is_password, above, depth + 1)?;
                         out.children.push(child);
                     }
@@ -586,6 +648,7 @@ impl Reader {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.cut = false;
         self.began = (self.now)();
         self.left = 0;
         #[cfg(test)]
@@ -599,6 +662,7 @@ impl Reader {
         }
         // Only the target's own top-level windows: no other process is read.
         let windows = probe::windows();
+        let mut failed = None;
         for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -607,9 +671,17 @@ impl Reader {
                 continue; // changed owner between the list and the read
             }
             // SAFETY: a window of the target, checked just above.
-            let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
+            let asked = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) };
+            #[cfg(test)]
+            let asked = self.or_fail(Failing::Windows, asked);
+            let root = match asked {
                 Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
+                // SAFETY: a plain query.
+                Err(_) if !unsafe { IsWindow(Some(probe::hwnd(root))) }.as_bool() => continue, // closed since the list
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
             };
             #[cfg(test)]
             if let Some(f) = self.after_request.take() {
@@ -619,6 +691,13 @@ impl Reader {
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+        }
+        if let Some(e) = failed {
+            // Not one window read: that is no app without elements.
+            if self.last.is_empty() {
+                return Err(unreadable(&e));
+            }
+            self.cut = true;
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
@@ -704,7 +783,7 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use skynet_client_core::privacy::element_table;
     use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
@@ -715,7 +794,7 @@ mod tests {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
-        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG,
+        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
         SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
@@ -745,6 +824,8 @@ mod tests {
     const LONG: usize = 40;
     /// EM_SETPASSWORDCHAR (Winuser.h).
     const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+    /// To the test window (WM_APP): handles nothing for that many ms.
+    const HANG: u32 = 0x8000;
     /// Tells `window_process` that `TestWindow::open` started it.
     const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
 
@@ -841,6 +922,9 @@ mod tests {
             std::io::stdout().flush().unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == HANG {
+                    std::thread::sleep(Duration::from_millis(msg.wParam.0 as u64));
+                }
                 DispatchMessageW(&msg);
             }
         }
@@ -857,13 +941,13 @@ mod tests {
         })
     }
 
-    struct TestWindow {
+    pub(in crate::win) struct TestWindow {
         process: Child,
-        top: isize,
+        pub(in crate::win) top: isize,
         target: TargetBinding,
         /// Kept open: the process still prints to it.
         _out: BufReader<ChildStdout>,
-        _turn: MutexGuard<'static, ()>,
+        _turn: Option<MutexGuard<'static, ()>>,
     }
 
     impl Drop for TestWindow {
@@ -876,9 +960,17 @@ mod tests {
     impl TestWindow {
         /// One at a time: when threads of a process start UI Automation for
         /// the first time at once, CreateCacheRequest fails (0x80004005).
-        fn open() -> TestWindow {
+        pub(in crate::win) fn open() -> TestWindow {
             static TURN: Mutex<()> = Mutex::new(());
-            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            Self::start(Some(TURN.lock().unwrap_or_else(|e| e.into_inner())))
+        }
+
+        /// A second app, while this one (and its turn) is there.
+        fn open_another(&self) -> TestWindow {
+            Self::start(None)
+        }
+
+        fn start(turn: Option<MutexGuard<'static, ()>>) -> TestWindow {
             crate::win::init().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
@@ -906,6 +998,18 @@ mod tests {
                 _out: out,
                 _turn: turn,
             }
+        }
+
+        /// The app handles nothing for `ms` from now on.
+        pub(in crate::win) fn hang(&self, ms: usize) {
+            // SAFETY: a posted message without pointers to the test's own window.
+            unsafe { PostMessageW(Some(probe::hwnd(self.top)), HANG, WPARAM(ms), LPARAM(0)) }.unwrap();
+            std::thread::sleep(Duration::from_millis(100)); // it has begun
+        }
+
+        /// The elements as the session reads them.
+        fn tree(&self, ax: &mut WinAx) -> Result<Vec<AxNode>, String> {
+            ax.tree(self.target, [-30000.0, -30000.0, 400.0, 300.0], [400, 300])
         }
 
         fn control(&self, id: i32) -> HWND {
@@ -1492,6 +1596,132 @@ mod tests {
         assert_eq!(read_at(4_000), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
         assert_eq!(read_at(5_999), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
         assert_eq!(read_at(6_000), ([UNREAD; 5], 0, 0));
+    }
+
+    /// Stops `ax` 200 ms from now; when it did.
+    fn stop_soon(ax: &mut WinAx) -> std::thread::JoinHandle<Instant> {
+        let stop = StopFlag::default();
+        ax.watch_stop(stop.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.raise();
+            Instant::now()
+        })
+    }
+
+    /// The app is held by the test inside the call, so that it does not
+    /// matter which calls Windows answers for an app that hangs (Windows
+    /// Server 2022 presses a classic button of one).
+    #[test]
+    fn a_stop_ends_a_read_and_an_action_at_once_and_other_apps_are_read() {
+        use std::sync::mpsc::{Receiver, channel};
+        let window = TestWindow::open();
+        let mut ax = WinAx::new(true).unwrap();
+        let nodes = window.tree(&mut ax).unwrap();
+        assert!(!ax.cut(), "all of it was read");
+        let (table, _) = element_table(&nodes, window.target, [400, 300]);
+        let field = table.iter().find(|e| e.id.as_deref() == Some("1")).expect("the field is listed");
+        let held = |until: Receiver<()>| -> Option<Box<dyn FnOnce()>> {
+            Some(Box::new(move || {
+                let _ = until.recv();
+            }))
+        };
+
+        let (_release_act, until) = channel();
+        ax.reader.as_mut().unwrap().before_value = held(until);
+        let raised = stop_soon(&mut ax);
+        let acted = ax.act(window.target, field, &AxAction::Insert("x".into()));
+        let took = raised.join().unwrap().elapsed();
+        assert_eq!(acted, Err(STOPPED_BY_USER.into()), "the app was still being asked: nothing is typed");
+        assert!(took < Duration::from_secs(3), "the action held on for {took:?}");
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (release, until) = channel();
+            releases.push(release);
+            let mut reader = Reader::new(true).unwrap();
+            reader.after_request = held(until);
+            ax.reader = Some(reader);
+            let raised = stop_soon(&mut ax);
+            let read = window.tree(&mut ax);
+            let took = raised.join().unwrap().elapsed();
+            assert_eq!(read.unwrap_err(), STOPPED_BY_USER);
+            assert!(took < Duration::from_secs(4), "the read held on for {took:?}");
+        }
+        // Three calls are unanswered: no more are made to this app.
+        ax.watch_stop(StopFlag::default());
+        let begun = Instant::now();
+        assert_eq!(window.tree(&mut ax).unwrap_err(), NO_TREE);
+        assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
+        // Another app answers as ever.
+        let other = window.open_another();
+        let nodes = other.tree(&mut WinAx::new(true).unwrap()).unwrap();
+        assert!(node(&nodes, &PLAIN_ID.to_string()).is_some());
+    }
+
+    /// An app that really hangs: the read ends with the stop, not after it.
+    #[test]
+    fn a_stop_ends_a_read_of_an_app_that_hangs() {
+        let window = TestWindow::open();
+        let mut ax = WinAx::new(true).unwrap();
+        window.hang(60_000);
+        let raised = stop_soon(&mut ax);
+        let read = window.tree(&mut ax);
+        let took = raised.join().unwrap().elapsed();
+        assert_eq!(read.unwrap_err(), STOPPED_BY_USER);
+        assert!(took < Duration::from_secs(4), "the read held on for {took:?}");
+        // Stopped already: nothing is asked, and the reader is kept.
+        ax.reader = Some(Reader::new(true).unwrap());
+        assert_eq!(window.tree(&mut ax).unwrap_err(), STOPPED_BY_USER);
+        assert!(ax.reader.is_some());
+    }
+
+    #[test]
+    fn an_action_that_began_before_the_stop_may_have_taken_effect() {
+        let said = |why, begun: bool| {
+            let claim = Claim::default();
+            assert!(!begun || claim.clone().begin());
+            not_answered(why, &claim)
+        };
+        assert_eq!(said(Unanswered::Cancelled, false), STOPPED_BY_USER);
+        assert_eq!(said(Unanswered::Failed, false), NOT_ACTED);
+        // The brain knows an action that may have happened by "uia: act:".
+        for why in [Unanswered::Cancelled, Unanswered::Failed] {
+            let said = said(why, true);
+            assert!(said.starts_with("uia: act: ") && said.contains("may or may not have taken effect"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_is_no_app_without_elements() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        reader.failing = Some(Failing::Windows);
+        let read = reader.tree(window.target, [-30000.0, -30000.0, 400.0, 300.0], [400, 300]);
+        let why = read.unwrap_err();
+        assert!(why.starts_with("uia: the app's elements could not be read: "), "{why}");
+        assert!(unreadable(&E_ACCESSDENIED.into()).contains("administrator"));
+        // It answers again: read whole.
+        reader.failing = None;
+        window.read(&mut reader);
+        assert!(!reader.cut);
+    }
+
+    #[test]
+    fn a_read_that_leaves_elements_out_says_so() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        window.read(&mut reader);
+        let all = reader.store.len();
+        assert!(!reader.cut);
+        reader.most = all - 1;
+        window.read(&mut reader);
+        assert_eq!(reader.store.len(), all - 1);
+        assert!(reader.cut);
+        // Exactly as many as fit: nothing is left out.
+        reader.most = all;
+        window.read(&mut reader);
+        assert_eq!(reader.store.len(), all);
+        assert!(!reader.cut);
     }
 
     #[test]
