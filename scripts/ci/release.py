@@ -1,6 +1,7 @@
 """What release.yml decides and publishes. Stdlib and `gh` only.
 
     python3 scripts/ci/release.py plan             before any build: may this commit be released?
+    python3 scripts/ci/release.py previous         the published setup that the upgrade test starts from
     python3 scripts/ci/release.py ready <dist>     before the attestation: can the release take these files?
     python3 scripts/ci/release.py publish <dist>   upload the checked files and make the release public
 
@@ -33,6 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Public without files since (\S+)\.)? -->")
 # Who GitHub says uploaded a file, when it was this workflow with its own token.
 UPLOADER = "github-actions[bot]"
+CI = ".github/workflows/ci.yml"
+SETUP = "SkyNet-Setup.exe"
 
 
 class Refused(Exception):
@@ -68,13 +71,42 @@ def check_tag(root: Path, ref: str, tag: str) -> None:
     head = commit_of(root, "HEAD")
     if commit_of(root, ref) != head:
         raise Refused(f"{tag} no longer names {head}, the commit of this run")
-    # Everything on main went through a pull request and its checks.
+    # Everything on main went through a pull request.
     main = commit_of(root, "refs/remotes/origin/main")
     on_main = git(root, "merge-base", "--is-ancestor", head, main)
     if on_main.returncode == 1:
         raise Refused(f"{tag} is {head}, which is not on main: merge it first")
     if on_main.returncode != 0:
         raise Refused(f"cannot tell whether {tag} is on main: {on_main.stderr.strip()}")
+
+
+def ci_jobs(text: str) -> list[str]:
+    """The names of a workflow's jobs, as GitHub names their checks. A name
+    this cannot read (a matrix) matches no check, so its job counts as not run."""
+    _, _, jobs = text.partition("\njobs:\n")
+    names = []
+    for key, block in re.findall(r"^  ([\w-]+):[ ]*\n((?:(?:    .*)?\n)*)", jobs + "\n", re.M):
+        name = re.search(r"^    name:[ ]+(.+?)[ ]*$", block, re.M)
+        names.append(name.group(1).strip("\"'") if name else key)
+    return names
+
+
+def check_ci(root: Path, repo: str, commit: str) -> None:
+    """Every job of the commit's own ci.yml ran for it and succeeded. Being on
+    main does not say so: its CI may have failed there, or still run."""
+    jobs = ci_jobs((root / CI).read_text(encoding="utf-8"))
+    if not jobs:
+        raise Refused(f"no jobs found in {CI}")
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{commit}/check-runs?per_page=100"))
+    runs = [r for page in pages for r in page["check_runs"] if (r.get("app") or {}).get("slug") == "github-actions"]
+    bad = []
+    for job in jobs:
+        got = {r["conclusion"] or r["status"] for r in runs if r["name"] == job} or {"did not run"}
+        if got != {"success"}:
+            bad.append(f"{job}: {', '.join(sorted(got - {'success'}))}")
+    if bad:
+        why = f"the CI of {commit} is not green; nothing was published. Once it is, run this again."
+        raise Refused("\n".join([why, *bad]))
 
 
 def plan(root: Path, ref: str, tag: str, repo: str, publishing: bool) -> dict[str, str]:
@@ -88,9 +120,40 @@ def plan(root: Path, ref: str, tag: str, repo: str, publishing: bool) -> dict[st
     notes = f"docs/release-notes/v{version}.md"
     if not (root / notes).is_file():
         raise Refused(f"no {notes}")
+    commit = commit_of(root, "HEAD")
     if publishing:
+        check_ci(root, repo, commit)
         ready(repo, tag)
-    return {"version": version, "commit": commit_of(root, "HEAD")}
+    return {"version": version, "commit": commit}
+
+
+def releases(repo: str) -> list[dict]:
+    """All of them. (Drafts are only listed for a token that can write.)"""
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+    return [r for page in pages for r in page]
+
+
+def number(version: str) -> tuple[int, ...]:
+    return tuple(map(int, version.split(".")))
+
+
+def previous(repo: str, version: str) -> dict[str, str]:
+    """The newest public release before `version` with a Windows setup, for
+    smoke-setup.ps1 to upgrade from, and the SHA-256 GitHub shows for it."""
+    older = {}
+    for r in releases(repo):
+        setup = next((a for a in r["assets"] if a["name"] == SETUP), None)
+        if setup is None or r["draft"] or r["prerelease"] or not versions.TAG.fullmatch(r["tag_name"]):
+            continue
+        if number(r["tag_name"][1:]) < number(version):
+            older[r["tag_name"][1:]] = setup["digest"] or ""
+    if not older:
+        raise Refused(f"no release before {version} has a {SETUP} to test the upgrade with")
+    newest = max(older, key=number)
+    kind, _, sha256 = older[newest].partition(":")
+    if kind != "sha256" or not sha256:
+        raise Refused(f"GitHub shows no SHA-256 for the {SETUP} of v{newest}")
+    return {"previous": newest, "previous_sha256": sha256}
 
 
 # ---------------------------------------------------------------- the hidden draft
@@ -145,10 +208,8 @@ def complete(release: dict, dist: Path) -> bool:
 
 def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
     """The tag's release if there is one, or Refused when it can neither take
-    the files in dist nor has them already. `plan` has no files yet. (Drafts are
-    only listed for a token that can write.)"""
-    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
-    found = [r for page in pages for r in page if r["tag_name"] == tag]
+    the files in dist nor has them already. `plan` has no files yet."""
+    found = [r for r in releases(repo) if r["tag_name"] == tag]
     if len(found) > 1:
         raise Refused(f"{tag} has {len(found)} releases or drafts: delete the wrong ones by hand first")
     if not found:
@@ -219,10 +280,16 @@ def publish(repo: str, tag: str, dist: Path, notes: str) -> bool:
 
 
 # ---------------------------------------------------------------- main
+def write_outputs(out: dict[str, str]) -> None:
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+        f.writelines(f"{k}={v}\n" for k, v in out.items())
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("plan")
+    sub.add_parser("previous")
     for name in ("ready", "publish"):
         sub.add_parser(name).add_argument("dist", type=Path)
     args = ap.parse_args(argv)
@@ -233,8 +300,11 @@ def main(argv: list[str] | None = None) -> int:
             out = plan(ROOT, ref, tag, repo, publishing)
             what = f"release {tag}" if publishing else f"dry run of {ref}, nothing will be published"
             print(f"{what}: version {out['version']}, commit {out['commit']}")
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-                f.writelines(f"{k}={v}\n" for k, v in out.items())
+            write_outputs(out)
+        elif args.cmd == "previous":
+            out = previous(repo, versions.found(ROOT)[versions.PLACES[0][0]] or "")
+            print(f"the upgrade test starts from {out['previous']} (SHA-256 {out['previous_sha256']})")
+            write_outputs(out)
         elif args.cmd == "ready":
             ready(repo, tag, args.dist)
             print(f"{tag} can take the files, or has them already")

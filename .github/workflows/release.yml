@@ -1,9 +1,11 @@
 # A release: push a tag `vX.Y.Z` of a commit on main. (Or run this by hand:
 # choose the tag under "Use workflow from" and turn "dry run" off.) Four steps:
-#   plan     the tag is on main; it, every version in the source and the
-#            release notes agree; nothing is published for it yet
-#   builds   SkyNet-Setup.exe (installed, run and removed on a clean Windows
-#            runner), SkyNet-macOS.dmg (unsigned) and
+#   plan     the tag is on main and that commit's CI is green; the tag, every
+#            version in the source and the release notes agree; nothing is
+#            published for it yet
+#   builds   SkyNet-Setup.exe (installed, used, removed and installed over
+#            the previous release on a clean Windows runner),
+#            SkyNet-macOS.dmg (unsigned) and
 #            SkyNet-linux-x86_64.AppImage, each checked where it was built
 #   gather   all three files and one SHA256SUMS.txt, or nothing
 #   release  attests and publishes them, with docs/release-notes/<tag>.md
@@ -41,6 +43,8 @@ on:
       - "scripts/brain-lock*.txt"
       - "scripts/build_dmg.sh"
       - "scripts/check_dmg.sh"
+      - "scripts/ci/install-wix.ps1"
+      - "scripts/ci/msi.ps1"
       - "scripts/ci/release.py"
       - "scripts/ci/release_files.py"
       - "scripts/ci/smoke-setup.ps1"
@@ -63,12 +67,17 @@ jobs:
     name: Check the tag, the versions and the notes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read # the CI of the commit must be green
     env:
       # The same condition as the release job's `if`.
       PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
     outputs:
       commit: ${{ steps.plan.outputs.commit }}
       version: ${{ steps.plan.outputs.version }}
+      previous: ${{ steps.previous.outputs.previous }}
+      previous_sha256: ${{ steps.previous.outputs.previous_sha256 }}
     steps:
       # The whole history: a release must be on main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,11 +88,17 @@ jobs:
 
       # The builds take this commit, so all three come from the same source
       # even if the tag moves meanwhile.
-      - name: Check the tag, the versions, the notes and the release
+      - name: Check the tag, its CI, the versions, the notes and the release
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/release.py plan
+
+      - name: Find the release that the setup is tried over
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release.py previous
 
   setup:
     name: Build and try the setup
@@ -93,7 +108,6 @@ jobs:
     env:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
-      WIX_VERSION: 5.0.2
       VERSION: ${{ needs.plan.outputs.version }}
     defaults:
       run:
@@ -114,24 +128,36 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
 
-      - name: Install WiX
+      - name: Install WiX, its packages checked by SHA-256
         run: |
-          dotnet tool install --global wix --version $env:WIX_VERSION
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\install-wix.ps1
           if ($LASTEXITCODE -ne 0) { throw 'installing WiX failed' }
-          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
-          $tools | Out-File -Append -Encoding ascii $env:GITHUB_PATH
-          $env:PATH = "$tools;$env:PATH"
-          foreach ($ext in 'WixToolset.Bal.wixext', 'WixToolset.Util.wixext') {
-            wix extension add -g "$ext/$env:WIX_VERSION"
-            if ($LASTEXITCODE -ne 0) { throw "installing $ext failed" }
-          }
+          Join-Path $env:USERPROFILE '.dotnet\tools' | Out-File -Append -Encoding ascii $env:GITHUB_PATH
 
       - name: Build SkyNet-Setup.exe
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN
 
-      - name: Install it, run it, remove it
-        timeout-minutes: 20
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\smoke-setup.ps1 -Setup clients\target\dist\SkyNet-Setup.exe -Version $env:VERSION
+      - name: Download the previous release's setup and check its SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          PREVIOUS_SHA256: ${{ needs.plan.outputs.previous_sha256 }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'previous'
+          gh release download "v$env:PREVIOUS" --repo $env:GITHUB_REPOSITORY --pattern SkyNet-Setup.exe --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "downloading the setup of v$env:PREVIOUS failed" }
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $dir 'SkyNet-Setup.exe')).Hash
+          if ($hash -ne $env:PREVIOUS_SHA256) { throw "the setup of v$env:PREVIOUS has the SHA-256 $hash, not $env:PREVIOUS_SHA256" }
+
+      - name: Install it, use it, remove it, and upgrade the previous release
+        timeout-minutes: 30
+        env:
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\smoke-setup.ps1
+          -Setup clients\target\dist\SkyNet-Setup.exe -Version $env:VERSION
+          -Msi "clients\target\msi\SkyNet-$env:VERSION-x64.msi"
+          -PreviousSetup "$env:RUNNER_TEMP\previous\SkyNet-Setup.exe" -PreviousVersion $env:PREVIOUS
 
       - name: Keep the setup's logs when something failed
         if: failure()
