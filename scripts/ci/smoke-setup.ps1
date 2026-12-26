@@ -93,10 +93,12 @@ function Get-AppEntry {
     }
 }
 
-# The processes of the installed SkyNet.
+# The processes of the installed SkyNet. Path is read once: it turns null when the
+# process ends, also between two reads.
 function Get-Running {
     Get-Process -Name skynet, skynet-brain -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and $_.Path.StartsWith("$installed\", [StringComparison]::OrdinalIgnoreCase)
+        $path = $_.Path
+        $path -and $path.StartsWith("$installed\", [StringComparison]::OrdinalIgnoreCase)
     }
 }
 
@@ -182,7 +184,10 @@ function Invoke-DryRun {
         $port = Wait-Until "the brain's control file" 30 {
             $ids = @(Get-Running | ForEach-Object { $_.Id })
             Get-ChildItem (Join-Path $env:USERPROFILE '.skynet') -Filter 'control-*.json' -ErrorAction SilentlyContinue | ForEach-Object {
-                $file = Get-Content -Raw $_.FullName | ConvertFrom-Json
+                # A starting brain removes the files of ended ones, also while this reads.
+                $text = Get-Content -Raw $_.FullName -ErrorAction SilentlyContinue
+                if (-not $text) { return }
+                $file = $text | ConvertFrom-Json
                 if ($file.app -and $ids -contains $file.pid) { $file.ws_port }
             } | Select-Object -First 1
         }
