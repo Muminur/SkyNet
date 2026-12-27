@@ -90,8 +90,10 @@ impl Listening {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         if talk {
-            let _ = out.send(Cmd::Talk(id));
+            let _ = out.send(crate::session::asked_now(Cmd::Talk(id)));
         }
+        // However this ends, also when the thread does not start.
+        let over = Over { out: out.clone(), id: talk.then_some(id) };
         let (end, ended) = channel::<bool>();
         let close = source.closer();
         // What a source that was closed still says, and then that it is over.
@@ -99,8 +101,7 @@ impl Listening {
         let thread = std::thread::Builder::new()
             .name("skynet-listen".into())
             .spawn(move || {
-                // However this ends.
-                let over = Over { out: out.clone(), id: talk.then_some(id) };
+                let over = over; // (dropped before the microphone)
                 let start = Instant::now();
                 let mut gate = Gate::default();
                 let send = |chunks: Vec<Vec<u8>>| {
@@ -516,6 +517,7 @@ mod tests {
     fn drain(rx: &Receiver<Cmd>) -> Vec<String> {
         let mut seen = vec![];
         while let Ok(c) = rx.recv_timeout(Duration::from_millis(500)) {
+            let c = if let Cmd::At(_, c) = c { *c } else { c };
             seen.push(match c {
                 Cmd::Said(_, pcm) | Cmd::Audio(pcm) => format!("audio {}", pcm[0]),
                 Cmd::AudioEnd(_) => "end".into(),
@@ -646,7 +648,8 @@ mod tests {
         let (mic, chunks) = channel();
         let (out, cmds) = channel();
         let talking = std::cell::RefCell::new(Some(Listening::start(chunks, out, true).unwrap()));
-        let Ok(Cmd::Talk(id)) = cmds.try_recv() else { panic!("told when the keys go down, not with the first words") };
+        let Ok(Cmd::At(_, talk)) = cmds.try_recv() else { panic!("told when the keys go down, not with the first words") };
+        let Cmd::Talk(id) = *talk else { panic!("not a talk") };
         mic.send(vec![1, 0]).unwrap();
         std::thread::sleep(HOLD);
         assert!(end_talk(&talking));

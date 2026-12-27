@@ -420,7 +420,7 @@ mod tests {
         std::thread::sleep(MIN_HOLD + Duration::from_millis(500));
         let t0 = Instant::now();
         key(false, 1.0);
-        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Talk(_))), "a new talk");
+        assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::At(_, c)) if matches!(*c, Cmd::Talk(_))), "a new talk");
         assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Said(..))), "what was heard comes first");
         assert!(matches!(sent.recv_timeout(Duration::from_secs(5)), Ok(Cmd::AudioEnd(_))), "then the end");
         assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());

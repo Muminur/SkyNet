@@ -206,8 +206,9 @@ masked, and once the client typed it, its text (three characters or more)
 is masked in this session's own records from then on and the running
 task's title is told again masked (`learn_unsure`), with no other record
 rewritten and nothing learned as a password. A learned text is also masked
-as a command line spells it (with `\"`, `\\`, `\n`) and, in the confirm
-pill, in the text that would be typed. If the client then finds an
+as a command line spells it (with `\"`, `\\`, `\n`). The confirm pill masks
+only known passwords, in the text that would be typed; a text typed after
+"could not check" is shown there in full, so you see what you approve. If the client then finds an
 ordinary field it refuses the confirmed line, the brain runs it through
 the gate again as an ordinary line (the whole typed line, with the held
 keys as they were before it first ran), nothing is learned, and it is

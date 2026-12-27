@@ -2008,7 +2008,7 @@ mod app {
             replay: {
                 let cmds = cmds.clone();
                 Box::new(move |text| {
-                    let _ = cmds.send(Cmd::Replay(text));
+                    let _ = cmds.send(session::asked_now(Cmd::Replay(text)));
                 })
             },
             copy: Box::new(system::copy),
@@ -2247,6 +2247,7 @@ mod app {
                 if text.trim().is_empty() {
                     return true;
                 }
+                let asked = session::asked_now(Cmd::Ask(text.to_string())); // looking for the app may take a while
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow().clone();
                 let refused = bind_first(&s).or_else(|| lock(&changes).not_sent().map(str::to_owned));
@@ -2257,7 +2258,7 @@ mod app {
                         skynet_windows::win::front::give_back();
                     }
                     lock(&changes).asked(Instant::now());
-                    let _ = cmds.send(Cmd::Ask(text.to_string()));
+                    let _ = cmds.send(asked);
                 }
                 // (Sent: what an earlier request was told is not about this one.)
                 if let Some(p) = pw.upgrade() {
@@ -3076,7 +3077,10 @@ mod app {
                                 }
                                 continue;
                             }
+                            let stops = skynet_app::hotkey::escapes(session::JUST_SENT);
                             match listen(&cmds, &settings.borrow().mic_device, true) {
+                                // Esc twice while the microphone opened.
+                                Ok(l) if skynet_app::hotkey::escapes(Duration::ZERO) != stops => l.cancel(),
                                 Ok(l) => {
                                     *talking.borrow_mut() = Some(l);
                                     if let Some(p) = pw.upgrade() {
@@ -3504,7 +3508,7 @@ mod app {
                     let prepare = Cmd::Prepare(Box::new(move || prepare_target(&sup, &keys, &dry).map(Some)));
                     let sent = cmds
                         .send(prepare)
-                        .and_then(|_| cmds.send(Cmd::Ask(onboarding::TRY_TEXT.into())))
+                        .and_then(|_| cmds.send(session::asked_now(Cmd::Ask(onboarding::TRY_TEXT.into()))))
                         .map_err(|_| "the session has ended".to_string());
                     if let Err(e) = sent {
                         let _ = slint::invoke_from_event_loop(move || to_try(&Event::Error(e)));

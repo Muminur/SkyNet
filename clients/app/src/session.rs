@@ -102,6 +102,14 @@ pub enum Cmd {
     /// connected, and again at the start of every later session.
     Memory(String),
     Quit,
+    /// One of the above, with the count of Esc twice when it was asked (`asked_now`).
+    At(u64, Box<Cmd>),
+}
+
+/// `cmd` as the person asks for it now. The session's thread may take it much
+/// later: an Esc twice pressed meanwhile came after it.
+pub fn asked_now(cmd: Cmd) -> Cmd {
+    Cmd::At(crate::hotkey::escapes(JUST_SENT), Box::new(cmd))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,6 +444,7 @@ fn is_request(c: &Cmd) -> bool {
         | Cmd::Audio(_)
         | Cmd::Live { on: true, .. } => true,
         Cmd::Prepare(_) | Cmd::Connect(_) | Cmd::Stop | Cmd::Live { on: false, .. } | Cmd::Memory(_) | Cmd::Quit => false,
+        Cmd::At(_, c) => is_request(c),
     }
 }
 
@@ -869,7 +878,7 @@ fn session<T: Transport>(
         // A capture found Background's app closed under this session.
         let mut gone = false;
         match cmd {
-            Some(Cmd::Prepare(_)) => unreachable!("resolved before dispatch"),
+            Some(Cmd::Prepare(_) | Cmd::At(..)) => unreachable!("resolved before dispatch"),
             Some(Cmd::Quit) => {
                 if live.end()
                     && let Some(c) = client.as_mut()
@@ -1391,9 +1400,9 @@ fn unless_stopped(why: String) -> Option<String> {
     (why != STOPPED_BY_USER).then_some(why)
 }
 
-/// What `pass_on` gets this soon after Esc twice was sent before it: on a busy
-/// PC its turn comes late, and nobody asks for something that fast.
-const JUST_SENT: Duration = Duration::from_millis(100);
+/// What is asked this soon after Esc twice was asked before it: on a busy PC the
+/// UI's turn (or `pass_on`'s) comes late, and nobody asks for something that fast.
+pub const JUST_SENT: Duration = Duration::from_millis(100);
 
 /// The requests from `from`, in order, on a channel of the session's own; after
 /// each one (and after the last, when the UI goes away) the session is woken.
@@ -1411,8 +1420,12 @@ fn pass_on(
     };
     std::thread::spawn(move || {
         for cmd in from {
+            let (at, cmd) = match cmd {
+                Cmd::At(at, c) => (at, *c),
+                c => (escapes(JUST_SENT), c),
+            };
             let quit = matches!(cmd, Cmd::Quit);
-            if tx.send((escapes(JUST_SENT), cmd)).is_err() {
+            if tx.send((at, cmd)).is_err() {
                 return; // the session ended
             }
             wake();
@@ -1539,12 +1552,13 @@ struct Secrets {
     texts: Vec<String>,
     unsure: Vec<String>,
     held: Vec<String>,
-    /// What was learned, for the confirm pill (`Known`).
+    /// The known passwords (`texts`), for the confirm pill (`Known`).
     known: Known,
 }
 
-/// The texts a session learned (`Secrets::learned`), as its confirm pill,
-/// which is asked from inside the client, sees them.
+/// The passwords a session learned (`Secrets::texts`), as its confirm pill,
+/// which is asked from inside the client, sees them. Not the texts that only may
+/// be one (`unsure`): the person must see what they approve.
 type Known = Arc<Mutex<Vec<String>>>;
 
 impl Secrets {
@@ -1560,7 +1574,7 @@ impl Secrets {
     }
 
     fn publish(&self) {
-        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self.learned();
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self.texts.clone();
     }
 
     /// Learn the text `line` types, when it is known to be a password entry
@@ -1594,7 +1608,6 @@ impl Secrets {
             return false;
         }
         keep(&mut self.unsure, t);
-        self.publish();
         true
     }
 
@@ -5657,11 +5670,9 @@ mod tests {
         assert_eq!(s.scrub_out("denied: type \"a\\\"b\"", &Lines::new()), format!("denied: type \"{PASSWORD_MASK}\""));
     }
 
-    /// The same in a session: the pill, the planned line and the step.
-    #[test]
-    fn the_pill_and_the_step_never_show_a_learned_password() {
-        let password = "a \\long\" password that the pill would shorten, at 60 characters or so";
-        let line = format!("type \"{}\"", crate::userfile::in_line(password));
+    /// `first` typed after a yes to its `reason`, then `second` after a yes to
+    /// "this sends a message": the text of both pills, and all the UI was told.
+    fn two_pills(reason: &str, first: &str, second: &str) -> (Vec<String>, String) {
         let (mut transports, mut brains) = brains(1);
         let (seen, notify) = seeing();
         let (tx, rx) = channel();
@@ -5701,7 +5712,7 @@ mod tests {
             }
         });
         let brain = &mut brains[0];
-        for (i, reason) in [skynet_client_core::protocol::CONFIRM_SECURE_ENTRY, "this sends a message"].into_iter().enumerate() {
+        for (i, (reason, line)) in [(reason, first), ("this sends a message", second)].into_iter().enumerate() {
             let id = format!("c_{i}");
             say(brain, ev::SAFETY_FINISHED, json!({"cmd_id": id, "outcome": "confirm", "reason": reason}));
             say(brain, "confirm.request", json!({"confirm_id": format!("k_{i}"), "cmd_id": id, "summary": line, "countdown_s": 60}));
@@ -5711,13 +5722,32 @@ mod tests {
         }
         let shown = answered.join().unwrap();
         assert_eq!(shown.len(), 2);
-        assert!(shown[1].contains(PASSWORD_MASK), "{shown:?}");
         let ran = |s: &Event| matches!(s, Event::Step { .. });
         assert!(until(|| seen.lock().unwrap().iter().filter(|e| ran(e)).count() == 2));
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
-        let told = format!("{shown:?} {:?}", seen.lock().unwrap());
+        let told = format!("{:?}", seen.lock().unwrap());
+        (shown, told)
+    }
+
+    /// The same in a session: the pill, the planned line and the step.
+    #[test]
+    fn the_pill_and_the_step_never_show_a_learned_password() {
+        let password = "a \\long\" password that the pill would shorten, at 60 characters or so";
+        let line = format!("type \"{}\"", crate::userfile::in_line(password));
+        let (shown, told) = two_pills(skynet_client_core::protocol::CONFIRM_SECURE_ENTRY, &line, &line);
+        assert!(shown[1].contains(PASSWORD_MASK), "{shown:?}");
+        let told = format!("{shown:?} {told}");
         assert!(!told.contains("long") && !told.contains("shorten"), "{told}");
+    }
+
+    /// Typed after "could not check", it is not known to be a password: the
+    /// person sees what they approve next in full. The records stay masked.
+    #[test]
+    fn a_pill_shows_a_text_that_only_may_be_a_password() {
+        let (shown, told) = two_pills(CONFIRM_SECURE_UNCHECKED, "type \"100\"", "type \"pay 100 to Sam\"");
+        assert!(shown[1].contains("pay 100 to Sam"), "{shown:?}");
+        assert!(!told.contains("pay 100") && told.contains(&format!("pay {PASSWORD_MASK} to Sam")), "{told}");
     }
 
     /// The Enter typed with it, and the other quote.
@@ -5753,6 +5783,8 @@ mod tests {
                 queue.send(Cmd::Ask("delete it".into())).unwrap();
                 std::thread::sleep(PASSED_ON);
                 escapes.fetch_add(1, Ordering::SeqCst);
+                // Sent before the keys, passed on after them.
+                queue.send(Cmd::At(0, Box::new(Cmd::Ask("delete it too".into())))).unwrap();
                 queue.send(Cmd::Ask("open the calendar".into())).unwrap();
                 queue.send(Cmd::Talk(1)).unwrap();
                 std::thread::sleep(PASSED_ON);
