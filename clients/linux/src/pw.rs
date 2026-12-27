@@ -64,7 +64,7 @@ struct Negotiated {
 }
 
 impl PipeWireFrames {
-    pub fn start(fd: zbus::zvariant::OwnedFd, node: u32) -> Result<PipeWireFrames, String> {
+    pub fn start(fd: zbus::OwnedFd, node: u32) -> Result<PipeWireFrames, String> {
         let fd: std::os::fd::OwnedFd = fd.into();
         let sharing = Sharing::default();
         let (stop, stop_rx) = pw::channel::channel::<()>();
