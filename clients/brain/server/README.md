@@ -822,7 +822,7 @@ All offline; every URL is http://127.0.0.1.
 - `image.rs` and `privacy.rs` unit tests: the encoder round trip through
   the decoder, zoom sizes as Pillow computes them, lit-outside shares and
   the frame guard's hold, pass and trip.
-- `tests/background_windows.rs`: Background on Windows over the wire. A line the client refuses (a shortcut with a modifier, a point outside the window, an element that takes no text, an app error) comes back as a hint and the model replans, up to two times in a row; a failed `uia: act:` or `input: post:` line is worded as maybe taken effect, not as not run. Safety denials, stops and secure fields still end the task. The model is told Background on Windows has no modifier shortcuts, instant commands with modifiers go to the model, and only typing is judged by the screen.
+- `tests/background_windows.rs`: Background on Windows over the wire. A line the client refuses (a shortcut with a modifier, a point outside the window, an element that takes no text, an app error) comes back as a hint and the model replans, up to two times in a row; a failed `uia: act:` or `input: post:` line is worded as maybe taken effect, not as not run. Safety denials, stops and secure fields still end the task. The model is told Background on Windows has no modifier shortcuts, instant commands with modifiers go to the model, and only typing is judged by the screen. With the `local` decider a `done` written together with an action is confirmed on a new picture; a line that was never posted does not wait for the screen; a step's clocks are filled in.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
@@ -904,9 +904,15 @@ All offline; every URL is http://127.0.0.1.
   matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
   scripts by code point range, without full NFKC or name tables.
 - Run logs: the `turn` record has no `context` (Python's leaves out
-  private hints; this brain logs none), and timings have no app-response
-  or feedback clocks (no screen-change watchers yet), so replay shows `-`
-  there. `input_tokens` and `output_tokens` are what a chat-completions
+  private hints; this brain logs none). The app-response and feedback
+  clocks come from the wait after a turn, so only its last line that acted
+  has them (Python watches each line); the others show `-` in replay. Both
+  brains log the waits before a turn in its `turn` record (`settle_ms`,
+  `quiet_ms`; only when there was one), the time spent on the model in
+  `turn_done` (`model_ms`), and per line, in the `extra` of its `timing`,
+  `gate_ms` (until it was sent, the user's answer included) and `ack_ms`.
+  `clock.report` carries the same clocks as Python's: one report when the
+  line ran, one more when the app's answer was seen. `input_tokens` and `output_tokens` are what a chat-completions
   server reports at the end of its stream (`openrouter:`, `deepseek:`,
   `vercel:`, local servers), and null for the other providers, for a server
   that reports none and for a turn that ended early. `cached_tokens` (how
@@ -914,7 +920,26 @@ All offline; every URL is http://127.0.0.1.
   (`openrouter:` only) are there only when they were reported.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
-  turn) are as in Python. The watch ends with its turn.
+  turn) are as in Python. The watch ends with its turn: a question it may
+  still be asking the decider is given up, and its answer changes nothing.
+- Between two turns (both brains): the wait for the screen to react
+  (`app_response_timeout_s`) comes only after a line that may have changed
+  the app, and once for it. A line known to have posted nothing (refused by
+  the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
+  any other failure does, `off_target_window` too (on Windows the app's window
+  can go away part way through a line). So does any refusal while a key or
+  button is held: the client lets go of it when a line fails. Letting go
+  (`release`) is waited for like an action. Then the picture has to rest for
+  300 ms (longer than the 250 ms between two pictures of the macOS client), or
+  for 400 ms while the early step_done question is out, 1 s at most.
+- `done`: the decider judges it (`step_done`); Nemotron, which gets no
+  picture, does so from the text alone. `local` cannot, and gives no
+  verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action
+  gets one more turn to look at the result. A `done` that is not accepted
+  four times in a row ends the task as unverified, three replies in a row
+  without a command end it as stuck (there Python's message does not quote
+  the model), and Python does not count turns that change nothing on screen: its
+  turn limit is lower.
 - Each connection has two threads: one waits for the client's events, one
   sends what the session queues, in order and as soon as it is queued. A
   client that lets one write to the socket wait for 30 seconds counts as
@@ -922,8 +947,9 @@ All offline; every URL is http://127.0.0.1.
 - Frames: the JPEG header is read, not decoded (except for `inspect`,
   `copy`, the frame guard and a late pixel line). A pixel line planned on a
   frame over 1.5 s old is refused as `stale_target` only when the picture
-  changed at its target, as in Python; five such refusals in a row end the
-  task (Python has no such limit).
+  changed at its target; five such refusals in a row, the client's own
+  included, end the task. After each the next turn waits up to 10 s for a
+  newer picture (a capture that is starting needs about 5 s). As in Python.
 - A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
   bytes differ (a blinking caret), as in Python. Such a frame only ends the
   wait after a line (the caret in a field just clicked), and then a click,

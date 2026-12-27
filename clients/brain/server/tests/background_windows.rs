@@ -56,14 +56,20 @@ fn brain(m: &Mock) -> Brain {
 }
 
 fn brain_that(m: &Mock, answers: &str) -> Brain {
+    // The screen is given half a second to react, not a second and a half.
+    brain_with(m, answers, "fake", "0.5")
+}
+
+/// `brain_that` with this decider, and this long (seconds) for the screen to
+/// react to a line.
+fn brain_with(m: &Mock, answers: &str, decider: &str, response_s: &str) -> Brain {
     let home = home();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skynet-brain"));
-    cmd.args(["--port", "0", "--print-port", "--provider", "ollama:test", "--decider", "fake"]);
+    cmd.args(["--port", "0", "--print-port", "--provider", "ollama:test", "--decider", decider]);
     cmd.env("USERPROFILE", &home).env("HOME", &home).env_remove("SKYNET_DATA_DIR");
     cmd.env("SKYNET_OLLAMA_BASE_URL", format!("{}/v1", m.base));
     cmd.env("SKYNET_FAKE_ANSWERS", answers).env("SKYNET_DRIVE_ALLOWED", "1");
-    // The screen is given half a second to react, not a second and a half.
-    cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", "0.5");
+    cmd.env("SKYNET_APP_RESPONSE_TIMEOUT_S", response_s);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -89,6 +95,8 @@ struct Raw {
     /// After every click a caret at once, and the new picture only a moment
     /// later: after the wait for the screen, in the pause before the next turn.
     clicks_late: bool,
+    /// The same for every `press`: a new picture each time, for a press that is refused.
+    presses_blink: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +117,7 @@ impl Raw {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false }
+        Raw { ws, seq: 0, seen: vec![], refuse: vec![], after_type: None, clicks_show: false, clicks_blink: false, clicks_late: false, presses_blink: false }
     }
 
     fn send(&mut self, kind: &str, data: Value) {
@@ -194,6 +202,10 @@ impl Raw {
                         let meta = json!({"captured": at + 0.5, "changed_rect": [100, 100, 800, 500]});
                         self.send_frame(at + 0.5, format!("picture {}", self.seq).as_bytes(), meta);
                     }
+                    if self.presses_blink && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("press"))) {
+                        let at = 5.0 + self.seq as f64;
+                        self.send_frame(at, format!("video {}", self.seq).as_bytes(), json!({"captured": at, "changed_rect": [0, 0, 900, 700]}));
+                    }
                     if self.clicks_blink && cmds.iter().any(|c| c["line"].as_str().is_some_and(|l| l.starts_with("click"))) {
                         let at = 5.0 + self.seq as f64;
                         let caret = format!("caret {}", self.seq);
@@ -260,8 +272,13 @@ fn start_with(replies: Vec<Reply>, data: Value) -> (Mock, Brain, Raw) {
 }
 
 fn start_that(replies: Vec<Reply>, data: Value, answers: &str) -> (Mock, Brain, Raw) {
+    start_on(replies, data, |m| brain_that(m, answers))
+}
+
+/// `start_that` on Windows Background with the brain `make` starts.
+fn start_on(replies: Vec<Reply>, data: Value, make: impl Fn(&Mock) -> Brain) -> (Mock, Brain, Raw) {
     let m = serve(replies);
-    let b = brain_that(&m, answers);
+    let b = make(&m);
     let mut raw = Raw::connect(&b);
     raw.send("session.create", data);
     raw.run(|m| m["type"] == "session.created").expect("session.created");
@@ -876,4 +893,169 @@ fn a_dry_run_that_never_ends_is_stopped() {
         start((0..40).map(|i| chat(&format!("click {} 300\n", 200 + i * 10))).collect(), "dry-run", "windows");
     assert_eq!(ask(&mut raw, "find the cheapest flight")["data"]["state"], "stopped");
     assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (20, "stuck"));
+}
+
+/// The default decider (`local`) cannot see the screen, so it never says
+/// whether a task is done. A `done` written in the same reply as an action was
+/// written before its result was on screen: the model is shown it once more.
+#[test]
+fn a_done_written_with_an_action_is_confirmed_on_a_new_picture() {
+    let local = |m: &Mock| brain_with(m, "{}", "local", "0.5");
+    let windows = || session_data("background", "windows");
+    let (m, _b, mut raw) = start_on(vec![chat("click 200 300\ndone \"saved\"\n"), chat("done \"saved\"\n")], windows(), local);
+    raw.clicks_show = true;
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!((requests(&m), raw.acted().len()), (2, 1), "one more look, and no second click");
+    let ctx = context(&m, 1);
+    assert!(ctx.contains("You wrote done in the same reply as an action, so you have not seen its result."), "{ctx}");
+
+    // The model sees that it is not done, and goes on.
+    let replies = vec![chat("click 200 300\ndone \"saved\"\n"), chat("click 500 300\n"), chat("done \"saved\"\n")];
+    let (m, _b, mut raw) = start_on(replies, windows(), local);
+    raw.clicks_show = true;
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!((requests(&m), raw.acted().len()), (3, 2));
+
+    // `done` alone, on a picture taken after the last action, needs no more turns; nor does one after only words.
+    for first in ["click 200 300\n", "note \"seen\"\n"] {
+        let (m, _b, mut raw) = start_on(vec![chat(first), chat("say \"Saved.\"\ndone \"saved\"\n")], windows(), local);
+        raw.clicks_show = true;
+        assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+        assert_eq!(requests(&m), 2, "{first}");
+        assert!(!context(&m, 1).contains("You wrote done"), "{}", context(&m, 1));
+    }
+}
+
+#[test]
+fn a_done_that_always_comes_with_another_action_ends_the_task_unverified() {
+    let replies = (0..9).map(|i| chat(&format!("click {} 300\ndone \"saved\"\n", 200 + i * 40))).collect();
+    let (m, _b, mut raw) = start_on(replies, session_data("background", "windows"), |m| brain_with(m, "{}", "local", "0.5"));
+    raw.clicks_show = true;
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "stopped", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 4);
+    let (code, said) = stop_message(&raw);
+    assert_eq!(code, "unverified", "{said}");
+    assert!(said.contains("without seeing the result of its last action") && said.contains("4 times in a row"), "{said}");
+}
+
+/// Nothing was posted for a refused line, so nothing on screen can answer it:
+/// the next model request does not wait for the screen. A call that may have
+/// acted before it failed still gets the whole wait.
+#[test]
+fn a_line_that_was_never_posted_does_not_wait_for_the_screen() {
+    let took = |line: &str, error: &'static str| {
+        let replies = vec![chat(&format!("{line}\n")), chat("say \"It will not take it.\"\ndone \"blocked\"\n")];
+        let (m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, "fake", "1.5"));
+        raw.refuse = vec![("click", error), ("press", error)];
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "undo it")["data"]["state"], "done", "{:?}", raw.seen);
+        assert_eq!(requests(&m), 2, "{line}");
+        println!("{line} ({error}): {} ms for the task", start.elapsed().as_millis());
+        start.elapsed()
+    };
+    for (line, error) in [("press control+z", NO_MODIFIERS), ("click 500 500", "no_target_app")] {
+        let t = took(line, error);
+        assert!(t < Duration::from_millis(1200), "{line}: {t:?}");
+    }
+    // The macOS client's Cmd+A may have set the selection before it could not confirm it, and the
+    // Windows client says `off_target_window` also when the window went away part way through a line.
+    for error in ["uia: act: The element is not available.", "input: post: Access is denied.", "selection_unverified", "off_target_window"] {
+        let t = took("click 500 500", error);
+        assert!(t >= Duration::from_millis(1500), "{error}: {t:?}");
+    }
+}
+
+/// A client whose capture is starting has no picture yet and refuses every
+/// line until the first one, about five seconds later: one refusal, one wait.
+#[test]
+fn a_capture_that_takes_seconds_to_start_does_not_end_the_task() {
+    let replies = vec![chat("press return\n"), chat("press return\n"), chat("done \"ok\"\n")];
+    let (m, _b, mut raw) = start(replies, "background", "windows");
+    raw.refuse = vec![("press", "stale_target")];
+    raw.send("input.text.append", json!({"text": "send it"}));
+    raw.run(|m| m["type"] == "computer.commands").expect("a line");
+    std::thread::sleep(Duration::from_millis(5500));
+    assert_eq!(requests(&m), 1, "no new request without a new picture");
+    raw.refuse.clear();
+    raw.later_frame(Frame::Other);
+    assert_eq!(raw.run(ended).expect("an end")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 3);
+}
+
+/// A click that shows nothing is waited for once, not after every turn that
+/// follows it without an action.
+#[test]
+fn an_action_is_waited_for_once() {
+    let replies = vec![chat("click 200 300\n"), chat("note \"a\"\n"), chat("note \"b\"\n"), chat("done \"ok\"\n")];
+    let (m, _b, mut raw) =
+        start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, "fake", "1.5"));
+    let start = Instant::now();
+    assert_eq!(ask(&mut raw, "look")["data"]["state"], "done", "{:?}", raw.seen);
+    assert_eq!(requests(&m), 4);
+    let t = start.elapsed();
+    assert!(t >= Duration::from_millis(1500) && t < Duration::from_millis(3000), "{t:?}");
+}
+
+#[test]
+fn an_element_that_never_holds_still_ends_the_task_too() {
+    let (m, _b, mut raw) = start(vec![chat("press #2\n")], "background", "windows");
+    // The client reads the element again before it presses: the brain does not compare its pixels.
+    raw.refuse = vec![("press", "stale_target")];
+    raw.presses_blink = true;
+    assert_eq!(ask(&mut raw, "press play")["data"]["state"], "stopped", "{:?}", raw.seen);
+    assert_eq!((requests(&m), raw.acted().len()), (5, 5));
+    let (_, said) = stop_message(&raw);
+    assert!(said.contains("press #2: the screen kept changing at its target, 5 tries in a row"), "{said}");
+}
+
+/// `clock.report`: what the brain measured itself is in it, and the time the
+/// app took to answer comes in a second report.
+#[test]
+fn a_steps_clocks_are_filled_in() {
+    let (_m, _b, mut raw) = start(vec![chat("click 200 300\n"), chat("done \"ok\"\n")], "background", "windows");
+    raw.clicks_show = true;
+    assert_eq!(ask(&mut raw, "save it")["data"]["state"], "done", "{:?}", raw.seen);
+    let id = raw.seen.iter().find(|m| m["type"] == "computer.commands").unwrap()["data"]["cmds"][0]["cmd_id"].clone();
+    let of_click: Vec<&Value> =
+        raw.seen.iter().filter(|m| m["type"] == "clock.report" && m["data"]["cmd_id"] == id).map(|m| &m["data"]).collect();
+    for clock in ["obs", "net", "inf", "line", "disp"] {
+        assert!(of_click[0][clock].as_f64().is_some_and(|ms| ms >= 0.0), "{clock}: {of_click:?}");
+    }
+    assert!(of_click[0]["app"].is_null(), "not known yet: {of_click:?}");
+    let last = of_click.last().unwrap();
+    assert!(last["app"].as_f64().is_some_and(|ms| ms >= 0.0) && last["fb"].as_f64().is_some_and(|ms| ms >= 0.0), "{of_click:?}");
+}
+
+/// The client lets go of what it holds when a line fails, whatever the error
+/// says: with a button down, a refusal puts a move and a button-up in the app.
+#[test]
+fn a_refusal_while_a_button_is_held_still_waits_for_the_screen() {
+    for (first, held) in [("move 300 300\nhold mouse\nmove 400 300\n", true), ("move 300 300\n", false)] {
+        let replies = vec![chat(first), chat("press control+z\n"), chat("say \"No.\"\ndone \"blocked\"\n")];
+        let (m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, "fake", "1.5"));
+        raw.refuse = vec![("press", NO_MODIFIERS)];
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "drag it")["data"]["state"], "done", "{:?}", raw.seen);
+        let t = start.elapsed();
+        println!("a refusal, held {held}: {} ms for the task", t.as_millis());
+        assert_eq!((requests(&m), t >= Duration::from_millis(3000)), (3, held), "{t:?}");
+    }
+}
+
+/// Letting go ends a drag: what it did is waited for like any action.
+#[test]
+fn a_release_is_waited_for_before_the_done_after_it() {
+    for (decider, asked) in [("fake", 2), ("local", 3)] {
+        let done = "done \"moved\"\n";
+        let replies = vec![chat("move 300 300\nhold mouse\nmove 400 300\n"), chat(&format!("release mouse\n{done}")), chat(done)];
+        let (m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, decider, "1.5"));
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "drag it")["data"]["state"], "done", "{:?}", raw.seen);
+        let t = start.elapsed();
+        assert_eq!(requests(&m), asked, "{decider}");
+        assert!(t >= Duration::from_millis(3000), "{decider}: {t:?}");
+    }
 }
