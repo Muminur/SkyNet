@@ -27,6 +27,7 @@ OTHER = dict(
     StaticText="text",
     Tab="tab",
     RadioButton="radio",
+    Image="image",
     Cell="cell",
     Row="row",
     MenuItem="menuitem",
@@ -181,6 +182,47 @@ def test_the_buttons_of_a_title_bar_are_never_counted(system):
     ends = row_of("Button", ["Retry", "Ignore", "Close"])
     assert name_of("second button", ends) == "Ignore" and name_of("last button", ends) is None
     assert name_of("close button", ends) == "Close"
+
+
+def test_a_title_bar_takes_no_other_button_with_it(system):
+    bar = row_of("Button", ["Minimise", "Maximise", "Close"], x=900, w=30, step=30)
+    helps = row_of("Button", ["Help", "Save", "Cancel"], y=200, step=100)
+    assert name_of("first button", bar + helps) is None and name_of("second button", bar + helps) is None
+    ends = row_of("Button", ["Retry", "Ignore", "Close"], y=200)
+    assert name_of("last button", bar + ends) is None and name_of("second button", bar + ends) == "Ignore"
+    # Whatever they are called: alike, side by side, in the top right corner.
+    other = row_of("Button", ["Minimieren", "Maximieren", "Schlie\u00dfen"], x=900, w=30, step=30)
+    for target in ("first button", "second button", "last button"):
+        assert name_of(target, other) is None, target
+    # Only a button is one: not a tab or a row of that name.
+    tabs = row_of("Tab", ["System", "Display", "Sound"])
+    assert name_of("the third tab", tabs) == "Sound" and name_of("first tab", tabs) == "System"
+
+
+def test_what_is_not_one_place_in_one_list_is_not_counted(system):
+    rows = column_of("Row", [f"r{i}" for i in range(20)])
+    for target in ("the second to last item", "second to last row", "the first item on the second page"):
+        assert match_ax(target, rows) is None, target
+    # With a menu open its items are meant.
+    menu = column_of("MenuItem", ["Open", "Rename", "Delete"], x=400, w=90)
+    assert match_ax("the second item", rows + menu) is None
+    assert name_of("the second item", rows + row_of("MenuItem", ["File", "Edit"], y=700)) == "r1"
+    # The files of a folder, or a choice, beside the entries of the side bar.
+    icons = row_of("Image", ["a.png", "b.png"], x=400)
+    radios = column_of("RadioButton", ["Light", "Dark"], x=400)
+    tools = row_of("Button", ["New", "Sort"], x=400)
+    assert match_ax("second item", rows + icons) is None and match_ax("the second one", rows + radios) is None
+    assert match_ax("the second one", rows + tools) is None and name_of("second result", rows + tools) == "r1"
+    # A clearly larger gap, and what leads to more results.
+    links = column_of("Link", ["One a", "Two b", "Three c"], step=60, h=20)
+    for last in (links + [el("Link", "More results", x=0, y=190)], links + [el("Link", "More results", x=0, y=180)]):
+        assert match_ax("open the last result", last) is None
+    # The options are those round the place that was asked for.
+    beside = rows + [el("Link", "Help", x=700)]
+    assert options_of("the last result", beside)[-2:] == ["r19", "Help"] or "r19" in options_of(
+        "the last result", beside
+    )
+    assert "r9" in options_of("the tenth result", beside)
 
 
 def test_two_groups_are_not_counted_as_one(system):
@@ -426,10 +468,15 @@ def test_a_counted_target_is_not_taken_from_a_page_that_is_about_to_change():
         assert (await a.tool_act(["press enter"]))["ok"]
         c.els[:] = old
 
+        looks = []
+
         async def ax_query():
             if c.s.ring.newest().t < c.s.clock.now():
                 asyncio.get_running_loop().call_later(0.05, c.push, (0, 0, 9, 9), 1)
                 return old
+            looks.append(1)
+            if len(looks) < 3:  # still loading
+                return []
             return column_of("Row", ["First hit", "Second hit"], y=300)
 
         a.resolver.ax_query = ax_query
@@ -455,6 +502,12 @@ def test_a_button_on_a_row_is_what_a_click_there_is_for(system):
     live(els, body, approve=False, decider="fake")
     # One button right in the middle of another.
     assert_asks([el("Button", "OK", h=30), el("Button", "Delete", x=40, y=14, w=20)], 'click @"OK"', "Delete")
+    # A smaller one behind it is not what the click is for.
+    behind = [el("Button", "Save", h=30, dialog="Save it?"), el("Button", "Delete", x=40, y=14, w=20)]
+    combo = [el("Button", "Font"), el("TextField", "", x=12, y=12, w=60, h=16)]
+    for els, name in ((behind, "Save"), (combo, "Font")):
+        f = asyncio.run(resolver(els).find(name, wait_s=0))
+        assert f.element is els[0] and f.asked == "" and f.label.endswith(f"'{name}'")
     # What an open menu covers cannot be clicked.
     page = [el("Link", "Home", x=20, w=60, h=18), el("MenuItem", "Delete all", w=200, h=30, layer="menu")]
     assert smallest_at(page, 40, 20) is page[1]
@@ -707,6 +760,10 @@ def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatc
     for line in ("type hunter2", '- type "hunter2" (denied: x)', 'type #3 "hunter2" (hunter2)'):
         assert "hunter2" not in live_agent.without_text(line), line
     for line in (
+        "press minus (ok)",
+        "press opt+5 (ok)",
+        "press ctrl+alt+q (ok)",
+        "press + (ok)",
         "press a, b (ok)",
         "press numpad5 (ok)",
         "press shift+a (ok)",
@@ -716,7 +773,16 @@ def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatc
         "hold x (denied: y)",
     ):
         assert "[key not shown] (" in live_agent.without_text(line), line
-    for line in ("click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"):
+    for line in (
+        "click 1 2 (ok)",
+        "press enter (ok)",
+        "press ctrl+a (ok)",
+        "press f4 (ok)",
+        "press shift+tab (ok)",
+        "press cmd+shift+4 (ok)",
+        "hold mouse (ok)",
+        "press page_down (ok)",
+    ):
         assert live_agent.without_text(line) == line
 
 

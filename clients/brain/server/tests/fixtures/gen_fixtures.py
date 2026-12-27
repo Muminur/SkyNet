@@ -707,7 +707,7 @@ def _look(t, cands):
     return {"target": t, "found": m.found, "score": m.score, "options": m.options, "tie": m.tie}
 
 
-OTHER |= {"AXTab": "tab", "AXRadioButton": "radio", "AXMenuItem": "menuitem"}
+OTHER |= {"AXImage": "image", "AXTab": "tab", "AXRadioButton": "radio", "AXMenuItem": "menuitem"}
 
 
 def _several(role, names, x, y, dx, dy, w, h):
@@ -745,6 +745,19 @@ _screens = [
     (_links, ["second link", "open the second result", "second item in the list", "the second one"]),
     (_menu, ["second link", "second result"]),
     (_menu + _links, ["second link", "second result"]),
+    (_several("AXButton", ["Minimise", "Maximise", "Close"], 900, 0, 30, 0, 30, 30)
+     + _several("AXButton", ["Help", "Save", "Cancel"], 0, 200, 100, 0, 80, 20), _buttons),
+    (_bar + _several("AXButton", ["Retry", "Ignore", "Close"], 0, 200, 90, 0, 80, 20), _buttons),
+    (_several("AXButton", ["Minimieren", "Maximieren", "Schlie\u00dfen"], 900, 0, 30, 0, 30, 30), _buttons),
+    (_several("AXTab", ["System", "Display", "Sound"], 0, 0, 90, 0, 80, 20), _tab + ["first tab"]),
+    (_mails, ["the second to last item", "second to last row", "the first item on the second page"]),
+    (_mails + _several("AXMenuItem", ["Open", "Rename", "Delete"], 400, 0, 0, 30, 90, 30), _rows + ["second item"]),
+    (_mails + _several("AXMenuItem", ["File", "Edit"], 0, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_mails + _several("AXImage", ["a.png", "b.png"], 400, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_mails + _several("AXButton", ["New", "Sort"], 400, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_links + _several("AXLink", ["More results"], 0, 280, 0, 0, 300, 20), ["last result", "second result"]),
+    (_links + _several("AXLink", ["More results"], 0, 290, 0, 0, 300, 20), ["last result", "second result"]),
+    (_several("AXRow", [f"r{i}" for i in range(20)], 0, 0, 0, 30, 300, 30) + _menu[:1], ["last result", "tenth result"]),
 ]
 _all = [(cands, targets), (windows, targets)] + _screens
 _all += [([{**c, "role": OTHER[c["role"]]} for c in s], t) for s, t in _screens]

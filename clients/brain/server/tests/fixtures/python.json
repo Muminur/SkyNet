@@ -23487,13 +23487,13 @@
      "score": 0.0,
      "options": [
       1,
+      18,
+      36,
+      37,
       9,
+      26,
       10,
-      11,
-      12,
-      13,
-      6,
-      7
+      11
      ],
      "tie": false
     },
@@ -23502,13 +23502,13 @@
      "found": null,
      "score": 0.0,
      "options": [
-      1,
-      9,
       10,
       11,
       12,
       13,
+      14,
       6,
+      15,
       7
      ],
      "tie": false
@@ -24357,13 +24357,13 @@
      "score": 0.0,
      "options": [
       1,
+      18,
+      36,
+      37,
       9,
+      26,
       10,
-      11,
-      12,
-      13,
-      6,
-      7
+      11
      ],
      "tie": false
     },
@@ -24372,13 +24372,13 @@
      "found": null,
      "score": 0.0,
      "options": [
-      1,
-      9,
       10,
       11,
       12,
       13,
+      14,
       6,
+      15,
       7
      ],
      "tie": false
@@ -25694,10 +25694,7 @@
      "options": [
       0,
       1,
-      2,
-      3,
-      4,
-      5
+      2
      ],
      "tie": false
     },
@@ -26125,6 +26122,1305 @@
     "AXLink 'Python docs'",
     "AXLink 'Learn Python'",
     "AXLink 'PEP 8'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXButton",
+     "title": "Minimise",
+     "x": 900,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Maximise",
+     "x": 930,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Close",
+     "x": 960,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Help",
+     "x": 0,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Save",
+     "x": 100,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Cancel",
+     "x": 200,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": 2,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXButton 'Minimise'",
+    "AXButton 'Maximise'",
+    "AXButton 'Close'",
+    "AXButton 'Help'",
+    "AXButton 'Save'",
+    "AXButton 'Cancel'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXButton",
+     "title": "Minimize",
+     "x": 300,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Maximize",
+     "x": 330,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Close",
+     "x": 360,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Retry",
+     "x": 0,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Ignore",
+     "x": 90,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Close",
+     "x": 180,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2,
+      5
+     ],
+     "tie": true
+    }
+   ],
+   "labels": [
+    "AXButton 'Minimize'",
+    "AXButton 'Maximize'",
+    "AXButton 'Close'",
+    "AXButton 'Retry'",
+    "AXButton 'Ignore'",
+    "AXButton 'Close'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXButton",
+     "title": "Minimieren",
+     "x": 900,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Maximieren",
+     "x": 930,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Schließen",
+     "x": 960,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXButton 'Minimieren'",
+    "AXButton 'Maximieren'",
+    "AXButton 'Schließen'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXTab",
+     "title": "System",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXTab",
+     "title": "Display",
+     "x": 90,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXTab",
+     "title": "Sound",
+     "x": 180,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the third tab",
+     "found": 2,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fifth tab",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last tab",
+     "found": 2,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "first tab",
+     "found": 0,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXTab 'System'",
+    "AXTab 'Display'",
+    "AXTab 'Sound'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "the second to last item",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second to last row",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "the first item on the second page",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'a'",
+    "AXRow 'b'",
+    "AXRow 'c'",
+    "AXRow 'd'",
+    "AXRow 'e'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Open",
+     "x": 400,
+     "y": 0,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 400,
+     "y": 30,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete",
+     "x": 400,
+     "y": 60,
+     "w": 90,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'a'",
+    "AXRow 'b'",
+    "AXRow 'c'",
+    "AXRow 'd'",
+    "AXRow 'e'",
+    "AXMenuItem 'Open'",
+    "AXMenuItem 'Rename'",
+    "AXMenuItem 'Delete'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "File",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Edit",
+     "x": 90,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'a'",
+    "AXRow 'b'",
+    "AXRow 'c'",
+    "AXRow 'd'",
+    "AXRow 'e'",
+    "AXMenuItem 'File'",
+    "AXMenuItem 'Edit'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXImage",
+     "title": "a.png",
+     "x": 400,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXImage",
+     "title": "b.png",
+     "x": 490,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'a'",
+    "AXRow 'b'",
+    "AXRow 'c'",
+    "AXRow 'd'",
+    "AXRow 'e'",
+    "AXImage 'a.png'",
+    "AXImage 'b.png'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "New",
+     "x": 400,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Sort",
+     "x": 490,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'a'",
+    "AXRow 'b'",
+    "AXRow 'c'",
+    "AXRow 'd'",
+    "AXRow 'e'",
+    "AXButton 'New'",
+    "AXButton 'Sort'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXLink",
+     "title": "Python docs",
+     "x": 0,
+     "y": 100,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "Learn Python",
+     "x": 0,
+     "y": 160,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "PEP 8",
+     "x": 0,
+     "y": 220,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "More results",
+     "x": 0,
+     "y": 280,
+     "w": 300,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXLink 'Python docs'",
+    "AXLink 'Learn Python'",
+    "AXLink 'PEP 8'",
+    "AXLink 'More results'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXLink",
+     "title": "Python docs",
+     "x": 0,
+     "y": 100,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "Learn Python",
+     "x": 0,
+     "y": 160,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "PEP 8",
+     "x": 0,
+     "y": 220,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "More results",
+     "x": 0,
+     "y": 290,
+     "w": 300,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXLink 'Python docs'",
+    "AXLink 'Learn Python'",
+    "AXLink 'PEP 8'",
+    "AXLink 'More results'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "r0",
+     "x": 0,
+     "y": 0,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r1",
+     "x": 0,
+     "y": 30,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r2",
+     "x": 0,
+     "y": 60,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r3",
+     "x": 0,
+     "y": 90,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r4",
+     "x": 0,
+     "y": 120,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r5",
+     "x": 0,
+     "y": 150,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r6",
+     "x": 0,
+     "y": 180,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r7",
+     "x": 0,
+     "y": 210,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r8",
+     "x": 0,
+     "y": 240,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r9",
+     "x": 0,
+     "y": 270,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r10",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r11",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r12",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r13",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r14",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r15",
+     "x": 0,
+     "y": 450,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r16",
+     "x": 0,
+     "y": 480,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r17",
+     "x": 0,
+     "y": 510,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r18",
+     "x": 0,
+     "y": 540,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "r19",
+     "x": 0,
+     "y": 570,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXLink",
+     "title": "Home",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": 19,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "tenth result",
+     "found": 9,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXRow 'r0'",
+    "AXRow 'r1'",
+    "AXRow 'r2'",
+    "AXRow 'r3'",
+    "AXRow 'r4'",
+    "AXRow 'r5'",
+    "AXRow 'r6'",
+    "AXRow 'r7'",
+    "AXRow 'r8'",
+    "AXRow 'r9'",
+    "AXRow 'r10'",
+    "AXRow 'r11'",
+    "AXRow 'r12'",
+    "AXRow 'r13'",
+    "AXRow 'r14'",
+    "AXRow 'r15'",
+    "AXRow 'r16'",
+    "AXRow 'r17'",
+    "AXRow 'r18'",
+    "AXRow 'r19'",
+    "AXLink 'Home'"
    ]
   },
   {
@@ -27212,10 +28508,7 @@
      "options": [
       0,
       1,
-      2,
-      3,
-      4,
-      5
+      2
      ],
      "tie": false
     },
@@ -27643,6 +28936,1305 @@
     "link 'Python docs'",
     "link 'Learn Python'",
     "link 'PEP 8'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "button",
+     "title": "Minimise",
+     "x": 900,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Maximise",
+     "x": 930,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Close",
+     "x": 960,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Help",
+     "x": 0,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Save",
+     "x": 100,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Cancel",
+     "x": 200,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": 2,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "button 'Minimise'",
+    "button 'Maximise'",
+    "button 'Close'",
+    "button 'Help'",
+    "button 'Save'",
+    "button 'Cancel'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "button",
+     "title": "Minimize",
+     "x": 300,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Maximize",
+     "x": 330,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Close",
+     "x": 360,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Retry",
+     "x": 0,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Ignore",
+     "x": 90,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Close",
+     "x": 180,
+     "y": 200,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2,
+      5
+     ],
+     "tie": true
+    }
+   ],
+   "labels": [
+    "button 'Minimize'",
+    "button 'Maximize'",
+    "button 'Close'",
+    "button 'Retry'",
+    "button 'Ignore'",
+    "button 'Close'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "button",
+     "title": "Minimieren",
+     "x": 900,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Maximieren",
+     "x": 930,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Schließen",
+     "x": 960,
+     "y": 0,
+     "w": 30,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "the first button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "third button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "close button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "button 'Minimieren'",
+    "button 'Maximieren'",
+    "button 'Schließen'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "tab",
+     "title": "System",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "tab",
+     "title": "Display",
+     "x": 90,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "tab",
+     "title": "Sound",
+     "x": 180,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "the third tab",
+     "found": 2,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fifth tab",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last tab",
+     "found": 2,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "first tab",
+     "found": 0,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "tab 'System'",
+    "tab 'Display'",
+    "tab 'Sound'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "the second to last item",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second to last row",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "the first item on the second page",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'a'",
+    "row 'b'",
+    "row 'c'",
+    "row 'd'",
+    "row 'e'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Open",
+     "x": 400,
+     "y": 0,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 400,
+     "y": 30,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete",
+     "x": 400,
+     "y": 60,
+     "w": 90,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'a'",
+    "row 'b'",
+    "row 'c'",
+    "row 'd'",
+    "row 'e'",
+    "menuitem 'Open'",
+    "menuitem 'Rename'",
+    "menuitem 'Delete'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "File",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "menuitem",
+     "title": "Edit",
+     "x": 90,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'a'",
+    "row 'b'",
+    "row 'c'",
+    "row 'd'",
+    "row 'e'",
+    "menuitem 'File'",
+    "menuitem 'Edit'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "image",
+     "title": "a.png",
+     "x": 400,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "image",
+     "title": "b.png",
+     "x": 490,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'a'",
+    "row 'b'",
+    "row 'c'",
+    "row 'd'",
+    "row 'e'",
+    "image 'a.png'",
+    "image 'b.png'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "a",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "b",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "c",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "d",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "e",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "New",
+     "x": 400,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Sort",
+     "x": 490,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "second row",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "fourth row",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last row",
+     "found": 4,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the last one",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3,
+      4
+     ],
+     "tie": false
+    },
+    {
+     "target": "second item",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'a'",
+    "row 'b'",
+    "row 'c'",
+    "row 'd'",
+    "row 'e'",
+    "button 'New'",
+    "button 'Sort'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "link",
+     "title": "Python docs",
+     "x": 0,
+     "y": 100,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "Learn Python",
+     "x": 0,
+     "y": 160,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "PEP 8",
+     "x": 0,
+     "y": 220,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "More results",
+     "x": 0,
+     "y": 280,
+     "w": 300,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": 1,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "link 'Python docs'",
+    "link 'Learn Python'",
+    "link 'PEP 8'",
+    "link 'More results'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "link",
+     "title": "Python docs",
+     "x": 0,
+     "y": 100,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "Learn Python",
+     "x": 0,
+     "y": 160,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "PEP 8",
+     "x": 0,
+     "y": 220,
+     "w": 300,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "More results",
+     "x": 0,
+     "y": 290,
+     "w": 300,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "link 'Python docs'",
+    "link 'Learn Python'",
+    "link 'PEP 8'",
+    "link 'More results'"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "r0",
+     "x": 0,
+     "y": 0,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r1",
+     "x": 0,
+     "y": 30,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r2",
+     "x": 0,
+     "y": 60,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r3",
+     "x": 0,
+     "y": 90,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r4",
+     "x": 0,
+     "y": 120,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r5",
+     "x": 0,
+     "y": 150,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r6",
+     "x": 0,
+     "y": 180,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r7",
+     "x": 0,
+     "y": 210,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r8",
+     "x": 0,
+     "y": 240,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r9",
+     "x": 0,
+     "y": 270,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r10",
+     "x": 0,
+     "y": 300,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r11",
+     "x": 0,
+     "y": 330,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r12",
+     "x": 0,
+     "y": 360,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r13",
+     "x": 0,
+     "y": 390,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r14",
+     "x": 0,
+     "y": 420,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r15",
+     "x": 0,
+     "y": 450,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r16",
+     "x": 0,
+     "y": 480,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r17",
+     "x": 0,
+     "y": 510,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r18",
+     "x": 0,
+     "y": 540,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "r19",
+     "x": 0,
+     "y": 570,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "link",
+     "title": "Home",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 20
+    }
+   ],
+   "cases": [
+    {
+     "target": "last result",
+     "found": 19,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "tenth result",
+     "found": 9,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "row 'r0'",
+    "row 'r1'",
+    "row 'r2'",
+    "row 'r3'",
+    "row 'r4'",
+    "row 'r5'",
+    "row 'r6'",
+    "row 'r7'",
+    "row 'r8'",
+    "row 'r9'",
+    "row 'r10'",
+    "row 'r11'",
+    "row 'r12'",
+    "row 'r13'",
+    "row 'r14'",
+    "row 'r15'",
+    "row 'r16'",
+    "row 'r17'",
+    "row 'r18'",
+    "row 'r19'",
+    "link 'Home'"
    ]
   }
  ],

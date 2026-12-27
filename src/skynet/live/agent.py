@@ -114,10 +114,13 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
-# A key that types a character, whatever follows it.
-_ONE_KEY = re.compile(
-    r"(?i)^\W*[a-z_]+\s+[\"']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*(?:(?:num|numpad|kp)_?\d|\S)(?:[^a-z0-9_]|$)"
+# Keys that type nothing one could read (`press`, `hold`, `release`).
+_KEYS = frozenset(
+    "enter return tab backtab escape esc backspace delete del forwarddelete home end up down left right page pageup "
+    "pagedown pgup pgdn arrow arrowup arrowdown arrowleft arrowright insert capslock menu space shift ctrl control alt "
+    "option opt cmd command win windows super meta fn mouse all printscreen volumeup volumedown mute".split()
 )
+_CHORDS = {"ctrl", "control", "cmd", "command", "win", "windows", "super", "meta"}
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
@@ -172,13 +175,23 @@ def _verb(line: str) -> str:
     return VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) if m else ""
 
 
+def _types(done: str) -> bool:
+    """The key of this line types a character, by itself or with shift or alt."""
+    m = _VERB.match(done)
+    keys = done[m.end() :].split("(")[0].strip().strip("`\"'").lower() if m else ""
+    *mods, key = re.split(r"\s*\+\s*", keys)
+    key = (re.split(r"[\s,;\"']", key) or [""])[0].replace("_", "")
+    chord = any(m in _CHORDS for m in mods) and not {"alt", "option", "opt", "altgr"} & set(mods)
+    return not chord and key not in _KEYS and re.fullmatch(r"f\d+", key) is None
+
+
 def without_text(done: str) -> str:
     """A line with its outcome, as it may be told to somebody else: not what was
     typed, which can be a password the person dictated."""
     verb = _verb(done)
     if verb in ("type", "el_type"):
         said = "type [text not shown]"
-    elif verb in ("press", "hold", "release") and _ONE_KEY.match(done):  # a PIN, key by key
+    elif verb in ("press", "hold", "release") and _types(done):  # a PIN, key by key
         said = f"{verb} [key not shown]"
     else:
         return done

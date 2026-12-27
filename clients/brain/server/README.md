@@ -434,7 +434,8 @@ one an ordinal picks. An ordinal counts only one clear group: elements of one ki
 gaps. "Second button" is never a link, and never a button of the title bar;
 rows are counted in a column only, and not their cells; two lists, two tab strips
 or an "Edit" elsewhere make it unclear. "Result", "item" and "one" are the rows,
-or the column of links, of the one list on the screen. Nothing is counted in a
+or the column of links, of the one list on the screen, unless a menu is open or
+pictures or choices stand beside it. Two ordinals ("second to last") are no place. Nothing is counted in a
 list as long as a client sends (150, on macOS 300), for it may have been cut. Of two with the same name the one in an open menu or dialog comes
 first; two equal ones are a tie. Anything less (names that only share words with
 it) is a choice question to the decider, and what the tree does not have goes to

@@ -93,7 +93,11 @@ COMPOUND: dict[tuple[str, ...], set[str]] = {
 # by the id Windows gives them in any language.)
 CAPTIONS = {
     ("minimize",),
+    ("minimise",),
     ("maximize",),
+    ("maximise",),
+    ("minimize", "restore"),
+    ("maximize", "restore"),
     ("restore",),
     ("restore", "down"),
     ("close",),
@@ -105,6 +109,10 @@ CAPTIONS = {
 }
 # "The second result", "the third item", "the last one": of the list there is.
 THINGS = {"result", "item", "one"}
+# What else those words can mean, when the screen has it beside the list.
+PICKS = {"image", "radio", "checkbox"}
+# The first word of a link that is no result, but leads to more of them.
+PAGERS = {"more", "next", "previous", "show", "load", "see"}
 # Lined up: this close at the top or at the left, in frame pixels.
 ALIGNED = 4
 # A client sends at most this many elements (`privacy.rs`; LiveSupport.swift) and
@@ -363,6 +371,13 @@ def _holds(a: dict, b: dict) -> bool:
     return covers(a, x + w / 2, y + h / 2)
 
 
+def _inside(a: dict, b: dict) -> bool:
+    """All of `a` is in `b`, on the same layer."""
+    (ax, ay, aw, ah), (bx, by, bw, bh) = _box(a), _box(b)
+    within = bx - 2 <= ax and by - 2 <= ay and ax + aw <= bx + bw + 2 and ay + ah <= by + bh + 2
+    return within and all(a.get(k) == b.get(k) for k in ("layer", "dialog"))
+
+
 def _inner(c: dict) -> tuple[bool, float]:
     """The control before what it sits in, and the smaller before the larger."""
     _, _, w, h = _box(c)
@@ -409,8 +424,28 @@ def _hit(w: str, names: set[str]) -> bool:
 
 def _caption(c: dict) -> bool:
     """A button of a title bar, or named like one."""
+    if kind(c) != "button":
+        return False
     names = [*_names(c), words(str(c.get("id") or ""))]
     return any(tuple(w for w in n if w != "button") in CAPTIONS for n in names)
+
+
+def _bar(cands: list[dict]) -> list[int]:
+    """What looks like the buttons of a title bar, whatever they are called: small,
+    edge to edge, in the top right corner of all there is."""
+    if not cands:
+        return []
+    top = min(_box(c)[1] for c in cands)
+    end = max(_box(c)[0] + _box(c)[2] for c in cands)
+    high = [i for i, c in enumerate(cands) if kind(c) == "button" and _box(c)[1] <= top + 2 * ALIGNED]
+    run: list[int] = []
+    for i in sorted(high, key=lambda i: -_box(cands[i])[0]):
+        x, _, w, h = _box(cands[i])
+        if w > 2 * h or end - x - w > (2 if run else 3 * ALIGNED):
+            break
+        run.append(i)
+        end = x
+    return run if 1 < len(run) <= 4 else []
 
 
 def _line(some: list[int], cands: list[dict], down: bool = False) -> list[int]:
@@ -428,7 +463,7 @@ def _line(some: list[int], cands: list[dict], down: bool = False) -> list[int]:
         line = sorted(some, key=lambda i: boxes[i][along])
         gaps = [boxes[b][along] - boxes[a][along] - boxes[a][along + 2] for a, b in zip(line, line[1:])]
         small, large = max(min(gaps), 0), max(gaps)
-        if min(gaps) < -2 or large > 1.5 * small + 8:
+        if min(gaps) < -2 or large - small > max(ALIGNED, small / 10):
             continue
         # Two have but one gap: not across half the window.
         if len(line) == 2 and large > 3 * max(b[3] for b in boxes.values()):
@@ -444,11 +479,14 @@ def _line(some: list[int], cands: list[dict], down: bool = False) -> list[int]:
 def _counted(ordinal: int, some: list[int], cands: list[dict], down: bool = False) -> int | None:
     """The one an ordinal means, when these are one clear group (`_line`)."""
     some = _apart(_on_top(some, cands), cands)
-    line = _line(some, cands, down) or _line([i for i in some if not _caption(cands[i])], cands, down)
+    # A row of nothing but the buttons of a title bar, above all the others.
+    others = [_box(cands[i])[1] for i in some if not _caption(cands[i])]
+    some = [i for i in some if not (_caption(cands[i]) and others and _box(cands[i])[1] < min(others) - ALIGNED)]
+    line = _line(some, cands, down)
     at = len(line) - 1 if ordinal == -1 else ordinal - 1
     if at >= len(line) or at < 0 or _caption(cands[line[0]]) or _caption(cands[line[at]]):
         return None  # a title bar begins no list, and nobody asks for its buttons so
-    return line[at]
+    return None if set(line) & set(_bar(cands)) else line[at]
 
 
 def _rows_only(some: list[int], cands: list[dict]) -> list[int]:
@@ -462,7 +500,12 @@ def _rows_only(some: list[int], cands: list[dict]) -> list[int]:
 
 def _the_list(some: list[int], cands: list[dict]) -> list[int]:
     """The rows on the screen, or its links when it has no rows; both, when there
-    are links beside the rows (which is no clear list)."""
+    are links beside the rows (which is no clear list). Nothing with a menu open:
+    its items are meant (Windows and Linux do not tell a `layer`)."""
+    items = [_box(cands[i])[:2] for i in some if kind(cands[i]) == "menuitem"]
+    below = any(abs(a[0] - b[0]) <= ALIGNED and b[1] - a[1] > ALIGNED for a in items for b in items)
+    if below or any(cands[i].get("layer") not in (None, "", "dialog") for i in some):
+        return []
     rows = _rows_only([i for i in some if kind(cands[i]) in ROWS], cands)
     links = [i for i in some if kind(cands[i]) == "link" and not any(_holds(cands[r], cands[i]) for r in rows)]
     if not rows and any(kind(cands[i]) in ROWS for i in some):
@@ -505,6 +548,13 @@ def look(target: str, candidates: list[dict]) -> Match:
     def options(some: list[int]) -> list[int]:
         return sorted(some[:MAX_OPTIONS], key=lambda i: _place(cands[i]))
 
+    def near(some: list[int], ordinal: int) -> list[int]:
+        """The options round the place that was asked for."""
+        some = sorted(some, key=lambda i: _place(cands[i]))
+        last = max(0, len(some) - MAX_OPTIONS)
+        start = last if ordinal == -1 else min(last, max(0, ordinal - 1 - MAX_OPTIONS // 2))
+        return some[start : start + MAX_OPTIONS]
+
     hits = _on_top(exact(_variants(toks)), cands)
     if hits:
         one = _one_control(hits, cands)
@@ -512,7 +562,8 @@ def look(target: str, candidates: list[dict]) -> Match:
 
     # ("Last name" is a name, whatever else is there.)
     counts = [n for n, t in enumerate(toks) if t in ORDINALS and toks[n + 1 : n + 2] != ["name"]]
-    ordinal = ORDINALS[toks[counts[0]]] if counts else None
+    # ("The second to last", "the first item on the second page": not one place.)
+    ordinal = ORDINALS[toks[counts[0]]] if len(counts) == 1 else None
     at_role = [n for n, t in enumerate(toks) if t in ROLE_WORDS]
     # One kind is meant, not one inside another ("the button in the second row").
     simple = not at_role or at_role[-1] - at_role[0] == len(at_role) - 1
@@ -563,11 +614,21 @@ def look(target: str, candidates: list[dict]) -> Match:
         found = _counted(ordinal, rest, cands) if whole else None
         if found is None and not at_role and THINGS & set(toks) and set(content) <= THINGS:
             some = _the_list(usable, cands)
-            found = _counted(ordinal, some, cands, down=True) if whole else None
+            # What else could be meant, beside the list.
+            picks = PICKS | (CONTROLS - {"link", "menuitem"} if "one" in toks else set())
+            beside = [
+                i for i in usable if kind(cands[i]) in picks and not any(_holds(cands[r], cands[i]) for r in some)
+            ]
+            if len(beside) < 2 and whole:
+                found = _counted(ordinal, some, cands, down=True)
+            if found is not None and any(n[:1] and n[0] in PAGERS for n in names[found]):
+                found = None
             if found is None and some:
-                return Match(options=options(some))
+                return Match(options=near(some, ordinal))
         if found is not None:
             return Match(found, 0.9)
+        if len(rest) > 1:
+            return Match(options=near(rest, ordinal))
     elif not content and roles:
         pool = _on_top([i for i in usable if cover[i] > 0], cands)
         plain = all(t in ROLE_WORDS or t in ARTICLES for t in toks)
@@ -679,9 +740,13 @@ class Resolver:
     ) -> Found:
         x, y = int(c.get("x", 0) + c.get("w", 0) / 2), int(c.get("y", 0) + c.get("h", 0) / 2)
         # A button in the middle of a row, or of another button, is what a click
-        # there presses. (One of the same name is the same.)
-        top = smallest_at(cands, x, y)
-        hit = top if top is not None and kind(top) in CONTROLS and _names(top) != _names(c) else c
+        # there presses. (One of the same name is the same, and one that is not
+        # inside it lies behind it.)
+        top = smallest_at([o for o in cands if _inside(o, c)], x, y)
+        if top is not None and kind(top) in CONTROLS and _names(top) != _names(c):
+            hit = top if _names(top) or kind(c) not in CONTROLS else c
+        else:
+            hit = c
         exact = via == "ax" and score == 1.0 and hit is c
         return Found(
             x,
@@ -759,6 +824,7 @@ class Resolver:
         m = Match()
         looked = 0
         start = self.frame()
+        settled = False
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
@@ -767,11 +833,16 @@ class Resolver:
                 break
             looked += 1
             m = look(target, cands)
-            if m.found is not None and m.score == 1:
+            if m.found is not None and m.score < 1 and not settled:
+                # Counted: not on a page that is about to change.
+                settled = True
+                seen = await newest() if newest is not None else start
+                if seen is not start:
+                    start = seen
+                    continue
+            if m.found is not None:
                 self.stats["ax"] += 1
                 return self._found(cands[m.found], cands, target, "ax", t0, m.score)
-            if m.found is not None:
-                break  # counted, and not on a page that is about to change
             # Several of that name will not become one. Others that share a word
             # with it: one more look, then somebody has to choose.
             if m.tie or m.options and looked > 1:

@@ -57,10 +57,16 @@ const CONTROLS: &[&str] =
 const ROWS: &[&str] = &["row", "cell"];
 /// The buttons of a title bar are not what "the first button" means. (By name,
 /// or by the id Windows gives them in any language.)
-const CAPTIONS: &[&str] =
-    &["minimize", "maximize", "restore", "restore down", "close", "zoom", "full screen", "help", "context help", "system"];
+const CAPTIONS: &[&str] = &[
+    "minimize", "minimise", "maximize", "maximise", "minimize restore", "maximize restore", "restore", "restore down",
+    "close", "zoom", "full screen", "help", "context help", "system",
+];
 /// "The second result", "the third item", "the last one": of the list there is.
 const THINGS: &[&str] = &["result", "item", "one"];
+/// What else those words can mean, when the screen has it beside the list.
+const PICKS: &[&str] = &["image", "radio", "checkbox"];
+/// The first word of a link that is no result, but leads to more of them.
+const PAGERS: &[&str] = &["more", "next", "previous", "show", "load", "see"];
 /// Lined up: this close at the top or at the left, in frame pixels.
 const ALIGNED: f64 = 4.0;
 /// A client sends at most this many elements (`privacy.rs`; LiveSupport.swift)
@@ -332,6 +338,13 @@ fn holds(a: &Candidate, b: &Candidate) -> bool {
     covers(a, x + w / 2.0, y + h / 2.0)
 }
 
+/// All of `a` is in `b`, on the same layer.
+fn inside(a: &Candidate, b: &Candidate) -> bool {
+    let ((ax, ay, aw, ah), (bx, by, bw, bh)) = (rect(a), rect(b));
+    let within = bx - 2.0 <= ax && by - 2.0 <= ay && ax + aw <= bx + bw + 2.0 && ay + ah <= by + bh + 2.0;
+    within && ["layer", "dialog"].iter().all(|k| a.get(*k) == b.get(*k))
+}
+
 /// The control before what it sits in, and the smaller before the larger.
 fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let key = |c: &Candidate| {
@@ -365,12 +378,35 @@ fn apart(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
 
 /// A button of a title bar, or named like one.
 fn caption(c: &Candidate) -> bool {
+    if kind(c) != "button" {
+        return false;
+    }
     let mut all = names(c);
     all.push(words(&text_of(c.get("id"))));
     all.into_iter().any(|n| {
         let name: Vec<String> = n.into_iter().filter(|w| w != "button").collect();
         CAPTIONS.contains(&name.join(" ").as_str())
     })
+}
+
+/// What looks like the buttons of a title bar, whatever they are called: small,
+/// edge to edge, in the top right corner of all there is.
+fn bar(cands: &[Candidate]) -> Vec<usize> {
+    let top = cands.iter().map(|c| rect(c).1).fold(f64::MAX, f64::min);
+    let mut end = cands.iter().map(|c| rect(c).0 + rect(c).2).fold(f64::MIN, f64::max);
+    let mut high: Vec<usize> =
+        (0..cands.len()).filter(|&i| kind(&cands[i]) == "button" && rect(&cands[i]).1 <= top + 2.0 * ALIGNED).collect();
+    high.sort_by(|&a, &b| rect(&cands[b]).0.total_cmp(&rect(&cands[a]).0));
+    let mut run = vec![];
+    for i in high {
+        let (x, _, w, h) = rect(&cands[i]);
+        if w > 2.0 * h || end - x - w > (if run.is_empty() { 3.0 * ALIGNED } else { 2.0 }) {
+            break;
+        }
+        run.push(i);
+        end = x;
+    }
+    if (2..=4).contains(&run.len()) { run } else { vec![] }
 }
 
 /// These in order when they are one clear group: of one kind, lined up in one
@@ -404,7 +440,8 @@ fn line(some: &[usize], cands: &[Candidate], down: bool) -> Vec<usize> {
             .collect();
         let least = gaps.iter().copied().fold(f64::MAX, f64::min);
         let large = gaps.iter().copied().fold(f64::MIN, f64::max);
-        if least < -2.0 || large > 1.5 * least.max(0.0) + 8.0 {
+        let small = least.max(0.0);
+        if least < -2.0 || large - small > ALIGNED.max(small / 10.0) {
             continue;
         }
         // Two have but one gap: not across half the window.
@@ -423,15 +460,18 @@ fn line(some: &[usize], cands: &[Candidate], down: bool) -> Vec<usize> {
 
 /// The one an ordinal means, when these are one clear group (`line`).
 fn counted(ord: i64, some: Vec<usize>, cands: &[Candidate], down: bool) -> Option<usize> {
-    let some = apart(on_top(some, cands), cands);
-    let mut of = line(&some, cands, down);
-    if of.is_empty() {
-        let plain: Vec<usize> = some.into_iter().filter(|&i| !caption(&cands[i])).collect();
-        of = line(&plain, cands, down);
-    }
+    let mut some = apart(on_top(some, cands), cands);
+    // A row of nothing but the buttons of a title bar, above all the others.
+    let y = |i: usize| rect(&cands[i]).1;
+    let others = some.iter().copied().filter(|&i| !caption(&cands[i])).map(y).reduce(f64::min);
+    some.retain(|&i| !(caption(&cands[i]) && others.is_some_and(|o| y(i) < o - ALIGNED)));
+    let of = line(&some, cands, down);
     let i = if ord == -1 { *of.last()? } else { *of.get((ord - 1) as usize)? };
-    // A title bar begins no list, and nobody asks for its buttons so.
-    (!caption(&cands[of[0]]) && !caption(&cands[i])).then_some(i)
+    if caption(&cands[of[0]]) || caption(&cands[i]) {
+        return None; // a title bar begins no list, and nobody asks for its buttons so
+    }
+    let bar = bar(cands);
+    (!of.iter().any(|i| bar.contains(i))).then_some(i)
 }
 
 /// Not the cells in the rows; other cells are of another list: nothing.
@@ -446,8 +486,14 @@ fn rows_only(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
 }
 
 /// The rows on the screen, or its links when it has no rows; both, when there
-/// are links beside the rows (which is no clear list).
+/// are links beside the rows (which is no clear list). Nothing with a menu open:
+/// its items are meant (Windows and Linux do not tell a `layer`).
 fn the_list(some: &[usize], cands: &[Candidate]) -> Vec<usize> {
+    let items: Vec<Rect> = some.iter().filter(|&&i| kind(&cands[i]) == "menuitem").map(|&i| rect(&cands[i])).collect();
+    let below = items.iter().any(|a| items.iter().any(|b| (a.0 - b.0).abs() <= ALIGNED && b.1 - a.1 > ALIGNED));
+    if below || some.iter().any(|&i| cands[i].get("layer").is_some_and(|l| truthy(l) && l != "dialog")) {
+        return vec![];
+    }
     let rows: Vec<usize> = some.iter().copied().filter(|&i| ROWS.contains(&kind(&cands[i]))).collect();
     let any = !rows.is_empty();
     let mut out = rows_only(rows, cands);
@@ -499,6 +545,15 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
         some
     };
 
+    // The options round the place that was asked for.
+    let near = |some: &[usize], ord: i64| -> Vec<usize> {
+        let mut some = some.to_vec();
+        some.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
+        let last = some.len().saturating_sub(MAX_OPTIONS);
+        let start = if ord == -1 { last } else { last.min((ord as usize - 1).saturating_sub(MAX_OPTIONS / 2)) };
+        some.into_iter().skip(start).take(MAX_OPTIONS).collect()
+    };
+
     let hit = on_top(exact(&toks), cands);
     if !hit.is_empty() {
         return match one_control(&hit, cands) {
@@ -509,7 +564,9 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
 
     // ("Last name" is a name, whatever else is there.)
     let counts = |i: usize| ordinal(&toks[i]).filter(|_| toks.get(i + 1).is_none_or(|t| t != "name"));
-    let ord = (0..toks.len()).find_map(|i| Some((i, counts(i)?)));
+    let places: Vec<(usize, i64)> = (0..toks.len()).filter_map(|i| Some((i, counts(i)?))).collect();
+    // ("The second to last", "the first item on the second page": not one place.)
+    let ord = if places.len() == 1 { places.first().copied() } else { None };
     let at_role: Vec<usize> = (0..toks.len()).filter(|&i| role_words(&toks[i]).is_some()).collect();
     // One kind is meant, not one inside another ("the button in the second row").
     let simple = at_role.is_empty() || at_role[at_role.len() - 1] - at_role[0] == at_role.len() - 1;
@@ -572,17 +629,28 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
             rest = rows_only(rest, cands);
         }
         let full = CUT_AT.contains(&cands.len());
-        let mut found = if full { None } else { counted(ord, rest, cands, false) };
+        let mut found = if full { None } else { counted(ord, rest.clone(), cands, false) };
         let thing = |t: &String| THINGS.contains(&t.as_str());
         if found.is_none() && at_role.is_empty() && toks.iter().any(thing) && content.iter().all(|t| thing(t)) {
             let some = the_list(&usable, cands);
-            found = if full { None } else { counted(ord, some.clone(), cands, true) };
+            // What else could be meant, beside the list.
+            let one = toks.iter().any(|t| t == "one");
+            let pick = |k: &str| PICKS.contains(&k) || (one && CONTROLS.contains(&k) && !["link", "menuitem"].contains(&k));
+            let loose = |i: usize| !some.iter().any(|&r| holds(&cands[r], &cands[i]));
+            let beside = usable.iter().filter(|&&i| pick(kind(&cands[i])) && loose(i)).count();
+            if beside < 2 && !full {
+                found = counted(ord, some.clone(), cands, true);
+            }
+            found = found.filter(|i| !named[i].iter().any(|n| n.first().is_some_and(|w| PAGERS.contains(&w.as_str()))));
             if found.is_none() && !some.is_empty() {
-                return Match { options: options(&some), ..Match::default() };
+                return Match { options: near(&some, ord), ..Match::default() };
             }
         }
         if found.is_some() {
             return Match { found, score: 0.9, ..Match::default() };
+        }
+        if rest.len() > 1 {
+            return Match { options: near(&rest, ord), ..Match::default() };
         }
     } else if content.is_empty() && named_roles {
         let pool = on_top(usable.iter().copied().filter(|i| cover[i] > 0.0).collect(), cands);
@@ -754,8 +822,12 @@ impl Resolver {
         let x = (num(c, "x", 0.0) + num(c, "w", 0.0) / 2.0) as i64;
         let y = (num(c, "y", 0.0) + num(c, "h", 0.0) / 2.0) as i64;
         // A button in the middle of a row, or of another button, is what a click
-        // there presses. (One of the same name is the same.)
-        let top = smallest_at(cands, x, y).filter(|top| CONTROLS.contains(&kind(top)) && names(top) != names(c));
+        // there presses. (One of the same name is the same, and one that is not
+        // inside it lies behind it.)
+        let within: Vec<Candidate> = cands.iter().filter(|o| inside(o, c)).cloned().collect();
+        let top = smallest_at(&within, x, y)
+            .filter(|top| CONTROLS.contains(&kind(top)) && names(top) != names(c))
+            .filter(|top| !names(top).is_empty() || !CONTROLS.contains(&kind(c)));
         let exact = via == "ax" && score == 1.0 && top.is_none();
         Found {
             x,
@@ -873,7 +945,8 @@ impl Resolver {
         let mut cands: Vec<Candidate> = vec![];
         let mut m = Match::default();
         let mut looked = 0;
-        let start = self.s.lock().ring.newest().map(|f| f.seq);
+        let mut start = self.s.lock().ring.newest().map(|f| f.seq);
+        let mut settled = false;
         while self.ax && !stopped() {
             let previous = self.s.lock().elements.received;
             let Some(list) = self.s.ax_query(cancel) else {
@@ -883,12 +956,18 @@ impl Resolver {
             cands = list;
             looked += 1;
             m = look(target, &cands);
-            if let Some(i) = m.found.filter(|_| m.score == 1.0) {
+            if m.found.is_some() && m.score < 1.0 && !settled {
+                // Counted: not on a page that is about to change.
+                settled = true;
+                let seen = newest().map(|f| f.seq);
+                if seen != start {
+                    start = seen;
+                    continue;
+                }
+            }
+            if let Some(i) = m.found {
                 self.count("ax");
                 return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
-            }
-            if m.found.is_some() {
-                break; // counted, and not on a page that is about to change
             }
             // Several of that name will not become one. Others that share a
             // word with it: one more look, then somebody has to choose.
@@ -1132,6 +1211,13 @@ mod tests {
         let link = el(serde_json::json!({"role": "link", "title": "Home", "x": 20, "y": 10, "w": 60, "h": 18}));
         let menu = el(serde_json::json!({"role": "menuitem", "title": "Delete all", "layer": "menu", "x": 10, "y": 10, "w": 200, "h": 30}));
         assert_eq!(smallest_at(&[link, menu.clone()], 40, 20), Some(&menu));
+        // A smaller one behind it is not what the click is for, nor a nameless part of it.
+        let save = el(serde_json::json!({"role": "button", "title": "Save", "dialog": "Save it?", "x": 0, "y": 0, "w": 80, "h": 30}));
+        let behind = el(serde_json::json!({"role": "button", "title": "Delete", "x": 30, "y": 5, "w": 20, "h": 20}));
+        let part = el(serde_json::json!({"role": "field", "dialog": "Save it?", "x": 2, "y": 2, "w": 76, "h": 26}));
+        let cands = [save, behind, part];
+        let f = Resolver::found(&cands[0], &cands, "Save", "ax", Instant::now(), 1.0, None);
+        assert_eq!((f.element.as_ref(), f.asked.as_str()), (Some(&cands[0]), ""));
     }
 
     #[test]

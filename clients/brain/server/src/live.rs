@@ -182,17 +182,36 @@ pub fn act_failed(status: &str) -> bool {
     ACT_FAIL.iter().any(|p| outcome.starts_with(p))
 }
 
+/// Keys that type nothing one could read (`press`, `hold`, `release`).
+const KEYS: &[&str] = &[
+    "enter", "return", "tab", "backtab", "escape", "esc", "backspace", "delete", "del", "forwarddelete", "home", "end",
+    "up", "down", "left", "right", "page", "pageup", "pagedown", "pgup", "pgdn", "arrow", "arrowup", "arrowdown",
+    "arrowleft", "arrowright", "insert", "capslock", "menu", "space", "shift", "ctrl", "control", "alt", "option", "opt",
+    "cmd", "command", "win", "windows", "super", "meta", "fn", "mouse", "all", "printscreen", "volumeup", "volumedown",
+    "mute",
+];
+const CHORDS: &[&str] = &["ctrl", "control", "cmd", "command", "win", "windows", "super", "meta"];
+
+/// The key of this line types a character, by itself or with shift or alt.
+fn types(done: &str) -> bool {
+    let Some(verb) = verb_re().find(done) else { return true };
+    let keys = done[verb.end()..].split('(').next().unwrap_or_default();
+    let keys = keys.trim().trim_matches(['`', '"', '\'']).to_lowercase();
+    let mut mods: Vec<&str> = keys.split('+').map(str::trim).collect();
+    let key = mods.pop().unwrap_or_default();
+    let key = key.split(|c: char| c.is_whitespace() || ",;\"'".contains(c)).next().unwrap_or_default().replace('_', "");
+    let has = |some: &[&str]| mods.iter().any(|m| some.contains(m));
+    let chord = has(CHORDS) && !has(&["alt", "option", "opt", "altgr"]);
+    let function = key.strip_prefix('f').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    !chord && !KEYS.contains(&key.as_str()) && !function
+}
+
 /// A line with its outcome, as it may be told to somebody else: not what was
 /// typed, which can be a password the person dictated.
 pub fn without_text(done: &str) -> String {
-    static ONE_KEY: OnceLock<Regex> = OnceLock::new();
-    let one_key = ONE_KEY.get_or_init(|| {
-        // A key that types a character, whatever follows it.
-        Regex::new(r#"(?i)^\W*[a-z_]+\s+["']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*(?:(?:num|numpad|kp)_?\d|\S)(?:[^a-z0-9_]|$)"#).unwrap()
-    });
     let said = match verb_of(done).as_str() {
         "type" | "el_type" => "type [text not shown]".to_string(),
-        v @ ("press" | "hold" | "release") if one_key.is_match(done) => format!("{v} [key not shown]"), // a PIN, key by key
+        v @ ("press" | "hold" | "release") if types(done) => format!("{v} [key not shown]"), // a PIN, key by key
         _ => return done.into(),
     };
     match trailing_group(done.trim()).filter(|o| ACT_FAIL.iter().chain(&["ok"]).any(|p| o.starts_with(p))) {
@@ -3146,10 +3165,11 @@ mod tests {
             let told = without_text(line);
             assert!(told.starts_with("type [text not shown]") && !told.contains("hunter2"), "{told}");
         }
-        for line in ["press a, b (ok)", "press numpad5 (ok)", "press shift+a (ok)", "press 4 now (ok)", "press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
+        for line in ["press minus (ok)", "press opt+5 (ok)", "press ctrl+alt+q (ok)", "press + (ok)", "press a, b (ok)", "press numpad5 (ok)", "press shift+a (ok)", "press 4 now (ok)", "press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
             assert!(without_text(line).contains("[key not shown] ("), "{line}");
         }
-        for line in ["click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"] {
+        for line in ["click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)", "press shift+tab (ok)",
+                     "press cmd+shift+4 (ok)", "hold mouse (ok)", "press page_down (ok)"] {
             assert_eq!(without_text(line), line);
         }
     }
