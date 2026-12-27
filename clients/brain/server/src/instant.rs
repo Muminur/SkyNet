@@ -448,6 +448,34 @@ fn scaled(v: i64, k: f64) -> i64 {
     if v < 0 { -m } else { m }
 }
 
+/// A point in global desktop coordinates as pixels of `frame`, or None when
+/// it is outside it (`instant.pointer_in_frame`). A cropped frame (Private
+/// mode) carries its `region` in the same coordinates; a whole display maps
+/// through its origin and size from `session.create`.
+pub fn pointer_in_frame(
+    gx: f64,
+    gy: f64,
+    frame: &crate::frames::Frame,
+    displays: &std::collections::BTreeMap<u32, serde_json::Value>,
+) -> Option<(i64, i64)> {
+    if !gx.is_finite() || !gy.is_finite() {
+        return None;
+    }
+    let [ox, oy, w, h] = match frame.region {
+        Some(r) => r,
+        None => {
+            let d = displays.get(&frame.display)?;
+            let of = |v: &serde_json::Value| v.as_f64();
+            [of(&d["origin"][0])?, of(&d["origin"][1])?, of(&d["width_pt"])?, of(&d["height_pt"])?]
+        }
+    };
+    let (lx, ly) = (gx - ox, gy - oy);
+    if !(w > 0.0 && h > 0.0 && 0.0 <= lx && lx < w && 0.0 <= ly && ly < h) {
+        return None;
+    }
+    Some(((lx * f64::from(frame.width) / w) as i64, (ly * f64::from(frame.height) / h) as i64))
+}
+
 /// Command lines for `intent` on a frame of `width` x `height` pixels.
 /// `pointer`: the user's pointer in that frame's pixels, if known.
 pub fn plan(intent: &Intent, width: i64, height: i64, pointer: Option<(i64, i64)>) -> Result<Vec<String>, InstantError> {
@@ -506,6 +534,31 @@ mod tests {
 
     fn keys(k: &[&str]) -> Option<Intent> {
         Some(Intent::Press(k.iter().map(|s| s.to_string()).collect()))
+    }
+
+    /// The cases of Python's `test_pointer_maps_through_region_or_display`,
+    /// and a scaled display left of the main one.
+    #[test]
+    fn a_pointer_maps_through_the_region_or_the_display() {
+        use serde_json::json;
+        let mut f = crate::frames::tests::frame(1, 0.0, b"", true);
+        (f.width, f.height, f.region) = (128, 96, Some([100.0, 50.0, 64.0, 48.0]));
+        let none = Default::default();
+        assert_eq!(pointer_in_frame(110.0, 60.0, &f, &none), Some((20, 20)));
+        assert_eq!(pointer_in_frame(99.0, 60.0, &f, &none), None);
+        assert_eq!(pointer_in_frame(164.0, 60.0, &f, &none), None, "the right edge is outside");
+        assert_eq!(pointer_in_frame(f64::NAN, 60.0, &f, &none), None);
+        f.region = None;
+        assert_eq!(pointer_in_frame(110.0, 60.0, &f, &none), None, "an unknown display");
+        // 125 %, two monitors, the captured one left of and above the main one.
+        let displays = [(1, json!({"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1.25, "origin": [-1920, -200]}))].into();
+        (f.width, f.height) = (1280, 720);
+        assert_eq!(pointer_in_frame(-1920.0, -200.0, &f, &displays), Some((0, 0)));
+        assert_eq!(pointer_in_frame(-960.0, 340.0, &f, &displays), Some((640, 360)));
+        assert_eq!(pointer_in_frame(-1.0, 879.0, &f, &displays), Some((1279, 719)));
+        assert_eq!(pointer_in_frame(0.0, 340.0, &f, &displays), None, "the main display is not captured");
+        let flat = [(1, json!({"id": 1, "width_pt": 0, "height_pt": 1080, "origin": [0, 0]}))].into();
+        assert_eq!(pointer_in_frame(0.0, 0.0, &f, &flat), None);
     }
 
     #[test]

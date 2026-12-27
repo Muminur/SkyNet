@@ -478,6 +478,9 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            # `pointer` on input.audio.end and input.text.append is read, and
+            # a client.state without one is taken.
+            request_pointer=True,
             **({"routines": True} if "routines" in self.capabilities else {}),
         )
         await self.emit("computer.label.updated", label=self.status)

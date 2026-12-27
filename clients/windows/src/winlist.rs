@@ -277,6 +277,15 @@ pub fn click_through(class: &str, style: u32, ex_style: u32) -> bool {
     ex_style & WS_EX_TRANSPARENT != 0 || (class.eq_ignore_ascii_case("Button") && style & BS_TYPEMASK == BS_GROUPBOX)
 }
 
+/// The top-level window a real click at `point` (physical pixels) lands in.
+/// `raws` is topmost first; `through`: a window it passes through.
+pub fn top_at<'a>(raws: &'a [RawWindow], [x, y]: [i32; 2], through: &dyn Fn(isize) -> bool) -> Option<&'a RawWindow> {
+    raws.iter().find(|w| {
+        let [l, t, r, b] = w.bounds;
+        w.on_screen() && l <= x && x < r && t <= y && y < b && !through(w.hwnd)
+    })
+}
+
 /// The child a real click reaches among a window's children under the
 /// point (topmost first, each with whether it is [`click_through`]): the
 /// first solid one, else the first click-through one (nothing below it).

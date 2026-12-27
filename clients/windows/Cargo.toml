@@ -74,3 +74,6 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+serde_json.workspace = true

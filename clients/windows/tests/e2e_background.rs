@@ -26,13 +26,16 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{AxAction, Backends};
+use serde_json::{Value, json};
+use skynet_client_core::backend::{AxAction, Backends, Focused};
 use skynet_client_core::lines::{self, Line};
 use skynet_client_core::plan::{self, Mapping};
-use skynet_client_core::privacy::{self, AxNode, TargetBinding};
-use skynet_client_core::protocol::{AxElement, Mode};
+use skynet_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use skynet_client_core::protocol::{self, AxElement, Mode};
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
-use skynet_windows::win::{self, probe};
+use skynet_client_core::transport::{Incoming, Transport, mem_pair};
+use skynet_client_core::{Client, ClientConfig};
+use skynet_windows::win::{self, focus, probe};
 use skynet_windows::winlist;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -171,8 +174,13 @@ impl Fixture {
     /// foreground, and the fixture no longer holds a new process's right to
     /// take it, as a real app shown at launch (see the fixture's flags).
     fn start(flags: &[&str]) -> Fixture {
+        Fixture::shown(&[&["--inactive"], flags].concat())
+    }
+
+    /// As the person starts an app: Windows gives it the foreground when this
+    /// process may give it.
+    fn shown(flags: &[&str]) -> Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_skynet-fixture"))
-            .arg("--inactive")
             .args(flags)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1573,6 +1581,136 @@ fn input_bound_to_one_fixture_never_reaches_another_in_front() {
     let got = b.drain(300);
     assert!(got.is_empty(), "B got input: {got:?}");
     watch.check(&[&a, &b], "two instances");
+}
+
+/// What a session of `mode` bound to `target` tells of this desktop with a
+/// request: its `client.state`, from the real backends.
+fn told(mode: Mode, target: TargetBinding) -> Value {
+    let (client_end, mut brain) = mem_pair();
+    let created = json!({"session": "s_1", "brain": "test", "request_pointer": true});
+    brain.send_text(protocol::encode(protocol::ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
+    cfg.scope = CaptureScope::Private { display: 0, binding: target, name: "Bound app".into() };
+    let mut c = Client::new(cfg, client_end, win::backends(Some(target), mode == Mode::Background).unwrap());
+    c.start(Duration::from_secs(5)).unwrap();
+    // Once so that UI Automation has met the fixture; the second is told on.
+    let (mut state, mut took) = (Value::Null, vec![]);
+    for _ in 0..2 {
+        let begun = Instant::now();
+        let frame = c.capture_for_request();
+        took.push(begun.elapsed());
+        assert!(frame.is_ok(), "{frame:?}: {:?}", c.log);
+        let end = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < end {
+            c.pump(Duration::from_millis(20)).unwrap();
+        }
+        while let Some(m) = brain.recv(Duration::from_millis(20)).unwrap() {
+            if let Incoming::Text(t) = m
+                && let v = serde_json::from_str::<Value>(&t).unwrap()
+                && v["type"] == "client.state"
+            {
+                state = v["data"].clone();
+            }
+        }
+    }
+    eprintln!("{mode:?}: a request's frame and state took {took:?}; told {state}");
+    state
+}
+
+/// One focus read, from its start to its answer.
+fn read_focus(mode: Mode, target: Option<TargetBinding>) -> (Focused, Duration) {
+    let begun = Instant::now();
+    let read = focus::Read::begin(mode, target, None);
+    loop {
+        if let Some(f) = read.answer() {
+            return (f, begun.elapsed());
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5), "a focus read never ended");
+        pump(1);
+    }
+}
+
+/// `client.state` in Background: the fixture's focused control with its role
+/// and name; a password field as one, without a name; the other fixture's
+/// focus is not told at all.
+#[test]
+fn the_state_tells_the_bound_apps_focus_with_role_and_name() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    for (id, role, name) in [(NAME_ID, "field", "Name"), (BUTTON_ID, "button", "Press me")] {
+        let fx = Fixture::start(&["--topmost", &format!("--focus={id}")]);
+        pump(200);
+        let mut took = vec![];
+        for _ in 0..10 {
+            let (f, t) = read_focus(Mode::Background, Some(fx.target));
+            took.push(t);
+            let Focused::Element { role: r, name: n, owner, .. } = &f else { panic!("{role}: {f:?}") };
+            assert_eq!((r.as_str(), n.as_str(), *owner), (role, name, fx.target));
+        }
+        took.sort();
+        eprintln!("a focus read of the fixture ({role}): median {:?}, slowest {:?}", took[5], took[9]);
+        let state = told(Mode::Background, fx.target);
+        assert_eq!(state["ax_focus"]["role"], role, "{state}");
+        assert_eq!(state["ax_focus"]["title"], name, "{state}");
+    }
+    let fx = Fixture::start(&["--topmost", "--focus=2"]);
+    pump(200);
+    let state = told(Mode::Background, fx.target);
+    assert_eq!(state["ax_focus"], json!({"role": "password", "title": ""}));
+    assert!(!state.to_string().contains(SECRET));
+}
+
+/// `client.state` in Drive: what the system's focus is on, only when that is
+/// in the bound app; of another app in front neither the focus nor the name.
+#[test]
+fn the_state_never_tells_the_focus_or_name_of_another_app() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let bound = Fixture::start(&["--topmost", "--focus=1"]);
+    let other = Fixture::shown(&["--focus=1"]);
+    pump(300);
+    assert_eq!(root(foreground()), other.hwnd, "the second fixture is not in front but {}", describe(foreground()));
+    let mut took = vec![];
+    for _ in 0..10 {
+        let (f, t) = read_focus(Mode::Drive, None);
+        took.push(t);
+        let Focused::Element { role, name, owner, .. } = &f else { panic!("{f:?}") };
+        assert_eq!((role.as_str(), name.as_str(), *owner), ("field", "Name", other.target));
+    }
+    took.sort();
+    eprintln!("a read of the system's focus: median {:?}, slowest {:?}", took[5], took[9]);
+    let begun = Instant::now();
+    let front = focus::front_app().expect("the app in front");
+    eprintln!("the app in front in {:?}: {front:?}", begun.elapsed());
+    assert_eq!(front.owner, other.target);
+
+    let state = told(Mode::Drive, bound.target);
+    assert_eq!((state.get("ax_focus"), &state["frontmost_app"]), (None, &Value::Null), "{state}");
+    assert!(state["held"].is_array(), "a state was told: {state}");
+    let state = told(Mode::Drive, other.target);
+    assert_eq!(state["ax_focus"]["role"], "field", "{state}");
+    assert_eq!((&state["ax_focus"]["title"], &state["frontmost_app"]), (&"Name".into(), &"Bound app".into()), "{state}");
+
+    // A password field in the app in front: told as one only of the bound app.
+    drop(other);
+    let other = Fixture::shown(&["--focus=2"]);
+    pump(300);
+    assert_eq!(read_focus(Mode::Drive, None).0, Focused::Password { owner: other.target });
+    assert_eq!(told(Mode::Drive, bound.target).get("ax_focus"), None);
+}
+
+/// A focus read ends in time in an app that does not answer, as unknown.
+#[test]
+fn the_focus_of_an_app_that_does_not_answer_is_unknown() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let fx = Fixture::start(&["--focus=3", "--hang-uia"]);
+    pump(200);
+    let (f, took) = read_focus(Mode::Background, Some(fx.target));
+    assert_eq!(f, Focused::Unknown);
+    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 /// The backends are made again on a new thread after the thread that made

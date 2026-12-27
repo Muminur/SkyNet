@@ -272,14 +272,31 @@ pub struct Point {
     pub y: f64,
 }
 
+/// The element the control keys would reach: its role and name, never a value.
+/// A password field is [`AxFocus::PASSWORD`] with an empty title.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxFocus {
+    pub role: String,
+    pub title: String,
+    /// The last command run when the focus was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_cmd: Option<String>,
+}
+
+impl AxFocus {
+    pub const PASSWORD: &str = "password";
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
-    pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// None: the focus is unknown, or in another app than the target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -344,6 +361,10 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain reads the pointer of a request and takes a `client.state`
+    /// without one. An older brain refuses what it does not know, so it gets neither.
+    #[serde(default)]
+    pub request_pointer: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

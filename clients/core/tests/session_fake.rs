@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{Accessibility, AxAction, Backends};
-use skynet_client_core::fakes::{self, FakeHandles};
+use skynet_client_core::backend::{Accessibility, AxAction, Backends, Focused, FrontApp, PointerAt};
+use skynet_client_core::fakes::{self, FakeDesk, FakeHandles};
 use skynet_client_core::media;
 use skynet_client_core::open::{AppWindow, Shortcut};
 use skynet_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
@@ -61,11 +61,23 @@ fn session_on(
     private: bool,
     change: impl FnOnce(&mut Backends),
 ) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let brain = json!({"session": "s_1", "brain": "skynet/0.2"});
+    session_created(mode, private, brain, |b, _| change(b))
+}
+
+/// [`session`] with a brain that says `created`.
+fn session_created(
+    mode: Mode,
+    private: bool,
+    created: Value,
+    change: impl FnOnce(&mut Backends, &FakeHandles),
+) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (mut backends, handles) = fakes::backends(private.then_some(APP));
-    change(&mut backends);
+    change(&mut backends, &handles);
     let mut cfg = ClientConfig::new("skynet-test/0.1");
     cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
     if private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -74,13 +86,68 @@ fn session_on(
         };
     }
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "skynet/0.2"}));
+    brain.say("session.created", created);
     let mut c = Client::new(cfg, client_end, backends);
     c.start(Duration::from_secs(1)).unwrap();
     let create = brain.expect("session.create");
     assert_eq!(create["mode"], json!(mode.as_str()));
     (c, brain, handles)
 }
+
+/// [`session`] with a brain that takes the state and the pointer, or an older
+/// one, and a backend that can tell what is on `desk`.
+fn told_session(mode: Mode, private: bool, new_brain: bool, desk: FakeDesk) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let mut created = json!({"session": "s_1", "brain": "skynet/0.2"});
+    if new_brain {
+        created["request_pointer"] = json!(true);
+    }
+    let mut s = session_created(mode, private, created, |_, h| *h.desk.borrow_mut() = Some(desk));
+    s.0.cfg.drive_consent = mode == Mode::Drive;
+    s
+}
+
+fn front(owner: TargetBinding, name: &str) -> Option<FrontApp> {
+    Some(FrontApp { owner, name: Some(name.into()), rect: [100.0, 100.0, 800.0, 500.0] })
+}
+
+fn focused(owner: TargetBinding, role: &str, name: &str) -> Option<Focused> {
+    Some(Focused::Element { role: role.into(), name: name.into(), owner, rect: [200.0, 200.0, 90.0, 20.0] })
+}
+
+/// What was sent up to and with the first `kind`, by kind, frames left out.
+fn sent_until(brain: &mut Brain, kind: &str) -> Vec<(String, Value)> {
+    let mut all = vec![];
+    loop {
+        let (k, d) = brain.next();
+        if matches!(k.as_str(), "media" | "media.frame.meta" | "ax.elements") {
+            continue;
+        }
+        all.push((k, d));
+        if all.last().unwrap().0 == kind {
+            return all;
+        }
+    }
+}
+
+/// Pumps for `time`; the `client.state` messages sent meanwhile.
+fn states(c: &mut Client<MemTransport>, brain: &mut Brain, time: Duration) -> Vec<Value> {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        c.pump(end.saturating_duration_since(Instant::now())).unwrap();
+    }
+    let mut got = vec![];
+    while let Some(m) = brain.0.recv(Duration::from_millis(5)).unwrap() {
+        if let Incoming::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["type"], "client.state");
+            got.push(v["data"].clone());
+        }
+    }
+    got
+}
+
+const OTHER: TargetBinding = TargetBinding { pid: 7, start_time: 7 };
+const OVER_APP: PointerAt = PointerAt { x: 300.0, y: 200.0, owner: Some(APP) };
 
 fn command(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> Vec<Value> {
     brain.say("computer.commands", json!({ "cmds": cmds }));
@@ -1246,13 +1313,188 @@ fn drive_brings_a_running_app_forward_or_launches_it() {
 }
 
 #[test]
-fn client_state_never_names_another_app() {
-    let (mut c, mut brain, _) = session(Mode::DryRun, true);
-    let other = TargetBinding { pid: 7, start_time: 7 };
-    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(other)).unwrap();
-    assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
-    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
-    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+fn a_request_goes_with_the_state_and_the_pointer() {
+    let desk = FakeDesk { front: front(APP, "Fixture"), focus: focused(APP, "field", "Name"), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, true, true, desk);
+    c.set_request_pointer(Some(OVER_APP));
+    c.capture_for_request().unwrap();
+    c.send_text("click").unwrap();
+    let sent = sent_until(&mut brain, "input.text.append");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0].0, "client.state");
+    assert_eq!(
+        sent[0].1,
+        json!({"held": [], "frontmost_app": "FixtureApp", "drive_consent": true, "ax_focus": {"role": "field", "title": "Name"}})
+    );
+    assert_eq!(sent[1].1, json!({"text": "click", "pointer": {"x": 300.0, "y": 200.0}}));
+    assert_eq!(h.desk.borrow().as_ref().unwrap().reads, [(Mode::Drive, Some(APP))]);
+
+    // The end of a push to talk too; and only the request it was set for.
+    c.set_request_pointer(Some(OVER_APP));
+    c.audio_end().unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({"pointer": {"x": 300.0, "y": 200.0}}));
+    c.send_text("scroll down").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "scroll down"}));
+    c.set_request_pointer(Some(OVER_APP));
+    c.send_replay("click").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "click", "replay": true}));
+    c.send_text("click").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "click"}), "nor one a replay left behind");
+}
+
+/// A brain from before this refuses fields it does not know: it gets what it
+/// got from a client of its own version.
+#[test]
+fn an_older_brain_gets_neither_the_state_nor_the_pointer() {
+    let desk = FakeDesk { front: front(APP, "Fixture"), focus: focused(APP, "field", "Name"), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, true, false, desk);
+    c.set_request_pointer(Some(OVER_APP));
+    c.capture_for_request().unwrap();
+    c.send_text("click").unwrap();
+    assert_eq!(sent_until(&mut brain, "input.text.append"), [("input.text.append".to_string(), json!({"text": "click"}))]);
+    c.set_request_pointer(Some(OVER_APP));
+    c.audio_end().unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({}));
+    command(&mut brain, &mut c, json!([{"cmd_id": "c_1", "line": "hold shift", "mode": "drive"}]));
+    assert!(states(&mut c, &mut brain, Duration::from_millis(300)).is_empty());
+    assert!(h.desk.borrow().as_ref().unwrap().reads.is_empty(), "nothing is asked for nobody");
+}
+
+/// Private mode: of another app the brain hears neither the name nor the
+/// focus, nor that the pointer was over it.
+#[test]
+fn client_state_never_tells_of_another_app() {
+    for (mode, focus) in [
+        (Mode::Drive, focused(OTHER, "field", "Dear diary")),
+        (Mode::Drive, Some(Focused::Password { owner: OTHER })),
+        (Mode::Background, focused(OTHER, "button", "Dear diary")),
+        (Mode::DryRun, None),
+    ] {
+        let desk = FakeDesk { front: front(OTHER, "Dear diary"), focus, ..Default::default() };
+        let (mut c, mut brain, _) = told_session(mode, true, true, desk);
+        c.set_request_pointer(Some(PointerAt { owner: Some(OTHER), ..OVER_APP }));
+        c.capture_for_request().unwrap();
+        c.send_text("click").unwrap();
+        let sent = sent_until(&mut brain, "input.text.append");
+        let state = &sent[0].1;
+        assert_eq!((&state["frontmost_app"], state.get("ax_focus")), (&Value::Null, None), "{mode:?}");
+        assert_eq!(sent[1].1, json!({"text": "click"}));
+        assert!(!format!("{sent:?}").contains("diary"));
+    }
+}
+
+#[test]
+fn a_password_field_is_told_as_one_and_an_unread_focus_as_none() {
+    let desk = FakeDesk { front: front(APP, "x"), focus: Some(Focused::Password { owner: APP }), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Background, true, true, desk);
+    c.capture_for_request().unwrap();
+    c.audio_end().unwrap();
+    let state = sent_until(&mut brain, "input.audio.end").remove(0).1;
+    assert_eq!(state["ax_focus"], json!({"role": "password", "title": ""}));
+
+    // An app that does not answer holds the request up for a moment at most,
+    // and what was known of the focus is not said again.
+    h.desk.borrow_mut().as_mut().unwrap().focus = None;
+    let start = Instant::now();
+    c.capture_for_request().unwrap();
+    c.audio_end().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+    let state = sent_until(&mut brain, "input.audio.end").remove(0).1;
+    assert_eq!((state.get("ax_focus"), &state["frontmost_app"]), (None, &json!("FixtureApp")));
+    // Nor does it keep a later request from telling who is in front now.
+    h.desk.borrow_mut().as_mut().unwrap().front = front(OTHER, "Dear diary");
+    c.capture_for_request().unwrap();
+    c.audio_end().unwrap();
+    let state = sent_until(&mut brain, "input.audio.end").remove(0).1;
+    assert_eq!((state.get("ax_focus"), &state["frontmost_app"]), (None, &Value::Null));
+    h.desk.borrow_mut().as_mut().unwrap().front = front(APP, "x");
+    // It is told once it is read.
+    h.desk.borrow_mut().as_mut().unwrap().focus = focused(APP, "button", "Save");
+    let later = states(&mut c, &mut brain, Duration::from_millis(100));
+    assert_eq!(later.last().unwrap()["ax_focus"], json!({"role": "button", "title": "Save"}));
+}
+
+/// After a command the focus is read again, with the command it came after,
+/// and told once more when the brain trusts it. Nothing while nothing runs.
+#[test]
+fn the_state_follows_commands_and_rests_with_them() {
+    let desk = FakeDesk { front: front(APP, "Editor"), focus: focused(APP, "field", "Name"), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, false, true, desk);
+    c.capture_for_request().unwrap();
+    c.send_text("fill it in").unwrap();
+    sent_until(&mut brain, "input.text.append");
+    // What is held is told before the result of the line that holds it.
+    brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0001", "line": "hold shift", "mode": "drive"}]}));
+    c.pump(T).unwrap();
+    let sent = sent_until(&mut brain, "computer.command.results");
+    assert_eq!((sent[0].0.as_str(), &sent[0].1["held"]), ("client.state", &json!(["shift"])), "{sent:?}");
+    assert_eq!(sent[0].1.get("ax_focus"), None, "from before the command");
+    brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0002", "line": "release shift", "mode": "drive"}]}));
+    c.pump(T).unwrap();
+    assert_eq!(sent_until(&mut brain, "computer.command.results")[0].1["held"], json!([]));
+
+    let told = states(&mut c, &mut brain, Duration::from_millis(1700));
+    let want = json!({"held": [], "frontmost_app": "Editor", "drive_consent": true,
+                      "ax_focus": {"role": "field", "title": "Name", "after_cmd": "c_0002"}});
+    assert_eq!(told, [want.clone(), want], "once soon, once when the brain trusts it");
+    let reads = h.desk.borrow().as_ref().unwrap().reads.len();
+    assert!(states(&mut c, &mut brain, Duration::from_millis(1300)).is_empty());
+    assert_eq!(h.desk.borrow().as_ref().unwrap().reads.len(), reads, "nothing is asked while nothing runs");
+}
+
+/// While the brain plans, a change is told within about a second; the same
+/// state is not told again.
+#[test]
+fn a_change_is_told_while_the_brain_plans() {
+    let desk = FakeDesk { front: front(APP, "Editor"), focus: Some(Focused::Unknown), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::DryRun, false, true, desk);
+    c.capture_for_request().unwrap();
+    c.send_text("go").unwrap();
+    sent_until(&mut brain, "input.text.append");
+    brain.say("computer.label.updated", json!({"label": "Thinking"}));
+    assert!(states(&mut c, &mut brain, Duration::from_millis(1200)).is_empty());
+    h.desk.borrow_mut().as_mut().unwrap().front = front(OTHER, "Mail");
+    let told = states(&mut c, &mut brain, Duration::from_millis(1200));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0], json!({"held": [], "frontmost_app": "Mail"}));
+    assert!(h.desk.borrow().as_ref().unwrap().reads.is_empty(), "a dry run asks no app for its focus");
+}
+
+/// Full screen: a pointer on the captured display, wherever that lies, and
+/// not on another; nor on one that changed since the brain was told of it.
+#[test]
+fn a_pointer_counts_only_on_the_captured_display() {
+    let left = |b: &mut Backends| {
+        let mut capture = fakes::FakeCapture::new();
+        (capture.display.origin, capture.display.scale) = ([-1280.0, -200.0], 1.25);
+        b.capture = Box::new(capture);
+    };
+    let created = json!({"session": "s_1", "brain": "skynet/0.2", "request_pointer": true});
+    let (mut c, mut brain, _) = session_created(Mode::DryRun, false, created, |b, _| left(b));
+    c.capture_for_request().unwrap();
+    for (x, y, over) in [(-1280.0, -200.0, true), (-1.0, 599.0, true), (0.0, 100.0, false), (-5.0, 600.0, false)] {
+        c.set_request_pointer(Some(PointerAt { x, y, owner: None }));
+        c.send_text("click").unwrap();
+        let sent = sent_until(&mut brain, "input.text.append").pop().unwrap().1;
+        assert_eq!(sent.get("pointer"), over.then(|| json!({"x": x, "y": y})).as_ref(), "{x} {y}");
+    }
+}
+
+/// Private mode: the pointer must be over the app, inside what the newest
+/// frame shows of it.
+#[test]
+fn a_pointer_outside_the_apps_frame_does_not_count() {
+    let (mut c, mut brain, _) = told_session(Mode::DryRun, true, true, FakeDesk::default());
+    c.set_request_pointer(Some(OVER_APP));
+    c.send_text("click").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "click"}), "no frame yet");
+    c.capture_for_request().unwrap();
+    for (at, over) in [(OVER_APP, true), (PointerAt { x: 1200.0, ..OVER_APP }, false), (PointerAt { owner: None, ..OVER_APP }, false)] {
+        c.set_request_pointer(Some(at));
+        c.send_text("click").unwrap();
+        let sent = sent_until(&mut brain, "input.text.append").pop().unwrap().1;
+        assert_eq!(sent.get("pointer").is_some(), over, "{at:?}");
+    }
 }
 
 #[test]

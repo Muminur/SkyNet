@@ -439,24 +439,25 @@ pub fn in_line(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// `bytes`, a file that may be damaged, with each of `secrets` replaced by
-/// the mask as it is and as JSON writes it. None when it holds none of them.
+/// `bytes`, a file that may be damaged, with each of `secrets` replaced by the
+/// mask, in each of its `session::spellings` and as JSON writes those. None
+/// when it holds none of them.
 /// JSON that is whole (a newer SkyNet's) stays readable: only its text values
 /// are masked, so a password like "123" does not break a number.
 fn masked_bytes(bytes: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
     if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) {
-        let forms: Vec<String> = secrets.iter().flat_map(|s| [s.clone(), in_line(s)]).collect();
-        return mask_values(&mut v, &forms).then(|| serde_json::to_vec(&v).ok()).flatten();
+        return mask_values(&mut v, secrets).then(|| serde_json::to_vec(&v).ok()).flatten();
     }
     let json = |s: &str| serde_json::to_string(s).map(|q| q[1..q.len() - 1].to_string()).unwrap_or_default();
     let mut forms: Vec<String> = secrets
         .iter()
-        .filter(|s| s.chars().count() >= skynet_client_core::protocol::MIN_SECRET_CHARS)
-        .flat_map(|s| [s.clone(), json(s), json(&in_line(s))])
+        .flat_map(|s| crate::session::spellings(s))
+        .flat_map(|f| [json(&f), f])
         .filter(|f| !f.is_empty())
         .collect();
-    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.sort();
     forms.dedup();
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     let (mut out, mut changed, mut i) = (Vec::with_capacity(bytes.len()), false, 0);
     while i < bytes.len() {
         match forms.iter().find(|f| bytes[i..].starts_with(f.as_bytes())) {
@@ -613,6 +614,21 @@ mod tests {
         assert_eq!((t["title"].as_str().unwrap(), t["ended_ms"].as_u64()), (format!("pin {m}").as_str(), Some(1712345678)));
         assert_eq!(read(mask("a\"b").unwrap())["line"], format!("type \"{m}\""));
         assert_eq!(mask("title"), None, "a name is not a text");
+    }
+
+    /// A password typed with Enter after it is found without it, whole or
+    /// damaged, and as a line of History escapes it.
+    #[test]
+    fn a_password_typed_with_enter_is_masked_without_it() {
+        let m = crate::session::PASSWORD_MASK;
+        let secret = ["hun\"ter2x\n".to_string()];
+        let lines = r#"{"a": "hun\"ter2x", "b": "type \"hun\\\"ter2x\\n\"", "c": "hun\"ter2x\n"}"#;
+        for (text, whole) in [(lines.to_string(), true), (format!("{lines} cut hun\"ter2x sho"), false)] {
+            let new = String::from_utf8(masked_bytes(text.as_bytes(), &secret).unwrap()).unwrap();
+            assert!(!new.contains("ter2x"), "{new}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&new).is_ok(), whole, "{new}");
+            assert_eq!(new.matches(m).count(), if whole { 3 } else { 4 }, "{new}");
+        }
     }
 
     /// Learned before the damaged file was set aside: its copy is masked.

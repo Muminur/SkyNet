@@ -847,8 +847,10 @@ impl Brain {
         for (line, masked) in lines {
             out = out.replace(line.as_str(), masked);
         }
-        for secret in &self.secrets {
-            out = out.replace(secret.as_str(), crate::redact::PASSWORD_MASK);
+        let mut forms: Vec<String> = self.secrets.iter().flat_map(|s| spellings(s)).collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for form in forms {
+            out = out.replace(form.as_str(), crate::redact::PASSWORD_MASK);
         }
         out
     }
@@ -3593,12 +3595,34 @@ fn instant_reason(why: &str) -> String {
     INSTANT_ERRORS.iter().find(|(c, _)| *c == code).map_or(why.to_string(), |(_, m)| m.to_string())
 }
 
-/// The job of an instant command (`Session.run_instant`).
+/// How `secret` may be written: as it is, and as a command line spells it
+/// (quotes and backslashes escaped, line breaks and tabs too, and perhaps the
+/// other quote), each also without the Enter or Tab typed after it. The rule
+/// of the app's `session::spellings`; the two stay the same.
+fn spellings(secret: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for s in [secret, secret.trim_end_matches(['\r', '\n', '\t'])] {
+        if s.chars().count() < MIN_SCRUBBED_SECRET.max(skynet_protocol::MIN_SECRET_CHARS) {
+            continue;
+        }
+        let double = s.replace('\\', "\\\\").replace('"', "\\\"");
+        let single = s.replace('\\', "\\\\").replace('\'', "\\'");
+        let both = double.replace('\'', "\\'");
+        out.extend([double.clone(), s.to_string()]);
+        out.extend([double, single, both].map(|t| t.replace('\n', "\\n").replace('\t', "\\t")));
+    }
+    out.into_iter().collect()
+}
+
+/// The job of an instant command (`Session.run_instant`). `pointer`: where the
+/// person's pointer was when they asked, on the desktop; None: not known, or
+/// not over what the client captures.
 pub fn run_instant(
     s: Arc<Session>,
     task_id: i64,
     title: String,
     intent: Intent,
+    pointer: Option<skynet_protocol::brain::Point>,
     decider: Box<dyn Decider>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -3619,7 +3643,22 @@ pub fn run_instant(
             s.error("instant", msg);
             return Ok(());
         };
-        let lines = match instant::plan(&intent, frame.width as i64, frame.height as i64, None) {
+        // Where the frame lies on the desktop comes right behind it (`media.frame.meta`).
+        let frame = match pointer {
+            Some(_) => s
+                .wait_until(Some(&cancel), Duration::from_secs_f64(crate::frames::META_WAIT_S), |st| {
+                    st.ring.newest().filter(|f| f.region.is_some() || f.captured.is_some()).cloned()
+                })?
+                .unwrap_or(frame),
+            None => frame,
+        };
+        let at = pointer.and_then(|p| {
+            let st = s.lock();
+            // An app's picture maps by its own region only, never as if it were the display.
+            let placed = frame.region.is_some() || !st.private_capture();
+            placed.then(|| instant::pointer_in_frame(p.x, p.y, &frame, &st.displays)).flatten()
+        });
+        let lines = match instant::plan(&intent, frame.width as i64, frame.height as i64, at) {
             Ok(l) => l,
             Err(e) => {
                 fail(&e.0);
@@ -3961,6 +4000,11 @@ mod tests {
             "command failed or denied: type \"•••••••\": input: could not type •••••••"
         );
         assert_eq!(b.scrub("typed type \"hunter2-secret\" then hunter2-secret again"), "typed type \"•••••••\" then ••••••• again");
+        // However it is spelled: escaped as in a line, and without the Enter typed after it.
+        b.mark_secure(&parsed(r#"type "hun\"ter\\2\n""#));
+        assert_eq!(b.scrub("could not type hun\"ter\\2"), "could not type •••••••");
+        assert_eq!(b.scrub(r#"I will type "hun\"ter\\2" and Enter"#), "I will type \"•••••••\" and Enter");
+        assert_eq!(b.scrub(r#"press then type 'hun"ter\\2\n'"#), "press then type '•••••••'");
         // Other lines, and texts too short to tell from other words, are left as they are.
         assert_eq!(b.written_of(&click), "click 10 10");
         let short = parsed("type \"ab\"");

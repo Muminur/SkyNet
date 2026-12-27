@@ -32,6 +32,8 @@
 //! - `--hang-uia`: the window does not answer an accessibility client (its
 //!   thread sleeps 20 s in WM_GETOBJECT): an app that is hung as far as UI
 //!   Automation can tell. Nothing else of it is changed.
+//! - `--focus=ID`: the control with this id takes the keyboard focus of the
+//!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
 //! - `--dialog-keys`: Tab moves the focus to the next field, as in a
 //!   dialog or a login form (the message loop goes through
 //!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
@@ -59,6 +61,7 @@ mod app {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
@@ -287,11 +290,10 @@ mod app {
                     [266, 150, 150, 24],
                 )?;
             }
-            let extra: i32 = std::env::args()
-                .skip(1)
-                .find_map(|a| a.strip_prefix("--controls=").and_then(|n| n.parse().ok()))
-                .unwrap_or(0);
-            for i in 0..extra.clamp(0, 5000) {
+            let number = |flag: &str| -> Option<i32> {
+                std::env::args().skip(1).find_map(|a| a.strip_prefix(flag).and_then(|n| n.parse().ok()))
+            };
+            for i in 0..number("--controls=").unwrap_or(0).clamp(0, 5000) {
                 child(hwnd, w!("STATIC"), w!("x"), 0, 1000 + i, [0, 400, 10, 10])?;
             }
             // From here on (the fields' initial text is no change to report).
@@ -304,6 +306,9 @@ mod app {
                 // Shown active, which uses up the right to take the
                 // foreground a new process has; given back at once.
                 let _ = SetForegroundWindow(front);
+            }
+            if let Some(id) = number("--focus=") {
+                let _ = SetFocus(Some(GetDlgItem(Some(hwnd), id)?));
             }
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());

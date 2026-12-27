@@ -372,6 +372,35 @@ fn a_client_that_reports_a_password_focus_is_asked_before_the_line_goes_out() {
     assert!(sent[0].1, "{:?}", c.lines);
 }
 
+/// With the focus told (`client.state` of the Windows app), Return in an
+/// ordinary field asks nobody; not told, it still asks.
+#[test]
+fn return_where_the_focus_is_known_to_be_an_ordinary_field_asks_nothing() {
+    for (focus, asks) in [
+        (json!({"role": "field", "title": "Name"}), 0),
+        (Value::Null, 1),
+        (json!({"role": "button", "title": "Delete account"}), 1),
+    ] {
+        let m = serve(vec![chat("press return\n"), chat("done \"entered\"\n")]);
+        let b = brain(&m);
+        let mut c = Client::connect_with(&b, "background", true, Some("plain"));
+        std::thread::sleep(Duration::from_millis(1300)); // the report lag, as below
+        let mut state = json!({"held": [], "frontmost_app": "Fixture"});
+        if !focus.is_null() {
+            state["ax_focus"] = focus.clone();
+        }
+        c.send("client.state", state);
+        c.send("input.text.append", json!({"text": "enter it"}));
+        let end = c.run(ended).unwrap();
+        assert_eq!(end["data"]["state"], "done", "{:?}", c.seen);
+        assert_eq!(c.asked().len(), asks, "{focus}: {:?}", c.asked());
+        assert_eq!(c.typed(), [("press return".to_string(), false)], "{focus}");
+        if focus.is_null() {
+            assert_eq!(c.asked()[0].1, "the focused element is unknown");
+        }
+    }
+}
+
 #[test]
 fn a_dry_run_plan_shows_text_for_a_password_field_as_dots() {
     // Dry-run asks nothing and posts nothing, and nobody said yes to this text: the plan the

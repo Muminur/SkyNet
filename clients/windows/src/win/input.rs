@@ -26,7 +26,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::Input;
+use skynet_client_core::backend::{Focused, FrontApp, Input};
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
 use skynet_client_core::protocol::{FocusKind, Mode};
@@ -58,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{front, monitor, probe};
+use super::{focus, front, monitor, probe};
 use crate::background::{self, Msg};
 use crate::bounded::{Slots, bounded};
 use crate::keys::{self, EXTRA_INFO, Record};
@@ -94,6 +94,8 @@ pub struct WinInput {
     /// When the last line that may move the focus (a click, a Tab or line
     /// break: [`keys::moves_focus`]) went out.
     focus_moved: Option<Instant>,
+    /// The focus being read for `client.state` (`Input::begin_focus_read`).
+    focus_read: Option<focus::Read>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -166,7 +168,7 @@ fn key_state(h: isize) -> winlist::KeyTop {
 }
 
 /// The top-level window a window sits in (itself for a top-level one).
-fn root_of(h: HWND) -> isize {
+pub(super) fn root_of(h: HWND) -> isize {
     if h.0.is_null() {
         return 0;
     }
@@ -186,7 +188,7 @@ fn root_of(h: HWND) -> isize {
 /// `just_clicked`: a click went out moments ago, so the thread may still be
 /// moving its focus; up to [`FOCUS_SETTLE`] is given for it to settle
 /// ([`winlist::focus_settled`]) before the candidates are read.
-fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: bool) -> Result<HWND, String> {
+pub(super) fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: bool) -> Result<HWND, String> {
     let windows = probe::windows();
     let order = winlist::paint_order(&windows, target);
     let clicked_top = clicked.map(|c| root_of(probe::hwnd(c)));
@@ -230,27 +232,33 @@ pub(super) fn nothing_found(e: &windows::core::Error) -> bool {
     e.code().is_ok()
 }
 
-/// A UI Automation client for this thread, and the element of window `h`.
-/// None when it cannot be had (a window that is gone, an app that does not
-/// answer within a second).
-fn uia_window(h: HWND) -> Option<(IUIAutomation, IUIAutomationElement)> {
-    // SAFETY: COM is initialized on the calling thread (`win::init`); `h` is
-    // a window the caller checked.
+/// A UI Automation client for this thread, which gives an app that does not
+/// answer a second.
+pub(super) fn uia_client() -> Option<IUIAutomation> {
+    // SAFETY: COM is initialized on the calling thread (`win::init`).
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         if let Ok(u2) = uia.cast::<IUIAutomation2>() {
             let _ = u2.SetConnectionTimeout(1000);
             let _ = u2.SetTransactionTimeout(1000);
         }
-        let window = uia.ElementFromHandle(h).ok()?;
-        Some((uia, window))
+        Some(uia)
     }
+}
+
+/// [`uia_client`], and the element of window `h`. None when it cannot be had
+/// (a window that is gone, an app that does not answer within a second).
+fn uia_window(h: HWND) -> Option<(IUIAutomation, IUIAutomationElement)> {
+    let uia = uia_client()?;
+    // SAFETY: `h` is a window the caller checked.
+    let window = unsafe { uia.ElementFromHandle(h) }.ok()?;
+    Some((uia, window))
 }
 
 /// Whether the element `window` or anything under it is a password field:
 /// its own IsPassword, then one search that stops at the first. IsPassword
 /// only, never a value.
-fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement) -> secure::Scan {
+pub(super) fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement) -> secure::Scan {
     use secure::Scan;
     // SAFETY: property reads and one search on elements UI Automation gave.
     unsafe {
@@ -511,11 +519,11 @@ fn receiver_kind(h: HWND, background: bool, deadline: Duration, stopped: &dyn Fn
     kind.unwrap_or(FocusKind::Unknown)
 }
 
-/// Drive: what the control that has the keyboard focus now, in the
-/// foreground window's thread (else the foreground window itself), is.
-fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
+/// Drive: the control that has the keyboard focus now, in the foreground
+/// window's thread, else the foreground window itself.
+pub(super) fn keys_window() -> HWND {
     // SAFETY: plain reads of the foreground window and its thread's focus.
-    let h = unsafe {
+    unsafe {
         let front = GetForegroundWindow();
         let thread = GetWindowThreadProcessId(front, None);
         let mut gui = GUITHREADINFO {
@@ -527,8 +535,12 @@ fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind
         } else {
             front
         }
-    };
-    receiver_kind(h, false, deadline, stopped) // a null window: nothing to tell by, Unknown
+    }
+}
+
+/// Drive: what [`keys_window`] is.
+fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
+    receiver_kind(keys_window(), false, deadline, stopped) // a null window: nothing to tell by, Unknown
 }
 
 /// Before each later part of a typed line is checked again
@@ -629,7 +641,7 @@ fn ancestry(h: HWND) -> Vec<isize> {
 }
 
 /// A window a real click passes through ([`winlist::click_through`]).
-fn is_click_through(h: HWND) -> bool {
+pub(super) fn is_click_through(h: HWND) -> bool {
     // SAFETY: plain queries on a window handle; a stale one answers 0.
     let (style, ex) = unsafe { (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) };
     winlist::click_through(&probe::class_name(h), style, ex)
@@ -1188,6 +1200,24 @@ impl Input for WinInput {
             (Mode::Drive, _) => drive_focus_kind(SEARCH_DEADLINE, &stopped),
             _ => FocusKind::Unknown,
         }
+    }
+
+    fn tells_state(&self) -> bool {
+        true
+    }
+
+    fn front_app(&mut self) -> Option<FrontApp> {
+        focus::front_app()
+    }
+
+    fn begin_focus_read(&mut self, mode: Mode, target: Option<TargetBinding>) {
+        self.focus_read = Some(focus::Read::begin(mode, target, self.clicked));
+    }
+
+    fn focus_read(&mut self) -> Option<Focused> {
+        let answer = self.focus_read.as_ref().map_or(Some(Focused::Unknown), focus::Read::answer)?;
+        self.focus_read = None;
+        Some(answer)
     }
 
     fn take_typed(&mut self) -> Option<usize> {

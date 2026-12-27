@@ -39,18 +39,28 @@ pub fn note() {
     }
 }
 
+/// The window in front, or while that is one of this process's own the one
+/// [`give_back`] would bring back.
+pub fn behind() -> Option<HWND> {
+    let h = front();
+    if !is_own(h) {
+        return Some(h).filter(|h| !h.is_invalid());
+    }
+    let last = Some(LAST.load(Ordering::SeqCst)).filter(|h| *h != 0);
+    winlist::front_again(&probe::raw_windows(), std::process::id(), last).map(probe::hwnd)
+}
+
 /// When one of this process's windows is in front, brings back the window
 /// that was there before it. Does nothing otherwise.
 pub fn give_back() {
     if !is_own(front()) {
         return;
     }
-    let last = Some(LAST.load(Ordering::SeqCst)).filter(|h| *h != 0);
-    if let Some(h) = winlist::front_again(&probe::raw_windows(), std::process::id(), last) {
+    if let Some(h) = behind() {
         // SAFETY: a window handle just listed; a stale one fails harmlessly.
         // Allowed: this process has the foreground.
         unsafe {
-            let _ = SetForegroundWindow(probe::hwnd(h));
+            let _ = SetForegroundWindow(h);
         }
     }
 }

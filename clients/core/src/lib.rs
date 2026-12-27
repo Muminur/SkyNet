@@ -22,6 +22,7 @@ pub use skynet_protocol as protocol;
 pub mod runner;
 pub mod safety;
 pub mod session;
+mod state;
 pub mod transport;
 
 pub use session::{Client, ClientConfig};

@@ -426,6 +426,8 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
 
     async def run():
         async with client("drive") as (ws, s):
+            # A client.state without a pointer is taken (`session.created.request_pointer`).
+            await send(ws, "client.state", held=[], frontmost_app=None)
             await send(ws, "input.text.append", text="scroll down 2", pointer=dict(x=110, y=60))
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 20 20 0 240" and c["mode"] == "drive"
