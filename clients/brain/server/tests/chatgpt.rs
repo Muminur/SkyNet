@@ -379,7 +379,8 @@ type OnTurn = Arc<dyn Fn(&Sender<Option<Value>>) + Send + Sync>;
 
 #[derive(Clone)]
 struct Fake {
-    account: Value,
+    /// Who is signed in, as an app-server finds it when it starts.
+    account: Arc<Mutex<Value>>,
     mcp: Value,
     on_turn: OnTurn,
 }
@@ -387,14 +388,19 @@ struct Fake {
 impl Fake {
     fn new(on_turn: impl Fn(&Sender<Option<Value>>) + Send + Sync + 'static) -> Fake {
         Fake {
-            account: json!({"type": "chatgpt", "planType": "plus"}),
+            account: Arc::new(Mutex::new(plus())),
             mcp: json!({"result": {"data": [], "nextCursor": null}}),
             on_turn: Arc::new(on_turn),
         }
     }
 }
 
+fn plus() -> Value {
+    json!({"type": "chatgpt", "planType": "plus"})
+}
+
 fn fake_codex(fake: Fake, rx: Receiver<Value>, tx: Sender<Option<Value>>) {
+    let account = fake.account.lock().unwrap().clone();
     while let Ok(msg) = rx.recv() {
         let (m, rid) = (msg["method"].as_str().unwrap_or_default(), msg["id"].clone());
         let answer = |body: Value| {
@@ -404,7 +410,7 @@ fn fake_codex(fake: Fake, rx: Receiver<Value>, tx: Sender<Option<Value>>) {
         };
         match m {
             "initialize" => answer(json!({"result": {}})),
-            "account/read" => answer(json!({"result": {"account": fake.account}})),
+            "account/read" => answer(json!({"result": {"account": account}})),
             "mcpServerStatus/list" => answer(fake.mcp.clone()),
             "thread/start" => answer(json!({"result": {"thread": {"id": "T"}}})),
             "turn/start" => {
@@ -657,12 +663,31 @@ fn a_hung_turn_times_out_and_is_interrupted() {
 
 #[test]
 fn signed_out_codex_fails_with_the_sign_in_hint() {
-    let mut fake = Fake::new(|_| {});
-    fake.account = Value::Null;
+    let fake = Fake::new(|_| {});
+    *fake.account.lock().unwrap() = Value::Null;
     let mut rig = Rig::new("signed-out", fake);
     let err = run(&mut rig.provider).unwrap_err();
     assert!(err.contains("not signed in") && err.contains("codex login"), "{err}");
     assert!(!rig.sent().iter().any(|m| m["method"] == "thread/start"));
+}
+
+/// The app-server that was running before `codex login` goes on saying that
+/// nobody is signed in: the next task asks a new one, not the person to
+/// restart SkyNet.
+#[test]
+fn a_sign_in_is_noticed_by_the_next_task() {
+    let fake = Fake::new(|tx| {
+        let _ = tx.send(Some(tool_call(7, "c", &["wait 1"])));
+        let _ = tx.send(Some(completed()));
+    });
+    *fake.account.lock().unwrap() = Value::Null;
+    let account = fake.account.clone();
+    let mut rig = Rig::new("signs-in", fake);
+    assert!(run(&mut rig.provider).unwrap_err().contains("not signed in"));
+    *account.lock().unwrap() = plus();
+    assert_eq!(run(&mut rig.provider).as_deref(), Ok("wait 1\n"));
+    assert_eq!(run(&mut rig.provider).as_deref(), Ok("wait 1\n"));
+    assert_eq!(rig.starts.load(Ordering::SeqCst), 2, "one that is signed in is kept");
 }
 
 #[test]

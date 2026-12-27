@@ -31,6 +31,9 @@ _AUTH_SCHEMES = (
 # must not cost the brain seconds.
 MAX_SCAN = 64 * 1024
 _TOKEN = re.compile(r"\S+")
+# Where a key or a URL may start: not inside an ASCII word. "\b" would also take
+# a letter of any other script for the same word, and miss a key right after one.
+_START = r"(?<![A-Za-z0-9_])"
 
 
 def _scrub_url_credentials(match: re.Match[str]) -> str:
@@ -50,7 +53,7 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
 
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
+    (re.compile(_START + r"((?i:Bearer|Basic))\s+[A-Za-z0-9._~+/=\-]{6,}"), r"\1 " + MARK),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (re.compile(r"(authorization\"?\s*[:=]\s*\"?" + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I), r"\1" + MARK),
@@ -92,21 +95,22 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
-            re.I,
+            _START + r"((?i:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}"
         ),
         r"\1" + MARK,
     ),
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
+    (re.compile(_START + r"sk-[A-Za-z0-9_\-]{8,}"), MARK),
     # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
-    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
+    (re.compile(_START + r"xox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
     # Vercel AI Gateway keys
-    (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
+    (re.compile(_START + r"vck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
+    (re.compile(_START + r"AIza[0-9A-Za-z_\-]{30,}"), MARK),
+    # Gemini auth keys: "AQ." and a long URL-safe run (see redact.rs)
+    (re.compile(_START + r"AQ\.[0-9A-Za-z_\-](?:[0-9A-Za-z_\-]|\.(?=[0-9A-Za-z_\-])){19,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    (re.compile(_START + r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
 ]
 
 
@@ -260,7 +264,7 @@ def redact_provider_text(text: str, extra: tuple[str, ...] | list[str] = ()) -> 
 # A URL runs to the next space or quote. Parentheses belong to it ("/v1/x(y)"
 # is one path) except the closing ones it did not open, which close the text
 # around it: "(see https://h/x)" keeps its ")".
-_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>]+")
+_URL = re.compile(_START + r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>]+")
 
 
 def _url_end(url: str) -> int:
