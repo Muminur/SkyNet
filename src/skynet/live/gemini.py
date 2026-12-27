@@ -53,6 +53,9 @@ def usage_from(meta: dict[str, Any]) -> Usage:
     return u
 
 
+SOUND_CHUNKS = 250  # about ten seconds of the client's
+
+
 class GeminiLiveBackend:
     max_fps = 1.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
@@ -92,6 +95,11 @@ class GeminiLiveBackend:
         self._since: float | None = None  # when the state came this connection goes on from
         self._moving = False  # no socket: nothing is sent
         self._texts: list[str] = []  # words that wait for the new one
+        self._stops = 0
+        # What the microphone heard while the socket changes as the server asked
+        # (`goAway`). When it was lost there is no saying how old that would be.
+        self._leaving = False
+        self._sound: list[bytes] = []
         # When the newest calls came, and those of them the model does not know
         # of on this connection: it goes on from a state before them.
         self._calls: dict[str, float] = {}
@@ -136,6 +144,9 @@ class GeminiLiveBackend:
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         chunk = resample_pcm16(pcm, rate, self.audio_rate)
+        if self._moving and self._leaving:
+            self._sound = [*self._sound[-SOUND_CHUNKS:], chunk]
+            return
         await self._deliver(lambda: self.session.send_audio(chunk, sample_rate=self.audio_rate))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
@@ -151,6 +162,7 @@ class GeminiLiveBackend:
         return await self.send_frame(frame, note)
 
     def mark_stop(self, n: int) -> None:
+        self._stops = n
         self._texts.clear()  # no words from before it go out after it
 
     async def send_text(self, text: str) -> None:
@@ -209,22 +221,28 @@ class GeminiLiveBackend:
                 s.state.resumption_handle = s.state.resumption_handle_at = None
         s.state.reconnect_count += 1
         self._since = since
-        self._lost = {cid for cid, t in self._calls.items() if since is None or t > since}
+        # Lost until the model makes that call again, whatever comes after.
+        self._lost |= {cid for cid, t in self._calls.items() if since is None or t > since}
+        self._calls = {cid: t for cid, t in self._calls.items() if cid not in self._lost}
 
     async def _moved(self) -> LiveEvent:
         """The new socket is in use. What the model waits for goes out first:
         never sound, and no answer to a call it does not know of."""
         self._moving = False
-        since, texts = self._since, tuple(self._texts)
+        since, texts, stops = self._since, tuple(self._texts), self._stops
         again = [(cid, r) for t, cid, r in self._sent if since is not None and t > since]
         again += self._unsent
         self._sent, self._unsent, self._texts = [], [], []
         for cid, response in again:
             await self._answer(cid, response)
+        sound, self._sound, self._leaving = self._sound, [], False
+        for chunk in sound:
+            await self._deliver(lambda chunk=chunk: self.session.send_audio(chunk, sample_rate=self.audio_rate))
         for text in texts:
-            await self.send_text(text)
+            if self._stops == stops:
+                await self.send_text(text)
         age = None if since is None or self.session is None else self.session._clock() - since
-        return LiveEvent("moved", state_age=age, texts=texts)
+        return LiveEvent("moved", state_age=age, texts=texts if self._stops == stops else ())
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
@@ -233,12 +251,14 @@ class GeminiLiveBackend:
         while True:
             try:
                 if (state := getattr(s, "state", None)) and state.go_away_received and state.valid_handle(s._clock()):
+                    self._leaving = True
                     raise SocketClosed("Gemini Live moves to a new socket")
                 msg = await recv()
             except ProviderError as exc:
                 why = str(exc)
                 if isinstance(exc, SocketClosed) and not s._closed and not refuses(exc.code, why):
                     async for ev in self._retry.again(self._reopen):
+                        self._leaving, self._sound = False, []
                         yield ev
                     why = self._retry.error
                     if not why:

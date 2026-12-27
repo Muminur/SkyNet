@@ -166,6 +166,26 @@ async def test_gemini_goes_on_after_a_while_without_a_network(server):
 
 
 @served
+async def test_gemini_hears_what_is_said_while_the_server_moves_it(server):
+    b = GeminiLiveBackend(api_key="k", base_url=f"http://127.0.0.1:{server.port}/v1beta")
+    connecting = asyncio.create_task(b.connect("SYSTEM", []))
+    c = await server.next()
+    await c.tell(setupComplete={})
+    await connecting
+    reader, until = reading(b)
+    await c.tell(sessionResumptionUpdate={"newHandle": "h1", "resumable": True})
+    await c.tell(goAway={"timeLeft": "10s"})
+    c2 = await server.next()
+    await c2.until(lambda m: "setup" in m)
+    await b.send_audio(b"\1\0" * 480, 24000)
+    await c2.tell(setupComplete={})
+    await c2.until(lambda m: "audio" in m.get("realtimeInput", {}))
+    assert [ev.kind for ev in await until("moved")] == ["moved"]  # nobody is told of a loss
+    reader.cancel()
+    await b.close()
+
+
+@served
 async def test_openai_starts_a_new_session_with_a_recap_and_nothing_old(server):
     b = OpenAIRealtimeBackend(api_key="k", base_url=f"ws://127.0.0.1:{server.port}")
     await b.connect("SYSTEM", [])
@@ -251,9 +271,10 @@ def test_a_stop_holds_on_a_new_connection():
             takes_text(st)
             await st.agent._on_event(LiveEvent("activity", active=True))
             await st.s.stop()
-            st.agent.stopped_t -= 2
+            st.agent.stopped_t -= 5
             if spoke:
                 await st.agent._on_event(LiveEvent("activity", active=True))
+                st.agent.opened_t -= 2
             if typed:
                 assert await st.agent.typed("scroll down", st.agent.stops)
                 await st.settle()
@@ -278,6 +299,7 @@ def test_a_stop_holds_on_a_new_connection():
                 (1, False, False, False, False),
                 (8, True, False, False, False),  # the state is older than the stop
                 (1, True, False, False, True),
+                (3, True, False, False, False),  # it is older than what the user said since
                 (None, True, False, False, True),
                 (None, False, True, False, True),  # typed after the stop, the first it hears
                 (None, False, True, True, False),  # gone with the old connection
@@ -325,6 +347,26 @@ async def test_a_reply_that_ends_silently_after_its_result_is_over(st):
     st.says(LiveEvent("turn_complete"), say("more"))
     await st.settle()
     assert st.ran == ["reply"]
+
+
+@staged
+async def test_the_label_stays_at_working_between_the_lines_of_a_call(st):
+    labels, real = [], st.s.label
+
+    async def label(value):
+        labels.append(value)
+        await real(value)
+
+    st.s.label = label
+
+    async def request(key, kind, timeout, **data):
+        return {"cmd_id": key, "ok": True, "at": 1}
+
+    st.s.request = request
+    assert (await st.agent.tool_act(["press tab", "press enter"]))["ok"]
+    assert labels == ["Working", "Working", "Listening"]
+    assert not (await st.agent.tool_act(["press tab", "nothing"]))["ok"]
+    assert labels[3:] == ["Working", "Listening"]
 
 
 @staged

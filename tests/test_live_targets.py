@@ -226,6 +226,8 @@ def test_a_ref_ends_when_somebody_else_acts():
 def test_a_ref_ends_when_the_screen_changes_there_and_not_elsewhere():
     async def body(c, a):
         ref = (await a.tool_find("Save"))["ref"]
+        assert (await a.tool_draw([f"circle @{ref} 30"]))["ok"]
+        c.lines.clear()
         c.push(mark=(800, 600, 900, 700))
         assert (await a.tool_act([f"move @{ref}"]))["ok"]
         c.push(mark=(0, 0, 200, 200))
@@ -291,6 +293,38 @@ def test_a_stop_while_a_target_is_looked_up_clicks_nothing():
         assert c.lines == [] and a.backend.results[-1][1]["error"].startswith("stopped by the user")
 
     live([], body)
+
+
+def test_a_tree_from_before_the_new_page_is_not_taken_for_it():
+    """The look came too early: the page changes while a picture is waited for."""
+
+    async def body(c, a):
+        assert (await a.tool_act(["press tab"]))["ok"]
+        looks = []
+
+        async def ax_query():
+            looks.append(1)
+            if len(looks) == 3:  # after the picture
+                return [el("Button", "Mail from Anna and Bob", y=300)]
+            if len(looks) == 2:
+                asyncio.get_running_loop().call_later(0.05, c.push, (0, 0, 9, 9), 1)
+            return [el("Button", "Mail from Bob", y=10)]
+
+        a.resolver.ax_query = ax_query
+        out = await a.tool_act(['click @"mail from Anna"'])
+        assert "at 50 310" in out["error"] and "50 20" not in out["error"] and len(c.lines) == 1
+
+    live([], body)
+
+
+def test_the_task_counts_when_only_the_model_names_the_target():
+    async def body(c, a):
+        a.resolver.grounder = Points()
+        await a._on_event(LiveEvent("transcript_in", text="send Bob the report", final=True))
+        assert "not confirmed" in (await a.tool_act(['click @"the blue arrow icon"']))["error"]
+        assert c.lines == [] and len(c.asked) == 1
+
+    live([], body, approve=False)
 
 
 # The names that make the gate ask, with no element table to read them from.

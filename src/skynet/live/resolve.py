@@ -577,6 +577,13 @@ class Resolver:
             return None
         # What follows is slow: the picture it is about is this one.
         src = await newest() if newest is not None else self.frame()
+        if self.ax_query is not None and cands is not None:
+            # The tree may be from before that picture: once more, after it.
+            cands = await self.ax_query()
+            m = look(target, cands or [])
+            if cands and m.found is not None:
+                self.stats["ax"] += 1
+                return self._found(cands[m.found], "ax", t0, m.score)
         options = [cands[i] for i in m.options] if cands else []
         none_of_them = False
         if cands and self.chooser is not None:

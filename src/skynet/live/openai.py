@@ -47,6 +47,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 TAG = "skynet"  # the metadata key of a response SkyNet asked for: the server gives it back
 ASK_WAIT_S = 10.0  # an asked-for response that has not started after this never will
+SAID_S = 10.0  # an error this long before a close is not the reason for it
 ACCEPT_WAIT_S = 5.0  # how long a new session waits to hear that it was taken
 # The server answers speech by itself (server VAD). It has not, this long after
 # the speech ended: SkyNet may ask again.
@@ -506,7 +507,7 @@ class OpenAIRealtimeBackend:
         return texts if self.turns.stops == stops else ()
 
     async def events(self) -> AsyncIterator[LiveEvent]:
-        said = ""  # the provider's last error
+        said, said_t = "", 0.0  # the provider's last error, and when
         while True:
             try:
                 await self._ask()
@@ -521,6 +522,8 @@ class OpenAIRealtimeBackend:
             except ConnectionClosed as exc:
                 code = exc.rcvd.code if exc.rcvd else 1006
                 why = f"closed ({code})"
+                if time.monotonic() - said_t > SAID_S:
+                    said = ""
                 if not self._closed and not refuses(code, f"{said} {exc.rcvd.reason if exc.rcvd else ''}"):
                     async for told in self._retry.again(self._reopen):
                         yield told
@@ -580,7 +583,7 @@ class OpenAIRealtimeBackend:
                 err = ev.get("error") or {}
                 if self.turns.error(err, now):
                     continue
-                said = f"{err.get('code') or ''} {err.get('message') or ''}"
+                said, said_t = f"{err.get('code') or ''} {err.get('message') or ''}", time.monotonic()
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
 
     async def close(self) -> None:

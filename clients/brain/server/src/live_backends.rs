@@ -117,8 +117,8 @@ pub struct Moved {
     /// How old the state is that the model goes on from: nothing later has
     /// happened for it. None: a new session, which knows only the `recap`.
     pub state_age: Option<Duration>,
-    /// Words typed after the newest stop are still to go out.
-    pub typed: bool,
+    /// How many texts typed after the newest stop are still to go out.
+    pub typed: u32,
 }
 
 pub trait LiveBackend: Send + Sync {
@@ -428,7 +428,7 @@ const STABLE: Duration = Duration::from_secs(10);
 fn hopeless(why: &str) -> bool {
     let why = why.to_lowercase();
     let http = why.split_once("http error: 4").is_some_and(|(_, code)| !code.starts_with("08") && !code.starts_with("29"));
-    http || ["api key", "api_key", "quota", "billing", "permission", "unauthenticated", "not found", "not_found", "invalid argument", "invalid_argument"]
+    http || ["api key", "api_key", "quota", "billing", "permission denied", "permission_denied", "unauthenticated", "not found", "not_found", "invalid argument", "invalid_argument"]
         .iter()
         .any(|w| why.contains(w))
 }
@@ -531,6 +531,8 @@ struct Outbox {
     /// Screenshots that never went out: nothing to delete later.
     never_sent: HashSet<String>,
     open: bool,
+    /// Stops so far: what is in the hands of the IO thread is not in `items`.
+    stops: u64,
 }
 
 impl Outbox {
@@ -549,9 +551,10 @@ impl Outbox {
         self.items.pop_front()
     }
 
-    /// It could not be sent: it is the next one again, unless Live is off.
-    fn put_back(&mut self, item: Item) {
-        if self.open {
+    /// It was taken after `stops` stops and could not be sent: it is the next
+    /// one again, unless Live is off or a stop has dropped it meanwhile.
+    fn put_back(&mut self, item: Item, stops: u64) {
+        if self.open && (stops == self.stops || !matches!(item.1, Kind::Text(_))) {
             self.items.push_front(item);
         }
     }
@@ -562,11 +565,12 @@ impl Outbox {
 
     /// The user pressed stop: no words from before it go out after it.
     fn stop(&mut self) {
+        self.stops += 1;
         self.keep(|k| !matches!(k, Kind::Text(_)));
     }
 
-    fn has_typed(&self) -> bool {
-        self.items.iter().any(|(_, k, _)| *k == Kind::Text(true))
+    fn typed(&self) -> u32 {
+        self.items.iter().filter(|(_, k, _)| *k == Kind::Text(true)).count() as u32
     }
 
     /// Drop the sound and pictures `late` picks.
@@ -659,13 +663,17 @@ impl Link {
                         lock(&out).push(Instant::now(), Kind::Must, m.to_string());
                     }
                     while !broken && !closing.load(Ordering::SeqCst) {
-                        let Some(item) = lock(&out).pop(Instant::now()) else { break };
+                        let (next, stops) = {
+                            let mut out = lock(&out);
+                            (out.pop(Instant::now()), out.stops)
+                        };
+                        let Some(item) = next else { break };
                         if matches!(&item.1, Kind::Answer(id) if !proto.expects(id)) {
                             continue; // the model on this connection never made that call
                         }
                         broken = ws.send_text(item.2.clone()).is_err();
                         if broken {
-                            lock(&out).put_back(item);
+                            lock(&out).put_back(item, stops);
                         } else if let Kind::Answer(id) = &item.1 {
                             proto.answered(id, &item.2);
                         }
@@ -1172,17 +1180,25 @@ impl Proto for GeminiProto {
     fn moved(&mut self, dropped: bool, out: &Mutex<Outbox>) -> Moved {
         let mut out = lock(out);
         let from = self.from;
-        self.lost = self.calls.iter().filter(|(_, at)| from.is_none_or(|f| *at > f)).map(|(id, _)| id.clone()).collect();
+        // Lost until the model makes that call again, whatever comes after.
+        let lost = &mut self.lost;
+        self.calls.retain(|(id, at)| {
+            let known = from.is_some_and(|f| *at <= f);
+            if !known {
+                lost.insert(id.clone());
+            }
+            known
+        });
         if dropped {
             out.keep(|k| *k != Kind::Audio); // never old sound
         }
         // Answers from after that state: the model waits for them again.
         for (id, at, text) in std::mem::take(&mut self.sent).into_iter().rev() {
             if from.is_some_and(|f| at > f) {
-                out.put_back((Instant::now(), Kind::Answer(id), text));
+                out.put_back((Instant::now(), Kind::Answer(id), text), 0);
             }
         }
-        Moved { dropped, state_age: from.map(|f| f.elapsed()), typed: out.has_typed() }
+        Moved { dropped, state_age: from.map(|f| f.elapsed()), typed: out.typed() }
     }
 
     fn expects(&self, call_id: &str) -> bool {
@@ -1874,9 +1890,9 @@ impl Proto for RealtimeProto {
         out.never_sent.clear();
         self.calls.clear();
         self.last_error = LastError::default();
-        let typed = out.has_typed();
-        turns.renew(typed.then(Instant::now));
-        Moved { dropped, state_age: None, typed }
+        // Only texts are left: they want a reply, a note as well.
+        turns.renew((!out.items.is_empty()).then(Instant::now));
+        Moved { dropped, state_age: None, typed: out.typed() }
     }
 
     fn expects(&self, call_id: &str) -> bool {
@@ -2447,20 +2463,27 @@ mod tests {
         push(Kind::Answer("c2".into()), "a2");
         push(Kind::Text(true), "typed");
         let item = lock(&out).pop(now).unwrap();
-        lock(&out).put_back(item);
+        lock(&out).put_back(item, 0);
         assert_eq!(texts(&out)[0], "a1");
         let mut p = resumed(&[("c0", true), ("c1", true), ("c2", false)]);
         p.answered("c0", "a0"); // went out, and nobody knows whether it arrived
         assert!(p.expects("c2"), "on the connection it was made on");
         let m = p.moved(true, &out);
-        assert!(m.dropped && m.typed && m.state_age.is_some());
+        assert!(m.dropped && m.typed == 1 && m.state_age.is_some());
         assert_eq!(texts(&out), ["a0", "a1", "a2", "typed"], "no old sound");
         assert_eq!(["c0", "c1", "c2"].map(|c| p.expects(c)), [true, true, false]);
+        // Also when the next state it goes on from is newer than that call.
+        std::thread::sleep(Duration::from_millis(2));
+        p.from = Some(Instant::now());
+        p.moved(true, &out);
+        assert!(!p.expects("c2") && p.expects("c1"));
         // The model makes that call again: now it waits for the answer.
         p.parse(&json!({"toolCall": {"functionCalls": [{"id": "c2", "name": "say"}]}}).to_string(), &mut vec![]);
         assert!(p.expects("c2"));
         // A stop: no words from before it.
         lock(&out).stop();
+        assert_eq!(texts(&out), ["a0", "a1", "a2"]);
+        lock(&out).put_back((now, Kind::Text(true), "being sent when the stop came".into()), 0);
         assert_eq!(texts(&out), ["a0", "a1", "a2"]);
         // A new session knows of no call.
         p.from = None;
@@ -2468,7 +2491,7 @@ mod tests {
         assert!(!p.expects("c0") && !p.expects("c1"));
         // Live is off: nothing is kept.
         *lock(&out) = Outbox::default();
-        lock(&out).put_back((now, Kind::Must, "x".into()));
+        lock(&out).put_back((now, Kind::Must, "x".into()), 0);
         assert!(texts(&out).is_empty());
     }
 
@@ -2500,7 +2523,7 @@ mod tests {
         ] {
             lock(&out).push(Instant::now(), kind, text.into());
         }
-        assert_eq!(p.moved(true, &out), Moved { dropped: true, state_age: None, typed: true });
+        assert_eq!(p.moved(true, &out), Moved { dropped: true, state_age: None, typed: 1 });
         assert_eq!(texts(&out), ["typed"]);
         assert!(!p.expects("c1"));
         let mut t = lock(&b.turns);

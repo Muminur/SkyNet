@@ -915,7 +915,12 @@ impl Brain {
             return text;
         }
         let asked = quote(&one_line(&aim.asked));
-        if text.is_empty() { format!("{asked} (as the Live model named it)") } else { format!("{text} (asked for as {asked})") }
+        if !text.is_empty() {
+            return format!("{text} (asked for as {asked})");
+        }
+        // No element: its words count when they ask for care. Else the gate is
+        // to know that it does not know the target (`gate_context` tells it).
+        if crate::risky::risky(&aim.asked) { format!("{asked} (as the Live model named it)") } else { String::new() }
     }
 
     /// What the risk check is told about the job around a line.
@@ -924,7 +929,10 @@ impl Brain {
             return format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
         };
         let recent: Vec<String> = about.recent.iter().chain(&self.confirmed).cloned().collect();
-        format!("Task: {}\nRecent: {}", one_line(&about.task), last(&recent, 4).join("; "))
+        let named: Vec<String> =
+            about.aims.iter().filter(|a| a.element.is_none() && !a.asked.is_empty()).map(|a| quote(&one_line(&a.asked))).collect();
+        let target = if named.is_empty() { String::new() } else { format!("\nThe Live model names the target: {}", named.join(", ")) };
+        format!("Task: {}{target}\nRecent: {}", one_line(&about.task), last(&recent, 4).join("; "))
     }
 
     /// The focused element of the target as the client last reported it,

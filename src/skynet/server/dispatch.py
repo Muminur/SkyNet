@@ -25,7 +25,7 @@ from ..commands import (
 )
 from ..elements import _clean_text
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, risky
 from ..tasks.routines import Recording
 
 
@@ -605,13 +605,19 @@ class SessionBrain(Brain):
         if not aim.asked:
             return text
         asked = quote(_one_line(aim.asked))
-        return f"{text} (asked for as {asked})" if text else f"{asked} (as the Live model named it)"
+        if text:
+            return f"{text} (asked for as {asked})"
+        # No element: its words count when they ask for care. Else the gate is to
+        # know that it does not know the target (`_gate_context` tells it).
+        return f"{asked} (as the Live model named it)" if risky(aim.asked) else ""
 
     def _gate_context(self):
         if self.about is None:
             return super()._gate_context()
         recent = [*self.executor.s.live_recent, *self.confirmed][-4:]
-        return f"Task: {_one_line(self.about.task)}\nRecent: {'; '.join(recent)}"
+        named = [quote(_one_line(a.asked)) for a in self.about.aims if a.asked and not a.element]
+        target = f"\nThe Live model names the target: {', '.join(named)}" if named else ""
+        return f"Task: {_one_line(self.about.task)}{target}\nRecent: {'; '.join(recent)}"
 
     async def raw(self, lines, about=None):
         """`about`: what the gate is to know of a Live call (live.LiveAct)."""

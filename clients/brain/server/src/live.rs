@@ -259,6 +259,8 @@ struct Halt {
     stopped_t: f64,
     /// Stopped, and the user has said nothing new since.
     waiting: bool,
+    /// When new words or speech last ended that.
+    opened_t: f64,
     /// The microphone heard a voice since the stop.
     heard: bool,
     /// When it last did, before the stop too.
@@ -372,19 +374,24 @@ impl Halt {
 
     /// What comes from here on is from a new connection: the turn on the old
     /// one has no end. The model may go on from a state before the stop: what it
-    /// calls then is no new request, though the user has spoken since.
+    /// calls then is no new request. Nor is it from a state before the words the
+    /// user said since.
     fn moved(&mut self, m: &Moved, now: f64) {
-        if self.stops > 0 && m.state_age.is_some_and(|age| now - age.as_secs_f64() <= self.stopped_t) {
+        let last = self.stopped_t.max(self.opened_t);
+        if self.stops > 0 && m.state_age.is_some_and(|age| now - age.as_secs_f64() <= last) {
             (self.waiting, self.heard) = (true, false);
         }
         (self.mid_turn, self.calling, self.old_turn, self.cut) = (false, false, false, false);
         (self.owed_t, self.more) = (None, 0);
         self.typed = match m.state_age {
             // The words typed after the stop are the first it hears.
-            _ if !m.typed || self.passed != self.stops => Typed::No,
+            _ if m.typed == 0 || self.typed == Typed::No || self.passed != self.stops => Typed::No,
             None => Typed::Reply,
             Some(_) => Typed::Sent(now),
         };
+        if self.typed != Typed::No {
+            self.more = m.typed - 1;
+        }
     }
 
     /// The events from here on came after stop `n`.
@@ -410,9 +417,12 @@ impl Halt {
     /// The user starts to speak. Only a start after the stop is new input: the
     /// words of an older sentence can come long after it (a transcript has
     /// no guaranteed order), and so can the end of it.
-    fn speech(&mut self) {
+    fn speech(&mut self, now: f64) {
         self.tells_speech = true;
         if self.passed == self.stops {
+            if self.waiting {
+                self.opened_t = now;
+            }
             self.waiting = false;
             self.old_turn = false;
         }
@@ -433,8 +443,8 @@ impl Halt {
     }
 
     fn words(&mut self, now: f64) {
-        if self.words_count(now) {
-            self.waiting = false;
+        if self.waiting && self.words_count(now) {
+            (self.waiting, self.opened_t) = (false, now);
         }
     }
 }
@@ -454,6 +464,8 @@ struct Inner {
     last_ref: u64,
     /// How many of the session's commands were lines of ours that `KEEPS_REFS`.
     still: u64,
+    /// One of these runs: the count of commands before it.
+    still_from: Option<u64>,
     runs: HashMap<u64, ToolRun>,
     next_run: u64,
     /// Calls the model cancelled (`toolCallCancellation`): they get no reply.
@@ -587,15 +599,20 @@ struct Shown {
     jpeg: Option<Arc<Vec<u8>>>,
 }
 
-/// The lines of an `act` are over, however they end. (Nothing is told when the
-/// last one told it.)
-struct Listening<'a>(&'a Session);
+/// The lines of an `act` are over, however they end; `owed`: the last one that
+/// ran left the label as it was.
+struct Listening<'a> {
+    s: &'a Session,
+    cancel: &'a AtomicBool,
+    owed: std::cell::Cell<bool>,
+}
 
 impl Drop for Listening<'_> {
     fn drop(&mut self) {
-        let working = self.0.lock().status == "Working";
-        if working {
-            self.0.label("Listening");
+        // (A stop has a label of its own.)
+        let stopped = self.cancel.load(Ordering::SeqCst) && self.s.lock().status != "Working";
+        if self.owed.get() && !stopped {
+            self.s.label("Listening");
         }
     }
 }
@@ -1121,9 +1138,9 @@ impl LiveAgent {
                     note(&mut inner.trace, json!({"t": t, "vad": if active { "start" } else { "end" }}));
                     if active {
                         inner.halt.owed_t = Some(now);
-                        inner.halt.speech();
+                        inner.halt.speech(now);
                         inner.user_text.clear();
-                        (inner.said_over, inner.said_t) = (true, None); // what comes is a new request
+                        inner.said.clear(); // what comes is a new request
                         // This model does tell: what it called before this
                         // speech is not about it.
                         inner.drop_parked(SHUT, |_| true)
@@ -1419,8 +1436,27 @@ impl LiveAgent {
     /// Grows with every line that may have changed the screen, whoever ran it:
     /// Live, a delegated task, an instant command.
     fn acts(&self) -> u64 {
-        let still = self.inner().still; // first: it only follows the other
-        self.s.lock().serial - still
+        let st = self.s.lock();
+        let inner = self.inner();
+        inner.still_from.unwrap_or(st.serial) - inner.still
+    }
+
+    /// `Session::live_act`; lines that leave the screen as it is do not count.
+    fn run_lines(&self, lines: &[String], cancel: &Arc<AtomicBool>, about: Option<LiveAct>) -> Result<Vec<String>, String> {
+        let still = lines.iter().map(|l| verb_of(l)).all(|v| KEEPS_REFS.contains(&v.as_str()) || skynet_lines::draw::is_any_draw_verb(&v));
+        // The session's lock first, as everywhere.
+        let count = |then: &dyn Fn(u64, &mut Inner)| {
+            let st = self.s.lock();
+            then(st.serial, &mut self.inner());
+        };
+        if still {
+            count(&|serial, inner| inner.still_from = Some(serial));
+        }
+        let ran = self.s.live_act(lines, cancel, self.scripted(), about);
+        if still {
+            count(&|serial, inner| inner.still += serial - inner.still_from.take().unwrap_or(serial));
+        }
+        ran
     }
 
     /// The newest frame, once there is one from after the last action. None:
@@ -1502,6 +1538,9 @@ impl LiveAgent {
     }
 
     fn tool_find(&self, target: &str, cancel: &AtomicBool) -> Value {
+        // Before the look: a tree from before the page changed is not taken for
+        // what this picture shows.
+        let seen = self.after_act(cancel).or_else(|| self.newest());
         let mut f = match self.look(target, Duration::from_millis(600), cancel) {
             Look::Found(f) => *f,
             Look::Unsure(some) => {
@@ -1518,7 +1557,7 @@ impl LiveAgent {
             Look::Nothing => return json!({"ok": true, "found": false, "target": target}),
         };
         if f.frame.is_none() {
-            f.frame = self.after_act(cancel).or_else(|| self.newest());
+            f.frame = seen;
         }
         self.s.emit(
             "ink.draw",
@@ -1627,7 +1666,7 @@ impl LiveAgent {
         };
         // Between two lines SkyNet is still at work: in Drive the user's own
         // input then stops it (the client goes by the label).
-        let _done = Listening(&self.s);
+        let label = Listening { s: &self.s, cancel: cancel.as_ref(), owed: false.into() };
         let last = lines.len().min(12) - 1;
         for (i, line) in lines.iter().take(12).enumerate() {
             let (resolved, used) = match self.resolve_line(line.trim(), cancel) {
@@ -1636,12 +1675,8 @@ impl LiveAgent {
             };
             let verb = verb_of(&resolved);
             let changes = crate::routines::MUTATING.contains(&verb.as_str());
-            let before = self.s.lock().serial;
-            let ran = self.s.live_act(&[resolved], cancel, self.scripted(), Some(LiveAct { more: i < last, ..self.about(&used) }));
-            if KEEPS_REFS.contains(&verb.as_str()) || skynet_lines::draw::is_any_draw_verb(&verb) {
-                let after = self.s.lock().serial;
-                self.inner().still += after - before;
-            }
+            label.owed.set(i < last);
+            let ran = self.run_lines(&[resolved], cancel, Some(LiveAct { more: i < last, ..self.about(&used) }));
             self.recap();
             // Its words for a target can fit something else: what it was.
             targets.extend(used.into_iter().map(|(_, _, f)| f.label));
@@ -1703,7 +1738,7 @@ impl LiveAgent {
         }
         let out = {
             let _act = lock(&self.act_lock);
-            self.s.live_act(&ready, cancel, self.scripted(), None)?
+            self.run_lines(&ready, cancel, None)?
         };
         let ok = !out.iter().any(|o| o.contains("denied") || o.contains("error") || o.contains("not drawn"));
         Ok(json!({"ok": ok, "done": out}))
@@ -2939,13 +2974,14 @@ mod tests {
     #[test]
     fn a_stop_holds_on_a_new_connection() {
         let moved = |age: Option<u64>, typed| {
-            LiveEvent::Moved(Moved { dropped: true, state_age: age.map(Duration::from_secs), typed })
+            LiveEvent::Moved(Moved { dropped: true, state_age: age.map(Duration::from_secs), typed: u32::from(typed) })
         };
         for (age, spoke, typed, sent, runs) in [
             (None, false, false, false, false),
             (Some(1), false, false, false, false),
             (Some(8), true, false, false, false), // the state is older than the stop
             (Some(1), true, false, false, true),
+            (Some(3), true, false, false, false), // it is older than what the user said since
             (None, true, false, false, true),
             (None, false, true, false, true), // typed after the stop, and about to go out
             (None, false, true, true, false), // gone with the old connection
@@ -2959,6 +2995,7 @@ mod tests {
             st.a.s.clock.set(103.0);
             if spoke {
                 st.say(LiveEvent::Activity(true));
+                st.hand_over();
             }
             if typed {
                 type_text(&st, "scroll down");
@@ -2979,6 +3016,45 @@ mod tests {
             st.step();
             assert_eq!(st.ran(), NONE);
         }
+    }
+
+    #[test]
+    fn both_texts_typed_while_the_connection_was_away_are_answered() {
+        let st = Stage::new();
+        st.a.s.stop(true);
+        type_text(&st, "open the mail");
+        type_text(&st, "answer Anna");
+        st.say(LiveEvent::Moved(Moved { dropped: true, state_age: None, typed: 2 }));
+        for id in ["mail", "anna", "more"] {
+            st.call_say(id);
+            st.step();
+            st.a.s.clock.set(st.a.s.now() + 1.0);
+            st.say(LiveEvent::TurnComplete);
+        }
+        st.step();
+        assert_eq!(st.ran(), ["mail", "anna"]);
+    }
+
+    /// A line that leaves the screen as it is does not count while it runs either.
+    #[test]
+    fn a_ref_found_beside_a_wait_ends_with_the_click_after_it() {
+        let (a, _rx) = agent();
+        let during = std::cell::Cell::new(0);
+        a.s.lock().serial = 7;
+        {
+            let st = a.s.lock();
+            a.inner().still_from = Some(st.serial);
+        }
+        a.s.lock().serial += 1; // the wait has its number
+        during.set(a.acts());
+        {
+            let st = a.s.lock();
+            let mut inner = a.inner();
+            inner.still += st.serial - inner.still_from.take().unwrap();
+        }
+        assert_eq!(a.acts(), during.get());
+        a.s.lock().serial += 1; // the click
+        assert_ne!(a.acts(), during.get());
     }
 
     /// Between two lines SkyNet still works, for the client: in Drive the

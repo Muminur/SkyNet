@@ -338,6 +338,7 @@ class LiveAgent:
         self.refs: dict[str, Found] = {}  # the newest (MAX_REFS)
         self._ref_n = 0
         self._still = 0  # how many of the session's commands were lines of ours that KEEPS_REFS
+        self._still_from: int | None = None  # one of these runs: the count before it
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -371,6 +372,8 @@ class LiveAgent:
         # when they were sent while an older turn is still to end, or "reply".
         self.typing: float | str | None = None
         self.more = 0  # words typed since, before that reply was over: as many turns more
+        self.typed_texts: list[str] = []  # since the stop
+        self.opened_t = 0.0  # when new words or speech last opened the gate
         self.refused = 0  # calls refused since the stop
         # The calls that have their task, by it: `_waits` puts them in order.
         self._runs: dict[asyncio.Task | None, _Run] = {}
@@ -407,7 +410,6 @@ class LiveAgent:
         self.said_t = -1e9
         self.said_over = False
         self.last_said = ""  # by the model, in its last finished turn
-        self.typed_text = ""
         self.told_lost = False  # the client was told that the connection is lost
         self.closed = False
 
@@ -445,7 +447,7 @@ class LiveAgent:
             self.stopped_t = now
             self.waiting, self.heard = True, False
             self.mid_voice = self.voice_t is not None and now - self.voice_t < self._silence_s()
-            self.typing, self.more, self.refused = None, 0, 0
+            self.typing, self.more, self.refused, self.typed_texts = None, 0, 0, []
             mark = getattr(self.backend, "mark_stop", None)
             if mark is not None:
                 mark(self.stops)
@@ -693,8 +695,8 @@ class LiveAgent:
         elif ev.kind == "transcript_in":
             if not self.waiting:
                 self.owed_t = now
-            if not old and self._words_count():
-                self.waiting = False
+            if not old and self.waiting and self._words_count():
+                self.waiting, self.opened_t = False, now
             if not old and self._parked and not self._shut():
                 # Like calls that come now: a stop meanwhile holds them back.
                 stops, (parked, self._parked) = self.stops, (self._parked, [])
@@ -717,9 +719,10 @@ class LiveAgent:
             if ev.active:
                 self.tells_speech, self.owed_t = True, now
                 if not old:
+                    if self.waiting:
+                        self.opened_t = now
                     self.waiting = self.old_turn = False
-                self.user_text = ""
-                self.said_over, self.said_t = True, -1e9  # what comes is a new request
+                self.user_text = self.said = ""  # what comes is a new request
                 # This model does tell: what it called before this speech is
                 # not about it.
                 await self._drop_parked(0.0)
@@ -751,17 +754,18 @@ class LiveAgent:
 
     async def _on_moved(self, ev: LiveEvent, old: bool) -> None:
         """The model is on a new connection: the turn on the old one has no end.
-        It may go on from a state before the last stop: what it calls then is no
-        new request, though the user has spoken since."""
+        It may go on from a state before the last stop, or before the user's
+        words since: what it calls then is no new request."""
         now = self.s.clock.now()
-        if self.stops and ev.state_age is not None and now - ev.state_age <= self.stopped_t:
+        if self.stops and ev.state_age is not None and now - ev.state_age <= max(self.stopped_t, self.opened_t):
             self.waiting, self.heard = True, False
         self.mid_turn = self.calling = self.old_turn = self.cut = False
         self.owed_t, self.more = None, 0
-        if old or self.typing is None or self.typed_text not in ev.texts:
+        typed = sum(t in self.typed_texts for t in ev.texts)
+        if old or self.typing is None or not typed:
             self.typing = None
         else:  # the words typed after the stop: in a new session the first it hears
-            self.typing = "reply" if ev.state_age is None else float(now)
+            self.typing, self.more = "reply" if ev.state_age is None else float(now), typed - 1
         _keep(self.trace, {"t": round(now, 3), "live": "moved", "resumed": ev.state_age is not None})
         self._shown = None  # it has not seen this screen, or not surely
         told, self.told_lost = self.told_lost, False
@@ -827,7 +831,7 @@ class LiveAgent:
             return True
         if self.closed or not self.waiting:
             return False
-        self.typed_text = text
+        self.typed_texts = [*self.typed_texts[-15:], text]
         try:
             await self.backend.send_text(text)
         except Exception as exc:
@@ -1037,7 +1041,19 @@ class LiveAgent:
     def _acts(self) -> int:
         """Grows with every line that may have changed the screen, whoever ran
         it: Live, a delegated task, an instant command."""
-        return self.s.serial - self._still
+        return (self.s.serial if self._still_from is None else self._still_from) - self._still
+
+    async def _run(self, lines: list[str], about: LiveAct | None = None) -> list[str]:
+        """Session.live_act; lines that leave the screen as it is do not count."""
+        before = self.s.serial
+        still = all(_verb(line) in KEEPS_REFS for line in lines)
+        self._still_from = before if still else None
+        try:
+            return await self.s.live_act(lines, about)
+        finally:
+            self._still_from = None
+            if still:
+                self._still += self.s.serial - before
 
     async def _after_act(self) -> Frame | None:
         """The newest frame, once there is one from after the last action.
@@ -1099,13 +1115,16 @@ class LiveAgent:
         return None, f"not done: not sure what {desc!r} is. It could be {could}. Use the right ref, or ask the user"
 
     async def tool_find(self, target: str = "") -> dict:
+        # Before the look: a tree from before the page changed is not taken for
+        # what this picture shows.
+        seen = await self._after_act() or self.s.ring.newest()
         f = await self._find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         if isinstance(f, Unsure):
             return {"ok": True, "found": False, "target": target, "options": self._options(f)}
         if f.frame is None:
-            f.frame = await self._after_act() or self.s.ring.newest()
+            f.frame = seen
         await self.s.emit(
             "ink.draw",
             shape="circle",
@@ -1195,16 +1214,15 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                owed = False  # the last line that ran left the label as it was
                 try:
                     for i, line in enumerate(lines[:12], 1):
                         resolved, err, used = await self._resolve_line(line.strip())
                         if err:
                             return out_of(ok=False, done=done, error=err)
-                        before = self.s.serial
-                        about = replace(self._about(used), more=i < len(lines[:12]))
-                        out = await self.s.live_act([resolved], about)
-                        if _verb(resolved or "") in KEEPS_REFS:
-                            self._still += self.s.serial - before
+                        owed = i < len(lines[:12])
+                        about = replace(self._about(used), more=owed)
+                        out = await self._run([resolved], about)
                         self._recap()
                         status = out[-1] if out else "no result"
                         # Its words for a target can fit something else: what it was.
@@ -1218,7 +1236,7 @@ class LiveAgent:
                 finally:
                     # Between two lines SkyNet is still at work: in Drive the
                     # user's own input then stops it (the client goes by the label).
-                    if self.s.status == "Working":
+                    if owed:
                         await self.s.label("Listening")
         return out_of(ok=True, done=done)
 
@@ -1245,7 +1263,7 @@ class LiveAgent:
                 return {"ok": False, "error": f"{line!r}: {reason}"}
             ready.append(p.raw)
         async with self.act_lock:
-            out = await self.s.live_act(ready)
+            out = await self._run(ready)
         return {"ok": not any("denied" in o or "error" in o or "not drawn" in o for o in out), "done": out}
 
     async def tool_check(self, question: str = "") -> dict:

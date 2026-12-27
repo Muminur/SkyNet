@@ -350,8 +350,9 @@ class GeminiLiveSession:
                     break
         if self._ws is None:
             raise ProviderError("Gemini Live WebSocket is not connected")
+        ws = self._ws
         async with self._send_lock:
-            await self._ws.send(json.dumps(payload))
+            await ws.send(json.dumps(payload))  # (a closed one says so)
         self.last_send_at = self._clock()
 
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:

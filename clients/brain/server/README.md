@@ -559,8 +559,8 @@ credit, a close code of its own): then Live ends at once.
 - No old sound goes out on the new connection, and no old call runs. An answer
   goes out (again) only if the model made that call before the state it goes on
   from; a new session gets none.
-- Stopped stays stopped. When the model goes on from a state before the stop, the
-  user has to say something new once more. Words typed before a stop and not
+- Stopped stays stopped. When the model goes on from a state before the stop, or
+  before what the user said since, the user has to say it once more. Words typed before a stop and not
   sent yet are dropped by it.
 
 When Live ends by itself, the

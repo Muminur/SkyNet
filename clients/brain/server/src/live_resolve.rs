@@ -691,6 +691,15 @@ impl Resolver {
         }
         // What follows is slow: the picture it is about is this one.
         let src = newest();
+        if !cands.is_empty() || looked > 0 {
+            // The tree may be from before that picture: once more, after it.
+            cands = if stopped() { vec![] } else { self.s.ax_query(cancel).unwrap_or_default() };
+            m = look(target, &cands);
+            if let Some(i) = m.found {
+                self.count("ax");
+                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, "")));
+            }
+        }
         let options: Vec<&Candidate> = m.options.iter().map(|&i| &cands[i]).collect();
         let mut none_of_them = false;
         if !cands.is_empty() && !stopped() {
