@@ -279,6 +279,9 @@ def test_openai_transcription_language(monkeypatch, tmp_path, setting, expected)
     asyncio.run(run())
 
 
+STOPPED = {"content": {"parts": [{"text": "open settings"}]}, "finishReason": "STOP"}
+
+
 def test_gemini_stt_mocked(monkeypatch):
     from unittest.mock import patch
 
@@ -295,7 +298,7 @@ def test_gemini_stt_mocked(monkeypatch):
         seen["key"] = req.headers.get("x-goog-api-key")
         body = json.loads(req.content)
         seen["mime"] = body["contents"][0]["parts"][0]["inline_data"]["mime_type"]
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "open settings"}]}}]})
+        return httpx.Response(200, json={"candidates": [STOPPED]})
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
@@ -309,6 +312,66 @@ def test_gemini_stt_mocked(monkeypatch):
     assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert seen["key"] == "test-key"
     assert seen["mime"] == "audio/wav"
+
+
+def _gemini_reply(monkeypatch, *candidates, **more):
+    """What transcribing through a mocked Gemini gives, and the request it got."""
+    from unittest.mock import patch
+
+    import httpx
+
+    from skynet.audio import stt as stt_mod
+    from skynet.config import Config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(req.content))
+        return httpx.Response(200, json={"candidates": list(candidates), **more})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
+            return asyncio.run(rec.transcribe(tone(0.1), RATE)), seen
+    finally:
+        asyncio.run(mock_client.aclose())
+
+
+def test_a_whole_gemini_transcript_has_room_for_two_minutes_of_speech(monkeypatch):
+    text, sent = _gemini_reply(monkeypatch, {"content": {"parts": [{"text": "open it"}]}, "finishReason": "STOP"})
+    assert text == "open it"
+    assert sent["generationConfig"]["maxOutputTokens"] >= 4096
+
+
+@pytest.mark.parametrize("finish", ["MAX_TOKENS", "SAFETY", "RECITATION", "FINISH_REASON_UNSPECIFIED", "", None])
+def test_a_transcript_gemini_cut_short_is_an_error(monkeypatch, finish):
+    from skynet.audio.stt import IncompleteTranscript
+    from skynet.server.session import _transcription_error
+
+    # Without a reason "the model has not stopped generating tokens" (Google).
+    reason = {} if finish is None else {"finishReason": finish}
+    with pytest.raises(IncompleteTranscript) as e:
+        _gemini_reply(monkeypatch, {"content": {"parts": [{"text": "delete the"}]}, **reason})
+    assert "delete" not in str(e.value)
+    assert _transcription_error("gemini:x", e.value) == (
+        "Only part of your speech was understood, so nothing was started. Say it in shorter parts, or type it."
+    )
+
+
+def test_a_gemini_reply_without_a_transcript_is_an_error_not_silence(monkeypatch):
+    from skynet.audio.stt import NoTranscript
+    from skynet.server.session import _transcription_error
+
+    for more in ({}, {"promptFeedback": {"blockReason": "SAFETY"}}):
+        with pytest.raises(NoTranscript) as e:
+            _gemini_reply(monkeypatch, **more)
+        assert _transcription_error("gemini:x", e.value) == (
+            "The speech service gave no transcript for that recording, so nothing was started. Try again, or type it."
+        )
+    # A whole answer without words is silence.
+    assert _gemini_reply(monkeypatch, {"finishReason": "STOP"})[0] == ""
 
 
 def _stt_capture(monkeypatch, spec, env=None):

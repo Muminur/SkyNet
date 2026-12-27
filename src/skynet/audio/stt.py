@@ -99,6 +99,22 @@ def missing_key(stt: object) -> bool:
     return getattr(stt, "key_missing", False) is True
 
 
+class IncompleteTranscript(RuntimeError):
+    """The service stopped before the end of the speech. What it had until
+    then is not the request, so it is never given out."""
+
+    def __init__(self, why: str):
+        super().__init__(f"the transcript is incomplete ({why})")
+
+
+class NoTranscript(RuntimeError):
+    """The service answered without a transcript, which is not the same as
+    hearing no speech."""
+
+    def __init__(self, why: str):
+        super().__init__(f"the service gave no transcript ({why})")
+
+
 class STT(Protocol):
     name: str
 
@@ -160,6 +176,11 @@ class OpenAITranscription:
         return (resp.json().get("text") or "").strip()
 
 
+# Room for the longest push to talk (two minutes) in any script, and for a
+# model that counts its thoughts too. One that reaches it was cut short.
+GEMINI_MAX_TOKENS = 8192
+
+
 class GeminiTranscription:
     _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 
@@ -195,7 +216,7 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": GEMINI_MAX_TOKENS},
         }
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
@@ -207,9 +228,19 @@ class GeminiTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+        reply = resp.json()
+        candidates = reply.get("candidates") or []
+        if not candidates:  # Google: something was wrong with the prompt
+            why = (reply.get("promptFeedback") or {}).get("blockReason") or "no candidates"
+            raise NoTranscript(str(why)[:40])
+        for cand in candidates:
+            # MAX_TOKENS, or a filter that stopped it: only a part of the words.
+            # Without a reason, Google says, it had not stopped generating.
+            if (reason := cand.get("finishReason") or "no finish reason") != "STOP":
+                raise IncompleteTranscript(str(reason)[:40])
         parts = [
             part.get("text", "")
-            for cand in resp.json().get("candidates", [])
+            for cand in candidates
             for part in cand.get("content", {}).get("parts", [])
             if part.get("text") and not part.get("thought")
         ]
