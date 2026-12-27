@@ -1592,7 +1592,7 @@ fn told(mode: Mode, target: TargetBinding) -> Value {
     let mut cfg = ClientConfig::new("skynet-test/0.1");
     cfg.mode = mode;
     cfg.drive_consent = mode == Mode::Drive;
-    cfg.scope = CaptureScope::Private { display: 0, binding: target, name: "Bound app".into() };
+    cfg.scope = CaptureScope::Private { display: 1, binding: target, name: "Bound app".into() };
     let mut c = Client::new(cfg, client_end, win::backends(Some(target), mode == Mode::Background).unwrap());
     c.start(Duration::from_secs(5)).unwrap();
     // Once so that UI Automation has met the fixture; the second is told on.
@@ -1628,7 +1628,7 @@ fn read_focus(mode: Mode, target: Option<TargetBinding>) -> (Focused, Duration) 
             return (f, begun.elapsed());
         }
         assert!(begun.elapsed() < Duration::from_secs(5), "a focus read never ended");
-        pump(1);
+        std::thread::yield_now(); // no sleep: this is timed
     }
 }
 
