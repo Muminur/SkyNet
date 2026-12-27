@@ -876,7 +876,7 @@ impl<T: Transport> Client<T> {
                     self.gate_view = Some(view);
                 }
                 self.gate.overlook(grid, plan.region, &seen.sight);
-                match self.gate.feed(grid, frame.width, frame.height) {
+                match self.gate.feed_at(grid, frame.width, frame.height, called) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
                     None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
@@ -894,6 +894,7 @@ impl<T: Transport> Client<T> {
                 if changed_rect.as_ref().is_none_or(|r| !r.is_empty()) {
                     self.gate_view = None; // the change is still to be sent
                 }
+                self.capture_failed = true;
                 return Err(why);
             }
         };

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use skynet_client_core::backend::{Capture, Frame, Look};
+use skynet_client_core::backend::{Capture, Frame, Seen};
 use skynet_client_core::fakes::{self, FIXTURE_JPEG, FIXTURE_SIZE, FakeCapture};
 use skynet_client_core::frame_gate::{COLS, ROWS};
 use skynet_client_core::privacy::{CapturePlan, WindowInfo};
@@ -17,7 +17,7 @@ use skynet_client_core::session::CAPTURE_NOTE;
 use skynet_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use skynet_client_core::{Client, ClientConfig};
 
-struct Seen {
+struct Screen {
     grid: Vec<u8>,
     taken: Option<Instant>,
     sight: Vec<[f64; 4]>,
@@ -30,7 +30,7 @@ struct Seen {
 /// A capture that leaves the JPEG out until it is asked for.
 struct Lazy {
     screen: FakeCapture,
-    seen: Rc<RefCell<Seen>>,
+    seen: Rc<RefCell<Screen>>,
 }
 
 impl Capture for Lazy {
@@ -46,10 +46,10 @@ impl Capture for Lazy {
     fn grab(&mut self, _: u32, _: &CapturePlan) -> Result<Frame, String> {
         panic!("the session looks first");
     }
-    fn look(&mut self, _: u32, _: &CapturePlan) -> Result<Look, String> {
+    fn look(&mut self, _: u32, _: &CapturePlan) -> Result<Seen, String> {
         let mut s = self.seen.borrow_mut();
         s.looks += 1;
-        Ok(Look {
+        Ok(Seen {
             frame: Frame {
                 jpeg: Vec::new(),
                 width: FIXTURE_SIZE[0],
@@ -75,8 +75,8 @@ impl Capture for Lazy {
     }
 }
 
-fn session() -> (Client<MemTransport>, MemTransport, Rc<RefCell<Seen>>) {
-    let seen = Rc::new(RefCell::new(Seen {
+fn session() -> (Client<MemTransport>, MemTransport, Rc<RefCell<Screen>>) {
+    let seen = Rc::new(RefCell::new(Screen {
         grid: vec![80; COLS * ROWS],
         taken: None,
         sight: Vec::new(),
@@ -155,7 +155,7 @@ fn a_window_that_went_black_is_no_change_but_what_changed_beside_it_is() {
     c.cfg.heartbeat_s = 1000.0;
     assert!(c.capture_once().unwrap());
     meta(&mut brain);
-    let black = |s: &mut Seen, v: u8| {
+    let black = |s: &mut Screen, v: u8| {
         for row in s.grid.chunks_exact_mut(COLS) {
             row[..COLS / 2].fill(v);
         }

@@ -294,7 +294,7 @@ impl Layer {
             let pos = POINT { x, y };
             let size = SIZE { cx: self.w, cy: self.h };
             let src = POINT { x: 0, y: 0 };
-            let _ = UpdateLayeredWindow(
+            let put = UpdateLayeredWindow(
                 self.canvas.hwnd,
                 None,
                 Some(&pos),
@@ -305,6 +305,9 @@ impl Layer {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            if put.is_err() {
+                return false;
+            }
             if !self.shown {
                 let _ = ShowWindow(self.canvas.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;

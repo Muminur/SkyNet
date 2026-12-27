@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{Capture, Look};
+use skynet_client_core::backend::{Capture, Seen};
 use skynet_client_core::draw::{Companion, DrawLine, Drawing, Overlay, Scene, Shape};
 use skynet_client_core::privacy::{CapturePlan, CaptureScope, TargetBinding, plan_capture};
 use skynet_windows::frame::Bgra;
@@ -166,7 +166,7 @@ impl Fixture {
         plan_capture(&scope, c.display_bounds(1).unwrap(), &c.windows()).expect("the fixture is on screen")
     }
 
-    fn look(&self, c: &mut WinCapture) -> (Look, [f64; 4]) {
+    fn look(&self, c: &mut WinCapture) -> (Seen, [f64; 4]) {
         let plan = self.plan(c);
         (c.look(1, &plan).unwrap(), plan.region)
     }

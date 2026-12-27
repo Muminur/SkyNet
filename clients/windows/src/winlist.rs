@@ -269,13 +269,13 @@ pub fn still_there(raws: &[RawWindow], hwnd: isize) -> bool {
     raws.is_empty() || raws.iter().any(|w| w.hwnd == hwnd && w.on_screen())
 }
 
-/// The target's windows that could not be captured, and when each was last
-/// tried. They are left black and never waited for again; a capture that
-/// cannot even be opened is tried once in [`TRY_AGAIN`]. A window whose
-/// capture is open but shows nothing costs nothing to look at: its first
-/// picture is taken as soon as there is one.
+/// The target's windows that could not be captured, when each was last tried
+/// and after what time it is again. They are left black and never waited for
+/// again; a capture that cannot be opened is tried after 1, 2, 4, 8 and then
+/// every [`TRY_AGAIN`]. A window whose capture is open but shows nothing costs
+/// nothing to look at: its first picture is taken as soon as there is one.
 #[derive(Debug, Default)]
-pub struct Unseen(HashMap<isize, Instant>);
+pub struct Unseen(HashMap<isize, (Instant, Duration)>);
 
 pub const TRY_AGAIN: Duration = Duration::from_secs(10);
 
@@ -284,12 +284,13 @@ impl Unseen {
     pub fn failed(&mut self, hwnd: isize, now: Instant) -> bool {
         match self.0.entry(hwnd) {
             Entry::Vacant(e) => {
-                e.insert(now);
+                e.insert((now, Duration::from_secs(1)));
                 true
             }
             Entry::Occupied(mut e) => {
-                if now.saturating_duration_since(*e.get()) >= TRY_AGAIN {
-                    e.insert(now);
+                let (tried, pause) = *e.get();
+                if now.saturating_duration_since(tried) >= pause {
+                    e.insert((now, (pause * 2).min(TRY_AGAIN)));
                 }
                 false
             }
@@ -307,7 +308,7 @@ impl Unseen {
 
     /// Whether its capture may be opened now.
     pub fn may_open(&self, hwnd: isize, now: Instant) -> bool {
-        self.0.get(&hwnd).is_none_or(|t| now.saturating_duration_since(*t) >= TRY_AGAIN)
+        self.0.get(&hwnd).is_none_or(|(tried, pause)| now.saturating_duration_since(*tried) >= *pause)
     }
 
     /// Only `live` windows are remembered: a handle can be used again.
@@ -605,15 +606,19 @@ mod tests {
         assert!(u.may_open(5, t) && !u.has(5));
         assert!(u.failed(5, t), "told in the log");
         assert!(u.has(5) && u.may_open(6, t), "only that window");
-        for ms in (0..10_000).step_by(250) {
+        // Four looks a second for a minute, and it fails each time.
+        let mut tries = Vec::new();
+        for ms in (250..60_000).step_by(250) {
             let now = t + Duration::from_millis(ms);
-            assert!(!u.may_open(5, now) && !u.failed(5, now), "{ms}");
+            if u.may_open(5, now) {
+                tries.push(ms / 1000);
+            }
+            assert!(!u.failed(5, now), "told once: {ms}");
         }
-        assert!(u.may_open(5, t + s(10)));
-        assert!(!u.failed(5, t + s(10)), "not told again");
-        assert!(!u.may_open(5, t + s(19)));
+        assert_eq!(tries, [1, 3, 7, 15, 25, 35, 45, 55]);
         assert!(u.captured(5) && !u.captured(5));
-        assert!(u.failed(5, t + s(30)), "a new failure is told again");
+        assert!(u.failed(5, t + s(90)), "a new failure is told again");
+        assert!(u.may_open(5, t + s(91)), "and soon tried again");
         u.keep(&[6]);
         assert!(!u.has(5), "closed: its handle may be another window's now");
     }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{Capture, Frame, Look};
+use skynet_client_core::backend::{Capture, Frame, Seen};
 use skynet_client_core::displays::{Monitor, MonitorIds};
 use skynet_client_core::frame_gate::FrameGate;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
@@ -879,7 +879,7 @@ impl WinCapture {
         let ready = Ready {
             key,
             size: (img.width, img.height),
-            grid: FrameGate::grid(&img.data, w, h, w * 4),
+            grid: FrameGate::fine_grid(&img.data, w, h, w * 4),
             pixels: Some(img),
             jpeg: None,
         };
@@ -957,7 +957,7 @@ impl Capture for WinCapture {
         self.encode(look.frame)
     }
 
-    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Look, String> {
+    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Seen, String> {
         let began = Instant::now();
         self.times.looks += 1;
         let before = self.ready.take();
@@ -983,7 +983,7 @@ impl Capture for WinCapture {
             grid: Some(ready.grid.clone()),
         };
         self.ready = Some(ready);
-        Ok(Look { frame, taken, sight })
+        Ok(Seen { frame, taken, sight })
     }
 
     fn encode(&mut self, mut frame: Frame) -> Result<Frame, String> {

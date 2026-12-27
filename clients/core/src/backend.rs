@@ -27,7 +27,7 @@ pub struct Frame {
 
 /// What [`Capture::look`] saw.
 #[derive(Debug, Clone)]
-pub struct Look {
+pub struct Seen {
     /// `jpeg` may still be empty: [`Capture::encode`] fills it in.
     pub frame: Frame,
     /// When the pixels were taken, if that was before the look began (the
@@ -40,9 +40,9 @@ pub struct Look {
     pub sight: Vec<[f64; 4]>,
 }
 
-impl From<Frame> for Look {
-    fn from(frame: Frame) -> Look {
-        Look {
+impl From<Frame> for Seen {
+    fn from(frame: Frame) -> Seen {
+        Seen {
             frame,
             taken: None,
             sight: Vec::new(),
@@ -95,8 +95,8 @@ pub trait Capture {
     /// sends: a backend may leave the JPEG out and make it in
     /// [`Capture::encode`], called only for a frame that goes out. Default:
     /// the whole frame, at once.
-    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Look, String> {
-        self.grab(display, plan).map(Look::from)
+    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Seen, String> {
+        self.grab(display, plan).map(Seen::from)
     }
     /// The frame of the last [`Capture::look`], with its JPEG.
     fn encode(&mut self, frame: Frame) -> Result<Frame, String> {

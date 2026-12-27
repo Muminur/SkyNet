@@ -224,7 +224,9 @@ every monitor (Direct2D), never as input; one Esc clears them (`draw.event`).
 The companion (the SkyNet logo with its state in words, "SkyNet" when it
 is ready) rides beside the pointer and
 flies to where a command acts. `skynet --overlay-demo` shows it for five
-seconds.
+seconds. Neither is in SkyNet's own screenshots, nor in those of other
+programs: screen recorders and screen sharing do not show them (Windows 10
+version 2004 and later).
 
 ![Drawings on the overlay](../../assets/windows/overlay-drawings.png)
 
