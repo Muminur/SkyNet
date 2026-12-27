@@ -1,6 +1,10 @@
 """Key names -> macOS virtual key codes (ANSI layout) and modifier flags.
 
 Pure data, no pyobjc import, so the parser and tests can use it anywhere.
+
+The names, their aliases and the key each one presses on every system are
+listed in protocol/key-names.v1.json; a test checks this table and every
+client's against it.
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ KEY_CODES: dict[str, int] = {
     "return": 36,
     "tab": 48,
     "space": 49,
-    "delete": 51,
+    "backspace": 51,
     "escape": 53,
     "forwarddelete": 117,
     "home": 115,
@@ -123,8 +127,10 @@ ALIASES: dict[str, str] = {
     "ret": "return",
     "↩": "return",
     "esc": "escape",
-    "backspace": "delete",
-    "bksp": "delete",
+    "bksp": "backspace",
+    # The name means forward delete everywhere. The key that a Mac labels
+    # "delete" is called backspace here.
+    "delete": "forwarddelete",
     "del": "forwarddelete",
     "pgup": "pageup",
     "pgdn": "pagedown",
@@ -162,21 +168,23 @@ MODIFIER_FLAGS: dict[str, int] = {
 }
 
 MODIFIERS = frozenset(MODIFIER_FLAGS)
+# Under a held Cmd or Control typed characters are shortcuts, not text.
+CHORD_FLAGS = MODIFIER_FLAGS["cmd"] | MODIFIER_FLAGS["control"]
+
+# Keys that a system does not have, by sys.platform. A brain and its client run
+# on one computer, so the brain refuses the line before the client gets it.
+ABSENT = {"win32": frozenset({"fn"}), "linux": frozenset({"fn"})}
 
 
 def normalize_key(name: str) -> str | None:
-    """Return the canonical key name, or None if unknown."""
+    """Return the canonical key name, or None if unknown or not on this system."""
     k = name.strip().lower()
     if not k:
         return None
     if len(k) == 1 and k in KEY_CODES:
         return k
-    # Keep the internal Quartz names stable across platforms. On Windows
-    # the literal Delete key is forward delete, while Backspace remains 0x08.
-    if sys.platform == "win32" and k == "delete":
-        return "forwarddelete"
     k = ALIASES.get(k, k)
-    return k if k in KEY_CODES else None
+    return k if k in KEY_CODES and k not in ABSENT.get(sys.platform, ()) else None
 
 
 def parse_combo(combo: str) -> list[str] | None:

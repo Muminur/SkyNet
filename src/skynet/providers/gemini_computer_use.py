@@ -128,13 +128,7 @@ def normalize_gemini_key(raw: str) -> str | None:
     token = raw.strip().lower()
     if not token:
         return None
-    if token == "delete":
-        # X11 / Playwright `Delete` is forward delete; macOS Backspace is `BackSpace`.
-        return "forwarddelete"
-    token = _GEMINI_KEY_ALIASES.get(token, token)
-    key = normalize_key(token)
-    # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if sys.platform == "win32" and key == "delete" else key
+    return normalize_key(_GEMINI_KEY_ALIASES.get(token, token))
 
 
 def _extract_xy(

@@ -216,7 +216,7 @@ def test_grid_denormalize_points_and_bounds():
             ],
         ),
         ("press_key", {"key": "Enter"}, ["press return"]),
-        ("press_key", {"key": "BackSpace"}, ["press backspace" if sys.platform == "win32" else "press delete"]),
+        ("press_key", {"key": "BackSpace"}, ["press backspace"]),
         ("press_key", {"key": "Delete"}, ["press forwarddelete"]),
         ("press_key", {"key": "ArrowUp"}, ["press up"]),
         ("press_key", {"key": " "}, ["press space"]),
@@ -311,7 +311,7 @@ def test_normalize_gemini_key_aliases():
     assert normalize_gemini_key("Control_L") == "control"
     assert normalize_gemini_key("Super_L") == "cmd"
     assert normalize_gemini_key("Alt_R") == "rightoption"
-    assert normalize_gemini_key("BackSpace") == ("backspace" if sys.platform == "win32" else "delete")
+    assert normalize_gemini_key("BackSpace") == "backspace"
     assert normalize_gemini_key("Delete") == "forwarddelete"
     assert normalize_gemini_key("UnknownKeyXYZ") is None
 

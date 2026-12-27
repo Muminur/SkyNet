@@ -508,7 +508,7 @@ pub fn password_refusal(error: &str) -> bool {
 
 /// Fixed `bad_command` sentences of the Rust clients (core and windows) that
 /// carry no part of the line: safe to show or keep as they are.
-pub const SAFE_BAD_COMMANDS: [&str; 29] = [
+pub const SAFE_BAD_COMMANDS: [&str; 30] = [
     FOCUS_CHANGED,
     FOCUS_MOVED,
     SECURE_FIELD_KEYS,
@@ -538,6 +538,7 @@ pub const SAFE_BAD_COMMANDS: [&str; 29] = [
     "bad_command: element line without a table",
     "bad_command: element id differs from the table reference",
     "bad_command: that key name is not a Windows key",
+    "bad_command: that key name is not a Linux key",
 ];
 
 /// Client error codes whose messages the clients write without any part of

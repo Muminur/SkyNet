@@ -182,6 +182,26 @@ fn every_streamed_session_parses_like_python() {
     assert!(diffs.is_empty(), "{}", diffs[..diffs.len().min(20)].join("\n"));
 }
 
+/// `line_shapes.json`, decided line by line: verb by shape, whether the line is a
+/// command, rejected (the lines after it do not run) or prose.
+#[test]
+fn every_shape_of_a_command_is_what_the_table_says() {
+    let table: Vec<(String, String)> = serde_json::from_str(include_str!("fixtures/line_shapes.json")).unwrap();
+    assert!(table.len() > 400);
+    let wrong: Vec<String> = table
+        .iter()
+        .filter_map(|(line, want)| {
+            let got = match parse_line(line, Some(1280), Some(800), 0, None, false) {
+                None => "prose",
+                Some(Parsed::Command(_)) => "command",
+                Some(Parsed::Rejected(_)) => "rejected",
+            };
+            (got != want).then(|| format!("{line:?}: {got}, not {want}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn key_names_match_python() {
     let f = fixture();

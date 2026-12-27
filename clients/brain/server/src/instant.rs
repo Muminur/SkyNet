@@ -182,7 +182,7 @@ impl Intent {
     /// grammar writes `alt` and `control` as well as the canonical names).
     pub fn uses_modifier(&self) -> bool {
         match self {
-            Intent::Press(keys) => keys.iter().any(|k| normalize_key(k, true).is_some_and(|k| is_modifier(&k))),
+            Intent::Press(keys) => keys.iter().any(|k| normalize_key(k, false).is_some_and(|k| is_modifier(&k))),
             _ => false,
         }
     }
@@ -619,6 +619,23 @@ mod tests {
             Intent::Open("Notes".into()),
         ] {
             assert!(!i.uses_modifier(), "{i:?}");
+        }
+    }
+
+    /// The line it writes names the key that was asked for, whichever word was
+    /// said: `press delete` once stood for Backspace.
+    #[test]
+    fn delete_and_backspace_are_written_as_the_key_they_mean() {
+        for (text, line) in [
+            ("press backspace", "press backspace"),
+            ("press delete", "press forwarddelete"),
+            ("press the del key", "press forwarddelete"),
+            ("press ctrl backspace", "press control+backspace"),
+            ("press page down", ""),
+            ("press pagedown", "press pagedown"),
+        ] {
+            let lines = m(text).map(|i| plan(&i, 100, 100, None).unwrap().concat()).unwrap_or_default();
+            assert_eq!(lines, line, "{text}");
         }
     }
 

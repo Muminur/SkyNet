@@ -5,7 +5,7 @@
     "Rust laxer on an unlisted case, or stricter anywhere without review, still fails.",
     "pending_entries_still_differ fails once a listed case matches again: the port landed, so remove the entry.",
     "A text entry may add \"normalization\": true when the Python fix also changed normalize_for_deny; otherwise Rust must normalize the text the same way.",
-    "Gate PR authors: after changing the Python gate, regenerate the fixture (dev repo: make parity-fixtures), run",
+    "Gate PR authors: after changing the Python gate, regenerate the fixture (scripts/replay_parity.py), run",
     "cargo test -p skynet-gate --test parity, and add the entries it prints, with your PR number."
   ],
   "rules": [],

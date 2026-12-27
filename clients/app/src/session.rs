@@ -1925,7 +1925,8 @@ pub fn shown_line(line: &str, masked: bool) -> String {
     }
     const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
     const DOT: &str = "\u{2022}";
-    let text_key = |k: &str| k.chars().count() == 1;
+    // By the key itself: `comma` and `plus` are characters too.
+    let text_key = |k: &str| skynet_client_core::lines::key_name(k).chars().count() == 1;
     match skynet_client_core::lines::parse(line) {
         Ok(Line::Type { .. }) => format!("type \"{PASSWORD_MASK}\""),
         // `type #N "..."`: the element's number stays.
@@ -4300,6 +4301,10 @@ mod tests {
         assert_eq!(shown_line("key h", true), "press \u{2022}");
         assert_eq!(shown_line("press shift+h", true), "press shift+\u{2022}");
         assert_eq!(shown_line("hold 7", true), "hold \u{2022}");
+        for name in ["comma", "period", "minus", "slash", "plus", "Quote"] {
+            assert_eq!(shown_line(&format!("press {name}"), true), "press \u{2022}", "{name}");
+            assert_eq!(shown_line(&format!("hold {name}"), true), "hold \u{2022}", "{name}");
+        }
         assert_eq!(shown_line("press return", true), "press return", "a named key is not text");
         assert_eq!(shown_line("press ctrl+v", true), "press ctrl+v", "a shortcut is not text");
         assert_eq!(shown_line("click 10 20", true), "click 10 20");
