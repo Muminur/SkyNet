@@ -19,8 +19,20 @@ from skynet.server.session import Session
 from skynet.types import Frame
 
 
+# What the Windows and Linux clients call these roles.
+OTHER = dict(Button="button", TextField="field", Link="link", StaticText="text", Cell="cell", MenuItem="menuitem")
+AX = [True]
+
+
 def el(role, title, x=10, y=10, w=80, h=20, **more):
-    return dict(role="AX" + role, title=title, x=x, y=y, w=w, h=h, **more)
+    return dict(role="AX" + role if AX[0] else OTHER[role], title=title, x=x, y=y, w=w, h=h, **more)
+
+
+@pytest.fixture(params=["macos", "windows"])
+def system(request):
+    AX[0] = request.param == "macos"
+    yield request.param
+    AX[0] = True
 
 
 def name_of(target, els):
@@ -35,13 +47,13 @@ def options_of(target, els):
 
 
 # ------------------------------------------------------------------ the matcher
-def test_a_matching_role_does_not_make_a_match():
+def test_a_matching_role_does_not_make_a_match(system):
     els = [el("Button", "Create account"), el("Link", "Account", y=50)]
     assert name_of("delete account button", els) is None
     assert options_of("delete account button", els) == ["Create account", "Account"]
 
 
-def test_a_name_in_any_script_is_a_name():
+def test_a_name_in_any_script_is_a_name(system):
     els = [el("Button", "キャンセル", y=10), el("Button", "保存", y=50), el("Button", "Удалить", y=90)]
     assert name_of("保存 button", els) == "保存"
     assert name_of("кнопка Удалить", els) is None
@@ -49,7 +61,7 @@ def test_a_name_in_any_script_is_a_name():
     assert name_of("削除 button", els) is None and options_of("削除 button", els) == []
 
 
-def test_save_is_not_dont_save():
+def test_save_is_not_dont_save(system):
     for dont in ("Don't save", "Don\u2019t Save"):
         els = [el("Button", dont, x=10), el("Button", "Save", x=200)]
         assert name_of("Save", els) == "Save" and name_of("the Save button", els) == "Save"
@@ -58,7 +70,7 @@ def test_save_is_not_dont_save():
         assert name_of("Save", els[:1]) is None and options_of("Save", els[:1]) == [dont]
 
 
-def test_two_of_the_same_name_are_a_tie():
+def test_two_of_the_same_name_are_a_tie(system):
     els = [el("Button", "Edit", y=90), el("Button", "Edit", y=10)]
     m = look("edit button", els)
     assert m.found is None and m.tie and m.options == [1, 0]
@@ -67,11 +79,45 @@ def test_two_of_the_same_name_are_a_tie():
     assert match_ax("Report", nested)[0] is nested[1]
 
 
-def test_signs_are_names_and_a_role_alone_needs_to_be_the_only_one():
+def test_signs_are_names_and_a_role_alone_needs_to_be_the_only_one(system):
     els = [el("Button", "+", x=10), el("Button", "\u00d7", x=50), el("TextField", "", x=100)]
     assert name_of("+", els) == "+" and name_of("the \u00d7 button", els) == "\u00d7"
     assert match_ax("the text field", els)[0] is els[2]
     assert name_of("the button", els) is None
+
+
+def test_the_mark_of_a_required_field_is_no_part_of_its_name(system):
+    fields = [el("TextField", f"{n} name *", y=40 * i) for i, n in enumerate(["First", "Last", "Company"])]
+    assert name_of("last name field", fields) == "Last name *"
+    assert name_of("First name:", fields) == "First name *"
+    assert name_of("first name field", fields[::-1]) == "First name *"
+    other = [el("TextField", "Last name (required)"), el("TextField", "First name (required)", y=40)]
+    assert options_of("last name field", other) == ["Last name (required)", "First name (required)"]
+    # A name is no place in a list either.
+    assert match_ax("last name", [el("Cell", "First name"), el("Cell", "Company name", y=40)]) is None
+
+
+def test_only_equals_are_counted(system):
+    save = [el("Button", "Save"), el("Button", "Don't Save", x=100)]
+    for target in ("second save button", "first save", "last save"):
+        assert options_of(target, save) == ["Save", "Don't Save"], target
+    sent = [el("Button", "Delete message"), el("Button", "Send message", y=40)]
+    assert options_of("last message", sent) == ["Delete message", "Send message"]
+    mixed = [el("Button", "OK"), el("Button", "Cancel", x=100)] + [el("Link", f"Link {i}", y=40 * i) for i in (1, 2, 3)]
+    assert name_of("second button", mixed) == "Cancel" and name_of("last button", mixed) == "Cancel"
+    assert name_of("third button", mixed) is None
+    assert name_of("second link", mixed) == "Link 2" and name_of("the last link", mixed) == "Link 3"
+    # One name, each control once: the cell round a link of that name is not another.
+    rows = [el("Cell", "Edit", y=50 * i, w=300, h=40) for i in range(3)]
+    links = [el("Link", "Edit", x=20, y=50 * i + 10, h=20) for i in range(3)]
+    els = [e for pair in zip(rows, links) for e in pair]
+    assert match_ax("second edit", els)[0] is links[1]
+    people = [el("Cell", n, y=40 * i, w=300) for i, n in enumerate(["Anna: hello", "Bob: hello", "Anna: bye"])]
+    assert name_of("last anna", people) == "Anna: bye"
+    # A list as long as the client sends may have been cut.
+    many = [el("Button", f"B{i}", y=30 * i) for i in range(150)]
+    assert name_of("last button", many) is None and name_of("last button", many[:149]) == "B148"
+    assert name_of("B7", many) == "B7"
 
 
 def test_hidden_elements_are_never_a_target():
@@ -79,12 +125,23 @@ def test_hidden_elements_are_never_a_target():
 
 
 # ------------------------------------------------------------------ the resolver
-def resolver(els, choice=None, grounder=None, frame=None):
+class Chooses(FakeDecider):
+    def __init__(self, choice, sure):
+        super().__init__({"target": choice})
+        self.sure = sure
+
+    async def decide(self, questions, **kw):
+        out = await super().decide(questions, **kw)
+        for a in out:
+            a.confidence = self.sure
+        return out
+
+
+def resolver(els, choice=None, grounder=None, frame=None, sure=0.9):
     async def query():
         return els
 
-    decider = FakeDecider({"target": choice}) if choice else None
-    return Resolver(query, grounder, lambda: frame, chooser=decider)
+    return Resolver(query, grounder, lambda: frame, chooser=Chooses(choice, sure) if choice else None)
 
 
 class Points:
@@ -115,6 +172,12 @@ def test_a_chooser_settles_a_partial_match_and_a_tie_goes_back():
         "AXButton 'Save as'",
         "AXButton 'Save all'",
     ]
+    # Not sure, or it does not say how sure.
+    for sure in (0.5, None):
+        assert isinstance(asyncio.run(find("save everything", els, choice="2. AXButton 'Save all'", sure=sure)), Unsure)
+    # What it picks reads like another one: it cannot have told them apart.
+    both = [el("Button", "Edit", y=10), el("Button", "Edit", y=50), el("Button", "Edit all", y=90)]
+    assert isinstance(asyncio.run(find("lower edit", both, choice="2. AXButton 'Edit'")), Unsure)
     # Equal names: neither the chooser nor the grounder can tell them apart.
     twice = [el("Button", "Edit", y=10), el("Button", "Edit", y=50)]
     points = Points()
@@ -197,6 +260,35 @@ def test_an_unsure_target_is_not_clicked_and_comes_back_with_refs():
         assert done["ok"] and c.lines == ["click 50 60"] and done["targets"] == ["AXButton 'Edit'"]
 
     live([el("Button", "Edit", y=10), el("Button", "Edit", y=50)], body)
+
+
+def test_a_raw_point_is_what_is_there_not_what_is_near(system):
+    els = [el("MenuItem", "OK", y=10), el("MenuItem", "Delete all files", y=31), el("MenuItem", "Copy", y=52)]
+
+    async def body(c, a):
+        await a.tool_find("OK")
+        out = await a.tool_act(["click 50 36"])
+        assert not out["ok"] and "not confirmed" in out["error"] and c.lines == []
+        assert c.asked == ['click 50 36 (menuitem "Delete all files")']
+        await a.tool_find("OK")
+        assert (await a.tool_act(["click 52 22"]))["targets"][0].endswith("'OK'")
+        await a.tool_find("Copy")
+        out = await a.tool_act(["click 50 74"])  # nothing there
+        assert not out["ok"] and "find ref" in out["error"] and c.lines == ["click 52 22"]
+
+    live(els, body, approve=False, decider="fake")
+
+
+def test_a_disabled_control_is_named_and_not_clicked(system):
+    async def body(c, a):
+        found = await a.tool_find("Submit")
+        assert found["found"] and found["label"].endswith("'Submit' (disabled)")
+        for line in (f"click @{found['ref']}", 'click @"Submit"', "click 50 20"):
+            out = await a.tool_act([line])
+            assert not out["ok"] and "cannot be used now" in out["error"], line
+        assert c.lines == []
+
+    live([el("Button", "Submit", enabled=False)], body)
 
 
 def test_a_ref_ends_with_the_next_action():
@@ -365,6 +457,72 @@ def test_the_gate_hears_the_users_words_and_what_ran_before(monkeypatch):
     live([el("Button", "Next")], body)
     assert seen[0] == ("click 50 20", "Task: open the next Recent: page\nRecent: ", 'button "Next"')
     assert seen[1][1] == "Task: and one more\nRecent: click 50 20 (ok)"
+
+
+def gate_spy(monkeypatch):
+    from skynet.safety.gate import SafetyGate
+
+    seen, real = [], SafetyGate.assess
+
+    async def spy(self, cmd, frame=None, context="", under="", targets=(), **kw):
+        seen.append((context, under, list(targets)))
+        return await real(self, cmd, frame, context, under, targets, **kw)
+
+    monkeypatch.setattr(SafetyGate, "assess", spy)
+    return seen
+
+
+def test_the_gate_hears_the_words_for_a_counted_target_and_the_whole_request(monkeypatch, system):
+    seen = gate_spy(monkeypatch)
+
+    async def body(c, a):
+        words = "write to Anna that " + "bla " * 300 + "but do not send it"
+        await a._on_event(LiveEvent("transcript_in", text=words, final=True))
+        assert (await a.tool_act(['click @"second button"']))["ok"]
+
+    live([el("Button", "Next"), el("Button", "Back", x=200)], body)
+    context, under, _ = seen[0]
+    assert under == 'button "Back" (asked for as "second button")'
+    assert "Task: write to Anna" in context and "do not send it" in context and " [...] " in context
+
+
+def test_the_gate_reads_the_element_table_for_direct_lines(monkeypatch):
+    from skynet.elements import parse_table
+
+    seen = gate_spy(monkeypatch)
+
+    async def body(c, a):
+        els = [dict(n=1, role="button", title="Delete", x=0, y=0, w=90, h=90)]
+        c.s.elements.put(parse_table({"table": "e1", "frame_seq": 1, "frame": [1280, 800], "elements": els}))
+        await c.s.brain().raw(["click 50 50"])
+
+    live([], body, approve=False)
+    assert [t["title"] for t in seen[0][2]] == ["Delete"]
+
+
+def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatch):
+    seen = gate_spy(monkeypatch)
+
+    async def body(c, a):
+        out = await a.tool_act(['type "hunter2 (x)"', "press tab"])
+        assert out["ok"]
+        assert "type [text not shown] (ok" in a.backend.recap and "press tab" in a.backend.recap
+        assert "hunter2" not in a.backend.recap and "hunter2" not in seen[-1][0]
+        assert "type [text not shown] (ok" in seen[-1][0]
+
+    live([], body)
+    for line in ("type hunter2", '- type "hunter2" (denied: x)', 'type #3 "hunter2" (hunter2)'):
+        assert "hunter2" not in live_agent.without_text(line), line
+    assert live_agent.without_text("click 1 2 (ok)") == "click 1 2 (ok)"
+
+
+def test_new_speech_is_a_new_request_before_its_words_are_known():
+    async def body(c, a):
+        await a._on_event(LiveEvent("transcript_in", text="delete the report", final=True))
+        await a._on_event(LiveEvent("activity", active=True))
+        assert "delete" not in a._about([]).task and "not known yet" in a._about([]).task
+
+    live([], body)
 
 
 def test_the_live_prompt_tells_the_model_about_refs():

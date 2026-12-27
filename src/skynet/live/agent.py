@@ -37,7 +37,7 @@ from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
-from .resolve import Aim, Found, LiveAct, Resolver, Unsure
+from .resolve import Aim, Found, LiveAct, Resolver, Unsure, covers
 
 LIVE_PROMPT = f"""You are SkyNet, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -166,6 +166,16 @@ def _verb(line: str) -> str:
     """The command of a line, by its own name."""
     m = _VERB.match(line)
     return VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) if m else ""
+
+
+def without_text(done: str) -> str:
+    """A line with its outcome, as it may be told to somebody else: not what was
+    typed, which can be a password the person dictated."""
+    if _verb(done) not in ("type", "el_type"):
+        return done
+    outcome = _trailing_group(done)
+    known = outcome is not None and outcome.startswith((*_ACT_FAIL, "ok"))
+    return f"type [text not shown] ({outcome})" if known else "type [text not shown]"
 
 
 def _only_stops(ev: LiveEvent) -> bool:
@@ -402,6 +412,8 @@ class LiveAgent:
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
         self.last_act_t: float | None = None
+        # The newest lines that changed something, and when (`_on_moved`).
+        self._ran: list[tuple[float, str]] = []
         self.agent_text = ""
         self.user_text = ""
         # The person's newest request, for the safety gate, when its last words
@@ -451,6 +463,8 @@ class LiveAgent:
             mark = getattr(self.backend, "mark_stop", None)
             if mark is not None:
                 mark(self.stops)
+            while not self.audio_q.empty():  # sound from before it
+                self.audio_q.get_nowait()
         caller = asyncio.current_task()
         me = None if user or self.closed else self._runs.get(caller)
 
@@ -762,6 +776,7 @@ class LiveAgent:
         self.mid_turn = self.calling = self.old_turn = self.cut = False
         self.owed_t, self.more = None, 0
         typed = sum(t in self.typed_texts for t in ev.texts)
+        self.said_over, self.said_t = True, -1e9  # what the user says now is a new request
         if old or self.typing is None or not typed:
             self.typing = None
         else:  # the words typed after the stop: in a new session the first it hears
@@ -772,18 +787,22 @@ class LiveAgent:
         await self._drop_parked(0.0)  # nobody on this connection waits for these
         if told:
             await self.s.emit("say", text="Live is connected again.")
+        ran = [line for t, line in self._ran if ev.state_age is not None and t > now - ev.state_age]
+        if ran and not self.waiting and not old:
+            # The model goes on from before these, and would do them again.
+            note = f"[SkyNet note] The connection changed. These lines have run already: {'; '.join(ran)}."
+            await self.backend.send_text(f"{note} Do not run them again."[:1000])
 
     def _recap(self) -> None:
         """What a new session is to know, should the connection be lost: words
         only. What was asked for before is over, never to be done again."""
 
-        def line(text: str) -> str:
-            return " ".join(text.split())[-300:]
+        from ..server.dispatch import one_line
 
         parts = ["The connection was lost and this is a new one. What came before, for your information only:"]
         for what, text in (
-            ("The user said last", line(self.said)),
-            ("You said last", line(self.last_said)),
+            ("The user said last", one_line(self.said)),
+            ("You said last", one_line(self.last_said)),
             ("You ran last", "; ".join(self.s.live_recent)),
         ):
             if text:
@@ -1178,9 +1197,20 @@ class LiveAgent:
                     for f in self.refs.values()
                     if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX and not self._gone(f)
                 ]
-                if not near:
+                on = [f for f in near if f.element and covers(f.element, x, y)]
+                # Near it is not on it: what the tree has there now, or nothing.
+                there = (
+                    (min(on, key=lambda f: abs(f.x - x) + abs(f.y - y)) if on else await self.resolver.at(x, y))
+                    if near
+                    else None
+                )
+                if there is None:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []
-                used.append((x, y, min(near, key=lambda f: abs(f.x - x) + abs(f.y - y))))
+                used.append((x, y, there))
+        if verb in ("click", "double", "drag"):
+            off = next((f for _, _, f in used if f.element and f.element.get("enabled") is False), None)
+            if off is not None:
+                return None, f"not done: {off.label} cannot be used now", []
         return resolved, None, used
 
     def _about(self, used: list[tuple[int, int, Found]]) -> LiveAct:
@@ -1231,6 +1261,8 @@ class LiveAgent:
                         self.last_act_t = self.s.clock.now()
                         if act_failed(status):
                             return out_of(ok=False, done=done, error=status)
+                        if _verb(resolved or "") in MUTATING:
+                            self._ran = [*self._ran[-7:], (self.last_act_t, without_text(status))]
                         if _verb(resolved or "") in MUTATING and (run := self._runs.get(asyncio.current_task())):
                             self._unseen[run.batch] = self.last_act_t
                 finally:

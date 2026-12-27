@@ -682,12 +682,27 @@ targets += ["delete account button", "\u4fdd\u5b58 button", "\u4fdd\u5b58", "\u5
             "click the + button on the page, please", "the button", "the checkbox", "remember", "create an account", "", "\u4fdd"]
 
 
-def _look(t):
+cands += [
+    {"role": "AXTextField", "label": f"{n} name *", "x": 700, "y": 40 * i, "w": 200, "h": 30}
+    for i, n in enumerate(["First", "Last", "Company"])
+] + [{"role": "AXLink", "title": f"Article {i}", "x": 1000, "y": 30 * i, "w": 80, "h": 20} for i in (1, 2, 3)]
+targets += ["last name field", "First name:", "last name", "company name field", "first save", "second save button", "second button",
+            "last button", "second link", "last article", "third row", "second report", "submit"]
+cands.append({"role": "AXButton", "title": "Submit", "enabled": False, "x": 700, "y": 200, "w": 80, "h": 30})
+# The same screen as the Windows and Linux clients tell it.
+OTHER = {"AXSearchField": "field", "AXTextField": "field", "AXButton": "button", "AXStaticText": "text", "AXCell": "cell",
+         "AXLink": "link", "AXCheckBox": "checkbox"}
+windows = [{**c, "role": OTHER[c["role"]]} for c in cands]
+
+
+def _look(t, cands):
     m = LR.look(t, cands)
     return {"target": t, "found": m.found, "score": m.score, "options": m.options, "tie": m.tie}
 
 
-out["live_match"] = {"candidates": cands, "cases": [_look(t) for t in targets]}
+out["live_match"] = [
+    {"candidates": c, "cases": [_look(t, c) for t in targets], "labels": [LR.describe(x) for x in c]} for c in (cands, windows)
+]
 
 # Gemini Live: the setup message and socket URL.
 for _name in ("certifi", "websockets", "websockets.asyncio", "websockets.asyncio.client", "websockets.exceptions"):

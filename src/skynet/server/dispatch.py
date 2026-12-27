@@ -99,9 +99,17 @@ def changed_there(frame, latest, x, y, u, v):
     return pixels(frame) != pixels(latest)
 
 
-def _one_line(text: str) -> str:
-    """Words from outside, as one line of the gate's context."""
-    return " ".join(text.split())[:300]
+def _covers(el, x, y):
+    return el.get("x", 0) <= x < el.get("x", 0) + el.get("w", 1) and el.get("y", 0) <= y < el.get("y", 0) + el.get(
+        "h", 1
+    )
+
+
+def one_line(text: str, keep: int = 300) -> str:
+    """Words from outside, as one line of a model's context: the head and the
+    tail of a long one ("... but do not send it"), and that there was more."""
+    text = " ".join(text.split())
+    return text if len(text) <= 2 * keep else f"{text[:keep]} [...] {text[-keep:]}"
 
 
 def _reported_name(name: str) -> str:
@@ -620,7 +628,7 @@ class SessionBrain(Brain):
         """No element table covers the point: the element Live found there."""
         el = super()._hit(x, y)
         aim = None if el else self._aim(x, y)
-        return aim.element if aim else el
+        return aim.element if aim and aim.element and _covers(aim.element, x, y) else el
 
     def _plan(self, cmd):
         plan = super()._plan(cmd)
@@ -640,7 +648,7 @@ class SessionBrain(Brain):
             text = f"{text} (found as {found})" if text else found
         if not aim.asked:
             return text
-        asked = quote(_one_line(aim.asked))
+        asked = quote(one_line(aim.asked))
         if text:
             return f"{text} (asked for as {asked})"
         # No element: its words count when they ask for care. Else the gate is to
@@ -650,10 +658,12 @@ class SessionBrain(Brain):
     def _gate_context(self):
         if self.about is None:
             return super()._gate_context()
-        recent = [*self.executor.s.live_recent, *self.confirmed][-4:]
-        named = [quote(_one_line(a.asked)) for a in self.about.aims if a.asked and not a.element]
+        from ..live.agent import without_text
+
+        recent = [*self.executor.s.live_recent, *map(without_text, self.confirmed)][-4:]
+        named = [quote(one_line(a.asked)) for a in self.about.aims if a.asked and not a.element]
         target = f"\nThe Live model names the target: {', '.join(named)}" if named else ""
-        return f"Task: {_one_line(self.about.task)}{target}\nRecent: {'; '.join(recent)}"
+        return f"Task: {one_line(self.about.task)}{target}\nRecent: {'; '.join(recent)}"
 
     async def raw(self, lines, about=None):
         """`about`: what the gate is to know of a Live call (live.LiveAct)."""

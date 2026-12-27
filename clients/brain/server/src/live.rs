@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use crate::decider::{Decider, Kind, Question};
 use crate::live_backends::{Asked, LiveBackend, LiveEvent, Moved, Usage, voiced};
 use crate::frames::Frame;
-use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver};
+use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver, covers, disabled};
 use crate::provider::Image;
 use crate::session::Session;
 
@@ -180,6 +180,18 @@ pub fn act_failed(status: &str) -> bool {
         return !["done", "pressed"].contains(&kind);
     }
     ACT_FAIL.iter().any(|p| outcome.starts_with(p))
+}
+
+/// A line with its outcome, as it may be told to somebody else: not what was
+/// typed, which can be a password the person dictated.
+pub fn without_text(done: &str) -> String {
+    if !["type", "el_type"].contains(&verb_of(done).as_str()) {
+        return done.into();
+    }
+    match trailing_group(done.trim()).filter(|o| ACT_FAIL.iter().chain(&["ok"]).any(|p| o.starts_with(p))) {
+        Some(outcome) => format!("type [text not shown] ({outcome})"),
+        None => "type [text not shown]".into(),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -462,6 +474,8 @@ struct Inner {
     /// What `find` returned, by its number (`@t<n>`): the newest `MAX_REFS`.
     refs: VecDeque<(u64, Found)>,
     last_ref: u64,
+    /// The newest lines that changed something, and when (`moved`).
+    ran: VecDeque<(f64, String)>,
     /// How many of the session's commands were lines of ours that `KEEPS_REFS`.
     still: u64,
     /// One of these runs: the count of commands before it.
@@ -1197,24 +1211,38 @@ impl LiveAgent {
 
     /// The model is on a new connection.
     fn moved(self: &Arc<Self>, m: &Moved, now: f64) {
-        let (told, dropped) = {
+        let (told, dropped, ran) = {
             let mut inner = self.inner();
             inner.halt.moved(m, now);
+            (inner.said_over, inner.said_t) = (true, None); // what the user says now is a new request
+            // The model goes on from before these, and would do them again.
+            let from = m.state_age.map(|age| now - age.as_secs_f64()).filter(|_| !inner.halt.waiting);
+            let ran: Vec<String> = inner.ran.iter().filter(|(t, _)| from.is_some_and(|f| *t > f)).map(|(_, l)| l.clone()).collect();
             note(&mut inner.trace, json!({"t": now, "live": "moved", "dropped": m.dropped, "resumed": m.state_age.is_some()}));
             // Nobody on this connection waits for these.
-            (std::mem::take(&mut inner.told_lost), inner.drop_parked(SHUT, |_| true))
+            (std::mem::take(&mut inner.told_lost), inner.drop_parked(SHUT, |_| true), ran)
         };
         self.send_dropped(dropped);
         lock(&self.shown).jpeg = None; // it has not seen this screen, or not surely
         if told {
             self.s.emit("say", json!({"text": "Live is connected again."}));
         }
+        if !ran.is_empty() {
+            let said = format!("[SkyNet note] The connection changed. These lines have run already: {}.", ran.join("; "));
+            // Under the lock a stop takes: one that comes now drops it.
+            let mut inner = self.inner();
+            if !inner.halt.waiting
+                && let Err(e) = self.backend.send_text(&cut(&format!("{said} Do not run them again."), 1000))
+            {
+                note(&mut inner.metrics.errors, cut(&format!("note: {e}"), 200));
+            }
+        }
     }
 
     /// What a new session is to know, should the connection be lost: words
     /// only. What was asked for before is over, never to be done again.
     fn recap(&self) {
-        let line = |text: &str| tail(&text.split_whitespace().collect::<Vec<_>>().join(" "), 300);
+        let line = crate::planner::one_line;
         let (said, answered) = {
             let inner = self.inner();
             (line(&inner.said), line(&inner.last_said))
@@ -1618,7 +1646,12 @@ impl LiveAgent {
                 let far = |f: &Found| ((f.x as f64 - x).abs(), (f.y as f64 - y).abs());
                 let mut near: Vec<Found> = self.inner().refs.iter().map(|(_, f)| f.clone()).collect();
                 near.retain(|f| far(f).0.max(far(f).1) <= RAW_TOLERANCE_PX as f64 && !self.gone(f));
-                let Some(f) = near.into_iter().min_by(|a, b| (far(a).0 + far(a).1).total_cmp(&(far(b).0 + far(b).1))) else {
+                let known = !near.is_empty();
+                // Near it is not on it: what the tree has there now, or nothing.
+                near.retain(|f| f.element.as_ref().is_some_and(|e| covers(e, x, y)));
+                let on = near.into_iter().min_by(|a, b| (far(a).0 + far(a).1).total_cmp(&(far(b).0 + far(b).1)));
+                let there = on.or_else(|| known.then(|| self.resolver.at(x as i64, y as i64, Some(cancel))).flatten());
+                let Some(f) = there else {
                     return Err(format!(
                         "{}: use @\"description\" or a find ref, not raw coordinates",
                         skynet_pycompat::text::repr(line)
@@ -1626,6 +1659,11 @@ impl LiveAgent {
                 };
                 used.push((x as i64, y as i64, f));
             }
+        }
+        if ["click", "double", "drag"].contains(&verb.as_str())
+            && let Some((_, _, off)) = used.iter().find(|(_, _, f)| f.element.as_ref().is_some_and(disabled))
+        {
+            return Err(format!("not done: {} cannot be used now", off.label));
         }
         Ok((resolved, used))
     }
@@ -1690,6 +1728,10 @@ impl LiveAgent {
                 return result(false, &done, &targets, Some(&status));
             }
             if changes {
+                inner.ran.push_back((now, without_text(&status)));
+                if inner.ran.len() > 8 {
+                    inner.ran.pop_front();
+                }
                 let me = std::thread::current().id();
                 let batch = inner.runs.values().find(|r| r.thread == me).map(|r| r.batch);
                 inner.unseen.extend(batch.map(|b| (b, now)));
@@ -1976,7 +2018,7 @@ mod tests {
 
     fn found(x: i64, y: i64) -> Found {
         let (label, asked) = ("AXButton 'OK'".into(), String::new());
-        Found { x, y, label, via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into(), frame: None, element: None, asked, acts: 0 }
+        Found { x, y, label, via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into(), frame: None, element: json!({"role": "AXButton", "title": "OK", "x": x - 20, "y": y - 20, "w": 40, "h": 40}).as_object().cloned(), asked, acts: 0 }
     }
 
     #[test]
@@ -1990,6 +2032,15 @@ mod tests {
         assert_eq!(a.resolve_line("click @t1", &no).unwrap().0, "click 100 100");
         assert_eq!(a.resolve_line("click 116 84", &no).unwrap().0, "click 116 84", "within 16 px");
         assert!(a.resolve_line("click 117 100", &no).is_err());
+        // Near it and not on it, with no tree to ask what is there.
+        a.add_ref(Found { element: json!({"x": 396, "y": 396, "w": 8, "h": 8}).as_object().cloned(), ..found(400, 400) });
+        assert!(a.resolve_line("click 403 403", &no).is_ok());
+        assert!(a.resolve_line("click 400 406", &no).unwrap_err().contains("raw coordinates"));
+        let off = json!({"role": "button", "title": "Submit", "enabled": false, "x": 480, "y": 480, "w": 40, "h": 40});
+        let label = "button 'Submit' (disabled)".to_string();
+        a.add_ref(Found { element: off.as_object().cloned(), label, ..found(500, 500) });
+        assert_eq!(a.resolve_line("click @t3", &no).unwrap_err(), "not done: button 'Submit' (disabled) cannot be used now");
+        assert!(a.resolve_line("move @t3", &no).is_ok());
         assert!(a.resolve_line("drag 100 100 300 300", &no).is_err(), "both ends of a drag count");
         assert_eq!(a.resolve_line("type \"x 5 5\"", &no).unwrap().0, "type \"x 5 5\"", "not a pointer line");
         assert_eq!(a.resolve_line("- click @t1", &no).unwrap().0, "- click 100 100", "list markers are fine");
@@ -2053,6 +2104,10 @@ mod tests {
         let about = a.about(&[(3, 4, new), (1, 2, old)]);
         assert_eq!((about.task.as_str(), about.frame.unwrap().seq), ("now the next", 1), "the older picture");
         assert_eq!((about.aims[1].x, about.aims[1].asked.as_str()), (1, "the bin"));
+        // The gate hears both ends of a long request.
+        a.inner().hear(&format!("write that {}but do not send it", "bla ".repeat(300)), true, 9.0);
+        let task = crate::planner::one_line(&a.about(&[]).task);
+        assert!(task.starts_with("write that") && task.contains(" [...] ") && task.ends_with("do not send it"), "{task}");
         a.inner().hear("typed words", true, 9.1);
         assert_eq!(a.about(&[]).task, "typed words");
     }
@@ -2217,6 +2272,9 @@ mod tests {
         /// It takes typed words, and these came.
         takes_text: bool,
         typed: Mutex<Vec<String>>,
+        /// What SkyNet told it, and what a new one of it is to be told.
+        notes: Mutex<Vec<String>>,
+        recap: Mutex<String>,
         /// Its rate cap takes no frame now.
         capped: AtomicBool,
     }
@@ -2252,8 +2310,12 @@ mod tests {
         fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
             Ok(!self.capped.load(Ordering::SeqCst))
         }
-        fn send_text(&self, _text: &str) -> Result<(), String> {
+        fn send_text(&self, text: &str) -> Result<(), String> {
+            lock(&self.notes).push(text.into());
             Ok(())
+        }
+        fn recap(&self, text: &str) {
+            *lock(&self.recap) = text.into();
         }
         fn send_tool_result(&self, call_id: &str, _name: &str, result: &Value) -> Result<(), String> {
             lock(&self.answers).push((call_id.into(), result.clone()));
@@ -3057,6 +3119,52 @@ mod tests {
         assert_ne!(a.acts(), during.get());
     }
 
+    #[test]
+    fn typed_text_is_told_to_nobody_else() {
+        for line in ["type \"hunter2 (x)\" (ok)", "type hunter2", "- type \"hunter2\" (denied: x)", "type #3 \"hunter2\" (hunter2)"] {
+            let told = without_text(line);
+            assert!(told.starts_with("type [text not shown]") && !told.contains("hunter2"), "{told}");
+        }
+        assert_eq!(without_text("click 1 2 (ok)"), "click 1 2 (ok)");
+    }
+
+    /// New speech, or a new connection: what comes is a new request. Calls that
+    /// waited for words are refused, and a model that goes on from before a
+    /// click hears that it ran.
+    #[test]
+    fn a_new_connection_starts_a_new_request() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        let words = |text: &str| LiveEvent::TranscriptIn { text: text.into(), last: false };
+        let moved = |age: f64| LiveEvent::Moved(Moved { dropped: true, state_age: Some(Duration::from_secs_f64(age)), typed: 0 });
+        st.say(words("delete the report"));
+        st.step();
+        st.a.inner().parked.push(Parked {
+            t: 100.0,
+            call: Call { seq: 1, batch: 1, asked: Asked::Unknown, call_id: "p".into(), name: "say".into(), args: json!({"text": "p"}) },
+        });
+        st.say(moved(1.0));
+        st.say(words(" open the settings"));
+        st.step();
+        assert_eq!(st.a.about(&[]).task, "open the settings");
+        assert_eq!((st.ran(), st.cancelled()), (vec![], vec!["p".to_string()]));
+        st.say(LiveEvent::Activity(true));
+        st.step();
+        assert_eq!(st.a.about(&[]).task, "a spoken request, its words not known yet");
+        st.a.inner().ran = [(91.0, "click 1 1 (ok)".to_string()), (98.0, "click 2 2 (ok)".into())].into();
+        st.say(moved(1.0));
+        st.step();
+        assert!(lock(&st.m.notes).is_empty());
+        st.say(moved(5.0));
+        st.step();
+        let told = std::mem::take(&mut *lock(&st.m.notes));
+        assert!(told.len() == 1 && told[0].contains("click 2 2") && !told[0].contains("click 1 1"), "{told:?}");
+        st.a.s.stop(true);
+        st.say(moved(50.0));
+        st.step();
+        assert!(lock(&st.m.notes).is_empty(), "stopped");
+    }
+
     /// Between two lines SkyNet still works, for the client: in Drive the
     /// user's own input then takes over.
     #[test]
@@ -3081,6 +3189,8 @@ mod tests {
         }
         st.step();
         assert_eq!(labels, ["Working"]);
+        let recap = lock(&st.m.recap).clone();
+        assert!(recap.contains("press tab (ok") && recap.contains("; press enter (ok"), "{recap}");
         assert_eq!(st.a.s.lock().status, "Listening");
     }
 

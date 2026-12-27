@@ -1597,7 +1597,9 @@ class Session:
                 return await b.raw(lines, about)
             finally:
                 if about is not None:
-                    self.live_recent = [*self.live_recent, *b.confirmed][-4:]
+                    from ..live.agent import without_text
+
+                    self.live_recent = [*self.live_recent, *map(without_text, b.confirmed)][-4:]
                 if about is None or not about.more:
                     await self.label("Listening")
 

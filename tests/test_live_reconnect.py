@@ -4,6 +4,7 @@ for (finding 7), and a stop holds on the new connection."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from types import SimpleNamespace
@@ -178,11 +179,74 @@ async def test_gemini_hears_what_is_said_while_the_server_moves_it(server):
     c2 = await server.next()
     await c2.until(lambda m: "setup" in m)
     await b.send_audio(b"\1\0" * 480, 24000)
+    b.mark_stop(1)
+    await b.send_audio(b"\2\0" * 480, 24000)
     await c2.tell(setupComplete={})
-    await c2.until(lambda m: "audio" in m.get("realtimeInput", {}))
+    (sound,) = await c2.until(lambda m: "audio" in m.get("realtimeInput", {}))
+    assert base64.b64decode(sound["realtimeInput"]["audio"]["data"])[:2] == b"\2\0"  # not the one from before the stop
     assert [ev.kind for ev in await until("moved")] == ["moved"]  # nobody is told of a loss
     reader.cancel()
     await b.close()
+
+
+@served
+async def test_gemini_lets_go_of_a_handle_the_server_refuses(server):
+    b = GeminiLiveBackend(api_key="k", base_url=f"http://127.0.0.1:{server.port}/v1beta")
+    connecting = asyncio.create_task(b.connect("SYSTEM", []))
+    c = await server.next()
+    await c.tell(setupComplete={})
+    await connecting
+    reader, until = reading(b)
+    await c.tell(sessionResumptionUpdate={"newHandle": "h1", "resumable": True})
+    await c.tell(usageMetadata={})
+    await until("usage")
+    c.lose()
+    c = await server.next()
+    assert (await c.until(lambda m: "setup" in m))[0]["setup"]["sessionResumption"] == {"handle": "h1"}
+    await c.ws.close(1008, "session is gone")
+    c = await server.next()
+    assert (await c.until(lambda m: "setup" in m))[0]["setup"]["sessionResumption"] == {}
+    await c.tell(setupComplete={})
+    assert (await until("moved"))[-1].state_age is None
+    # The reason comes in a message of its own, and then a close that says nothing.
+    await c.tell(error={"status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota"})
+    await c.ws.close(1011)
+    assert "exceeded your current quota" in (await until("closed"))[-2].text
+    await reader
+    await b.close()
+
+
+def test_a_stop_while_waiting_words_go_out_holds_the_rest_back():
+    async def run():
+        b, sent = OpenAIRealtimeBackend(api_key="k"), []
+
+        async def send(payload):
+            sent.append(payload)
+            if len(sent) == 1:
+                b.mark_stop(1)
+            return True
+
+        b._send, b._texts = send, ["one", "two"]
+        assert await b._flush() == ()
+        assert [m["type"] for m in sent] == ["conversation.item.create"] and b.turns.wants == {}
+
+    asyncio.run(run())
+
+
+def test_a_connection_that_never_lasts_is_given_up(monkeypatch):
+    async def run():
+        retry = Retry()
+
+        async def connect():
+            retry.last = float("-inf")
+
+        for _ in range(base.MAX_LOSSES):
+            assert [ev async for ev in retry.again(connect)] == [] and not retry.error
+            retry.last = float("-inf")  # it was a good one, for a while
+        assert [ev async for ev in retry.again(connect)] == []
+        assert "it kept closing" in retry.error
+
+    asyncio.run(run())
 
 
 @served
@@ -350,6 +414,39 @@ async def test_a_reply_that_ends_silently_after_its_result_is_over(st):
 
 
 @staged
+async def test_a_new_connection_starts_a_new_request_and_refuses_parked_calls(st):
+    st.says(LiveEvent("transcript_in", text="delete the report"))
+    await st.settle()
+    st.agent._parked = [(st.s.clock.now(), say("parked"))]
+    st.says(moved(None), LiveEvent("transcript_in", text=" open the settings"))
+    await st.settle()
+    assert st.agent._about([]).task == "open the settings"
+    assert st.ran == [] and st.agent._parked == [] and st.cancelled() == ["parked"]
+
+
+@staged
+async def test_a_model_resumed_from_before_a_click_hears_that_it_ran(st):
+    sent = []
+
+    async def send_text(text):
+        sent.append(text)
+
+    st.agent.backend.send_text = send_text
+    now = st.s.clock.now()
+    st.agent._ran = [(now - 9, "click 1 1 (ok)"), (now - 2, "click 2 2 (ok)")]
+    st.says(moved(1), moved(None))
+    await st.settle()
+    assert sent == []
+    st.says(moved(5))
+    await st.settle()
+    assert len(sent) == 1 and "click 2 2" in sent[0] and "click 1 1" not in sent[0]
+    await st.s.stop()
+    st.says(moved(500))
+    await st.settle()
+    assert len(sent) == 1
+
+
+@staged
 async def test_the_label_stays_at_working_between_the_lines_of_a_call(st):
     labels, real = [], st.s.label
 
@@ -365,6 +462,8 @@ async def test_the_label_stays_at_working_between_the_lines_of_a_call(st):
     st.s.request = request
     assert (await st.agent.tool_act(["press tab", "press enter"]))["ok"]
     assert labels == ["Working", "Working", "Listening"]
+    assert "press tab (ok" in st.agent.backend.recap and "; press enter (ok" in st.agent.backend.recap
+    assert len(st.agent._ran) == 2
     assert not (await st.agent.tool_act(["press tab", "nothing"]))["ok"]
     assert labels[3:] == ["Working", "Listening"]
 

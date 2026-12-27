@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 use skynet_brain::live_backends::{GeminiConfig, gemini_setup, gemini_ws_url};
-use skynet_brain::live_resolve::look;
+use skynet_brain::live_resolve::{describe, look};
 
 fn fixtures() -> Value {
     serde_json::from_str(include_str!("fixtures/python.json")).unwrap()
@@ -13,17 +13,22 @@ fn fixtures() -> Value {
 #[test]
 fn look_picks_what_python_picks() {
     let f = fixtures();
-    let cands: Vec<Map<String, Value>> =
-        f["live_match"]["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
-    let cases = f["live_match"]["cases"].as_array().unwrap();
-    assert!(cases.len() >= 10);
-    for case in cases {
-        let target = case["target"].as_str().unwrap();
-        let got = look(target, &cands);
-        let got = json!({"target": target, "found": got.found, "score": got.score, "options": got.options, "tie": got.tie});
-        assert_eq!(got["score"].as_f64(), case["score"].as_f64(), "{target}");
-        for k in ["found", "options", "tie"] {
-            assert_eq!(got[k], case[k], "{target}: {k}");
+    let screens = f["live_match"].as_array().unwrap();
+    assert_eq!(screens.len(), 2, "macOS roles, and those of Windows and Linux");
+    for screen in screens {
+        let cands: Vec<Map<String, Value>> =
+            screen["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
+        assert_eq!(json!(cands.iter().map(describe).collect::<Vec<_>>()), screen["labels"]);
+        let cases = screen["cases"].as_array().unwrap();
+        assert!(cases.len() >= 40);
+        for case in cases {
+            let target = case["target"].as_str().unwrap();
+            let got = look(target, &cands);
+            let got = json!({"target": target, "found": got.found, "score": got.score, "options": got.options, "tie": got.tie});
+            assert_eq!(got["score"].as_f64(), case["score"].as_f64(), "{target}");
+            for k in ["found", "options", "tie"] {
+                assert_eq!(got[k], case[k], "{target}: {k}");
+            }
         }
     }
 }

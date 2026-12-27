@@ -25,30 +25,65 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
-BUTTON_ROLES = {
-    "AXButton",
-    "AXMenuButton",
-    "AXPopUpButton",
-    "AXLink",
-    "AXCheckBox",
-    "AXRadioButton",
-    "AXTab",
-    "AXMenuItem",
+# What the roles of the three clients are to the matcher (AX names from macOS,
+# the others from `uia.rs` and `atspi.rs`). Any other role is no target of its
+# own (a group, a window, a document).
+KINDS = {
+    "AXTextField": "field",
+    "AXTextArea": "field",
+    "AXSearchField": "field",
+    "field": "field",
+    "AXComboBox": "combobox",
+    "combobox": "combobox",
+    "AXButton": "button",
+    "button": "button",
+    "AXMenuButton": "menubutton",
+    "AXPopUpButton": "menubutton",
+    "AXLink": "link",
+    "link": "link",
+    "AXCheckBox": "checkbox",
+    "checkbox": "checkbox",
+    "AXRadioButton": "radio",
+    "radio": "radio",
+    "AXTab": "tab",
+    "tab": "tab",
+    "AXMenuItem": "menuitem",
+    "AXMenuBarItem": "menuitem",
+    "menuitem": "menuitem",
+    "AXSlider": "slider",
+    "slider": "slider",
+    "AXRow": "row",
+    "row": "row",
+    "AXCell": "cell",
+    "cell": "cell",
+    "AXDisclosureTriangle": "disclosure",
+    "AXImage": "image",
+    "image": "image",
+    "AXStaticText": "text",
+    "text": "text",
 }
+FIELDS = {"field", "combobox"}
+# Before the rows, cells and pictures they sit in or hold.
+CONTROLS = FIELDS | {"button", "menubutton", "link", "checkbox", "radio", "tab", "menuitem", "slider"}
+ROWS = {"row", "cell"}
 ROLE_WORDS: dict[str, set[str]] = {
-    "field": TEXT_ROLES,
-    "box": TEXT_ROLES,
-    "input": TEXT_ROLES,
-    "textbox": TEXT_ROLES,
-    "searchbox": TEXT_ROLES,
-    "bar": TEXT_ROLES,
-    "button": BUTTON_ROLES,
-    "link": {"AXLink"},
-    "checkbox": {"AXCheckBox"},
-    "tab": {"AXTab", "AXRadioButton"},
-    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "field": FIELDS,
+    "box": FIELDS,
+    "input": FIELDS,
+    "textbox": FIELDS,
+    "searchbox": FIELDS,
+    "bar": FIELDS,
+    "button": {"button", "menubutton"},
+    "link": {"link"},
+    "checkbox": {"checkbox"},
+    "radio": {"radio"},
+    "tab": {"tab", "radio"},
+    "menu": {"menuitem", "menubutton"},
+    "row": ROWS,
 }
+# A client sends at most this many elements (`privacy.rs`; LiveSupport.swift) and
+# does not say whether there were more: nothing is counted in a list that full.
+CUT_AT = (150, 300)
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -98,9 +133,6 @@ STOP = {
     "press",
     "tap",
 }
-INTERACTIVE = (
-    TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
-)
 # Around a name: "click the Save button on the page, please".
 LEAD = {"click", "press", "tap", "open", "please", "the", "a", "an", "this", "that", "on", "to"}
 NAMED = {"named", "called", "labeled", "labelled"}
@@ -205,9 +237,14 @@ def candidate_text(c: dict) -> str:
     return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
 
 
+def kind(c: dict) -> str:
+    """What its role is, whatever the system ("": no target of its own)."""
+    return KINDS.get(c.get("role", ""), "")
+
+
 def describe(c: dict) -> str:
     name = next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
-    return f"{c.get('role', '')} '{name}'".strip()
+    return f"{c.get('role', '')} '{name}'".strip() + (" (disabled)" if c.get("enabled") is False else "")
 
 
 def _usable(c: dict) -> bool:
@@ -248,9 +285,16 @@ def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str]]]:
     return sorted(out, key=lambda v: v[0])
 
 
+def _bare(name: list[str]) -> list[str]:
+    """Without the mark of a required field ("Last name *")."""
+    while len(name) > 1 and name[-1] == "*":
+        name = name[:-1]
+    return name
+
+
 def _names(c: dict) -> list[list[str]]:
-    keys = ("title", "label", "placeholder") + (("value",) if c.get("role") == "AXStaticText" else ())
-    return [words(str(c[k])) for k in keys if c.get(k)]
+    keys = ("title", "label", "placeholder") + (("value",) if kind(c) == "text" else ())
+    return [_bare(words(str(c[k]))) for k in keys if c.get(k)]
 
 
 def _on_top(some: list[int], cands: list[dict]) -> list[int]:
@@ -258,27 +302,50 @@ def _on_top(some: list[int], cands: list[dict]) -> list[int]:
     on top, and the same name behind it may be covered. Then controls, before
     plain text and what cannot be clicked."""
     some = [i for i in some if cands[i].get("layer")] or some
-    return [
-        i for i in some if cands[i].get("role", "") in INTERACTIVE and cands[i].get("role") != "AXStaticText"
-    ] or some
+    return [i for i in some if kind(cands[i]) not in ("", "text")] or some
+
+
+def _box(c: dict) -> tuple[float, float, float, float]:
+    return c.get("x", 0), c.get("y", 0), c.get("w", 1), c.get("h", 1)
+
+
+def covers(c: dict, x: float, y: float) -> bool:
+    """The point is on this element."""
+    cx, cy, w, h = _box(c)
+    return cx <= x < cx + w and cy <= y < cy + h
+
+
+def _holds(a: dict, b: dict) -> bool:
+    x, y, w, h = _box(b)
+    return covers(a, x + w / 2, y + h / 2)
+
+
+def _inner(c: dict) -> tuple[bool, float]:
+    """The control before what it sits in, and the smaller before the larger."""
+    _, _, w, h = _box(c)
+    return kind(c) not in CONTROLS, w * h
+
+
+def smallest_at(cands: list[dict], x: float, y: float) -> dict | None:
+    """The element a click at this point is for."""
+    return min((c for c in cands if _usable(c) and kind(c) and covers(c, x, y)), key=_inner, default=None)
 
 
 def _one_control(some: list[int], cands: list[dict]) -> int | None:
     """The one control all of these are (a link in a cell of the same name)."""
-
-    def box(i: int) -> tuple[float, float, float, float]:
-        c = cands[i]
-        return c.get("x", 0), c.get("y", 0), c.get("w", 1), c.get("h", 1)
-
-    def holds(a: int, b: int) -> bool:
-        (ax, ay, aw, ah), (bx, by, bw, bh) = box(a), box(b)
-        return ax <= bx + bw / 2 < ax + aw and ay <= by + bh / 2 < ay + ah
-
     if not some:
         return None
-    control = TEXT_ROLES | BUTTON_ROLES
-    best = min(some, key=lambda i: (cands[i].get("role", "") not in control, box(i)[2] * box(i)[3]))
-    return best if all(i == best or holds(i, best) for i in some) else None
+    best = min(some, key=lambda i: _inner(cands[i]))
+    return best if all(i == best or _holds(cands[i], cands[best]) for i in some) else None
+
+
+def _apart(some: list[int], cands: list[dict]) -> list[int]:
+    """Each control once, without the cells and rows of the same name round it."""
+    return [
+        i
+        for i in some
+        if not any(j != i and _holds(cands[i], cands[j]) and _inner(cands[j]) < _inner(cands[i]) for j in some)
+    ]
 
 
 def _hit(w: str, names: set[str]) -> bool:
@@ -294,14 +361,20 @@ def _hit(w: str, names: set[str]) -> bool:
     return False
 
 
+def _in(w: str, names: set[str]) -> bool:
+    """A whole word of it (of scripts without spaces, a part)."""
+    return w in names or not w.isascii() and any(w in x for x in names)
+
+
 MAX_OPTIONS = 8
 
 
 def look(target: str, candidates: list[dict]) -> Match:
     """Which candidate a description means. Only one that goes by exactly that
-    name is found, or one counted out of a list ("second result"). The rest
-    (several of that name, names that only share words with it) are options."""
-    toks = words(target)
+    name is found, or one counted out of equals ("second result").
+    The rest (several of that name, names that only share words with it) are
+    options."""
+    toks = _bare(words(target))
     cands = candidates
     usable = [i for i, c in enumerate(cands) if _usable(c)]
     names = {i: _names(cands[i]) for i in usable}
@@ -312,7 +385,7 @@ def look(target: str, candidates: list[dict]) -> Match:
                 i
                 for i in usable
                 if any(
-                    n == cut and name in names[i] and (not roles or cands[i].get("role", "") in roles)
+                    n == cut and name in names[i] and (not roles or kind(cands[i]) in roles)
                     for n, name, roles in variants
                 )
             ]
@@ -328,7 +401,9 @@ def look(target: str, candidates: list[dict]) -> Match:
         one = _one_control(hits, cands)
         return Match(one, 1.0) if one is not None else Match(options=options(hits), tie=True)
 
-    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+    # ("Last name" is a name, whatever else is there.)
+    counts = [n for n, t in enumerate(toks) if t in ORDINALS and toks[n + 1 : n + 2] != ["name"]]
+    ordinal = ORDINALS[toks[counts[0]]] if counts else None
     roles: set[str] = set().union(*(ROLE_WORDS[t] for t in toks if t in ROLE_WORDS))
     after = toks[1:] + [""]
     content = [
@@ -337,37 +412,40 @@ def look(target: str, candidates: list[dict]) -> Match:
         if t not in STOP
         and t not in ORDINALS
         and t not in ROLE_WORDS
-        and not (t == "text" and ROLE_WORDS.get(nxt) == TEXT_ROLES)
+        and not (t == "text" and ROLE_WORDS.get(nxt) == FIELDS)
     ]
 
     def coverage(i: int) -> float:
         if not content:
-            return 1.0 if cands[i].get("role", "") in roles else 0.0
+            return 1.0 if kind(cands[i]) in roles else 0.0
         have = set(words(candidate_text(cands[i])))
         return sum(_hit(w, have) for w in content) / len(content)
 
     cover = {i: coverage(i) for i in usable}
     if ordinal is not None:
-        # The rows that all go by these words, of the most common role (rows
-        # of results rather than the heading that also says "results"),
-        # counted in reading order.
-        pool = [i for i in usable if cover[i] >= 1.0]
-        pool = [i for i in pool if cands[i].get("role", "") in roles] or pool
-        rest = [t for t in toks if t not in ORDINALS]
-        same = [i for i in exact(_variants(rest)) if i in pool and cands[i].get("role") != "AXStaticText"]
-        if len(same) > 1:
-            pool = same
-        counts: dict[str, int] = {}
-        for i in pool:
-            counts[cands[i].get("role", "")] = counts.get(cands[i].get("role", ""), 0) + 1
-        most = [r for r, n in counts.items() if n == max(counts.values())]
-        rows = sorted((i for i in pool if cands[i].get("role", "") in most), key=lambda i: _place(cands[i]))
+        n = counts[0]
+        rest = _apart(_on_top(exact(_variants(toks[:n] + toks[n + 1 :])), cands), cands)
+        if len(rest) < 2:
+            # No two of one name: controls of one role ("second button"), or the
+            # rows of a list and what is named like them but for a number.
+            words_of = {i: set(words(candidate_text(cands[i]))) for i in usable}
+            if content:
+                rest = [
+                    i
+                    for i in usable
+                    if all(_in(w, words_of[i]) for w in content) and kind(cands[i]) not in ("", "text")
+                ]
+                alike = {tuple(w for w in (names[i] or [[]])[0] if not (w.isascii() and w.isdigit())) for i in rest}
+                if len(alike) > 1 and not all(kind(cands[i]) in ROWS for i in rest):
+                    rest = []
+            else:
+                rest = [i for i in usable if kind(cands[i]) in roles]
+            rest = _apart(_on_top(rest, cands), cands)
+        rows = sorted(rest, key=lambda i: _place(cands[i]))
         at = len(rows) - 1 if ordinal == -1 else ordinal - 1
-        # A list has more than one row, and not just one of that very name.
-        if len(most) == 1 and len(same) != 1 and at < len(rows) > 1:
+        one_kind = len({kind(cands[i]) for i in rows}) == 1
+        if one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
             return Match(rows[at], 0.9)
-        if pool:
-            return Match(options=options(pool))
     elif not content and roles:
         pool = _on_top([i for i in usable if cover[i] > 0], cands)
         plain = all(t in ROLE_WORDS or t in ARTICLES for t in toks)
@@ -376,9 +454,9 @@ def look(target: str, candidates: list[dict]) -> Match:
         return Match(options=options(pool))
 
     def weight(i: int) -> float:
-        role = cands[i].get("role", "")
-        s = cover[i] * (0.5 if roles and role not in roles else 1.0)
-        return s * (0.8 if role == "AXStaticText" else 1.0 if role in INTERACTIVE else 0.6)
+        what = kind(cands[i])
+        s = cover[i] * (0.5 if roles and what not in roles else 1.0)
+        return s * (0.8 if what == "text" else 1.0 if what else 0.6)
 
     some = [i for i in usable if cover[i] >= 0.5]
     return Match(options=options(sorted(some, key=weight, reverse=True)))
@@ -520,8 +598,8 @@ class Resolver:
         a = answers[0] if answers else None
         if a is None or not a.choice or a.choice not in options:
             return None, False
-        p = (a.probabilities or {}).get(a.choice, a.confidence if a.confidence is not None else 1.0)
-        if p is not None and p <= 0.5:  # no better than a guess
+        p = (a.probabilities or {}).get(a.choice, a.confidence)
+        if p is None or p <= 0.5:  # no better than a guess, or not told
             return None, False
         if a.choice == "none of these":
             return None, True
@@ -563,7 +641,7 @@ class Resolver:
             m = look(target, cands)
             if m.found is not None:
                 self.stats["ax"] += 1
-                return self._found(cands[m.found], "ax", t0, m.score)
+                return self._found(cands[m.found], "ax", t0, m.score, None, target if m.score < 1 else "")
             # Several of that name will not become one. Others that share a word
             # with it: one more look, then somebody has to choose.
             if m.tie or m.options and looked > 1:
@@ -583,7 +661,7 @@ class Resolver:
             m = look(target, cands or [])
             if cands and m.found is not None:
                 self.stats["ax"] += 1
-                return self._found(cands[m.found], "ax", t0, m.score)
+                return self._found(cands[m.found], "ax", t0, m.score, None, target if m.score < 1 else "")
         options = [cands[i] for i in m.options] if cands else []
         none_of_them = False
         if cands and self.chooser is not None:
@@ -602,6 +680,13 @@ class Resolver:
         self.stats["miss"] += 1
         return Unsure([self._found(c, "ax", t0, 0.5, src, target) for c in options]) if options else None
 
+    async def at(self, x: int, y: int) -> Found | None:
+        """What the element tree has at this point."""
+        t0 = time.perf_counter()
+        cands = await self.ax_query() if self.ax_query is not None else None
+        el = smallest_at(cands or [], x, y)
+        return self._found(el, "ax", t0, 1.0) if el else None
+
     async def _ground(self, target: str, cands: list[dict], t0: float, frame: Frame) -> Found | None:
         if self.grounder is None:
             return None
@@ -613,16 +698,7 @@ class Resolver:
         if not pt:
             return None
         x, y = pt
-        # What the tree has at that point, for the safety gate to read.
-        there = [
-            c
-            for c in cands
-            if _usable(c)
-            and c.get("role") in INTERACTIVE
-            and c.get("x", 0) <= x < c.get("x", 0) + c.get("w", 0)
-            and c.get("y", 0) <= y < c.get("y", 0) + c.get("h", 0)
-        ]
-        el = min(there, key=lambda c: c["w"] * c["h"], default=None)
+        el = smallest_at(cands, x, y)  # for the safety gate to read
         ms = (time.perf_counter() - t0) * 1000
         label = describe(el) if el else target
         return Found(x, y, label, f"grounder:{self.grounder.name}", ms, 0.7, frame=frame, element=el, asked=target)

@@ -26,19 +26,39 @@ use crate::session::Session;
 
 pub type Candidate = Map<String, Value>;
 
-const TEXT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
-const BUTTON_ROLES: &[&str] = &[
-    "AXButton",
-    "AXMenuButton",
-    "AXPopUpButton",
-    "AXLink",
-    "AXCheckBox",
-    "AXRadioButton",
-    "AXTab",
-    "AXMenuItem",
-];
-const OTHER_INTERACTIVE: &[&str] =
-    &["AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"];
+/// What the roles of the three clients are to the matcher (AX names from
+/// macOS, the others from `uia.rs` and `atspi.rs`). Any other role is no
+/// target of its own (a group, a window, a document): "".
+fn kind_of(role: &str) -> &'static str {
+    match role {
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "field" => "field",
+        "AXComboBox" | "combobox" => "combobox",
+        "AXButton" | "button" => "button",
+        "AXMenuButton" | "AXPopUpButton" => "menubutton",
+        "AXLink" | "link" => "link",
+        "AXCheckBox" | "checkbox" => "checkbox",
+        "AXRadioButton" | "radio" => "radio",
+        "AXTab" | "tab" => "tab",
+        "AXMenuItem" | "AXMenuBarItem" | "menuitem" => "menuitem",
+        "AXSlider" | "slider" => "slider",
+        "AXRow" | "row" => "row",
+        "AXCell" | "cell" => "cell",
+        "AXDisclosureTriangle" => "disclosure",
+        "AXImage" | "image" => "image",
+        "AXStaticText" | "text" => "text",
+        _ => "",
+    }
+}
+
+const FIELDS: &[&str] = &["field", "combobox"];
+/// Before the rows, cells and pictures they sit in or hold.
+const CONTROLS: &[&str] =
+    &["field", "combobox", "button", "menubutton", "link", "checkbox", "radio", "tab", "menuitem", "slider"];
+const ROWS: &[&str] = &["row", "cell"];
+/// A client sends at most this many elements (`privacy.rs`; LiveSupport.swift)
+/// and does not say whether there were more: nothing is counted in a list that
+/// full.
+const CUT_AT: [usize; 2] = [150, 300];
 const STOP: &[&str] = &[
     "the", "a", "an", "on", "in", "of", "to", "at", "for", "please", "that", "this", "it", "one", "item", "element",
     "named", "called", "labeled", "with", "list", "page", "screen", "window", "click", "open", "press", "tap",
@@ -80,20 +100,18 @@ fn ordinal(w: &str) -> Option<i64> {
     })
 }
 
-fn role_words(w: &str) -> Option<Vec<&'static str>> {
+fn role_words(w: &str) -> Option<&'static [&'static str]> {
     Some(match w {
-        "field" | "box" | "input" | "textbox" | "searchbox" | "bar" => TEXT_ROLES.to_vec(),
-        "button" => BUTTON_ROLES.to_vec(),
-        "link" => vec!["AXLink"],
-        "checkbox" => vec!["AXCheckBox"],
-        "tab" => vec!["AXTab", "AXRadioButton"],
-        "menu" => vec!["AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"],
+        "field" | "box" | "input" | "textbox" | "searchbox" | "bar" => FIELDS,
+        "button" => &["button", "menubutton"],
+        "link" => &["link"],
+        "checkbox" => &["checkbox"],
+        "radio" => &["radio"],
+        "tab" => &["tab", "radio"],
+        "menu" => &["menuitem", "menubutton"],
+        "row" => ROWS,
         _ => return None,
     })
-}
-
-fn interactive(role: &str) -> bool {
-    TEXT_ROLES.contains(&role) || BUTTON_ROLES.contains(&role) || OTHER_INTERACTIVE.contains(&role)
 }
 
 fn in_word(c: char) -> bool {
@@ -160,6 +178,15 @@ fn role(c: &Candidate) -> String {
     c.get("role").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+/// What its role is, whatever the system ("": no target of its own).
+fn kind(c: &Candidate) -> &'static str {
+    kind_of(c.get("role").and_then(Value::as_str).unwrap_or_default())
+}
+
+pub fn disabled(c: &Candidate) -> bool {
+    c.get("enabled") == Some(&Value::Bool(false))
+}
+
 pub fn candidate_text(c: &Candidate) -> String {
     ["title", "label", "placeholder", "id", "value"].iter().map(|k| text_of(c.get(*k))).collect::<Vec<_>>().join(" ")
 }
@@ -171,7 +198,7 @@ pub fn describe(c: &Candidate) -> String {
         .map(|k| text_of(c.get(*k)))
         .find(|s| !s.is_empty())
         .unwrap_or_default();
-    format!("{} '{name}'", role(c)).trim().to_string()
+    format!("{}{}", format!("{} '{name}'", role(c)).trim(), if disabled(c) { " (disabled)" } else { "" })
 }
 
 /// What `look` made of a description: indexes into the candidates.
@@ -246,9 +273,18 @@ fn variants(toks: &[String]) -> Vec<(usize, Vec<String>, Roles)> {
     out
 }
 
+/// Without the mark of a required field ("Last name *").
+fn bare(mut name: Vec<String>) -> Vec<String> {
+    while name.len() > 1 && name.last().is_some_and(|w| w == "*") {
+        name.pop();
+    }
+    name
+}
+
 fn names(c: &Candidate) -> Vec<Vec<String>> {
-    let value = if role(c) == "AXStaticText" { Some("value") } else { None };
-    ["title", "label", "placeholder"].into_iter().chain(value).map(|k| text_of(c.get(k))).filter(|s| !s.is_empty()).map(|s| words(&s)).collect()
+    let value = if kind(c) == "text" { Some("value") } else { None };
+    let given = ["title", "label", "placeholder"].into_iter().chain(value).map(|k| text_of(c.get(k)));
+    given.filter(|s| !s.is_empty()).map(|s| bare(words(&s))).collect()
 }
 
 /// What sits in an open menu, popover, sheet or dialog comes first: it is on
@@ -260,28 +296,49 @@ fn on_top(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
         if hits.is_empty() { some } else { hits }
     };
     let some = first(some, &|c| c.get("layer").is_some_and(truthy));
-    first(some, &|c| interactive(&role(c)) && role(c) != "AXStaticText")
+    first(some, &|c| !["", "text"].contains(&kind(c)))
+}
+
+/// The point is on this element.
+pub fn covers(c: &Candidate, x: f64, y: f64) -> bool {
+    let (cx, cy, w, h) = rect(c);
+    cx <= x && x < cx + w && cy <= y && y < cy + h
+}
+
+fn holds(a: &Candidate, b: &Candidate) -> bool {
+    let (x, y, w, h) = rect(b);
+    covers(a, x + w / 2.0, y + h / 2.0)
+}
+
+/// The control before what it sits in, and the smaller before the larger.
+fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    let key = |c: &Candidate| {
+        let (_, _, w, h) = rect(c);
+        (!CONTROLS.contains(&kind(c)), w * h)
+    };
+    key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// The element a click at this point is for.
+fn smallest_at(cands: &[Candidate], x: i64, y: i64) -> Option<&Candidate> {
+    cands.iter().filter(|c| usable(c) && !kind(c).is_empty() && covers(c, x as f64, y as f64)).min_by(|a, b| inner(a, b))
 }
 
 /// The one control all of these are (a link in a cell of the same name).
 fn one_control(some: &[usize], cands: &[Candidate]) -> Option<usize> {
-    let holds = |a: usize, b: usize| {
-        let ((ax, ay, aw, ah), (bx, by, bw, bh)) = (rect(&cands[a]), rect(&cands[b]));
-        let (x, y) = (bx + bw / 2.0, by + bh / 2.0);
-        ax <= x && x < ax + aw && ay <= y && y < ay + ah
-    };
-    let key = |i: usize| {
-        let r = role(&cands[i]);
-        let (_, _, w, h) = rect(&cands[i]);
-        (!TEXT_ROLES.contains(&r.as_str()) && !BUTTON_ROLES.contains(&r.as_str()), w * h)
-    };
-    let mut best = *some.first()?;
-    for &i in some {
-        if key(i).partial_cmp(&key(best)) == Some(std::cmp::Ordering::Less) {
-            best = i;
-        }
-    }
-    some.iter().all(|&i| i == best || holds(i, best)).then_some(best)
+    let best = *some.iter().min_by(|&&a, &&b| inner(&cands[a], &cands[b]))?;
+    some.iter().all(|&i| i == best || holds(&cands[i], &cands[best])).then_some(best)
+}
+
+/// Each control once, without the cells and rows of the same name round it.
+fn apart(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
+    let round = |i: usize, j: usize| j != i && holds(&cands[i], &cands[j]) && inner(&cands[j], &cands[i]).is_lt();
+    some.iter().copied().filter(|&i| !some.iter().any(|&j| round(i, j))).collect()
+}
+
+/// A whole word of it (of scripts without spaces, a part).
+fn whole(w: &str, names: &BTreeSet<String>) -> bool {
+    names.contains(w) || (!w.is_ascii() && names.iter().any(|x| x.contains(w)))
 }
 
 fn hits(w: &str, names: &BTreeSet<String>) -> bool {
@@ -294,13 +351,13 @@ fn hits(w: &str, names: &BTreeSet<String>) -> bool {
 }
 
 /// Which candidate a description means. Only one that goes by exactly that
-/// name is found, or one counted out of a list ("second result"). The rest
+/// name is found, or one counted out of equals ("second result"). The rest
 /// (several of that name, names that only share words with it) are options.
 pub fn look(target: &str, cands: &[Candidate]) -> Match {
-    let toks = words(target);
+    let toks = bare(words(target));
     let usable: Vec<usize> = (0..cands.len()).filter(|&i| usable(&cands[i])).collect();
     let named: BTreeMap<usize, Vec<Vec<String>>> = usable.iter().map(|&i| (i, names(&cands[i]))).collect();
-    let has_role = |i: usize, roles: &Roles| roles.contains(role(&cands[i]).as_str());
+    let has_role = |i: usize, roles: &Roles| roles.contains(kind(&cands[i]));
     let exact = |toks: &[String]| -> Vec<usize> {
         let all = variants(toks);
         for same in all.chunk_by(|a, b| a.0 == b.0) {
@@ -326,9 +383,11 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
         };
     }
 
-    let ord = toks.iter().find_map(|t| ordinal(t));
-    let roles: Roles = toks.iter().filter_map(|t| role_words(t)).flatten().collect();
-    let field = |t: Option<&String>| t.and_then(|t| role_words(t)).is_some_and(|r| r == TEXT_ROLES);
+    // ("Last name" is a name, whatever else is there.)
+    let counts = |i: usize| ordinal(&toks[i]).filter(|_| toks.get(i + 1).is_none_or(|t| t != "name"));
+    let ord = (0..toks.len()).find_map(|i| Some((i, counts(i)?)));
+    let roles: Roles = toks.iter().filter_map(|t| role_words(t)).flatten().copied().collect();
+    let field = |t: Option<&String>| t.and_then(|t| role_words(t)).is_some_and(|r| r == FIELDS);
     let content: Vec<&String> = toks
         .iter()
         .enumerate()
@@ -349,36 +408,37 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
             (i, c)
         })
         .collect();
-    if let Some(ord) = ord {
-        // The rows that all go by these words, of the most common role (rows
-        // of results rather than the heading that also says "results"),
-        // counted in reading order.
-        let mut pool: Vec<usize> = usable.iter().copied().filter(|i| cover[i] >= 1.0).collect();
-        let of_role: Vec<usize> = pool.iter().copied().filter(|&i| has_role(i, &roles)).collect();
-        if !of_role.is_empty() {
-            pool = of_role;
+    if let Some((n, ord)) = ord {
+        let mut rest = toks.clone();
+        rest.remove(n);
+        let mut rest = apart(on_top(exact(&rest), cands), cands);
+        if rest.len() < 2 {
+            // No two of one name: controls of one role ("second button"), or the
+            // rows of a list and what is named like them but for a number.
+            rest = if content.is_empty() {
+                usable.iter().copied().filter(|&i| has_role(i, &roles)).collect()
+            } else {
+                let has_all = |i: usize| {
+                    let have: BTreeSet<String> = words(&candidate_text(&cands[i])).into_iter().collect();
+                    content.iter().all(|w| whole(w, &have))
+                };
+                usable.iter().copied().filter(|&i| !["", "text"].contains(&kind(&cands[i])) && has_all(i)).collect()
+            };
+            let no_number = |i: &usize| -> Vec<String> {
+                let name = named[i].first().cloned().unwrap_or_default();
+                name.into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit())).collect()
+            };
+            let alike: BTreeSet<Vec<String>> = rest.iter().map(no_number).collect();
+            if !content.is_empty() && alike.len() > 1 && !rest.iter().all(|&i| ROWS.contains(&kind(&cands[i]))) {
+                rest.clear();
+            }
+            rest = apart(on_top(rest, cands), cands);
         }
-        let rest: Vec<String> = toks.iter().filter(|t| ordinal(t).is_none()).cloned().collect();
-        let same: Vec<usize> =
-            exact(&rest).into_iter().filter(|i| pool.contains(i) && role(&cands[*i]) != "AXStaticText").collect();
-        if same.len() > 1 {
-            pool.clone_from(&same);
-        }
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for &i in &pool {
-            *counts.entry(role(&cands[i])).or_default() += 1;
-        }
-        let top = counts.values().copied().max().unwrap_or(0);
-        let most: Vec<&String> = counts.iter().filter(|(_, n)| **n == top).map(|(r, _)| r).collect();
-        let mut rows: Vec<usize> = pool.iter().copied().filter(|&i| most.contains(&&role(&cands[i]))).collect();
-        rows.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
-        let at = if ord == -1 { rows.len().wrapping_sub(1) } else { (ord - 1) as usize };
-        // A list has more than one row, and not just one of that very name.
-        if most.len() == 1 && same.len() != 1 && rows.len() > 1 && at < rows.len() {
-            return Match { found: Some(rows[at]), score: 0.9, ..Match::default() };
-        }
-        if !pool.is_empty() {
-            return Match { options: options(&pool), ..Match::default() };
+        rest.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
+        let at = if ord == -1 { rest.len().wrapping_sub(1) } else { (ord - 1) as usize };
+        let one_kind = rest.windows(2).all(|w| kind(&cands[w[0]]) == kind(&cands[w[1]]));
+        if one_kind && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
+            return Match { found: Some(rest[at]), score: 0.9, ..Match::default() };
         }
     } else if content.is_empty() && !roles.is_empty() {
         let pool = on_top(usable.iter().copied().filter(|i| cover[i] > 0.0).collect(), cands);
@@ -390,10 +450,10 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
     }
     let weight = |i: usize| {
         let s = if !roles.is_empty() && !has_role(i, &roles) { cover[&i] * 0.5 } else { cover[&i] };
-        match role(&cands[i]).as_str() {
-            "AXStaticText" => s * 0.8,
-            r if interactive(r) => s,
-            _ => s * 0.6,
+        match kind(&cands[i]) {
+            "text" => s * 0.8,
+            "" => s * 0.6,
+            _ => s,
         }
     };
     let mut some: Vec<usize> = usable.iter().copied().filter(|i| cover[i] >= 0.5).collect();
@@ -619,9 +679,9 @@ impl Resolver {
             .probabilities
             .as_ref()
             .and_then(|m| m.get(&choice).copied())
-            .unwrap_or(a.confidence.unwrap_or(1.0));
-        if p <= 0.5 {
-            return Err(false); // no better than a guess
+            .or(a.confidence);
+        if p.is_none_or(|p| p <= 0.5) {
+            return Err(false); // no better than a guess, or not told
         }
         if i == says.len() {
             return Err(true);
@@ -672,7 +732,7 @@ impl Resolver {
             m = look(target, &cands);
             if let Some(i) = m.found {
                 self.count("ax");
-                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, "")));
+                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, if m.score < 1.0 { target } else { "" })));
             }
             // Several of that name will not become one. Others that share a
             // word with it: one more look, then somebody has to choose.
@@ -697,7 +757,7 @@ impl Resolver {
             m = look(target, &cands);
             if let Some(i) = m.found {
                 self.count("ax");
-                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, "")));
+                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, if m.score < 1.0 { target } else { "" })));
             }
         }
         let options: Vec<&Candidate> = m.options.iter().map(|&i| &cands[i]).collect();
@@ -731,17 +791,17 @@ impl Resolver {
         Look::Unsure(options.into_iter().map(|c| Self::found(c, "ax", t0, 0.5, src.clone(), target)).collect())
     }
 
+    /// What the element tree has at this point.
+    pub fn at(&self, x: i64, y: i64, cancel: Option<&AtomicBool>) -> Option<Found> {
+        let t0 = Instant::now();
+        let cands = if self.ax { self.s.ax_query(cancel)? } else { return None };
+        smallest_at(&cands, x, y).map(|c| Self::found(c, "ax", t0, 1.0, None, ""))
+    }
+
     fn ground(&self, target: &str, cands: &[Candidate], t0: Instant, frame: &Frame) -> Option<Found> {
         let mut g = self.grounder.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         let (x, y) = g.locate(target, frame)?;
-        // What the tree has at that point, for the safety gate to read.
-        let covers = |c: &&Candidate| {
-            let (cx, cy, w, h) = rect(c);
-            let (px, py) = (x as f64, y as f64);
-            usable(c) && interactive(&role(c)) && cx <= px && px < cx + w && cy <= py && py < cy + h
-        };
-        let area = |c: &Candidate| num(c, "w", 0.0) * num(c, "h", 0.0);
-        let element = cands.iter().filter(covers).min_by(|a, b| area(a).total_cmp(&area(b))).cloned();
+        let element = smallest_at(cands, x, y).cloned(); // for the safety gate to read
         Some(Found {
             x,
             y,
@@ -847,6 +907,60 @@ mod tests {
             let got = r.find("the icon", Duration::ZERO, Some(&stop), &|| shown.then(|| frame.clone()));
             assert_eq!(calls.load(Ordering::SeqCst), asked);
             assert_eq!(matches!(got, Look::Found(_)), found);
+        }
+    }
+
+    /// The chooser says which, and how sure it is.
+    #[test]
+    fn a_choice_that_may_be_a_guess_is_none() {
+        struct Picks(&'static str, Option<f64>);
+        impl Decider for Picks {
+            fn name(&self) -> &str {
+                "test:picks"
+            }
+            fn decide(
+                &mut self,
+                _: &[Question],
+                _: &str,
+                _: &[Image],
+                _: Option<Duration>,
+            ) -> Result<Vec<crate::decider::Answer>, crate::decider::DecideError> {
+                Ok(vec![crate::decider::Answer {
+                    name: "target".into(),
+                    probability: None,
+                    choice: Some(self.0.into()),
+                    probabilities: None,
+                    score: None,
+                    latency_ms: 0.0,
+                    backend: String::new(),
+                    confidence: self.1,
+                }])
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(crate::Config::default(), Arc::new(crate::session::Hub::default()), tx);
+        let el = |title: &str, y: i64| {
+            serde_json::json!({"role": "button", "title": title, "x": 0, "y": y, "w": 50, "h": 20}).as_object().unwrap().clone()
+        };
+        let cands = [el("Edit", 0), el("Edit", 40), el("Edit all", 80)];
+        for (picks, sure, want) in [
+            ("3. button 'Edit all'", Some(0.9), Ok("Edit all")),
+            ("3. button 'Edit all'", Some(0.5), Err(false)),
+            ("3. button 'Edit all'", None, Err(false)),
+            ("2. button 'Edit'", Some(0.9), Err(false)), // the other one reads the same
+            ("none of these", Some(0.9), Err(true)),
+        ] {
+            let r = Resolver {
+                s: s.clone(),
+                ax: false,
+                elements: false,
+                grounder: None,
+                chooser: Some(Mutex::new(Box::new(Picks(picks, sure)))),
+                max_choices: 40,
+                stats: Mutex::default(),
+            };
+            let got = r.choose("edit", &cands.iter().collect::<Vec<_>>());
+            assert_eq!(got.map(|c| text_of(c.get("title"))), want.map(str::to_string), "{picks} {sure:?}");
         }
     }
 

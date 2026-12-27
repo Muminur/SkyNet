@@ -53,6 +53,7 @@ def usage_from(meta: dict[str, Any]) -> Usage:
     return u
 
 
+SAID_S = 10.0  # an error this long before a close is not the reason for it
 SOUND_CHUNKS = 250  # about ten seconds of the client's
 
 
@@ -163,7 +164,8 @@ class GeminiLiveBackend:
 
     def mark_stop(self, n: int) -> None:
         self._stops = n
-        self._texts.clear()  # no words from before it go out after it
+        self._texts.clear()  # nothing the user said before it goes out after it
+        self._sound = []
 
     async def send_text(self, text: str) -> None:
         self._texts.append(text)
@@ -237,6 +239,8 @@ class GeminiLiveBackend:
             await self._answer(cid, response)
         sound, self._sound, self._leaving = self._sound, [], False
         for chunk in sound:
+            if self._stops != stops:
+                break
             await self._deliver(lambda chunk=chunk: self.session.send_audio(chunk, sample_rate=self.audio_rate))
         for text in texts:
             if self._stops == stops:
@@ -248,6 +252,7 @@ class GeminiLiveBackend:
         s = self.session
         recv = getattr(s, "recv_one", None) or s.recv_message
         batch = 0
+        said, said_t = "", 0.0  # the provider's last error, and when
         while True:
             try:
                 if (state := getattr(s, "state", None)) and state.go_away_received and state.valid_handle(s._clock()):
@@ -256,6 +261,9 @@ class GeminiLiveBackend:
                 msg = await recv()
             except ProviderError as exc:
                 why = str(exc)
+                if time.monotonic() - said_t < SAID_S:
+                    why = f"{said} ({why})"
+                    said_t = 0.0
                 if isinstance(exc, SocketClosed) and not s._closed and not refuses(exc.code, why):
                     async for ev in self._retry.again(self._reopen):
                         self._leaving, self._sound = False, []
@@ -271,6 +279,10 @@ class GeminiLiveBackend:
                 self._sent = [a for a in self._sent if a[0] > at]
             if "error" in msg:
                 err = msg["error"]
+                said, said_t = (
+                    f"{err.get('status') or err.get('code') or ''} {err.get('message') or ''}",
+                    time.monotonic(),
+                )
                 yield LiveEvent("error", text=str(err.get("status") or err.get("code") or "error"))
                 continue
             call = msg.get("toolCall")

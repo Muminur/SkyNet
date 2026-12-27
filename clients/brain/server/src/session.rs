@@ -2079,7 +2079,7 @@ impl Session {
             drop(lock);
             if live {
                 let mut st = self.lock();
-                st.live_recent.extend(b.confirmed.iter().cloned());
+                st.live_recent.extend(b.confirmed.iter().map(|l| crate::live::without_text(l)));
                 let old = st.live_recent.len().saturating_sub(4);
                 st.live_recent.drain(..old);
             }

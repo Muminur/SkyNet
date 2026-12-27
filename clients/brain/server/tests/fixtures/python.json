@@ -22868,427 +22868,1258 @@
    "language": "pt"
   }
  },
- "live_match": {
-  "candidates": [
-   {
-    "role": "AXSearchField",
-    "title": "Search",
-    "x": 10,
-    "y": 10,
-    "w": 200,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Search",
-    "x": 220,
-    "y": 10,
-    "w": 60,
-    "h": 30
-   },
-   {
-    "role": "AXStaticText",
-    "value": "Results",
-    "x": 10,
-    "y": 50,
-    "w": 100,
-    "h": 20
-   },
-   {
-    "role": "AXCell",
-    "title": "Jev one",
-    "x": 10,
-    "y": 80,
-    "w": 300,
-    "h": 30
-   },
-   {
-    "role": "AXCell",
-    "title": "Jev two",
-    "x": 10,
-    "y": 120,
-    "w": 300,
-    "h": 30
-   },
-   {
-    "role": "AXCell",
-    "title": "Jev three",
-    "x": 10,
-    "y": 160,
-    "w": 300,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "OK",
-    "layer": "dialog",
-    "x": 400,
-    "y": 300,
-    "w": 60,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "OK",
-    "x": 400,
-    "y": 500,
-    "w": 60,
-    "h": 30
-   },
-   {
-    "role": "AXLink",
-    "label": "Settings",
-    "x": 600,
-    "y": 10,
-    "w": 0,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Create account",
-    "x": 10,
-    "y": 200,
-    "w": 90,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Don’t Save",
-    "x": 10,
-    "y": 240,
-    "w": 90,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Save",
-    "x": 110,
-    "y": 240,
-    "w": 90,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "保存",
-    "x": 210,
-    "y": 240,
-    "w": 90,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Удалить",
-    "x": 310,
-    "y": 240,
-    "w": 90,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Edit",
-    "x": 10,
-    "y": 280,
-    "w": 60,
-    "h": 30
-   },
-   {
-    "role": "AXButton",
-    "title": "Edit",
-    "x": 10,
-    "y": 320,
-    "w": 60,
-    "h": 30
-   },
-   {
-    "role": "AXCell",
-    "title": "Report",
-    "x": 10,
-    "y": 360,
-    "w": 300,
-    "h": 40
-   },
-   {
-    "role": "AXLink",
-    "title": "Report",
-    "x": 20,
-    "y": 370,
-    "w": 60,
-    "h": 20
-   },
-   {
-    "role": "AXButton",
-    "label": "+",
-    "x": 500,
-    "y": 10,
-    "w": 30,
-    "h": 30
-   },
-   {
-    "role": "AXCheckBox",
-    "title": "Remember me",
-    "x": 10,
-    "y": 410,
-    "w": 100,
-    "h": 20
-   }
-  ],
-  "cases": [
-   {
-    "target": "search field",
-    "found": 0,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "the Search button",
-    "found": 1,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "second result",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     2
-    ],
-    "tie": false
-   },
-   {
-    "target": "last result",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     2
-    ],
-    "tie": false
-   },
-   {
-    "target": "first jev",
-    "found": 3,
-    "score": 0.9,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "ok",
-    "found": 6,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "settings link",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "results",
-    "found": 2,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "nothing like this",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "third item in the list",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "Search",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     0,
-     1
-    ],
-    "tie": true
-   },
-   {
-    "target": "jevs",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     3,
-     4,
-     5
-    ],
-    "tie": false
-   },
-   {
-    "target": "delete account button",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     9
-    ],
-    "tie": false
-   },
-   {
-    "target": "保存 button",
-    "found": 12,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "保存",
-    "found": 12,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "削除 button",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "Save",
-    "found": 11,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "the Save button",
-    "found": 11,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "don't save",
-    "found": 10,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "save changes",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     10,
-     11
-    ],
-    "tie": false
-   },
-   {
-    "target": "УДАЛИТЬ",
-    "found": 13,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "edit",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     14,
-     15
-    ],
-    "tie": true
-   },
-   {
-    "target": "second edit button",
-    "found": 15,
-    "score": 0.9,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "last edit",
-    "found": 15,
-    "score": 0.9,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "Report",
-    "found": 17,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "+",
-    "found": 18,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "click the + button on the page, please",
-    "found": 18,
-    "score": 1.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "the button",
-    "found": 6,
-    "score": 0.9,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "the checkbox",
-    "found": 19,
-    "score": 0.9,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "remember",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     19
-    ],
-    "tie": false
-   },
-   {
-    "target": "create an account",
-    "found": null,
-    "score": 0.0,
-    "options": [
-     9
-    ],
-    "tie": false
-   },
-   {
-    "target": "",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   },
-   {
-    "target": "保",
-    "found": null,
-    "score": 0.0,
-    "options": [],
-    "tie": false
-   }
-  ]
- },
+ "live_match": [
+  {
+   "candidates": [
+    {
+     "role": "AXSearchField",
+     "title": "Search",
+     "x": 10,
+     "y": 10,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Search",
+     "x": 220,
+     "y": 10,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "AXStaticText",
+     "value": "Results",
+     "x": 10,
+     "y": 50,
+     "w": 100,
+     "h": 20
+    },
+    {
+     "role": "AXCell",
+     "title": "Jev one",
+     "x": 10,
+     "y": 80,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Jev two",
+     "x": 10,
+     "y": 120,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Jev three",
+     "x": 10,
+     "y": 160,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "OK",
+     "layer": "dialog",
+     "x": 400,
+     "y": 300,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "OK",
+     "x": 400,
+     "y": 500,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "AXLink",
+     "label": "Settings",
+     "x": 600,
+     "y": 10,
+     "w": 0,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Create account",
+     "x": 10,
+     "y": 200,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Don’t Save",
+     "x": 10,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Save",
+     "x": 110,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "保存",
+     "x": 210,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Удалить",
+     "x": 310,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Edit",
+     "x": 10,
+     "y": 280,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Edit",
+     "x": 10,
+     "y": 320,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Report",
+     "x": 10,
+     "y": 360,
+     "w": 300,
+     "h": 40
+    },
+    {
+     "role": "AXLink",
+     "title": "Report",
+     "x": 20,
+     "y": 370,
+     "w": 60,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "label": "+",
+     "x": 500,
+     "y": 10,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "AXCheckBox",
+     "title": "Remember me",
+     "x": 10,
+     "y": 410,
+     "w": 100,
+     "h": 20
+    },
+    {
+     "role": "AXTextField",
+     "label": "First name *",
+     "x": 700,
+     "y": 0,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "AXTextField",
+     "label": "Last name *",
+     "x": 700,
+     "y": 40,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "AXTextField",
+     "label": "Company name *",
+     "x": 700,
+     "y": 80,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "AXLink",
+     "title": "Article 1",
+     "x": 1000,
+     "y": 30,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "Article 2",
+     "x": 1000,
+     "y": 60,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXLink",
+     "title": "Article 3",
+     "x": 1000,
+     "y": 90,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Submit",
+     "enabled": false,
+     "x": 700,
+     "y": 200,
+     "w": 80,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "search field",
+     "found": 0,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the Search button",
+     "found": 1,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "first jev",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "ok",
+     "found": 6,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "settings link",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "results",
+     "found": 2,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "nothing like this",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third item in the list",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Search",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1
+     ],
+     "tie": true
+    },
+    {
+     "target": "jevs",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "delete account button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      9
+     ],
+     "tie": false
+    },
+    {
+     "target": "保存 button",
+     "found": 12,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "保存",
+     "found": 12,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "削除 button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Save",
+     "found": 11,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the Save button",
+     "found": 11,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "don't save",
+     "found": 10,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "save changes",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "УДАЛИТЬ",
+     "found": 13,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "edit",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": true
+    },
+    {
+     "target": "second edit button",
+     "found": 15,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last edit",
+     "found": 15,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Report",
+     "found": 17,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "+",
+     "found": 18,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "click the + button on the page, please",
+     "found": 18,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the button",
+     "found": 6,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the checkbox",
+     "found": 19,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "remember",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      19
+     ],
+     "tie": false
+    },
+    {
+     "target": "create an account",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      9
+     ],
+     "tie": false
+    },
+    {
+     "target": "",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "保",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last name field",
+     "found": 21,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "First name:",
+     "found": 20,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last name",
+     "found": 21,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "company name field",
+     "found": 22,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "first save",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "second save button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      1,
+      9,
+      10,
+      11,
+      12,
+      13,
+      6,
+      7
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      1,
+      9,
+      10,
+      11,
+      12,
+      13,
+      6,
+      7
+     ],
+     "tie": false
+    },
+    {
+     "target": "second link",
+     "found": 24,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last article",
+     "found": 25,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third row",
+     "found": 5,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second report",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      16,
+      17
+     ],
+     "tie": false
+    },
+    {
+     "target": "submit",
+     "found": 26,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "AXSearchField 'Search'",
+    "AXButton 'Search'",
+    "AXStaticText ''",
+    "AXCell 'Jev one'",
+    "AXCell 'Jev two'",
+    "AXCell 'Jev three'",
+    "AXButton 'OK'",
+    "AXButton 'OK'",
+    "AXLink 'Settings'",
+    "AXButton 'Create account'",
+    "AXButton 'Don’t Save'",
+    "AXButton 'Save'",
+    "AXButton '保存'",
+    "AXButton 'Удалить'",
+    "AXButton 'Edit'",
+    "AXButton 'Edit'",
+    "AXCell 'Report'",
+    "AXLink 'Report'",
+    "AXButton '+'",
+    "AXCheckBox 'Remember me'",
+    "AXTextField 'First name *'",
+    "AXTextField 'Last name *'",
+    "AXTextField 'Company name *'",
+    "AXLink 'Article 1'",
+    "AXLink 'Article 2'",
+    "AXLink 'Article 3'",
+    "AXButton 'Submit' (disabled)"
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "field",
+     "title": "Search",
+     "x": 10,
+     "y": 10,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Search",
+     "x": 220,
+     "y": 10,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "text",
+     "value": "Results",
+     "x": 10,
+     "y": 50,
+     "w": 100,
+     "h": 20
+    },
+    {
+     "role": "cell",
+     "title": "Jev one",
+     "x": 10,
+     "y": 80,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Jev two",
+     "x": 10,
+     "y": 120,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Jev three",
+     "x": 10,
+     "y": 160,
+     "w": 300,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "OK",
+     "layer": "dialog",
+     "x": 400,
+     "y": 300,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "OK",
+     "x": 400,
+     "y": 500,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "link",
+     "label": "Settings",
+     "x": 600,
+     "y": 10,
+     "w": 0,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Create account",
+     "x": 10,
+     "y": 200,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Don’t Save",
+     "x": 10,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Save",
+     "x": 110,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "保存",
+     "x": 210,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Удалить",
+     "x": 310,
+     "y": 240,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Edit",
+     "x": 10,
+     "y": 280,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Edit",
+     "x": 10,
+     "y": 320,
+     "w": 60,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Report",
+     "x": 10,
+     "y": 360,
+     "w": 300,
+     "h": 40
+    },
+    {
+     "role": "link",
+     "title": "Report",
+     "x": 20,
+     "y": 370,
+     "w": 60,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "label": "+",
+     "x": 500,
+     "y": 10,
+     "w": 30,
+     "h": 30
+    },
+    {
+     "role": "checkbox",
+     "title": "Remember me",
+     "x": 10,
+     "y": 410,
+     "w": 100,
+     "h": 20
+    },
+    {
+     "role": "field",
+     "label": "First name *",
+     "x": 700,
+     "y": 0,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "field",
+     "label": "Last name *",
+     "x": 700,
+     "y": 40,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "field",
+     "label": "Company name *",
+     "x": 700,
+     "y": 80,
+     "w": 200,
+     "h": 30
+    },
+    {
+     "role": "link",
+     "title": "Article 1",
+     "x": 1000,
+     "y": 30,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "Article 2",
+     "x": 1000,
+     "y": 60,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "link",
+     "title": "Article 3",
+     "x": 1000,
+     "y": 90,
+     "w": 80,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Submit",
+     "enabled": false,
+     "x": 700,
+     "y": 200,
+     "w": 80,
+     "h": 30
+    }
+   ],
+   "cases": [
+    {
+     "target": "search field",
+     "found": 0,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the Search button",
+     "found": 1,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "last result",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      2
+     ],
+     "tie": false
+    },
+    {
+     "target": "first jev",
+     "found": 3,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "ok",
+     "found": 6,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "settings link",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "results",
+     "found": 2,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "nothing like this",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third item in the list",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Search",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      0,
+      1
+     ],
+     "tie": true
+    },
+    {
+     "target": "jevs",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5
+     ],
+     "tie": false
+    },
+    {
+     "target": "delete account button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      9
+     ],
+     "tie": false
+    },
+    {
+     "target": "保存 button",
+     "found": 12,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "保存",
+     "found": 12,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "削除 button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Save",
+     "found": 11,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the Save button",
+     "found": 11,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "don't save",
+     "found": 10,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "save changes",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "УДАЛИТЬ",
+     "found": 13,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "edit",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": true
+    },
+    {
+     "target": "second edit button",
+     "found": 15,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last edit",
+     "found": 15,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "Report",
+     "found": 17,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "+",
+     "found": 18,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "click the + button on the page, please",
+     "found": 18,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the button",
+     "found": 6,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the checkbox",
+     "found": 19,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "remember",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      19
+     ],
+     "tie": false
+    },
+    {
+     "target": "create an account",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      9
+     ],
+     "tie": false
+    },
+    {
+     "target": "",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "保",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last name field",
+     "found": 21,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "First name:",
+     "found": 20,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last name",
+     "found": 21,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "company name field",
+     "found": 22,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "first save",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "second save button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "second button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      1,
+      9,
+      10,
+      11,
+      12,
+      13,
+      6,
+      7
+     ],
+     "tie": false
+    },
+    {
+     "target": "last button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      1,
+      9,
+      10,
+      11,
+      12,
+      13,
+      6,
+      7
+     ],
+     "tie": false
+    },
+    {
+     "target": "second link",
+     "found": 24,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last article",
+     "found": 25,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third row",
+     "found": 5,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second report",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      16,
+      17
+     ],
+     "tie": false
+    },
+    {
+     "target": "submit",
+     "found": 26,
+     "score": 1.0,
+     "options": [],
+     "tie": false
+    }
+   ],
+   "labels": [
+    "field 'Search'",
+    "button 'Search'",
+    "text ''",
+    "cell 'Jev one'",
+    "cell 'Jev two'",
+    "cell 'Jev three'",
+    "button 'OK'",
+    "button 'OK'",
+    "link 'Settings'",
+    "button 'Create account'",
+    "button 'Don’t Save'",
+    "button 'Save'",
+    "button '保存'",
+    "button 'Удалить'",
+    "button 'Edit'",
+    "button 'Edit'",
+    "cell 'Report'",
+    "link 'Report'",
+    "button '+'",
+    "checkbox 'Remember me'",
+    "field 'First name *'",
+    "field 'Last name *'",
+    "field 'Company name *'",
+    "link 'Article 1'",
+    "link 'Article 2'",
+    "link 'Article 3'",
+    "button 'Submit' (disabled)"
+   ]
+  }
+ ],
  "gemini_live": {
   "setup": {
    "setup": {

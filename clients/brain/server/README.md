@@ -418,7 +418,7 @@ sees frames (at most its fps while the user talks or a tool runs, one per
 3 s otherwise, only when the picture changed), and acts through six tools:
 `act` (command lines; `@"target"` and find refs become coordinates, a raw
 coordinate is refused unless it lies within 16 px of something `find`
-returned), `find` (looks a target up, see below), `check`
+returned; then it is what the tree has at that point, not what is near it), `find` (looks a target up, see below), `check`
 (a yes/no to the decider on a frame taken after the last action), `say`,
 `draw` and `task` (delegate/add/status/stop). A batch holds the one acting
 turn and goes through the gate, the mode and the acting lock like an
@@ -428,14 +428,18 @@ from memory, never run twice.
 A target is looked up by name (`live_resolve.rs`), and in doubt nothing is
 clicked. Only the one element that goes by exactly that name is taken from the
 AX tree (`ax.query`), in any script and with or without its kind ("the Save
-button" is a button named "Save"), or one counted out of a list ("second
-result"). Of two with the same name the one in an open menu or dialog comes
+button" is a button named "Save"; the `*` of a required field does not count), or
+one counted out of equals: elements of one name, of one kind ("second button",
+never a link), or the rows of a list ("second result"). Nothing is counted in a
+list as long as a client sends (150, on macOS 300), for it may have been cut.
+Of two with the same name the one in an open menu or dialog comes
 first; two equal ones are a tie. Anything less (names that only share words with
 it) is a choice question to the decider, and what the tree does not have goes to
 the grounder, if there is one (`SKYNET_GROUNDER`), with a picture from after the
 last action. When none of them is sure, the model gets what it could be, each
 with its name and a ref: `find` as `options`, `act` as its error. `act` also
-tells which elements it used (`targets`).
+tells which elements it used (`targets`). A disabled control is named so, and not
+clicked. The roles of all three clients mean the same here (`kind_of`).
 
 A ref (`@t1`) is good until the next action of anybody, or until the pixels round
 it change; then the answer is `find it again`. The newest 64 are kept. A line
@@ -445,7 +449,9 @@ since is refused (`stale_target`).
 The safety gate hears what a Live line is about: the person's own last words
 (as the task), the element and its name also when no element table covers the
 point, the model's words for it when they are not that name, and Live's last four
-lines with their outcomes. So a click on "Delete" asks first.
+lines with their outcomes. So a click on "Delete" asks first. Of a long request it
+hears both ends. What was typed is left out of those lines and of the recap below:
+it can be a password.
 
 Calls run in order. The calls of one model turn (one Gemini message, one
 OpenAI or Qwen response) run one after another as the model gave them, and so
@@ -560,8 +566,10 @@ credit, a close code of its own): then Live ends at once.
   goes out (again) only if the model made that call before the state it goes on
   from; a new session gets none.
 - Stopped stays stopped. When the model goes on from a state before the stop, or
-  before what the user said since, the user has to say it once more. Words typed before a stop and not
-  sent yet are dropped by it.
+  before what the user said since, the user has to say it once more. Sound and words
+  from before a stop that have not gone out are dropped by it.
+- A model that goes on from before a click that ran is told that it ran.
+- A connection lost more than eight times in five minutes is given up.
 
 When Live ends by itself, the
 `error` of its `live.state` says why: `live session closed: <the provider's

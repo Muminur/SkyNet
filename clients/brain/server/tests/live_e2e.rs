@@ -1016,6 +1016,39 @@ fn gemini_live_outlasts_ten_seconds_without_a_network() {
     mock.join().unwrap();
 }
 
+/// A handle the server does not take is let go of: a new session, with the recap.
+#[test]
+fn gemini_live_goes_on_when_its_handle_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        read_json(&mut ws);
+        send(&mut ws, json!({"setupComplete": {}}));
+        send(&mut ws, json!({"sessionResumptionUpdate": {"newHandle": "h1", "resumable": true}}));
+        send(&mut ws, json!({"serverContent": {"inputTranscription": {"text": "say it", "finished": true}}}));
+        assert_eq!(gemini_call(&mut ws, "c1", "say", json!({"text": "one"}))["ok"], true);
+        drop(ws);
+        let (mut ws, _, _) = accept(&listener);
+        assert_eq!(read_json(&mut ws)["setup"]["sessionResumption"], json!({"handle": "h1"}));
+        refuse(&mut ws);
+        let (mut ws, _, _) = accept(&listener);
+        let setup = read_json(&mut ws);
+        assert_eq!(setup["setup"]["sessionResumption"], json!({}));
+        let told = setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(told.contains("The user said last: say it"), "{told}");
+        send(&mut ws, json!({"setupComplete": {}}));
+        assert_eq!(gemini_call(&mut ws, "c1", "say", json!({"text": "again"}))["ok"], true); // answered, not run twice
+        assert_eq!(gemini_call(&mut ws, "c2", "say", json!({"text": "two"}))["ok"], true);
+    });
+    let b = gemini_brain(port);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "say" && m["data"]["text"] == "two").unwrap();
+    assert_eq!(r.seen.iter().filter(|m| m["type"] == "say").count(), 2);
+    mock.join().unwrap();
+}
+
 /// A Realtime session cannot be resumed: a new one gets a recap in words, and
 /// no old call, answer or request. A stop from before holds in it.
 #[test]
@@ -1104,10 +1137,14 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
         send(&mut ws, json!({"serverContent": {"inputTranscription": {"text": "tidy up"}}}));
         let r = gemini_call(&mut ws, "c1", "act", json!({"lines": ["click @\"edit\""]}));
         let why = r["error"].as_str().unwrap();
-        assert!(why.contains("@t1 AXButton 'Edit' at 50 20") && why.contains("@t2 AXButton 'Edit' at 50 60"), "{r}");
+        assert!(why.contains("@t1 button 'Edit' at 50 20") && why.contains("@t2 button 'Edit' at 50 60"), "{r}");
         let r = gemini_call(&mut ws, "c2", "act", json!({"lines": ["click @\"Delete\""]}));
         assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
-        assert_eq!(r["targets"], json!(["AXButton 'Delete'"]));
+        assert_eq!(r["targets"], json!(["button 'Delete'"]));
+        // Near "Next" is what lies there, and the user is asked about that.
+        gemini_call(&mut ws, "c2a", "find", json!({"target": "Next"}));
+        let r = gemini_call(&mut ws, "c2b", "act", json!({"lines": ["click 50 125"]}));
+        assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
         let r = gemini_call(&mut ws, "c3", "find", json!({"target": "Next"}));
         let old = r["ref"].as_str().unwrap().to_string();
         let r = gemini_call(&mut ws, "c4", "act", json!({"lines": [format!("scroll @{old} 0 300")]}));
@@ -1124,10 +1161,12 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
     ]);
     let mut r = Raw::connect_in(&b, json!(["ax.query"]), "background");
     r.tree = json!([
-        cand("AXButton", "Edit", 10, 10, 80, 20),
-        cand("AXButton", "Edit", 10, 50, 80, 20),
-        cand("AXButton", "Delete", 10, 90, 80, 20),
-        cand("AXButton", "Next", 10, 130, 80, 20),
+        // The roles the Windows client tells.
+        cand("button", "Edit", 10, 10, 80, 20),
+        cand("button", "Edit", 10, 50, 80, 20),
+        cand("button", "Delete", 10, 90, 80, 20),
+        cand("menuitem", "Delete all files", 10, 111, 80, 18),
+        cand("button", "Next", 10, 130, 80, 20),
     ]);
     r.send("live.start", json!({}));
     r.until(|m| m["type"] == "live.state").unwrap();
@@ -1135,6 +1174,9 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
     let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
     assert_eq!(ask["data"]["summary"], "click 50 100 (button \"Delete\")", "{ask}");
     assert!(r.lines().is_empty(), "{:?}", r.lines());
+    r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
+    let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
+    assert_eq!(ask["data"]["summary"], "click 50 125 (menuitem \"Delete all files\")", "{ask}");
     r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
     let lines = r.wait_lines(2);
     assert_eq!(lines, ["scroll 50 140 0 300", "click 50 140"]);

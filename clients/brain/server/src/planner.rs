@@ -930,7 +930,8 @@ impl Brain {
     /// The smallest element of this turn's table under a point; without one,
     /// the element Live found there.
     fn hit(&self, x: i64, y: i64) -> Option<Map<String, Value>> {
-        self.in_table(x, y).or_else(|| self.aim(x, y)?.element.clone())
+        let found = || self.aim(x, y)?.element.clone().filter(|e| crate::live_resolve::covers(e, x as f64, y as f64));
+        self.in_table(x, y).or_else(found)
     }
 
     /// What Live said it means by this point of its line.
@@ -980,7 +981,7 @@ impl Brain {
         let Some(about) = &self.about else {
             return format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
         };
-        let recent: Vec<String> = about.recent.iter().chain(&self.confirmed).cloned().collect();
+        let recent: Vec<String> = about.recent.iter().chain(&self.confirmed).map(|l| crate::live::without_text(l)).collect();
         let named: Vec<String> =
             about.aims.iter().filter(|a| a.element.is_none() && !a.asked.is_empty()).map(|a| quote(&one_line(&a.asked))).collect();
         let target = if named.is_empty() { String::new() } else { format!("\nThe Live model names the target: {}", named.join(", ")) };
@@ -3541,8 +3542,18 @@ pub(crate) fn changed_there(was: &Frame, is: &Frame, (x, y): (i64, i64), (u, v):
 }
 
 /// Words from outside, as one line of the gate's context.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect()
+/// The head and the tail of a long text ("... but do not send it"), and that
+/// there was more.
+pub(crate) fn one_line(text: &str) -> String {
+    const KEEP: usize = 300;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = text.chars().count();
+    if n <= 2 * KEEP {
+        return text;
+    }
+    let head: String = text.chars().take(KEEP).collect();
+    let tail: String = text.chars().skip(n - KEEP).collect();
+    format!("{head} [...] {tail}")
 }
 
 /// Seconds as milliseconds, one decimal.
@@ -4001,6 +4012,40 @@ mod tests {
     }
 
     const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
+
+    /// What the gate is told of a Live click with no element table: the element,
+    /// where it is, and the model's words; not what was typed before.
+    #[test]
+    fn the_gate_hears_what_a_live_line_means() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(crate::Config::default(), Arc::new(crate::session::Hub::default()), tx);
+        let decider = crate::decider::get_decider("fake", &crate::Config::default()).unwrap();
+        let mut b = Brain::new(s, None, decider, Arc::default());
+        let element = json!({"role": "button", "title": "Back", "x": 0, "y": 0, "w": 90, "h": 20}).as_object().cloned();
+        let aim = |x, y, element: &Option<Map<String, Value>>, asked: &str| Aim { x, y, element: element.clone(), asked: asked.into() };
+        b.about = Some(LiveAct {
+            task: "go back".into(),
+            aims: vec![
+                aim(45, 10, &element, "second button"),
+                aim(45, 25, &element, ""),
+                aim(300, 300, &None, "the delete icon"),
+                aim(400, 400, &None, "the blue arrow"),
+            ],
+            recent: vec!["type \"hunter2\" (ok)".into()],
+            ..LiveAct::default()
+        });
+        let click = |line: &str| match parse_line(line, None, None, 0, None, cfg!(windows)) {
+            Some(Parsed::Command(c)) => c,
+            _ => panic!("{line}"),
+        };
+        assert_eq!(b.under(&click("click 45 10")), "button \"Back\" (asked for as \"second button\")");
+        assert!(b.hit(45, 10).is_some() && b.hit(45, 25).is_none(), "only where it is");
+        assert_eq!(b.under(&click("click 300 300")), "\"the delete icon\" (as the Live model named it)");
+        assert_eq!(b.under(&click("click 400 400")), "", "the task decides");
+        let told = b.gate_context();
+        assert!(told.starts_with("Task: go back\nThe Live model names the target: ") && told.contains("the blue arrow"), "{told}");
+        assert!(told.ends_with("Recent: type [text not shown] (ok)"), "{told}");
+    }
 
     #[test]
     fn windows_background_refusals_get_a_hint_to_work_around_them() {

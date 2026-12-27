@@ -123,6 +123,8 @@ class LiveBackend(Protocol):
 RETRY_FOR_S = 60.0
 RETRY_WAITS_S = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0)
 STABLE_S = 10.0
+# A connection that is lost this often within so many seconds is no connection.
+MAX_LOSSES, LOSSES_S = 8, 300.0
 HOPELESS = (
     "api key",
     "api_key",
@@ -165,6 +167,7 @@ class Retry:
         self.since = 0.0
         self.last = float("-inf")
         self.tries = 0
+        self.losses: list[float] = []
         self.error = ""  # why they ended, when no connection is up
 
     async def again(self, connect: Callable[[], Awaitable[None]]) -> AsyncIterator[LiveEvent]:
@@ -172,6 +175,11 @@ class Retry:
         if time.monotonic() - self.last >= STABLE_S:
             self.since, self.tries = time.monotonic(), 0
         why = "it kept closing"
+        now = time.monotonic()
+        self.losses = [t for t in self.losses if now - t < LOSSES_S] + [now]
+        if len(self.losses) > MAX_LOSSES:
+            self.error = f"could not reconnect: {why}"
+            return
         while True:
             wait = RETRY_WAITS_S[min(self.tries, len(RETRY_WAITS_S) - 1)]
             await asyncio.sleep(max(0.0, self.last + wait - time.monotonic()))

@@ -423,6 +423,9 @@ const RETRY_WAITS: [Duration; 6] = [
 ];
 /// A socket that lasted this long is a good one: the next loss is a new one.
 const STABLE: Duration = Duration::from_secs(10);
+/// A connection that is lost this often within this long is no connection.
+const MAX_LOSSES: usize = 8;
+const LOSSES: Duration = Duration::from_secs(300);
 
 /// The provider will say the same again: a wrong key, no credit, no such model.
 fn hopeless(why: &str) -> bool {
@@ -447,6 +450,8 @@ struct Retry {
     dropped: bool,
     tries: usize,
     last: Option<Instant>,
+    /// The newest losses.
+    losses: Vec<Instant>,
 }
 
 impl Retry {
@@ -461,9 +466,17 @@ impl Retry {
         tell: impl Fn(),
     ) -> Option<Result<(WsClient, Vec<String>), String>> {
         if self.last.is_none_or(|t| t.elapsed() >= STABLE) || (dropped && !self.dropped) {
-            *self = Retry { since: Some(Instant::now()), dropped, ..Retry::default() };
+            let losses = std::mem::take(&mut self.losses);
+            *self = Retry { since: Some(Instant::now()), dropped, losses, ..Retry::default() };
         }
         let mut why = String::from("it kept closing");
+        if dropped {
+            self.losses.retain(|t| t.elapsed() < LOSSES);
+            self.losses.push(Instant::now());
+            if self.losses.len() > MAX_LOSSES {
+                return Some(Err(format!("could not reconnect: {why}")));
+            }
+        }
         loop {
             let wait = RETRY_WAITS[self.tries.min(RETRY_WAITS.len() - 1)];
             while self.last.is_some_and(|t| t.elapsed() < wait) {
@@ -554,7 +567,7 @@ impl Outbox {
     /// It was taken after `stops` stops and could not be sent: it is the next
     /// one again, unless Live is off or a stop has dropped it meanwhile.
     fn put_back(&mut self, item: Item, stops: u64) {
-        if self.open && (stops == self.stops || !matches!(item.1, Kind::Text(_))) {
+        if self.open && (stops == self.stops || !matches!(item.1, Kind::Text(_) | Kind::Audio)) {
             self.items.push_front(item);
         }
     }
@@ -563,10 +576,11 @@ impl Outbox {
         self.items.retain(|(_, kind, _)| which(kind));
     }
 
-    /// The user pressed stop: no words from before it go out after it.
+    /// The user pressed stop: nothing they said or typed before it goes out
+    /// after it.
     fn stop(&mut self) {
         self.stops += 1;
-        self.keep(|k| !matches!(k, Kind::Text(_)));
+        self.keep(|k| !matches!(k, Kind::Text(_) | Kind::Audio));
     }
 
     fn typed(&self) -> u32 {
@@ -2480,7 +2494,8 @@ mod tests {
         // The model makes that call again: now it waits for the answer.
         p.parse(&json!({"toolCall": {"functionCalls": [{"id": "c2", "name": "say"}]}}).to_string(), &mut vec![]);
         assert!(p.expects("c2"));
-        // A stop: no words from before it.
+        // A stop: no words and no sound from before it.
+        lock(&out).push(now, Kind::Audio, "sound".into());
         lock(&out).stop();
         assert_eq!(texts(&out), ["a0", "a1", "a2"]);
         lock(&out).put_back((now, Kind::Text(true), "being sent when the stop came".into()), 0);
@@ -2570,11 +2585,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(700));
             s2.store(true, Ordering::SeqCst);
         });
-        let mut r = Retry { since: Some(Instant::now()), dropped: true, tries: 5, last: Some(Instant::now()) };
+        let mut r = Retry { since: Some(Instant::now()), dropped: true, tries: 5, last: Some(Instant::now()), losses: vec![] };
         let t0 = Instant::now();
         assert!(r.next(&mut p, true, &stop, tell).unwrap().is_err());
         assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
         off.join().unwrap();
+        // One that is lost again and again, however long each lasted.
+        let losses = vec![Instant::now(); MAX_LOSSES];
+        let end = Retry { losses, ..Retry::default() }.next(&mut p, true, &Arc::default(), tell).unwrap().err().unwrap();
+        assert!(end.contains("it kept closing"), "{end}");
     }
 
     #[test]
