@@ -1493,6 +1493,28 @@ fn a_request_does_not_go_with_a_focus_from_before_it() {
     }
 }
 
+/// Click a field, type, Return: the field is told a moment after each line, so
+/// the brain need not ask. After a click on a button it is told only once a
+/// dialog had time to open.
+#[test]
+fn a_field_that_was_clicked_is_told_at_once_and_a_button_later() {
+    for (role, soon) in [("field", true), ("button", false)] {
+        let desk = FakeDesk { front: front(APP, "Editor"), focus: focused(APP, role, "Name"), ..Default::default() };
+        let (mut c, mut brain, _) = told_session(Mode::Drive, false, true, desk);
+        c.capture_for_request().unwrap();
+        c.send_text("fill it in").unwrap();
+        sent_until(&mut brain, "input.text.append");
+        for (id, line) in [("c_0001", "click 200 200"), ("c_0002", "type \"a b\"")] {
+            brain.say("computer.commands", json!({"cmds": [{"cmd_id": id, "line": line, "mode": "drive", "frame_seq": 1}]}));
+            c.pump(T).unwrap();
+            assert_eq!(sent_until(&mut brain, "computer.command.results").pop().unwrap().1["results"][0]["ok"], true);
+            let told = states(&mut c, &mut brain, Duration::from_millis(600));
+            let known = told.iter().any(|s| s["ax_focus"]["after_cmd"] == id);
+            assert_eq!(known, soon, "{role} {line}: {told:?}");
+        }
+    }
+}
+
 /// A line nobody was asked about because of the focus told is posted only
 /// while that very element has the focus.
 #[test]

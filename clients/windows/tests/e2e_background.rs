@@ -1793,36 +1793,145 @@ fn a_focus_in_a_dialog_or_an_owned_window_is_unknown() {
 fn a_key_that_counts_on_the_focus_is_refused_once_it_moved() {
     let Some(_desktop) = enabled() else { return };
     desktop();
-    for kind in 1..=3 {
+    let told = |mode, fx: &Fixture| {
+        let s = Told::new(mode, fx.target);
+        let id = s.state["ax_focus"]["id"].as_str().unwrap_or_else(|| panic!("{}", s.state)).to_string();
+        (s, id)
+    };
+    // A session of its own for each line: after a refusal the client has
+    // nothing left to count on, and would refuse without looking.
+    for (kind, line) in [
+        (1, "press return"),
+        (2, "press return"),
+        (3, "press return"),
+        (1, "press space"),
+        (3, "press space"),
+        (1, "type \"c d\""),
+        (3, "type \"c d\""),
+    ] {
         let mut fx = Fixture::start(&["--report", "--topmost", "--focus=1"]);
         pump(200);
-        let mut s = Told::new(Mode::Background, fx.target);
-        let id = s.state["ax_focus"]["id"].as_str().unwrap_or_else(|| panic!("{}", s.state)).to_string();
-        let r = s.run("type \"a b\"", &id);
-        assert_eq!(r["ok"], true, "{r}");
-        fx.wait("the text", |l| l == "changed name=a b");
-        s.pump_until("", 1800);
-        assert_eq!(s.state["ax_focus"]["id"], json!(id), "the same field again: {}", s.state);
-        fx.drain(50);
+        let (mut s, id) = told(Mode::Background, &fx);
         open_window(&mut fx, kind);
-        for line in ["press return", "press space", "type \"c d\""] {
-            let begun = Instant::now();
-            let r = s.run(line, &id);
-            eprintln!("window {kind}, {line}: refused in {:?}", begun.elapsed());
-            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(protocol::FOCUS_CHANGED)), "{line}: {r}");
-        }
+        let begun = Instant::now();
+        let r = s.run(line, &id);
+        eprintln!("window {kind}, {line}: refused in {:?}", begun.elapsed());
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(protocol::FOCUS_CHANGED)), "{line}: {r}");
         let got = fx.drain(300);
         assert!(got.is_empty(), "window {kind}: the fixture got input: {got:?}");
     }
     // Drive: the same, before SendInput is called.
-    let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
-    pump(300);
-    let mut s = Told::new(Mode::Drive, fx.target);
-    let id = s.state["ax_focus"]["id"].as_str().unwrap_or_else(|| panic!("{}", s.state)).to_string();
-    open_window(&mut fx, 1);
-    let r = s.run("press return", &id);
-    assert_eq!(r["error"], json!(protocol::FOCUS_CHANGED), "{r}");
-    assert!(fx.drain(300).is_empty());
+    for line in ["press return", "press space", "type \"c d\""] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        let (mut s, id) = told(Mode::Drive, &fx);
+        open_window(&mut fx, 1);
+        let r = s.run(line, &id);
+        assert_eq!(r["error"], json!(protocol::FOCUS_CHANGED), "{line}: {r}");
+        assert!(fx.drain(300).is_empty(), "{line}");
+    }
+    // Where it did not move, the line goes out, and the field is told again.
+    for (mode, fx) in [
+        (Mode::Background, Fixture::start(&["--report", "--topmost", "--focus=1"])),
+        (Mode::Drive, Fixture::shown(&["--report", "--topmost", "--focus=1"])),
+    ] {
+        let mut fx = fx;
+        pump(300);
+        let (mut s, id) = told(mode, &fx);
+        let r = s.run("type \"a b\"", &id);
+        assert_eq!(r["ok"], true, "{mode:?}: {r}");
+        fx.wait("the text", |l| l == "changed name=a b");
+        s.state = Value::Null;
+        s.pump_until("", 600);
+        assert_eq!(s.state["ax_focus"]["id"], json!(id), "{mode:?}: the same field, soon: {}", s.state);
+        let r = s.run("press return", &id);
+        assert_eq!(r["ok"], true, "{mode:?}: {r}");
+        if mode == Mode::Background {
+            continue;
+        }
+        // Return is no field to rest in: it is told once a dialog had its time.
+        s.state = Value::Null;
+        s.pump_until("", 600);
+        assert_eq!(s.state.get("ax_focus"), None, "{}", s.state);
+        s.pump_until("", 1200);
+        assert_eq!(s.state["ax_focus"]["id"], json!(id), "{}", s.state);
+    }
+}
+
+fn typed(text: &str) -> Vec<plan::PlannedEvent> {
+    vec![plan::PlannedEvent::Unicode { text: text.into() }]
+}
+
+/// Drive types into the system's focus. When that moves inside the window
+/// while the text goes out, the rest stays out: a space must not press a
+/// button, nor letters go on into a password field.
+#[test]
+fn text_stops_when_the_focus_moves_inside_the_window() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let spaced = "ab ".repeat(40);
+    let letters = "a".repeat(120);
+    for (to, text, error) in [
+        (BUTTON_ID, spaced.trim_end(), protocol::FOCUS_MOVED),
+        (BUTTON_ID, letters.as_str(), protocol::FOCUS_MOVED),
+        (PASSWORD_ID, letters.as_str(), protocol::SECURE_FIELD_KEYS),
+    ] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        let mut b = win::backends(Some(fx.target), false).unwrap();
+        let hwnd = fx.hwnd.0 as isize;
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: a message to the fixture's own window.
+            unsafe { PostMessageW(Some(probe::hwnd(hwnd)), WM_APP, WPARAM(10 + to as usize), LPARAM(0)) }.unwrap();
+        });
+        let got = b.input.post(&typed(text), Mode::Drive, Some(fx.target));
+        mover.join().unwrap();
+        let sent = b.input.take_typed();
+        let seen = fx.drain(400);
+        let count = |what: &str| seen.iter().filter(|l| l.starts_with(what)).count();
+        eprintln!("to {to}: {got:?}, {sent:?} of {} typed; {} went on after the move", text.len(), count("changed password"));
+        assert_eq!(got, Err(error.to_string()), "{seen:?}");
+        assert!(sent.is_some_and(|n| n > 0 && n < text.len()), "{sent:?}");
+        assert!(seen.iter().any(|l| l == "moved"), "{seen:?}");
+        assert_eq!(count("pressed"), 0, "a space pressed the button: {seen:?}");
+        // 250 ms of typing at most, and what the looks themselves take.
+        assert!(count("changed password") <= 30, "{seen:?}");
+    }
+}
+
+/// What looking at the focus costs the typing: the same text, and the same
+/// characters with the same pauses between them written out as a line's own
+/// events, which are typed without a look.
+#[test]
+fn looking_at_the_focus_hardly_slows_the_typing() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    // Also where the focus is unknown (a window that belongs to another).
+    for owned in [false, true] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        if owned {
+            open_window(&mut fx, 4);
+        }
+        let mut b = win::backends(Some(fx.target), false).unwrap();
+        for text in ["hello", "hello big world", &"the quick brown fox ".repeat(5), &"a".repeat(100)] {
+            let n = text.len();
+            let mut plain = vec![];
+            for c in text.chars() {
+                plain.extend([plan::PlannedEvent::Sleep { ms: skynet_windows::keys::type_gap_ms(n) }]);
+                plain.extend(typed(&c.to_string()));
+            }
+            let mut time = |events: &[plan::PlannedEvent]| {
+                let begun = Instant::now();
+                b.input.post(events, Mode::Drive, Some(fx.target)).unwrap();
+                begun.elapsed()
+            };
+            let (without, with) = (time(&plain[1..]), time(&typed(text)));
+            eprintln!("typing {n} characters (owned window {owned}): {without:?} without looks, {with:?} with");
+            assert!(with < without * 2 + Duration::from_millis(150), "{n}: {with:?} against {without:?}");
+        }
+    }
 }
 
 /// Where the pointer is, with the app whose window is under it; nothing over a

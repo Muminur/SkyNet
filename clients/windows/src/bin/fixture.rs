@@ -36,7 +36,9 @@
 //!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
 //! - WM_APP posted to it opens one more window with an OK button that takes the
 //!   focus, as an app does by itself (wParam 1: a dialog, 2: a window the main
-//!   one owns, 3: a top-level window of its own), and prints `opened`.
+//!   one owns, 3: a top-level window of its own, 4: as 2, with a text field
+//!   instead), and prints `opened`. From 10 on it opens nothing: the control
+//!   with the id wParam - 10 of the main window takes the focus (`moved`).
 //! - `--dialog-keys`: Tab moves the focus to the next field, as in a
 //!   dialog or a login form (the message loop goes through
 //!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
@@ -160,6 +162,16 @@ mod app {
                 // SAFETY: default handling, after the wait.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_APP if wparam.0 >= 10 => {
+                // SAFETY: a control of our own window.
+                unsafe {
+                    if let Ok(h) = GetDlgItem(Some(hwnd), wparam.0 as i32 - 10) {
+                        let _ = SetFocus(Some(h));
+                        say("moved");
+                    }
+                }
+                LRESULT(0)
+            }
             WM_APP => {
                 match open_window(hwnd, wparam.0) {
                     Ok(()) => say("opened"),
@@ -198,14 +210,19 @@ mod app {
                 160,
                 260,
                 120,
-                (kind == 2).then_some(main),
+                matches!(kind, 2 | 4).then_some(main),
                 None,
                 Some(GetModuleHandleW(None)?.into()),
                 None,
             )?;
-            let ok = child(h, w!("BUTTON"), w!("OK"), WS_TABSTOP.0 | BS_PUSHBUTTON as u32, BUTTON_ID, [20, 40, 120, 34])?;
+            let at = [20, 40, 220, 34];
+            let part = if kind == 4 {
+                child(h, w!("EDIT"), w!(""), (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32, NAME_ID, at)?
+            } else {
+                child(h, w!("BUTTON"), w!("OK"), WS_TABSTOP.0 | BS_PUSHBUTTON as u32, BUTTON_ID, at)?
+            };
             let _ = SetForegroundWindow(h);
-            let _ = SetFocus(Some(ok));
+            let _ = SetFocus(Some(part));
             Ok(())
         }
     }

@@ -23,13 +23,13 @@
 //! (`Input::take_typed`). The same check answers the brain's question about
 //! the focus (`Input::focus_kind`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Focused, FrontApp, Input};
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
-use skynet_client_core::protocol::{FOCUS_CHANGED, FocusKind, Mode};
+use skynet_client_core::protocol::{FOCUS_CHANGED, FOCUS_MOVED, FocusKind, Mode};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -102,11 +102,19 @@ pub struct WinInput {
 
 /// `expected` has the focus right now, as far as it can be told in time: the
 /// system's, or in Background it is `posted_to`, the control the keys go to.
-fn still_focused(expected: &Option<Focused>, posted_to: Option<HWND>, stopped: &dyn Fn() -> bool) -> Result<(), String> {
-    match expected {
-        Some(e) if !focus::now(posted_to, stopped).same(e) => Err(FOCUS_CHANGED.into()),
-        _ => Ok(()),
+/// `sent`: how much of the line's text went out before.
+fn still_focused(
+    expected: &Option<Focused>,
+    posted_to: Option<HWND>,
+    sent: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let Some(e) = expected else { return Ok(()) };
+    let there = focus::now(posted_to, stopped).same(e);
+    if stopped() {
+        return Err(safety::STOPPED_BY_USER.into()); // it ended the look early
     }
+    if there { Ok(()) } else { Err(if sent == 0 { FOCUS_CHANGED } else { FOCUS_MOVED }.into()) }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -881,7 +889,7 @@ impl WinInput {
                     Some(h) => h?,
                     None => focus_window(target, clicked, just)?,
                 };
-                let there = || still_focused(&self.expected, Some(h), &stopped);
+                let there = || still_focused(&self.expected, Some(h), sent, &stopped);
                 if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
                     self.typed = Some(sent);
                     return Err(e);
@@ -902,7 +910,7 @@ impl WinInput {
                     if stopped() && !background::completes(&m) {
                         return Err(safety::STOPPED_BY_USER.into());
                     }
-                    let there = || still_focused(&self.expected, Some(h), &stopped);
+                    let there = || still_focused(&self.expected, Some(h), sent, &stopped);
                     if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
                         self.typed = Some(sent);
                         return Err(e);
@@ -1115,18 +1123,23 @@ impl WinInput {
         let (screen, layout) = screen_and_layout();
         let (stop, secure_ok) = (self.stop.clone(), self.secure_ok);
         let expected = self.expected.clone();
+        // While text is typed: the focus is looked at again and again.
+        let gaps = keys::after_gaps(events);
+        let typing = RefCell::new(focus::Typing::new(&gaps, secure_ok, expected.clone()));
+        let gap = Cell::new(0);
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
-        let mut refused_at = None;
+        let refused_at = Cell::new(None);
         // The outcome of a password check made after `sent` characters. A
         // stop ends the check early: it is a stop, and no refusal.
-        let mut allowed = |kind: FocusKind, sent: usize| {
+        let allowed = |kind: FocusKind, sent: usize| {
             if stopped() {
                 return Err(safety::STOPPED_BY_USER.to_string());
             }
             safety::secure_entry(kind, secure_ok)
-                .and_then(|()| still_focused(&expected, None, &stopped))
-                .inspect_err(|_| refused_at = Some(sent))
+                .and_then(|()| still_focused(&expected, None, sent, &stopped))
+                .and_then(|()| typing.borrow_mut().begin(&stopped))
+                .inspect_err(|_| refused_at.set(Some(sent)))
         };
         if safety::enters_keys(events) {
             // Keys go to whatever has the focus: never a password field the
@@ -1138,7 +1151,7 @@ impl WinInput {
                 allowed(drive_focus_kind(SEARCH_DEADLINE, &stopped), 0)
             });
             if let Err(e) = checked.and_then(|()| running()) {
-                self.typed = refused_at;
+                self.typed = refused_at.get();
                 return Err(e);
             }
         }
@@ -1157,12 +1170,19 @@ impl WinInput {
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
-                std::thread::sleep(Duration::from_millis(ms));
+                std::thread::sleep(typing.borrow_mut().pause(Duration::from_millis(ms)));
                 running()?;
                 if Instant::now() >= line_end {
                     return Err(keys::LINE_TOO_LONG.into());
                 }
-                watch.borrow_mut().check(held)
+                // Another window in front, or the user's own input, comes first.
+                watch.borrow_mut().check(held)?;
+                match gaps.get(gap.replace(gap.get() + 1)) {
+                    Some(next) if typing.borrow().due(next) => watch.borrow_mut().check_after(held, || {
+                        typing.borrow_mut().check(&stopped).inspect_err(|_| refused_at.set(Some(next.typed)))
+                    }),
+                    _ => Ok(()),
+                }
             },
             &mut |before, held| {
                 watch.borrow_mut().check_after(held, || {
@@ -1173,7 +1193,7 @@ impl WinInput {
             },
         );
         if driven.is_err() {
-            self.typed = refused_at;
+            self.typed = refused_at.get();
             // Everything held was let go of, except what Windows kept down.
             self.stuck = !self.held.is_empty();
         }

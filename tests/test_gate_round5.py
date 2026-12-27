@@ -50,6 +50,16 @@ def test_a_line_break_still_keeps_the_typed_field(monkeypatch):
     assert asked == [] and "press return" in ran
 
 
+def test_a_return_and_a_new_turn_forget_the_typed_field(monkeypatch):
+    # A Return may have opened a dialog, and so may the app while the model
+    # thought: the field typed into earlier no longer says what Return presses.
+    ran, asked = run(monkeypatch, [SEARCH], ['type #3 "Jev"\npress return\npress return\ndone "x"\n'])
+    assert asked == [f"press return {UNKNOWN}"] and ran.count("press return") == 1
+    turns = ['type #3 "Jev"\n', 'press return\ndone "x"\n']
+    ran, asked = run(monkeypatch, [SEARCH], turns, step_done=0.0, delay_s=0.05)
+    assert asked == [f"press return {UNKNOWN}"] and "press return" not in ran
+
+
 # ------------------------------------------------ 2: lines that never ran
 # A global shortcut each OS refuses: Spotlight on macOS, Run on Windows.
 @pytest.mark.parametrize("platform, shortcut", [("macos", "cmd+space"), ("windows", "win+r")])

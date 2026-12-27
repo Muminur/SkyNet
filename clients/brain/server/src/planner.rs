@@ -29,7 +29,7 @@ use crate::decider::Decider;
 use crate::frames::Frame;
 use crate::gate::{AX_FOCUS_FAILED, Gate, SECURE_ENTRY, UNKNOWN_FOCUS, Verdict, command_element, element_describe, secure_reason};
 use skynet_protocol::{
-    CONFIRM_SECURE_UNCHECKED, FOCUS_CHANGED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, password_refusal,
+    CAP_FOCUS_ID, CONFIRM_SECURE_UNCHECKED, FOCUS_CHANGED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, password_refusal,
     safe_key_error, secure_refusal,
 };
 use crate::instant::{self, Intent};
@@ -37,7 +37,7 @@ use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
 use crate::http::CallError;
 use crate::provider::{Cut, Image, Message, Provider, Request, unreadable_reply};
-use crate::session::{Cancelled, Session};
+use crate::session::{Cancelled, Session, State};
 
 const MUTATING: &[&str] = &[
     "click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "el_press", "el_type", "el_focus",
@@ -84,6 +84,9 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(
 /// server that asks for more ends the task, and the user is told how long.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
+/// The most a line waits for the client (`focus.id`) to say what has the focus
+/// after the line before: its last look comes 1.35 s after that one.
+const FOCUS_REPORT_WAIT: Duration = Duration::from_millis(2200);
 const DONE_THRESHOLD: f64 = 0.5;
 const EARLY_DONE_THRESHOLD: f64 = 0.8;
 /// What the model is told about a `done` written in the same reply as an
@@ -173,12 +176,13 @@ const RECOVERY_MESSAGES: &[(&str, &str)] = &[
         "the app did not accept the click or keys sent to it, and part of the line may have reached it. Look at the \
          new screenshot before you act again, then try another way, or say what is blocking you.",
     ),
+
 ];
 
 /// The failures above that are raised by a call that was already under way,
 /// so the line may have partly reached the app. The others are refused before
 /// anything is posted.
-const MAY_HAVE_POSTED: &[&str] = &["uia: act:", "input: post:"];
+const MAY_HAVE_POSTED: &[&str] = &["uia: act:", "input: post:", "focus_moved:"];
 
 fn is(verb: &str, set: &[&str]) -> bool {
     set.contains(&verb)
@@ -218,6 +222,37 @@ fn hands_off(error: &str, mode: &str) -> bool {
 fn posted_nothing(error: &str, mode: &str) -> bool {
     let code = error.split(':').next().unwrap_or_default().trim();
     hands_off(error, mode) && !matches!(code, "selection_unverified" | "off_target_window")
+}
+
+/// The focused element the client told, while it counts: newer than the last
+/// line that may have moved it. A client with `focus.id` waits itself until
+/// the app had time for that; another's report counts only `FOCUS_REPORT_LAG_S`
+/// after the line. And its `id`, of the same report.
+fn focus_of(st: &State) -> Option<(Map<String, Value>, Option<String>)> {
+    if !st.capabilities.contains(CAP_FOCUS_ID) && st.state_t < st.focus_moved_t + FOCUS_REPORT_LAG_S {
+        return None;
+    }
+    let f = st.client_state.get("ax_focus")?.as_object()?;
+    let after = f
+        .get("after_cmd")
+        .and_then(Value::as_str)
+        .and_then(|c| c.strip_prefix("c_"))
+        .filter(|d| d.len() <= 22 && d.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|d| d.parse::<u64>().ok())
+        .unwrap_or(0);
+    if after < st.focus_moved_serial || after > st.serial {
+        return None;
+    }
+    let role = clean_text(f.get("role"))?;
+    let mut el = Map::new();
+    el.insert("role".into(), Value::String(role.chars().take(64).collect()));
+    if let Some(t) = clean_text(f.get("title")) {
+        el.insert("title".into(), Value::String(t));
+    }
+    if let Some(c) = clean_text(f.get("context")) {
+        el.insert("dialog".into(), Value::String(c));
+    }
+    Some((el, f.get("id").and_then(Value::as_str).map(str::to_string)))
 }
 
 /// A line after which keyboard focus may be somewhere else.
@@ -354,8 +389,10 @@ pub struct Plan {
     pub held: Vec<String>,
     /// The keyboard focus is a password field when the line runs.
     pub secure_focus: bool,
-    /// Only the client's report says what the line presses: its `ax_focus.id`,
-    /// which the client checks right before it posts.
+    /// What the line presses is what the client says has the focus, asked when
+    /// the line's turn comes (`Brain::placed`).
+    pub presses: bool,
+    /// Its `ax_focus.id`, which the client checks right before it posts.
     pub told: Option<String>,
 }
 
@@ -953,54 +990,51 @@ impl Brain {
     /// when that report is newer than the last line that moved focus; and its
     /// `id`, of the same report.
     fn client_focus(&self) -> Option<(Map<String, Value>, Option<String>)> {
-        let st = self.s.lock();
-        if st.state_t < st.focus_moved_t + FOCUS_REPORT_LAG_S {
-            return None;
-        }
-        let f = st.client_state.get("ax_focus")?.as_object()?;
-        let after = f
-            .get("after_cmd")
-            .and_then(Value::as_str)
-            .and_then(|c| c.strip_prefix("c_"))
-            .filter(|d| d.len() <= 22 && d.chars().all(|c| c.is_ascii_digit()))
-            .and_then(|d| d.parse::<u64>().ok())
-            .unwrap_or(0);
-        if after < st.focus_moved_serial || after > st.serial {
-            return None;
-        }
-        let role = clean_text(f.get("role"))?;
-        let mut el = Map::new();
-        el.insert("role".into(), Value::String(role.chars().take(64).collect()));
-        if let Some(t) = clean_text(f.get("title")) {
-            el.insert("title".into(), Value::String(t));
-        }
-        if let Some(c) = clean_text(f.get("context")) {
-            el.insert("dialog".into(), Value::String(c));
-        }
-        Some((el, f.get("id").and_then(Value::as_str).map(str::to_string)))
+        focus_of(&self.s.lock())
     }
 
-    /// What a line that presses the focus lands on, and the `ax_focus.id` when
-    /// only the client's report says so. That report may be old by the time
-    /// the line is posted, so without an id (the client cannot check it then)
-    /// it is no answer: the focus stays unknown, and the user is asked. Nor is
-    /// it for text with a Tab or line break in it: the client looks before the
-    /// text, and the key comes after it (`press return` is a line of its own).
-    fn focused(&self, text: &str) -> (Vec<Map<String, Value>>, Option<String>) {
+    /// The client tells the focus with an id, or not at all (`focus.id`): then
+    /// nothing remembered here says what a Return presses.
+    fn focus_ids(&self) -> bool {
+        self.s.lock().capabilities.contains(CAP_FOCUS_ID)
+    }
+
+    /// `plan` with what a line that presses the focus lands on, for a client
+    /// with `focus.id`. Its report comes a moment after the line before this
+    /// one: waited for, since without it the user would be asked. Text with a
+    /// Tab or line break in it is always asked about: the client looks before
+    /// the text, and the key comes after (`press return` is a line of its own).
+    fn placed(&self, cmd: &Command, mut plan: Plan, asks: bool) -> Result<Plan, Cancelled> {
+        if !plan.presses {
+            return Ok(plan);
+        }
+        let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("");
+        let goes_on = skynet_gate::rules::has_line_break(text) || crate::gate::leaves_field_at(text).is_some();
+        if asks && !goes_on {
+            self.s.wait_until(self.cancel(), FOCUS_REPORT_WAIT, |st| {
+                (focus_of(st).is_some() || st.state_t >= st.focus_moved_t + FOCUS_REPORT_LAG_S).then_some(())
+            })?;
+        }
+        match self.client_focus() {
+            Some((f, _)) if crate::gate::secure_element(&f) => plan.secure_focus = true,
+            Some((f, Some(id))) if !goes_on => (plan.targets, plan.told) = (vec![f], Some(id)),
+            _ => {}
+        }
+        Ok(plan)
+    }
+    /// What a line that presses the focus lands on, for a client without
+    /// `focus.id`: the field planned to have it. The client's report may be
+    /// old by the time the line is posted, and it cannot check it then: it is
+    /// one more reason to ask, and never why nobody is asked.
+    fn focused(&self) -> Vec<Map<String, Value>> {
         let mut out: Vec<Map<String, Value>> = self.focus.iter().cloned().collect();
-        let mut told = None;
         if !self.client_stale
-            && let Some((f, id)) = self.client_focus()
+            && let Some((f, _)) = self.client_focus()
+            && (!out.is_empty() || crate::gate::secure_element(&f))
         {
-            if out.is_empty() && !crate::gate::secure_element(&f) {
-                if id.is_none() || text.contains(['\n', '\r', '\t']) {
-                    return (out, None);
-                }
-                told = id;
-            }
             out.push(f);
         }
-        (out, told)
+        out
     }
 
     /// Call once per line in order: the targets and held keys the gate reads,
@@ -1018,7 +1052,7 @@ impl Brain {
         let secure_focus = self.focus_secure
             || (!self.client_stale && self.client_focus().is_some_and(|(f, _)| crate::gate::secure_element(&f)));
         let mut out: Vec<Option<Map<String, Value>>> = vec![];
-        let mut told = None;
+        let mut presses = false;
         if matches!(v, "click" | "double") && a.contains_key("x") {
             out.push(self.hit(cmd.int("x"), cmd.int("y")));
         } else if v == "drag" {
@@ -1029,9 +1063,11 @@ impl Brain {
         {
             out.push(self.hit(x, y));
         } else if focus_key || (v == "type" && text.chars().any(|c| matches!(c, ' ' | '\n' | '\r'))) {
-            let (focused, id) = self.focused(text);
-            told = id;
-            out.extend(focused.into_iter().map(Some));
+            if self.focus_ids() {
+                presses = true;
+            } else {
+                out.extend(self.focused().into_iter().map(Some));
+            }
         }
         let targets: Vec<Map<String, Value>> = out.into_iter().flatten().collect();
         if matches!(v, "move" | "click" | "double" | "scroll") && a.contains_key("x") {
@@ -1056,7 +1092,12 @@ impl Brain {
                 && v == "type"
                 && crate::gate::leaves_field_at(text).is_none()
                 && !skynet_gate::rules::has_line_break(text);
-            if matches!(v, "el_type" | "type") && crate::gate::leaves_field_at(text).is_some() {
+            if (matches!(v, "el_type" | "type") && crate::gate::leaves_field_at(text).is_some())
+                || skynet_gate::rules::has_line_break(text)
+                || ks.iter().any(|k| k == "return")
+                || key.as_deref() == Some("return")
+            {
+                // (A Return may open a dialog.)
                 self.focus = None;
             } else if matches!(v, "el_focus" | "el_type") {
                 self.focus = a.get("element").and_then(Value::as_object).cloned();
@@ -1068,15 +1109,14 @@ impl Brain {
                 } else {
                     targets.first().cloned()
                 };
-                // (What only the client told counts for the line it is checked for, and no later one.)
                 self.focus = el.filter(|e| {
-                    told.is_none() && e.get("role").and_then(Value::as_str).is_some_and(|r| TEXT_ROLES.contains(&r))
+                    e.get("role").and_then(Value::as_str).is_some_and(|r| TEXT_ROLES.contains(&r))
                 });
             } else {
                 self.focus = None;
             }
         }
-        Plan { targets, held, secure_focus, told }
+        Plan { targets, held, secure_focus, presses, told: None }
     }
 
     // ---------------------------------------------------------------- one line
@@ -1455,6 +1495,7 @@ impl Brain {
         };
         // Before the gate counts this line's own hold or release.
         self.holding = !held.is_empty() || reported.as_ref().is_none_or(|r| !r.is_empty());
+        let plan = self.placed(cmd, plan, live && confirmations)?;
         // Keys for the keyboard focus, in a mode that posts them: a client that can tell is asked
         // first whether the focus is a password field (`focus.kind`). A password field, or a
         // focus it could not check, is asked about with its own reason, before any risk call.
@@ -1718,6 +1759,7 @@ impl Brain {
             if plan.told.take().is_some() {
                 plan.targets.clear();
             }
+            plan.presses = false;
             let mut again = self.assess_plain(&sent, &plan, &under, &context, frame, &held, &line);
             let outcome = match again.action {
                 Action::Deny => "block",
@@ -1782,7 +1824,8 @@ impl Brain {
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
             return Ok(self.skipped(cmd, verdict.action, &held_was));
         }
-        if moves_focus(cmd) {
+        // (A line that was refused here never reached the client, and moved nothing.)
+        if moves_focus(cmd) && s.lock().sent_cmd_id.as_deref() == Some(cmd_id) {
             let mut st = s.lock();
             st.focus_moved_t = s.now();
             st.focus_moved_serial = st.serial;
@@ -2302,6 +2345,7 @@ impl Brain {
         let frame = frames.last().cloned().ok_or(TurnError::Model("no frame".into()))?;
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
+        self.focus = None; // the app may have moved it while the model thought
         self.focus_secure = false;
         {
             let mut lane = self.draw_lane.lock().unwrap_or_else(|e| e.into_inner());
@@ -4096,8 +4140,8 @@ mod tests {
 
     #[test]
     fn a_failed_call_may_have_reached_the_app_but_a_refusal_never_did() {
-        for e in ["uia: act: The element is not available.", "input: post: Access is denied."] {
-            assert!(may_have_posted(e), "{e}");
+        for e in ["uia: act: The element is not available.", "input: post: Access is denied.", skynet_protocol::FOCUS_MOVED] {
+            assert!(may_have_posted(e) && !hands_off(e, "background") && !posted_nothing(e, "background"), "{e}");
         }
         for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
             assert!(!may_have_posted(e), "{e}");
@@ -4448,6 +4492,66 @@ mod tests {
                 assert_eq!(s.lock().gate_held, held, "{line} {before_send}");
             }
         }
+    }
+
+    /// `run_instant` maps the pointer on a frame and sends the line for that
+    /// frame, with the element table of that frame under it, although a newer
+    /// one came while the gate looked at the line.
+    #[test]
+    fn an_instant_click_keeps_its_frame_and_the_table_of_it() {
+        let (s, rx) = client_in("background");
+        let seq = s.lock().ring.newest().unwrap().seq as u32;
+        let say = |kind: &str, data: Value| {
+            s.receive_text(&json!({"type": kind, "id": "e", "session": null, "ts": 0.0, "data": data}).to_string()).unwrap();
+        };
+        say("media.frame.meta", json!({"seq": seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0, "region": [0, 0, 1280, 800], "captured": 0.5}));
+        say("ax.elements", json!({"table": "t1", "frame_seq": seq, "frame": [1280, 800],
+            "elements": [{"n": 1, "role": "button", "title": "Save", "x": 100, "y": 100, "w": 80, "h": 30}]}));
+        /// The gate's question: a newer frame and table come meanwhile.
+        struct NewFrame(Arc<Session>, u32, bool);
+        impl Decider for NewFrame {
+            fn name(&self) -> &str {
+                "new frame"
+            }
+            fn decide(
+                &mut self,
+                questions: &[crate::decider::Question],
+                _: &str,
+                _: &[crate::provider::Image],
+                _: Option<Duration>,
+            ) -> Result<Vec<crate::decider::Answer>, crate::decider::DecideError> {
+                if !std::mem::replace(&mut self.2, true) {
+                    let mut media = vec![1u8];
+                    media.extend(0.6f64.to_be_bytes());
+                    media.extend((self.1 + 1).to_be_bytes());
+                    media.extend_from_slice(include_bytes!("../../../core/fixtures/frame.jpg"));
+                    self.0.receive_binary(&media).unwrap();
+                }
+                crate::decider::FakeDecider::default().decide(questions, "", &[], None)
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                cancel.store(true, Ordering::SeqCst); // nobody answers the line
+            })
+        };
+        let intent = Intent::Click { count: 1, right: false };
+        let at = Some(skynet_protocol::brain::Point { x: 120.0, y: 110.0 });
+        run_instant(s.clone(), 1, "click".into(), intent, at, Box::new(NewFrame(s.clone(), seq, false)), cancel);
+        stop.join().unwrap();
+        let sent: Vec<Value> = rx
+            .try_iter()
+            .filter_map(|out| match out {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .collect();
+        let line = sent.iter().find(|m| m["type"] == "computer.commands").expect("no line was sent");
+        assert_eq!((&line["data"]["cmds"][0]["line"], &line["data"]["cmds"][0]["frame_seq"]), (&json!("click 120 110"), &json!(seq)));
+        assert!(s.lock().ring.newest().unwrap().seq as u32 > seq, "a newer one came");
     }
 
     /// A client that fails a line lets go of everything, and tells that before

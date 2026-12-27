@@ -538,6 +538,9 @@ impl<T: Transport> Client<T> {
         if self.b.input.tells_focus_kind() {
             capabilities.push(CAPABILITIES[2].to_string()); // focus.kind: ax.query with focus
         }
+        if self.b.input.tells_state() {
+            capabilities.push(CAP_FOCUS_ID.to_string());
+        }
         if self.cfg.display_rule != DisplayRule::Fixed {
             self.choose_display();
         }
@@ -715,7 +718,7 @@ impl<T: Transport> Client<T> {
         let read = if self.state.unread() { Focused::Unknown } else { self.b.input.focus_read()? };
         let region = self.newest_mapping().map(|m| m.region);
         let focus = privacy::focus_for_wire(&read, &self.cfg.scope, region, self.state.after());
-        let focus = focus.and_then(|f| self.state.tellable(&read, f));
+        let focus = focus.filter(|f| self.state.at_rest(f)).and_then(|f| self.state.tellable(&read, f));
         Some(self.state.read_over(focus))
     }
 

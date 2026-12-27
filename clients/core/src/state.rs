@@ -4,10 +4,11 @@
 //!
 //! Looked at with every request, twice after commands and once a second while
 //! the brain plans; never while nothing runs. Told when it changed, and once
-//! more after the last command: the brain trusts a focus only from a report
-//! that came 1.2 s after a command that may have moved it, so the focus is not
-//! read sooner either. Nobody looks once nothing runs, so a focus told then is
-//! taken back soon: the person may have moved it since.
+//! more after the last command. A command may move the focus late (a button
+//! opens a dialog), so what has it is told only 1.2 s after one; but a text
+//! field that has it a moment after a click or typed text is told at once.
+//! Nobody looks once nothing runs, so a focus told then is taken back soon:
+//! the person may have moved it since.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,8 @@ const READ_MOST: Duration = Duration::from_millis(1500);
 /// After a command that may move the focus it is not read for this long: an
 /// app may still be about to move it.
 const SETTLE: Duration = Duration::from_millis(1200);
+/// A click into a field, or text in it, needs no longer.
+const QUICK: Duration = Duration::from_millis(250);
 /// How long a focus counts that is not looked at again.
 const FRESH: Duration = Duration::from_millis(2500);
 /// The most a request waits for the focus once its frame is out.
@@ -64,6 +67,8 @@ pub(crate) struct StateLane {
     last_cmd: Option<String>,
     /// Until then a command may still move the focus.
     settled: Option<Instant>,
+    /// From then on a text field that has it counts nevertheless.
+    quick: Option<Instant>,
     pub front: Option<String>,
     focus: Option<AxFocus>,
     /// When `focus` counts no more.
@@ -109,11 +114,22 @@ impl StateLane {
     pub fn ran(&mut self, id: &str, line: &str) {
         let now = Instant::now();
         self.last_cmd = Some(id.to_string());
+        let mut soon = SOON;
         if !leaves_focus(line) {
             (self.focus, self.read) = (None, None);
             self.settled = Some(now + SETTLE);
+            self.quick = enters_field(line).then_some(now + QUICK);
+            if self.quick.is_some() {
+                soon = QUICK;
+            }
         }
-        (self.soon, self.later) = (Some(now + SOON), Some(now + LATER));
+        (self.soon, self.later) = (Some(now + soon), Some(now + LATER));
+    }
+
+    /// Whether `focus`, just read, is where the last command left it.
+    pub fn at_rest(&self, focus: &AxFocus) -> bool {
+        let early = self.read.as_ref().zip(self.settled).is_some_and(|(r, t)| r.begun < t);
+        !early || matches!(focus.role.as_str(), AxFocus::PASSWORD | "field" | "combobox" | "document" | "terminal")
     }
 
     /// `open` launched or brought up `name` while `before` was in front, which
@@ -178,9 +194,9 @@ impl StateLane {
         request || last
     }
 
-    /// Whether the last command may still move the focus.
+    /// Whether the last command may still move the focus, so that it is not looked at.
     pub fn settling(&self) -> bool {
-        self.settled.is_some_and(|t| Instant::now() < t)
+        self.quick.or(self.settled).is_some_and(|t| Instant::now() < t)
     }
 
     pub fn reads(&mut self, tell: bool, asked: bool) {
@@ -255,6 +271,16 @@ fn leaves_focus(line: &str) -> bool {
     }
 }
 
+/// A click, or text without a Tab or line break: what it leaves the focus in
+/// is most likely the field meant. (Not Return, nor pressing an element.)
+fn enters_field(line: &str) -> bool {
+    match line.split_whitespace().next() {
+        Some("click" | "double" | "focus") => true,
+        Some("type") => !["\\n", "\\r", "\\t"].iter().any(|k| line.contains(k)) && !line.contains(char::is_control),
+        _ => false,
+    }
+}
+
 /// The brain's own comparison of the app asked for with the app in front
 /// ("Chrome" is "Google Chrome").
 fn alike(a: &str, b: &str) -> bool {
@@ -279,7 +305,7 @@ mod tests {
         assert!(!s.due(true) && s.wait(true).unwrap() > Duration::from_millis(500), "then once a second");
         assert_eq!(s.wait(false), None);
         // After a command: soon, and once more for the brain to trust it.
-        s.ran("c_1", "click 1 2");
+        s.ran("c_1", "press return");
         assert!(s.settling(), "the focus is not read yet");
         assert!(!s.due(false) && s.wait(false).unwrap() <= SOON);
         std::thread::sleep(SOON);
@@ -320,6 +346,25 @@ mod tests {
         s.reads(false, true);
         s.read.as_mut().unwrap().begun -= READ_MOST;
         assert!(s.unread());
+    }
+
+    #[test]
+    fn a_text_field_counts_a_moment_after_a_click_and_a_button_only_later() {
+        let focus = |role: &str| AxFocus { role: role.into(), title: "x".into(), after_cmd: None, id: None };
+        let mut s = StateLane::default();
+        s.begin(true, true);
+        for (line, field) in [("click 1 2", true), ("type \"a b\"", true), ("type \"a\\n\"", false), ("press return", false)] {
+            s.ran("c_1", line);
+            assert!(s.settling(), "{line}");
+            s.quick = s.quick.map(|t| t - QUICK);
+            assert_eq!(s.settling(), !field, "{line}");
+            s.reads(false, true);
+            assert_eq!((s.at_rest(&focus("field")), s.at_rest(&focus("button"))), (true, false), "{line}");
+            s.settled = Some(Instant::now());
+            s.reads(false, true);
+            assert!(!s.settling() || s.quick.is_some(), "{line}");
+            assert!(s.at_rest(&focus("button")), "{line}: it had its time");
+        }
     }
 
     #[test]

@@ -149,9 +149,20 @@ the focus anew right before it posts (after the password-field check, and again
 before each later part of typed text) and compares window, element, role, name
 and process. When another element has the focus, or it cannot tell within a
 second, it posts nothing more and answers `focus_changed: ...`; the brain then
-asks the user, as for an unknown focus. A told focus vouches for one line only:
-not for the one after a Return, nor for text that goes on after a Tab or line
-break. The Rust brain asks as before about a focus without an `id`.
+asks the user, as for an unknown focus. With a key or button held the line
+fails instead and is not sent again: the client let go of it, and the line
+would be another one. A told focus vouches for one line only, and never for
+text with a Tab or line break in it. In Drive the client also looks while it
+types: before each space and every 250 ms. When the focus moved it stops with
+`focus_moved: ...` (or the password-field refusal), and `observed.typed` says
+how much was typed.
+
+A client with the capability `focus.id` tells every focus with an `id`, or does
+not tell it. The Rust brain then counts on nothing else for what a Return, Space
+or spaced text presses; what it planned itself (a field that was clicked) does
+not count. It waits up to 2.2 s for the report that follows the line before. The
+Windows client reports a text field 0.25 s after a click or text, and any other
+focus 1.35 s after a command.
 
 A brain that reads both says `request_pointer: true` in `session.created`. The
 Rust clients send neither to a brain that does not. One that sends

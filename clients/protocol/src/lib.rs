@@ -426,6 +426,14 @@ pub const NOT_SECURE_FIELD: &str =
 /// the user, as for an unknown focus.
 pub const FOCUS_CHANGED: &str = "focus_changed: the keyboard focus is not known to be where it was, so nothing was sent";
 
+/// The focus moved, or is no longer known, while text was typed: the rest was
+/// not. `CommandResult.observed.typed` counts what was.
+pub const FOCUS_MOVED: &str = "focus_moved: the keyboard focus moved while the text was typed, so only a part of it was typed";
+
+/// Capability of a client that tells the focus with an `AxFocus::id`, or not at
+/// all: the brain then counts on nothing else for what a Return presses.
+pub const CAP_FOCUS_ID: &str = "focus.id";
+
 /// Keyboard-layout refusals of a key: fixed sentences, the key is never echoed.
 pub const KEY_NOT_ON_LAYOUT: &str =
     "bad_command: that key is not on the target's keyboard layout; use type for the character";
@@ -500,8 +508,9 @@ pub fn password_refusal(error: &str) -> bool {
 
 /// Fixed `bad_command` sentences of the Rust clients (core and windows) that
 /// carry no part of the line: safe to show or keep as they are.
-pub const SAFE_BAD_COMMANDS: [&str; 28] = [
+pub const SAFE_BAD_COMMANDS: [&str; 29] = [
     FOCUS_CHANGED,
+    FOCUS_MOVED,
     SECURE_FIELD_KEYS,
     SECURE_FIELD_UNCHECKED,
     SECURE_FIELD_ELEMENT,

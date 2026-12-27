@@ -11,11 +11,12 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Focused, FrontApp, PointerAt};
 use skynet_client_core::privacy::{TargetBinding, listed_role};
-use skynet_client_core::protocol::Mode;
+use skynet_client_core::protocol::{FOCUS_MOVED, Mode};
+use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element, UIA_AriaRolePropertyId,
@@ -33,7 +34,7 @@ use windows::core::BSTR;
 use super::{desktop, front, input, probe};
 use crate::bounded::{Later, Slots, bounded, later};
 use crate::uia::control;
-use crate::{apps, secure, uia, winlist};
+use crate::{apps, keys, secure, uia, winlist};
 
 /// How long an app has to say what has the focus in it. One read at a time in
 /// each app: one that hangs is asked no more until that call came back.
@@ -147,6 +148,111 @@ pub fn now(posted_to: Option<HWND>, stopped: &dyn Fn() -> bool) -> Focused {
     answer.unwrap_or(Focused::Unknown)
 }
 
+/// Looks at the focus while Drive types a line's text: before each space or
+/// other character that presses what has the focus, and every [`LOOK_EVERY`]
+/// for the letters between. The app may move it at any time (a dialog inside
+/// the window, a password field that takes the focus). Text short enough
+/// and without a space is typed as it is, and asks nothing.
+pub struct Typing {
+    needed: bool,
+    secure_ok: bool,
+    /// The element `Input::expect_focus` named: that one and no other.
+    expected: Option<Focused>,
+    /// What had the focus when this part of the text began.
+    start: Focused,
+    looked: Instant,
+    /// Time the looks took that the pauses have not made up for yet.
+    owed: Duration,
+}
+
+/// Between two looks at the focus while letters are typed.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+impl Typing {
+    pub fn new(gaps: &[keys::AfterGap], secure_ok: bool, expected: Option<Focused>) -> Typing {
+        let long = gaps.iter().map(|g| g.ms).sum::<u64>() >= LOOK_EVERY.as_millis() as u64;
+        Typing {
+            needed: long || gaps.iter().any(|g| g.presses),
+            secure_ok,
+            expected,
+            start: Focused::Unknown,
+            looked: Instant::now(),
+            owed: Duration::ZERO,
+        }
+    }
+
+    /// A part of the text begins (the line, or what follows a Tab or line
+    /// break). Refused when a password field took the focus just now.
+    pub fn begin(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+        if !self.needed {
+            return Ok(());
+        }
+        self.start = match &self.expected {
+            Some(e) => e.clone(),
+            None => now(None, stopped),
+        };
+        self.looked = Instant::now();
+        if stopped() {
+            return Err(safety::STOPPED_BY_USER.into());
+        }
+        goes_on(&self.start, &self.start, true, self.secure_ok)
+    }
+
+    /// Whether the focus is looked at before this character.
+    pub fn due(&self, next: &keys::AfterGap) -> bool {
+        self.needed && !next.moved && (next.presses || self.looked.elapsed() >= LOOK_EVERY)
+    }
+
+    /// Looks at it. An unknown focus at the start (a dialog, a browser's page
+    /// as a whole) leaves nothing to compare: then only a password field counts.
+    pub fn check(&mut self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+        let begun = Instant::now();
+        let mut focus = now(None, stopped);
+        // Once more when it is unknown: one slow answer stops no text.
+        if focus == Focused::Unknown && self.start != Focused::Unknown && !stopped() {
+            focus = now(None, stopped);
+        }
+        if stopped() {
+            return Err(safety::STOPPED_BY_USER.into());
+        }
+        self.looked = Instant::now();
+        self.owed += begun.elapsed();
+        goes_on(&self.start, &focus, self.expected.is_some(), self.secure_ok)
+    }
+
+    /// The pause before the next character: shorter for a while after a look,
+    /// so that a long text takes about as long as without any.
+    pub fn pause(&mut self, planned: Duration) -> Duration {
+        let pause = planned.saturating_sub(self.owed).max(planned / 3);
+        self.owed = self.owed.saturating_sub(planned - pause);
+        pause
+    }
+}
+
+/// Whether text begun in `start` goes on with `focus` having the focus.
+/// `strict`: only in that very element; else also in another text field of the
+/// app (one field for each digit of a code; a page that draws its field anew).
+/// A cell of a table opens its editor with the first character.
+fn goes_on(start: &Focused, focus: &Focused, strict: bool, secure_ok: bool) -> Result<(), String> {
+    let text = |role: &str| matches!(role, "field" | "combobox" | "document" | "terminal");
+    match (start, focus) {
+        (Focused::Element { owner, .. } | Focused::Password { owner }, Focused::Password { owner: owner2 })
+            if owner != owner2 =>
+        {
+            Err(FOCUS_MOVED.into()) // another app's: not what the text was for
+        }
+        (_, Focused::Password { .. }) if !secure_ok => Err(safety::SECURE_FIELD_KEYS.into()),
+        (Focused::Password { .. }, Focused::Password { .. }) | (Focused::Unknown, _) => Ok(()),
+        // (Its name may change with what is typed: "Search, 5 results".)
+        (Focused::Element { id, owner, role, .. }, Focused::Element { id: id2, owner: owner2, role: role2, .. })
+            if owner == owner2 && (id == id2 || (text(role2) && (role == "cell" || (!strict && text(role))))) =>
+        {
+            Ok(())
+        }
+        _ => Err(FOCUS_MOVED.into()),
+    }
+}
+
 /// Drive: the element that has the system's focus, while the same window is
 /// in front before and after.
 fn system_focus() -> Focused {
@@ -258,6 +364,10 @@ fn describe(
                 _ => return None,
             }
         }
+        // The walk above takes a moment in a slow app: it must have it still.
+        if !whole && !uia.GetFocusedElement().and_then(|f| uia.CompareElements(&e, &f)).ok()?.as_bool() {
+            return None;
+        }
         let r = e.CachedBoundingRectangle().ok()?;
         Some(Focused::Element {
             role: role.into(),
@@ -364,6 +474,47 @@ fn parents(uia: &IUIAutomation, e: &IUIAutomationElement) -> Option<impl Iterato
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skynet_client_core::plan::PlannedEvent;
+
+    #[test]
+    fn text_goes_on_only_where_it_began() {
+        let owner = TargetBinding { pid: 1, start_time: 1 };
+        let el = |role: &str, id: &str| Focused::Element { role: role.into(), name: id.into(), owner, rect: [0.0; 4], id: id.into() };
+        let (field, password) = (el("field", "1"), Focused::Password { owner });
+        let on = |start: &Focused, focus: &Focused, strict, secure_ok| goes_on(start, focus, strict, secure_ok);
+        assert!(on(&field, &field, true, false).is_ok());
+        assert_eq!(on(&field, &el("field", "2"), true, false), Err(FOCUS_MOVED.into()), "the brain counted on that one");
+        assert!(on(&field, &el("field", "2"), false, false).is_ok(), "the next digit of a code");
+        for elsewhere in [el("button", "3"), Focused::Unknown] {
+            assert_eq!(on(&field, &elsewhere, false, false), Err(FOCUS_MOVED.into()), "{elsewhere:?}");
+        }
+        assert_eq!(on(&field, &password, false, false), Err(safety::SECURE_FIELD_KEYS.into()));
+        assert!(on(&password, &password, false, true).is_ok(), "the person said yes to it");
+        assert_eq!(on(&password, &password, true, false), Err(safety::SECURE_FIELD_KEYS.into()), "nobody did");
+        assert!(on(&password, &field, false, true).is_err());
+        let others = Focused::Password { owner: TargetBinding { pid: 2, start_time: 2 } };
+        assert_eq!(on(&field, &others, false, false), Err(FOCUS_MOVED.into()), "another app's is not asked about");
+        // A table's cell opens its editor; an unknown start compares nothing but passwords.
+        assert!(on(&el("cell", "B2"), &field, true, false).is_ok() && on(&el("cell", "B2"), &el("button", "3"), true, false).is_err());
+        assert!(on(&Focused::Unknown, &field, false, false).is_ok() && on(&Focused::Unknown, &Focused::Unknown, false, false).is_ok());
+        assert_eq!(on(&Focused::Unknown, &password, false, false), Err(safety::SECURE_FIELD_KEYS.into()));
+    }
+
+    #[test]
+    fn the_pauses_make_up_for_the_looks() {
+        let ms = Duration::from_millis;
+        let mut t = Typing::new(&[], false, None);
+        assert_eq!(t.pause(ms(15)), ms(15));
+        t.owed = ms(24);
+        assert_eq!([t.pause(ms(15)), t.pause(ms(15)), t.pause(ms(15)), t.pause(ms(15))], [ms(5), ms(5), ms(11), ms(15)], "never none");
+    }
+
+    #[test]
+    fn short_text_without_a_space_asks_nothing() {
+        let needed = |text: &str| Typing::new(&keys::after_gaps(&[PlannedEvent::Unicode { text: text.into() }]), false, None).needed;
+        assert!(!needed("a") && !needed("hello") && !needed(" a"));
+        assert!(needed("a b") && needed("a\n") && needed("a-long-word-of-many-letters"));
+    }
 
     #[test]
     fn a_name_goes_with_its_help_text() {
