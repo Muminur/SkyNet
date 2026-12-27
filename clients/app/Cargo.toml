@@ -21,13 +21,14 @@ serde.workspace = true
 serde_json.workspace = true
 # Update signatures: Ed25519, as the Mac and Python verify them (CNG has no EdDSA).
 ed25519-dalek = { version = "=2.2.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
 # The popover, disclosure, settings and confirm pill: declarative native UI,
 # used under its royalty-free desktop license (attribution in About). The
 # software renderer and the winit backend only: no GPU stack, builds with
-# the GNU toolchain.
+# the GNU toolchain. Windows only, as the app is: on Linux it would bring a
+# zbus with a known flaw (clients/deny.toml).
 slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
-
-[target.'cfg(windows)'.dependencies]
 # The real capture, accessibility, input and Esc-twice hooks.
 skynet-windows.workspace = true
 # The notification-area icon and its click events.
