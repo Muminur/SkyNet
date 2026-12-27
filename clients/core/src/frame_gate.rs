@@ -22,11 +22,14 @@ pub const ROWS: usize = 160;
 pub const THRESHOLD: i32 = 6;
 
 /// What only the fine grid sees counts at once in a cell that was still for
-/// this long (s) before, and for the first [`QUICK_CHANGES`] after that. Then
-/// the cell is taken for a caret or a spinner, and counts again once it has
-/// been still for this long. A caret blinks about every half second (1.2 s at
-/// the slowest setting of Windows).
-pub const RESTLESS: f64 = 1.25;
+/// this long (s) and [`STILL_LOOKS`] looks before, and for the first
+/// [`QUICK_CHANGES`] after that. Then the cell is taken for a caret or a
+/// spinner, and counts again once it has been still that long. A caret blinks
+/// about every half second (1.2 s at the slowest setting of Windows), and a
+/// look sees that up to a look later.
+pub const RESTLESS: f64 = 2.0;
+/// With slow looks a blink is not seen for as many looks as this.
+pub const STILL_LOOKS: u32 = 3;
 /// Enough for a tick that is drawn in steps.
 pub const QUICK_CHANGES: u8 = 2;
 
@@ -41,7 +44,14 @@ struct Cell {
     /// As it is, since when, and how many changes led here without a rest.
     now: Detail,
     since: f64,
+    looks: u32,
     quick: u8,
+}
+
+impl Cell {
+    fn still(&self, at: f64) -> bool {
+        at - self.since >= RESTLESS && self.looks >= STILL_LOOKS
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,37 +131,45 @@ impl FrameGate {
         out
     }
 
-    /// [`FrameGate::feed_at`] where time does not matter: a plain grid.
+    /// [`FrameGate::feed_at`] where time does not matter (a plain grid) and
+    /// all of it can be seen.
     pub fn feed(&mut self, grid: &[u8], width: u32, height: u32) -> Option<[i64; 4]> {
-        self.feed_at(grid, width, height, 0.0)
+        self.feed_at(grid, width, height, 0.0, &[])
     }
 
     /// Feed a grid seen at `at` (s, any clock that only goes forward); None
     /// when unchanged, else the changed rect `[x, y, w, h]` in a `width` x
     /// `height` frame. The first grid (or one of another size) is the whole
-    /// frame.
-    pub fn feed_at(&mut self, grid: &[u8], width: u32, height: u32, at: f64) -> Option<[i64; 4]> {
+    /// frame. `blind` ([`FrameGate::cells_in`]): cells that show nothing now.
+    /// They are not compared, and keep what they are compared with later.
+    pub fn feed_at(&mut self, grid: &[u8], width: u32, height: u32, at: f64, blind: &[bool]) -> Option<[i64; 4]> {
         let (grid, fine) = split(grid);
         let cells = fine.len() / 3;
         let same_kind = |p: &&Vec<u8>| p.len() == grid.len() && self.cells.len() == cells;
         let Some(prev) = self.last.as_ref().filter(same_kind) else {
             self.last = Some(grid.to_vec());
-            let first = |d: Detail| Cell { base: d, now: d, since: f64::NEG_INFINITY, quick: 0 };
+            let first = |d: Detail| Cell { base: d, now: d, since: at, looks: 1, quick: 0 };
             self.cells = details(fine).map(first).collect();
             return Some([0, 0, width as i64, height as i64]);
         };
         let near = |a: Detail, b: Detail| (0..3).all(|i| (a[i] as i32 - b[i] as i32).abs() <= self.threshold);
+        let hidden = |i: usize| blind.get(i) == Some(&true);
         let mut finer = vec![false; cells];
-        for ((cell, now), changed) in self.cells.iter_mut().zip(details(fine)).zip(&mut finer) {
-            if !near(now, cell.now) {
-                cell.quick = if at - cell.since >= RESTLESS { 0 } else { cell.quick.saturating_add(1) };
-                (cell.now, cell.since) = (now, at);
+        for (i, (cell, now)) in self.cells.iter_mut().zip(details(fine)).enumerate() {
+            if hidden(i) {
+                continue;
             }
-            *changed = !near(now, cell.base) && (cell.quick <= QUICK_CHANGES || at - cell.since >= RESTLESS);
+            if near(now, cell.now) {
+                cell.looks = cell.looks.saturating_add(1);
+            } else {
+                cell.quick = if cell.still(at) { 0 } else { cell.quick.saturating_add(1) };
+                (cell.now, cell.since, cell.looks) = (now, at, 1);
+            }
+            finer[i] = !near(now, cell.base) && (cell.quick <= QUICK_CHANGES || cell.still(at));
         }
         let (mut min_c, mut min_r, mut max_c, mut max_r) = (usize::MAX, usize::MAX, None::<usize>, 0usize);
         for (i, (&now, &was)) in grid.iter().zip(prev.iter()).enumerate() {
-            if (now as i32 - was as i32).abs() > self.threshold || finer.get(i) == Some(&true) {
+            if !hidden(i) && ((now as i32 - was as i32).abs() > self.threshold || finer.get(i) == Some(&true)) {
                 let (r, c) = (i / COLS, i % COLS);
                 min_c = min_c.min(c);
                 max_c = Some(max_c.map_or(c, |m| m.max(c)));
@@ -162,8 +180,11 @@ impl FrameGate {
         let max_c = max_c?;
         // Keep the baseline until a change is reported so successive small
         // updates can accumulate instead of disappearing into heartbeats.
-        self.last = Some(grid.to_vec());
-        for (cell, now) in self.cells.iter_mut().zip(details(fine)) {
+        let seen = |i: &usize| !hidden(*i);
+        let mut base = prev.clone();
+        (0..grid.len()).filter(seen).for_each(|i| base[i] = grid[i]);
+        self.last = Some(base);
+        for (_, (cell, now)) in self.cells.iter_mut().zip(details(fine)).enumerate().filter(|(i, _)| seen(i)) {
             cell.base = now;
         }
         let cw = width as f64 / COLS as f64;
@@ -178,17 +199,13 @@ impl FrameGate {
         ])
     }
 
-    /// Take `grid` as the baseline inside `rects`, in the coordinates of
-    /// `region`, the area the frame shows: what is different there now is no
-    /// change ([`crate::backend::Seen::sight`]). Everything else is still
-    /// measured against the baseline it had.
-    pub fn overlook(&mut self, grid: &[u8], region: [f64; 4], rects: &[[f64; 4]]) {
-        let (grid, fine) = split(grid);
-        let Some(last) = self.last.as_mut().filter(|l| l.len() == grid.len() && l.len() == COLS * ROWS) else {
-            return;
-        };
-        let fine: Vec<Detail> = details(fine).collect();
-        // The cells a span touches, its edges included.
+    /// Which cells the `rects` touch, in the coordinates of `region`, the area
+    /// the frame shows: for `blind` of [`FrameGate::feed_at`]. Empty without any.
+    pub fn cells_in(region: [f64; 4], rects: &[[f64; 4]]) -> Vec<bool> {
+        if rects.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![false; COLS * ROWS];
         let cells = |at: f64, len: f64, all: f64, n: usize| {
             let cell = |v: f64| (v / all * n as f64).clamp(0.0, n as f64);
             cell(at).floor() as usize..cell(at + len).ceil() as usize
@@ -196,14 +213,11 @@ impl FrameGate {
         for r in rects {
             for row in cells(r[1] - region[1], r[3], region[3], ROWS) {
                 for col in cells(r[0] - region[0], r[2], region[2], COLS) {
-                    let i = row * COLS + col;
-                    last[i] = grid[i];
-                    if let (Some(cell), Some(now)) = (self.cells.get_mut(i), fine.get(i)) {
-                        (cell.base, cell.now) = (*now, *now);
-                    }
+                    out[row * COLS + col] = true;
                 }
             }
         }
+        out
     }
 
     pub fn reset(&mut self) {
@@ -241,30 +255,32 @@ mod tests {
     }
 
     #[test]
-    fn what_is_overlooked_is_no_change_and_the_rest_still_is() {
+    fn a_blind_area_is_no_change_and_is_compared_with_what_it_was_once_it_is_seen() {
         let mut gate = FrameGate::new(6);
         let was = vec![80u8; COLS * ROWS];
         let _ = gate.feed(&was, 1280, 800);
         // The left half of a 1280 x 800 area at (100, 200) went black.
         let region = [100.0, 200.0, 1280.0, 800.0];
+        let blind = FrameGate::cells_in(region, &[[100.0, 200.0, 640.0, 800.0]]);
         let mut now = was.clone();
         for row in now.chunks_exact_mut(COLS) {
             row[..COLS / 2].fill(0);
         }
-        let left = [100.0, 200.0, 640.0, 800.0];
-        gate.overlook(&now, region, &[left]);
-        assert_eq!(gate.feed(&now, 1280, 800), None);
+        assert_eq!(gate.feed_at(&now, 1280, 800, 1.0, &blind), None);
         // A change beside it at the same time is one.
-        let mut both = was.clone();
-        both[10 * COLS + 200] = 200;
-        gate.overlook(&both, region, &[left]);
-        assert_eq!(gate.feed(&both, 1280, 800), Some([1000, 50, 5, 5]));
-        // Nothing to compare with yet, and a rect outside the area: no panic.
-        let mut fresh = FrameGate::default();
-        fresh.overlook(&was, region, &[left]);
-        assert_eq!(fresh.last(), None);
-        gate.overlook(&was, region, &[[-500.0, 0.0, 100.0, 100.0], [5000.0, 5000.0, 10.0, 10.0]]);
-        assert_eq!(gate.last(), Some(&both[..]));
+        now[10 * COLS + 200] = 200;
+        assert_eq!(gate.feed_at(&now, 1280, 800, 2.0, &blind), Some([1000, 50, 5, 5]));
+        assert_eq!(gate.feed_at(&now, 1280, 800, 3.0, &blind), None);
+        // It is seen again, as it was: no change. Something new in it is one.
+        let mut again = was.clone();
+        again[10 * COLS + 200] = 200;
+        assert_eq!(gate.feed_at(&again, 1280, 800, 4.0, &[]), None);
+        again[10 * COLS + 9] = 200;
+        assert_eq!(gate.feed_at(&again, 1280, 800, 5.0, &[]), Some([45, 50, 5, 5]));
+        // Rects outside the area, and none.
+        let out = FrameGate::cells_in(region, &[[-500.0, 0.0, 100.0, 100.0], [5000.0, 5000.0, 10.0, 10.0]]);
+        assert!(out.iter().all(|b| !b));
+        assert!(FrameGate::cells_in(region, &[]).is_empty());
     }
 
     fn paint(pixels: &mut [u8], w: usize, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, v: u8) {
@@ -344,9 +360,9 @@ mod tests {
                 gate.feed(&coarse, W as u32, H as u32);
                 points_missed += u32::from(gate.feed(&FrameGate::grid(&now, W, H, W * 4), W as u32, H as u32).is_none());
                 let mut gate = FrameGate::default();
-                gate.feed_at(&fine, W as u32, H as u32, 0.0);
+                gate.feed_at(&fine, W as u32, H as u32, 0.0, &[]);
                 let r = gate
-                    .feed_at(&FrameGate::fine_grid(&now, W, H, W * 4), W as u32, H as u32, 0.25)
+                    .feed_at(&FrameGate::fine_grid(&now, W, H, W * 4), W as u32, H as u32, 0.25, &[])
                     .unwrap_or_else(|| panic!("a {size} px tick at ({x}, {y}) is missed"));
                 assert!(r[0] >= 595 && r[1] >= 395 && r[0] + r[2] <= 625 && r[1] + r[3] <= 430, "{r:?}");
             }
@@ -355,29 +371,38 @@ mod tests {
         assert!(points_missed > 0, "the test draws nothing thin");
     }
 
-    /// The changes reported in 60 s of four looks a second at a caret, 1 px by
-    /// 16, that blinks every 530 ms, `x` px into a cell.
-    fn caret_changes(x: usize, grid: impl Fn(&[u8]) -> Vec<u8>) -> usize {
+    /// The changes reported in 60 s of a look every `every` s at a caret, 1 px
+    /// by 16, that blinks every `blink` s, `x` px into a cell.
+    fn caret_changes(x: usize, every: f64, blink: f64, grid: impl Fn(&[u8]) -> Vec<u8>) -> usize {
         let off = white();
         let mut on = off.clone();
         paint(&mut on, W, 600 + x..601 + x, 400..416, 0);
         let (off, on) = (grid(&off), grid(&on));
         let mut gate = FrameGate::default();
-        gate.feed_at(&off, W as u32, H as u32, 0.0);
-        let look = |i: usize| i as f64 * 0.25;
-        (1..=240).filter(|i| {
-            let now = if (look(*i) / 0.53) as usize % 2 == 1 { &on } else { &off };
-            gate.feed_at(now, W as u32, H as u32, look(*i)).is_some()
+        gate.feed_at(&off, W as u32, H as u32, 0.0, &[]);
+        let look = |i: usize| i as f64 * every;
+        (1..=(60.0 / every) as usize).filter(|i| {
+            let now = if (look(*i) / blink) as usize % 2 == 1 { &on } else { &off };
+            gate.feed_at(now, W as u32, H as u32, look(*i), &[]).is_some()
         }).count()
     }
 
     #[test]
     fn a_blinking_caret_does_not_flood_the_brain() {
-        let points: Vec<usize> = (0..5).map(|x| caret_changes(x, |p| FrameGate::grid(p, W, H, W * 4))).collect();
-        let fine: Vec<usize> = (0..5).map(|x| caret_changes(x, |p| FrameGate::fine_grid(p, W, H, W * 4))).collect();
-        eprintln!("a caret for 60 s, at 5 places in a cell: {points:?} changes with the points alone, {fine:?} with all");
-        for (p, f) in points.iter().zip(&fine) {
-            assert!(*f <= p + 1 + QUICK_CHANGES as usize, "{points:?} -> {fine:?}");
+        // The usual pace, looks an app slow to read makes slow, and the slowest caret of Windows.
+        for (every, blink) in [(0.25, 0.53), (0.26, 0.53), (0.4, 0.53), (0.8, 0.53), (0.25, 1.2), (0.26, 1.2), (0.8, 1.2)] {
+            let points: Vec<usize> =
+                (0..5).map(|x| caret_changes(x, every, blink, |p| FrameGate::grid(p, W, H, W * 4))).collect();
+            let fine: Vec<usize> =
+                (0..5).map(|x| caret_changes(x, every, blink, |p| FrameGate::fine_grid(p, W, H, W * 4))).collect();
+            eprintln!(
+                "a caret of {blink} s for 60 s, a look every {every} s, at 5 places in a cell: {points:?} changes with \
+                 the points alone, {fine:?} with all"
+            );
+            for (p, f) in points.iter().zip(&fine) {
+                // Slow looks can meet the caret in the same state for a while.
+                assert!(*f <= p + 6, "{points:?} -> {fine:?}");
+            }
         }
     }
 
@@ -390,16 +415,16 @@ mod tests {
             FrameGate::fine_grid(&p, W, H, W * 4)
         };
         let mut gate = FrameGate::default();
-        let mut told = |g: &[u8], at: f64| gate.feed_at(g, W as u32, H as u32, at).is_some();
+        let mut told = |g: &[u8], at: f64| gate.feed_at(g, W as u32, H as u32, at, &[]).is_some();
         assert!(told(&off, 0.0));
         assert!(told(&on, 1.0));
-        assert!(!told(&on, 1.25));
+        assert!(!told(&on, 1.25) && !told(&on, 1.5));
         assert!(told(&off, 3.0), "a while later");
         // Clicked again and again: the first ones at once, then when it rests.
         assert!(told(&on, 3.25) && told(&off, 3.5));
         assert!(!told(&on, 3.75), "it may be a caret");
         assert!(!told(&on, 4.75));
-        assert!(told(&on, 5.0), "it stays");
+        assert!(told(&on, 5.75), "it stays");
         assert!(!told(&on, 9.0));
         // The points and the fine grid keep the same baseline.
         let mut big = white();
@@ -412,17 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn what_is_overlooked_is_overlooked_in_the_fine_grid_too() {
+    fn a_blind_area_is_blind_in_the_fine_grid_too() {
         let mut p = white();
         let before = FrameGate::fine_grid(&p, W, H, W * 4);
         tick(&mut p, 601, 403, 10);
         let now = FrameGate::fine_grid(&p, W, H, W * 4);
-        let region = [0.0, 0.0, W as f64, H as f64];
+        let blind = FrameGate::cells_in([0.0, 0.0, W as f64, H as f64], &[[500.0, 300.0, 300.0, 300.0]]);
         let mut gate = FrameGate::default();
-        gate.feed_at(&before, W as u32, H as u32, 0.0);
-        gate.overlook(&now, region, &[[500.0, 300.0, 300.0, 300.0]]);
-        assert_eq!(gate.feed_at(&now, W as u32, H as u32, 1.0), None);
-        assert!(gate.feed_at(&before, W as u32, H as u32, 2.0).is_some());
+        gate.feed_at(&before, W as u32, H as u32, 0.0, &[]);
+        assert_eq!(gate.feed_at(&now, W as u32, H as u32, 1.0, &blind), None);
+        assert_eq!(gate.feed_at(&before, W as u32, H as u32, 2.0, &[]), None);
+        assert!(gate.feed_at(&now, W as u32, H as u32, 3.0, &[]).is_some());
     }
 
     #[test]

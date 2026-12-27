@@ -64,8 +64,13 @@ pub const FIRST_WAIT: Duration = Duration::from_secs(2);
 /// How long a look waits for a picture made after it began, when the newest
 /// one queued is older.
 pub const FRESH_WAIT: Duration = Duration::from_millis(50);
+/// How long it does so for all windows of an app together.
+pub const FRESH_WAIT_ALL: Duration = Duration::from_millis(200);
 /// How long it waits for a whole picture of a window that changed size.
 pub const WHOLE_WAIT: Duration = Duration::from_millis(200);
+/// A window that changed size and drew nothing since is, for this long, shown
+/// as it was before that, and the frame says so. Then it is taken as it is.
+pub const REDRAWS: Duration = Duration::from_secs(1);
 
 /// The newest picture a look has from a stream so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +87,14 @@ pub struct Newest {
     pub old_size: bool,
 }
 
-/// How long a look has waited.
+/// How long a look has waited for one stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waited {
-    /// Since it began.
-    pub look: Duration,
+    /// Since it asked the stream.
+    pub here: Duration,
+    /// How long it may wait there for a picture made after it began: at most
+    /// [`FRESH_WAIT`], less when it waited for other windows before.
+    pub fresh: Duration,
     /// Since the stream was opened.
     pub open: Duration,
 }
@@ -99,11 +107,11 @@ pub struct Waited {
 /// something is an unchanged screen, which costs no wait.
 pub fn enough(newest: Option<Newest>, seen: bool, resized: bool, patient: bool, waited: Waited) -> bool {
     match newest {
-        Some(n) if !n.whole || n.old_size => waited.look >= WHOLE_WAIT,
-        Some(n) if n.older => waited.look >= FRESH_WAIT,
+        Some(n) if !n.whole || n.old_size => waited.here >= WHOLE_WAIT,
+        Some(n) if n.older => waited.here >= waited.fresh.min(FRESH_WAIT),
         Some(_) => true,
         None if !seen => !patient || waited.open >= FIRST_WAIT,
-        None if resized => waited.look >= WHOLE_WAIT,
+        None if resized => waited.here >= WHOLE_WAIT,
         None => true,
     }
 }
@@ -136,13 +144,36 @@ pub struct Key {
     pub parts: Vec<Part>,
 }
 
-/// Where `now` differs from the look before it (`before`) because a window
-/// could not be captured, or can be again. Nothing changed on the screen
-/// there. A window that is new since then is a change, captured or not.
-pub fn sight_changes(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
-    now.iter()
-        .filter(|n| before.iter().any(|b| b.hwnd == n.hwnd && (b.serial == 0) != (n.serial == 0)))
-        .map(|n| n.keep)
+/// Where the frame of `now` is black in place of a window that was there at
+/// the look before (`before`) and cannot be captured: no change of the screen.
+/// Not where another window of the app is painted over it, and not a window
+/// that is new: that one is a change, captured or not.
+pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    for (i, p) in now.iter().enumerate().filter(|(_, p)| p.serial == 0) {
+        if before.iter().any(|b| b.hwnd == p.hwnd) {
+            let mut left = vec![p.keep];
+            for above in now[i + 1..].iter().filter(|a| a.hwnd != p.hwnd) {
+                left = left.into_iter().flat_map(|r| without(r, above.keep)).collect();
+            }
+            out.extend(left);
+        }
+    }
+    out
+}
+
+/// The parts of `r` outside `cut`, both `[x, y, w, h]`.
+fn without(r: [f64; 4], cut: [f64; 4]) -> Vec<[f64; 4]> {
+    let [l, t, rr, b] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    let (cl, ct) = (cut[0].max(l), cut[1].max(t));
+    let (cr, cb) = ((cut[0] + cut[2]).min(rr), (cut[1] + cut[3]).min(b));
+    if cl >= cr || ct >= cb {
+        return vec![r];
+    }
+    [[l, t, rr, ct], [l, cb, rr, b], [l, ct, cl, cb], [cr, ct, rr, cb]]
+        .into_iter()
+        .filter(|p| p[0] < p[2] && p[1] < p[3])
+        .map(|p| [p[0], p[1], p[2] - p[0], p[3] - p[1]])
         .collect()
 }
 
@@ -327,7 +358,8 @@ mod tests {
 
     fn waited(look_ms: u64) -> Waited {
         Waited {
-            look: Duration::from_millis(look_ms),
+            here: Duration::from_millis(look_ms),
+            fresh: FRESH_WAIT,
             open: Duration::from_secs(60),
         }
     }
@@ -341,6 +373,8 @@ mod tests {
         let fresh = Newest { older: false, ..older };
         assert!(enough(Some(fresh), true, false, true, waited(0)));
         assert!(enough(None, true, false, true, waited(0)), "an unchanged screen costs no wait");
+        let spent = Waited { fresh: Duration::ZERO, ..waited(0) };
+        assert!(enough(Some(older), true, false, true, spent), "it waited for enough other windows");
     }
 
     #[test]
@@ -358,7 +392,7 @@ mod tests {
 
     #[test]
     fn only_the_first_picture_of_a_window_is_waited_for_and_only_once() {
-        let at = |open_ms| Waited { look: Duration::from_secs(9), open: Duration::from_millis(open_ms) };
+        let at = |open_ms| Waited { here: Duration::from_secs(9), fresh: FRESH_WAIT, open: Duration::from_millis(open_ms) };
         assert!(!enough(None, false, false, true, at(1999)));
         assert!(enough(None, false, false, true, at(2000)));
         assert!(enough(None, false, false, false, at(0)), "it gave none before");
@@ -456,11 +490,18 @@ mod tests {
     #[test]
     fn a_window_going_black_is_no_change_of_the_screen_but_a_new_one_is() {
         let part = |hwnd, serial| Part { hwnd, rect: AT, keep: AT, serial };
-        assert!(sight_changes(&[part(1, 5)], &[part(1, 6)]).is_empty(), "a new picture is a change");
-        assert_eq!(sight_changes(&[part(1, 5), part(2, 3)], &[part(1, 0), part(2, 3)]), [AT], "lost");
-        assert_eq!(sight_changes(&[part(1, 0)], &[part(1, 6)]), [AT], "seen again");
-        assert!(sight_changes(&[part(1, 5)], &[part(1, 5), part(2, 0)]).is_empty(), "a window opened");
-        assert!(sight_changes(&[part(1, 0)], &[part(1, 0)]).is_empty());
+        assert!(blind(&[part(1, 5)], &[part(1, 6)]).is_empty(), "a new picture is a change");
+        assert_eq!(blind(&[part(1, 5)], &[part(1, 0)]), [AT], "lost");
+        assert_eq!(blind(&[part(1, 0)], &[part(1, 0)]), [AT], "still");
+        assert!(blind(&[part(1, 0)], &[part(1, 6)]).is_empty(), "seen again: compared with what it was");
+        assert!(blind(&[part(1, 5)], &[part(1, 5), part(2, 0)]).is_empty(), "a window opened");
+        // A dialog opens over the window in the same look: it is a change.
+        let over = [200.0, 150.0, 100.0, 100.0];
+        let dialog = Part { hwnd: 2, rect: over, keep: over, serial: 9 };
+        let around = blind(&[part(1, 5)], &[part(1, 0), dialog]);
+        let area = |r: &[f64; 4]| r[2] * r[3];
+        assert_eq!(around.iter().map(area).sum::<f64>(), area(&AT) - area(&over));
+        assert!(around.iter().all(|r| without(*r, over) == [*r]), "{around:?}");
     }
 
     #[test]

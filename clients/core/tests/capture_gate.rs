@@ -20,7 +20,7 @@ use skynet_client_core::{Client, ClientConfig};
 struct Screen {
     grid: Vec<u8>,
     taken: Option<Instant>,
-    sight: Vec<[f64; 4]>,
+    blind: Vec<[f64; 4]>,
     notes: Vec<String>,
     looks: u32,
     encodes: u32,
@@ -58,7 +58,7 @@ impl Capture for Lazy {
                 grid: Some(s.grid.clone()),
             },
             taken: s.taken.take(),
-            sight: std::mem::take(&mut s.sight),
+            blind: s.blind.clone(),
         })
     }
     fn encode(&mut self, mut frame: Frame) -> Result<Frame, String> {
@@ -79,7 +79,7 @@ fn session() -> (Client<MemTransport>, MemTransport, Rc<RefCell<Screen>>) {
     let seen = Rc::new(RefCell::new(Screen {
         grid: vec![80; COLS * ROWS],
         taken: None,
-        sight: Vec::new(),
+        blind: Vec::new(),
         notes: Vec::new(),
         looks: 0,
         encodes: 0,
@@ -155,26 +155,32 @@ fn a_window_that_went_black_is_no_change_but_what_changed_beside_it_is() {
     c.cfg.heartbeat_s = 1000.0;
     assert!(c.capture_once().unwrap());
     meta(&mut brain);
-    let black = |s: &mut Screen, v: u8| {
+    let left = |s: &mut Screen, v: u8| {
         for row in s.grid.chunks_exact_mut(COLS) {
             row[..COLS / 2].fill(v);
         }
-        s.sight = vec![[0.0, 0.0, 640.0, 800.0]];
+        s.blind = if v == 0 { vec![[0.0, 0.0, 640.0, 800.0]] } else { vec![] };
     };
-    black(&mut seen.borrow_mut(), 0);
+    left(&mut seen.borrow_mut(), 0);
     assert!(!c.capture_once().unwrap(), "not told as a change");
-    assert!(!c.capture_once().unwrap(), "nor by the next look");
     // The next heartbeat has the picture as it is, and says nothing changed.
     c.cfg.heartbeat_s = 0.0;
     assert!(c.capture_once().unwrap());
     assert_eq!(meta(&mut brain)["changed_rect"], json!([]));
-    // It is seen again while something beside it changes.
-    let mut s = seen.borrow_mut();
-    black(&mut s, 90);
-    s.grid[10 * COLS + 200] = 200;
-    drop(s);
+    seen.borrow_mut().grid[10 * COLS + 200] = 200;
     assert!(c.capture_once().unwrap());
     assert_eq!(meta(&mut brain)["changed_rect"], json!([1000, 50, 5, 5]));
+    // It is seen again, as it was before: still no change.
+    left(&mut seen.borrow_mut(), 80);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(meta(&mut brain)["changed_rect"], json!([]));
+    // Black once more, and something else is there when it is seen again.
+    left(&mut seen.borrow_mut(), 0);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(meta(&mut brain)["changed_rect"], json!([]));
+    left(&mut seen.borrow_mut(), 140);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(meta(&mut brain)["changed_rect"], json!([0, 0, 640, 800]));
 }
 
 #[test]

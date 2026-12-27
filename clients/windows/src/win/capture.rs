@@ -12,6 +12,7 @@
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -246,6 +247,8 @@ struct Ask {
     resized: bool,
     /// Its first picture is worth a wait.
     patient: bool,
+    /// [`Waited::fresh`].
+    fresh: Duration,
 }
 
 /// One open capture: an item (monitor or window), its frame pool and session,
@@ -261,6 +264,10 @@ struct Stream {
     last: Option<Bgra>,
     /// When that was taken.
     taken: Instant,
+    /// The window changed size then, and has drawn nothing at the new one.
+    resized: Option<Instant>,
+    /// Private mode: when the window was last known to be the target's.
+    owned: Instant,
     /// The last frame's number, of all streams (`NEXT_FRAME`): unchanged
     /// while Windows sent nothing new, and never one another stream had.
     serial: u64,
@@ -294,6 +301,8 @@ impl Stream {
             staging: None,
             last: None,
             taken: Instant::now(),
+            resized: None,
+            owned: Instant::now(),
             serial: 0,
             opened: Instant::now(),
             read: Instant::now(),
@@ -313,6 +322,9 @@ impl Stream {
     /// a part of a window that keeps growing rather than nothing.
     fn latest(&mut self, d3d: &D3d, ask: Ask, part_will_do: bool, times: &mut Timings) -> Result<(), Miss> {
         self.read = Instant::now();
+        if ask.resized {
+            self.resized = Some(ask.began);
+        }
         let had = self.last.as_ref().map(|b| (b.width as i32, b.height as i32));
         let mut best: Option<Picture> = None;
         let mut found_old = false;
@@ -370,7 +382,8 @@ impl Stream {
                 times.queued.add(ask.began - p.taken);
             }
             let waited = Waited {
-                look: ask.began.elapsed(),
+                here: self.read.elapsed(),
+                fresh: ask.fresh,
                 open: self.opened.elapsed(),
             };
             if frame::enough(newest, self.last.is_some(), ask.resized, ask.patient, waited) {
@@ -392,6 +405,9 @@ impl Stream {
             (None, Some(queued)) => Self::read_back(d3d, &mut self.staging, queued, p.size, times)?,
             (None, None) => return Err(Miss::Nothing),
         };
+        if !ask.resized || had != Some((p.size.Width, p.size.Height)) {
+            self.resized = None;
+        }
         self.last = Some(img);
         self.taken = p.taken;
         self.serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
@@ -516,7 +532,7 @@ fn enumerate(names: &mut layout::Names, ids: &mut MonitorIds) -> Vec<(isize, Mon
     let mut found: Vec<RawMonitor> = Vec::new();
     // SAFETY: the callback only pushes into `found`, which outlives the call.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    layout::describe(&found, names.of(&found, path_names), ids)
+    layout::describe(&found, names.of(&found, Instant::now(), path_names), ids)
 }
 
 /// The monitors as Settings lists them (name, size, scale), the primary first.
@@ -556,7 +572,15 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Windows with a stream that were not the target's, or not on screen,
+    /// when the session listed the windows: what their streams hold may be
+    /// another app's (a Store frame can change hands), so they are closed.
+    astray: RefCell<Vec<isize>>,
 }
+
+/// A window's stream that was not looked at for this long is opened again:
+/// nobody knows whose the window was meanwhile.
+const UNCHECKED: Duration = Duration::from_secs(1);
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
@@ -581,6 +605,7 @@ impl WinCapture {
             times: Timings::default(),
             streams: HashMap::new(),
             target,
+            astray: Default::default(),
         })
     }
 
@@ -707,7 +732,7 @@ impl WinCapture {
             // SAFETY: a monitor handle from EnumDisplayMonitors, just now.
             unsafe { Self::interop()?.CreateForMonitor(HMONITOR(handle as *mut _)) }.map_err(err("monitor item"))
         };
-        let ask = Ask { began, resized: false, patient: true };
+        let ask = Ask { began, resized: false, patient: true, fresh: frame::FRESH_WAIT };
         if let Err(e) = self.read_stream(key, item, ask) {
             self.streams.remove(&key);
             return Err(e);
@@ -753,10 +778,13 @@ impl WinCapture {
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             pid == target.pid && probe::start_time(pid) == Some(target.start_time)
         };
+        let astray = self.astray.take();
+        self.streams.retain(|k, s| *k < 0 || (!astray.contains(k) && s.owned.elapsed() < UNCHECKED));
         let windows = probe::windows();
         let mut wanted: Vec<(isize, [f64; 4], Vec<[f64; 4]>)> = Vec::new();
         for (hwnd, rect) in winlist::paint_order(&windows, target) {
             if !owned(hwnd) {
+                self.streams.remove(&hwnd);
                 if !still_there(hwnd) {
                     continue; // a menu or tooltip that closed since the list was read
                 }
@@ -768,6 +796,7 @@ impl WinCapture {
             }
         }
         if wanted.is_empty() {
+            self.streams.retain(|k, _| *k < 0);
             return Err(NONE.into());
         }
         // Close streams of windows that are gone; the monitor streams stay.
@@ -788,18 +817,22 @@ impl WinCapture {
             }
         }
         let mut parts: Vec<Part> = Vec::new();
+        let mut fresh = frame::FRESH_WAIT_ALL;
         for (hwnd, rect, kept) in wanted {
+            let asked = Instant::now();
             let read = if self.streams.contains_key(&hwnd) || self.unseen.may_open(hwnd, began) {
                 let resized = |p: &Part| p.hwnd == hwnd && p.rect[2..] != rect[2..];
                 let ask = Ask {
                     began,
                     resized: self.shown.iter().any(resized),
                     patient: !self.unseen.has(hwnd),
+                    fresh,
                 };
                 self.read_stream(hwnd, item(hwnd), ask)
             } else {
                 Err("tried a moment ago".into())
             };
+            fresh = fresh.saturating_sub(asked.elapsed().min(frame::FRESH_WAIT));
             let serial = match read {
                 Ok(()) => {
                     if self.unseen.captured(hwnd) {
@@ -810,6 +843,20 @@ impl WinCapture {
                 // It closed meanwhile (a menu, a tooltip): the frame shows what
                 // is left of the app.
                 Err(_) if !still_there(hwnd) => continue,
+                // No window's fault: the next look tries again.
+                Err(e) if self.d3d.lost() => return Err(e),
+                // A see-through window that never had a picture covers nothing
+                // on the screen as far as anyone can tell, and may be as
+                // large as the app: what is below it is shown.
+                Err(e) if see_through(hwnd) && !self.shown.iter().any(|p| p.hwnd == hwnd) => {
+                    if self.unseen.failed(hwnd, began) {
+                        self.notes.push(format!(
+                            "a see-through window of the app gives no picture and is left out ({} x {}): {e}",
+                            rect[2], rect[3]
+                        ));
+                    }
+                    continue;
+                }
                 Err(e) => {
                     if self.unseen.failed(hwnd, began) {
                         self.notes.push(format!(
@@ -827,9 +874,12 @@ impl WinCapture {
                 self.streams.remove(&hwnd);
                 continue;
             }
+            if let Some(s) = self.streams.get_mut(&hwnd) {
+                s.owned = Instant::now();
+            }
             parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial }));
         }
-        if parts.is_empty() {
+        if parts.is_empty() && !live.iter().any(|h| self.unseen.has(*h)) {
             return Err(NONE.into());
         }
         if parts.iter().all(|p| p.serial == 0) {
@@ -889,12 +939,18 @@ impl WinCapture {
 
     /// When the pixels of a frame that are new since the last one were taken,
     /// if before `began` (the oldest of them). What is not new shows the
-    /// screen as it is: Windows had nothing newer when it was asked.
+    /// screen as it is: Windows had nothing newer when it was asked. Except a
+    /// window that changed size and drew nothing since ([`frame::REDRAWS`]).
     fn taken(&self, key: &Key, began: Instant) -> Option<Instant> {
         key.parts
             .iter()
-            .filter(|p| p.serial != 0 && !self.shown.iter().any(|s| s.serial == p.serial))
-            .filter_map(|p| self.streams.get(&p.hwnd).map(|s| s.taken))
+            .filter(|p| p.serial != 0)
+            .filter_map(|p| self.streams.get(&p.hwnd))
+            .filter(|s| {
+                let waits = s.resized.is_some_and(|t| began.saturating_duration_since(t) < frame::REDRAWS);
+                waits || !self.shown.iter().any(|p| p.serial == s.serial)
+            })
+            .map(|s| s.taken)
             .filter(|t| *t < began)
             .min()
     }
@@ -903,6 +959,11 @@ impl WinCapture {
 /// The window is still on screen, asked again after its capture failed.
 fn still_there(hwnd: isize) -> bool {
     winlist::still_there(&probe::raw_windows(), hwnd)
+}
+
+/// WS_EX_LAYERED.
+fn see_through(hwnd: isize) -> bool {
+    probe::raw_windows().iter().any(|w| w.hwnd == hwnd && w.layered)
 }
 
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
@@ -941,7 +1002,11 @@ impl Capture for WinCapture {
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
-        probe::windows().into_iter().map(|(_, w)| w).collect()
+        let windows = probe::windows();
+        let ours = |h: &isize| windows.iter().any(|(w, i)| w == h && Some(i.owner) == self.target && i.on_screen);
+        let astray = self.streams.keys().filter(|k| **k >= 0 && !ours(k));
+        self.astray.borrow_mut().extend(astray);
+        windows.into_iter().map(|(_, w)| w).collect()
     }
 
     fn show_again(&mut self, target: TargetBinding) -> bool {
@@ -966,7 +1031,7 @@ impl Capture for WinCapture {
             Some(keep) => self.own_windows(display, plan, keep, began)?,
         };
         let taken = self.taken(&key, began);
-        let sight = frame::sight_changes(&self.shown, &key.parts);
+        let blind = frame::blind(&self.shown, &key.parts);
         let ready = match before {
             Some(r) if r.key == key => {
                 self.times.reused += 1;
@@ -983,7 +1048,7 @@ impl Capture for WinCapture {
             grid: Some(ready.grid.clone()),
         };
         self.ready = Some(ready);
-        Ok(Seen { frame, taken, sight })
+        Ok(Seen { frame, taken, blind })
     }
 
     fn encode(&mut self, mut frame: Frame) -> Result<Frame, String> {

@@ -416,30 +416,8 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
-/// How often in a row a read is given up because it missed a window that the
-/// read before it had. The session empties its list at the third failed read
-/// in a row, so before that the windows that do answer are told alone.
-const PARTIAL_MOST: u32 = 2;
-
-/// Whether a read that missed the windows `missed` counts as failed although
-/// others were read. The list the brain has from before (`had`) then stays:
-/// it asks the person before a click on a "Delete" by the names in it, and
-/// one without the missed window would let that click through.
-pub fn partial_failed(missed: &[isize], had: &[isize], given_up: u32) -> bool {
-    given_up < PARTIAL_MOST && missed.iter().any(|h| had.contains(h))
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_read_without_a_window_it_had_before_counts_as_failed_but_not_for_good() {
-        assert!(super::partial_failed(&[1], &[1, 2], 0));
-        assert!(super::partial_failed(&[1], &[1, 2], 1));
-        assert!(!super::partial_failed(&[1], &[1, 2], 2), "the windows that answer are told then");
-        assert!(!super::partial_failed(&[3], &[1, 2], 0), "never read: nothing is lost by leaving it out");
-        assert!(!super::partial_failed(&[], &[1, 2], 0));
-    }
-
     use super::*;
     use skynet_client_core::privacy::element_table;
 

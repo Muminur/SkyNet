@@ -410,10 +410,10 @@ fn a_private_frame_is_the_app_alone_at_its_place_and_whole_after_it_grew() {
 }
 
 #[test]
-fn a_window_that_shows_nothing_is_black_and_holds_nothing_up() {
+fn a_window_that_never_painted_covers_nothing_and_holds_nothing_up() {
     let Some(_desktop) = enabled() else { return };
     let fx = Fixture::start(&["--unpainted=9000"]);
-    let second = fx.window("SkyNetFixtureUnpainted").bounds;
+    fx.window("SkyNetFixtureUnpainted"); // on screen as far as every call can tell
     let mut c = WinCapture::new(Some(fx.target)).unwrap();
     let begun = Instant::now();
     let (look, region) = fx.look(&mut c);
@@ -422,17 +422,17 @@ fn a_window_that_shows_nothing_is_black_and_holds_nothing_up() {
     eprintln!("the first look took {first:?}; notes {notes:?}");
     assert!(first < Duration::from_millis(3500), "{first:?}");
     assert!(
-        notes.iter().any(|n| n.contains("could not be captured and is left black")),
+        notes.iter().any(|n| n.contains("gives no picture and is left out")),
         "Windows gave a picture of a window that never painted, so this test shows nothing: {notes:?}"
     );
-    assert!(look.sight.is_empty(), "nothing was seen before");
+    assert!(look.blind.is_empty(), "nothing in the frame is unknown");
     // Global points in the main window, where the second one covers it, and in the second alone.
     let (main, both, alone) = ((420, 300), (530, 250), (650, 350));
     let pixel = |c: &WinCapture, region: [f64; 4], p: (i32, i32)| {
         at(c.pixels().expect("not encoded yet"), p.0 - region[0] as i32, p.1 - region[1] as i32)
     };
     assert_eq!(pixel(&c, region, main), [255, 255, 255], "the window that can be captured is there");
-    assert_eq!(pixel(&c, region, both), [0, 0, 0], "not the window below");
+    assert_eq!(pixel(&c, region, both), [255, 255, 255], "as on the screen: the window below shows");
     assert_eq!(pixel(&c, region, alone), [0, 0, 0]);
     for i in 0..8 {
         std::thread::sleep(Duration::from_millis(100));
@@ -442,21 +442,17 @@ fn a_window_that_shows_nothing_is_black_and_holds_nothing_up() {
     }
     assert!(c.notes().is_empty(), "told once");
 
-    // It paints at last: in the next frame, and no change of the screen.
+    // It paints at last: it is in the next frame.
     fx.wait_for("painted");
     let end = Instant::now() + Duration::from_secs(5);
-    let mut sight = Vec::new();
     loop {
         pump(100);
-        let (look, region) = fx.look(&mut c);
-        sight.extend(look.sight);
+        let (_, region) = fx.look(&mut c);
         if pixel(&c, region, alone) == [255, 255, 255] {
             break;
         }
         assert!(Instant::now() < end, "its first picture never came");
     }
-    let [l, t, r, b] = second.map(f64::from);
-    assert!(sight.contains(&[l, t, r - l, b - t]), "what differs there is only that it is seen now: {sight:?}");
     assert!(c.notes().iter().any(|n| n.contains("is captured now")));
 }
 

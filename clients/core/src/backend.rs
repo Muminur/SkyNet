@@ -34,10 +34,10 @@ pub struct Seen {
     /// newest picture the OS had is an older one). None: they show the screen
     /// as it was when the look began.
     pub taken: Option<Instant>,
-    /// Where (global points) the picture differs from the last look's because
-    /// a window could not be captured, or can be again: what is different
-    /// there is no change of the screen.
-    pub sight: Vec<[f64; 4]>,
+    /// Where (global points) the picture is black because a window that was
+    /// there before cannot be captured now. That is no change of the screen:
+    /// the area is compared again once it can be seen.
+    pub blind: Vec<[f64; 4]>,
 }
 
 impl From<Frame> for Seen {
@@ -45,7 +45,7 @@ impl From<Frame> for Seen {
         Seen {
             frame,
             taken: None,
-            sight: Vec::new(),
+            blind: Vec::new(),
         }
     }
 }
@@ -129,6 +129,12 @@ pub trait Accessibility {
     /// the backend reads at once, or a part that could not be read): the
     /// table made of it then says there is more (`truncated`).
     fn cut(&self) -> bool {
+        false
+    }
+    /// Whether the last `tree` lacks a whole window that did not answer. A
+    /// table without it would let a click on a "Delete" in there through
+    /// without a question, so the brain keeps the one it has for a while.
+    fn missed_window(&self) -> bool {
         false
     }
     /// The person's Stop (`Client::set_stop_flag`). A backend that waits on

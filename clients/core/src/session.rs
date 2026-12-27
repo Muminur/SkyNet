@@ -875,8 +875,8 @@ impl<T: Transport> Client<T> {
                     self.gate.reset();
                     self.gate_view = Some(view);
                 }
-                self.gate.overlook(grid, plan.region, &seen.sight);
-                match self.gate.feed_at(grid, frame.width, frame.height, called) {
+                let blind = FrameGate::cells_in(plan.region, &seen.blind);
+                match self.gate.feed_at(grid, frame.width, frame.height, called, &blind) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
                     None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
@@ -983,6 +983,18 @@ impl<T: Transport> Client<T> {
             let (reads, all, longest) = self.read_times;
             self.read_times = (reads + 1, all + took, longest.max(took));
             match read {
+                // As a failed read, but the third time the windows that do
+                // answer are listed.
+                Ok(tree) if self.b.ax.missed_window() => {
+                    if self.failed_reads + 1 < FAILED_READS_EMPTY
+                        && self.last_table.as_ref().is_some_and(|(listed, _)| !listed.is_empty())
+                    {
+                        self.failed_reads += 1;
+                        self.note(format!("{ELEMENTS_NOT_READ}: a window of the app did not answer"));
+                        return Ok(());
+                    }
+                    Some(tree)
+                }
                 Ok(tree) => {
                     self.failed_reads = 0;
                     Some(tree)
