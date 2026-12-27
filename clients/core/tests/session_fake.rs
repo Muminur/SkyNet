@@ -1433,13 +1433,57 @@ fn the_state_follows_commands_and_rests_with_them() {
     c.pump(T).unwrap();
     assert_eq!(sent_until(&mut brain, "computer.command.results")[0].1["held"], json!([]));
 
-    let told = states(&mut c, &mut brain, Duration::from_millis(1700));
+    // Not before the brain trusts it: the app may still be moving it.
+    let reads = |h: &FakeHandles| h.desk.borrow().as_ref().unwrap().reads.len();
+    let before = reads(&h);
+    assert!(states(&mut c, &mut brain, Duration::from_millis(900)).is_empty());
+    assert_eq!(reads(&h), before);
+    let told = states(&mut c, &mut brain, Duration::from_millis(800));
     let want = json!({"held": [], "frontmost_app": "Editor", "drive_consent": true,
                       "ax_focus": {"role": "field", "title": "Name", "after_cmd": "c_0002"}});
-    assert_eq!(told, [want.clone(), want], "once soon, once when the brain trusts it");
-    let reads = h.desk.borrow().as_ref().unwrap().reads.len();
+    assert_eq!(told, [want]);
+    assert_eq!(reads(&h), before + 1);
+    // Then nobody looks, and the focus is taken back: the person may move it.
     assert!(states(&mut c, &mut brain, Duration::from_millis(1300)).is_empty());
-    assert_eq!(h.desk.borrow().as_ref().unwrap().reads.len(), reads, "nothing is asked while nothing runs");
+    let told = states(&mut c, &mut brain, Duration::from_millis(1500));
+    assert_eq!(told, [json!({"held": [], "frontmost_app": "Editor", "drive_consent": true})]);
+    assert_eq!(reads(&h), before + 1, "nothing is asked while nothing runs");
+}
+
+/// After `open` the app from before is not told to be in front any more before
+/// the line's result goes out, or a "done" right behind it would be refused.
+#[test]
+fn the_app_an_open_replaces_is_taken_back_before_the_result() {
+    let desk = FakeDesk { front: front(OTHER, "Editor"), focus: Some(Focused::Unknown), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, false, true, desk);
+    h.launcher.borrow_mut().shortcuts.push(Shortcut { name: "Slack".into(), path: r"C:\S\Slack.lnk".into() });
+    c.capture_for_request().unwrap();
+    c.send_text("open it").unwrap();
+    assert_eq!(sent_until(&mut brain, "input.text.append")[0].1["frontmost_app"], "Editor");
+    brain.say("computer.commands", json!({"cmds": open("Slack", Mode::Drive)}));
+    c.pump(T).unwrap();
+    let sent = sent_until(&mut brain, "computer.command.results");
+    assert_eq!((sent[0].0.as_str(), &sent[0].1["frontmost_app"]), ("client.state", &Value::Null), "{sent:?}");
+    // It never came: that is told once it had its time.
+    assert!(states(&mut c, &mut brain, Duration::from_millis(900)).iter().all(|s| s["frontmost_app"].is_null()));
+    let told = states(&mut c, &mut brain, Duration::from_millis(800));
+    assert_eq!(told.last().unwrap()["frontmost_app"], "Editor");
+}
+
+/// A request asks for the focus anew: an answer still on its way says what it
+/// was before the person asked.
+#[test]
+fn a_request_does_not_go_with_a_focus_from_before_it() {
+    let desk = FakeDesk { front: front(APP, "Editor"), focus: None, ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, false, true, desk);
+    c.capture_for_request().unwrap(); // its read never ends
+    let reads = h.desk.borrow().as_ref().unwrap().reads.len();
+    c.capture_for_request().unwrap();
+    assert_eq!(h.desk.borrow().as_ref().unwrap().reads.len(), reads + 1);
+    c.send_text("press enter").unwrap();
+    for (kind, data) in sent_until(&mut brain, "input.text.append") {
+        assert!(kind != "client.state" || data.get("ax_focus").is_none(), "{data}");
+    }
 }
 
 /// While the brain plans, a change is told within about a second; the same

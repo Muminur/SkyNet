@@ -692,37 +692,30 @@ impl<T: Transport> Client<T> {
     /// Looks at the app in front, and begins to read the focus. A session that
     /// posts nothing asks no app for its focus.
     fn look(&mut self, request: bool) {
-        let reading = self.state.reading();
-        if !self.state.on || self.stopped || (reading && !request) {
+        if !self.state.on || self.stopped {
             return;
         }
+        let tell = self.state.look(request);
         let front = self.b.input.front_app();
         let display = self.b.capture.display_bounds(self.cfg.scope.display());
         let name = privacy::frontmost_for_wire(front.as_ref(), &self.cfg.scope, display);
         self.state.front = match front.zip(name) {
-            Some((f, name)) if self.binding().is_none() => self.state.front_name(name, f.owner),
-            named => named.map(|(_, name)| name),
+            Some((f, name)) => self.state.front_name(name, f.owner),
+            None => None,
         };
-        if reading {
-            return; // its answer goes with this request, or comes later
-        }
-        let tell = self.state.look(request);
-        if !self.cfg.mode.posts_nothing() {
+        let ask = !self.cfg.mode.posts_nothing() && !self.state.settling();
+        if ask {
             self.b.input.begin_focus_read(self.cfg.mode, self.binding());
         }
-        self.state.reads(tell);
+        self.state.reads(tell, ask);
     }
 
     /// The focus read in progress, when it is over. True when none goes on.
     fn take_focus(&mut self) -> Option<bool> {
-        let read = match self.cfg.mode.posts_nothing() || self.state.overdue() {
-            true => Focused::Unknown,
-            false => self.b.input.focus_read()?,
-        };
-        let (after, tell) = self.state.read_over();
+        let read = if self.state.unread() { Focused::Unknown } else { self.b.input.focus_read()? };
         let region = self.newest_mapping().map(|m| m.region);
-        self.state.focus = privacy::focus_for_wire(&read, &self.cfg.scope, region, after);
-        Some(tell)
+        let focus = privacy::focus_for_wire(&read, &self.cfg.scope, region, self.state.after());
+        Some(self.state.read_over(focus))
     }
 
     /// What a request goes with: the state as it is now, its focus only when
@@ -734,8 +727,7 @@ impl<T: Transport> Client<T> {
         let end = Instant::now() + state::REQUEST_WAIT;
         while self.state.reading() && self.take_focus().is_none() {
             if self.stop.raised() || Instant::now() >= end {
-                self.state.focus = None;
-                break;
+                break; // unknown so far
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -748,7 +740,7 @@ impl<T: Transport> Client<T> {
             held: self.b.input.held(),
             frontmost_app: self.state.front.clone(),
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: self.state.focus.clone(),
+            ax_focus: self.state.focus(),
         };
         if self.state.tells(&state, tell) { self.send(ev::CLIENT_STATE, &state) } else { Ok(()) }
     }
@@ -757,6 +749,9 @@ impl<T: Transport> Client<T> {
     fn step_state(&mut self) -> Result<(), String> {
         if !self.state.on || self.stopped {
             return Ok(());
+        }
+        if self.state.expire() {
+            self.tell_state(false)?;
         }
         if self.state.reading() {
             return self.take_focus().map_or(Ok(()), |tell| self.tell_state(tell));
@@ -1285,7 +1280,7 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
-            self.state.ran(&c.cmd_id);
+            self.state.ran(&c.cmd_id, &c.line);
             self.finished.push(result);
             self.queue.pop_front();
             if self.queue.is_empty() {
@@ -1301,7 +1296,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_results(&mut self) -> Result<(), String> {
-        // Before the results: the brain checks its next line by what is held.
+        // Before the results: the brain checks its next line by what is held,
+        // and "done" by the app in front.
         if self.state.on && !self.state.told_held(&self.b.input.held()) {
             self.tell_state(false)?;
         }
@@ -1733,9 +1729,7 @@ impl<T: Transport> Client<T> {
         if mode == Mode::Drive
             && let Some(app) = found.app_name()
         {
-            if launched {
-                self.state.opened(&app, before);
-            }
+            self.state.opened(&app, before);
             observed["opened_app"] = json!(app);
         }
         // Asked to show itself again; an app that hangs does not.

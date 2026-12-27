@@ -24,7 +24,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_STYLE, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowLongPtrW, IsWindowVisible,
+    GW_OWNER, GWL_STYLE, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, IsWindowVisible,
 };
 use windows::core::BSTR;
 
@@ -56,8 +57,17 @@ fn app_name(pid: u32) -> Option<String> {
     Some(known.clone().filter(|d| !d.trim().is_empty()).unwrap_or_else(|| apps::exe_stem(&image).to_string()))
 }
 
+/// The window asks to be left out of pictures of the screen, so of what is in
+/// it nothing is told that the frames do not show.
+fn hides(h: HWND) -> bool {
+    let mut affinity = 0;
+    // SAFETY: fills `affinity`; a window that is gone is an error.
+    unsafe { GetWindowDisplayAffinity(h, &mut affinity) }.is_ok() && affinity != 0
+}
+
 /// The app in front; with a window of this process in front, the one that
 /// gets the front back ([`front::behind`]). None for Windows' own surfaces.
+/// Without its name when its window [`hides`].
 pub fn front_app() -> Option<FrontApp> {
     let h = front::behind()?;
     let raw = probe::raw_window(h);
@@ -65,7 +75,8 @@ pub fn front_app() -> Option<FrontApp> {
         return None;
     }
     let (pid, _) = winlist::owner(&raw);
-    Some(FrontApp { owner: binding(pid)?, name: app_name(pid), rect: raw.rect() })
+    let name = if hides(h) { None } else { app_name(pid) };
+    Some(FrontApp { owner: binding(pid)?, name, rect: raw.rect() })
 }
 
 /// Where the pointer is now, in physical pixels, and the app under it. None
@@ -203,7 +214,7 @@ fn describe(
         let web = secure::web_framework(&text(e.CachedFrameworkId())) || secure::web_class(&text(e.CachedClassName()));
         let role = uia::role(control_type);
         let page = web && secure::bare_focus(control_type, false);
-        if !listed_role(role) || page || (whole && !single(control_type)) || in_dialog(&uia, &e, root) {
+        if !listed_role(role) || page || (whole && !single(control_type)) || hides(root) || in_dialog(&uia, &e, root) {
             return None;
         }
         // As in the element table: with a password field inside it is one.
@@ -215,13 +226,23 @@ fn describe(
             }
         }
         let r = e.CachedBoundingRectangle().ok()?;
-        let name = Some(text(e.CachedName())).filter(|n| !n.trim().is_empty());
         Some(Focused::Element {
             role: role.into(),
-            name: name.unwrap_or_else(|| text(e.CachedHelpText())),
+            name: full_name(&text(e.CachedName()), &text(e.CachedHelpText())),
             owner,
             rect: [r.left, r.top, r.right - r.left, r.bottom - r.top].map(f64::from),
         })
+    }
+}
+
+/// The element's name with its help text, which may say what the name does
+/// not (a bin for a name, "Delete" for the help): the gate judges by both.
+fn full_name(name: &str, help: &str) -> String {
+    let part = |t: &str| t.trim().chars().take(95).collect::<String>();
+    match (part(name), part(help)) {
+        (name, help) if help.is_empty() || name.contains(&help) => name,
+        (name, help) if name.is_empty() => help,
+        (name, help) => format!("{name} ({help})"),
     }
 }
 
@@ -280,19 +301,35 @@ fn parent_dialog(uia: &IUIAutomation, e: &IUIAutomationElement, root: HWND) -> O
                 Err(none) if input::nothing_found(&none) => return Some(false),
                 Err(_) => return None,
             };
-            if here.CachedNativeWindowHandle().is_ok_and(|h| h == root) {
-                return Some(false);
-            }
+            let top = here.CachedNativeWindowHandle().is_ok_and(|h| h == root);
             let aria = here.CachedAriaRole().unwrap_or_default().to_string().to_ascii_lowercase();
             let dialog = here.GetCachedPropertyValue(UIA_IsDialogPropertyId);
-            if here.CachedControlType().ok()?.0 == control::WINDOW
+            if (!top && here.CachedControlType().ok()?.0 == control::WINDOW)
                 || here.CachedIsPassword().ok()?.as_bool()
                 || aria.contains("dialog")
                 || dialog.is_ok_and(|v| bool::try_from(&v).unwrap_or(false))
             {
                 return Some(true);
             }
+            if top {
+                return Some(false);
+            }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_goes_with_its_help_text() {
+        assert_eq!(full_name(" Save ", ""), "Save");
+        assert_eq!(full_name("", "Delete item"), "Delete item");
+        assert_eq!(full_name("\u{e74d}", "Delete item"), "\u{e74d} (Delete item)");
+        assert_eq!(full_name("Save as", "Save"), "Save as");
+        let long = full_name(&"n".repeat(500), &"h".repeat(500));
+        assert!(long.len() < 200 && long.ends_with("h)"), "neither pushes the other out");
     }
 }

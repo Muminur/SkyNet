@@ -124,11 +124,14 @@ by its role alone). It is what lets the brain press Return without asking, and
 notice that an opened app is not in front. A client that cannot tell what has
 the focus leaves `ax_focus` out, and the brain then asks as for an unknown one;
 the Windows app does so too for a focus in a dialog (its name does not say what
-"OK" does) and for a browser's page as a whole. The Windows app and
-`skynet-windows` send it with each request, 0.12 s and 1.35 s after commands (a
-focus counts for the brain only 1.2 s after a line that may have moved it) and,
-while the brain plans, when a look once a second finds a change. The Linux
-client does not send it.
+"OK" does), for a browser's page as a whole and in a window that is kept out of
+screen captures. The Windows app and `skynet-windows` send it with each request,
+0.12 s and 1.35 s after commands (the focus only then: it counts for the brain
+only 1.2 s after a line that may have moved it) and, while the brain plans, when
+a look once a second finds a change. When nothing runs nobody looks, and the
+focus told last is taken back after 2.5 s. After `open` the app in front before
+it is no longer told at once, before the line's result. The Linux client does
+not send it.
 
 `pointer` on `input.text.append` and `input.audio.end` is where the pointer was
 when the person asked, in the global coordinates of `session.create.displays`.

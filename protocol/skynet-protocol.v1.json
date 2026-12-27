@@ -304,7 +304,7 @@
                      "description": "The focused element of the target app (the frontmost app without a target): what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value. A password field is told by its role (password, or one that contains secure) and has an empty title.",
                      "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}}
       },
-      "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}, {"held": [], "frontmost_app": "Notepad", "ax_focus": {"role": "field", "title": "Text editor", "after_cmd": "c_0004"}}]
+      "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}, {"held": [], "frontmost_app": "Notepad", "pointer": {"x": 600, "y": 400}, "ax_focus": {"role": "field", "title": "Text editor", "after_cmd": "c_0004"}}]
     },
     "FrameMeta": {
       "x-events": ["media.frame.meta"], "x-direction": "client-to-brain", "x-swift": "FrameMeta",

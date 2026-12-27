@@ -288,7 +288,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
 }
 
 /// The most characters of a name in `client.state`.
-const MAX_STATE_NAME: usize = 100;
+const MAX_STATE_NAME: usize = 200;
 
 fn state_name(name: &str) -> String {
     name.trim().chars().take(MAX_STATE_NAME).collect()
@@ -327,7 +327,9 @@ pub fn focus_for_wire(focused: &Focused, scope: &CaptureScope, region: Option<[f
             let shown = x <= cx && cx < x + w && y <= cy && cy < y + h;
             let title = state_name(name);
             let text = matches!(role.as_str(), "field" | "combobox" | "document" | "terminal");
-            (shown && (text || !title.is_empty())).then(|| AxFocus { role: role.clone(), title, after_cmd: after })
+            // (A glyph is no name either: the brain leaves it out.)
+            let named = title.chars().any(char::is_alphanumeric);
+            (shown && (text || named)).then(|| AxFocus { role: role.clone(), title, after_cmd: after })
         }
         _ => None,
     }
@@ -525,7 +527,9 @@ mod tests {
         let (private, full) = (private(), CaptureScope::FullScreen { display: 1 });
         assert_eq!(told(el("button", "Save", APP, -90.0), &private), some("button", "Save"));
         assert_eq!(told(el("field", "", APP, 0.0), &private), some("field", ""), "a field is known by its role");
-        assert_eq!(told(el("button", " ", APP, 0.0), &private), None, "a button is not");
+        for unnamed in [" ", "\u{e74d}"] {
+            assert_eq!(told(el("button", unnamed, APP, 0.0), &private), None, "a button is not");
+        }
         assert_eq!(told(el("group", "Pane", APP, 0.0), &private), None);
         assert_eq!(told(el("button", "Save", APP, 290.0), &private), None, "not in the frame");
         assert_eq!(told(Focused::Password { owner: APP }, &private), some("password", ""));
