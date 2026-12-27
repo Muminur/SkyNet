@@ -263,6 +263,9 @@ def test_only_a_known_refusal_is_said_to_have_posted_nothing():
     assert posted_nothing("stale_target", "drive")
     # Cmd+A on macOS: the selection may have been set before it could not be confirmed.
     assert not posted_nothing("selection_unverified", "background")
+    # Windows: the app's window can also go away between the parts of a line.
+    assert not posted_nothing("off_target_window", "background")
+    assert not posted_nothing("off_target_window: blocked by another app's window", "background")
     for error in ("no acknowledgement", "uia: act: gone", "input: post: denied", "no_accessibility: x", "boom"):
         assert not posted_nothing(error, "background"), error
     assert not posted_nothing("no_target_app", "drive")

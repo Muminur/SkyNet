@@ -1382,7 +1382,7 @@ class Brain:
         seq0 = getattr(self.ring, "seq", None)
         sent_t = self.clock.now()
         if refocus_error:
-            res = ExecResult(cmd, error=refocus_error, refused=True)
+            res = ExecResult(cmd, error=refocus_error)
         else:
             res = await self.executor.execute(
                 replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame

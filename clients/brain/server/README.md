@@ -839,7 +839,8 @@ All offline; every URL is http://127.0.0.1.
   (`app_response_timeout_s`) comes only after a line that may have changed
   the app, and once for it. A line known to have posted nothing (refused by
   the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
-  any other failure does. Then the picture has to rest for 200 ms, or for
+  any other failure does, `off_target_window` too (on Windows the app's window
+  can go away part way through a line). Then the picture has to rest for 200 ms, or for
   400 ms while the early step_done question is out, 1 s at most.
 - `done`: a decider that sees the screen judges it (`step_done`). `local`
   cannot, and gives no verdict. A `done` alone, on a picture taken after the

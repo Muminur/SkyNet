@@ -381,7 +381,7 @@ def posted_nothing(error, mode, reply=None):
     observed = (reply or {}).get("observed")
     if isinstance(observed, dict) and observed.get("typed"):
         return False  # part of the text went out first
-    if error == "selection_unverified":
+    if error.split(":")[0].strip() == "selection_unverified":
         return False
     return error == "stale_target" or recoverable(error, mode) is not None
 

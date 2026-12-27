@@ -954,12 +954,13 @@ fn a_line_that_was_never_posted_does_not_wait_for_the_screen() {
         println!("{line} ({error}): {} ms for the task", start.elapsed().as_millis());
         start.elapsed()
     };
-    for (line, error) in [("press control+z", NO_MODIFIERS), ("click 500 500", "off_target_window")] {
+    for (line, error) in [("press control+z", NO_MODIFIERS), ("click 500 500", "no_target_app")] {
         let t = took(line, error);
         assert!(t < Duration::from_millis(1200), "{line}: {t:?}");
     }
-    // The macOS client's Cmd+A may have set the selection before it could not confirm it.
-    for error in ["uia: act: The element is not available.", "input: post: Access is denied.", "selection_unverified"] {
+    // The macOS client's Cmd+A may have set the selection before it could not confirm it, and the
+    // Windows client says `off_target_window` also when the window went away part way through a line.
+    for error in ["uia: act: The element is not available.", "input: post: Access is denied.", "selection_unverified", "off_target_window"] {
         let t = took("click 500 500", error);
         assert!(t >= Duration::from_millis(1500), "{error}: {t:?}");
     }

@@ -207,6 +207,17 @@ fn hands_off(error: &str, mode: &str) -> bool {
     error == "stale_target" || (recoverable(error, mode).is_some() && !may_have_posted(error))
 }
 
+/// Whether the client gives this refusal before it posts anything, so that
+/// the screen has nothing to answer (`dispatch.posted_nothing`). Not every
+/// one that `hands_off`: `selection_unverified` (Cmd+A on macOS) comes after
+/// the client tried to select, and Windows Background says
+/// `off_target_window` also when the app's window went away part way through
+/// a line (a press that closed it, the text before a Tab).
+fn posted_nothing(error: &str, mode: &str) -> bool {
+    let code = error.split(':').next().unwrap_or_default().trim();
+    hands_off(error, mode) && !matches!(code, "selection_unverified" | "off_target_window")
+}
+
 /// A line after which keyboard focus may be somewhere else.
 fn moves_focus(cmd: &Command) -> bool {
     let v = cmd.verb.as_str();
@@ -2051,8 +2062,7 @@ impl Brain {
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
                 let error = said.unwrap_or("no acknowledgement").to_string();
-                // `selection_unverified` (Cmd+A on macOS) comes after the client tried to select.
-                if hands_off(&error, &mode) && error != "selection_unverified" && self.last_typed.unwrap_or(0) == 0 {
+                if posted_nothing(&error, &mode) && self.last_typed.unwrap_or(0) == 0 {
                     self.line_posted = posted_before; // refused before anything was posted
                 }
                 return Ok((Some(error), None));
@@ -4005,7 +4015,11 @@ mod tests {
             "off_target_app: Background acts only in Notepad.",
         ] {
             assert!(hands_off(e, "background"), "{e}");
+            assert_eq!(posted_nothing(e, "background"), e != "off_target_window", "{e}");
         }
+        assert!(!posted_nothing("selection_unverified", "background"));
+        assert!(!posted_nothing("off_target_window: the target app is not in front", "background"));
+        assert!(posted_nothing("stale_target", "drive") && !posted_nothing("no_target_app", "drive"));
         for e in [
             "uia: act: The element is not available.",
             "input: post: Access is denied.",
