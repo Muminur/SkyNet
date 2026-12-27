@@ -82,6 +82,14 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         ("Focus Search", "focus"),
         ("Open Safari", "open"),
         ("Type hello", "type"),
+        ("Click OK", "click"),
+        ("Open 3 tabs", "open"),
+        ("1. click Save", "click"),
+        ("1. Click 99999", "click"),
+        ('1. Type "half', "type"),
+        ("Double-click Save", "double"),
+        ("Press Ctrl+Shift+Foo now", "press"),
+        ("Press Page Down twice", "press"),
         ("Press Ctrl + Foo", "press"),
         ("press Ctrl + Foo", "press"),
     ]:
@@ -96,12 +104,39 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         "Open the settings",
         "Open-source software",
         "Done.",
+        "1. Open Chrome",
+        "2) Click Save",
+        "- Click OK",
+        "1. Press Foo",
+        "Click Save.",
+        "Open Chrome!",
+        "Scroll down to the prices.",
+        "Press Cmd+S to save the file.",
+        "Click:",
+        "press:",
+        "Move on",
+        "move on to the next step",
+        "Double check",
+        'Click "Save" to finish',
+        "Double-click the icon to open it.",
     ):
         assert parse_line(line) is None, line
     # Rejected, but no line of the plan was lost with it.
-    for line in ("Press the Save button", "Press Cmd+S to save the file.", "Press the + button to zoom in"):
+    for line in ("Press the Save button", "Press the + button to zoom in"):
         p = parse_line(line)
         assert isinstance(p, Rejected) and lost_verb(p) is None, line
+
+
+def test_two_word_clicks_and_page_keys():
+    for line in ("double-click 10 20", "Double-click 10 20", "Double click 10 20", "doubleclick 10 20"):
+        assert cmd(line).verb == "double" and cmd(line).args == {"x": 10, "y": 20}, line
+    assert cmd("right-click 3 4").args["button"] == "right"
+    for line, keys, raw in [
+        ("Press Page Down", ["pagedown"], "press pagedown"),
+        ("press ctrl + page up", ["control", "pageup"], "press ctrl + pageup"),
+    ]:
+        p = cmd(line)
+        assert p.args == {"keys": keys} and p.raw == raw and p.as_written == line
 
 
 def test_rejections():

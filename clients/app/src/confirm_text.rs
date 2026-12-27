@@ -101,7 +101,7 @@ fn secure_reason(reason: &str) -> bool {
 /// named key or a shortcut stays, as the app shows a masked line.
 fn masked(l: Line) -> Line {
     const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
-    let dot = |k: String| if k.chars().count() == 1 { "\u{2022}".to_string() } else { k };
+    let dot = |k: String| if lines::key_name(&k).chars().count() == 1 { "\u{2022}".to_string() } else { k };
     match l {
         Line::Type { .. } => Line::Type { text: PASSWORD_MASK.into() },
         Line::TypeElement { n, .. } => Line::TypeElement { n, text: PASSWORD_MASK.into() },
@@ -225,6 +225,10 @@ mod tests {
         }
         let long = format!("type \"{} password\"", "word ".repeat(6));
         assert!(say(&long, None).contains(PASSWORD_MASK) && !say(&long, None).contains("pass"));
+        for name in ["comma", "plus", "a"] {
+            let said = say(&format!("press {name}"), Some(CONFIRM_SECURE_ENTRY));
+            assert!(said.starts_with("Press \u{2022}"), "{name}: {said}");
+        }
         assert_eq!(say("frobnicate password", None), format!("frobnicate {PASSWORD_MASK}"));
     }
     #[test]

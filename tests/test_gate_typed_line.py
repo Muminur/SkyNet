@@ -45,6 +45,10 @@ def run(lines, platform="macos", **kw):
         (['type "su"', "click 10 10", 'type "do ls"', "press return"], "deny"),
         # Delete drops the last character typed.
         (['type "su"', 'type "x"', "press backspace", 'type "do ls"', "press return"], "deny"),
+        # Forward delete drops nothing, but an older client presses Backspace for it.
+        (['type "su"', 'type "x"', "press delete", 'type "do ls"', "press return"], "deny"),
+        (['type "suxy"', "press del", "press delete", 'type "do ls"', "press return"], "deny"),
+        (['type "su"', "press delete", 'type "do ls"', "press return"], "deny"),
         # The Return typed at the end of the last piece.
         (['type "su"', 'type "do ls\\n"'], "deny"),
         (['type "skynet serve"', "hold return"], "confirm"),

@@ -168,6 +168,12 @@ pub(crate) struct Res {
     pub task_id: PyRe,
     pub fence_tag: PyRe,
     pub longer_word: PyRe,
+    pub two_word_click: PyRe,
+    pub list_item: PyRe,
+    pub two_word_page: PyRe,
+    pub page_start: PyRe,
+    pub phrase: PyRe,
+    pub quoted_start: PyRe,
 }
 
 const NUM: &str = r"-?\d+(?:\.\d+)?";
@@ -177,6 +183,10 @@ pub(crate) fn res() -> &'static Res {
     R.get_or_init(|| {
         let dotall = Flags {
             dotall: true,
+            ..Flags::default()
+        };
+        let any_case = Flags {
+            ignore_case: true,
             ..Flags::default()
         };
         Res {
@@ -191,6 +201,12 @@ pub(crate) fn res() -> &'static Res {
             task_id: PyRe::plain(r"[0-9]{1,18}"),
             fence_tag: PyRe::plain(r"[A-Za-z0-9_-]+"),
             longer_word: PyRe::plain(r"-[A-Za-z]|'s\b"),
+            two_word_click: PyRe::new(r"^(double|right)[- ]click\b", any_case),
+            list_item: PyRe::plain(r"\s*(?:[-*•]+|\d+[.)])\s+[A-Z]"),
+            two_word_page: PyRe::new(r"((?:[^\s+]+\s*\+\s*)*)page\s+(up|down)", any_case),
+            page_start: PyRe::new(r"page\s+(?:up|down)\b", any_case),
+            phrase: PyRe::new(r"(?:move\s+(?:on|ahead|along)|double\s+check)\b", any_case),
+            quoted_start: PyRe::new(r#"("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(.*)$"#, dotall),
         }
     })
 }
@@ -277,7 +293,9 @@ fn clean(line: &str) -> String {
     let s = r.prefix.sub(&s, 1, |_| String::new());
     let s = strip(s.trim_end_matches('`')).to_string();
     // click(10, 20) / click 10,20 -> click 10 20
-    r.call.sub(&s, 0, |c| format!("{} {}", group(c, 1), group(c, 2)))
+    let s = r.call.sub(&s, 0, |c| format!("{} {}", group(c, 1), group(c, 2)));
+    // double-click 10 20 / right click 10 20 -> doubleclick 10 20
+    r.two_word_click.sub(&s, 0, |c| format!("{}click", group(c, 1)))
 }
 
 /// A number token: `float()` then `round()`, within a 32-bit int, or None.
@@ -340,21 +358,44 @@ fn first_upper(word: &str) -> bool {
     word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
-/// `_prose`: a line that does not parse is a sentence of the reply, not a
-/// command line that was lost: "Move the mouse to the button". It starts with
-/// a capital and goes on for more than one word, none of them a number or a
-/// quoted text (the same rule as `lost_verb` in the planner), or the verb is
-/// only the start of a longer word ("Double-check it"). The planner does not
-/// run the lines after a lost one: they were written for a screen that it was
-/// to change.
-fn prose(verb_word: &str, after: &str) -> bool {
-    if res().longer_word.match_(after).is_some() {
+/// `_sentence`: a line that starts with a verb and does not parse is clearly a
+/// sentence of the reply, not a command line that was lost: a list item ("1.
+/// Open Chrome", `item`) or a sentence with its full stop ("Click the
+/// button.") that starts with a capital, a heading ("Click:"), a quoted name in
+/// a sentence (`Click "Save" to finish`), or a phrase ("move on to the next
+/// step", "Double-check the total"). Never when a number or `#N` follows: that
+/// was a command.
+fn sentence(item: bool, verb_word: &str, after: &str) -> bool {
+    let r = res();
+    let rest = strip(after);
+    if r.longer_word.match_(after).is_some() || r.phrase.match_(&format!("{verb_word}{after}")).is_some() || rest == ":" {
         return true;
     }
+    if !first_upper(verb_word)
+        || rest.starts_with(|c: char| matches!(c, '-' | '#') || c.is_ascii_digit())
+        || unterminated_quote(rest)
+    {
+        return false;
+    }
+    if item {
+        return true;
+    }
+    if let Some(q) = r.quoted_start.match_(rest) {
+        return !strip(group(&q, 2)).is_empty();
+    }
+    rest.ends_with(['.', '!', '?'])
+}
+
+/// `_prose`: `sentence`, or any capitalised line of several words ("Move the
+/// mouse to the button"), for the verbs whose arguments are places or quoted
+/// text. The planner does not run the lines after a rejected command: they
+/// were written for a screen that it was to change (`lost_verb` there).
+fn prose(item: bool, verb_word: &str, after: &str) -> bool {
     let rest = strip(after);
-    first_upper(verb_word)
-        && text::split(rest).len() > 1
-        && !rest.starts_with(|c: char| matches!(c, '-' | '#' | '"' | '\'') || c.is_ascii_digit())
+    sentence(item, verb_word, after)
+        || first_upper(verb_word)
+            && text::split(rest).len() > 1
+            && !rest.starts_with(|c: char| matches!(c, '-' | '#' | '"' | '\'') || c.is_ascii_digit())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,10 +407,11 @@ fn element_line(
     raw: &str,
     index: i64,
     elements: Option<&Elements>,
+    item: bool,
 ) -> Option<Parsed> {
     let bad = |reason: String| rejected(raw, reason, index);
     let Some(m) = res().element.match_(rest) else {
-        return if prose(verb_word, rest) {
+        return if prose(item, verb_word, rest) {
             None
         } else {
             bad(format!("{verb} needs #N (an element id from the table)"))
@@ -498,7 +540,10 @@ pub fn parse_line(
         return None;
     }
     let raw = s.as_str();
-    let bad = |reason: String| rejected(raw, reason, index);
+    let item = r.list_item.match_(line).is_some();
+    let refuse = |reason: String| rejected(raw, reason, index);
+    // The line does not parse: rejected, unless it is a sentence.
+    let bad = |reason: String| if sentence(item, &verb_word, after) { None } else { refuse(reason) };
     let bounds = Bounds { width, height };
 
     if verb == "ink" {
@@ -520,7 +565,7 @@ pub fn parse_line(
     }
 
     if verb == "focus" || (["press", "click", "type", "point"].contains(&verb.as_str()) && rest.starts_with('#')) {
-        return element_line(&verb, &verb_raw, &verb_word, &rest, raw, index, elements);
+        return element_line(&verb, &verb_raw, &verb_word, &rest, raw, index, elements, item);
     }
 
     if verb == "point" && starts_with_num(&rest) {
@@ -550,7 +595,7 @@ pub fn parse_line(
     if STRING_VERBS.contains(&verb.as_str()) {
         let is_quoted = quoted(&rest);
         if !is_quoted && first_upper(&verb_word) {
-            if (verb == "type" || verb == "open") && !prose(&verb_word, after) {
+            if (verb == "type" || verb == "open") && !prose(item, &verb_word, after) {
                 // `Open Safari`: the lines after it were written for Safari.
                 return bad(format!("{verb} needs quoted text: {verb} \"text\""));
             }
@@ -560,28 +605,28 @@ pub fn parse_line(
             rest = strip(t).to_string();
         }
         if unterminated_quote(&rest) {
-            return bad("unterminated quoted string".into());
+            return refuse("unterminated quoted string".into());
         }
         let t = unquote(&rest);
         if verb == "type" && t.is_empty() {
-            return bad("type needs text".into());
+            return refuse("type needs text".into());
         }
         if verb == "type" && len(&t) > MAX_TYPE_CHARS {
-            return bad(format!("type text longer than {MAX_TYPE_CHARS} chars"));
+            return refuse(format!("type text longer than {MAX_TYPE_CHARS} chars"));
         }
         if verb == "point" && !(!strip(&t).is_empty() && len(&t) <= MAX_POINT_CHARS && is_printable(&t)) {
-            return bad(format!(
+            return refuse(format!(
                 "point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)"
             ));
         }
         if verb == "open" {
             if !(!strip(&t).is_empty() && len(&t) <= MAX_OPEN_CHARS && is_printable(&t)) {
-                return bad(format!(
+                return refuse(format!(
                     "open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)"
                 ));
             }
             if let Some(error) = link_error(&t) {
-                return bad(error.to_string());
+                return refuse(error.to_string());
             }
         }
         return Some(Parsed::Command(Command::new(&verb, args! {"text" => t}, raw, index)));
@@ -593,7 +638,7 @@ pub fn parse_line(
     match verb.as_str() {
         "move" | "double" => {
             let Some(xy) = nums(&tokens, 2) else {
-                return if prose(&verb_word, after) { None } else { bad(format!("{verb} needs X Y")) };
+                return if prose(item, &verb_word, after) { None } else { bad(format!("{verb} needs X Y")) };
             };
             if !bounds.contains(xy[0], xy[1]) {
                 return bad(format!("point {},{} outside screenshot", xy[0], xy[1]));
@@ -602,7 +647,7 @@ pub fn parse_line(
         }
         "click" => {
             let Some(xy) = nums(&tokens, 2) else {
-                return if prose(&verb_word, after) { None } else { bad("click needs X Y".into()) };
+                return if prose(item, &verb_word, after) { None } else { bad("click needs X Y".into()) };
             };
             if !bounds.contains(xy[0], xy[1]) {
                 return bad(format!("point {},{} outside screenshot", xy[0], xy[1]));
@@ -674,6 +719,21 @@ pub fn parse_line(
             if tokens.is_empty() {
                 return bad("press needs KEY[+KEY]".into());
             }
+            if let Some(page) = r.two_word_page.fullmatch(&rest) {
+                // `press ctrl+Page Down`: one key written as two words.
+                let keys = format!("{}page{}", group(&page, 1), lower(group(&page, 2)));
+                let combo = parse_combo(&keys.replace(' ', ""), windows_keys);
+                let line = format!("press {keys}");
+                return match combo {
+                    Some(k) => {
+                        let mut c = Command::new("press", args! {"keys" => k}, &line, index);
+                        c.source = (line != s).then(|| s.clone());
+                        Some(Parsed::Command(c))
+                    }
+                    None if sentence(item, &verb_word, after) => None,
+                    None => rejected(&format!("{verb_raw}{after}"), format!("unknown key in {}", repr(&keys)), index),
+                };
+            }
             let combo = if rest.contains('+') {
                 parse_combo(&rest.replace(' ', ""), windows_keys)
             } else {
@@ -683,9 +743,13 @@ pub fn parse_line(
                 Some(keys) => cmd("press", args! {"keys" => keys}),
                 None => {
                     let reason = format!("unknown key in {}", repr(&rest));
-                    if rest.contains('+') && rest.split('+').all(|part| text::split(part).len() < 2) {
-                        // `Press Ctrl + Foo` is a key line, whatever its capital says:
-                        // written as one, so that the planner counts it as lost.
+                    let parts: Vec<&str> = rest.split('+').collect();
+                    let named = normalize_key(parts[0], windows_keys).is_some() || r.page_start.match_(&rest).is_some();
+                    if !sentence(item, &verb_word, after)
+                        && (named || parts.len() > 1 && parts.iter().all(|part| text::split(part).len() < 2))
+                    {
+                        // `Press Ctrl + Foo now` is a key line, whatever its capital
+                        // says: written as one, so that the planner counts it as lost.
                         return rejected(&format!("{verb_raw}{after}"), reason, index);
                     }
                     bad(reason)
