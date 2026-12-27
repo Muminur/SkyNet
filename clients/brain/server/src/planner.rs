@@ -1077,6 +1077,28 @@ impl Brain {
         }
     }
 
+    /// A stop skips this line before it is sent (`_skip_stopped`). A hold or
+    /// release the gate counted (`held`: before and after it) never reached the
+    /// client, so it is counted back, unless everything was let go meanwhile.
+    fn skipped(&mut self, cmd: &Command, verdict: Action, held: &(BTreeSet<String>, BTreeSet<String>)) -> Outcome {
+        {
+            let mut st = self.s.lock();
+            if st.gate_held == held.1 {
+                st.gate_held = held.0.clone();
+            }
+        }
+        self.release_draw(cmd);
+        self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
+        Outcome { verdict: Some(verdict), error: None, skipped: true, soft: false }
+    }
+
+    /// The keys the client reports as down, as the gate names them; None: it
+    /// reports none that can be read.
+    fn client_holds(&self) -> Option<BTreeSet<String>> {
+        let names: Vec<String> = serde_json::from_value(self.s.lock().client_state.get("held")?.clone()).ok()?;
+        Some(skynet_gate::rules::reported_held(Some(&names), cfg!(windows)))
+    }
+
     fn repeats(&mut self, cmd: &Command) -> Result<bool, Cancelled> {
         let i = self.turn_actions.len();
         self.turn_actions.push(cmd.as_written().to_string());
@@ -1486,8 +1508,10 @@ impl Brain {
                 soft: false,
             });
         }
-        {
+        // What counts as held before and after this line is counted.
+        let held_was = {
             let mut st = s.lock();
+            let before = st.gate_held.clone();
             let mut gate = Gate::new(
                 &platform,
                 live,
@@ -1502,16 +1526,10 @@ impl Brain {
             gate.note_ran(cmd, &mut line);
             st.gate_held = gate.rules.held.clone();
             st.typed_line = line;
-        }
+            (before, st.gate_held.clone())
+        };
         if self.stopping() {
-            self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-            return Ok(Outcome {
-                verdict: Some(verdict.action),
-                error: None,
-                skipped: true,
-                soft: false,
-            });
+            return Ok(self.skipped(cmd, verdict.action, &held_was));
         }
         let changes0 = s.lock().ring.changes;
         // The line the client was last sent: this one, or the rest of it after a partial refusal.
@@ -1577,14 +1595,7 @@ impl Brain {
                 (error, client_t) = (Some(format!("denied: {}", self.outside(cmd, &verdict.reason))), None);
                 self.from_client = false;
             } else if self.stopping() {
-                self.release_draw(cmd);
-                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                return Ok(Outcome {
-                    verdict: Some(verdict.action),
-                    error: None,
-                    skipped: true,
-                    soft: false,
-                });
+                return Ok(self.skipped(cmd, verdict.action, &held_was));
             } else {
                 (error, client_t) = self.execute(cmd, cmd_id, frame, false, secure_ok)?;
             }
@@ -1631,14 +1642,7 @@ impl Brain {
                         (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
                         self.from_client = false;
                     } else if self.stopping() {
-                        self.release_draw(cmd);
-                        self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                        return Ok(Outcome {
-                            verdict: Some(Action::Allow),
-                            error: None,
-                            skipped: true,
-                            soft: false,
-                        });
+                        return Ok(self.skipped(cmd, Action::Allow, &held_was));
                     } else {
                         verdict = Verdict::new(Action::Allow, format!("{reason} (confirmed by user)"));
                         secure_ok = true;
@@ -1694,14 +1698,7 @@ impl Brain {
                 });
             }
             if self.stopping() {
-                self.release_draw(cmd);
-                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                return Ok(Outcome {
-                    verdict: Some(Action::Allow),
-                    error: None,
-                    skipped: true,
-                    soft: false,
-                });
+                return Ok(self.skipped(cmd, Action::Allow, &held_was));
             }
             (error, client_t) = self.execute(&sent, cmd_id, frame, false, false)?;
             if self.from_client && error.as_deref().is_some_and(password_refusal) {
@@ -1730,14 +1727,7 @@ impl Brain {
             error = error.map(|e| safe_key_error(&e));
         }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
-            self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-            return Ok(Outcome {
-                verdict: Some(verdict.action),
-                error: None,
-                skipped: true,
-                soft: false,
-            });
+            return Ok(self.skipped(cmd, verdict.action, &held_was));
         }
         if moves_focus(cmd) {
             let mut st = s.lock();
@@ -2052,6 +2042,7 @@ impl Brain {
         if self.stopping() || self.cancel.load(Ordering::SeqCst) {
             return Ok((Some(STOPPED_BEFORE_SEND.into()), None));
         }
+        let down = self.client_holds();
         s.lock().sent_cmd_id = Some(cmd_id.to_string());
         let (posted_before, sent_t) = (std::mem::replace(&mut self.line_posted, true), s.now());
         let reply = s.request(
@@ -2062,6 +2053,11 @@ impl Brain {
             self.cancel(),
         )?;
         self.line_ack_s += s.now() - sent_t;
+        // A client lets go of what it holds when a line fails, and says so before the result:
+        // what it reported down before this line and no more is not held.
+        if cmd.verb != "hold" && let (Some(before), Some(now)) = (down, self.client_holds()) {
+            s.lock().gate_held.retain(|k| !before.contains(k) || now.contains(k));
+        }
         let reply = match reply {
             Some(r) if r.get("ok") == Some(&Value::Bool(true)) => r,
             other => {
@@ -4365,6 +4361,74 @@ mod tests {
         b.dispatch(parsed("click 10 10"), &frame, Plan::default()).unwrap();
         assert!(b.outcomes[0].skipped && sent_lines(&rx).is_empty());
         assert!(b.turn_dropped && b.last_dispatch_t.is_none() && !b.turn_posted);
+    }
+
+    /// A `hold` or `release` that a stop skips never reached the client, so what
+    /// counts as held stays as it was (`Brain._skip_stopped`): with the button
+    /// down there, a refusal after it still lets go of it in the app.
+    #[test]
+    fn a_skipped_hold_or_release_changes_nothing_that_is_held() {
+        for (line, held) in [("release mouse", vec!["mouse"]), ("release all", vec!["mouse", "shift"]), ("hold shift", vec![])] {
+            for before_send in [false, true] {
+                let (s, rx) = client_in("background");
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mut b = Brain::new(s.clone(), None, Box::new(crate::decider::LocalDecider), cancel.clone());
+                let held: BTreeSet<String> = held.iter().map(|k| k.to_string()).collect();
+                s.lock().gate_held = held.clone();
+                let frame = s.lock().ring.newest().cloned().unwrap();
+                if before_send {
+                    cancel.store(true, Ordering::SeqCst); // seen only where the line is sent
+                } else {
+                    b.replan.as_ref().unwrap().lock().unwrap().fired = true;
+                }
+                let out = b.gate_and_run(&parsed(line), "c_1", &frame, Plan::default()).unwrap();
+                assert!(out.skipped && sent_lines(&rx).is_empty(), "{line} {before_send}");
+                assert_eq!(s.lock().gate_held, held, "{line} {before_send}");
+            }
+        }
+    }
+
+    /// A client that fails a line lets go of everything, and tells that before
+    /// the result: what it let go of is not held here either. A client that
+    /// reports nothing, or still holds it, changes nothing.
+    #[test]
+    fn what_the_client_let_go_of_with_a_failed_line_is_not_held() {
+        for (first, then, left) in [
+            (json!(["mouse_left", "shift"]), json!([]), vec!["control"]),
+            (json!(["mouse_left", "shift"]), json!(["shift"]), vec!["control", "shift"]),
+            (Value::Null, Value::Null, vec!["control", "mouse", "shift"]),
+        ] {
+            let (s, rx) = client_in("background");
+            let state = |held: &Value| {
+                let data = if held.is_null() { json!({"held": []}) } else { json!({"held": held}) };
+                json!({"type": "client.state", "id": "e", "session": null, "ts": 0.0, "data": data}).to_string()
+            };
+            s.receive_text(&state(&first)).unwrap();
+            // (Control: the gate counts it, the client has not said so yet.)
+            s.lock().gate_held = ["control", "mouse", "shift"].map(String::from).into();
+            s.lock().cmd_id = Some("c_000000000001".into()); // as `dispatch` does
+            let (client, told) = (s.clone(), state(&then));
+            let answer = std::thread::spawn(move || {
+                while let Ok(out) = rx.recv_timeout(Duration::from_secs(10)) {
+                    let crate::session::Out::Text(t) = out else { continue };
+                    let m: Value = serde_json::from_str(&t).unwrap();
+                    if m["type"] == "computer.commands" {
+                        client.receive_text(&told).unwrap();
+                        let result = json!({"cmd_id": m["data"]["cmds"][0]["cmd_id"], "ok": false, "at": 1.0, "error": "off_target_window"});
+                        let data = json!({"results": [result]});
+                        let results = json!({"type": "computer.command.results", "id": "e", "session": null, "ts": 0.0, "data": data});
+                        return client.receive_text(&results.to_string()).unwrap();
+                    }
+                }
+                panic!("no line came");
+            });
+            let mut b = Brain::new(s.clone(), None, Box::new(crate::decider::LocalDecider), Arc::default());
+            let frame = s.lock().ring.newest().cloned().unwrap();
+            let (error, _) = b.execute(&parsed("move 10 10"), "c_000000000001", &frame, false, false).unwrap();
+            answer.join().unwrap();
+            assert_eq!(error.as_deref(), Some("off_target_window"));
+            assert_eq!(s.lock().gate_held.iter().collect::<Vec<_>>(), left, "{first} {then}");
+        }
     }
 
     /// Pixels that keep coming hold the next turn up; a picture at rest does not.
