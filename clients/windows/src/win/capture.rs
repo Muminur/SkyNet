@@ -855,6 +855,13 @@ impl WinCapture {
                             rect[2], rect[3]
                         ));
                     }
+                    // Its stream stays open: its first picture is taken as soon as there is one.
+                    match self.streams.get_mut(&hwnd) {
+                        Some(s) if owned(hwnd) => s.owned = Instant::now(),
+                        _ => {
+                            self.streams.remove(&hwnd);
+                        }
+                    }
                     continue;
                 }
                 Err(e) => {
