@@ -20,6 +20,7 @@ help:
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
 	@echo "make check-linux type-check the Linux client for x86_64 Linux from any OS (rustup target)"
+	@echo "make lint-linux  Linux only: clippy on the Linux client with Wayland capture (needs libpipewire and clang)"
 	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
@@ -74,7 +75,7 @@ clean:
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux lint-linux e2e-linux appimage-linux
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -143,6 +144,12 @@ check-linux:
 		"$$($(RUSTUP) which cargo --toolchain $(RUST_TOOLCHAIN))" check --locked --manifest-path $(CLIENTS) \
 		-p skynet-linux -p skynet-client-core --target $(LINUX_TARGET) --tests
 
+# Linux only: needs libpipewire-0.3-dev and clang for the pipewire feature.
+lint-linux:
+	$(RUSTUP) toolchain install $(RUST_TOOLCHAIN) --profile minimal --component clippy --no-self-update
+	$(CARGO) clippy --locked --manifest-path $(CLIENTS) -p skynet-linux -p skynet-client-core \
+		--features skynet-linux/pipewire --all-targets -- -D warnings
+
 # Linux only: Xvfb, at-spi2-core and the GTK fixture (clients/linux/scripts/e2e.sh).
 e2e-linux: venv
 	SKYNET_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
@@ -182,9 +189,9 @@ PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
 GATE_PY = $(firstword $(wildcard $(PY)) $(wildcard $(TPY)/python) python3)
 LEAK_SCAN = $(GATE_PY) scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
+.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-generated ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
+ci: ci-lint ci-schema ci-generated ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
 
 CI_TOOLS := tools-python tools-gitleaks tools-actionlint tools-cargo-deny
@@ -225,6 +232,11 @@ ci-types: tools-python venv
 ci-schema: venv
 	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
+
+# What gen_fixtures.py writes for the Rust brain (its prompt texts and the
+# parity fixture) is what the Python code gives now. Writes nothing.
+ci-generated: venv
+	$(PY) clients/brain/server/tests/fixtures/gen_fixtures.py --check
 
 ci-python: venv
 	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)

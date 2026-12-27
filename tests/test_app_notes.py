@@ -68,6 +68,26 @@ def test_removing_the_last_app_deletes_the_file(store):
     assert not store.path.exists()
 
 
+def test_one_note_is_replaced_or_taken_out_in_its_place(store):
+    for note in ("a", "b", "c"):
+        store.add("Mail", note)
+    assert store.replace("mail.app", "b", " B ") == ("Mail", ["a", "B", "c"])
+    assert store.replace("Mail", "B", "B") == ("Mail", ["a", "B", "c"])
+    for app, old, new, why in [
+        ("Mail", "b", "x", "any more"),
+        ("Mail", "a", "c", "already has"),
+        ("Mail", "a", "x" * (MAX_CHARS + 1), "characters"),
+        ("Notes", "a", None, "no notes for"),
+    ]:
+        with pytest.raises(AppNotesError, match=why):
+            store.replace(app, old, new)
+    assert store.all() == {"Mail": ["a", "B", "c"]}
+    assert store.replace("Mail", "a") == ("Mail", ["B", "c"])
+    store.replace("Mail", "B")
+    assert store.replace("Mail", "c") == ("Mail", [])
+    assert not store.path.exists()
+
+
 def test_caps_on_apps_lines_and_length(store):
     for i in range(MAX_APPS):
         store.add(f"App {i}", "note")
@@ -303,6 +323,20 @@ def test_cli_json_for_the_app(cli):
     assert code == 0 and json.loads(out)["app"] == "courrier" and json.loads(out)["apps"] == {}
     code, out, _ = cli("--json", "remove", "Courrier")
     assert code == 1 and json.loads(out)["error"] == "no notes for Courrier"
+
+
+def test_cli_replaces_one_note(cli):
+    import json
+
+    cli("add", "Mail", "a")
+    cli("add", "Mail", "b")
+    code, out, _ = cli("--json", "replace", "mail", "a", "A")
+    got = json.loads(out)
+    assert code == 0 and got["app"] == "Mail" and got["apps"] == {"Mail": ["A", "b"]}
+    code, out, _ = cli("--json", "replace", "Mail", "a")
+    got = json.loads(out)
+    assert code == 1 and "any more" in got["error"] and got["apps"] == {"Mail": ["A", "b"]}
+    assert cli("replace", "Mail", "A")[1] == "Mail: 1 of 5 notes\n"
 
 
 def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch, capsys):

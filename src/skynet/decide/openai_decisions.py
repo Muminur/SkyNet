@@ -5,7 +5,7 @@ from time import perf_counter
 
 import httpx
 
-from ..providers._http import client
+from ..providers._http import client, http_error
 from ..providers.openai_responses import image_part
 from .structured import answers, levels, validate
 
@@ -49,7 +49,8 @@ class OpenAIDecisions:
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
-        response.raise_for_status()
+        if not response.is_success:
+            raise http_error(response, response.content, limit=200)
         return answers(questions, response.json()["answers"], self.name, start)
 
 

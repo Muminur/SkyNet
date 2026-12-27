@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
+use crate::looks::Looks;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{Client, ClientConfig, UserMonitor};
@@ -206,6 +207,11 @@ pub fn run_with_output(
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
+    // The session keeps the newest ones only.
+    let (results, said) = c.dropped();
+    if results > 0 || said > 0 {
+        output(format!("earlier output is not shown: {results} result(s), {said} sentence(s)"));
+    }
     for r in &c.results {
         output(format!(
             "{} ok={} {}",
@@ -267,7 +273,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let done = c.results.len();
+        let done = c.results_mark();
         let wait = if closed.is_some() { PUMP.min(budget - now) } else { captures.wait(now, budget) };
         let event = c.pump(wait)?;
         if c.stopped() {
@@ -291,10 +297,10 @@ fn wait_for_task<T: Transport>(
             }
             continue;
         }
-        if c.results.len() > done {
-            captures.command_ran(now);
+        if c.results_mark() > done {
+            captures.looks.command_ran(now);
         }
-        if now >= captures.due {
+        if now >= captures.looks.due() {
             match captures.look(c, now, &mut elapsed) {
                 Err(why) if why == TARGET_CLOSED => closed = Some(now),
                 looked => {
@@ -328,13 +334,6 @@ fn first_frame<T: Transport>(c: &mut Client<T>, mut elapsed: impl FnMut() -> Dur
     }
 }
 
-/// How often a running task looks at the screen, as the Windows app does.
-/// Unchanged frames are not sent again when the backend can tell
-/// (`Frame::grid`).
-const FRAME_EVERY: Duration = Duration::from_millis(250);
-/// After a command the next look comes this soon: the brain waits to see what
-/// it did, and the app needs a moment to draw it.
-const AFTER_COMMAND: Duration = Duration::from_millis(50);
 /// One wait for the brain, so Esc twice is seen soon.
 const PUMP: Duration = Duration::from_millis(100);
 /// Captures may fail for this long before the run ends, and this often: a
@@ -357,38 +356,19 @@ const AFTER_CLOSE: Duration = Duration::from_secs(10);
 /// When to look at the screen next, and since when that has been failing.
 /// One capture that fails is an ordinary race (a window moved between the
 /// listing and the grab): it is skipped, and only a run of them ends the task.
+#[derive(Default)]
 struct Captures {
-    due: Duration,
+    looks: Looks,
     /// When the failures since the last picture began, how many there were,
     /// and the last reason.
     failing: Option<(Duration, u32, String)>,
-}
-
-impl Default for Captures {
-    fn default() -> Self {
-        Captures {
-            due: FRAME_EVERY,
-            failing: None,
-        }
-    }
 }
 
 impl Captures {
     /// How long to wait for the brain at `now`: not past the next look, nor
     /// past the budget.
     fn wait(&self, now: Duration, budget: Duration) -> Duration {
-        PUMP.min(self.due.saturating_sub(now)).min(budget.saturating_sub(now))
-    }
-
-    fn command_ran(&mut self, now: Duration) {
-        self.due = self.due.min(now + AFTER_COMMAND);
-    }
-
-    /// A look took from `began` to `now`. One that took long (an app slow to
-    /// tell its elements) is followed by as long a break, so the brain and
-    /// the user are not kept waiting by one look after another.
-    fn looked(&mut self, began: Duration, now: Duration) {
-        self.due = now + FRAME_EVERY.max(now.saturating_sub(began));
+        PUMP.min(self.looks.due().saturating_sub(now)).min(budget.saturating_sub(now))
     }
 
     /// Note how a look at `now` went, and hand its result back.
@@ -424,7 +404,7 @@ impl Captures {
     ) -> Result<Option<bool>, String> {
         let looked = c.capture_once();
         let now = elapsed();
-        self.looked(began, now);
+        self.looks.looked(began, now, c.last_look());
         if c.target_gone() {
             return Err(TARGET_CLOSED.into());
         }
@@ -446,6 +426,7 @@ mod tests {
     use std::rc::Rc;
 
     use crate::backend::{Accessibility, AxAction, Capture, Frame};
+    use crate::looks::Look;
     use crate::privacy::{AxNode, CapturePlan, WindowInfo};
     use crate::protocol::{AxElement, DisplayInfo, encode, ev};
     use crate::safety::{STOPPED_BY_USER, UserEvent, UserEventKind};
@@ -772,20 +753,20 @@ mod tests {
     fn the_screen_is_looked_at_every_250_ms_and_right_after_a_command() {
         let ms = Duration::from_millis;
         let mut captures = Captures::default();
-        assert_eq!(captures.due, ms(250));
+        assert_eq!(captures.looks.due(), ms(250));
         assert_eq!(captures.wait(ms(200), ms(1000)), ms(50), "not past the next look");
         assert_eq!(captures.wait(ms(0), ms(1000)), ms(100));
         assert_eq!(captures.wait(ms(0), ms(30)), ms(30), "nor past the budget");
         assert_eq!(captures.wait(ms(300), ms(1000)), ms(0));
-        captures.looked(ms(250), ms(260));
-        assert_eq!(captures.due, ms(510));
+        captures.looks.looked(ms(250), ms(260), Look::Changed);
+        assert_eq!(captures.looks.due(), ms(510));
         // A look that took long (an app slow to answer) is not repeated at once.
-        captures.looked(ms(510), ms(1510));
-        assert_eq!(captures.due, ms(2510));
-        captures.command_ran(ms(1600));
-        assert_eq!(captures.due, ms(1650));
-        captures.command_ran(ms(1640));
-        assert_eq!(captures.due, ms(1650), "never later than it was due");
+        captures.looks.looked(ms(510), ms(1510), Look::Changed);
+        assert_eq!(captures.looks.due(), ms(2510));
+        captures.looks.command_ran(ms(1600));
+        assert_eq!(captures.looks.due(), ms(1650));
+        captures.looks.command_ran(ms(1640));
+        assert_eq!(captures.looks.due(), ms(1650), "never later than it was due");
     }
 
     #[test]
@@ -803,6 +784,27 @@ mod tests {
         assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
         assert_eq!(c.results.len(), 1);
         assert_eq!(*grabs.borrow(), 2);
+    }
+
+    /// The session keeps its newest 1000 results: a command after that many
+    /// still brings the next look forward, and the printout says what it lacks.
+    #[test]
+    fn a_long_run_still_looks_after_each_command_and_says_what_it_dropped() {
+        let (mut c, mut brain, grabs) = flaky(&[]);
+        c.capture_once().unwrap();
+        let cmds = |from: usize, n: usize| {
+            let one = |i| json!({"cmd_id": format!("c_{i}"), "line": "click 10 10", "frame_seq": 1});
+            json!({"cmds": (from..from + n).map(one).collect::<Vec<_>>()})
+        };
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 9, &cmds(0, 1000))).unwrap();
+        c.pump(Duration::from_secs(5)).unwrap();
+        assert_eq!((c.results.len(), c.dropped()), (1000, (0, 0)));
+        brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 10, &cmds(1000, 1))).unwrap();
+        task(&mut brain, "active");
+        task(&mut brain, "done");
+        assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
+        assert_eq!((c.results.len(), c.dropped()), (1000, (1, 0)));
+        assert_eq!(*grabs.borrow(), 2, "looked right after it");
     }
 
     #[test]

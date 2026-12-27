@@ -10,6 +10,7 @@ make test-windows       # Windows crate only
 make check-windows      # type-check the real Windows backends from any OS (needs the msvc target in rustup)
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
+make lint-linux         # Linux only: clippy, with Wayland capture (libpipewire-0.3-dev and clang)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (publishes nothing)
 make build-clients      # release binaries
@@ -23,7 +24,9 @@ accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
 never capture the real screen or touch the real pointer or keyboard. The
 end-to-end tests start the brain with the scripted fake model
 (`scripts/fake_brain.py`, loopback only, no key) when `SKYNET_PYTHON` points
-at a Python with the brain installed; `make test-clients` sets it.
+at a Python with the brain installed; `make test-clients` sets it. Without
+it they print "skipped: ..." and pass, unless `SKYNET_REQUIRE_E2E=1` is set
+(the Windows CI job sets it): then they fail.
 
 Try a client against a local brain, with the fakes:
 
@@ -67,8 +70,9 @@ Portal calls time out (10 s for a call, 120 s for a dialog answer, 10 s for the
 first picture of the shared screen).
 
 While a task runs the client looks at the screen every 250 ms and right after
-each command. An unchanged picture is sent again only once a second, and
-frames are at most 1920 pixels wide. A capture that fails is skipped and tried
+each command: 50 ms after it, then every 80 ms until two looks are the same, for
+0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
+once a second, and frames are at most 1920 pixels wide. A capture that fails is skipped and tried
 again; the run ends when at least 5 in a row failed over at least 5 s, or at
 once when the screen is no longer shared (Wayland). When the app of `--private`
 exits, the brain has 10 s to end the task (it may have been to close the app);

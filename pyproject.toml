@@ -113,6 +113,8 @@ skynet = ["tested_models.json", "update_keys.json"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# A test marked as failing that passes fails the run (tests/ci_skips.py).
+xfail_strict = true
 
 # CI gate (make ci, docs in CONTRIBUTING.md). Ruff runs on every Python file in
 # the repo; files ignored by git are skipped.

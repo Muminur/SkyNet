@@ -38,18 +38,29 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import math
 import os
 import re
 import subprocess
+import time
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..redact import redact
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "skynet_commands"
+
+
+def shown(message: Any) -> str:
+    """A message of Codex as an error shows it: scrubbed first, then cut, for
+    half a key would not be known as one."""
+    return redact(str(message))[:200]
+
+
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
@@ -468,7 +479,7 @@ class ProcessTransport(Transport):
             self._err.append(line.decode("utf-8", "replace").rstrip())
 
     def stderr_tail(self) -> str:
-        return " | ".join(list(self._err)[-3:])[-400:]
+        return redact(" | ".join(list(self._err)[-3:]))[-400:]  # scrubbed before it is cut, as in `shown`
 
     async def send(self, msg: dict) -> None:
         if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
@@ -594,7 +605,7 @@ class CodexClient:
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
-            raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")
+            raise ProviderError(f"Codex {method} failed: {shown(err.get('message') or 'error')}")
         return msg.get("result")
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
@@ -625,6 +636,12 @@ class CodexClient:
 # One app-server per command line, on the event loop that started it.
 _CLIENTS: dict[tuple[str, ...], CodexClient] = {}
 _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+# When Codex was last found with nobody signed in. For so long a decider's checks
+# take that as it is: to look again takes a new app-server, and each risky line
+# has a check. A task itself always looks.
+_SIGNED_OUT: dict[tuple[str, ...], float] = {}
+SIGNED_OUT_FOR_S = 5.0
+NOT_SIGNED_IN = f"the Codex CLI is not signed in. {SIGN_IN_HINT}"
 
 
 async def shared_client(
@@ -637,7 +654,12 @@ async def shared_client(
     async with _LOCKS[key][1]:
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
-            return client
+            if client.account:
+                return client
+            # `codex login` may have run since, and Codex reads who is signed
+            # in when it starts: only a new one would know. No turn runs here.
+            del _CLIENTS[key]
+            await client.close()
         if transport_factory is not None:
             transport = transport_factory(argv, cwd)
         else:
@@ -661,6 +683,7 @@ async def close_all() -> None:
         _CLIENTS.pop(key, None)
         await client.close()
     _LOCKS.clear()
+    _SIGNED_OUT.clear()
 
 
 # ------------------------------------------------------------------------ provider
@@ -724,6 +747,7 @@ class ChatGPTProvider:
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
         self.timing = StreamTiming()
+        self.for_checks = False  # set for a decider: see SIGNED_OUT_FOR_S
 
     def _launch(self) -> list[str]:
         if self._argv is None:
@@ -736,9 +760,18 @@ class ChatGPTProvider:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = tuple(argv)
+        if self.for_checks and time.monotonic() - _SIGNED_OUT.get(key, -math.inf) < SIGNED_OUT_FOR_S:
+            raise ProviderError(NOT_SIGNED_IN)
+        if key in _SIGNED_OUT:
+            # Counts from the start of a new look, which a check's own time
+            # limit may cut short.
+            _SIGNED_OUT[key] = time.monotonic()
         client = await shared_client(argv, self.workdir, self._factory)
         if not client.account:
-            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+            _SIGNED_OUT[key] = time.monotonic()
+            raise ProviderError(NOT_SIGNED_IN)
+        _SIGNED_OUT.pop(key, None)
         return client
 
     async def warm(self) -> None:
@@ -862,7 +895,7 @@ class ChatGPTProvider:
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                    raise ProviderError(f"Codex error: {shown(err.get('message') or 'unknown')}")
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -877,7 +910,7 @@ class ChatGPTProvider:
                     t = params.get("turn") or {}
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
-                        raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
+                        raise ProviderError(f"Codex turn failed: {shown(err.get('message') or 'unknown')}")
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the

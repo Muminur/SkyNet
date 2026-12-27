@@ -18,6 +18,9 @@ const FLOOR_MS: f64 = 0.5;
 const MAX_RATIO: f64 = 3.0;
 /// Release build on an M-series Mac: the slowest unit takes about 5 ms.
 const CAP_MS: f64 = 15.0;
+/// The same on GitHub's shared Windows runner, where the slowest unit took
+/// 6.4 ms: about four times that. The growth checks are the same everywhere.
+const CI_CAP_MS: f64 = 25.0;
 /// A search this slow at a small size is exponential: fail before larger ones.
 const ABORT_MS: f64 = 500.0;
 
@@ -85,6 +88,7 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
         .collect();
     let cap = data["cap"].as_u64().unwrap() as usize;
     let checks: [(&str, Check); 2] = [("deny", deny), ("windows", windows_deny_text)];
+    let cap_ms = if std::env::var_os("CI").is_some() { CI_CAP_MS } else { CAP_MS };
     let mut slow = vec![];
     let mut worst = (0.0, String::new());
     for prefix in strs("prefixes") {
@@ -112,7 +116,7 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
                 if at_cap > worst.0 {
                     worst = (at_cap, label.clone());
                 }
-                if !cfg!(debug_assertions) && TRIES.iter().all(|&runs| ms(check, &cap_text, runs) > CAP_MS) {
+                if !cfg!(debug_assertions) && TRIES.iter().all(|&runs| ms(check, &cap_text, runs) > cap_ms) {
                     slow.push(format!("{label}: {at_cap:.1} ms at the cap"));
                 }
             }

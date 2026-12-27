@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tungstenite::{Message, WebSocket};
 
@@ -127,6 +127,79 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// this.
 const DROPPED_CHECK: Duration = Duration::from_secs(1);
 
+/// Why a connection ends whose brain does not read or does not answer.
+const NO_ANSWER: &str = "the brain does not answer";
+
+/// How a client finds out that its brain hangs while it has nothing to say to
+/// it: a WebSocket ping every `every`, which any brain answers from the
+/// thread that reads the connection, also while a model or a tool works. With
+/// nothing at all from it for `limit` the connection is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pings {
+    pub every: Duration,
+    pub limit: Duration,
+}
+
+/// The app's. A brain that is busy for a moment (it ends a task, it closes
+/// Live) answers within about 6 s.
+pub const PINGS: Pings = Pings { every: Duration::from_secs(5), limit: Duration::from_secs(15) };
+
+/// What came from the brain, told by whoever read it (the reader or `recv`).
+#[derive(Default)]
+struct Heard {
+    anything: AtomicBool,
+    /// A ping was answered. A brain that never answers one is not held to it.
+    pong: AtomicBool,
+}
+
+/// The reader's count of how long the brain has been silent.
+struct Watch {
+    pings: Pings,
+    heard: Arc<Heard>,
+    /// When it was last looked at.
+    at: Instant,
+    silent: Duration,
+    /// The brain has said something. No ping goes out before that: the first
+    /// message a brain gets has to be session.create, and it closes the
+    /// connection on any other.
+    spoke: bool,
+    /// Since the last ping. None: none was sent yet.
+    pinged: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Wait,
+    Ping,
+    Lost,
+}
+
+impl Watch {
+    /// Everything that has arrived was read, at `now`. Time in which this
+    /// thread did not run (the PC slept) counts for `MOST` at the most: the
+    /// brain did not run either.
+    fn look(&mut self, now: Instant) -> Next {
+        const MOST: Duration = Duration::from_secs(2);
+        let passed = now.saturating_duration_since(self.at).min(MOST);
+        self.at = now;
+        let heard = self.heard.anything.swap(false, Ordering::AcqRel);
+        self.silent = if heard { Duration::ZERO } else { self.silent + passed };
+        self.spoke |= heard;
+        if !self.spoke {
+            return Next::Wait;
+        }
+        if self.silent >= self.pings.limit && self.heard.pong.load(Ordering::Acquire) {
+            return Next::Lost;
+        }
+        self.pinged = self.pinged.map(|t| t + passed);
+        if self.pinged.is_none_or(|t| t >= self.pings.every) {
+            self.pinged = Some(Duration::ZERO);
+            return Next::Ping;
+        }
+        Next::Wait
+    }
+}
+
 /// A thread waits for the socket and fills the inbox, so `recv` can be woken.
 /// It holds the lock only to take what has arrived, never while it waits.
 /// `recv` takes it itself before it says that there is nothing.
@@ -136,6 +209,7 @@ pub struct WsTransport {
     ws: Arc<Mutex<WebSocket<TcpStream>>>,
     dropped: Arc<AtomicBool>,
     inbox: Arc<Inbox>,
+    heard: Arc<Heard>,
     /// A write ran out of time: part of a message may have gone out, so the
     /// brain can read nothing after it. The connection is lost, and why.
     lost: Option<String>,
@@ -165,6 +239,14 @@ impl Gate {
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
+        Self::connect_watched(url, timeout, None)
+    }
+
+    /// `connect`, and with `pings` a brain that hangs is a lost connection.
+    /// For the app, whose brain is `skynet-brain`: it answers from the thread
+    /// that reads. The other clients, which may talk to the Python brain (one
+    /// event loop for everything), send no pings.
+    pub fn connect_watched(url: &str, timeout: Duration, pings: Option<Pings>) -> Result<Self, String> {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
@@ -177,6 +259,9 @@ impl WsTransport {
         let (ws, inbox) = (Arc::new(Mutex::new(ws)), Arc::new(Inbox::default()));
         let dropped = Arc::new(AtomicBool::new(false));
         let (w, i, d) = (ws.clone(), inbox.clone(), dropped.clone());
+        let heard = Arc::new(Heard::default());
+        let h = heard.clone();
+        let watch = pings.map(|pings| Watch { pings, heard: h.clone(), at: Instant::now(), silent: Duration::ZERO, spoke: false, pinged: None });
         #[cfg(test)]
         let gate = Arc::new(Gate::default());
         #[cfg(test)]
@@ -188,12 +273,12 @@ impl WsTransport {
                     #[cfg(test)]
                     g.pass();
                 };
-                if let Err(why) = read_all(&w, &socket, &i, &d, before_wait) {
+                if let Err(why) = read_all(&w, &socket, &i, &d, &h, watch, before_wait) {
                     i.end(Err(why));
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(WsTransport { ws, dropped, inbox, lost: None, #[cfg(test)] no_shutdown: false, #[cfg(test)] gate })
+        Ok(WsTransport { ws, dropped, inbox, heard, lost: None, #[cfg(test)] no_shutdown: false, #[cfg(test)] gate })
     }
 
     fn write(&mut self, m: Message) -> Result<(), String> {
@@ -202,7 +287,7 @@ impl WsTransport {
         }
         lock(&self.ws).send(m).map_err(|e| match e {
             tungstenite::Error::Io(e) if timed_out(&e) => {
-                let why = "the brain does not answer".to_string();
+                let why = NO_ANSWER.to_string();
                 self.lost = Some(why.clone());
                 why
             }
@@ -234,13 +319,20 @@ fn lock(ws: &Mutex<WebSocket<TcpStream>>) -> MutexGuard<'_, WebSocket<TcpStream>
 /// the inbox, without waiting for one: false when there is none. The reader
 /// and `recv` both do this, so the lock is held until it is in the inbox:
 /// the messages keep their order.
-fn take(ws: &Mutex<WebSocket<TcpStream>>, inbox: &Inbox) -> bool {
+fn take(ws: &Mutex<WebSocket<TcpStream>>, inbox: &Inbox, heard: &Heard) -> bool {
     let mut ws = lock(ws);
     if inbox.lock().end.is_some() {
         return false;
     }
     let end = loop {
-        let message = match read_now(&mut ws) {
+        let read = read_now(&mut ws);
+        if let Ok(Some(m)) = &read {
+            heard.anything.store(true, Ordering::Release);
+            if m.is_pong() {
+                heard.pong.store(true, Ordering::Release);
+            }
+        }
+        let message = match read {
             Ok(Some(Message::Text(t))) => Incoming::Text(t.as_str().to_string()),
             Ok(Some(Message::Binary(b))) => Incoming::Binary(b.to_vec()),
             Ok(Some(Message::Close(_))) => break Ok(()),
@@ -263,24 +355,38 @@ fn read_all(
     socket: &TcpStream,
     inbox: &Inbox,
     dropped: &AtomicBool,
+    heard: &Heard,
+    mut watch: Option<Watch>,
     before_wait: impl Fn(),
 ) -> Result<(), String> {
     while !dropped.load(Ordering::Acquire) {
         // All that is there first: one read of the socket may hold several messages.
-        if take(ws, inbox) {
+        if take(ws, inbox, heard) {
             continue;
         }
         if inbox.lock().end.is_some() {
             break;
         }
+        match watch.as_mut().map_or(Next::Wait, |w| w.look(Instant::now())) {
+            Next::Wait => {}
+            // Any other failure shows at the next read.
+            Next::Ping => match lock(ws).send(Message::Ping(Vec::new().into())) {
+                Err(tungstenite::Error::Io(e)) if timed_out(&e) => return Err(NO_ANSWER.into()),
+                _ => {}
+            },
+            Next::Lost => {
+                let _ = lock(ws).get_ref().shutdown(Shutdown::Both); // no write waits for it any more
+                return Err(NO_ANSWER.into());
+            }
+        }
         before_wait();
         // Until something comes, the end of the stream, or `DROPPED_CHECK`.
-        if let Err(e) = socket.peek(&mut [0])
-            && !timed_out(&e)
-            && e.kind() != ErrorKind::Interrupted
-        {
-            return Err(e.to_string());
-        }
+        match socket.peek(&mut [0]) {
+            // Perhaps only a piece of a long message, but it is alive.
+            Ok(n) => heard.anything.fetch_or(n > 0, Ordering::AcqRel),
+            Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => false,
+            Err(e) => return Err(e.to_string()),
+        };
     }
     Ok(())
 }
@@ -324,7 +430,7 @@ impl Transport for WsTransport {
         // All of it: one read of the socket can bring in several messages, and
         // the reader, waiting for the socket, would not know of the rest. This
         // ends when nothing more has arrived: `take` never waits for data.
-        while take(&self.ws, &self.inbox) {}
+        while take(&self.ws, &self.inbox, &self.heard) {}
         self.inbox.recv(Duration::ZERO)
     }
     fn waker(&self) -> Option<Waker> {
@@ -561,6 +667,79 @@ mod timeout_tests {
         let begun = std::time::Instant::now();
         assert_eq!(ws.recv(LONG), Ok(Some(Incoming::Text("two".into()))));
         assert!(begun.elapsed() < SOON, "it came after {:?}", begun.elapsed());
+    }
+
+    /// The count of silence: only what this thread was awake for, and only for
+    /// a brain that has answered a ping before.
+    #[test]
+    fn silence_counts_while_awake_and_only_for_a_brain_that_answers_pings() {
+        let s = Duration::from_secs;
+        let begun = Instant::now();
+        let heard = Arc::new(Heard::default());
+        let mut w = Watch { pings: PINGS, heard: heard.clone(), at: begun, silent: s(0), spoke: false, pinged: None };
+        assert_eq!(w.look(begun), Next::Wait, "a ping before session.create would end the session");
+        heard.anything.store(true, Ordering::Release);
+        assert_eq!(w.look(begun), Next::Ping, "at once: soon it is known whether it answers");
+        let (mut now, mut pings) = (begun, 0);
+        for _ in 0..60 {
+            now += s(1);
+            match w.look(now) {
+                Next::Lost => panic!("it never answered one: an old brain"),
+                Next::Ping => pings += 1,
+                Next::Wait => {}
+            }
+        }
+        assert_eq!(pings, 12);
+        for h in [&heard.anything, &heard.pong] {
+            h.store(true, Ordering::Release);
+        }
+        now += s(1);
+        assert_ne!(w.look(now), Next::Lost);
+        now += s(3600); // the PC slept
+        assert_ne!(w.look(now), Next::Lost);
+        let awake = (1..60).find(|_| {
+            now += s(1);
+            w.look(now) == Next::Lost
+        });
+        assert_eq!(awake, Some(13), "15 s in all, 2 of them for the sleep");
+    }
+
+    /// A brain that hangs (its process is there, its thread reads nothing) is
+    /// a lost connection though the client has nothing to say, and one that
+    /// answers pings stays, however long it says nothing else.
+    #[test]
+    fn a_brain_that_answers_no_more_pings_is_a_lost_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}{SESSION_PATH}", listener.local_addr().unwrap());
+        let (hang, hangs) = channel::<()>();
+        let (done, wait) = channel::<()>();
+        let brain = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            // As the real brain: it speaks once it has the first message, which is no ping.
+            assert_eq!(ws.read().unwrap(), Message::text("create"));
+            ws.send(Message::text("created")).unwrap();
+            ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            while hangs.try_recv().is_err() {
+                let _ = ws.read(); // answers the pings
+            }
+            let _ = wait.recv();
+        });
+        // (The reader looks once a second.)
+        let pings = Pings { every: Duration::from_millis(100), limit: Duration::from_secs(10) };
+        let mut t = WsTransport::connect_watched(&url, SOON, Some(pings)).unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // time for a ping, were there one
+        t.send_text("create".into()).unwrap();
+        assert_eq!(t.recv(LONG), Ok(Some(Incoming::Text("created".into()))));
+        assert_eq!(t.recv(pings.limit + Duration::from_secs(2)), Ok(None), "quiet, but there");
+        hang.send(()).unwrap();
+        let begun = Instant::now();
+        assert_eq!(t.recv(LONG), Err(NO_ANSWER.into()));
+        assert!(begun.elapsed() < LONG, "{:?}", begun.elapsed());
+        let begun = Instant::now();
+        assert!(t.send_text("stop".into()).is_err());
+        assert!(begun.elapsed() < Duration::from_secs(1), "and no write waits for it");
+        drop(done);
+        brain.join().unwrap();
     }
 
     #[test]

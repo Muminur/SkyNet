@@ -141,7 +141,7 @@ gh attestation verify SkyNet-Setup.exe --repo Muminur/SkyNet
 ### Update, uninstall, install without a window (Windows)
 
 - **Update:** SkyNet cannot update itself yet, because this version has no update key. Download the newer `SkyNet-Setup.exe` and run it. It replaces the installed version and keeps your settings, history and keys.
-- **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good.
+- **Uninstall:** open **Settings > Apps > Installed apps** (**Apps & features** on Windows 10) and select **SkyNet > Uninstall**. Your settings, history and API keys stay unless you tick **Remove my data too**, which deletes them for good (the last page names a list of what was removed and of any file that was in use and stays).
 - **Without a window:** this installs everything by default, the speech model included. Add `InstallSpeechModel=0` to leave the model out.
 
   ```powershell
@@ -354,7 +354,7 @@ And the rest:
 - **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before it reads a field's text, also for a password field inside that field (an editable combo box holds one), and a check that fails counts as a password field. Such a field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. More gaps remain: a field that turns into a password field in the instant between the check and the read can still be read, and so can a secret that an app puts in the name or help text of a control. A password field inside another field can be missed when it does not answer Windows, which may then skip it without saying so. The list of a combo box with many choices is not searched again right before the read, so a password field inside that list can be missed when it appeared or was masked after SkyNet listed the window's controls, when Windows does not count it as a control, or when Windows left it out of the controls of a window made of more than some 500 child windows. Any other field that holds too much to check quickly, and most fields that hold something once a window has taken four seconds to read, is shown to the model as "text not read".
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s. On the macOS preview, stopping the screen sharing does the same: the running task and Live end, and SkyNet acts again only after you choose "Share again" in its menu and ask for something.
-- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over. If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
+- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the first second after your request only a click or a key does, so your hand can leave the mouse). Whatever the model had already sent is refused. One exception: with Live on, your input between two of Live's steps, while the Live model decides what to do next, does not take over yet; it does while a step runs, and Esc twice and Stop always work. If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
 - **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). History, memory and run logs stay on your PC. A local model keeps everything on your machine.
 - **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token.
 
@@ -372,9 +372,9 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
 | `groq:<model>` | Groq's OpenAI-compatible endpoint |
-| `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed |
+| `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
-| `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines |
+| `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
 | `fake:demo` | the scripted Demo: no key, no network. It only shows a plan; outside Dry-run it says so and does nothing |
 
 **Live models:** `gemini-live:` (default) and `openai-realtime:` (each needs that provider's API key, and SkyNet asks before the first use of each; a Gemini subscription cannot be signed in), and the **Offline try-out** (`fake:fixture`), a fixed script of clicks and typing that never acts in your apps, with no key and no Live provider contacted (a cloud safety-checker model you chose still sees the screen while it runs); it starts in Dry-run only. **Decision models** for the quick yes/no questions: `local` (offline), `structured:<provider>`, `openai`, `jev`, `nemotron`. **Speech to text:** on-device Parakeet or Whisper, or a cloud model.
@@ -402,7 +402,7 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_act` | Send command lines, through the safety gate |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
-| `skynet_stop` | Stop the planner and cancel pending commands. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
+| `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
 | `skynet_set_mode` | Switch between dry-run, background, drive and guide |
 
 </details>
@@ -417,7 +417,7 @@ skynet-brain --version                                      # the version (--hel
 skynet-brain doctor --ping                                  # keys (names only), local servers, voice, Live (and whether its company is allowed); pings each keyed vendor
 skynet-brain models openrouter                              # list a provider's models (also vercel)
 skynet-brain models ollama                                  # what a local server serves (also lmstudio, vllm, openai-compatible; --json)
-skynet-brain notes list                                     # per-app notes (also: add APP TEXT, remove APP, clear)
+skynet-brain notes list                                     # per-app notes (also: add APP TEXT, replace APP OLD [NEW], remove APP, clear; replace without NEW removes that note, an empty NEW is an error)
 skynet-brain speech-model install parakeet:v3               # download an on-device speech model (status, remove)
 skynet-brain replay runs/                                   # timing table of a run log (--runs-dir DIR writes them)
 skynet-brain bench --provider anthropic:<model>             # time a provider

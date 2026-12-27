@@ -65,6 +65,15 @@ older client.
   brain (`client.state.frontmost_app` is the target's name or null).
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
+- After a Stop or takeover (`computer.input.nack`) nothing the brain had
+  already sent runs: `computer.commands` and `confirm.request` are refused until
+  the label is Paused or Listening or the user asks for something new. The Rust
+  client answers them as failed (`bad_command: stopped by the user`) and not
+  approved; the macOS client leaves them unanswered. The Rust client also ends
+  the refusal after 3 seconds when the label was already Paused (the brain sends
+  a label only when it changes), and it refuses lines planned on a frame from
+  before the stop also after Listening or a new request, until Paused or for 10
+  seconds.
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.

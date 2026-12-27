@@ -3,7 +3,8 @@
 //! (`app-notes.json` in its data folder) and sends an app's notes only while
 //! that app is the session's target; this module only lists, adds, edits
 //! and removes them through the brain's own command, as the Mac does:
-//! `skynet-brain notes --json list | add APP TEXT | remove APP`.
+//! `skynet-brain notes --json list | add APP TEXT | replace APP OLD [NEW] |
+//! remove APP`. Each is one change to the brain's file, whole or not at all.
 //!
 //! Apps are named by their executable ("notepad", "olk") because that is the
 //! name the Windows client reports for its target; the window shows each
@@ -77,6 +78,13 @@ pub fn remove_args(app: &str) -> Vec<String> {
     vec!["notes".into(), "--json".into(), "remove".into(), app.trim().into()]
 }
 
+/// One note changed to `new`, or taken out, in one step.
+pub fn replace_args(app: &str, old: &str, new: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["notes", "--json", "replace", app.trim(), old].map(String::from).to_vec();
+    args.extend(new.map(|n| n.trim().to_string()));
+    args
+}
+
 /// How app names compare, as the brain compares them: case, spaces and a
 /// trailing .exe do not matter.
 pub fn app_key(name: &str) -> String {
@@ -130,37 +138,32 @@ pub fn check_note(note: &str, existing: &[String], apps_with_notes: usize, app_i
     Ok(())
 }
 
-/// The commands that change line `index` of `app`'s notes to `text`: the
-/// brain only adds and removes, so the app's notes are removed and added
-/// back in order with the one line changed. Checked first: an edit the brain
-/// would refuse never removes anything.
+/// The command that changes line `index` of `app`'s notes to `text`; none when
+/// it says that already. Checked first, for a clear message.
 pub fn edit_plan(app: &str, lines: &[String], index: usize, text: &str) -> Result<Vec<Vec<String>>, String> {
-    check_app(app)?;
-    if index >= lines.len() {
-        return Err("That note is gone; refresh and try again.".into());
-    }
+    let old = note_at(app, lines, index)?;
     let text = text.trim();
-    if lines[index] == text {
+    if old == text {
         return Ok(vec![]);
     }
     let others: Vec<String> = lines.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
     check_note(text, &others, 0, false)?;
-    let mut plan = vec![remove_args(app)];
-    for (i, l) in lines.iter().enumerate() {
-        plan.push(add_args(app, if i == index { text } else { l }));
-    }
-    Ok(plan)
+    Ok(vec![replace_args(app, old, Some(text))])
 }
 
-/// The commands that take line `index` out of `app`'s notes, the others kept
-/// in order (removed and added back, as in [`edit_plan`]).
+/// The command that takes line `index` out of `app`'s notes.
 pub fn drop_plan(app: &str, lines: &[String], index: usize) -> Result<Vec<Vec<String>>, String> {
+    Ok(vec![replace_args(app, note_at(app, lines, index)?, None)])
+}
+
+fn note_at<'a>(app: &str, lines: &'a [String], index: usize) -> Result<&'a str, String> {
     check_app(app)?;
-    if index >= lines.len() {
-        return Err("That note is gone; refresh and try again.".into());
+    let old = lines.get(index).ok_or("That note is gone; refresh and try again.")?;
+    if !safe_arg(old) {
+        // (Added in a terminal: the brain would read it as an option.)
+        return Err("A note that starts with \"--\" cannot be changed here; remove the app's notes instead.".into());
     }
-    let others = lines.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| add_args(app, l));
-    Ok(std::iter::once(remove_args(app)).chain(others).collect())
+    Ok(old)
 }
 
 /// One running app: its executable's name without .exe, and the name the
@@ -223,7 +226,11 @@ pub trait Runner: Send + Sync {
 pub fn run_all(runner: &dyn Runner, plan: &[Vec<String>]) -> Answer {
     let mut last = None;
     for args in plan {
-        let a = ask(runner, args);
+        let mut a = ask(runner, args);
+        if a.ok && !replaced(args, &a) {
+            // A brain from before `replace` lists the notes and says ok.
+            (a.ok, a.error) = (false, Some("The brain did not change the note. Restart SkyNet and try again.".into()));
+        }
         if !a.ok {
             return a;
         }
@@ -232,42 +239,23 @@ pub fn run_all(runner: &dyn Runner, plan: &[Vec<String>]) -> Answer {
     last.unwrap_or_else(|| ask(runner, &list_args()))
 }
 
-/// Run a plan that removes `app`'s notes and adds them back ([`edit_plan`],
-/// [`drop_plan`]). If a step fails, the notes go back to `before`: a brain
-/// that stops answering halfway never costs the person a note. When even that
-/// fails, the error holds the notes, so they can be typed again.
-pub fn run_or_restore(runner: &dyn Runner, plan: &[Vec<String>], app: &str, before: &[String]) -> Answer {
-    let mut a = run_all(runner, plan);
-    if a.ok {
-        return a;
-    }
-    let why = a.error.take().unwrap_or_else(|| "The brain refused the change.".into());
-    // Twice: what failed may have been one busy moment (the notes file locked).
-    let back = restore(runner, app, before) || restore(runner, app, before);
-    a.error = Some(if back {
-        format!("{why} The notes are as they were.")
-    } else {
-        format!("{why} The notes for {app} could not all be put back. They were: {}", before.join(" · "))
-    });
-    a
+/// The notes there are after a change that ended with `a`; after a refused
+/// one the brain is asked again, for they may have changed outside the
+/// window. None: not known.
+pub fn stored_after(runner: &dyn Runner, a: &Answer) -> Option<Answer> {
+    if a.ok { Some(a.clone()) } else { Some(ask(runner, &list_args())).filter(|now| now.ok) }
 }
 
-/// Bring `app`'s notes back to `before`, if they are not. True once they are.
-fn restore(runner: &dyn Runner, app: &str, before: &[String]) -> bool {
-    let now = ask(runner, &list_args());
-    if !now.ok {
-        return false;
-    }
-    let stored = now.app_names().into_iter().find(|a| app_key(a) == app_key(app));
-    let lines = stored.as_deref().map(|a| now.lines(a)).unwrap_or(&[]);
-    if lines == before {
+/// Whether the notes in `a` are as `args`, a `replace`, wanted them (true for
+/// any other command).
+fn replaced(args: &[String], a: &Answer) -> bool {
+    let [_, _, cmd, app, old, new @ ..] = args else { return true };
+    if cmd != "replace" {
         return true;
     }
-    let mut plan: Vec<Vec<String>> = before.iter().map(|l| add_args(app, l)).collect();
-    if !lines.is_empty() {
-        plan.insert(0, remove_args(app));
-    }
-    run_all(runner, &plan).ok
+    let stored = a.app_names().into_iter().find(|n| app_key(n) == app_key(app));
+    let lines = stored.as_deref().map(|n| a.lines(n)).unwrap_or(&[]);
+    !lines.contains(old) && new.iter().all(|n| lines.contains(n))
 }
 
 /// One command's answer; a brain that did not answer is an error answer.
@@ -340,18 +328,13 @@ mod tests {
         apps: Mutex<Vec<(String, Vec<String>)>>,
         calls: Mutex<Vec<Vec<String>>>,
         fail_on: Option<&'static str>,
-        /// The brain stops answering at this call and after it, or only at it.
-        gone_from: Option<usize>,
-        gone_at: Option<usize>,
+        /// From before `replace`: an unknown command only lists.
+        old: bool,
     }
 
     impl Runner for FakeBrain {
         fn run(&self, args: &[String]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.to_vec());
-            let n = self.calls.lock().unwrap().len();
-            if self.gone_from.is_some_and(|g| n >= g) || self.gone_at == Some(n) {
-                return Err("The brain did not answer in time.".into());
-            }
             assert_eq!(&args[..2], ["notes", "--json"]);
             let mut apps = self.apps.lock().unwrap();
             let mut o = serde_json::json!({"ok": true, "error": null, "app": null, "apps": {}, "enabled": true});
@@ -367,6 +350,15 @@ mod tests {
                         None => apps.push((app.clone(), vec![line])),
                     }
                     o["app"] = app.into();
+                }
+                "replace" if !self.old => {
+                    let (_, l) = apps.iter_mut().find(|(a, _)| app_key(a) == app_key(&args[3])).unwrap();
+                    let i = l.iter().position(|x| *x == args[4]).unwrap();
+                    match args.get(5) {
+                        Some(new) => l[i] = new.clone(),
+                        None => drop(l.remove(i)),
+                    }
+                    apps.retain(|(_, l)| !l.is_empty());
                 }
                 "remove" => apps.retain(|(a, _)| app_key(a) != app_key(&args[3])),
                 _ => {}
@@ -472,38 +464,38 @@ mod tests {
     fn one_note_is_removed_and_the_others_stay() {
         let brain = brain_with(&["a", "b", "c"]);
         let before = kept(&brain);
-        let a = run_or_restore(&brain, &drop_plan("olk", &before, 1).unwrap(), "olk", &before);
+        let a = run_all(&brain, &drop_plan("olk", &before, 1).unwrap());
         assert!(a.ok);
         assert_eq!(a.lines("olk"), ["a", "c"]);
         let one = brain_with(&["a"]);
-        let a = run_or_restore(&one, &drop_plan("olk", &kept(&one), 0).unwrap(), "olk", &kept(&one));
+        let a = run_all(&one, &drop_plan("olk", &kept(&one), 0).unwrap());
         assert!(a.ok && a.apps.is_empty(), "the last note takes its app with it");
         assert!(drop_plan("olk", &before, 3).is_err());
     }
 
-    /// An edit removes the app's notes and adds them back: whichever step
-    /// fails, no note is lost.
+    /// One command changes a note, so there is no half-way to lose one at.
     #[test]
-    fn a_failed_edit_puts_the_notes_back() {
-        let lines = ["a", "b", "c"];
-        for step in 1..=4 {
-            let brain = FakeBrain { gone_at: Some(step), ..brain_with(&lines) };
-            let before = kept(&brain);
-            let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
-            assert!(!a.ok, "step {step}");
-            assert_eq!(kept(&brain), lines, "step {step}");
-            assert!(a.error.unwrap().ends_with("The notes are as they were."));
+    fn an_edit_is_one_command() {
+        let brain = brain_with(&["a", "b", "c"]);
+        let plan = edit_plan("olk", &kept(&brain), 1, " B ").unwrap();
+        assert_eq!(plan, [["notes", "--json", "replace", "olk", "b", "B"]]);
+        assert!(run_all(&brain, &plan).ok);
+        assert_eq!(kept(&brain), ["a", "B", "c"]);
+        assert_eq!(drop_plan("olk", &kept(&brain), 0).unwrap(), [["notes", "--json", "replace", "olk", "a"]]);
+        let odd = ["--json".to_string()];
+        assert!(edit_plan("olk", &odd, 0, "x").is_err() && drop_plan("olk", &odd, 0).is_err(), "never an option");
+    }
+
+    /// A brain that does not know the command says ok and changes nothing.
+    #[test]
+    fn an_older_brain_is_not_taken_at_its_word() {
+        let brain = FakeBrain { old: true, ..brain_with(&["a", "b"]) };
+        for plan in [edit_plan("olk", &kept(&brain), 1, "B"), drop_plan("olk", &kept(&brain), 1)] {
+            let a = run_all(&brain, &plan.unwrap());
+            assert!(!a.ok && a.error.is_some());
+            assert_eq!(a.lines("olk"), ["a", "b"], "what is stored is shown");
+            assert_eq!(stored_after(&brain, &a).unwrap().lines("olk"), ["a", "b"]);
         }
-        // One note refused: the same.
-        let brain = FakeBrain { fail_on: Some("B"), ..brain_with(&lines) };
-        let before = kept(&brain);
-        let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
-        assert_eq!(a.error.as_deref(), Some("refused The notes are as they were."));
-        assert_eq!(kept(&brain), lines);
-        // The brain gone for good after the removal: the message holds them.
-        let brain = FakeBrain { gone_from: Some(2), ..brain_with(&lines) };
-        let a = run_or_restore(&brain, &edit_plan("olk", &before, 1, "B").unwrap(), "olk", &before);
-        assert!(a.error.unwrap().ends_with("They were: a · b · c"));
     }
 
     #[test]

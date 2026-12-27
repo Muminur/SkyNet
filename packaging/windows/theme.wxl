@@ -49,7 +49,7 @@
   <String Id="SuccessUnsafeUninstallHeader" Value="SkyNet is uninstalled" />
   <String Id="SuccessInstallText" Value="Open it from the Start menu, or click Launch SkyNet: it lives in the tray, by the clock, and walks you through five short setup steps. Hold Ctrl+Space to talk.&#xA;&#xA;No speech model? Settings &gt; Voice &gt; Download gets it any time." />
   <String Id="SuccessUninstallText" Value="Your settings, history and saved keys are still on this PC: a reinstall picks up where you left off." />
-  <String Id="SuccessUninstallDataText" Value="Your settings, history, memory, logs and saved keys were removed too." />
+  <String Id="SuccessUninstallDataText" Value="SkyNet was also asked to remove your settings, history, memory, logs and saved keys. What it removed, and anything that is still on this PC and why, is listed in [LocalAppDataFolder]Temp\SkyNet-data-removal.txt" />
   <String Id="SuccessLaunchButton" Value="&amp;Launch SkyNet" />
   <String Id="SuccessRestartText" Value="You must restart your computer before you can use the software." />
   <String Id="SuccessUninstallRestartText" Value="You must restart your computer to complete the removal of the software." />

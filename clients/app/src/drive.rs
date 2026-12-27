@@ -31,6 +31,13 @@ pub fn allowed(accepted: u32) -> bool {
     accepted >= VERSION
 }
 
+/// Whether this key (Slint's text of it) closes the consent dialog, as Not
+/// now. None of them allows Drive: an Enter meant for another window may land
+/// here. (Tab to the button, then Space or Enter, is a choice.)
+pub fn closes(key: &str) -> bool {
+    key == "\u{1b}"
+}
+
 /// What choosing a mode does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
@@ -94,6 +101,14 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::settings::MODES;
+
+    #[test]
+    fn no_key_allows_drive_and_esc_closes_the_dialog() {
+        assert!(closes("\u{1b}"));
+        for key in ["\n", "\r", " ", "\t", "y", ""] {
+            assert!(!closes(key), "{key:?}");
+        }
+    }
 
     #[test]
     fn drive_asks_first_and_other_modes_switch() {

@@ -8,8 +8,8 @@
 //!
 //! Keyboard: Tab reaches every control (a ring shows where), Space or Enter
 //! activates it, arrows move a segmented control or an open picker's
-//! list (Enter picks, Esc closes it); Enter is a dialog's default button and
-//! Esc closes it.
+//! list (Enter picks, Esc closes it); Enter is a dialog's default button
+//! (never the one that allows Drive) and Esc closes it.
 
 slint::slint! {
     export global Theme {
@@ -1033,6 +1033,13 @@ slint::slint! {
         callback live-toggled(bool);
         // True when the request was sent: only then the field is emptied.
         callback ask(string) -> bool;
+        // A request that was sent after all did not go out: back in the
+        // field, unless something else is typed there by now.
+        public function give-back(text: string) {
+            if (ask-field.text == "") {
+                ask-field.text = text;
+            }
+        }
         callback stop();
         callback mode-changed(int);
         callback app-changed(string);
@@ -2864,7 +2871,8 @@ slint::slint! {
     }
 
     // Drive mode's consent: what it does, how to stop it. Allow stores it.
-    // Enter allows (the user picked Drive to get here), Esc is Not now.
+    // No key allows it by itself, as in the confirm pill: an Enter typed for
+    // another window may land here. Esc is Not now.
     export component DriveConsent inherits Window {
         title: "SkyNet Drive mode";
         icon: @image-url("../../../assets/brand/skynet-mark-64.png");
@@ -2878,14 +2886,16 @@ slint::slint! {
         in property <[string]> points;
         callback allow();
         callback cancel();
+        // `drive::closes`.
+        callback closes(string) -> bool;
+        // Shown again: no button still has the focus of last time.
+        public function shown() {
+            keys.focus();
+        }
         keys := FocusScope {
             key-pressed(e) => {
-                if (e.text == Key.Escape) {
+                if (root.closes(e.text)) {
                     root.cancel();
-                    return accept;
-                }
-                if (e.text == Key.Return) {
-                    root.allow();
                     return accept;
                 }
                 reject
@@ -3171,7 +3181,8 @@ slint::slint! {
                                         overflow: elide;
                                     }
                                 }
-                                VerticalLayout {
+                                // ("…" stands for actions that are not kept.)
+                                if s.n != "…": VerticalLayout {
                                     alignment: center;
                                     accessible-role: image;
                                     accessible-label: s.ok ? "Worked" : "Failed";

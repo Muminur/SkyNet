@@ -402,6 +402,10 @@ pub struct Session {
     /// Optional per-frame privacy check (`privacy::FrameGuard`), for benches
     /// against one fixture app; None for the app's sessions.
     pub frame_guard: Mutex<Option<crate::privacy::FrameGuard>>,
+    /// Set when the session closes (`Config::session_closed`).
+    closed: Arc<AtomicBool>,
+    /// The `decide` calls that wait for a model: a stop ends them.
+    asks: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
 /// The acting turn a Live batch holds; dropping it lets go.
@@ -431,11 +435,14 @@ impl Session {
         } else {
             None
         };
+        let closed = Arc::new(AtomicBool::new(false));
         Arc::new(Session {
             id,
             telemetry,
             frame_guard: Mutex::new(None),
-            cfg,
+            closed: closed.clone(),
+            asks: Mutex::new(vec![]),
+            cfg: Config { session_closed: Some(closed), ..cfg },
             clock: SessionClock::new(),
             hub,
             st: Mutex::new(st),
@@ -722,6 +729,7 @@ impl Session {
         self.emit(ev::SESSION_CREATED, created);
         let status = self.lock().status.clone();
         self.emit(ev::LABEL_UPDATED, json!({ "label": status }));
+        crate::chatgpt::warm_up(&self.cfg);
         Ok(())
     }
 
@@ -1575,6 +1583,9 @@ impl Session {
         if let Some(job) = &job {
             job.cancel.store(true, Ordering::SeqCst);
         }
+        for ask in self.asks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            ask.store(true, Ordering::SeqCst);
+        }
         self.notify();
         // They end at once (`cancel::scope`); one that does not is left behind,
         // cancelled: this is the thread that reads the client, and it never
@@ -1603,6 +1614,7 @@ impl Session {
     }
 
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.stop(false);
         self.live_stop(false);
     }
@@ -1694,8 +1706,18 @@ impl Session {
                 if thinking {
                     self.label("Thinking");
                 }
-                let answers = crate::decider::get_decider(&self.cfg.decider, &self.cfg)
-                    .and_then(|mut d| d.decide(&questions, "", &images, None).map_err(|e| e.to_string()));
+                let stop = Arc::new(AtomicBool::new(false));
+                self.asks.lock().unwrap_or_else(|e| e.into_inner()).push(stop.clone());
+                let answers = {
+                    let _ask = crate::cancel::scope(stop.clone());
+                    // Not the minutes a planner's model may take to load: the caller waits.
+                    crate::http::no_loading(|| {
+                        crate::decider::get_decider(&self.cfg.decider, &self.cfg)
+                            .and_then(|mut d| d.decide(&questions, "", &images, None).map_err(|e| e.to_string()))
+                    })
+                };
+                self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| !Arc::ptr_eq(a, &stop));
+                let answers = if stop.load(Ordering::SeqCst) { Err("interrupted".to_string()) } else { answers };
                 if thinking && self.lock().status == "Thinking" {
                     self.label(&before);
                 }
@@ -2195,6 +2217,28 @@ mod tests {
         assert!(s.start_instant("scroll down", intent, true, None).is_err());
         let st = s.lock();
         assert!(st.tasks.list().is_empty() && st.job.is_none());
+    }
+
+    /// `skynet_decide` with a model server that never answers.
+    #[test]
+    fn a_stop_ends_a_decide_call() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config { decider: "structured:ollama:x".into(), ..Default::default() };
+        cfg.base_urls.insert("ollama".into(), format!("http://{}/v1", l.local_addr().unwrap()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(cfg, Arc::new(Hub::default()), tx);
+        s.create(json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+        let (asks, (told, answer)) = (s.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let questions = json!([{"name": "q", "kind": "predicate", "instructions": "Open?"}]);
+            let args = json!({"questions": questions});
+            let _ = told.send(asks.call("decide", args.as_object().unwrap()));
+        });
+        let _held = l.accept().unwrap();
+        assert!(answer.recv_timeout(Duration::from_millis(100)).is_err(), "it waits");
+        s.stop(true);
+        assert_eq!(answer.recv_timeout(Duration::from_secs(20)).unwrap(), Err("interrupted".into()));
+        assert!(s.asks.lock().unwrap().is_empty());
     }
 
     #[test]

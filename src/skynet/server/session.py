@@ -32,6 +32,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..providers._http import no_loading
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -293,6 +294,7 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.asks = set()  # `decide` calls that wait for a model: a stop ends them
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -1644,7 +1646,7 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 cancelled += self.live.cancel_tools(user=user)
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.transcription, self.job, *self.asks):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
@@ -1775,12 +1777,26 @@ class Session:
                 thinking = before == "Listening"
                 if thinking:
                     await self.label("Thinking")
+
+                async def ask():
+                    # Not the minutes a planner's model may take to load: the caller waits.
+                    with no_loading():
+                        return await get_decider(self.cfg.decider, self.cfg).decide(
+                            [Question(**q) for q in args["questions"]],
+                            images=self.ring.latest(),
+                        )
+
+                asking = asyncio.create_task(ask())
+                self.asks.add(asking)
                 try:
-                    answers = await get_decider(self.cfg.decider, self.cfg).decide(
-                        [Question(**q) for q in args["questions"]],
-                        images=self.ring.latest(),
-                    )
+                    answers = await asking
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        asking.cancel()
+                        raise
+                    raise ValueError("interrupted") from None
                 finally:
+                    self.asks.discard(asking)
                     if thinking and self.status == "Thinking":
                         await self.label(before)
                 return [asdict(a) for a in answers]

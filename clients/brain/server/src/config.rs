@@ -8,6 +8,8 @@
 //! endpoints or safety settings (`CWD_UNTRUSTED`); then the environment;
 //! then flags. TOML is read by `toml.rs`.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -141,6 +143,8 @@ pub struct Config {
     pub codex_bin: String,
     /// Reasoning effort per planner turn; "" = the model's default.
     pub codex_effort: String,
+    /// Not a setting: set when the session this config is for closes.
+    pub session_closed: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Config {
@@ -197,6 +201,7 @@ impl Default for Config {
             dexter_allow_cleartext: false,
             codex_bin: String::new(),
             codex_effort: "low".into(),
+            session_closed: None,
         }
     }
 }
@@ -806,14 +811,39 @@ fn read_toml(p: &Path) -> Result<Map<String, Value>, String> {
     crate::toml::parse(&text).map_err(|e| format!("cannot read config {}: {e}", p.display()))
 }
 
+/// The longest wait there is, in seconds (some 30 years). More means the same.
+const MAX_WAIT_S: f64 = 1e9;
+/// Around here `Duration` and `Instant` panic.
+const NO_TIME_S: f64 = 1e18;
+
+/// The settings that become a `Duration`, which panics below 0 and on what it
+/// cannot hold: such a value is refused. (Any other time setting is only
+/// compared: below 0 is as 0, and has always been taken.) `files`: the config
+/// files read.
+fn check_times(cfg: &mut Config, files: &[PathBuf]) -> Result<(), String> {
+    for (name, value) in [("risk_timeout_s", &mut cfg.risk_timeout_s), ("app_response_timeout_s", &mut cfg.app_response_timeout_s)] {
+        if !(0.0..NO_TIME_S).contains(value) {
+            let files: String = files.iter().map(|f| format!(" or {}", f.display())).collect();
+            return Err(format!(
+                "{name} must be a number of seconds, 0 or more, not {value} (check SKYNET_{}{files})",
+                name.to_ascii_uppercase()
+            ));
+        }
+        *value = value.min(MAX_WAIT_S);
+    }
+    Ok(())
+}
+
 /// `load_config`: defaults, the user config (or `path`), `./skynet.toml`
 /// (untrusted keys dropped with a warning), then SKYNET_* variables.
 /// `cwd`: where to look for skynet.toml (None: the working directory).
 pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, String> {
     let mut cfg = Config::default();
+    let mut files = vec![];
     match path {
         Some(p) => {
             let data = read_toml(p)?;
+            files.push(p.to_path_buf());
             cfg.apply_file(&data, true).map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
         }
         None => {
@@ -823,6 +853,7 @@ pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, St
                     continue;
                 }
                 let data = read_toml(&p)?;
+                files.push(p.clone());
                 let dropped = cfg
                     .apply_file(&data, trusted)
                     .map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
@@ -849,6 +880,7 @@ pub fn load_config(path: Option<&Path>, cwd: Option<&Path>) -> Result<Config, St
     if cfg.frames_per_turn < 1 {
         return Err("frames_per_turn must be at least 1 (check SKYNET_FRAMES_PER_TURN or the config file)".into());
     }
+    check_times(&mut cfg, &files)?;
     let early = cfg.stt_early.trim().to_lowercase();
     if !["auto", "on", "off"].contains(&early.as_str()) {
         return Err(format!(
@@ -957,6 +989,38 @@ mod load_tests {
             assert!(!e.contains("madeupsecret"), "{doc}: {e}");
             assert!(e.contains(doc.split(' ').next().unwrap()), "it names the setting: {e}");
         }
+    }
+
+    /// A time that is no time (below 0, endless, not a number) stops the brain
+    /// at its start with the setting's name, not a task in its middle.
+    #[test]
+    fn a_time_setting_that_cannot_be_waited_for_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("skynet-config-times-{}", crate::ids::hex128()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.toml");
+        let load = |doc: String| {
+            std::fs::write(&file, doc).unwrap();
+            load_config(Some(&file), Some(&dir))
+        };
+        for name in ["risk_timeout_s", "app_response_timeout_s"] {
+            for bad in ["-1", "-0.5", "1e300", "inf", "-inf", "nan"] {
+                let e = load(format!("{name} = {bad}\n")).err().unwrap_or_else(|| panic!("{name} = {bad} was taken"));
+                assert!(e.contains(name) || e.contains("line 1: inf and nan are not allowed"), "{e}");
+                assert!(e.contains(&file.display().to_string()), "{e}");
+            }
+            assert!(load(format!("{name} = 0.5\n")).is_ok() && load(format!("{name} = 0\n")).is_ok(), "{name}");
+        }
+        assert_eq!(load("risk_timeout_s = 1e12\n".into()).unwrap().risk_timeout_s, MAX_WAIT_S, "as good as for ever");
+        // Only compared, never waited for: what was taken still is.
+        for name in ["partial_every_s", "pointer_max_seconds", "max_seconds"] {
+            for odd in ["-1", "0", "1e300"] {
+                assert!(load(format!("{name} = {odd}\n")).is_ok(), "{name} = {odd}");
+            }
+        }
+        // 0 or less: the default, as before.
+        assert_eq!(load("max_seconds = -1\n".into()).unwrap().seconds(), 400.0 * 3600.0);
+        assert!(load("max_seconds = 1e8\n".into()).is_ok(), "years are fine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
