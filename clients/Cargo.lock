@@ -4158,6 +4158,7 @@ dependencies = [
 name = "skynet-windows"
 version = "0.3.1"
 dependencies = [
+ "serde_json",
  "skynet-client-core",
  "windows 0.62.2",
  "windows-numerics",

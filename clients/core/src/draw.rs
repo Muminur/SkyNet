@@ -93,14 +93,17 @@ fn hex_color(s: &str) -> Option<[u8; 4]> {
     Some([b(0)?, b(2)?, b(4)?, if h.len() == 8 { b(6)? } else { 255 }])
 }
 
-/// Words and quoted strings (`\"` inside quotes).
+/// Words and quoted strings, separated by spaces or commas, as the brain reads
+/// them: `"` or `'`, with `\\ \" \' \n \t` escapes (any other stays as it is).
+/// The brain rewrites a drawing line before it sends it, but sends `point X Y`
+/// as the model wrote it.
 fn tokens(rest: &str) -> Result<Vec<Tok>, String> {
     let mut out = vec![];
     let mut it = rest.chars().peekable();
     while let Some(&c) = it.peek() {
-        if c.is_whitespace() {
+        if c.is_whitespace() || c == ',' {
             it.next();
-        } else if c == '"' {
+        } else if c == '"' || c == '\'' {
             it.next();
             let mut s = String::new();
             loop {
@@ -108,10 +111,12 @@ fn tokens(rest: &str) -> Result<Vec<Tok>, String> {
                     None => return Err("unclosed quote".into()),
                     Some('\\') => match it.next() {
                         Some('n') => s.push('\n'),
-                        Some(x) => s.push(x),
+                        Some('t') => s.push('\t'),
+                        Some(x @ ('"' | '\'' | '\\')) => s.push(x),
+                        Some(x) => s.extend(['\\', x]),
                         None => return Err("unclosed quote".into()),
                     },
-                    Some('"') => break,
+                    Some(x) if x == c => break,
                     Some(x) => s.push(x),
                 }
             }
@@ -119,7 +124,7 @@ fn tokens(rest: &str) -> Result<Vec<Tok>, String> {
         } else {
             let mut s = String::new();
             while let Some(&x) = it.peek() {
-                if x.is_whitespace() {
+                if x.is_whitespace() || matches!(x, ',' | '"' | '\'') {
                     break;
                 }
                 s.push(x);
@@ -170,17 +175,22 @@ pub fn parse_point(line: &str) -> Option<Result<(PointAt, Option<String>), Strin
         Some(Tok::Word(w)) => Some(w.as_str()),
         _ => None,
     };
-    let (at, used) = match (word(0), word(1)) {
-        (Some(w), _) if w.starts_with('#') => match w[1..].parse::<u32>() {
+    // `point 10 20: "Send"`: the colon is no part of the place.
+    let number = |w: &str| w.trim_end_matches(':').parse::<f64>();
+    let (at, mut used) = match (word(0), word(1)) {
+        (Some(w), _) if w.starts_with('#') => match w[1..].trim_end_matches(':').parse::<u32>() {
             Ok(n) if n > 0 => (PointAt::Element(n), 1),
             _ => return Some(Err(format!("bad element {w}"))),
         },
-        (Some(x), Some(y)) => match (x.trim_end_matches(',').parse::<f64>(), y.parse::<f64>()) {
+        (Some(x), Some(y)) => match (x.parse::<f64>(), number(y)) {
             (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => (PointAt::Xy(x, y), 2),
             _ => return Some(Err("point needs X Y or #N".into())),
         },
         _ => return None,
     };
+    if word(used) == Some(":") {
+        used += 1;
+    }
     let label = match &toks[used..] {
         [] => None,
         [Tok::Quoted(t)] if t.chars().count() <= MAX_LABEL => Some(t.clone()),
@@ -608,6 +618,7 @@ mod tests {
         assert_eq!(drawing("step 2 #3 \"Type here\"").shape, Shape::Step { k: 2, x: 120.0, y: 60.0 });
         assert_eq!(drawing("label 5 5 \"This one\"").text.as_deref(), Some("This one"));
         assert_eq!(drawing("card 5 5 \"two\\nlines\"").text.as_deref(), Some("two\nlines"));
+        assert_eq!(drawing(r#"answer "a\tb \\n""#).text.as_deref(), Some("a\tb \\n"), "a tab, and a backslash before an n");
         assert!(matches!(drawing("marker 1 1 5 0 5 0").shape, Shape::Pen { marker: true, ref moves, .. } if moves.len() == 2));
         assert_eq!(drawing("answer \"**Yes**\"").shape, Shape::Answer { at: None });
         assert_eq!(p("erase @tip").unwrap(), DrawLine::EraseId("tip".into()));
@@ -674,6 +685,11 @@ mod tests {
         let ok = |l: &str| parse_point(l).unwrap().unwrap();
         assert_eq!(ok("point 10 20"), (PointAt::Xy(10.0, 20.0), None));
         assert_eq!(ok("point 10, 20 \"Send\""), (PointAt::Xy(10.0, 20.0), Some("Send".into())));
+        // As the brain accepts it, and sends it on unchanged.
+        for line in ["point 10,20 'Send'", "point 10 20: \"Send\"", "point 10 20 : \"Send\"", "point 10 20\"Send\"", "Point 10 , 20 \"Send\""] {
+            assert_eq!(ok(line), (PointAt::Xy(10.0, 20.0), Some("Send".into())), "{line}");
+        }
+        assert_eq!(ok(r#"point 1 2 "C:\dir \"x\"""#).1.as_deref(), Some(r#"C:\dir "x""#));
         assert_eq!(ok("point_at 1 2"), (PointAt::Xy(1.0, 2.0), None));
         assert_eq!(ok("el_point #4 \"Search\""), (PointAt::Element(4), Some("Search".into())));
         assert_eq!(ok("point #4"), (PointAt::Element(4), None));

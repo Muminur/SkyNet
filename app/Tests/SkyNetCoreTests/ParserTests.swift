@@ -139,4 +139,23 @@ import Testing
         }
         #expect(flags == Keys.modifierFlags)
     }
+
+    /// The table is protocol/key-names.v1.json, which every other client and
+    /// the brain are checked against too.
+    @Test func keyNamesAreTheSharedList() throws {
+        let url = try ProtocolSpecTests.specURL().deletingLastPathComponent().appendingPathComponent("key-names.v1.json")
+        let list = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let keys = try #require(list["keys"] as? [String: [String: Any]])
+        #expect(keys.count > 80)
+        #expect(keys.compactMapValues { $0["macos"] as? Int } == Keys.codes.mapValues { Int($0) })
+        var aliases: [String: String] = [:]
+        for (key, entry) in keys {
+            for alias in entry["aliases"] as? [String] ?? [] { aliases[alias] = key }
+        }
+        #expect(aliases == Keys.aliases)
+        #expect(Set(list["modifiers"] as? [String] ?? []) == Keys.modifiers)
+        // Delete is forward delete; the key a Mac labels "delete" is backspace.
+        #expect(cmd("press delete") == .press(keys: ["forwarddelete"]) && Keys.codes["forwarddelete"] == 117)
+        #expect(cmd("press backspace") == .press(keys: ["backspace"]) && Keys.codes["backspace"] == 51)
+    }
 }

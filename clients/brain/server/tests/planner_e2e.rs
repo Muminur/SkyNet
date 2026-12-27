@@ -238,6 +238,64 @@ fn the_half_written_last_line_of_a_cut_reply_never_runs() {
     }
 }
 
+/// The lines after a command line that does not parse were written for a
+/// screen it was to change: a click that never ran, then text and Return into
+/// whatever has the focus.
+#[test]
+fn a_command_line_that_does_not_parse_stops_the_lines_after_it() {
+    for (bad, told_as) in [
+        ("click Save", "click Save"),
+        ("Click Save", "Click Save"),
+        ("Open Safari", "Open Safari"),
+        ("Press Ctrl + Foo", "press Ctrl + Foo"),
+    ] {
+        let m = serve(vec![
+            chat(&format!("move 640 360\n{bad}\ntype \"x\"\npress return\ndone \"saved\"\n")),
+            chat("done \"ok\"\n"),
+        ]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        let (c, state) = run(&b.1);
+        assert_eq!((state.as_str(), c.results.len()), ("done", 2), "{bad}: the move and the last done: {:?}", c.results);
+        let ctx = told(&m, 1);
+        assert!(ctx.contains(&format!("rejected '{told_as}'")), "{bad}: {ctx}");
+        assert!(ctx.contains("The lines after the rejected line did not run"), "{bad}: {ctx}");
+    }
+}
+
+#[test]
+fn a_question_followed_only_by_rejected_lines_is_still_a_question() {
+    let q = "say \"Which account?\"\n";
+    for (reply, calls) in [
+        (format!("{q}click Save\n"), 1),
+        (format!("{q}Click OK\nOpen Safari\n"), 1),
+        // No question, one that comes after the lost line, and a line that can run is lost too.
+        ("say \"Saving it.\"\nclick Save\n".to_string(), 2),
+        (format!("click Save\n{q}"), 2),
+        (format!("{q}click Save\nclick 10 10\n"), 2),
+    ] {
+        let m = serve(vec![chat(&reply), chat("done \"ok\"\n")]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        run(&b.1);
+        assert_eq!(m.requests.lock().unwrap().len(), calls, "{reply}");
+    }
+}
+
+/// The model wrote commands, though none it can use: it is told so, and not
+/// that it only talks. A model that never writes a usable one still ends.
+#[test]
+fn a_turn_stopped_by_a_rejected_line_is_not_a_model_that_only_talks() {
+    let lost = || chat("click Save\n");
+    let m = serve(vec![lost(), lost(), lost(), chat("done \"ok\"\n")]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (_, state) = run_in(Mode::Background, &b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("done", 4));
+    let m = serve((0..12).map(|_| lost()).collect());
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (c, state) = run(&b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("stopped", 5), "{:?}", c.log);
+    assert!(c.log.iter().any(|l| l.contains("commands that SkyNet cannot read 5 times")), "{:?}", c.log);
+}
+
 #[test]
 fn a_cut_guide_answer_goes_on_in_the_next_turn() {
     let m = serve(vec![ending("say \"First.\"\nsay \"Sec", "length"), chat("say \"Second.\"\n")]);

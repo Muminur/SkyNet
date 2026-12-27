@@ -109,6 +109,10 @@ CUT_STUCK = {
 TALK_TURNS = 3
 TALK_STUCK = f"the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model"
 DONE_TURNS = 4
+# So many turns in a row in which a line that does not parse came before any
+# that ran end the task, also when the screen keeps changing (planner.rs LOST_TURNS).
+LOST_TURNS = 5
+LOST_STUCK = f"the model wrote commands that SkyNet cannot read {LOST_TURNS} times in a row. Pick another model"
 # What the model is told about a `done` written in the same reply as an action,
 # when the decider cannot judge the screen (Decider.judges_done).
 UNSEEN_DONE = (
@@ -505,6 +509,7 @@ class Brain:
         # line stopped the rest of it.
         self._turn_dropped = False
         self._turn_halted = False
+        self._turn_question = False  # the last line that ran in this turn is a question to the user
         self._retry_shown = False  # the user is told that the model is called again
         self._only_talked = False  # this turn's whole reply had no command line
         self._turn_cut: str | None = None  # why this turn's reply ended too early (StreamTiming.cut)
@@ -1785,7 +1790,8 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     verb = lost_verb(p)
-                    if verb not in (None, "note", "task", "wait_for"):  # these lose no action
+                    # These lose no action, and a whole question stays one before any of them.
+                    if verb not in (None, "note", "task", "wait_for") and not self._turn_question:
                         self._turn_dropped = True
                     if verb is not None and verb not in HARMLESS_VERBS and not self.cfg.guide:  # Guide never acts
                         # The lines after it were written for a screen it was to
@@ -1800,6 +1806,8 @@ class Brain:
                     if REST_NOT_RUN not in self.feedback:
                         self.feedback.append(REST_NOT_RUN)
                     continue
+                if p.verb not in ("note", "task"):
+                    self._turn_question = p.verb == "say" and p.args["text"].rstrip().endswith(("?", "？", "؟"))
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 t = ActionTiming(
@@ -1930,8 +1938,8 @@ class Brain:
             restarts=guard.restarts,
         )
         # Then the feedback says why nothing ran.
-        self._only_talked = n_cmds == 0 and not (cut or stopped or self.interrupted.is_set())
         told = cut or stopped or self.interrupted.is_set() or self._turn_halted
+        self._only_talked = n_cmds == 0 and not told
         if n_cmds == 0 and not told:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
@@ -1954,6 +1962,7 @@ class Brain:
         no pointing or inspecting, no done. Never when a line it wrote did not
         run (rejected, refused, skipped, or cut off by an interrupt): then it
         was saying what it does, and the next turn has to do it. A question
+        stays one when only lines that do not parse come after it. A question
         that came whole stays one when the user moves the mouse just after it,
         or the screen changes under it (needs_replan)."""
         if self._turn_dropped or self._refused_turn:
@@ -2362,6 +2371,7 @@ class Brain:
         retries = 0  # how often this turn's model call was made again after a failure
         retry_at = 0.0  # when the next of these is due (time.monotonic())
         talks = 0  # turns in a row without one command line (TALK_TURNS)
+        losts = 0  # turns in a row that a rejected line stopped before any ran (LOST_TURNS)
         dones = 0  # turns in a row whose `done` was not accepted (DONE_TURNS)
         cuts: list[str] = []  # why, for the turns in a row whose reply was cut off (CUT_TURNS)
         self._answer_s = 0.0
@@ -2424,7 +2434,7 @@ class Brain:
                     continue
             self._turn_mutated = self._turn_posted = False
             self._inspected = self._showed = self._refused_turn = False
-            self._turn_dropped = self._turn_halted = False
+            self._turn_dropped = self._turn_halted = self._turn_question = False
             self._turn_cut = None
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
@@ -2507,9 +2517,10 @@ class Brain:
                 result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
                 break
             talks = 0 if n else talks + self._only_talked
-            if talks >= TALK_TURNS:
+            losts = 0 if n else losts + self._turn_halted
+            if talks >= TALK_TURNS or losts >= LOST_TURNS:
                 result.status = "stuck"
-                result.error = result.notice = TALK_STUCK
+                result.error = result.notice = TALK_STUCK if talks >= TALK_TURNS else LOST_STUCK
                 break
             goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
             if goes_on and self._turn_cut == "closed":
