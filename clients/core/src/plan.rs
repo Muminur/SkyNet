@@ -240,7 +240,8 @@ pub fn scroll_notches(lines: i64) -> i64 {
     lines.signum() * n.clamp(1, MAX_SCROLL_NOTCHES as u64) as i64
 }
 
-/// Events for a pixel line. Element lines go through accessibility instead.
+/// Events for a pixel line, its keys by their one name ([`key_name`]).
+/// Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
     let at = |x, y| map.to_global(x, y).map(|(x, y)| MouseMove { x, y });
@@ -259,18 +260,18 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Type { text } => vec![Unicode { text: text.clone() }],
         Line::Press { keys } => keys
             .iter()
-            .map(|k| KeyDown { key: k.clone() })
-            .chain(keys.iter().rev().map(|k| KeyUp { key: k.clone() }))
+            .map(|k| KeyDown { key: key_name(k) })
+            .chain(keys.iter().rev().map(|k| KeyUp { key: key_name(k) }))
             .collect(),
         Line::Hold { key } => vec![match mouse_button(key) {
             Some(button) => MouseDown { button },
-            None => KeyDown { key: key.clone() },
+            None => KeyDown { key: key_name(key) },
         }],
         // `release all` lets go of what the input backend holds (session).
         Line::Release { key } if key == "all" => vec![],
         Line::Release { key } => vec![match mouse_button(key) {
             Some(button) => MouseUp { button },
-            None => KeyUp { key: key.clone() },
+            None => KeyUp { key: key_name(key) },
         }],
         Line::Wait { ms } => vec![Sleep { ms: *ms }],
         Line::PressElement { .. }
@@ -355,6 +356,8 @@ mod tests {
                 "key_up cmd"
             ]
         );
+        let named = plan(&parse("press Ctrl+PgDn").unwrap(), &MAP).unwrap();
+        assert_eq!(named[..2], [PlannedEvent::KeyDown { key: "control".into() }, PlannedEvent::KeyDown { key: "pagedown".into() }]);
         // The plan never carries typed text into logs, only its length.
         let typed = plan(&parse(r#"type "secret words""#).unwrap(), &MAP).unwrap();
         assert_eq!(typed[0].to_string(), "unicode 12 chars");

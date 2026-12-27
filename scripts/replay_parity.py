@@ -64,6 +64,8 @@ LINES = [
     "Press Ctrl+Foo",
     "press Ctrl + Foo",
     "Hotkey ctrl + nope",
+    "Press Cmd+S to save the file.",
+    "Press the + button to zoom in",
     "Press Foo",
     "Press the Save button",
     "Open Safari",

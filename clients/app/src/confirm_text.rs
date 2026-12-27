@@ -235,6 +235,8 @@ mod tests {
             ("click 380 300", deletes, Some("Notepad"), "Click in Notepad — this deletes text"),
             ("click 612 488 (button \"Send\")", Some("target is button \"Send\""), None, "Click on button \"Send\""),
             ("press control+enter", Some("sends: control+enter"), None, "Press Ctrl+Enter — this sends it"),
+            ("press forwarddelete", None, None, "Press Delete"),
+            ("press ctrl+plus", None, None, "Press Ctrl+Plus"),
             ("press alt+f4", Some("quits or closes: alt+f4"), None, "Press Alt+F4 — this quits or closes a window"),
             (
                 "type \"hi (there)\"",

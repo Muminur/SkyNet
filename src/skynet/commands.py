@@ -526,7 +526,7 @@ def parse_line(
             return bad("press needs KEY[+KEY]")
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
-            if "+" in rest:
+            if "+" in rest and all(len(part.split()) < 2 for part in rest.split("+")):
                 # `Press Ctrl + Foo` is a key line, whatever its capital says:
                 # written as one, so that the planner counts it as lost.
                 raw = verb_word.lower() + after

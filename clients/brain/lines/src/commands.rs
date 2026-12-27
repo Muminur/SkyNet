@@ -683,7 +683,7 @@ pub fn parse_line(
                 Some(keys) => cmd("press", args! {"keys" => keys}),
                 None => {
                     let reason = format!("unknown key in {}", repr(&rest));
-                    if rest.contains('+') {
+                    if rest.contains('+') && rest.split('+').all(|part| text::split(part).len() < 2) {
                         // `Press Ctrl + Foo` is a key line, whatever its capital says:
                         // written as one, so that the planner counts it as lost.
                         return rejected(&format!("{verb_raw}{after}"), reason, index);

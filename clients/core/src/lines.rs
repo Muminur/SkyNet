@@ -273,12 +273,13 @@ fn typed(text: String) -> Result<String, String> {
     }
 }
 
-/// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+"), each by its one name.
+/// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+"), as the line names them:
+/// `plan` resolves the names (`key_name`).
 fn combo(rest: &str) -> Result<Vec<String>, String> {
     if !rest.contains('+') {
-        return Ok(vec![key_name(tokens(rest).next().ok_or("missing key")?)]);
+        return Ok(vec![tokens(rest).next().ok_or("missing key")?.to_lowercase()]);
     }
-    let text = rest.split_whitespace().collect::<String>();
+    let text = rest.split_whitespace().collect::<String>().to_lowercase();
     let mut keys: Vec<String> = text.split('+').map(String::from).collect();
     if text.ends_with("++") {
         keys.truncate(keys.len() - 2);
@@ -287,7 +288,7 @@ fn combo(rest: &str) -> Result<Vec<String>, String> {
     if keys.iter().any(String::is_empty) {
         return Err("empty key in combo".into());
     }
-    Ok(keys.iter().map(|k| key_name(k)).collect())
+    Ok(keys)
 }
 
 /// Other names the brain accepts for a verb and sends on unchanged.
@@ -368,7 +369,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         "press" => Line::Press { keys: combo(rest)? },
         "hold" | "release" => {
-            let mut key = key_name(toks.next().ok_or("missing key")?);
+            let mut key = toks.next().ok_or("missing key")?.to_lowercase();
             if key == "mouse" {
                 // hold mouse [left|right|middle] / release mouse [...]: a button, left by default.
                 let button = toks
@@ -511,11 +512,7 @@ mod tests {
         assert_eq!(parse("hover 3 4").unwrap(), Line::Move { x: 3, y: 4 });
         assert_eq!(parse("sleep 250 ms").unwrap(), Line::Wait { ms: 250 });
         for (line, keys) in [
-            ("hotkey ctrl + t", ["control", "t"]),
-            ("press Ctrl+PgDn", ["control", "pagedown"]),
-            ("press ⌘+plus", ["cmd", "+"]),
-            ("press shift+delete", ["shift", "forwarddelete"]),
-            ("press ctrl+backspace", ["control", "backspace"]),
+            ("hotkey ctrl + t", ["ctrl", "t"]),
             ("press cmd++", ["cmd", "+"]),
             ("press cmd+,", ["cmd", ","]),
         ] {
@@ -539,12 +536,17 @@ mod tests {
         }
     }
 
-    /// Every name of the shared list, as the brain may send it, is read as the
-    /// one name each system's table has.
+    /// Every name of the shared list, as the brain may send it, is planned as
+    /// the one name each system's table has.
     #[test]
     fn every_key_name_of_the_shared_list_is_read() {
         let list: serde_json::Value =
             serde_json::from_str(include_str!("../../../protocol/key-names.v1.json")).unwrap();
+        let map = crate::plan::Mapping { region: [0.0, 0.0, 10.0, 10.0], frame: [10, 10] };
+        let planned = |line: String| {
+            let events = crate::plan::plan(&parse(&line).unwrap(), &map).unwrap();
+            events.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
         let mut aliases = 0;
         for (key, entry) in list["keys"].as_object().unwrap() {
             let others: Vec<&str> = entry["aliases"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
@@ -555,9 +557,10 @@ mod tests {
                     if name == "+" || name == "," {
                         continue; // written `plus` and `comma` when alone
                     }
-                    assert_eq!(parse(&format!("press {name}")).unwrap(), Line::Press { keys: vec![key.clone()] }, "{name}");
-                    assert_eq!(parse(&format!("hold {name}")).unwrap(), Line::Hold { key: key.clone() }, "{name}");
-                    assert_eq!(parse(&format!("release {name}")).unwrap(), Line::Release { key: key.clone() }, "{name}");
+                    let (down, up) = (format!("key_down {key}"), format!("key_up {key}"));
+                    assert_eq!(planned(format!("press {name}")), [down.clone(), up.clone()], "{name}");
+                    assert_eq!(planned(format!("hold {name}")), [down], "{name}");
+                    assert_eq!(planned(format!("release {name}")), [up], "{name}");
                 }
             }
         }

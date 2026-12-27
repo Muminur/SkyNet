@@ -99,7 +99,9 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
     ):
         assert parse_line(line) is None, line
     # Rejected, but no line of the plan was lost with it.
-    assert lost_verb(parse_line("Press the Save button")) is None
+    for line in ("Press the Save button", "Press Cmd+S to save the file.", "Press the + button to zoom in"):
+        p = parse_line(line)
+        assert isinstance(p, Rejected) and lost_verb(p) is None, line
 
 
 def test_rejections():
