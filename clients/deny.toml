@@ -3,7 +3,8 @@
 # Licenses: permissive only. Sources: crates.io only, no git dependencies.
 
 # No targets here: `make ci-deps` runs this once for each target (DENY_TARGETS
-# in the Makefile), each time over the whole workspace. A run without
+# in the Makefile), each time over the whole workspace with the features that
+# target's release is built with. A run without
 # `--target` also reports crates that no build contains, such as the zbus
 # 5.13.2 that Slint asks for on Linux: it stays in Cargo.lock, but the app that
 # uses Slint does so on Windows only, where Slint has no zbus. That version has
@@ -54,6 +55,12 @@ allow = [
   # Slint's royalty-free desktop license, the one the app uses Slint under
   # (clients/app/Cargo.toml; attribution in About).
   "LicenseRef-Slint-Royalty-free-2.0",
+]
+# target-lexicon only: Apache-2.0 (allowed above) plus an extra permission, the
+# LLVM exception. The Linux client's PipeWire crates bring it as a build
+# dependency (libspa, system-deps, cfg-expr); it does not ship.
+exceptions = [
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 
