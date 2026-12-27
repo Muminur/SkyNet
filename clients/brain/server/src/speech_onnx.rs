@@ -355,7 +355,7 @@ impl NextToken for WhisperDec<'_> {
 pub enum Loaded {
     Tdt { encoder: Session, joint: Session, vocab: Vocab, n_mels: usize },
     Aed { encoder: Session, decoder: Session, vocab: Vocab, n_mels: usize },
-    Whisper { encoder: Session, decoder: Session, tokens: WhisperTokens, n_mels: usize },
+    Whisper { encoder: Session, decoder: Session, tokens: WhisperTokens, n_mels: usize, language: Option<String> },
 }
 
 fn read(folder: &Path, name: &str) -> Result<String, String> {
@@ -396,6 +396,7 @@ pub fn load(m: &LocalModel, folder: &Path) -> Result<Loaded, String> {
             decoder: open(&file(m, folder, "decoder_model_merged_quantized.onnx")?)?,
             tokens: WhisperTokens::parse(&read(folder, "vocab.json")?, &read(folder, "added_tokens.json")?)?,
             n_mels: config_int(folder, &["num_mel_bins"], 80),
+            language: None,
         },
         other => return Err(format!("no runtime for {other} models")),
     })
@@ -429,12 +430,13 @@ impl Loaded {
                 let tokens = greedy(&mut dec, &prompt, eos, CANARY_MAX_LEN)?;
                 Ok(vocab.decode(&tokens))
             }
-            Loaded::Whisper { encoder, decoder, tokens, n_mels } => {
+            Loaded::Whisper { encoder, decoder, tokens, n_mels, language } => {
                 let f = speech::whisper_features(wave, *n_mels);
                 let name = input_name(encoder, 0)?;
                 let out = run(encoder, vec![(name, features_input(&f))])?;
                 let mut dec = WhisperDec::new(decoder, out.first().cloned().ok_or("no encoder output")?)?;
                 let prompt = speech::whisper_prompt(tokens, &mut dec, lang)?;
+                *language = tokens.languages().into_iter().find(|(id, _)| *id == prompt[1]).map(|(_, code)| code);
                 let eot = tokens.id("<|endoftext|>")?;
                 Ok(tokens.decode(&greedy(&mut dec, &prompt, eot, WHISPER_MAX_LEN)?))
             }
@@ -445,5 +447,12 @@ impl Loaded {
 impl crate::local_speech::Loaded for Loaded {
     fn transcribe(&mut self, wave: &[f32], language: Option<&str>) -> Result<String, String> {
         Loaded::transcribe(self, wave, language)
+    }
+
+    fn language(&self) -> Option<String> {
+        match self {
+            Loaded::Whisper { language, .. } => language.clone(),
+            _ => None,
+        }
     }
 }
