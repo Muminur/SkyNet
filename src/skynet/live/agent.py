@@ -116,7 +116,7 @@ TOOLS = [
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
 # A key that types a character, whatever follows it.
 _ONE_KEY = re.compile(
-    r"(?i)^\W*[a-z_]+\s+[\"']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*\S(?:[\s(\"'+]|$)"
+    r"(?i)^\W*[a-z_]+\s+[\"']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*(?:(?:num|numpad|kp)_?\d|\S)(?:[^a-z0-9_]|$)"
 )
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and

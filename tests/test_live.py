@@ -364,8 +364,8 @@ def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, 
                 asked.set()
                 await release.wait()
                 return []
-            # The button moved between the push and the next AX read.
-            return [results[0], dict(results[1], x=400)]
+            # The buttons moved between the push and the next AX read.
+            return [dict(e, x=400) for e in results]
 
         s.ax_query = AsyncMock(side_effect=query)
         await s.live_start()

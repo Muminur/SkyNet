@@ -188,7 +188,7 @@ pub fn without_text(done: &str) -> String {
     static ONE_KEY: OnceLock<Regex> = OnceLock::new();
     let one_key = ONE_KEY.get_or_init(|| {
         // A key that types a character, whatever follows it.
-        Regex::new(r#"(?i)^\W*[a-z_]+\s+["']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*\S(?:[\s("'+]|$)"#).unwrap()
+        Regex::new(r#"(?i)^\W*[a-z_]+\s+["']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*(?:(?:num|numpad|kp)_?\d|\S)(?:[^a-z0-9_]|$)"#).unwrap()
     });
     let said = match verb_of(done).as_str() {
         "type" | "el_type" => "type [text not shown]".to_string(),
@@ -254,6 +254,9 @@ struct Parked {
     t: f64,
     call: Call,
 }
+
+/// Sound of the microphone, and how many stops there had been.
+type Heard = (u64, Vec<u8>);
 
 /// A point of a line, and what `find` or a name said is there.
 type Used = (i64, i64, Found);
@@ -598,7 +601,7 @@ pub struct LiveAgent {
     on: AtomicBool,
     /// Set by close: the pumps end.
     stop: Arc<AtomicBool>,
-    audio_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
+    audio_tx: Mutex<Option<SyncSender<Heard>>>,
     loops: Mutex<Vec<JoinHandle<()>>>,
     /// The session's label when `told_on` was called.
     #[cfg(test)]
@@ -706,7 +709,7 @@ impl LiveAgent {
             inner.metrics.started_t = now;
             inner.last_used_t = now;
         }
-        let (tx, rx) = sync_channel::<Vec<u8>>(500);
+        let (tx, rx) = sync_channel::<Heard>(500);
         *lock(&self.audio_tx) = Some(tx);
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
         let (a, b, c) = (self.clone(), self.clone(), self.clone());
@@ -855,34 +858,37 @@ impl LiveAgent {
 
     /// Client mic PCM16 24 kHz. Never blocks the receive loop.
     pub fn feed_audio(&self, pcm: &[u8]) {
-        {
+        let stops = {
             // Here and not on the audio thread: a stop comes on this one.
             let now = self.s.now();
             let mut inner = self.inner();
             if voiced(pcm, 0.01) {
                 inner.halt.voice(now, self.silence_s());
             }
-        }
+            inner.halt.stops
+        };
         if let Some(tx) = lock(&self.audio_tx).as_ref() {
-            let _ = tx.try_send(pcm.to_vec());
+            let _ = tx.try_send((stops, pcm.to_vec()));
         }
     }
 
     // ------------------------------------------------------------ pumps
 
-    fn audio_loop(self: Arc<Self>, rx: Receiver<Vec<u8>>) {
+    fn audio_loop(self: Arc<Self>, rx: Receiver<Heard>) {
         while !self.stop.load(Ordering::SeqCst) {
-            let Ok(pcm) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
-            {
-                let now = self.s.now();
-                let mut inner = self.inner();
-                inner.metrics.audio_s += pcm.len() as f64 / 2.0 / 24_000.0;
-                if voiced(&pcm, 0.01) {
-                    inner.last_voice_t = now;
-                }
+            let Ok((stops, pcm)) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+            let now = self.s.now();
+            // Under the lock a stop takes: sound from before one never goes out after it.
+            let mut inner = self.inner();
+            if stops != inner.halt.stops {
+                continue;
+            }
+            inner.metrics.audio_s += pcm.len() as f64 / 2.0 / 24_000.0;
+            if voiced(&pcm, 0.01) {
+                inner.last_voice_t = now;
             }
             if let Err(e) = self.backend.send_audio(&pcm, 24_000) {
-                note(&mut self.inner().metrics.errors, cut(&format!("audio: {e}"), 200));
+                note(&mut inner.metrics.errors, cut(&format!("audio: {e}"), 200));
             }
         }
     }
@@ -2288,6 +2294,7 @@ mod tests {
         /// What SkyNet told it, and what a new one of it is to be told.
         notes: Mutex<Vec<String>>,
         recap: Mutex<String>,
+        sound: Mutex<Vec<Vec<u8>>>,
         /// Its rate cap takes no frame now.
         capped: AtomicBool,
     }
@@ -2317,7 +2324,8 @@ mod tests {
         fn connect(&self, _system: &str, _tools: &[Value]) -> Result<(), String> {
             Ok(())
         }
-        fn send_audio(&self, _pcm: &[u8], _rate: u32) -> Result<(), String> {
+        fn send_audio(&self, pcm: &[u8], _rate: u32) -> Result<(), String> {
+            lock(&self.sound).push(pcm.to_vec());
             Ok(())
         }
         fn send_frame(&self, _frame: &crate::frames::Frame, _note: &str) -> Result<bool, String> {
@@ -3138,7 +3146,7 @@ mod tests {
             let told = without_text(line);
             assert!(told.starts_with("type [text not shown]") && !told.contains("hunter2"), "{told}");
         }
-        for line in ["press shift+a (ok)", "press 4 now (ok)", "press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
+        for line in ["press a, b (ok)", "press numpad5 (ok)", "press shift+a (ok)", "press 4 now (ok)", "press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
             assert!(without_text(line).contains("[key not shown] ("), "{line}");
         }
         for line in ["click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"] {
@@ -3186,6 +3194,25 @@ mod tests {
         st.say(moved(50.0));
         st.step();
         assert!(lock(&st.m.notes).is_empty(), "stopped");
+    }
+
+    #[test]
+    fn sound_from_before_a_stop_is_not_sent_after_it() {
+        let st = Stage::new();
+        let (tx, rx) = sync_channel(9);
+        *lock(&st.a.audio_tx) = Some(tx);
+        st.a.feed_audio(&[1, 0]);
+        st.a.s.stop(true);
+        st.a.feed_audio(&[2, 0]);
+        let a = st.a.clone();
+        let pump = std::thread::spawn(move || a.audio_loop(rx));
+        let end = Instant::now() + LONG;
+        while lock(&st.m.sound).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        st.a.stop.store(true, Ordering::SeqCst);
+        pump.join().unwrap();
+        assert_eq!(*lock(&st.m.sound), [vec![2, 0]]);
     }
 
     /// Between two lines SkyNet still works, for the client: in Drive the

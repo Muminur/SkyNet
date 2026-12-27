@@ -14,13 +14,13 @@ fn fixtures() -> Value {
 fn look_picks_what_python_picks() {
     let f = fixtures();
     let screens = f["live_match"].as_array().unwrap();
-    assert_eq!(screens.len(), 2, "macOS roles, and those of Windows and Linux");
-    for screen in screens {
+    assert!(screens.len() >= 38, "each with the roles of macOS, and of Windows and Linux");
+    for (n, screen) in screens.iter().enumerate() {
         let cands: Vec<Map<String, Value>> =
             screen["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
         assert_eq!(json!(cands.iter().map(describe).collect::<Vec<_>>()), screen["labels"]);
         let cases = screen["cases"].as_array().unwrap();
-        assert!(cases.len() >= 40);
+        assert!(!cases.is_empty() && (n > 1 || cases.len() >= 40));
         for case in cases {
             let target = case["target"].as_str().unwrap();
             let got = look(target, &cands);

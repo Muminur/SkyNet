@@ -429,10 +429,13 @@ A target is looked up by name (`live_resolve.rs`), and in doubt nothing is
 clicked. Only the one element that goes by exactly that name is taken from the
 AX tree (`ax.query`), in any script and with or without its kind ("the Save
 button" is a button named "Save"; the `*` of a required field does not count), or
-one counted out of equals: elements of one name, of one kind ("second button",
-never a link), or the rows of a list ("second result"; not the cells in them). Nothing is counted in a
-list as long as a client sends (150, on macOS 300), for it may have been cut.
-Of two with the same name the one in an open menu or dialog comes
+one an ordinal picks. An ordinal counts only one clear group: elements of one kind
+(and of the name it gives), lined up in one column or one row, with fairly even
+gaps. "Second button" is never a link, and never a button of the title bar;
+rows are counted in a column only, and not their cells; two lists, two tab strips
+or an "Edit" elsewhere make it unclear. "Result", "item" and "one" are the rows,
+or the column of links, of the one list on the screen. Nothing is counted in a
+list as long as a client sends (150, on macOS 300), for it may have been cut. Of two with the same name the one in an open menu or dialog comes
 first; two equal ones are a tie. Anything less (names that only share words with
 it) is a choice question to the decider, and what the tree does not have goes to
 the grounder, if there is one (`SKYNET_GROUNDER`), with a picture from after the

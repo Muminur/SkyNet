@@ -89,6 +89,24 @@ COMPOUND: dict[tuple[str, ...], set[str]] = {
     ("tab", "button"): ROLE_WORDS["tab"],
     ("menu", "button"): ROLE_WORDS["button"],
 }
+# The buttons of a title bar are not what "the first button" means. (By name, or
+# by the id Windows gives them in any language.)
+CAPTIONS = {
+    ("minimize",),
+    ("maximize",),
+    ("restore",),
+    ("restore", "down"),
+    ("close",),
+    ("zoom",),
+    ("full", "screen"),
+    ("help",),
+    ("context", "help"),
+    ("system",),
+}
+# "The second result", "the third item", "the last one": of the list there is.
+THINGS = {"result", "item", "one"}
+# Lined up: this close at the top or at the left, in frame pixels.
+ALIGNED = 4
 # A client sends at most this many elements (`privacy.rs`; LiveSupport.swift) and
 # does not say whether there were more: nothing is counted in a list that full.
 CUT_AT = (150, 300)
@@ -389,6 +407,69 @@ def _hit(w: str, names: set[str]) -> bool:
     return False
 
 
+def _caption(c: dict) -> bool:
+    """A button of a title bar, or named like one."""
+    names = [*_names(c), words(str(c.get("id") or ""))]
+    return any(tuple(w for w in n if w != "button") in CAPTIONS for n in names)
+
+
+def _line(some: list[int], cands: list[dict], down: bool = False) -> list[int]:
+    """These in order when they are one clear group: of one kind, lined up in one
+    column or one row (`down`: a column only), with fairly even gaps. Else
+    nothing."""
+    if len(some) < 2 or len({kind(cands[i]) for i in some}) > 1 or len({str(cands[i].get("dialog")) for i in some}) > 1:
+        return []
+    boxes = {i: _box(cands[i]) for i in some}
+    rows = kind(cands[some[0]]) in ROWS
+    for across, along in ((0, 1),) if rows or down else ((0, 1), (1, 0)):
+        edges = [b[across] for b in boxes.values()]
+        if max(edges) - min(edges) > ALIGNED:
+            continue
+        line = sorted(some, key=lambda i: boxes[i][along])
+        gaps = [boxes[b][along] - boxes[a][along] - boxes[a][along + 2] for a, b in zip(line, line[1:])]
+        small, large = max(min(gaps), 0), max(gaps)
+        if min(gaps) < -2 or large > 1.5 * small + 8:
+            continue
+        # Two have but one gap: not across half the window.
+        if len(line) == 2 and large > 3 * max(b[3] for b in boxes.values()):
+            continue
+        # The rows of one list are equally wide.
+        wide = [b[2] for b in boxes.values()]
+        if rows and max(wide) - min(wide) > 2 * ALIGNED:
+            continue
+        return line
+    return []
+
+
+def _counted(ordinal: int, some: list[int], cands: list[dict], down: bool = False) -> int | None:
+    """The one an ordinal means, when these are one clear group (`_line`)."""
+    some = _apart(_on_top(some, cands), cands)
+    line = _line(some, cands, down) or _line([i for i in some if not _caption(cands[i])], cands, down)
+    at = len(line) - 1 if ordinal == -1 else ordinal - 1
+    if at >= len(line) or at < 0 or _caption(cands[line[0]]) or _caption(cands[line[at]]):
+        return None  # a title bar begins no list, and nobody asks for its buttons so
+    return line[at]
+
+
+def _rows_only(some: list[int], cands: list[dict]) -> list[int]:
+    """Not the cells in the rows; other cells are of another list: nothing."""
+    if {kind(cands[i]) for i in some} != ROWS:
+        return some
+    lines = [i for i in some if kind(cands[i]) == "row"]
+    loose = [i for i in some if i not in lines and not any(_holds(cands[r], cands[i]) for r in lines)]
+    return [] if loose else lines
+
+
+def _the_list(some: list[int], cands: list[dict]) -> list[int]:
+    """The rows on the screen, or its links when it has no rows; both, when there
+    are links beside the rows (which is no clear list)."""
+    rows = _rows_only([i for i in some if kind(cands[i]) in ROWS], cands)
+    links = [i for i in some if kind(cands[i]) == "link" and not any(_holds(cands[r], cands[i]) for r in rows)]
+    if not rows and any(kind(cands[i]) in ROWS for i in some):
+        return []
+    return rows + links
+
+
 def _in(w: str, names: set[str]) -> bool:
     """A whole word of it (of scripts without spaces, a part)."""
     return w in names or not w.isascii() and any(w in x for x in names)
@@ -399,7 +480,7 @@ MAX_OPTIONS = 8
 
 def look(target: str, candidates: list[dict]) -> Match:
     """Which candidate a description means. Only one that goes by exactly that
-    name is found, or one counted out of equals ("second result").
+    name is found, or one counted out of one clear group ("second result").
     The rest (several of that name, names that only share words with it) are
     options."""
     toks = _bare(words(target))
@@ -455,10 +536,10 @@ def look(target: str, candidates: list[dict]) -> Match:
     cover = {i: coverage(i) for i in usable}
     if ordinal is not None:
         n = counts[0]
-        rest = _apart(_on_top(exact(_variants(toks[:n] + toks[n + 1 :])), cands), cands)
-        if len(rest) < 2 and not simple:
+        rest = exact(_variants(toks[:n] + toks[n + 1 :]))
+        if len(_apart(_on_top(rest, cands), cands)) < 2 and not simple:
             rest = []
-        elif len(rest) < 2:
+        elif len(_apart(_on_top(rest, cands), cands)) < 2:
             # No two of one name: controls of one role ("second button"), or the
             # rows of a list and what is named like them but for a number.
             words_of = {i: set(words(candidate_text(cands[i]))) for i in usable}
@@ -475,21 +556,18 @@ def look(target: str, candidates: list[dict]) -> Match:
                     rest = []
             else:
                 rest = [i for i in usable if kind(cands[i]) in roles]
-            if {kind(cands[i]) for i in rest} == ROWS:
-                # Not the cells in them; other cells are of another list.
-                lines = [i for i in rest if kind(cands[i]) == "row"]
-                loose = [i for i in rest if i not in lines and not any(_holds(cands[r], cands[i]) for r in lines)]
-                rest = [] if loose else lines
-            rest = _apart(_on_top(rest, cands), cands)
-        rows = sorted(rest, key=lambda i: _place(cands[i]))
-        at = len(rows) - 1 if ordinal == -1 else ordinal - 1
-        one_kind = len({kind(cands[i]) for i in rows}) == 1
-        if one_kind and kind(cands[rows[0]]) in ROWS:
-            # Side by side they are no list. (Two pixels for a shared border.)
-            down = sorted((_box(cands[i])[1], _box(cands[i])[3]) for i in rows)
-            one_kind = all(y + h <= below + 2 for (y, h), (below, _) in zip(down, down[1:]))
-        if one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
-            return Match(rows[at], 0.9)
+                if roles == ROLE_WORDS["tab"] and any(kind(cands[i]) == "tab" for i in rest):
+                    rest = [i for i in rest if kind(cands[i]) == "tab"]  # macOS alone calls its tabs radio buttons
+            rest = _rows_only(rest, cands)
+        whole = len(cands) not in CUT_AT
+        found = _counted(ordinal, rest, cands) if whole else None
+        if found is None and not at_role and THINGS & set(toks) and set(content) <= THINGS:
+            some = _the_list(usable, cands)
+            found = _counted(ordinal, some, cands, down=True) if whole else None
+            if found is None and some:
+                return Match(options=options(some))
+        if found is not None:
+            return Match(found, 0.9)
     elif not content and roles:
         pool = _on_top([i for i in usable if cover[i] > 0], cands)
         plain = all(t in ROLE_WORDS or t in ARTICLES for t in toks)
@@ -600,9 +678,10 @@ class Resolver:
         self, c: dict, cands: list[dict], target: str, via: str, t0: float, score: float, frame: Frame | None = None
     ) -> Found:
         x, y = int(c.get("x", 0) + c.get("w", 0) / 2), int(c.get("y", 0) + c.get("h", 0) / 2)
-        # A button in the middle of a row is what a click on the row presses.
-        top = smallest_at(cands, x, y) if kind(c) not in CONTROLS else None
-        hit = top if top is not None and kind(top) in CONTROLS else c
+        # A button in the middle of a row, or of another button, is what a click
+        # there presses. (One of the same name is the same.)
+        top = smallest_at(cands, x, y)
+        hit = top if top is not None and kind(top) in CONTROLS and _names(top) != _names(c) else c
         exact = via == "ax" and score == 1.0 and hit is c
         return Found(
             x,
@@ -679,6 +758,7 @@ class Resolver:
         cands: list[dict] | None = None
         m = Match()
         looked = 0
+        start = self.frame()
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
@@ -687,9 +767,11 @@ class Resolver:
                 break
             looked += 1
             m = look(target, cands)
-            if m.found is not None:
+            if m.found is not None and m.score == 1:
                 self.stats["ax"] += 1
                 return self._found(cands[m.found], cands, target, "ax", t0, m.score)
+            if m.found is not None:
+                break  # counted, and not on a page that is about to change
             # Several of that name will not become one. Others that share a word
             # with it: one more look, then somebody has to choose.
             if m.tie or m.options and looked > 1:
@@ -703,13 +785,13 @@ class Resolver:
             return None
         # What follows is slow: the picture it is about is this one.
         src = await newest() if newest is not None else self.frame()
-        if self.ax_query is not None and cands is not None:
+        if self.ax_query is not None and cands is not None and src is not start:
             # The tree may be from before that picture: once more, after it.
             cands = await self.ax_query()
             m = look(target, cands or [])
-            if cands and m.found is not None:
-                self.stats["ax"] += 1
-                return self._found(cands[m.found], cands, target, "ax", t0, m.score)
+        if cands and m.found is not None:
+            self.stats["ax"] += 1
+            return self._found(cands[m.found], cands, target, "ax", t0, m.score)
         options = [cands[i] for i in m.options] if cands else []
         none_of_them = False
         if cands and self.chooser is not None:

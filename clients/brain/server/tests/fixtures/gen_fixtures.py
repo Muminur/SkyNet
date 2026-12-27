@@ -707,8 +707,49 @@ def _look(t, cands):
     return {"target": t, "found": m.found, "score": m.score, "options": m.options, "tie": m.tie}
 
 
+OTHER |= {"AXTab": "tab", "AXRadioButton": "radio", "AXMenuItem": "menuitem"}
+
+
+def _several(role, names, x, y, dx, dy, w, h):
+    return [{"role": role, "title": n, "x": x + dx * i, "y": y + dy * i, "w": w, "h": h} for i, n in enumerate(names)]
+
+
+# What an ordinal counts, screen by screen: one clear group, or nothing.
+_bar = _several("AXButton", ["Minimize", "Maximize", "Close"], 300, 0, 30, 0, 30, 30)
+_asks = _several("AXButton", ["Keep", "Discard"], 200, 200, 100, 0, 80, 20)
+_folders = _several("AXRow", ["Inbox", "Sent", "Spam"], 0, 0, 0, 30, 300, 30)
+_mails = _several("AXRow", ["a", "b", "c", "d", "e"], 0, 300, 0, 30, 300, 30)
+_tabs = _several("AXTab", ["Home", "Insert", "View"], 0, 0, 90, 0, 80, 20)
+_edits = _several("AXButton", ["Edit", "Edit"], 300, 0, 0, 30, 60, 20)
+_links = _several("AXLink", ["Python docs", "Learn Python", "PEP 8"], 0, 100, 0, 60, 300, 20)
+_menu = _several("AXLink", ["Home", "News", "About"], 0, 0, 90, 0, 80, 20)
+_buttons = ["the first button", "second button", "third button", "last button", "close button"]
+_rows = ["second row", "fourth row", "last row", "second result", "the last one"]
+_tab = ["the third tab", "fifth tab", "last tab"]
+_screens = [
+    (_bar + _asks, _buttons),
+    ([_bar[2]] + _asks, _buttons),
+    (_bar, _buttons),
+    ([{**b, "title": f"b{i}", "id": b["title"]} for i, b in enumerate(_bar)] + _asks, _buttons),
+    (_several("AXButton", ["Retry", "Ignore", "Close"], 0, 0, 90, 0, 80, 20), _buttons),
+    (_folders + _mails, _rows),
+    (_folders + _several("AXRow", ["a", "b"], 0, 90, 0, 30, 500, 30), _rows),
+    (_folders + _several("AXRow", ["a", "b"], 400, 0, 0, 30, 300, 30), _rows),
+    (_mails, _rows),
+    (_tabs + _several("AXTab", ["Code", "Issues", "Pulls"], 0, 120, 90, 0, 80, 20), _tab),
+    (_tabs + _several("AXRadioButton", ["Dark", "Light", "Auto"], 0, 400, 90, 0, 80, 20), _tab),
+    (_several("AXRadioButton", ["Dark", "Light", "Auto"], 0, 400, 90, 0, 80, 20), _tab),
+    (_edits, ["second edit button", "last edit"]),
+    (_edits + _several("AXButton", ["Edit"], 700, 0, 0, 0, 60, 20), ["second edit button", "last edit"]),
+    ([_edits[0], {**_edits[1], "y": 600}], ["second edit button", "last edit"]),
+    (_links, ["second link", "open the second result", "second item in the list", "the second one"]),
+    (_menu, ["second link", "second result"]),
+    (_menu + _links, ["second link", "second result"]),
+]
+_all = [(cands, targets), (windows, targets)] + _screens
+_all += [([{**c, "role": OTHER[c["role"]]} for c in s], t) for s, t in _screens]
 out["live_match"] = [
-    {"candidates": c, "cases": [_look(t, c) for t in targets], "labels": [LR.describe(x) for x in c]} for c in (cands, windows)
+    {"candidates": c, "cases": [_look(t, c) for t in ts], "labels": [LR.describe(x) for x in c]} for c, ts in _all
 ]
 
 # Gemini Live: the setup message and socket URL.

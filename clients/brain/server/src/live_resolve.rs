@@ -55,6 +55,14 @@ const FIELDS: &[&str] = &["field", "combobox"];
 const CONTROLS: &[&str] =
     &["field", "combobox", "button", "menubutton", "link", "checkbox", "radio", "tab", "menuitem", "slider"];
 const ROWS: &[&str] = &["row", "cell"];
+/// The buttons of a title bar are not what "the first button" means. (By name,
+/// or by the id Windows gives them in any language.)
+const CAPTIONS: &[&str] =
+    &["minimize", "maximize", "restore", "restore down", "close", "zoom", "full screen", "help", "context help", "system"];
+/// "The second result", "the third item", "the last one": of the list there is.
+const THINGS: &[&str] = &["result", "item", "one"];
+/// Lined up: this close at the top or at the left, in frame pixels.
+const ALIGNED: f64 = 4.0;
 /// A client sends at most this many elements (`privacy.rs`; LiveSupport.swift)
 /// and does not say whether there were more: nothing is counted in a list that
 /// full.
@@ -355,6 +363,103 @@ fn apart(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
     some.iter().copied().filter(|&i| !some.iter().any(|&j| round(i, j))).collect()
 }
 
+/// A button of a title bar, or named like one.
+fn caption(c: &Candidate) -> bool {
+    let mut all = names(c);
+    all.push(words(&text_of(c.get("id"))));
+    all.into_iter().any(|n| {
+        let name: Vec<String> = n.into_iter().filter(|w| w != "button").collect();
+        CAPTIONS.contains(&name.join(" ").as_str())
+    })
+}
+
+/// These in order when they are one clear group: of one kind, lined up in one
+/// column or one row (`down`: a column only), with fairly even gaps. Else
+/// nothing.
+fn line(some: &[usize], cands: &[Candidate], down: bool) -> Vec<usize> {
+    let same = |f: &dyn Fn(&Candidate) -> String| some.windows(2).all(|w| f(&cands[w[0]]) == f(&cands[w[1]]));
+    if some.len() < 2 || !same(&|c| kind(c).into()) || !same(&|c| text_of(c.get("dialog"))) {
+        return vec![];
+    }
+    // Where it is across the line, where along it, and how long it is there.
+    let place = |i: usize, column: bool| {
+        let (x, y, w, h) = rect(&cands[i]);
+        if column { (x, y, h) } else { (y, x, w) }
+    };
+    let spread = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min);
+    let rows = ROWS.contains(&kind(&cands[some[0]]));
+    let ways: &[bool] = if rows || down { &[true] } else { &[true, false] };
+    for &column in ways {
+        if spread(&some.iter().map(|&i| place(i, column).0).collect::<Vec<_>>()) > ALIGNED {
+            continue;
+        }
+        let mut line = some.to_vec();
+        line.sort_by(|&a, &b| place(a, column).1.total_cmp(&place(b, column).1));
+        let gaps: Vec<f64> = line
+            .windows(2)
+            .map(|w| {
+                let ((_, a, long), (_, b, _)) = (place(w[0], column), place(w[1], column));
+                b - a - long
+            })
+            .collect();
+        let least = gaps.iter().copied().fold(f64::MAX, f64::min);
+        let large = gaps.iter().copied().fold(f64::MIN, f64::max);
+        if least < -2.0 || large > 1.5 * least.max(0.0) + 8.0 {
+            continue;
+        }
+        // Two have but one gap: not across half the window.
+        let high = some.iter().map(|&i| rect(&cands[i]).3).fold(f64::MIN, f64::max);
+        if line.len() == 2 && large > 3.0 * high {
+            continue;
+        }
+        // The rows of one list are equally wide.
+        if rows && spread(&some.iter().map(|&i| rect(&cands[i]).2).collect::<Vec<_>>()) > 2.0 * ALIGNED {
+            continue;
+        }
+        return line;
+    }
+    vec![]
+}
+
+/// The one an ordinal means, when these are one clear group (`line`).
+fn counted(ord: i64, some: Vec<usize>, cands: &[Candidate], down: bool) -> Option<usize> {
+    let some = apart(on_top(some, cands), cands);
+    let mut of = line(&some, cands, down);
+    if of.is_empty() {
+        let plain: Vec<usize> = some.into_iter().filter(|&i| !caption(&cands[i])).collect();
+        of = line(&plain, cands, down);
+    }
+    let i = if ord == -1 { *of.last()? } else { *of.get((ord - 1) as usize)? };
+    // A title bar begins no list, and nobody asks for its buttons so.
+    (!caption(&cands[of[0]]) && !caption(&cands[i])).then_some(i)
+}
+
+/// Not the cells in the rows; other cells are of another list: nothing.
+fn rows_only(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
+    let kinds: Roles = some.iter().map(|&i| kind(&cands[i])).collect();
+    if kinds != ROWS.iter().copied().collect() {
+        return some;
+    }
+    let (lines, cells): (Vec<usize>, Vec<usize>) = some.into_iter().partition(|&i| kind(&cands[i]) == "row");
+    let loose = cells.iter().any(|&c| !lines.iter().any(|&r| holds(&cands[r], &cands[c])));
+    if loose { vec![] } else { lines }
+}
+
+/// The rows on the screen, or its links when it has no rows; both, when there
+/// are links beside the rows (which is no clear list).
+fn the_list(some: &[usize], cands: &[Candidate]) -> Vec<usize> {
+    let rows: Vec<usize> = some.iter().copied().filter(|&i| ROWS.contains(&kind(&cands[i]))).collect();
+    let any = !rows.is_empty();
+    let mut out = rows_only(rows, cands);
+    if any && out.is_empty() {
+        return out;
+    }
+    let in_row = |i: usize| out.iter().any(|&r| holds(&cands[r], &cands[i]));
+    let links: Vec<usize> = some.iter().copied().filter(|&i| kind(&cands[i]) == "link" && !in_row(i)).collect();
+    out.extend(links);
+    out
+}
+
 /// A whole word of it (of scripts without spaces, a part).
 fn whole(w: &str, names: &BTreeSet<String>) -> bool {
     names.contains(w) || (!w.is_ascii() && names.iter().any(|x| x.contains(w)))
@@ -370,7 +475,7 @@ fn hits(w: &str, names: &BTreeSet<String>) -> bool {
 }
 
 /// Which candidate a description means. Only one that goes by exactly that
-/// name is found, or one counted out of equals ("second result"). The rest
+/// name is found, or one counted out of one clear group ("second result"). The rest
 /// (several of that name, names that only share words with it) are options.
 pub fn look(target: &str, cands: &[Candidate]) -> Match {
     let toks = bare(words(target));
@@ -435,51 +540,49 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
     if let Some((n, ord)) = ord {
         let mut rest = toks.clone();
         rest.remove(n);
-        let mut rest = apart(on_top(exact(&rest), cands), cands);
-        if rest.len() < 2 && !simple {
+        let mut rest = exact(&rest);
+        let some = apart(on_top(rest.clone(), cands), cands).len();
+        if some < 2 && !simple {
             rest.clear();
-        } else if rest.len() < 2 {
+        } else if some < 2 {
             // No two of one name: controls of one role ("second button"), or the
             // rows of a list and what is named like them but for a number.
-            rest = if content.is_empty() {
-                usable.iter().copied().filter(|&i| has_role(i, &roles)).collect()
+            if content.is_empty() {
+                rest = usable.iter().copied().filter(|&i| has_role(i, &roles)).collect();
+                let tabs = |i: &usize| kind(&cands[*i]) == "tab";
+                if roles.contains("tab") && rest.iter().any(tabs) {
+                    rest.retain(tabs); // macOS alone calls its tabs radio buttons
+                }
             } else {
                 let has_all = |i: usize| {
                     let have: BTreeSet<String> = words(&candidate_text(&cands[i])).into_iter().collect();
                     content.iter().all(|w| whole(w, &have))
                 };
                 let of_kind = |i: usize| !["", "text"].contains(&kind(&cands[i])) && (!named_roles || has_role(i, &roles));
-                usable.iter().copied().filter(|&i| of_kind(i) && has_all(i)).collect()
-            };
-            let no_number = |i: &usize| -> Vec<String> {
-                let name = named[i].first().cloned().unwrap_or_default();
-                name.into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit())).collect()
-            };
-            let alike: BTreeSet<Vec<String>> = rest.iter().map(no_number).collect();
-            if !content.is_empty() && alike.len() > 1 && !rest.iter().all(|&i| ROWS.contains(&kind(&cands[i]))) {
-                rest.clear();
+                rest = usable.iter().copied().filter(|&i| of_kind(i) && has_all(i)).collect();
+                let no_number = |i: &usize| -> Vec<String> {
+                    let name = named[i].first().cloned().unwrap_or_default();
+                    name.into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit())).collect()
+                };
+                let alike: BTreeSet<Vec<String>> = rest.iter().map(no_number).collect();
+                if alike.len() > 1 && !rest.iter().all(|&i| ROWS.contains(&kind(&cands[i]))) {
+                    rest.clear();
+                }
             }
-            let kinds: Roles = rest.iter().map(|&i| kind(&cands[i])).collect();
-            if kinds == ROWS.iter().copied().collect() {
-                // Not the cells in them; other cells are of another list.
-                let (lines, cells): (Vec<usize>, Vec<usize>) = rest.iter().partition(|&&i| kind(&cands[i]) == "row");
-                let loose = cells.iter().any(|&c| !lines.iter().any(|&r| holds(&cands[r], &cands[c])));
-                rest = if loose { vec![] } else { lines };
+            rest = rows_only(rest, cands);
+        }
+        let full = CUT_AT.contains(&cands.len());
+        let mut found = if full { None } else { counted(ord, rest, cands, false) };
+        let thing = |t: &String| THINGS.contains(&t.as_str());
+        if found.is_none() && at_role.is_empty() && toks.iter().any(thing) && content.iter().all(|t| thing(t)) {
+            let some = the_list(&usable, cands);
+            found = if full { None } else { counted(ord, some.clone(), cands, true) };
+            if found.is_none() && !some.is_empty() {
+                return Match { options: options(&some), ..Match::default() };
             }
-            rest = apart(on_top(rest, cands), cands);
         }
-        rest.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
-        let at = if ord == -1 { rest.len().wrapping_sub(1) } else { (ord - 1) as usize };
-        let one_kind = rest.windows(2).all(|w| kind(&cands[w[0]]) == kind(&cands[w[1]]));
-        let mut listed = true;
-        if one_kind && rest.first().is_some_and(|&i| ROWS.contains(&kind(&cands[i]))) {
-            // Side by side they are no list. (Two pixels for a shared border.)
-            let mut down: Vec<(f64, f64)> = rest.iter().map(|&i| (rect(&cands[i]).1, rect(&cands[i]).3)).collect();
-            down.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            listed = down.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0 + 2.0);
-        }
-        if one_kind && listed && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
-            return Match { found: Some(rest[at]), score: 0.9, ..Match::default() };
+        if found.is_some() {
+            return Match { found, score: 0.9, ..Match::default() };
         }
     } else if content.is_empty() && named_roles {
         let pool = on_top(usable.iter().copied().filter(|i| cover[i] > 0.0).collect(), cands);
@@ -650,9 +753,9 @@ impl Resolver {
     fn found(c: &Candidate, cands: &[Candidate], target: &str, via: &str, t0: Instant, score: f64, frame: Option<Frame>) -> Found {
         let x = (num(c, "x", 0.0) + num(c, "w", 0.0) / 2.0) as i64;
         let y = (num(c, "y", 0.0) + num(c, "h", 0.0) / 2.0) as i64;
-        // A button in the middle of a row is what a click on the row presses.
-        let control = |c: &Candidate| CONTROLS.contains(&kind(c));
-        let top = smallest_at(cands, x, y).filter(|top| !control(c) && control(top));
+        // A button in the middle of a row, or of another button, is what a click
+        // there presses. (One of the same name is the same.)
+        let top = smallest_at(cands, x, y).filter(|top| CONTROLS.contains(&kind(top)) && names(top) != names(c));
         let exact = via == "ax" && score == 1.0 && top.is_none();
         Found {
             x,
@@ -770,6 +873,7 @@ impl Resolver {
         let mut cands: Vec<Candidate> = vec![];
         let mut m = Match::default();
         let mut looked = 0;
+        let start = self.s.lock().ring.newest().map(|f| f.seq);
         while self.ax && !stopped() {
             let previous = self.s.lock().elements.received;
             let Some(list) = self.s.ax_query(cancel) else {
@@ -779,9 +883,12 @@ impl Resolver {
             cands = list;
             looked += 1;
             m = look(target, &cands);
-            if let Some(i) = m.found {
+            if let Some(i) = m.found.filter(|_| m.score == 1.0) {
                 self.count("ax");
                 return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
+            }
+            if m.found.is_some() {
+                break; // counted, and not on a page that is about to change
             }
             // Several of that name will not become one. Others that share a
             // word with it: one more look, then somebody has to choose.
@@ -800,14 +907,14 @@ impl Resolver {
         }
         // What follows is slow: the picture it is about is this one.
         let src = newest();
-        if !cands.is_empty() || looked > 0 {
+        if looked > 0 && src.as_ref().map(|f| f.seq) != start {
             // The tree may be from before that picture: once more, after it.
             cands = if stopped() { vec![] } else { self.s.ax_query(cancel).unwrap_or_default() };
             m = look(target, &cands);
-            if let Some(i) = m.found {
-                self.count("ax");
-                return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
-            }
+        }
+        if let Some(i) = m.found {
+            self.count("ax");
+            return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
         }
         let options: Vec<&Candidate> = m.options.iter().map(|&i| &cands[i]).collect();
         let mut none_of_them = false;

@@ -21,7 +21,15 @@ from skynet.types import Frame
 
 # What the Windows and Linux clients call these roles.
 OTHER = dict(
-    Button="button", TextField="field", Link="link", StaticText="text", Cell="cell", Row="row", MenuItem="menuitem"
+    Button="button",
+    TextField="field",
+    Link="link",
+    StaticText="text",
+    Tab="tab",
+    RadioButton="radio",
+    Cell="cell",
+    Row="row",
+    MenuItem="menuitem",
 )
 AX = [True]
 
@@ -149,6 +157,70 @@ def test_rows_are_counted_and_not_their_cells_or_buttons(system):
     assert match_ax("second row", rows + [el("Cell", f"g{i}", x=900, y=40 * i) for i in range(5)]) is None
     assert match_ax("second row", cells[::3])[0] is cells[3]
     assert match_ax("the button in the second row", rows + buttons) is None
+
+
+def row_of(role, names, x=0, y=0, w=80, step=90, **more):
+    return [el(role, n, x=x + step * i, y=y, w=w, **more) for i, n in enumerate(names)]
+
+
+def column_of(role, names, x=0, y=0, w=300, step=30, h=30, **more):
+    return [el(role, n, x=x, y=y + step * i, w=w, h=h, **more) for i, n in enumerate(names)]
+
+
+def test_the_buttons_of_a_title_bar_are_never_counted(system):
+    bar = row_of("Button", ["Minimize", "Maximize", "Close"], x=300, w=30, step=30)
+    asks = [el("Button", "Keep", x=200, y=200), el("Button", "Discard", x=300, y=200)]
+    for els in (bar + asks, [el("Button", "Close", x=460, y=8, w=30)] + asks):
+        assert name_of("the first button", els) == "Keep" and name_of("last button", els) == "Discard"
+        assert name_of("third button", els) is None
+    assert options_of("first button", bar) == ["Minimize", "Maximize", "Close"]
+    # In another language the client's id tells them.
+    named = [dict(b, title=t, id=b["title"]) for b, t in zip(bar, ["Minimieren", "Maximieren", "Schlie\u00dfen"])]
+    assert name_of("second button", named) is None and name_of("second button", named + asks) == "Discard"
+    # Named like one, at the end of other buttons: counted, and not clicked so.
+    ends = row_of("Button", ["Retry", "Ignore", "Close"])
+    assert name_of("second button", ends) == "Ignore" and name_of("last button", ends) is None
+    assert name_of("close button", ends) == "Close"
+
+
+def test_two_groups_are_not_counted_as_one(system):
+    folders = column_of("Row", ["Inbox", "Sent", "Spam"])
+    mails = column_of("Row", [f"Mail {i}" for i in range(5)], y=300)
+    for target in ("second row", "fourth row", "last row"):
+        assert match_ax(target, folders + mails) is None, target
+    assert name_of("fourth row", mails) == "Mail 3" and name_of("last row", folders) == "Spam"
+    # One right below the other, less wide: another list.
+    assert match_ax("fourth row", folders + column_of("Row", ["a", "b"], y=90, w=500)) is None
+    # Side by side.
+    assert match_ax("second row", folders + column_of("Row", ["a", "b", "c"], x=400)) is None
+    browser, page = row_of("Tab", ["GitHub", "Mail", "News"]), row_of("Tab", ["Code", "Issues", "Pulls"], y=120)
+    assert match_ax("fifth tab", browser + page) is None and match_ax("the third tab", browser + page) is None
+    assert name_of("the third tab", browser) == "News"
+    edits = column_of("Button", ["Edit", "Edit"], x=300, w=60)
+    assert match_ax("second edit button", edits)[0] is edits[1]
+    assert match_ax("second edit button", edits + [el("Button", "Edit", x=700, y=0)]) is None
+    assert match_ax("second edit button", [edits[0], el("Button", "Edit", x=300, y=600)]) is None
+    # A clearly larger gap, though all are lined up.
+    assert match_ax("third button", row_of("Button", "ABC") + row_of("Button", "DEF", x=600)) is None
+
+
+def test_radio_buttons_are_tabs_only_where_there_are_no_others(system):
+    tabs = row_of("Tab", ["Home", "Insert", "View"])
+    radios = row_of("RadioButton", ["Dark", "Light", "System"], y=400)
+    assert name_of("the third tab", tabs + radios) == "View"
+    assert name_of("the second tab", radios) == "Light"
+
+
+def test_a_result_is_a_row_or_a_link_of_the_one_list(system):
+    rows = column_of("Row", ["Annual report", "Notes", "Budget"], y=100)
+    links = column_of("Link", ["Python docs", "Learn Python", "PEP 8"], y=100, step=60, h=20)
+    for target in ("open the second result", "the second one", "second item in the list"):
+        assert name_of(target, rows) == "Notes" and name_of(target, links) == "Learn Python", target
+    assert name_of("last result", rows + column_of("Link", ["a", "b", "c"], x=20, y=105, w=40, h=18)) == "Budget"
+    # Not the links of a menu bar, nor a list with links beside it.
+    menu = row_of("Link", ["Home", "News", "About"])
+    assert options_of("second result", menu) == ["Home", "News", "About"]
+    assert match_ax("second result", menu + rows) is None and match_ax("second result", menu + links) is None
 
 
 def test_hidden_elements_are_never_a_target():
@@ -326,6 +398,47 @@ def test_a_raw_point_is_what_is_there_not_what_is_near(system):
     live(els, body, approve=False, decider="fake")
 
 
+def assert_asks(els, line, name):
+    async def body(c, a):
+        assert not (await a.tool_act([line]))["ok"] and c.lines == []
+        assert len(c.asked) == 1 and f'"{name}"' in c.asked[0], c.asked
+
+    live(els, body, approve=False, decider="fake")
+
+
+def test_the_gate_takes_an_element_only_where_it_is(monkeypatch):
+    from skynet.live.resolve import Aim, LiveAct
+
+    seen = gate_spy(monkeypatch)
+    ok = el("Button", "OK")
+
+    async def body(c, a):
+        for y in (20, 36):
+            await c.s.brain().raw([f"click 50 {y}"], LiveAct("go on", [Aim(50, y, ok)]))
+
+    live([], body)
+    assert [t for _, _, t in seen] == [[ok], []]
+
+
+def test_a_counted_target_is_not_taken_from_a_page_that_is_about_to_change():
+    async def body(c, a):
+        old = column_of("Row", ["Home", "Settings", "Help"])
+        assert (await a.tool_act(["press enter"]))["ok"]
+        c.els[:] = old
+
+        async def ax_query():
+            if c.s.ring.newest().t < c.s.clock.now():
+                asyncio.get_running_loop().call_later(0.05, c.push, (0, 0, 9, 9), 1)
+                return old
+            return column_of("Row", ["First hit", "Second hit"], y=300)
+
+        a.resolver.ax_query = ax_query
+        out = await a.tool_act(['click @"second result"'])
+        assert out["targets"] == ["AXRow 'Second hit'"], out
+
+    live([], body)
+
+
 def test_a_button_on_a_row_is_what_a_click_there_is_for(system):
     els = [el("Row", "Invoice 42", x=0, w=1000, h=20), el("Button", "Delete", x=505, w=25, h=20)]
 
@@ -340,6 +453,8 @@ def test_a_button_on_a_row_is_what_a_click_there_is_for(system):
         assert "'Invoice 42', at its " in label and label.endswith("'Delete'")
 
     live(els, body, approve=False, decider="fake")
+    # One button right in the middle of another.
+    assert_asks([el("Button", "OK", h=30), el("Button", "Delete", x=40, y=14, w=20)], 'click @"OK"', "Delete")
     # What an open menu covers cannot be clicked.
     page = [el("Link", "Home", x=20, w=60, h=18), el("MenuItem", "Delete all", w=200, h=30, layer="menu")]
     assert smallest_at(page, 40, 20) is page[1]
@@ -558,7 +673,7 @@ def test_the_gate_hears_the_words_for_a_counted_target_and_the_whole_request(mon
         await a._on_event(LiveEvent("transcript_in", text=words, final=True))
         assert (await a.tool_act(['click @"second button"']))["ok"]
 
-    live([el("Button", "Next"), el("Button", "Back", x=200)], body)
+    live([el("Button", "Next"), el("Button", "Back", x=100)], body)
     context, under, _ = seen[0]
     assert under == 'button "Back" (asked for as "second button")'
     assert "Task: write to Anna" in context and "do not send it" in context and " [...] " in context
@@ -592,6 +707,8 @@ def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatc
     for line in ("type hunter2", '- type "hunter2" (denied: x)', 'type #3 "hunter2" (hunter2)'):
         assert "hunter2" not in live_agent.without_text(line), line
     for line in (
+        "press a, b (ok)",
+        "press numpad5 (ok)",
         "press shift+a (ok)",
         "press 4 now (ok)",
         "press 4 (ok)",
