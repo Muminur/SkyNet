@@ -5,7 +5,6 @@
 //! opens the microphone.
 
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use crate::session::Event;
 
@@ -711,8 +710,6 @@ mod key_tests {
 #[derive(Debug, Default)]
 pub struct Link {
     want: bool,
-    /// When Live last ended.
-    ended: Option<Instant>,
 }
 
 impl Link {
@@ -722,25 +719,13 @@ impl Link {
 
     /// The app asks for `on`: true when the brain must be told.
     pub fn ask(&mut self, on: bool) -> bool {
-        let changed = self.want != on;
-        if changed && !on {
-            self.ended = Some(Instant::now());
-        }
-        self.want = on;
-        changed
+        std::mem::replace(&mut self.want, on) != on
     }
 
     /// Live ends without asking the brain (Stop, Esc twice, a new session,
     /// the connection lost, quit): true when it was on.
     pub fn end(&mut self) -> bool {
         self.ask(false)
-    }
-
-    /// Microphone audio right after Live ended is Live's, still on its way
-    /// before the app closed the stream: dropped, so it never starts a push
-    /// to talk. A push to talk sends nothing for its first `MIN_HOLD`.
-    pub fn drops_audio(&self) -> bool {
-        !self.want && self.ended.is_some_and(|t| t.elapsed() < crate::voice::MIN_HOLD)
     }
 
     /// A live.state: what to tell the app, or None for an echo. Off with a
@@ -1082,17 +1067,12 @@ mod tests {
     fn ending_without_the_brain() {
         let mut l = Link::default();
         assert!(!l.end(), "nothing to end");
-        assert!(!l.drops_audio(), "push to talk before any Live");
         l.ask(true);
-        assert!(!l.drops_audio(), "Live's own audio");
         assert!(l.end());
         assert!(!l.on());
-        assert!(l.drops_audio(), "Live's last chunks, still on their way");
-        std::thread::sleep(crate::voice::MIN_HOLD);
-        assert!(!l.drops_audio(), "then push to talk again");
         l.ask(true);
         l.state(false, Some("closed".into()));
-        assert!(l.drops_audio(), "after the brain ended it too");
+        assert!(!l.on(), "after the brain ended it too");
     }
 
     const GEMINI_LIVE: &str = "gemini-live:gemini-4-live";

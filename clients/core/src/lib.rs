@@ -13,6 +13,7 @@ pub mod draw;
 pub mod fakes;
 pub mod frame_gate;
 pub mod lines;
+pub mod looks;
 pub mod media;
 pub mod open;
 pub mod plan;

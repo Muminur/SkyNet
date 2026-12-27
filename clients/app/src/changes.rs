@@ -254,7 +254,7 @@ impl Changes {
                 _ => {}
             },
             Event::Stopped => self.stopped = Some(now),
-            Event::Error(_) => self.asked = None,
+            Event::Error(_) | Event::Note(_) | Event::NotSent(_) => self.asked = None,
             _ => {}
         }
     }

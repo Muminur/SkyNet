@@ -8,14 +8,14 @@ and the theme.
 
 | Part | File | What it does |
 |---|---|---|
-| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change and, once the disclosure is accepted, when it stopped by itself (after a wait that grows), logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
+| Brain supervisor | `supervisor.rs` | Starts `skynet-brain` on a free loopback port in a Job Object (it dies with the app), restarts it when keys or the model change and, once the disclosure is accepted, when it stopped by itself (after a wait that grows); one that hangs is stopped and started again (only the process this app started), logs to `%LOCALAPPDATA%\SkyNet\Logs\brain.log` |
 | Keys | `providers.rs`, `secrets.rs` | One table of every provider the pickers offer and the key it needs (the brain's env names); Windows Credential Manager (`SkyNet/<ENV NAME>`), handed only to the brain's environment. The same variables set on the PC itself are not passed on: the app's brain uses only the keys saved in the app |
 | Settings | `settings.rs` | `%APPDATA%\SkyNet\settings.json`. One that cannot be understood is kept as `settings.broken.json`, a box says so, and SkyNet starts with the defaults: the disclosure and every consent are asked again |
 | One SkyNet | `instance.rs` | A second start shows the first one's popover and ends, or says so when that one does not answer; one started while the old one quits (an update) waits for it |
 | Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `userfile.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
-| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due |
+| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due. After a command it looks sooner (50 ms, then every 80 ms until two looks are the same, for 0.6 s at most: `looks.rs` of the core), so the brain sees what it did |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
 | Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
@@ -46,7 +46,8 @@ meets WCAG AA contrast in both themes. Each control can be reached with Tab
 (a ring shows the focus) and used with Space or Enter, arrows move segmented
 controls and the highlight in an open picker's list (Enter picks, Esc closes
 the list), Enter is a dialog's default button and Esc closes it
-(the confirm pill: Esc is Cancel, and no key ever confirms). Windows fit a
+(the confirm pill: Esc is Cancel, and no key ever confirms; the Drive
+dialog: Esc is Not now, and Enter does not allow). Windows fit a
 768 px high screen at 150 %: they open no taller than the work area and
 scroll inside. `skynet --shots DIR` renders every window in both themes as
 opaque PNGs (how the pictures above were made); nothing is started or sent.
@@ -63,6 +64,23 @@ Background, Guide, Dry-run, in that order), Background without an app,
 confirmations turned on, a key in use removed, and Live's permission taken
 back while Live is on. Until the disclosure is accepted, any of these opens
 setup and connects nothing.
+
+**When something goes wrong.** Esc twice and Stop also drop what was asked
+for just before and had not gone out yet, and Esc twice ends a push to talk
+that is open: neither runs in the session that follows. Esc twice counts
+while the brain starts or a mode changes too: what was asked before it is
+dropped, what is asked after it runs (Live is turned off and has to be
+turned on again). A push to talk of
+which the brain did not get every piece (the connection was lost while you
+spoke) is not sent at all, and the popover says "Talking was cut off, try
+again.": half a sentence can mean the opposite. A typed request that could
+not be sent goes back into the field. The app pings its brain every 5
+seconds; after 15 seconds without any answer the connection is lost and made
+again, and a brain that leaves three connections in a row unanswered is
+stopped and started again. A brain that waits for its model answers pings all
+the same. If the session's own thread fails, SkyNet lets go of what it holds,
+says "SkyNet had a problem" and starts a fresh session with your settings and
+memory; nothing asked for before that runs (`session.rs`).
 
 **Onboarding.** A first run opens a short setup (`onboarding.rs` decides,
 `ui.rs` draws) in five steps: Welcome to SkyNet (Get started); What is sent,
@@ -187,7 +205,10 @@ text into a password field". A yes to "could not check" keeps the line
 masked, and once the client typed it, its text (three characters or more)
 is masked in this session's own records from then on and the running
 task's title is told again masked (`learn_unsure`), with no other record
-rewritten and nothing learned as a password. If the client then finds an
+rewritten and nothing learned as a password. A learned text is also masked
+as a command line spells it (with `\"`, `\\`, `\n`). The confirm pill masks
+only known passwords, in the text that would be typed; a text typed after
+"could not check" is shown there in full, so you see what you approve. If the client then finds an
 ordinary field it refuses the confirmed line, the brain runs it through
 the gate again as an ordinary line (the whole typed line, with the held
 keys as they were before it first ran), nothing is learned, and it is
@@ -231,7 +252,7 @@ after two minutes, the recording is dropped and nothing of it is sent
 
 | Part | File | What it does |
 |---|---|---|
-| Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass; going down and up wakes the UI thread, which does not wait for its 50 ms timer |
+| Push to talk | `hotkey.rs` | A low-level keyboard hook; the Space of Ctrl+Space is swallowed, other keys pass, and so do the keys SkyNet itself sends; going down and up wakes the UI thread, which does not wait for its 50 ms timer |
 | Voice | `voice.rs` | The tap gate, the microphone stream into the session, the microphone picker, what is spoken and when it stops |
 | Sound | `../windows/src/win/audio.rs`, `../windows/src/playout.rs` | Microphone, speaker (with a small cushion against stutter; open only while there is something to play, on the default device of that moment) and SAPI |
 
@@ -500,8 +521,8 @@ every command the session reads your input first, and on a takeover, Esc
 twice, a failed post or Quit it lets go of every key and button the agent
 holds. It reads it after the last command too, and your input is a takeover
 as long as the brain says Thinking or Working, not only while a command runs;
-in the first second after your request or answer, pointer motion alone is
-not, so the hand can leave the mouse. After a takeover or Stop the session
+in the first second after your request or answer, and after any click of
+yours, pointer motion alone is not, so the hand can leave the mouse. After a takeover or Stop the session
 refuses commands and confirmations the brain had already sent, until the
 brain says Paused or Listening or you ask for something new. Pressed while
 the brain is already Paused, Stop brings no new label, so there it refuses
