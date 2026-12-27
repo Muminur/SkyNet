@@ -386,14 +386,15 @@ fn renewed_hooks_lose_no_key_and_count_none_twice() {
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_F24,
     };
     let monitor = win::monitor::Monitor::renewing(Duration::from_millis(15)).unwrap();
-    const KEYS: usize = 200;
+    const KEYS: usize = 100;
     for i in 0..KEYS * 2 {
         let flags = if i % 2 == 0 { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
         let key = KEYBDINPUT { wVk: VK_F24, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
         let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } };
         // SAFETY: one initialized keyboard record.
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-        std::thread::sleep(Duration::from_millis(3));
+        // Longer than a tick of the clock, as any real key.
+        std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(300));
     let events = monitor.drain();

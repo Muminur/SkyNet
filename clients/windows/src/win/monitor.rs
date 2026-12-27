@@ -4,6 +4,7 @@
 //! stops everything; other user input while the agent works takes over. The
 //! hooks are put in anew every [`RENEW`] ([`hooks::Renewed`]).
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -104,9 +105,9 @@ fn forward(e: Option<UserEvent>) {
 }
 
 thread_local! {
-    /// The events that are passing the hooks of this thread.
-    static KEYS: Once<(usize, [u32; 4], usize)> = const { Once::new() };
-    static MOUSE: Once<(usize, [i32; 3], [u32; 2], usize)> = const { Once::new() };
+    /// The events that passed the hooks of this thread last.
+    static KEYS: RefCell<Once<(usize, [u32; 4], usize)>> = const { RefCell::new(Once::new()) };
+    static MOUSE: RefCell<Once<(usize, [i32; 3], [u32; 2], usize)>> = const { RefCell::new(Once::new()) };
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -117,12 +118,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
     let k = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let count = || {
-        if let Some(e) = hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()) {
-            on_key(e, k.vkCode == hooks::VK_ESCAPE);
-        }
-    };
-    KEYS.with(|keys| keys.pass((wparam.0, [k.vkCode, k.scanCode, k.flags.0, k.time], k.dwExtraInfo), count, next))
+    let event = (wparam.0, [k.vkCode, k.scanCode, k.flags.0, k.time], k.dwExtraInfo);
+    if KEYS.with(|keys| keys.borrow_mut().is_new(event))
+        && let Some(e) = hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now())
+    {
+        on_key(e, k.vkCode == hooks::VK_ESCAPE);
+    }
+    next()
 }
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -134,7 +136,10 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
     let m = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
     let event = (wparam.0, [m.pt.x, m.pt.y, m.mouseData as i32], [m.flags, m.time], m.dwExtraInfo);
-    MOUSE.with(|mouse| mouse.pass(event, || forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now())), next))
+    if MOUSE.with(|mouse| mouse.borrow_mut().is_new(event)) {
+        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+    }
+    next()
 }
 
 pub struct Monitor {

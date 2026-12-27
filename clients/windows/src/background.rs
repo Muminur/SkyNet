@@ -392,18 +392,24 @@ pub struct Posted {
     pub grab: Grab,
     /// The control the last click landed in (keys go there).
     pub clicked: Option<isize>,
-    /// When that click went out, until keys waited for the focus once.
-    pressed: Option<Instant>,
+    /// When that click went out, and whether keys wait for the focus only
+    /// once after it ([`Desk::draws_itself`]).
+    pressed: Option<(Instant, bool)>,
     /// The keys that went down and did not come up, each with the window it
     /// went down in, first one first.
     keys: Vec<(u16, isize)>,
 }
 
 impl Posted {
-    /// A click went out moments ago and nothing waited for the focus since:
-    /// once per click, whether the focus settled in that wait or not.
+    /// A click went out moments ago, so the focus may still be moving. In a
+    /// window that draws its controls itself the focus never leaves the
+    /// window, which looks the same: there the wait is not made again.
     pub fn settle(&mut self) -> bool {
-        self.pressed.take().is_some_and(|t| t.elapsed() < JUST_CLICKED)
+        let pressed = self.pressed;
+        if let Some((_, true)) = pressed {
+            self.pressed = None;
+        }
+        pressed.is_some_and(|(at, _)| at.elapsed() < JUST_CLICKED)
     }
 
     /// The names of what is held down, buttons first.
@@ -477,6 +483,8 @@ pub trait Desk {
     /// `h` is still a window of the target.
     fn owned(&mut self, h: isize) -> bool;
     fn takes_double_clicks(&mut self, h: isize) -> bool;
+    /// A browser engine draws `h`: no control in it is a window.
+    fn draws_itself(&mut self, h: isize) -> bool;
     fn post(&mut self, h: isize, m: &Msg) -> Result<(), String>;
 }
 
@@ -597,7 +605,7 @@ fn post_all(
                 if is_press(msg) {
                     // Keys typed next go to the window clicked.
                     state.clicked = Some(h);
-                    state.pressed = Some(Instant::now());
+                    state.pressed = Some((Instant::now(), desk.draws_itself(h)));
                     (focus, checked) = (None, false);
                 }
             }
@@ -1110,6 +1118,7 @@ mod tests {
         /// The floor's answers: at first, and after a Tab or line break.
         allow: (Result<(), String>, Result<(), String>),
         settled: Vec<bool>,
+        web: bool,
     }
 
     fn fake() -> Fake {
@@ -1123,6 +1132,7 @@ mod tests {
             focus: 10,
             allow: (Ok(()), Ok(())),
             settled: vec![],
+            web: false,
         }
     }
 
@@ -1190,6 +1200,9 @@ mod tests {
         fn takes_double_clicks(&mut self, _h: isize) -> bool {
             self.ask("double");
             true
+        }
+        fn draws_itself(&mut self, _h: isize) -> bool {
+            self.web
         }
         fn post(&mut self, h: isize, m: &Msg) -> Result<(), String> {
             self.log.push((h, m.clone()));
@@ -1338,14 +1351,16 @@ mod tests {
     }
 
     #[test]
-    fn the_focus_is_waited_for_once_after_a_click() {
-        let (mut desk, mut state) = (fake(), Posted::default());
-        desk.run(&mut state, &line_events("press a")).unwrap();
-        desk.run(&mut state, &line_events("click 5 5")).unwrap();
-        desk.run(&mut state, &line_events("press a")).unwrap();
-        desk.run(&mut state, &[PlannedEvent::Unicode { text: "a\tb".into() }]).unwrap();
-        assert_eq!(desk.settled, [false, true, false, false]);
-        desk.run(&mut state, &line_events("click 5 5")).unwrap();
-        assert!(state.settle() && !state.settle(), "the next click is waited for again");
+    fn the_focus_is_waited_for_after_a_click_and_only_once_in_a_browser() {
+        for (web, settled) in [(false, [false, true, true, true]), (true, [false, true, false, false])] {
+            let (mut desk, mut state) = (Fake { web, ..fake() }, Posted::default());
+            desk.run(&mut state, &line_events("press a")).unwrap();
+            desk.run(&mut state, &line_events("click 5 5")).unwrap();
+            desk.run(&mut state, &line_events("press a")).unwrap();
+            desk.run(&mut state, &[PlannedEvent::Unicode { text: "a\tb".into() }]).unwrap();
+            assert_eq!(desk.settled, settled, "a browser {web}");
+            desk.run(&mut state, &line_events("click 5 5")).unwrap();
+            assert!(state.settle(), "the next click is waited for again");
+        }
     }
 }

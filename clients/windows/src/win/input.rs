@@ -854,7 +854,7 @@ impl WinInput {
             // Kept until the target has handled the click: its focus has
             // settled (a control's SetFocus activates its window first).
             let start = Instant::now();
-            self.posted.settle(); // waited for here, and not again
+            self.posted.settle(); // waited for here: a browser's not again
             let _ = focus_window(target, self.posted.clicked, true);
             std::thread::sleep(LOCK_AT_LEAST.saturating_sub(start.elapsed()));
         }
@@ -947,6 +947,10 @@ impl background::Desk for Target<'_> {
 
     fn takes_double_clicks(&mut self, h: isize) -> bool {
         takes_double_clicks(probe::hwnd(h))
+    }
+
+    fn draws_itself(&mut self, h: isize) -> bool {
+        secure::web_class(&probe::class_name(probe::hwnd(h)))
     }
 
     fn post(&mut self, h: isize, m: &Msg) -> Result<(), String> {
@@ -1053,10 +1057,15 @@ impl WinInput {
         )?;
         let mut cursor = POINT::default();
         // SAFETY: plain reads; results are checked before use.
-        let (cursor, in_front) = unsafe {
-            let _ = GetCursorPos(&mut cursor);
-            ((cursor.x as f64, cursor.y as f64), GetForegroundWindow())
-        };
+        let (read, in_front) = unsafe { (GetCursorPos(&mut cursor).is_ok(), GetForegroundWindow()) };
+        let cursor = (cursor.x as f64, cursor.y as f64);
+        if read {
+            // Where the pointer is, also when the user moved it since the last
+            // line: a button goes down there, and a drag starts there.
+            self.held.apply(&PlannedEvent::MouseMove { x: cursor.0, y: cursor.1 });
+        }
+        // Every point a drag passes is checked, not its two ends alone.
+        let steps = keys::steps(events, &self.held);
         // From before the first check: what the user does from here on, or
         // another window that comes to the front, stops the line.
         let user_input = monitor::user_input_count;
@@ -1085,14 +1094,14 @@ impl WinInput {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
             Some(target) => keys::require_on_target(
-                events,
+                &steps,
                 cursor,
                 &|x, y| in_app(window_there(x, y), target),
                 in_app(in_front, target),
             )?,
             // Full screen: any window but SkyNet's own.
             None => keys::refuse_own_windows(
-                events,
+                &steps,
                 cursor,
                 self.held.release_events().iter().any(|e| matches!(e, PlannedEvent::MouseUp { .. })),
                 &|x, y| front::is_own(window_there(x, y)),
@@ -1110,6 +1119,12 @@ impl WinInput {
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
         let typing = safety::enters_keys(events);
+        // Whether a drag or a scroll may go on at this point.
+        let may = |x: f64, y: f64| match target {
+            Some(t) if !in_app(window_there(x, y), t) => Err(OFF_TARGET.to_string()),
+            None if front::is_own(window_there(x, y)) => Err(keys::OWN_WINDOW_THERE.to_string()),
+            _ => Ok(()),
+        };
         let mut refused_at = None;
         // The outcome of a password check made after `sent` characters. A
         // stop ends the check early: it is a stop, and no refusal.
@@ -1156,7 +1171,7 @@ impl WinInput {
                 if Instant::now() >= line_end {
                     return Err(keys::LINE_TOO_LONG.into());
                 }
-                if typing { watch.borrow_mut().check(held) } else { watch.borrow().check_pointer() }
+                if typing { watch.borrow_mut().check(held) } else { watch.borrow().check_pointer(held, &may) }
             },
             &mut |before, held| {
                 watch.borrow_mut().check_after(held, || {

@@ -269,9 +269,17 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
+/// Every event of a line as Drive sends it, so that what is checked before the
+/// first one (where a drag passes) is all of it.
+pub fn steps(events: &[PlannedEvent], held: &Held) -> Vec<PlannedEvent> {
+    pace_marked(events, held).0
+}
+
 /// [`pace_typing`], with the pointer paced as well: a move with a button down
 /// (in this line, or `held` from an earlier one) goes in [`DRAG_STEPS`] steps,
-/// a scroll one notch at a time. And for each paced event whether it begins a later part
+/// a scroll one notch at a time. Each notch after the first, and the button up
+/// after steps, goes with a move back to its point, in one call: a mouse that
+/// was nudged meanwhile does not take it elsewhere. And for each paced event whether it begins a later part
 /// of typed text ([`safety::segments`]: after a Tab or line break, which
 /// may have moved the focus), with how many characters of the line's text
 /// went before it (CR LF counts two, as the line holds it).
@@ -282,6 +290,7 @@ fn pace_marked(events: &[PlannedEvent], held: &Held) -> (Vec<PlannedEvent>, Vec<
     let mut typed = 0;
     let (mut at, mut down) = (held.pointer(), held.holds_button());
     let mut pressed = false; // the event before this one
+    let mut stepped = false; // the pointer travelled in this line
     for e in events {
         let PlannedEvent::Unicode { text } = e else {
             let mut push = |e: PlannedEvent, pause: bool| {
@@ -295,6 +304,7 @@ fn pace_marked(events: &[PlannedEvent], held: &Held) -> (Vec<PlannedEvent>, Vec<
                     if pressed {
                         push(PlannedEvent::Sleep { ms: DRAG_PRESS_MS }, true);
                     }
+                    stepped = true;
                     for i in 1..=DRAG_STEPS {
                         let f = i as f64 / DRAG_STEPS as f64;
                         let (x, y) = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
@@ -311,9 +321,16 @@ fn pace_marked(events: &[PlannedEvent], held: &Held) -> (Vec<PlannedEvent>, Vec<
                     for (i, notch) in up_down.chain(across).enumerate() {
                         if i > 0 {
                             push(PlannedEvent::Sleep { ms: crate::background::WHEEL_GAP_MS }, true);
+                            if let Some((x, y)) = at {
+                                push(PlannedEvent::MouseMove { x, y }, false);
+                            }
                         }
                         push(notch, false);
                     }
+                }
+                (PlannedEvent::MouseUp { .. }, Some((x, y)), _) if std::mem::take(&mut stepped) => {
+                    push(PlannedEvent::MouseMove { x, y }, false);
+                    push(e.clone(), false);
                 }
                 _ => push(e.clone(), false),
             }
@@ -467,10 +484,12 @@ impl<'a> TypingWatch<'a> {
         Ok(())
     }
 
-    /// Ok while a drag or a scroll may go on: the user touched nothing. (Where
-    /// it goes was checked before; the window in front does not matter to it.)
-    pub fn check_pointer(&self) -> Result<(), String> {
-        self.check_hand("interrupted: user input during a drag or a scroll")
+    /// Ok while a drag or a scroll may go on: the user pressed nothing, and the
+    /// window at its point (`held`'s) may still be acted on (`may`, its
+    /// refusal). The window in front does not matter to it.
+    pub fn check_pointer(&self, held: &Held, may: &dyn Fn(f64, f64) -> Result<(), String>) -> Result<(), String> {
+        self.check_hand("interrupted: user input during a drag or a scroll")?;
+        held.pointer().map_or(Ok(()), |(x, y)| may(x, y))
     }
 
     fn check_hand(&self, touched: &str) -> Result<(), String> {
@@ -1486,8 +1505,12 @@ mod tests {
         assert_eq!(pauses, [&[50][..], &[12; 8]].concat());
         assert_eq!(sent.len(), 10, "the press, eight steps, the release: a call each");
         let steps: Vec<_> = (0..=8).map(|i| (100 + 20 * i, 100 + 10 * i)).collect();
-        assert_eq!(moves(&sent), steps);
-        assert_eq!(sent[9], [Record::Mouse { dx: 0, dy: 0, data: 0, flags: 0x0004 }]);
+        let there = [&steps[..], &[(260, 180)]].concat();
+        assert_eq!(moves(&sent), there, "and the end once more, in one call with the button up");
+        assert_eq!(sent[9][1..], [Record::Mouse { dx: 0, dy: 0, data: 0, flags: 0x0004 }]);
+        // What is checked before anything goes out is the whole way.
+        let way: Vec<_> = super::steps(&drag, &held).into_iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).collect();
+        assert_eq!(way.len(), there.len());
 
         // Stopped half way: back to where it went down, then up.
         let (sent, _, r) = paced(&mut held, &drag, 5);
@@ -1510,8 +1533,10 @@ mod tests {
         let mut held = Held::default();
         let (sent, pauses, r) = paced(&mut held, &scroll, 0);
         assert_eq!((sent.len(), pauses.len(), r), (102, 101, Ok(())));
-        assert_eq!(sent.concat(), records(&scroll, SCREEN).unwrap(), "the same notches as in one call");
-        assert!(sent[1..].iter().all(|b| b.len() == 1));
+        let wheels = |r: &[Record]| r.iter().filter(|r| matches!(r, Record::Mouse { data, .. } if *data != 0)).cloned().collect::<Vec<_>>();
+        assert_eq!(wheels(&sent.concat()), wheels(&records(&scroll, SCREEN).unwrap()), "the same notches as in one call");
+        assert!(sent.iter().all(|b| b.len() == 2), "each with its point");
+        assert_eq!(moves(&sent), vec![(5, 5); 102]);
         let (sent, _, r) = paced(&mut held, &scroll, 10);
         assert_eq!((sent.len(), r), (10, Err("stopped".into())));
     }
@@ -1709,14 +1734,19 @@ mod tests {
         reset();
         let w = watch();
         front.set(200); // a drag or a scroll does not go by the window in front
-        assert!(w.check_pointer().is_ok());
+        let mut at = Held::default();
+        at.apply(&PlannedEvent::MouseMove { x: 3.0, y: 4.0 });
+        // A window that came under its point stops it.
+        let may = |x: f64, y: f64| if (x, y) == (3.0, 4.0) { Err("off".to_string()) } else { Ok(()) };
+        assert_eq!(w.check_pointer(&at, &may), Err("off".into()));
+        assert!(w.check_pointer(&at, &|_, _| Ok(())).is_ok() && w.check_pointer(&held, &may).is_ok());
         input.set(8);
-        assert!(w.check_pointer().unwrap_err().starts_with("interrupted"));
+        assert!(w.check_pointer(&held, &may).unwrap_err().starts_with("interrupted"));
 
         reset();
         let mut w = watch();
         input.set(u64::MAX); // the hooks are lost
-        assert!(w.check_pointer().unwrap_err().contains("hooks are lost"));
+        assert!(w.check_pointer(&held, &may).unwrap_err().contains("hooks are lost"));
         assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
 
         reset();

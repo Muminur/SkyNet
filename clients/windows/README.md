@@ -142,12 +142,15 @@ line reached the app: ...` (or how many notches a scroll went), or
 pure (`background.rs`, `post_line`). Keys and buttons a line holds (`hold w`,
 `hold mouse`) are reported as held, and come up in the window they went down in
 on Stop, `release all`, a failed line, another target app and exit. After a
-click, keys wait once for the app to move its focus (250 ms at most), not again
-for each line.
+click, keys wait for the app to move its focus (250 ms at most for each
+question, for 2 s after the click); where a browser engine draws the window the
+focus never leaves it, so there they wait once.
 
 A drag in Drive waits 50 ms after the press and then travels in 8 steps of
 12 ms, as in the Python brain; Stop or your own input takes it back to where it
-began and lets go there.
+began and lets go there. Every point it passes has to be on the app (Private
+mode) and not on SkyNet's own windows, checked before the press and again at
+each step; so is the point of a scroll at each notch.
 
 **Where input is refused.** In Background a window that its app's own modal
 dialog disabled gets no click and no key: keys go to the topmost window that

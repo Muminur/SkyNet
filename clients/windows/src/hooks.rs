@@ -9,6 +9,8 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
+use std::collections::VecDeque;
+
 use skynet_client_core::safety::{UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -86,28 +88,30 @@ impl<H> Renewed<H> {
     }
 }
 
-/// One event that passes two hooks of this thread counts once. The second is
-/// called inside the first one's CallNextHookEx, with the same event. Another
-/// event may come in there too (a hook of another thread is waited for): it is
-/// a different one, and counts.
+/// One event that passes two hooks of this thread counts once. The second
+/// usually gets it inside the first one's CallNextHookEx, but it may also come
+/// later, after other events, when a hook of another thread sits between the
+/// two and is slow. An event is told from others by all it says, its time
+/// included: a key does not go down twice in one tick of the clock.
 #[derive(Debug, Default)]
-pub struct Once<E>(std::cell::RefCell<Vec<E>>);
+pub struct Once<E>(VecDeque<E>);
 
 impl<E: PartialEq> Once<E> {
+    /// So many events are remembered.
+    const LAST: usize = 64;
+
     pub const fn new() -> Once<E> {
-        Once(std::cell::RefCell::new(Vec::new()))
+        Once(VecDeque::new())
     }
 
-    /// `event` is passed on inside `next`; `count` runs unless it is there already.
-    pub fn pass<R>(&self, event: E, count: impl FnOnce(), next: impl FnOnce() -> R) -> R {
-        if self.0.borrow().contains(&event) {
-            return next();
+    /// Whether `event` is a new one.
+    pub fn is_new(&mut self, event: E) -> bool {
+        if self.0.contains(&event) {
+            return false;
         }
-        self.0.borrow_mut().push(event);
-        count();
-        let r = next();
-        self.0.borrow_mut().pop();
-        r
+        self.0.truncate(Self::LAST - 1);
+        self.0.push_front(event);
+        true
     }
 }
 
@@ -215,20 +219,20 @@ mod tests {
 
     #[test]
     fn an_event_that_passes_two_hooks_counts_once() {
-        let once = Once::new();
-        let seen = std::cell::RefCell::new(vec![]);
-        let count = |e: &'static str| {
-            let seen = &seen;
-            move || seen.borrow_mut().push(e)
-        };
-        // The new hook passes "a" on to the old one; meanwhile "b" comes in.
-        let r = once.pass("a", count("a"), || {
-            once.pass("b", count("b"), || once.pass("b", count("b"), || ()));
-            once.pass("a", count("a"), || 7)
-        });
-        assert_eq!((r, seen.borrow().clone()), (7, vec!["a", "b"]));
-        once.pass("a", count("a"), || ());
-        assert_eq!(*seen.borrow(), ["a", "b", "a"], "the same key pressed again");
+        // What happened, and when. The older hook gets the first Esc only after
+        // it came up again, as a slow hook between the two lets it: it is no
+        // second press.
+        let (down, up) = (("esc down", 10), ("esc up", 90));
+        let mut once = Once::new();
+        let seen: Vec<_> = [down, up, up, down, ("esc down", 400), ("esc down", 400)]
+            .into_iter()
+            .filter(|e| once.is_new(*e))
+            .collect();
+        assert_eq!(seen, [down, up, ("esc down", 400)]);
+        for i in 0..1000 {
+            assert!(once.is_new(("move", i)));
+        }
+        assert!(once.0.len() <= Once::<(&str, i32)>::LAST);
     }
 
     #[test]
