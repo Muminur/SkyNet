@@ -56,6 +56,12 @@ allow = [
   # (clients/app/Cargo.toml; attribution in About).
   "LicenseRef-Slint-Royalty-free-2.0",
 ]
+# target-lexicon only: Apache-2.0 (allowed above) plus an extra permission, the
+# LLVM exception. The Linux client's PipeWire crates bring it as a build
+# dependency (libspa, system-deps, cfg-expr); it does not ship.
+exceptions = [
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 
 [bans]
