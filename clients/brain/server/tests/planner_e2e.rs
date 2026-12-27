@@ -238,6 +238,30 @@ fn the_half_written_last_line_of_a_cut_reply_never_runs() {
     }
 }
 
+/// The lines after a command line that does not parse were written for a
+/// screen it was to change: a click that never ran, then text and Return into
+/// whatever has the focus.
+#[test]
+fn a_command_line_that_does_not_parse_stops_the_lines_after_it() {
+    for (bad, told_as) in [
+        ("click Save", "click Save"),
+        ("Click Save", "Click Save"),
+        ("Open Safari", "Open Safari"),
+        ("Press Ctrl + Foo", "press Ctrl + Foo"),
+    ] {
+        let m = serve(vec![
+            chat(&format!("move 640 360\n{bad}\ntype \"x\"\npress return\ndone \"saved\"\n")),
+            chat("done \"ok\"\n"),
+        ]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        let (c, state) = run(&b.1);
+        assert_eq!((state.as_str(), c.results.len()), ("done", 2), "{bad}: the move and the last done: {:?}", c.results);
+        let ctx = told(&m, 1);
+        assert!(ctx.contains(&format!("rejected '{told_as}'")), "{bad}: {ctx}");
+        assert!(ctx.contains("The lines after the rejected line did not run"), "{bad}: {ctx}");
+    }
+}
+
 #[test]
 fn a_cut_guide_answer_goes_on_in_the_next_turn() {
     let m = serve(vec![ending("say \"First.\"\nsay \"Sec", "length"), chat("say \"Second.\"\n")]);

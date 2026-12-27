@@ -154,7 +154,7 @@ fn combo(keys: &[String]) -> String {
             "return" | "enter" => "Enter".to_string(),
             "escape" | "esc" => "Esc".to_string(),
             "backspace" => "Backspace".to_string(),
-            "delete" | "del" => "Delete".to_string(),
+            "delete" | "del" | "forwarddelete" => "Delete".to_string(),
             other => {
                 let mut c = other.chars();
                 match c.next() {

@@ -35,7 +35,8 @@ How to work:
 - When the task is complete, write done "summary". If you need the user, use say "...".
 "#;
 pub const MAC_SHORTCUTS: &str = r#"- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
-- Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."#;
+- Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return.
+- press backspace removes the previous character, press del the next one."#;
 pub const WINDOWS_SHORTCUTS: &str = r#"- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.

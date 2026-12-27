@@ -21,6 +21,12 @@ validates against the schema; binary frames carry media with a 13-byte header
   started, and `draw.event` `cleared` on one Esc). The Linux client and the
   headless `skynet-windows` do not send `draw`.
 
+`key-names.v1.json` is the one list of key names for `press`, `hold` and
+`release` lines: each key, its other names (`del`, `pgdn`, `ctrl`) and the key
+it presses on macOS, Windows and Linux. `delete` is forward delete everywhere;
+the key that a Mac labels "delete" is `backspace`. The brain refuses a key its
+system does not have (`fn` on Windows and Linux).
+
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests. The one field sent outside the
 schema is `owner_token` (see below).
@@ -35,6 +41,15 @@ schema is `owner_token` (see below).
 | Rust brain | `clients/protocol/tests/spec.rs`: every client example decodes for each of its events, every payload accepts all of its schema's properties and rejects unknown ones |
 
 `make test-protocol` runs all four.
+
+Each table of key names is checked against `key-names.v1.json`:
+`tests/test_key_names.py` (Python brain, and `Keys.swift` as text),
+`clients/brain/lines/src/keys.rs` (Rust brain), `clients/core/src/lines.rs`,
+`clients/windows/src/keys.rs`, `clients/linux/src/keysyms.rs` and
+`ParserTests.swift`. `clients/brain/server/tests/client_lines.rs` runs every
+recorded line the brain accepts through the Rust clients' parser and compares
+what it means. To add a name, change the list first; the tests then name every
+table that lacks it.
 
 ## Changing the protocol
 

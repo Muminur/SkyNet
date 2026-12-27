@@ -404,11 +404,14 @@ def normalize_for_deny(text: str) -> str:
     return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
 
 
-# Move to Trash, Empty Trash, delete immediately: deleting files.
+# Move to Trash, Empty Trash, delete immediately: deleting files. Finder's key
+# is backspace (labelled "delete" on a Mac). The name `delete` is forward
+# delete, but a client from before that pressed backspace for it: it asks too.
 CONFIRM_COMBOS = [
-    {"cmd", "delete"},
-    {"cmd", "shift", "delete"},
-    {"cmd", "option", "delete"},
+    {"cmd", "backspace"},
+    {"cmd", "shift", "backspace"},
+    {"cmd", "option", "backspace"},
+    {"cmd", "forwarddelete"},
 ]
 # Send shortcuts: Cmd+Return sends in Mail replies, Messages, Slack, Gmail and
 # Outlook; Cmd+Shift+D is Mail's Send. Windows and Linux: Ctrl+Enter (Outlook,
@@ -1109,7 +1112,7 @@ class SafetyGate:
                 self.typed_line, self.typed_overflow = "", False
                 return
             line = self.typed_line + "\n"  # a backslash continues the line
-        elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
+        elif cmd.verb == "press" and cmd.args["keys"] == ["backspace"]:
             line = self.typed_line[:-1]
         else:
             return
@@ -1121,7 +1124,7 @@ class SafetyGate:
         """The close reason when the line, with the keys held now, quits an
         app or closes a window or tab, else None. Checked on its own, not
         through rule_check: an earlier rule (a delete combo, multiline text)
-        names the line first, and cmd+delete+q still quits."""
+        names the line first, and cmd+backspace+q still quits."""
         keys = self.keys_down(cmd)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             if any(c <= keys for c in self.close_combos):

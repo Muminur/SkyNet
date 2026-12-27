@@ -125,6 +125,64 @@ impl Line {
     }
 }
 
+/// The other names of the keys, as the brain accepts them and sends them on
+/// (`protocol/key-names.v1.json`, tested below).
+pub const KEY_ALIASES: &[(&str, &str)] = &[
+    ("command", "cmd"),
+    ("meta", "cmd"),
+    ("super", "cmd"),
+    ("win", "cmd"),
+    ("⌘", "cmd"),
+    ("rightwin", "rightcmd"),
+    ("rightalt", "rightoption"),
+    ("rightctrl", "rightcontrol"),
+    ("alt", "option"),
+    ("opt", "option"),
+    ("⌥", "option"),
+    ("ctrl", "control"),
+    ("ctl", "control"),
+    ("⌃", "control"),
+    ("⇧", "shift"),
+    ("enter", "return"),
+    ("ret", "return"),
+    ("↩", "return"),
+    ("esc", "escape"),
+    ("bksp", "backspace"),
+    // The name means forward delete everywhere. The key that a Mac labels
+    // "delete" is called backspace here.
+    ("delete", "forwarddelete"),
+    ("del", "forwarddelete"),
+    ("pgup", "pageup"),
+    ("pgdn", "pagedown"),
+    ("page_up", "pageup"),
+    ("page_down", "pagedown"),
+    ("arrowleft", "left"),
+    ("arrowright", "right"),
+    ("arrowup", "up"),
+    ("arrowdown", "down"),
+    ("spacebar", "space"),
+    ("minus", "-"),
+    ("equal", "="),
+    ("equals", "="),
+    ("comma", ","),
+    ("period", "."),
+    ("slash", "/"),
+    ("backslash", "\\"),
+    ("semicolon", ";"),
+    ("quote", "'"),
+    ("backtick", "`"),
+    ("grave", "`"),
+    ("plus", "+"),
+];
+
+/// The one name of a key that has several (`ctrl` is `control`, `del` is
+/// `forwarddelete`), any case. Any other word stays as it is, lowercased: the
+/// table of each system refuses a key it does not know.
+pub fn key_name(key: &str) -> String {
+    let k = key.trim().to_lowercase();
+    KEY_ALIASES.iter().find(|(a, _)| *a == k).map_or(k, |(_, name)| name.to_string())
+}
+
 /// Arguments, separated by spaces or commas.
 fn tokens(rest: &str) -> impl Iterator<Item = &str> {
     rest.split(|c: char| c.is_whitespace() || c == ',')
@@ -215,12 +273,12 @@ fn typed(text: String) -> Result<String, String> {
     }
 }
 
-/// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+").
+/// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+"), each by its one name.
 fn combo(rest: &str) -> Result<Vec<String>, String> {
     if !rest.contains('+') {
-        return Ok(vec![tokens(rest).next().ok_or("missing key")?.to_ascii_lowercase()]);
+        return Ok(vec![key_name(tokens(rest).next().ok_or("missing key")?)]);
     }
-    let text = rest.split_whitespace().collect::<String>().to_ascii_lowercase();
+    let text = rest.split_whitespace().collect::<String>();
     let mut keys: Vec<String> = text.split('+').map(String::from).collect();
     if text.ends_with("++") {
         keys.truncate(keys.len() - 2);
@@ -229,7 +287,7 @@ fn combo(rest: &str) -> Result<Vec<String>, String> {
     if keys.iter().any(String::is_empty) {
         return Err("empty key in combo".into());
     }
-    Ok(keys)
+    Ok(keys.iter().map(|k| key_name(k)).collect())
 }
 
 /// Other names the brain accepts for a verb and sends on unchanged.
@@ -310,7 +368,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         "press" => Line::Press { keys: combo(rest)? },
         "hold" | "release" => {
-            let mut key = toks.next().ok_or("missing key")?.to_ascii_lowercase();
+            let mut key = key_name(toks.next().ok_or("missing key")?);
             if key == "mouse" {
                 // hold mouse [left|right|middle] / release mouse [...]: a button, left by default.
                 let button = toks
@@ -453,7 +511,11 @@ mod tests {
         assert_eq!(parse("hover 3 4").unwrap(), Line::Move { x: 3, y: 4 });
         assert_eq!(parse("sleep 250 ms").unwrap(), Line::Wait { ms: 250 });
         for (line, keys) in [
-            ("hotkey ctrl + t", ["ctrl", "t"]),
+            ("hotkey ctrl + t", ["control", "t"]),
+            ("press Ctrl+PgDn", ["control", "pagedown"]),
+            ("press ⌘+plus", ["cmd", "+"]),
+            ("press shift+delete", ["shift", "forwarddelete"]),
+            ("press ctrl+backspace", ["control", "backspace"]),
             ("press cmd++", ["cmd", "+"]),
             ("press cmd+,", ["cmd", ","]),
         ] {
@@ -475,6 +537,32 @@ mod tests {
         ] {
             assert_eq!(parse(line).unwrap(), Line::Type { text: text.into() }, "{line}");
         }
+    }
+
+    /// Every name of the shared list, as the brain may send it, is read as the
+    /// one name each system's table has.
+    #[test]
+    fn every_key_name_of_the_shared_list_is_read() {
+        let list: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol/key-names.v1.json")).unwrap();
+        let mut aliases = 0;
+        for (key, entry) in list["keys"].as_object().unwrap() {
+            let others: Vec<&str> = entry["aliases"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+            aliases += others.len();
+            for name in others.into_iter().chain([key.as_str()]) {
+                for name in [name.to_string(), name.to_uppercase()] {
+                    assert_eq!(key_name(&name), *key, "{name}");
+                    if name == "+" || name == "," {
+                        continue; // written `plus` and `comma` when alone
+                    }
+                    assert_eq!(parse(&format!("press {name}")).unwrap(), Line::Press { keys: vec![key.clone()] }, "{name}");
+                    assert_eq!(parse(&format!("hold {name}")).unwrap(), Line::Hold { key: key.clone() }, "{name}");
+                    assert_eq!(parse(&format!("release {name}")).unwrap(), Line::Release { key: key.clone() }, "{name}");
+                }
+            }
+        }
+        assert_eq!(aliases, KEY_ALIASES.len(), "no name the list does not have");
+        assert_eq!(key_name("Hyper"), "hyper", "refused by the table of each system");
     }
 
     #[test]

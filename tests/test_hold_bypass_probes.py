@@ -24,6 +24,7 @@ from skynet.server.session import Session
 
 MAC_SPLITS = [
     # public #332's own cases
+    ["hold cmd", "press backspace"],
     ["hold cmd", "press delete"],
     ["hold rightcmd", "press delete"],
     ["hold cmd", "hold shift", "press delete"],
@@ -201,7 +202,7 @@ def test_a_declined_hold_is_not_held(monkeypatch, platform, modifier):
 
 @pytest.mark.parametrize(
     "platform, modifier, named",
-    [("macos", "cmd", "deletes: cmd+delete"), ("windows", "shift", "deletes: forwarddelete+shift")],
+    [("macos", "cmd", "deletes: cmd+forwarddelete"), ("windows", "shift", "deletes: forwarddelete+shift")],
 )
 def test_confirmations_off_allows_and_names_the_shortcut(monkeypatch, platform, modifier, named):
     as_brain_host(monkeypatch, platform)

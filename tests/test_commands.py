@@ -64,6 +64,44 @@ def test_prose_is_ignored():
     assert parse_line("# comment") is None
 
 
+def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
+    """The planner does not run the lines after a rejected one, so a command
+    line that was lost must not pass for a sentence, nor a sentence for a
+    lost line."""
+    from skynet.brain.loop import lost_verb
+
+    for line, verb in [
+        ("click Save", "click"),
+        ("click the Save button", "click"),
+        ("Click Save", "click"),
+        ('Click "Save as"', "click"),
+        ("right_click menu", "click"),
+        ("double the icon", "double"),
+        ("move there", "move"),
+        ("focus Search", "focus"),
+        ("Focus Search", "focus"),
+        ("Open Safari", "open"),
+        ("Type hello", "type"),
+        ("Press Ctrl + Foo", "press"),
+        ("press Ctrl + Foo", "press"),
+    ]:
+        p = parse_line(line)
+        assert isinstance(p, Rejected) and lost_verb(p) == verb, line
+    for line in (
+        "Click the Save button to go on.",
+        "Double-check the total",
+        "double-check the total",
+        "Move the mouse to the button",
+        "Focus on the search field",
+        "Open the settings",
+        "Open-source software",
+        "Done.",
+    ):
+        assert parse_line(line) is None, line
+    # Rejected, but no line of the plan was lost with it.
+    assert lost_verb(parse_line("Press the Save button")) is None
+
+
 def test_rejections():
     assert isinstance(parse_line("click 10"), Rejected)
     assert isinstance(parse_line("press cmd+notakey"), Rejected)

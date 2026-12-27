@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::lines::{Button, Line};
+use crate::lines::{Button, Line, key_name};
 
 /// How the pixels of one frame map to global points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,22 +109,6 @@ pub struct Held {
     /// down (global points): a stop lets go there.
     pointer: Option<(f64, f64)>,
     pressed_at: Option<(f64, f64)>,
-}
-
-/// One name for a key that has several (`ctrl` is `control`, `esc` is
-/// `escape`), any case: what was held under one is let go of under another.
-pub fn key_name(key: &str) -> String {
-    let k = key.to_lowercase();
-    match k.as_str() {
-        "ctrl" => "control",
-        "alt" => "option",
-        "win" | "super" => "cmd",
-        "enter" => "return",
-        "esc" => "escape",
-        "backspace" => "delete",
-        _ => return k,
-    }
-    .into()
 }
 
 /// `hold mouse right` parses to the key `mouse_right`: that button.
@@ -462,7 +446,9 @@ mod tests {
             ("win", "cmd"),
             ("enter", "return"),
             ("esc", "escape"),
-            ("backspace", "delete"),
+            ("backspace", "bksp"),
+            ("delete", "forwarddelete"),
+            ("pgdn", "page_down"),
             ("A", "a"),
         ] {
             let mut h = Held::default();
@@ -478,7 +464,7 @@ mod tests {
         // Different keys stay apart.
         let mut h = Held::default();
         h.apply(&down("control"));
-        for other in ["rightcontrol", "shift", "forwarddelete"] {
+        for other in ["rightcontrol", "shift", "forwarddelete", "backspace"] {
             h.apply(&up(other));
         }
         assert_eq!(h.names(), ["control"]);

@@ -5,18 +5,16 @@
 //! in the keyboard map. The RemoteDesktop portal (Wayland drive mode) takes
 //! the keysym itself.
 
-use skynet_client_core::lines::Button;
+use skynet_client_core::lines::{Button, key_name};
 use skynet_client_core::plan::scroll_notches;
 
+/// The keys by their one name ([`key_name`]); F1 to F12 and characters are
+/// found in [`keysym`]. Tested against `protocol/key-names.v1.json`.
 const NAMED: &[(&str, u32)] = &[
-    // The brain names keys the macOS way: "delete" is backspace.
-    ("delete", 0xff08),
     ("backspace", 0xff08),
     ("tab", 0xff09),
     ("return", 0xff0d),
-    ("enter", 0xff0d),
     ("escape", 0xff1b),
-    ("esc", 0xff1b),
     ("forwarddelete", 0xffff),
     ("home", 0xff50),
     ("left", 0xff51),
@@ -26,23 +24,18 @@ const NAMED: &[(&str, u32)] = &[
     ("pageup", 0xff55),
     ("pagedown", 0xff56),
     ("end", 0xff57),
-    ("insert", 0xff63),
     ("help", 0xff6a),
     ("space", 0x0020),
     ("capslock", 0xffe5),
     ("shift", 0xffe1),
     ("rightshift", 0xffe2),
     ("control", 0xffe3),
-    ("ctrl", 0xffe3),
     ("rightcontrol", 0xffe4),
     ("option", 0xffe9),
-    ("alt", 0xffe9),
     ("rightoption", 0xffea),
     // cmd is the Super key, as on Windows. With `platform: "linux"` the brain
     // plans ctrl shortcuts instead.
     ("cmd", 0xffeb),
-    ("win", 0xffeb),
-    ("super", 0xffeb),
     ("rightcmd", 0xffec),
     ("mute", 0x1008ff12),
     ("volumedown", 0x1008ff11),
@@ -67,8 +60,12 @@ pub fn char_keysym(c: char) -> Option<u32> {
     }
 }
 
+/// A key name that is not a Linux key (no part of it echoed: the line may be
+/// one typed into a password field).
+pub const UNKNOWN_KEY: &str = "bad_command: that key name is not a Linux key";
+
 pub fn keysym(key: &str) -> Result<u32, String> {
-    let k = key.to_ascii_lowercase();
+    let k = key_name(key);
     if let Some((_, sym)) = NAMED.iter().find(|(n, _)| *n == k) {
         return Ok(*sym);
     }
@@ -79,8 +76,8 @@ pub fn keysym(key: &str) -> Result<u32, String> {
     }
     let mut chars = k.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) => char_keysym(c).ok_or(format!("unsupported Linux key: {key}")),
-        _ => Err(format!("unsupported Linux key: {key}")),
+        (Some(c), None) => char_keysym(c).ok_or(UNKNOWN_KEY.into()),
+        _ => Err(UNKNOWN_KEY.into()),
     }
 }
 
@@ -120,10 +117,30 @@ pub fn evdev_button(b: Button) -> i32 {
 mod tests {
     use super::*;
 
+    /// Every name the brain accepts presses the key of the shared list, or is
+    /// refused because Linux has no such key.
+    #[test]
+    fn every_key_name_of_the_shared_list_presses_its_key() {
+        let list: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol/key-names.v1.json")).unwrap();
+        let keys = list["keys"].as_object().unwrap();
+        for (key, entry) in keys {
+            let aliases = entry["aliases"].as_array().unwrap().iter().map(|a| a.as_str().unwrap());
+            for name in aliases.chain([key.as_str()]) {
+                let want = entry["linux"].as_u64().map(|s| s as u32).ok_or(UNKNOWN_KEY.to_string());
+                assert_eq!(keysym(name), want, "{name}");
+            }
+        }
+        for (name, _) in NAMED {
+            assert!(keys.contains_key(*name), "{name}: not in the shared list");
+        }
+    }
+
     #[test]
     fn names_chars_and_buttons() {
         assert_eq!(keysym("Return"), Ok(0xff0d));
-        assert_eq!(keysym("delete"), Ok(0xff08), "macOS delete is backspace");
+        assert_eq!(keysym("delete"), Ok(0xffff), "forward delete, as on every system");
+        assert_eq!(keysym("backspace"), Ok(0xff08));
         assert_eq!(keysym("forwarddelete"), Ok(0xffff));
         assert_eq!(keysym("cmd"), Ok(0xffeb));
         assert_eq!(keysym("f12"), Ok(0xffc9));

@@ -528,7 +528,7 @@ def _context(provider, i):
 def test_lines_after_a_rejected_line_do_not_run():
     # The click that was to focus the field never ran: the text and the Return
     # would go to whatever has the focus.
-    for bad in ("click 99999 1", "press #99", "press nosuchkey", "wait 99999"):
+    for bad in ("click 99999 1", "press #99", "press nosuchkey", "wait 99999", "click Save", "Open Safari"):
         brain, provider, backend, _ = make(
             [f'click 10 10\n{bad}\ntype "x"\npress return\ndone "saved"\n', 'done "ok"\n'],
             dry_run=False,

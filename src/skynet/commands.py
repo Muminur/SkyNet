@@ -28,8 +28,10 @@ Coordinates are screenshot pixels. Element lines are valid only when the
 parser has the element table the model was shown (`elements=`); the id must
 be in it. They carry no coordinates: the client acts on the element itself. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
-numbers, `click(10, 20)` and smart quotes are accepted. Prose lines that do
-not start with a verb are ignored (kept in `LineParser.prose`).
+numbers, `click(10, 20)` and smart quotes are accepted. A line that starts
+with a verb and does not parse is rejected. Prose is ignored (kept in
+`LineParser.prose`): a line that does not start with a verb, or a sentence
+that does ("Move the mouse to the button", see `_prose`).
 """
 
 from __future__ import annotations
@@ -297,6 +299,23 @@ def _label(tail: str) -> str | None:
     return text
 
 
+# "Double-check it", "click's": a longer word that only starts with the verb.
+_LONGER_WORD = re.compile(r"-[A-Za-z]|'s\b")
+
+
+def _prose(verb_word: str, after: str) -> bool:
+    """A line that does not parse is a sentence of the reply, not a command
+    line that was lost: "Move the mouse to the button". It starts with a
+    capital and goes on for more than one word, none of them a number or a
+    quoted text (the same rule as `lost_verb` in brain/loop.py). The planner
+    does not run the lines after a lost one: they were written for a screen
+    that it was to change."""
+    rest = after.strip()
+    if _LONGER_WORD.match(after):
+        return True
+    return verb_word[0].isupper() and len(rest.split()) > 1 and not re.match(r"[-#0-9\"']", rest)
+
+
 def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
     """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
@@ -305,7 +324,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
     m = _ELEMENT.match(rest)
     if not m:
-        return None if verb_word[0].isupper() else bad(f"{verb} needs #N (an element id from the table)")
+        return None if _prose(verb_word, rest) else bad(f"{verb} needs #N (an element id from the table)")
     n, tail = int(m.group(1)), m.group(2).strip()
     if not 1 <= n <= MAX_ELEMENT_ID:
         return bad(f"no element #{n} in the table")
@@ -375,9 +394,8 @@ def parse_line(
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:
         return None
-    # A capitalised prose sentence like "Move the mouse to..." has no numbers;
-    # treat verb lines that clearly aren't commands as prose, not errors.
     raw = s
+    after = m.group(2)
 
     def bad(reason: str) -> Rejected:
         return Rejected(raw=raw, reason=reason, index=index)
@@ -416,7 +434,10 @@ def parse_line(
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
-        if not quoted and m.group(1)[0].isupper():
+        if not quoted and verb_word[0].isupper():
+            if verb in {"type", "open"} and not _prose(verb_word, after):
+                # `Open Safari`: the lines after it were written for Safari.
+                return bad(f'{verb} needs quoted text: {verb} "text"')
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
@@ -441,7 +462,7 @@ def parse_line(
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return None if _prose(verb_word, after) else bad(f"{verb} needs X Y")
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
@@ -449,7 +470,7 @@ def parse_line(
     if verb == "click":
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return None if _prose(verb_word, after) else bad("click needs X Y")
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
@@ -505,6 +526,10 @@ def parse_line(
             return bad("press needs KEY[+KEY]")
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
+            if "+" in rest:
+                # `Press Ctrl + Foo` is a key line, whatever its capital says:
+                # written as one, so that the planner counts it as lost.
+                raw = verb_word.lower() + after
             return bad(f"unknown key in {rest!r}")
         return Command("press", {"keys": combo}, raw, index)
 

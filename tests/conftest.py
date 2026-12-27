@@ -32,7 +32,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 # Tests may not depend on the OS that runs them through the brain's key names.
 # A client only talks to a brain on its own machine, so a gate for a named
 # platform always runs in a brain that reads key names like that platform
-# ("delete" is forward delete on Windows). Every test that builds a SafetyGate
+# ("fn" is a key on a Mac only). Every test that builds a SafetyGate
 # (directly, as a WireGate, or through session.create) with a platform sets the
 # brain host to match first (brain_host.as_brain_host). Otherwise a macOS
 # shortcut test passes on a Mac and fails on Windows, or the other way round,

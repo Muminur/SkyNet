@@ -4,8 +4,8 @@ clients/brain/lines/tests/fixtures/lines_cases.json holds the Python
 parser's results for every line and streamed session of the test suite and
 more; the Rust parser (clients/brain/lines/tests/parity.rs) must give the
 same ones. This test runs each case through Python again, so a change to the
-grammar fails here until the fixture is regenerated (dev repo: `make
-parity-fixtures`) and the Rust parser follows. The code point sweeps depend
+grammar fails here until the fixture is regenerated
+(`scripts/replay_parity.py`) and the Rust parser follows. The code point sweeps depend
 on the Unicode tables, so each code point is checked when this Python gives
 it the category the fixture's Python (3.13, the brain the DMG ships) did.
 """

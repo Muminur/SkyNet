@@ -44,7 +44,7 @@ def run(lines, platform="macos", **kw):
         # A click between the pieces does not clear the terminal's line.
         (['type "su"', "click 10 10", 'type "do ls"', "press return"], "deny"),
         # Delete drops the last character typed.
-        (['type "su"', 'type "x"', "press delete", 'type "do ls"', "press return"], "deny"),
+        (['type "su"', 'type "x"', "press backspace", 'type "do ls"', "press return"], "deny"),
         # The Return typed at the end of the last piece.
         (['type "su"', 'type "do ls\\n"'], "deny"),
         (['type "skynet serve"', "hold return"], "confirm"),

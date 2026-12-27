@@ -676,7 +676,7 @@ impl<'a> Gate<'a> {
                 return;
             }
             next = format!("{}\n", line.text);
-        } else if cmd.verb == "press" && cmd.keys.as_deref() == Some(&["delete".to_string()][..]) {
+        } else if cmd.verb == "press" && cmd.keys.as_deref() == Some(&["backspace".to_string()][..]) {
             next = line.text.clone();
             next.pop();
         } else {
