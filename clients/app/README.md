@@ -67,7 +67,10 @@ setup and connects nothing.
 
 **When something goes wrong.** Esc twice and Stop also drop what was asked
 for just before and had not gone out yet, and Esc twice ends a push to talk
-that is open: neither runs in the session that follows. A push to talk of
+that is open: neither runs in the session that follows. Esc twice counts
+while the brain starts or a mode changes too: what was asked before it is
+dropped, what is asked after it runs (Live is turned off and has to be
+turned on again). A push to talk of
 which the brain did not get every piece (the connection was lost while you
 spoke) is not sent at all, and the popover says "Talking was cut off, try
 again.": half a sentence can mean the opposite. A typed request that could
@@ -202,7 +205,9 @@ text into a password field". A yes to "could not check" keeps the line
 masked, and once the client typed it, its text (three characters or more)
 is masked in this session's own records from then on and the running
 task's title is told again masked (`learn_unsure`), with no other record
-rewritten and nothing learned as a password. If the client then finds an
+rewritten and nothing learned as a password. A learned text is also masked
+as a command line spells it (with `\"`, `\\`, `\n`) and, in the confirm
+pill, in the text that would be typed. If the client then finds an
 ordinary field it refuses the confirmed line, the brain runs it through
 the gate again as an ordinary line (the whole typed line, with the held
 keys as they were before it first ran), nothing is learned, and it is

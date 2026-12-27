@@ -439,11 +439,12 @@ fn is_request(c: &Cmd) -> bool {
     }
 }
 
-/// What the UI asked for, in order. A Stop that has come is known before
-/// anything asked for earlier is begun.
+/// What the UI asked for, in order, each with the count of Esc twice at that
+/// time (`run_with`). A Stop that has come is known before anything asked for
+/// earlier is begun.
 struct Queue {
-    rx: Receiver<Cmd>,
-    waiting: VecDeque<Cmd>,
+    rx: Receiver<(u64, Cmd)>,
+    waiting: VecDeque<(u64, Cmd)>,
     /// The UI is gone: nothing more comes.
     ended: bool,
     /// A request that would have been sent was dropped, not told yet.
@@ -451,21 +452,21 @@ struct Queue {
 }
 
 impl Queue {
-    /// How long `stop` waits for what `pass_on` is just passing on.
+    /// How long `settle` waits for what `pass_on` is just passing on.
     const SETTLE: Duration = Duration::from_millis(50);
 
-    fn new(rx: Receiver<Cmd>) -> Queue {
+    fn new(rx: Receiver<(u64, Cmd)>) -> Queue {
         Queue { rx, waiting: VecDeque::new(), ended: false, dropped: false }
     }
 
-    fn next(&mut self, wait: Duration) -> Result<Cmd, RecvTimeoutError> {
+    fn next(&mut self, wait: Duration) -> Result<(u64, Cmd), RecvTimeoutError> {
         self.take(Duration::ZERO);
         if self.waiting.is_empty() && !wait.is_zero() {
             self.take(wait);
         }
-        if let Some(stop) = self.waiting.iter().rposition(|c| matches!(c, Cmd::Stop)) {
+        if let Some(stop) = self.waiting.iter().rposition(|(_, c)| matches!(c, Cmd::Stop)) {
             let after = self.waiting.split_off(stop);
-            self.drop_requests();
+            self.drop_requests(u64::MAX);
             self.waiting.extend(after);
         }
         self.waiting.pop_front().ok_or(if self.ended { RecvTimeoutError::Disconnected } else { RecvTimeoutError::Timeout })
@@ -483,14 +484,16 @@ impl Queue {
         }
     }
 
-    fn drop_requests(&mut self) {
-        self.dropped |= self.waiting.iter().any(|c| matches!(c, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd(_)));
-        self.waiting.retain(|c| !is_request(c));
+    /// The requests with a count under `before`.
+    fn drop_requests(&mut self, before: u64) {
+        let old = |(at, c): &(u64, Cmd)| *at < before && is_request(c);
+        self.dropped |=
+            self.waiting.iter().any(|w| old(w) && matches!(w.1, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd(_)));
+        self.waiting.retain(|w| !old(w));
     }
 
-    /// Everything is stopped (Esc twice, a panic): of what was asked for
-    /// before now only the settings, the memory and Quit stay.
-    fn stop(&mut self) {
+    /// What is just being passed on has come.
+    fn settle(&mut self) {
         let end = Instant::now() + Queue::SETTLE;
         while !self.ended {
             let left = end.saturating_duration_since(Instant::now());
@@ -499,8 +502,23 @@ impl Queue {
             }
             self.take(left);
         }
-        self.drop_requests();
-        self.waiting.retain(|c| matches!(c, Cmd::Prepare(_) | Cmd::Connect(_) | Cmd::Memory(_) | Cmd::Quit));
+    }
+
+    /// Everything is stopped (Esc twice, a panic): of what was asked for with
+    /// a count under `before` only the settings, the memory and Quit stay, and
+    /// of what came since all but Live.
+    fn stop(&mut self, before: u64) {
+        self.drop_requests(before);
+        self.waiting.retain(|(at, c)| {
+            let settings = matches!(c, Cmd::Prepare(_) | Cmd::Connect(_) | Cmd::Memory(_) | Cmd::Quit);
+            // (A stop turns Live off in the UI and closes its microphone.)
+            settings || *at >= before && !matches!(c, Cmd::Live { .. } | Cmd::Audio(_))
+        });
+    }
+
+    /// A push to talk waits that began after the stop.
+    fn talk_waits(&self) -> bool {
+        self.waiting.iter().any(|(_, c)| matches!(c, Cmd::Talk(_)))
     }
 
     /// Whether a request was dropped since this was asked last.
@@ -590,6 +608,8 @@ struct Standing {
     /// The count of Esc twice (`run_with`) up to which the session has
     /// stopped. A higher one was pressed since, whoever saw it.
     escapes: u64,
+    /// What the session learned of password entries (`Secrets`).
+    known: Known,
 }
 
 impl Default for Standing {
@@ -605,6 +625,7 @@ impl Default for Standing {
             silent: 0,
             silent_url: String::new(),
             escapes: 0,
+            known: Known::default(),
         }
     }
 }
@@ -616,7 +637,7 @@ pub fn run<T: Transport>(
     pill: Pill,
     connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
 ) {
-    run_with(cmds, notify, pill, || 0, connect);
+    run_with(cmds, notify, pill, |_| 0, connect);
 }
 
 /// Run until `Quit` (or the UI goes away). `connect` opens a connection for
@@ -630,23 +651,24 @@ pub fn run_with<T: Transport>(
     cmds: Receiver<Cmd>,
     notify: Notify,
     pill: Pill,
-    escapes: impl Fn() -> u64,
+    escapes: impl Fn(Duration) -> u64 + Clone + Send + 'static,
     mut connect: impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
 ) {
     // A request that comes while the session waits for the brain ends that wait.
     let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
-    let mut cmds = Queue::new(pass_on(cmds, waker.clone()));
+    let mut cmds = Queue::new(pass_on(cmds, waker.clone(), escapes.clone()));
     let mut connect = |t: &Target| {
         connect(t).inspect(|p| *waker.lock().unwrap_or_else(|e| e.into_inner()) = p.transport.waker())
     };
-    let mut st = Standing { escapes: escapes(), ..Standing::default() };
+    let mut st = Standing { escapes: escapes(Duration::ZERO), ..Standing::default() };
     let mut crashes = Watchdog::default();
     // (Dropping the client, as the panic unwinds, lets go of what it holds.)
     while catch_unwind(AssertUnwindSafe(|| session(&mut cmds, &notify, &pill, &escapes, &mut connect, &mut st))).is_err() {
         crate::applog::line("the session had a problem and starts again");
         pill.dismiss();
-        cmds.stop();
-        st.escapes = escapes();
+        cmds.settle();
+        cmds.stop(u64::MAX);
+        st.escapes = escapes(Duration::ZERO);
         cmds.told_dropped(); // `PROBLEM` says it
         pill.stop_flag().clear();
         if let Some(user) = st.restore.take() {
@@ -674,7 +696,7 @@ fn session<T: Transport>(
     cmds: &mut Queue,
     notify: &Notify,
     pill: &Pill,
-    escapes: &impl Fn() -> u64,
+    escapes: &impl Fn(Duration) -> u64,
     connect: &mut impl FnMut(&Target) -> Result<Parts<T>, ConnectError>,
     st: &mut Standing,
 ) {
@@ -693,7 +715,8 @@ fn session<T: Transport>(
     let mut lines: Lines = BTreeMap::new();
     let mut reported = 0usize;
     // The texts of this session's password entries (`Secrets`).
-    let mut secrets = Secrets::default();
+    let mut secrets = Secrets { known: st.known.clone(), ..Secrets::default() };
+    secrets.publish(); // none yet, also after a panic
     // During a History replay: when to go back to the user's own target.
     let mut restore_at: Option<Instant> = None;
     // Why the safety gate refused the last step (the brain stops the task
@@ -710,7 +733,7 @@ fn session<T: Transport>(
     // The session whose brain still holds the audio of a talk that was cut off.
     let mut unsaid: Option<String> = None;
     loop {
-        if std::mem::take(&mut late) || client.as_ref().is_some_and(Client::stopped) || escapes() != st.escapes {
+        if std::mem::take(&mut late) || client.as_ref().is_some_and(Client::stopped) || escapes(Duration::ZERO) != st.escapes {
             // Esc twice ends this session for good (and Live with it, at the
             // brain too): start a fresh one. With nothing asked of this one yet
             // (it was still opening, say) it can stay.
@@ -719,19 +742,28 @@ fn session<T: Transport>(
                 notify(Event::Live { on: false, error: None });
             }
             notify(Event::Stopped);
-            notify(Event::EndTalk);
             if client.is_some() {
                 notify(Event::Label("Stopped".into()));
             }
-            // What was asked for before the stop never runs after it. (A Stop
-            // pressed as well is done with this.)
-            cmds.stop();
-            st.escapes = escapes();
+            // What was asked for before the stop never runs after it, and what
+            // was asked for since does. (A Stop pressed as well is done with
+            // this.) Only the session saw it: all that waits came before it.
+            cmds.settle();
+            let count = escapes(Duration::ZERO);
+            cmds.stop(if count == st.escapes { u64::MAX } else { count });
+            st.escapes = count;
+            if !cmds.talk_waits() {
+                notify(Event::EndTalk);
+            }
             pill.stop_flag().clear();
             let held = talks.stop();
             looks.start(begun.elapsed());
-            if cmds.told_dropped() {
-                notify(Event::Note(DROPPED.into()));
+            // (Not when a newer request goes on: that is the last one then.)
+            let newer = cmds.waiting.iter().any(|(_, c)| is_request(c));
+            if cmds.told_dropped() && !newer {
+                // (A note stays until the next connection has been told.)
+                let connects = !stays && (st.target.is_some() || st.prepared.is_some());
+                notify(if connects { Event::Note(DROPPED.into()) } else { Event::Error(DROPPED.into()) });
             }
             (busy, unsaid) = (false, if stays { held.or(unsaid) } else { None });
             tasks.clear();
@@ -753,8 +785,12 @@ fn session<T: Transport>(
         }
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
+        let mut asked_at = 0;
         let cmd = match cmds.next(wait) {
-            Ok(c) => Some(c),
+            Ok((at, c)) => {
+                asked_at = at;
+                Some(c)
+            }
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
@@ -810,17 +846,21 @@ fn session<T: Transport>(
             || matches!(cmd, Some(Cmd::Said(id, _)) if talks.hears(id)))
             && let Some(user) = st.restore.take()
         {
+            st.target = Some(user.clone()); // first: opening it may panic
             late |= escaped(&mut client);
             reopen(&user, &mut client, st, notify, pill, connect, &mut live);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
-            st.target = Some(user);
         }
-        // Esc twice since this was asked for (that session took a while to open).
-        if (late || escapes() != st.escapes) && cmd.as_ref().is_some_and(is_request) {
-            cmds.dropped |= !matches!(cmd, Some(Cmd::Talk(_) | Cmd::Said(..) | Cmd::Unsaid(_) | Cmd::Audio(_)));
-            continue;
-        }
+        // Esc twice meanwhile (that session took a while to open): the stop
+        // first, which knows whether this was asked for before it.
+        let cmd = match cmd {
+            Some(c) if (late || escapes(Duration::ZERO) != st.escapes) && is_request(&c) => {
+                cmds.waiting.push_front((asked_at, c));
+                continue;
+            }
+            c => c,
+        };
         // A new request: what stopped the last one is not why this one stops.
         if matches!(cmd, Some(Cmd::Ask(_) | Cmd::AudioEnd(_) | Cmd::Live { on: true, .. })) {
             pill.take_refusal();
@@ -859,9 +899,9 @@ fn session<T: Transport>(
                         if let Some(user) = st.target.replace(dry).filter(|u| u.mode != Mode::DryRun) {
                             st.restore = Some(user);
                         }
-                        if late || escapes() != st.escapes {
-                            cmds.dropped = true;
-                            continue; // stopped while that session opened
+                        if late || escapes(Duration::ZERO) != st.escapes {
+                            cmds.waiting.push_front((asked_at, Cmd::Replay(text)));
+                            continue; // stopped while that session opened: as above
                         }
                     }
                     let sent = match client.as_mut() {
@@ -1078,11 +1118,11 @@ fn session<T: Transport>(
         if restore_at.is_some_and(|at| Instant::now() >= at)
             && let Some(user) = st.restore.take()
         {
+            st.target = Some(user.clone()); // first: opening it may panic
             late |= escaped(&mut client);
             reopen(&user, &mut client, st, notify, pill, connect, &mut live);
             (busy, lines, reported, restore_at) = (false, BTreeMap::new(), 0, None);
             tasks.clear();
-            st.target = Some(user);
         }
         // The connection was lost (or never made): try again, with a
         // growing wait, as long as there is a target, or one to resolve (the
@@ -1212,7 +1252,7 @@ fn session<T: Transport>(
                     let dry = st.target.as_ref().is_some_and(|t| t.mode == Mode::DryRun);
                     let shown = batch.cmds.iter().map(|w| {
                         let hide = masked(&w.line, w.secure_ok, result(&w.cmd_id), dry);
-                        if hide { shown_line(&w.line, true) } else { secrets.scrub(&w.line) }
+                        if hide { shown_line(&w.line, true) } else { secrets.scrub_line(&w.line) }
                     });
                     notify(Event::Planned(shown.collect()));
                     lines.extend(batch.cmds.into_iter().map(|w| (w.cmd_id, (w.line, w.secure_ok))));
@@ -1311,7 +1351,7 @@ fn session<T: Transport>(
         if c.results_mark() > ran {
             looks.command_ran(begun.elapsed()); // the brain waits to see what it did
         }
-        if c.stopped() || escapes() != st.escapes {
+        if c.stopped() || escapes(Duration::ZERO) != st.escapes {
             continue; // told above, before anything else is begun
         }
         let now = begun.elapsed();
@@ -1351,9 +1391,18 @@ fn unless_stopped(why: String) -> Option<String> {
     (why != STOPPED_BY_USER).then_some(why)
 }
 
+/// What `pass_on` gets this soon after Esc twice was sent before it: on a busy
+/// PC its turn comes late, and nobody asks for something that fast.
+const JUST_SENT: Duration = Duration::from_millis(100);
+
 /// The requests from `from`, in order, on a channel of the session's own; after
 /// each one (and after the last, when the UI goes away) the session is woken.
-fn pass_on(from: Receiver<Cmd>, waker: Arc<Mutex<Option<Waker>>>) -> Receiver<Cmd> {
+/// With each goes the count of Esc twice when it was asked (`Queue`).
+fn pass_on(
+    from: Receiver<Cmd>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    escapes: impl Fn(Duration) -> u64 + Send + 'static,
+) -> Receiver<(u64, Cmd)> {
     let (tx, rx) = channel();
     let wake = move || {
         if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1363,7 +1412,7 @@ fn pass_on(from: Receiver<Cmd>, waker: Arc<Mutex<Option<Waker>>>) -> Receiver<Cm
     std::thread::spawn(move || {
         for cmd in from {
             let quit = matches!(cmd, Cmd::Quit);
-            if tx.send(cmd).is_err() {
+            if tx.send((escapes(JUST_SENT), cmd)).is_err() {
                 return; // the session ended
             }
             wake();
@@ -1490,7 +1539,13 @@ struct Secrets {
     texts: Vec<String>,
     unsure: Vec<String>,
     held: Vec<String>,
+    /// What was learned, for the confirm pill (`Known`).
+    known: Known,
 }
+
+/// The texts a session learned (`Secrets::learned`), as its confirm pill,
+/// which is asked from inside the client, sees them.
+type Known = Arc<Mutex<Vec<String>>>;
 
 impl Secrets {
     const KEEP: usize = 16;
@@ -1498,8 +1553,14 @@ impl Secrets {
     /// A new session starts with nothing learned.
     fn follow(&mut self, session: Option<&str>) {
         if self.session.as_deref() != session {
-            *self = Secrets { session: session.map(str::to_string), ..Secrets::default() };
+            let known = std::mem::take(&mut self.known);
+            *self = Secrets { session: session.map(str::to_string), known, ..Secrets::default() };
+            self.publish();
         }
+    }
+
+    fn publish(&self) {
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self.learned();
     }
 
     /// Learn the text `line` types, when it is known to be a password entry
@@ -1518,6 +1579,7 @@ impl Secrets {
         for t in &new {
             keep(&mut self.texts, t.clone());
         }
+        self.publish();
         new
     }
 
@@ -1532,6 +1594,7 @@ impl Secrets {
             return false;
         }
         keep(&mut self.unsure, t);
+        self.publish();
         true
     }
 
@@ -1555,6 +1618,14 @@ impl Secrets {
         scrubbed(text, &self.learned())
     }
 
+    /// A command line with what was learned masked, also when it spells it in
+    /// a way of its own: then all it types is masked.
+    fn scrub_line(&self, line: &str) -> String {
+        let out = self.scrub(line);
+        let left = typed_text(&out).is_some_and(|t| self.scrub(&t) != t);
+        if left { shown_line(&out, true) } else { out }
+    }
+
     /// `text` with only the texts known to be passwords masked.
     fn scrub_known(&self, text: &str) -> String {
         scrubbed(text, &self.texts)
@@ -1575,11 +1646,17 @@ impl Secrets {
     fn scrub_out(&self, text: &str, pending: &Lines) -> String {
         let waiting = pending.values().filter(|(l, _)| line_enters_keys(l)).filter_map(|(l, _)| typed_text(l));
         let maybe: Vec<String> = self.held.iter().cloned().chain(waiting).collect();
-        let (short, long): (Vec<String>, Vec<String>) = maybe.into_iter().partition(|t| t.chars().count() < SHORT_HELD);
+        // (Without the Enter after it, which `spellings` leaves out too.)
+        let (short, long): (Vec<String>, Vec<String>) =
+            maybe.into_iter().partition(|t| t.trim_end_matches(TYPED_AFTER).chars().count() < SHORT_HELD);
         let all: Vec<String> = self.learned().into_iter().chain(long).collect();
         let mut out = scrubbed(text, &all);
         for t in short.iter().filter(|t| t.chars().count() >= MIN_SECRET_CHARS) {
-            out = replace_token(&out, t, PASSWORD_MASK);
+            let mut all = spellings(t);
+            all.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
+            for spelled in all {
+                out = replace_token(&out, &spelled, PASSWORD_MASK);
+            }
         }
         out
     }
@@ -1662,7 +1739,7 @@ fn report_steps<T: Transport>(
             if SAFE_BAD_COMMANDS.contains(&e.as_str()) { e } else { secrets.scrub_out(&e, lines) }
         });
         *failed = error.clone().filter(|_| !r.ok).map(|e| (session.clone(), e));
-        let line = if hide { shown_line(&raw, true) } else { secrets.scrub(&raw) };
+        let line = if hide { shown_line(&raw, true) } else { secrets.scrub_line(&raw) };
         let step = Step { cmd_id: r.cmd_id.clone(), line, ok: r.ok, error, ms: None };
         notify(Event::Step { session: session.clone(), step });
     }
@@ -1758,13 +1835,38 @@ fn secure_entry(secure_ok: Option<bool>, result: Option<&CommandResult>, reason:
     error.is_some_and(password_refusal) || (secure_ok == Some(true) && reason.is_some_and(|r| r.starts_with(CONFIRM_SECURE_ENTRY)))
 }
 
+/// Enter and Tab, as a text to type ends with them.
+const TYPED_AFTER: [char; 3] = ['\r', '\n', '\t'];
+
+/// How `secret` may be written: as it is, and in a command line, which escapes
+/// quotes and backslashes (`userfile::in_line`: `type "hun\"ter"`), line
+/// breaks and tabs, and perhaps the other quote. Also without the Enter or Tab
+/// typed after it. None under `MIN_SECRET_CHARS`.
+fn spellings(secret: &str) -> Vec<String> {
+    let mut out = vec![];
+    for s in [secret, secret.trim_end_matches(TYPED_AFTER)] {
+        if s.chars().count() < MIN_SECRET_CHARS {
+            continue;
+        }
+        let double = crate::userfile::in_line(s);
+        let single = s.replace('\\', "\\\\").replace('\'', "\\'");
+        let both = double.replace('\'', "\\'");
+        out.extend([double.clone(), s.to_string()]);
+        out.extend([double, single, both].map(|t| t.replace('\n', "\\n").replace('\t', "\\t")));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// `text` as this app may show and keep it: each of `secrets` (a password
 /// entry's text, at least `MIN_SECRET_CHARS` long) replaced by the mask,
-/// the longest first, so one inside another never leaves part of it.
+/// the longest first, so one inside another never leaves part of it. Also as
+/// a command line spells it (`spellings`).
 pub fn scrubbed(text: &str, secrets: &[String]) -> String {
-    let mut all: Vec<&String> = secrets.iter().filter(|s| s.chars().count() >= MIN_SECRET_CHARS).collect();
+    let mut all: Vec<String> = secrets.iter().flat_map(|s| spellings(s)).collect();
     all.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
-    all.into_iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), PASSWORD_MASK))
+    all.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), PASSWORD_MASK))
 }
 
 /// A command line as this app may show or keep it: masked (`masked`) the
@@ -1873,10 +1975,11 @@ fn open<T: Transport>(
         c.set_clipboard(cb);
     }
     c.set_stop_flag(pill.stop_flag().clone());
-    let (p, n, limit, app) = (pill.clone(), notify.clone(), t.countdown_s, t.app.clone());
+    let (p, n, limit, app, known) = (pill.clone(), notify.clone(), t.countdown_s, t.app.clone(), st.known.clone());
     c.set_confirmer(Box::new(move |r, stopped| {
         // Plain words for what, where and why; the line only when nothing better exists.
-        let said = crate::confirm_text::describe(&r.summary, r.reason.as_deref(), app.as_deref());
+        let secrets = known.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let said = crate::confirm_text::describe_without(&r.summary, r.reason.as_deref(), app.as_deref(), &secrets);
         p.ask_unless(&said, wait_s(r.countdown_s, limit), || n(Event::Confirm), stopped)
     }));
     match c.start(Duration::from_secs(5)) {
@@ -2989,6 +3092,9 @@ mod tests {
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
     }
+
+    /// By then `pass_on` has taken what was sent, on a slow PC too.
+    const PASSED_ON: Duration = Duration::from_millis(400);
 
     fn until(done: impl Fn() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(5);
@@ -4996,7 +5102,7 @@ mod tests {
     fn a_stop_drops_what_was_asked_before_it_and_keeps_the_settings() {
         let names = |q: &mut Queue| {
             let mut out = vec![];
-            while let Ok(c) = q.next(Duration::ZERO) {
+            while let Ok((_, c)) = q.next(Duration::ZERO) {
                 out.push(match c {
                     Cmd::Ask(t) => format!("ask {t}"),
                     Cmd::Memory(t) => format!("memory {t}"),
@@ -5026,26 +5132,38 @@ mod tests {
         let (tx, rx) = channel();
         let mut q = Queue::new(rx);
         for c in asked().into_iter().chain([Cmd::Stop, Cmd::Ask("three".into())]) {
-            tx.send(c).unwrap();
+            tx.send((0, c)).unwrap();
         }
         assert_eq!(names(&mut q), ["prepare", "memory m", "stop", "ask three"]);
         assert!(q.told_dropped() && !q.told_dropped(), "told once");
         // Esc twice: also what is just being passed on.
         for c in asked() {
-            tx.send(c).unwrap();
+            tx.send((0, c)).unwrap();
         }
         let late = tx.clone();
         let passing_on = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
-            late.send(Cmd::Ask("late".into())).unwrap();
-            late.send(Cmd::Connect(target())).unwrap();
-            late.send(Cmd::Stop).unwrap();
-            late.send(Cmd::Quit).unwrap();
+            late.send((0, Cmd::Ask("late".into()))).unwrap();
+            late.send((0, Cmd::Connect(target()))).unwrap();
+            late.send((0, Cmd::Stop)).unwrap();
+            late.send((0, Cmd::Quit)).unwrap();
         });
+        q.settle();
         passing_on.join().unwrap();
-        q.stop();
+        q.stop(u64::MAX);
         assert_eq!(names(&mut q), ["prepare", "memory m", "connect", "quit"]);
-        tx.send(Cmd::Ask("four".into())).unwrap();
+        // Asked for after Esc twice (counted 1): it runs.
+        tx.send((0, Cmd::Ask("old".into()))).unwrap();
+        tx.send((1, Cmd::Ask("four".into()))).unwrap();
+        tx.send((1, Cmd::Talk(1))).unwrap();
+        q.settle();
+        q.stop(1);
+        assert!(q.talk_waits() && q.waiting.pop_back().is_some());
+        // Live asked for since is off again in the UI: it does not start.
+        tx.send((1, Cmd::Live { on: true, speak: false })).unwrap();
+        q.settle();
+        q.stop(1);
+        assert!(!q.waiting.iter().any(|(_, c)| matches!(c, Cmd::Live { .. })));
         assert_eq!(names(&mut q), ["ask four"], "a new request is one");
         drop(tx);
         assert!(matches!(q.next(Duration::ZERO), Err(RecvTimeoutError::Disconnected)));
@@ -5330,16 +5448,24 @@ mod tests {
         let (seen, notify) = seeing();
         let (tx, rx) = channel();
         let (escapes, press) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
-        let (count, by_hook, by_client) = (escapes.clone(), press.clone(), press.clone());
+        let (count, by_hook) = (escapes.clone(), press.clone());
+        // Without the hook the session that goes is held in one look at the
+        // person's input until the switch is queued; the keys come at the next.
+        let (held, queued) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let by_client = (press.clone(), held.clone(), queued.clone());
         let session = std::thread::spawn(move || {
-            run_with(rx, notify, Pill::default(), move || count.load(Ordering::SeqCst), move |_t| {
+            run_with(rx, notify, Pill::default(), move |_| count.load(Ordering::SeqCst), move |_t| {
                 if hook && by_hook.swap(false, Ordering::SeqCst) {
                     escapes.fetch_add(1, Ordering::SeqCst); // while this one opens
                 }
                 let transport = transports.pop().ok_or("no more connections in this test")?;
-                let press = by_client.clone();
+                let (press, held, queued) = by_client.clone();
                 let monitor: UserMonitor = Box::new(move || {
                     if hook || !press.load(Ordering::SeqCst) {
+                        return vec![];
+                    }
+                    if !held.swap(true, Ordering::SeqCst) {
+                        assert!(until(|| queued.load(Ordering::SeqCst)));
                         return vec![];
                     }
                     press.store(false, Ordering::SeqCst);
@@ -5359,12 +5485,15 @@ mod tests {
             assert!(asked(&mut brains[1]).iter().any(|a| a.contains("open the notes")));
         }
         press.store(true, Ordering::SeqCst);
+        assert!(hook || until(|| held.load(Ordering::SeqCst)));
         match switch {
             Switch::Prepare => tx.send(Cmd::Prepare(Box::new(move || Ok(Some(guide()))))).unwrap(),
             Switch::Connect => tx.send(Cmd::Connect(guide())).unwrap(),
             Switch::Replay => {}
         }
         tx.send(Cmd::Ask("delete it".into())).unwrap();
+        std::thread::sleep(PASSED_ON);
+        queued.store(true, Ordering::SeqCst);
         recv(&mut brains[last], "session.create");
         assert!(told(&seen, &Event::EndTalk), "{switch:?}, hook {hook}");
         let sent = asked(&mut brains[last]);
@@ -5405,11 +5534,12 @@ mod tests {
         let (escapes, count, queue) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)), tx.clone());
         let e2 = escapes.clone();
         let session = std::thread::spawn(move || {
-            run_with(rx, notify, Pill::default(), move || e2.load(Ordering::SeqCst), move |_t| {
+            run_with(rx, notify, Pill::default(), move |_| e2.load(Ordering::SeqCst), move |_t| {
                 if count.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err("no brain".into());
                 }
                 queue.send(Cmd::Ask("delete it".into())).unwrap();
+                std::thread::sleep(PASSED_ON);
                 escapes.fetch_add(1, Ordering::SeqCst);
                 let transport = transports.pop().ok_or("one connection in this test")?;
                 Ok(Parts { transport, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
@@ -5417,7 +5547,7 @@ mod tests {
         });
         tx.send(Cmd::Connect(target())).unwrap();
         recv(&mut brains[0], "session.create");
-        assert!(told(&seen, &Event::Note(DROPPED.into())));
+        assert!(told(&seen, &Event::Error(DROPPED.into())), "no connection follows that a note would wait for");
         assert!(asked(&mut brains[0]).is_empty());
         tx.send(Cmd::Quit).unwrap();
         session.join().unwrap();
@@ -5493,5 +5623,177 @@ mod tests {
         assert_eq!(Event::NotSent("save it".into()).gives_back(), Some("save it"));
         assert_eq!(Event::NotSent(crate::onboarding::TRY_TEXT.into()).gives_back(), None, "setup's own request");
         assert_eq!(Event::Error("no brain".into()).gives_back(), None);
+    }
+
+    /// A password with a quote, a backslash or both, learned and then typed
+    /// into an ordinary field: a command line spells it with escapes, and the
+    /// dots stand for it there as well.
+    #[test]
+    fn a_learned_password_is_masked_as_a_line_spells_it() {
+        for password in ["hun\"ter", "hun\\ter", "h\\\"unter", "hunter2"] {
+            let line = format!("type \"{}\"", crate::userfile::in_line(password));
+            assert_eq!(typed_text(&line).as_deref(), Some(password));
+            let refused = result("c1", Some(skynet_client_core::protocol::SECURE_FIELD_KEYS));
+            let mut s = Secrets::default();
+            assert_eq!(s.learn(&line, None, Some(&refused), None), [password]);
+            let shown = format!("type \"{PASSWORD_MASK}\"");
+            assert_eq!(s.scrub_line(&line), shown, "the step line");
+            assert_eq!(s.scrub(&format!("log in with {password} now")), format!("log in with {PASSWORD_MASK} now"));
+            // (`brain error` in app.log.)
+            assert_eq!(s.scrub_out(&format!("denied: {line}"), &Lines::new()), format!("denied: {shown}"));
+            assert_eq!(*s.known.lock().unwrap(), [password], "and the pill knows it");
+            s.follow(Some("another"));
+            assert!(s.known.lock().unwrap().is_empty());
+        }
+        // Held with its Enter: not inside other words.
+        let mut s = Secrets::default();
+        s.hold("type \"files\\n\"");
+        let words = "could not open the profiles folder";
+        assert_eq!(s.scrub_out(words, &Lines::new()), words);
+        assert_eq!(s.scrub_out("denied: \"files\"", &Lines::new()), format!("denied: \"{PASSWORD_MASK}\""));
+        // Held only, and short: where the words name it.
+        let mut s = Secrets::default();
+        s.hold("type \"a\\\"b\"");
+        assert_eq!(s.scrub_out("denied: type \"a\\\"b\"", &Lines::new()), format!("denied: type \"{PASSWORD_MASK}\""));
+    }
+
+    /// The same in a session: the pill, the planned line and the step.
+    #[test]
+    fn the_pill_and_the_step_never_show_a_learned_password() {
+        let password = "a \\long\" password that the pill would shorten, at 60 characters or so";
+        let line = format!("type \"{}\"", crate::userfile::in_line(password));
+        let (mut transports, mut brains) = brains(1);
+        let (seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let pill = Pill::default();
+        let (p2, input) = (pill.clone(), SharedInput::default());
+        let session = std::thread::spawn(move || {
+            run(rx, notify, p2, move |_t| {
+                let transport = transports.pop().ok_or("one connection in this test")?;
+                let mut backends = fakes::backends(None).0;
+                backends.input = Box::new(input.clone());
+                Ok(Parts { transport, backends, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(drive_target(true))).unwrap();
+        recv(&mut brains[0], "session.create");
+        tx.send(Cmd::Ask("log in".into())).unwrap();
+        recv(&mut brains[0], "input.text.append");
+        let mut n = 1;
+        let mut say = |brain: &mut MemTransport, kind: &str, data: Value| {
+            n += 1;
+            brain.send_text(encode(kind, Some("s_1"), 1.0, n, &data)).unwrap();
+        };
+        let answered = std::thread::spawn({
+            let pill = pill.clone();
+            move || {
+                let mut shown = vec![];
+                let end = Instant::now() + Duration::from_secs(20);
+                while shown.len() < 2 && Instant::now() < end {
+                    if let Some(s) = pill.shown().filter(|s| shown.last().is_none_or(|(id, _)| *id != s.id)) {
+                        std::thread::sleep(Duration::from_millis(700)); // Allow counts from half a second on
+                        pill.answer(s.id, true);
+                        shown.push((s.id, s.summary.clone()));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                shown.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+            }
+        });
+        let brain = &mut brains[0];
+        for (i, reason) in [skynet_client_core::protocol::CONFIRM_SECURE_ENTRY, "this sends a message"].into_iter().enumerate() {
+            let id = format!("c_{i}");
+            say(brain, ev::SAFETY_FINISHED, json!({"cmd_id": id, "outcome": "confirm", "reason": reason}));
+            say(brain, "confirm.request", json!({"confirm_id": format!("k_{i}"), "cmd_id": id, "summary": line, "countdown_s": 60}));
+            assert_eq!(recv(brain, "confirm.reply")["data"]["approved"], true);
+            say(brain, ev::COMMANDS, json!({"cmds": [{"cmd_id": id, "line": line, "frame_seq": 1, "secure_ok": i == 0}]}));
+            assert_eq!(recv(brain, ev::COMMAND_RESULTS)["data"]["results"][0]["ok"], true);
+        }
+        let shown = answered.join().unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(shown[1].contains(PASSWORD_MASK), "{shown:?}");
+        let ran = |s: &Event| matches!(s, Event::Step { .. });
+        assert!(until(|| seen.lock().unwrap().iter().filter(|e| ran(e)).count() == 2));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+        let told = format!("{shown:?} {:?}", seen.lock().unwrap());
+        assert!(!told.contains("long") && !told.contains("shorten"), "{told}");
+    }
+
+    /// The Enter typed with it, and the other quote.
+    #[test]
+    fn a_learned_password_is_masked_however_a_line_spells_it() {
+        let refused = result("c1", Some(skynet_client_core::protocol::SECURE_FIELD_KEYS));
+        let shown = format!("type \"{PASSWORD_MASK}\"");
+        let mut s = Secrets::default();
+        assert_eq!(s.learn("type \"hunter2\\n\"", None, Some(&refused), None), ["hunter2\n"]);
+        assert_eq!(s.scrub_line("type \"hunter2\\n\""), shown);
+        assert_eq!(s.scrub_line("type \"hunter2\""), shown, "without the Enter");
+        assert_eq!(s.scrub("log in with hunter2"), format!("log in with {PASSWORD_MASK}"));
+        let mut s = Secrets::default();
+        assert_eq!(s.learn("type \"it's\\\"me\"", None, Some(&refused), None), ["it's\"me"]);
+        for line in ["type 'it\\'s\"me'", "type \"it\\'s\\\"me\"", "type 'it\\'s\\\"me'", "type \"it's\\\"me\""] {
+            let out = s.scrub_line(line);
+            assert!(out.contains(PASSWORD_MASK) && !out.contains("it"), "{line}: {out}");
+        }
+        assert_eq!(s.scrub_line("type \"it is me\""), "type \"it is me\"");
+    }
+
+    /// Esc twice while the mode changes, and then a new request, all before the
+    /// session is open: the one from before is dropped, the new one runs.
+    #[test]
+    fn a_request_made_after_esc_twice_runs_though_the_session_is_still_opening() {
+        let (mut transports, mut brains) = brains(1);
+        let (seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let (escapes, queue) = (Arc::new(AtomicU64::new(0)), tx.clone());
+        let count = escapes.clone();
+        let session = std::thread::spawn(move || {
+            run_with(rx, notify, Pill::default(), move |_| count.load(Ordering::SeqCst), move |_t| {
+                queue.send(Cmd::Ask("delete it".into())).unwrap();
+                std::thread::sleep(PASSED_ON);
+                escapes.fetch_add(1, Ordering::SeqCst);
+                queue.send(Cmd::Ask("open the calendar".into())).unwrap();
+                queue.send(Cmd::Talk(1)).unwrap();
+                std::thread::sleep(PASSED_ON);
+                let transport = transports.pop().ok_or("one connection in this test")?;
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(target())).unwrap();
+        recv(&mut brains[0], "session.create");
+        assert_eq!(asked(&mut brains[0]), ["input.text.append: open the calendar"]);
+        assert_eq!(seen_times(&seen, &Event::Error(DROPPED.into())), 0, "the last request does run");
+        assert_eq!(seen_times(&seen, &Event::EndTalk), 0, "the talk that began since goes on");
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
+    }
+
+    /// The user's own session panics as it comes back after a replay: the
+    /// one that follows is still theirs, not the replay's dry run.
+    #[test]
+    fn a_panic_after_a_replay_keeps_the_users_mode() {
+        let (mut transports, mut brains) = brains(3);
+        let (_seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let tries = AtomicUsize::new(0);
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                if tries.fetch_add(1, Ordering::SeqCst) == 2 {
+                    panic!("a panic this test asked for");
+                }
+                let transport = transports.pop().ok_or("three connections in this test")?;
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        tx.send(Cmd::Connect(Target { mode: Mode::Guide, ..target() })).unwrap();
+        assert_eq!(recv(&mut brains[0], "session.create")["data"]["mode"], "guide");
+        tx.send(Cmd::Replay("open the notes".into())).unwrap();
+        assert_eq!(recv(&mut brains[1], "session.create")["data"]["mode"], "dry-run");
+        tx.send(Cmd::Ask("save it".into())).unwrap();
+        assert_eq!(recv(&mut brains[2], "session.create")["data"]["mode"], "guide");
+        assert!(asked(&mut brains[2]).is_empty());
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 }

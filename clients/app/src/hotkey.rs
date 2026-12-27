@@ -6,8 +6,9 @@
 //! recording is dropped instead ([`Hold`]): what was heard after it was not
 //! meant for SkyNet.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use skynet_client_core::safety::{EscHold, KillSwitch, UserEvent, UserEventKind};
 
@@ -93,12 +94,31 @@ impl Hold {
 
 /// How often the person pressed Esc twice since the app started. This hook is
 /// there all the time; a session's own (`win::monitor`) goes with it, so this
-/// one also sees a stop while a session opens or the brain starts.
-pub fn escapes() -> u64 {
-    ESCAPES.load(Ordering::SeqCst)
+/// one also sees a stop while a session opens or the brain starts. The count
+/// as it was `ago`.
+pub fn escapes(ago: Duration) -> u64 {
+    ESCAPES.lock().unwrap_or_else(|e| e.into_inner()).count(Instant::now(), ago)
 }
 
-static ESCAPES: AtomicU64 = AtomicU64::new(0);
+static ESCAPES: Mutex<Escapes> = Mutex::new(Escapes { count: 0, last: None });
+
+/// How often, and when last.
+pub struct Escapes {
+    count: u64,
+    last: Option<Instant>,
+}
+
+impl Escapes {
+    pub fn add(&mut self, now: Instant) {
+        (self.count, self.last) = (self.count + 1, Some(now));
+    }
+
+    /// (Two of them are never as close as the times asked for.)
+    pub fn count(&self, now: Instant, ago: Duration) -> u64 {
+        let since = self.last.is_some_and(|t| now.saturating_duration_since(t) < ago);
+        self.count - u64::from(since)
+    }
+}
 
 /// The Esc key over time, as a session tells Esc twice.
 #[derive(Default)]
@@ -174,7 +194,7 @@ mod win {
 
     use skynet_client_core::safety::EVENT_TAG;
 
-    use super::{ESCAPES, Esc, Hold, Ordering, Reports, Talk};
+    use super::{ESCAPES, Esc, Hold, Reports, Talk};
 
     static OUT: Mutex<Option<Reports>> = Mutex::new(None);
     /// The keys, and the timer that watches them while recording (0: none).
@@ -252,7 +272,7 @@ mod win {
                 let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
                 let own = k.dwExtraInfo as i64 == EVENT_TAG;
                 if k.vkCode == VK_ESCAPE.0 as u32 && ESC.lock().unwrap_or_else(|e| e.into_inner()).key(own, down, now()) {
-                    ESCAPES.fetch_add(1, Ordering::SeqCst);
+                    ESCAPES.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now());
                 }
                 if on_key(own, ctrl, k.vkCode == VK_SPACE.0 as u32, down) {
                     return LRESULT(1);
@@ -415,5 +435,15 @@ mod tests {
         assert_eq!(decide(false, true, false, true), (Some(Talk::Up), true), "release ends it, Ctrl or not");
         assert_eq!(decide(false, true, true, false), (None, false), "a plain space types");
         assert_eq!(decide(true, false, true, false), (None, false), "other keys pass");
+    }
+
+    #[test]
+    fn the_count_of_esc_twice_a_moment_ago_leaves_out_the_newest() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut e = Escapes { count: 0, last: None };
+        assert_eq!(e.count(t, ms(100)), 0);
+        e.add(t);
+        assert_eq!((e.count(t, ms(0)), e.count(t, ms(100)), e.count(t + ms(99), ms(100))), (1, 0, 0));
+        assert_eq!(e.count(t + ms(100), ms(100)), 1);
     }
 }
