@@ -115,6 +115,11 @@ impl ActionTiming {
         })
     }
 
+    /// Milliseconds from the frame to `t`.
+    pub fn since_frame(&self, t: Option<f64>) -> Value {
+        ms(self.frame_t, t)
+    }
+
     /// `to_dict()`: the fields as the `timing` record holds them.
     pub fn to_json(&self) -> Value {
         let f = |v: Option<f64>| v.and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number);

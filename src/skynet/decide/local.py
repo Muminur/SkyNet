@@ -226,6 +226,9 @@ def risk_level(text: str, levels: int = 5) -> float:
 
 class LocalDecider:
     name = "local"
+    # It never sees the screen, so it has no say in whether a task is done
+    # (Brain._run asks the model to look once more instead).
+    judges_done = False
 
     async def decide(
         self, questions: list[Question], *, text: str = "", images: Sequence[Frame] = (), state: dict | None = None
@@ -239,6 +242,8 @@ class LocalDecider:
                     a.probability = 0.85 if imperative(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name == "step_done":
+                    a.probability = None  # no verdict: a guess would pass for one
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

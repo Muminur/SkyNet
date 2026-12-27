@@ -137,6 +137,7 @@ class CountingDecider:
     def __init__(self, inner, counter: dict):
         self.inner = inner
         self.name = getattr(inner, "name", "decider")
+        self.judges_done = getattr(inner, "judges_done", True)
         self.counter = counter
 
     async def decide(self, questions, **kw):
@@ -179,7 +180,7 @@ class Bench:
 
     async def calibrate(self) -> list[str]:
         """Scripts for the offline planner (`fake:fixture`): the fake model
-        cannot see, so its two turns use FixtureApp's real AX positions,
+        cannot see, so its turns use FixtureApp's real AX positions,
         measured once by searching locally (skynet act, background mode)."""
 
         async def locate(ident: str, *, in_app_frame: bool = False) -> str:
@@ -221,7 +222,8 @@ class Bench:
             raise RuntimeError("calibration failed: FixtureApp did not show the expected search result")
         field = await locate("search-field", in_app_frame=True)
         second = await locate("result-2", in_app_frame=True)
-        return [f'click {field}\ntype "Jev"\npress enter\n', f'click {second}\ndone "opened the second result"\n']
+        done = 'done "opened the second result"\n'
+        return [f'click {field}\ntype "Jev"\npress enter\n', f"click {second}\n{done}", done]
 
     async def start_brain(self) -> None:
         from websockets.asyncio.server import serve

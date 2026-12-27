@@ -122,7 +122,7 @@ fn without_the_setting_or_usage_nothing_is_added() {
     assert_eq!(
         keys,
         [
-            "commands", "input_tokens", "output_tokens", "prose", "reordered_chunks", "repeated_chunks", "restarts", "t",
+            "commands", "input_tokens", "model_ms", "output_tokens", "prose", "reordered_chunks", "repeated_chunks", "restarts", "t",
             "text", "ttft_ms", "turn", "type"
         ],
         "the record is what it was"

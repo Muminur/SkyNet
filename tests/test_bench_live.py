@@ -71,7 +71,19 @@ def test_calibration_uses_target_crop_only_for_scripts(monkeypatch, tmp_path):
     assert all(call[1:3] == ("--app", "FixtureApp") for call in calls if call[0] == "locate")
     commands = [parse_all(script, width=436, height=356) for script in scripts]
     assert all(isinstance(command, Command) for turn in commands for command in turn)
-    assert [turn[0].raw for turn in commands] == ["click 42 54", "click 28 151"]
+    # `done` written with the click is asked about once more (Brain._run): the last reply is it alone.
+    done = 'done "opened the second result"'
+    assert [turn[0].raw for turn in commands] == ["click 42 54", "click 28 151", done]
+    assert [turn[-1].raw for turn in commands[1:]] == [done, done]
+
+
+def test_the_counted_decider_says_whether_it_judges_done():
+    from skynet.decide.fake import FakeDecider
+    from skynet.decide.local import LocalDecider
+
+    counter = {"calls": 0, "images": 0}
+    assert not bench_live.CountingDecider(LocalDecider(), counter).judges_done
+    assert bench_live.CountingDecider(FakeDecider({}), counter).judges_done
 
 
 @pytest.mark.parametrize(("output", "returncode"), [(b"", 1), (b"not coords", 0), (b"11 23", 1)])
