@@ -28,6 +28,8 @@ const APPLICATION: &str = "org.a11y.atspi.Application";
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The accessibility bus, or the session bus that knows it, hangs.
+const NO_BUS: &str = "at-spi: the accessibility bus did not answer in time";
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
@@ -38,6 +40,33 @@ fn failed(err: zbus::Error) -> String {
     match &err {
         zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => NO_ANSWER.into(),
         _ => e(err),
+    }
+}
+
+/// [`failed`] while connecting, when no app is asked yet.
+fn no_bus(err: zbus::Error) -> String {
+    let why = failed(err);
+    if why == NO_ANSWER { NO_BUS.into() } else { why }
+}
+
+/// Connect to the bus at `address` (None: the session bus). zbus limits the
+/// calls on a connection, not the making of one, so that runs on a helper
+/// thread: a bus that takes the connection and then says nothing times out.
+fn open(address: Option<String>) -> Result<Connection, String> {
+    let (done, opened) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("skynet-atspi-open".into())
+        .spawn(move || {
+            let bus = match &address {
+                Some(address) => zbus::connection::Builder::address(address.as_str()),
+                None => zbus::connection::Builder::session(),
+            };
+            let _ = done.send(block_on(bus.method_timeout(CALL_TIMEOUT).build()));
+        })
+        .map_err(|err| format!("at-spi thread: {err}"))?;
+    match opened.recv_timeout(CALL_TIMEOUT) {
+        Ok(conn) => conn.map_err(no_bus),
+        Err(_) => Err(NO_BUS.into()),
     }
 }
 
@@ -53,7 +82,7 @@ impl DbusSource {
     /// Called only for Private mode (an element table of the bound target);
     /// full-screen sessions never connect, so they never switch it on.
     pub fn connect() -> Result<DbusSource, String> {
-        let session = block_on(Connection::session()).map_err(e)?;
+        let session = open(None)?;
         // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
         // trees once an assistive technology is announced. Best effort.
         let _ = block_on(session.call_method(
@@ -70,16 +99,11 @@ impl DbusSource {
             "GetAddress",
             &(),
         ))
-        .map_err(e)?
+        .map_err(no_bus)?
         .body()
         .deserialize()
         .map_err(e)?;
-        let conn = block_on(
-            zbus::connection::Builder::address(address.as_str())
-                .method_timeout(CALL_TIMEOUT)
-                .build(),
-        )
-        .map_err(e)?;
+        let conn = open(Some(address))?;
         Ok(DbusSource { conn, until: None })
     }
 
