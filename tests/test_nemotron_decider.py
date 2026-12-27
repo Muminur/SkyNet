@@ -61,9 +61,8 @@ def server(reply, seen=None):
         return reply(request) if callable(reply) else reply
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    # Jev opens its own httpx.AsyncClient; Nemotron uses the pooled one.
     with (
-        patch("httpx.AsyncClient", return_value=client),
+        patch("skynet.decide.jev.client", return_value=client),
         patch("skynet.decide.nemotron.client", return_value=client),
     ):
         yield

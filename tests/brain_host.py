@@ -4,7 +4,7 @@ A client only talks to a brain on its own machine (loopback), so a macOS
 client's gate always reads key names like a Mac brain and a Windows client's
 like a Windows brain. Two things in the brain follow the machine it runs on:
 its own OS (platforms.local_platform, the default when a client names none)
-and key names (act/keys.py reads "delete" as forward delete on Windows). Gate
+and key names (act/keys.py refuses a key its system does not have). Gate
 and hold tests set both with `as_brain_host`, so a macOS shortcut test checks
 the same thing on a Mac, Linux and Windows runner (tests/conftest.py checks it).
 """

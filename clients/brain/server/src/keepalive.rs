@@ -1,18 +1,19 @@
-//! One HTTPS client for the whole process, so the next model call goes out on
+//! One HTTP client for the whole process, so the next model call goes out on
 //! the connection of the last one instead of opening a new one. It holds what
 //! is the same for every call and nothing of any one provider: keys and other
 //! headers, and the timeouts, are given with each request (`http.rs`). A
 //! connection is kept once its reply was read to the end.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use ureq::http::Uri;
-use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, ShutdownHandle, Transport};
 
 use crate::http::{CONNECT_TIMEOUT, USER_AGENT, WRITE_TIMEOUT};
 
@@ -65,8 +66,27 @@ pub fn agent() -> &'static ureq::Agent {
             .timeout_per_write(Some(WRITE_TIMEOUT))
             .max_idle_age(IDLE)
             .build();
-        ureq::Agent::with_parts(config, Watch(DefaultConnector::new()), DefaultResolver::default())
+        ureq::Agent::with_parts(config, Watch(DefaultConnector::new()), Lookup(DefaultResolver::default()))
     })
+}
+
+/// ureq's own resolver, but `localhost` is 127.0.0.1 before it is ::1: model
+/// servers on this computer listen there, few on both, and Windows takes two
+/// seconds to say that nobody listens at an address.
+#[derive(Debug)]
+struct Lookup(DefaultResolver);
+
+impl Resolver for Lookup {
+    fn resolve(&self, uri: &Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut found = self.0.resolve(uri, config, timeout).map_err(|e| match e {
+            ureq::Error::Io(_) => ureq::Error::HostNotFound,
+            other => other,
+        })?;
+        if found.iter().all(|a| a.ip().is_loopback()) {
+            found.sort_by_key(|a| a.is_ipv6());
+        }
+        Ok(found)
+    }
 }
 
 /// What happened to the request this thread sends now.
@@ -102,6 +122,79 @@ pub fn send<R>(url: &str, send: impl Fn(Duration) -> Result<R, ureq::Error>) -> 
     if lost && !sent.opened && !sent.answered && wanted { send(Duration::ZERO) } else { r }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One call, for the thread that waits for it: another thread (`during`)
+/// does the reading, in one long wait, and `give_up` ends that wait by
+/// shutting the socket down. (Not by reading in short steps: a socket is not
+/// to be used again once a receive on it timed out.)
+#[derive(Default)]
+pub struct Call {
+    pub gone: Arc<AtomicBool>,
+    wire: Mutex<Option<Arc<Wire>>>,
+}
+
+/// A connection, and the call it serves now.
+#[derive(Default)]
+struct Wire {
+    socket: Mutex<Option<Weak<dyn ShutdownHandle>>>,
+    call: Mutex<Weak<Call>>,
+}
+
+impl std::fmt::Debug for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wire")
+    }
+}
+
+thread_local! {
+    static CALL: RefCell<Option<Arc<Call>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, whose requests on this thread belong to `call`.
+pub fn during<T>(call: Arc<Call>, f: impl FnOnce() -> T) -> T {
+    CALL.set(Some(call));
+    let r = f();
+    CALL.set(None);
+    r
+}
+
+impl Call {
+    /// Nobody waits any more: hang up, now or as soon as there is a connection.
+    pub fn give_up(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        let Some(wire) = lock(&self.wire).take() else { return };
+        // Locked until it is shut down: no other call takes it over meanwhile.
+        let user = lock(&wire.call);
+        if std::ptr::eq(user.as_ptr(), self)
+            && let Some(socket) = lock(&wire.socket).as_ref().and_then(Weak::upgrade)
+        {
+            socket.shutdown();
+        }
+    }
+
+    /// The reply was read to its end: its connection may serve others now.
+    pub fn over(&self) {
+        lock(&self.wire).take();
+    }
+}
+
+impl Wire {
+    /// This thread's call, if any, uses the connection from now on.
+    fn used_here(self: &Arc<Wire>) {
+        let call = CALL.with_borrow(Clone::clone);
+        *lock(&self.call) = call.as_ref().map(Arc::downgrade).unwrap_or_default();
+        if let Some(call) = call {
+            *lock(&call.wire) = Some(self.clone());
+            if call.gone.load(Ordering::SeqCst) {
+                call.give_up();
+            }
+        }
+    }
+}
+
 /// ureq's own connector, noting for `send` what the connections do. ureq
 /// opens and uses them on the thread that calls it, or that reads the reply.
 #[derive(Debug)]
@@ -112,12 +205,32 @@ impl Connector for Watch {
 
     fn connect(&self, details: &ConnectionDetails, chained: Option<()>) -> Result<Option<Watched>, ureq::Error> {
         SENT.set(Sent { opened: true, ..SENT.get() });
-        Ok(self.0.connect(details, chained)?.map(|t| Watched(t, origin(details.uri))))
+        let wire = Arc::new(Wire::default());
+        let (mine, agents) = (wire.clone(), details.register_shutdown.clone());
+        // As soon as there is a socket: before the TLS handshake too.
+        let register = move |socket: Weak<dyn ShutdownHandle>| {
+            *lock(&mine.socket) = Some(socket.clone());
+            mine.used_here();
+            agents(socket)
+        };
+        let details = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: Arc::new(register),
+        };
+        Ok(self.0.connect(&details, chained)?.map(|t| Watched(t, origin(details.uri), wire)))
     }
 }
 
 #[derive(Debug)]
-struct Watched(Box<dyn Transport>, String);
+struct Watched(Box<dyn Transport>, String, Arc<Wire>);
 
 impl Watched {
     /// Passes `r` on, noting a service that did not take or send a byte in time.
@@ -135,6 +248,7 @@ impl Transport for Watched {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.2.used_here(); // a kept connection may serve another call now
         let sent = self.0.transmit_output(amount, timeout);
         self.noted(sent)
     }
@@ -165,6 +279,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use super::{DefaultResolver, Lookup, NextTimeout, Resolver, Uri, agent};
     use crate::http;
     use crate::provider::{Anthropic, ChatCompletions, Gemini, Message, OpenAIResponses, Provider, Request};
     use crate::stt::{GeminiTranscription, Stt};
@@ -180,8 +295,7 @@ mod tests {
     const HANG_UP: Act = Act(vec![], true);
     const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
-    /// A plain HTTP server on loopback that keeps connections open. `/ureq/`
-    /// in the path sends the call through the HTTPS client (`http.rs`).
+    /// A plain HTTP server on loopback that keeps connections open.
     struct Server {
         url: String,
         accepted: Arc<AtomicUsize>,
@@ -227,7 +341,7 @@ mod tests {
     /// one request, and stay open.
     fn serve_deaf(deaf: usize, act: impl Fn(usize, usize) -> Act + Send + Sync + 'static) -> Server {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/ureq", l.local_addr().unwrap().port());
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
         let (accepted, requests, act) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])), Arc::new(act));
         let server = Server { url, accepted: accepted.clone(), requests: requests.clone() };
         std::thread::spawn(move || {
@@ -285,6 +399,71 @@ mod tests {
         assert!(r[0].contains("first-key") && !r[0].contains("second-key"), "{}", r[0]);
         assert!(r[1].contains("second-key") && !r[1].contains("first-key"), "{}", r[1]);
         assert!(!r[2].contains("authorization") && !r[2].contains("-key"), "{}", r[2]);
+    }
+
+    /// A model server on this computer, by its name: every step used to open
+    /// a new connection, and to wait first for the IPv6 address, where most
+    /// of these servers do not listen (Windows takes two seconds to say so).
+    #[test]
+    fn a_server_on_this_computer_is_found_at_once_and_keeps_its_connection() {
+        let s = serve(|_| answer(OK));
+        let url = s.url.replace("127.0.0.1", "localhost");
+        let uri: Uri = url.parse().unwrap();
+        let found = Lookup(DefaultResolver::default()).resolve(&uri, agent().config(), NextTimeout::default()).unwrap();
+        assert!(found[0].is_ipv4(), "{found:?}");
+        for in_job in [false, true, true] {
+            let _scope = in_job.then(|| crate::cancel::scope(Arc::new(AtomicBool::new(false))));
+            assert_eq!(http::post_json(&url, &[], "{}", None).unwrap().bytes(9).unwrap(), b"ok");
+            gap();
+        }
+        assert_eq!((s.accepted(), s.requests().len()), (1, 3));
+    }
+
+    /// A model server that is still loading, or works on a request, sees that
+    /// nobody waits for it any more, and is free for the next one.
+    #[test]
+    fn a_request_nobody_waits_for_is_hung_up() {
+        for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok"] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", l.local_addr().unwrap());
+            let (tx, hung_up) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                s.write_all(reply.as_bytes()).unwrap();
+                while matches!(s.read(&mut [0; 4096]), Ok(n) if n > 0) {}
+                let _ = tx.send(());
+            });
+            let _time = crate::cancel::deadline(Duration::from_millis(700));
+            let r = http::post_json(&url, &[], "{}", None).and_then(|r| r.bytes(9));
+            assert_eq!(r, Err("timed out".into()), "{reply:?}");
+            assert!(hung_up.recv_timeout(Duration::from_secs(5)).is_ok(), "{reply:?}");
+        }
+    }
+
+    /// The long wait itself ends, not only the caller's; and what a call that
+    /// is over gives up is not the connection the next one uses.
+    #[test]
+    fn giving_up_ends_the_wait_and_only_its_own_connection() {
+        let s = serve(|n| if n == 0 { Act(vec![], false) } else { answer(OK) });
+        let call = Arc::new(super::Call::default());
+        let (theirs, url) = (call.clone(), s.url.clone());
+        let waits = std::thread::spawn(move || {
+            super::during(theirs, || agent().get(&url).config().proxy(None).build().call().map(|_| ()))
+        });
+        while s.requests().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        call.give_up();
+        assert!(crate::cancel::join_within(waits, Duration::from_secs(20)), "still reading");
+
+        let old = Arc::new(super::Call::default());
+        super::during(old.clone(), || post(&s, "k", Some(Duration::from_secs(20))).unwrap());
+        let next = Arc::new(super::Call::default());
+        super::during(next, || post(&s, "k", Some(Duration::from_secs(20))).unwrap());
+        old.give_up();
+        assert!(post(&s, "k", None).is_ok());
+        assert_eq!((s.accepted(), s.requests().len()), (2, 4), "one connection for the last three");
     }
 
     #[test]
@@ -350,7 +529,7 @@ mod tests {
                 answer(OK)
             });
             assert!(post(&s, "k", None).is_ok());
-            // Speech to text that needs no key, through the HTTPS client.
+            // Speech to text that needs no key.
             let mut cfg = crate::config::Config { stt: "whisper-local:x".into(), stt_early: early.into(), ..Default::default() };
             cfg.base_urls.insert("whisper-local".into(), s.url.clone());
             let (tx, _rx) = std::sync::mpsc::channel();
@@ -427,7 +606,7 @@ mod tests {
         assert!(post(&s, "k", None).is_ok());
         assert_eq!(s.accepted(), 1);
         // The same for the speech calls, and for the reply after an error.
-        let said = r#"{"candidates":[{"content":{"parts":[{"text":"hey"}]}}]}"#;
+        let said = r#"{"candidates":[{"content":{"parts":[{"text":"hey"}]},"finishReason":"STOP"}]}"#;
         let said: &str = Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len()).into_boxed_str());
         let s = serve(move |n| answer(if n == 0 { TOO_MANY } else { said }));
         let stt = GeminiTranscription::new("m", Some("k".into()), &s.url, "");

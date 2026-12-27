@@ -358,6 +358,9 @@ pub fn fast_field(el: &Map<String, Value>) -> bool {
 pub struct TypedLine {
     pub text: String,
     pub overflow: bool,
+    /// The text if `press delete` pressed Backspace, as a Mac or Linux client
+    /// from before the shared key names does. None: the same as `text`.
+    pub if_backspace: Option<String>,
 }
 
 /// The text after its last line break that ends a line, or None.
@@ -558,7 +561,11 @@ impl<'a> Gate<'a> {
 {context}").trim().to_string();
         let name = self.decider.name().to_string();
         let mut backend;
-        let answers = match self.decider.decide(std::slice::from_ref(&question), &text, images, Some(self.timeout)) {
+        // The time of the whole check, whatever the decider does with it.
+        let time = crate::cancel::deadline(self.timeout);
+        let decided = self.decider.decide(std::slice::from_ref(&question), &text, images, Some(self.timeout));
+        drop(time);
+        let answers = match decided {
             Ok(a) => {
                 backend = name;
                 Some(a)
@@ -641,12 +648,17 @@ impl<'a> Gate<'a> {
     /// On a Return: the deny and agent rules on the whole line typed since
     /// the last one.
     pub fn line_check(&self, cmd: &skynet_gate::Command, line: &TypedLine) -> Option<Verdict> {
-        if !self.enters_line(cmd) || (line.text.is_empty() && !line.overflow) {
+        if !self.enters_line(cmd) || (line.text.is_empty() && !line.overflow && line.if_backspace.is_none()) {
             return None;
         }
         let typed = TEXT_VERBS.contains(&cmd.verb.as_str()) && !self.chords();
-        let whole = format!("{}{}", line.text, if typed { cmd.text.as_deref().unwrap_or("") } else { "" });
-        if let Some(v) = self.text_rules(&whole) {
+        let typed = if typed { cmd.text.as_deref().unwrap_or("") } else { "" };
+        // Either reading of an earlier `press delete`: the stricter one counts.
+        let found: Vec<Verdict> = std::iter::once(&line.text)
+            .chain(&line.if_backspace)
+            .filter_map(|t| self.text_rules(&format!("{t}{typed}")))
+            .collect();
+        if let Some(v) = found.iter().find(|v| v.action == Action::Deny).or(found.first()) {
             return Some(Verdict::new(v.action, format!("{}{TYPED_LINE_NOTE}", v.reason)));
         }
         line.overflow.then(|| {
@@ -659,31 +671,39 @@ impl<'a> Gate<'a> {
 
     /// Update the typed line after a line that runs (command order).
     pub fn track_line(&self, cmd: &skynet_gate::Command, line: &mut TypedLine) {
-        let mut next: String;
+        let mut other = line.if_backspace.take();
+        if cmd.verb == "press" && cmd.keys.as_deref() == Some(&["forwarddelete".to_string()][..]) {
+            let t = other.get_or_insert_with(|| line.text.clone());
+            t.pop();
+        } else {
+            other = other.map(|t| self.line_with(cmd, &t, false).0);
+        }
+        (line.text, line.overflow) = self.line_with(cmd, &line.text, line.overflow);
+        line.if_backspace = other.filter(|t| *t != line.text);
+    }
+
+    /// The typed line after `cmd`, and whether its start was cut off.
+    fn line_with(&self, cmd: &skynet_gate::Command, text: &str, overflow: bool) -> (String, bool) {
+        let (mut next, mut overflow) = (text.to_string(), overflow);
         if TEXT_VERBS.contains(&cmd.verb.as_str()) && !self.chords() {
-            next = format!("{}{}", line.text, cmd.text.as_deref().unwrap_or(""));
+            next.push_str(cmd.text.as_deref().unwrap_or(""));
             if let Some(rest) = line_after(&next) {
-                next = rest;
-                line.overflow = false;
+                (next, overflow) = (rest, false);
             }
         } else if self.enters_line(cmd) {
-            if !line.text.ends_with('\\') {
-                *line = TypedLine::default();
-                return;
+            if !next.ends_with('\\') {
+                return (String::new(), false);
             }
-            next = format!("{}\n", line.text);
-        } else if cmd.verb == "press" && cmd.keys.as_deref() == Some(&["delete".to_string()][..]) {
-            next = line.text.clone();
+            next.push('\n');
+        } else if cmd.verb == "press" && cmd.keys.as_deref() == Some(&["backspace".to_string()][..]) {
             next.pop();
-        } else {
-            return;
         }
         let n = next.chars().count();
         if n > TYPED_LINE_CAP {
             next = next.chars().skip(n - TYPED_LINE_CAP).collect();
-            line.overflow = true;
+            overflow = true;
         }
-        line.text = next;
+        (next, overflow)
     }
 
     /// Checks that run in command order, just before a line would run: the
@@ -799,6 +819,21 @@ mod tests {
         assert!(v.reason.ends_with(TYPED_LINE_NOTE));
         g.note_ran(&enter, &mut line);
         assert_eq!(line, TypedLine::default());
+        // An older Mac or Linux client presses Backspace for `press delete`:
+        // both readings are checked, and the stricter verdict counts.
+        for lines in [
+            &["type \"su\"", "type \"x\"", "press delete", "type \"do ls\""][..],
+            &["type \"suxy\"", "press del", "press delete", "type \"do ls\""],
+            &["type \"su\"", "press delete", "type \"do ls\""],
+        ] {
+            for l in lines {
+                g.note_ran(&cmd(l), &mut line);
+            }
+            let v = g.ordered_verdict(&enter, Verdict::new(Action::Allow, ""), &line);
+            assert_eq!(v.action, Action::Deny, "{lines:?}");
+            g.note_ran(&enter, &mut line);
+            assert_eq!(line, TypedLine::default());
+        }
     }
 
     #[test]
@@ -916,6 +951,61 @@ mod tests {
         ] {
             let e = el(json!({"role": role, "subrole": subrole, "title": "Password"}));
             assert_eq!(secure_element(&e), secure, "{role} {subrole}");
+        }
+    }
+
+    /// A server that sends `head`, then `piece` every `pause` ms for as long
+    /// as anyone reads.
+    fn drips(head: &'static str, piece: &str, pause: u64) -> String {
+        let piece = piece.to_string();
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}/v1", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (mut s, piece) = (s.unwrap(), piece.clone());
+                std::thread::spawn(move || {
+                    let _ = s.read(&mut [0; 4096]);
+                    let _ = s.write_all(head.as_bytes());
+                    while s.write_all(piece.as_bytes()).is_ok() {
+                        std::thread::sleep(Duration::from_millis(pause));
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// `risk_timeout_s` is the time of the whole check. A server that sends a
+    /// byte now and then is as late as one that sends none, and what follows
+    /// is what follows an unreachable one: the offline check, which asks.
+    #[test]
+    fn a_decider_that_drips_its_answer_is_out_of_time_and_the_line_still_asks() {
+        use crate::decider::{NemotronDecider, StructuredDecider};
+        use crate::provider::ChatCompletions;
+        const BODY: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 90000\r\n\r\n";
+        const EVENTS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        const WORD: &str = "data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n\n";
+        let system_one = |base: String| -> Box<dyn Decider> { Box::new(NemotronDecider::new("m", &base)) };
+        let model = |base: String| -> Box<dyn Decider> {
+            Box::new(StructuredDecider::new(Box::new(ChatCompletions::new("ollama", "m", None, &base, false, ""))))
+        };
+        for (what, mut d) in [
+            ("nothing", system_one(drips("", "", 50))),
+            ("its head", system_one(drips("HTTP/1.1 200 OK\r\nX-A: ", "a", 50))),
+            ("its body", system_one(drips(BODY, " ", 50))),
+            ("comments", model(drips(EVENTS, ": still here\n\n", 50))),
+            ("comments without a pause", model(drips(EVENTS, &": still here\n\n".repeat(2000), 0))),
+            ("words without a pause", model(drips(EVENTS, &WORD.repeat(2000), 0))),
+            ("events", model(drips(EVENTS, WORD, 50))),
+        ] {
+            let mut g = Gate::new("windows", true, "mutating", true, 0.6, &BTreeSet::new(), Some(&[]), &mut *d);
+            g.timeout = Duration::from_millis(500);
+            let t0 = std::time::Instant::now();
+            let v = g.assess(&cmd("click 10 10"), &[], "button \"Delete account\"", &[], "", &[]);
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}: {:?}", t0.elapsed());
+            assert_eq!(v.action, Action::Confirm, "{what}");
+            assert_eq!(v.backend, "local (decider failed: ProviderError)", "{what}");
         }
     }
 

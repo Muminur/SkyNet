@@ -4,9 +4,19 @@
 
 use std::io::Write;
 
+/// Nothing is logged from here on: the uninstaller removes the log, and a line
+/// would make its folder again (`forget`).
+pub fn off() {
+    OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Append one line, with the time in milliseconds first.
 pub fn line(what: &str) {
-    write_line(&log_path(), what);
+    if !OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        write_line(&log_path(), what);
+    }
 }
 
 /// The file `line` appends to: `%LOCALAPPDATA%\SkyNet\Logs\app.log`. This

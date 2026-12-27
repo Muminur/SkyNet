@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::paths::{write_atomic, write_new};
+use crate::paths::{remove_left_over, write_atomic, write_atomic_once, write_new};
 
 /// Copies set aside that are kept per file: the oldest, which may be the only
 /// full one, and the newest others.
@@ -61,6 +61,10 @@ pub struct UserFile {
     /// Password entries learned while it was not: masked in what it turns
     /// out to hold.
     secrets: Vec<String>,
+    /// Password entries not masked yet in a copy set aside (it is held).
+    unmasked: Vec<String>,
+    /// That was logged.
+    unmasked_logged: bool,
     /// What the person should know about it, once.
     notice: Option<String>,
     /// The notice that holds only until the file can be used, and those that
@@ -73,6 +77,7 @@ pub struct UserFile {
 
 impl UserFile {
     pub fn new(path: &Path) -> UserFile {
+        remove_left_over(path);
         UserFile {
             path: path.to_path_buf(),
             known: false,
@@ -82,6 +87,8 @@ impl UserFile {
             uncleared: None,
             waits: WAITS,
             secrets: vec![],
+            unmasked: vec![],
+            unmasked_logged: false,
             notice: None,
             open: None,
             solved: vec![],
@@ -197,10 +204,47 @@ impl UserFile {
         std::mem::take(&mut self.secrets)
     }
 
-    /// A password entry became known.
+    /// A password entry became known: masked in the copies set aside, too.
     pub fn secret(&mut self, secret: &str) {
         if !self.known {
             self.secrets.push(secret.to_string());
+        }
+        self.unmasked.push(secret.to_string());
+        self.mask_copies();
+    }
+
+    /// A copy set aside may still hold a password: `mask_copies` is worth
+    /// another try.
+    pub fn unmasked(&self) -> bool {
+        !self.unmasked.is_empty()
+    }
+
+    /// The passwords of `unmasked` replaced in every copy set aside; the rest
+    /// of a copy says what it did. A copy that is held is tried again later.
+    pub fn mask_copies(&mut self) {
+        if self.unmasked.is_empty() {
+            return;
+        }
+        let mut left = false;
+        for p in self.copies() {
+            // (Never through a link: what it points to is not SkyNet's.)
+            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let done = match std::fs::read(&p) {
+                Ok(bytes) => masked_bytes(&bytes, &self.unmasked).is_none_or(|new| write_atomic_once(&p, new).is_ok()),
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            };
+            if !done {
+                left = true;
+                if !self.unmasked_logged {
+                    crate::applog::line(&format!("a password is not masked in {} yet", p.display()));
+                }
+            }
+        }
+        self.unmasked_logged = left;
+        if !left {
+            self.unmasked.clear();
         }
     }
 
@@ -208,6 +252,12 @@ impl UserFile {
     /// was not read, even when it came back only now.
     pub fn write(&mut self, text: &str) -> Result<(), String> {
         let saved = if self.known { write_atomic(&self.path, text).map(|()| true) } else { write_new(&self.path, text) };
+        self.wrote(saved)
+    }
+
+    /// How a save of the file went (`write`, or one made elsewhere while the
+    /// file was `known`). Ok(false): something unread is there.
+    pub fn wrote(&mut self, saved: Result<bool, String>) -> Result<(), String> {
         let failed = match saved {
             Ok(true) => {
                 self.known = true;
@@ -307,7 +357,12 @@ impl UserFile {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| Some((e.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?, e.path())))
+            .filter_map(|e| {
+                let name = e.file_name();
+                let n = name.to_str()?.strip_prefix(&prefix)?;
+                // (Digits only: `parse` takes "+5" too.)
+                n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse().ok()).flatten().map(|n| (n, e.path()))
+            })
             .collect();
         found.sort();
         found
@@ -345,6 +400,8 @@ impl UserFile {
         for (_, p) in older.drain(..).skip(1).take(extra) {
             let _ = std::fs::remove_file(p);
         }
+        self.unmasked.extend(self.secrets.iter().cloned());
+        self.mask_copies();
         Ok(())
     }
 }
@@ -373,6 +430,62 @@ pub mod testclock {
 
     pub fn pass(time: Duration) {
         NOW.set(Some(now() + time));
+    }
+}
+
+/// `text` as a line of History holds it (`type "..."`): quotes and
+/// backslashes escaped.
+pub fn in_line(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// `bytes`, a file that may be damaged, with each of `secrets` replaced by
+/// the mask as it is and as JSON writes it. None when it holds none of them.
+/// JSON that is whole (a newer SkyNet's) stays readable: only its text values
+/// are masked, so a password like "123" does not break a number.
+fn masked_bytes(bytes: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
+    if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let forms: Vec<String> = secrets.iter().flat_map(|s| [s.clone(), in_line(s)]).collect();
+        return mask_values(&mut v, &forms).then(|| serde_json::to_vec(&v).ok()).flatten();
+    }
+    let json = |s: &str| serde_json::to_string(s).map(|q| q[1..q.len() - 1].to_string()).unwrap_or_default();
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .filter(|s| s.chars().count() >= skynet_client_core::protocol::MIN_SECRET_CHARS)
+        .flat_map(|s| [s.clone(), json(s), json(&in_line(s))])
+        .filter(|f| !f.is_empty())
+        .collect();
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    let (mut out, mut changed, mut i) = (Vec::with_capacity(bytes.len()), false, 0);
+    while i < bytes.len() {
+        match forms.iter().find(|f| bytes[i..].starts_with(f.as_bytes())) {
+            Some(f) => {
+                out.extend_from_slice(crate::session::PASSWORD_MASK.as_bytes());
+                (i, changed) = (i + f.len(), true);
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The text values in `v` masked. True when any changed.
+fn mask_values(v: &mut serde_json::Value, forms: &[String]) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            let new = crate::session::scrubbed(s, forms);
+            let changed = new != *s;
+            *s = new;
+            changed
+        }
+        Value::Array(a) => a.iter_mut().fold(false, |c, v| mask_values(v, forms) | c),
+        Value::Object(o) => o.values_mut().fold(false, |c, v| mask_values(v, forms) | c),
+        _ => false,
     }
 }
 
@@ -457,6 +570,84 @@ mod tests {
         assert_eq!(f.read(number), Ok(None), "known from now on");
         f.write("8").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "8");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A password learned later leaves the copies set aside: only this file's
+    /// own, and nothing else in them changes.
+    #[test]
+    fn a_password_is_masked_in_the_copies_set_aside() {
+        let dir = temp("mask-copies");
+        let path = dir.join("n.json");
+        let old = b"\xFF{\"title\": \"log in with hun\\\"ter\\\\2x\", hun\"ter\\2x cut sho".to_vec();
+        let mine = ["n.json.unreadable-5", "n.json.unreadable-6"];
+        let others = ["n.json.unreadable-+7", "n.json.unreadable-note", "m.json.unreadable-1", "n.json.unreadable-"];
+        for name in mine.iter().chain(&others) {
+            std::fs::write(dir.join(name), &old).unwrap();
+        }
+        std::fs::write(&path, "7").unwrap();
+        let mut f = UserFile::new(&path);
+        assert_eq!(f.read(number), Ok(Some(7)));
+        f.secret("hun\"ter\\2x");
+        assert!(!f.unmasked() && !f.pending());
+        let m = crate::session::PASSWORD_MASK;
+        let want = [b"\xFF", format!("{{\"title\": \"log in with {m}\", {m} cut sho").as_bytes()].concat();
+        for name in mine {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), want, "{name}");
+        }
+        for name in others {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), old, "{name} is not SkyNet's copy");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A copy that is whole, a newer SkyNet's, can still be read after it.
+    #[test]
+    fn masking_a_whole_copy_leaves_it_whole() {
+        let old = r#"{"version": 9, "tasks": [{"title": "pin 123", "ended_ms": 1712345678, "line": "type \"a\\\"b\""}]}"#;
+        let mask = |s: &str| masked_bytes(old.as_bytes(), &[s.to_string()]);
+        let m = crate::session::PASSWORD_MASK;
+        let read = |b: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&b).unwrap()["tasks"][0].clone();
+        let t = read(mask("123").unwrap());
+        assert_eq!((t["title"].as_str().unwrap(), t["ended_ms"].as_u64()), (format!("pin {m}").as_str(), Some(1712345678)));
+        assert_eq!(read(mask("a\"b").unwrap())["line"], format!("type \"{m}\""));
+        assert_eq!(mask("title"), None, "a name is not a text");
+    }
+
+    /// Learned before the damaged file was set aside: its copy is masked.
+    #[test]
+    fn a_password_is_masked_in_a_copy_made_later() {
+        let dir = temp("mask-later");
+        let path = dir.join("n.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut f = UserFile::new(&path);
+        assert!(f.read(number).is_err());
+        f.secret("hunter2x");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "with hunter2x").unwrap();
+        assert_eq!(f.read(number), Ok(None));
+        let copies = f.aside();
+        assert_eq!(copies.len(), 1);
+        assert!(!std::fs::read_to_string(&copies[0].1).unwrap().contains("hunter2x"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A copy another program holds is masked by a later try.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_copy_is_masked_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("mask-held");
+        let copy = dir.join("n.json.unreadable-5");
+        std::fs::write(&copy, "with hunter2x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&copy).unwrap();
+        let mut f = UserFile::new(&dir.join("n.json"));
+        f.secret("hunter2x");
+        assert!(f.unmasked());
+        drop(held);
+        f.mask_copies();
+        assert!(!f.unmasked() && !std::fs::read_to_string(&copy).unwrap().contains("hunter2x"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

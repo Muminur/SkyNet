@@ -4,9 +4,10 @@
 //! WAV, the energy VAD and early transcription.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -366,7 +367,8 @@ impl EnergyVad {
 /// Transcribe a push-to-talk recording in the pause before it ends
 /// (`audio/early.py`): once the speaker has been quiet for `pause_ms`, what
 /// was said so far goes to speech-to-text on a thread; if only quiet follows,
-/// that transcript is the answer when the recording ends.
+/// that transcript is the answer when the recording ends. If they go on, it is
+/// cancelled.
 pub struct EarlyTranscriber {
     stt: Arc<dyn Stt>,
     rate: u32,
@@ -383,10 +385,18 @@ pub struct EarlyTranscriber {
     heard: bool,
     silent: u64,
     valid: bool,
-    task: Option<JoinHandle<Result<String, SttError>>>,
+    task: Option<EarlyRun>,
     rest: Vec<u8>,
     /// Set once nobody wants the recording any more: its transcription ends.
     pub stop: Arc<AtomicBool>,
+}
+
+/// One early transcription at work.
+struct EarlyRun {
+    handle: JoinHandle<()>,
+    text: Receiver<Result<String, SttError>>,
+    /// Ends this run alone: the speaker went on, so nobody wants it.
+    stop: Arc<AtomicBool>,
 }
 
 impl EarlyTranscriber {
@@ -447,22 +457,27 @@ impl EarlyTranscriber {
                 self.heard = true;
             }
             self.silent = 0;
-            if self.task.is_some() && self.valid {
+            if let Some(run) = self.task.as_ref().filter(|_| self.valid) {
                 // They went on talking: the early transcript is incomplete.
+                // It ends, so the whole recording's does not wait for it.
+                run.stop.store(true, Ordering::SeqCst);
                 self.valid = false;
                 self.discarded += 1;
             }
         }
-        let idle = self.task.as_ref().is_none_or(JoinHandle::is_finished);
+        let idle = self.task.as_ref().is_none_or(|run| run.handle.is_finished());
         if self.heard && self.silent * 1000 >= self.pause_ms * self.rate as u64 && !self.valid && idle {
             let pcm = audio();
-            let (stt, rate, stop) = (self.stt.clone(), self.rate, self.stop.clone());
+            let (stt, rate, stop) = (self.stt.clone(), self.rate, Arc::new(AtomicBool::new(false)));
+            let (tx, text) = channel();
             self.valid = true;
             self.started += 1;
-            self.task = Some(std::thread::spawn(move || {
-                let _scope = crate::cancel::scope(stop);
-                stt.transcribe(&pcm, rate)
-            }));
+            let flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let _scope = crate::cancel::scope(flag);
+                let _ = tx.send(stt.transcribe(&pcm, rate));
+            });
+            self.task = Some(EarlyRun { handle, text, stop });
         }
     }
 
@@ -473,10 +488,14 @@ impl EarlyTranscriber {
         self.valid = false;
         let task = task?;
         if !valid {
-            return None; // superseded: it finishes on its own thread, unread
+            return None; // superseded: it ends on its own thread, unread
         }
         let t0 = Instant::now();
-        let text = task.join().ok()?.ok()?;
+        let Some(text) = crate::cancel::recv(&task.text, Duration::MAX, &Some(self.stop.clone())).ok()? else {
+            task.stop.store(true, Ordering::SeqCst); // stopped: nobody wants the recording
+            return None;
+        };
+        let text = text.ok()?;
         if text.trim().is_empty() {
             return None;
         }
@@ -488,7 +507,9 @@ impl EarlyTranscriber {
     /// Drop any early run (the recording was discarded).
     pub fn cancel(&mut self) {
         std::mem::take(&mut self.stop).store(true, Ordering::SeqCst);
-        self.task = None;
+        if let Some(run) = self.task.take() {
+            run.stop.store(true, Ordering::SeqCst);
+        }
         self.valid = false;
     }
 }

@@ -404,11 +404,14 @@ def normalize_for_deny(text: str) -> str:
     return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
 
 
-# Move to Trash, Empty Trash, delete immediately: deleting files.
+# Move to Trash, Empty Trash, delete immediately: deleting files. Finder's key
+# is backspace (labelled "delete" on a Mac). The name `delete` is forward
+# delete, but a client from before that pressed backspace for it: it asks too.
 CONFIRM_COMBOS = [
-    {"cmd", "delete"},
-    {"cmd", "shift", "delete"},
-    {"cmd", "option", "delete"},
+    {"cmd", "backspace"},
+    {"cmd", "shift", "backspace"},
+    {"cmd", "option", "backspace"},
+    {"cmd", "forwarddelete"},
 ]
 # Send shortcuts: Cmd+Return sends in Mail replies, Messages, Slack, Gmail and
 # Outlook; Cmd+Shift+D is Mail's Send. Windows and Linux: Ctrl+Enter (Outlook,
@@ -485,6 +488,9 @@ class TypedLine:
 
     text: str = ""
     overflow: bool = False
+    # The text if `press delete` pressed Backspace, as a Mac or Linux client
+    # from before the shared key names does. None: the same as `text`.
+    if_backspace: str | None = None
 
 
 def line_after(text: str) -> str | None:
@@ -1086,12 +1092,14 @@ class SafetyGate:
         """On a Return, the deny and agent rules on the whole line typed since
         the last one (with this line's own text, if it types the Return).
         Reads `typed_line` only, so calling it twice is the same."""
-        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
+        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow or self.line.if_backspace):
             return None
-        typed = cmd.verb in TEXT_VERBS and not self.chords()
-        line = self.typed_line + (cmd.args["text"] if typed else "")
-        v = self.text_rules(line)
-        if v is not None:
+        typed = cmd.args["text"] if cmd.verb in TEXT_VERBS and not self.chords() else ""
+        # Either reading of an earlier `press delete`: the stricter one counts.
+        readings = [t for t in (self.typed_line, self.line.if_backspace) if t is not None]
+        found = [v for t in readings if (v := self.text_rules(t + typed)) is not None]
+        if found:
+            v = next((v for v in found if v.action == "deny"), found[0])
             return Verdict(v.action, v.reason + TYPED_LINE_NOTE)
         if self.typed_overflow:
             return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")
@@ -1099,29 +1107,36 @@ class SafetyGate:
 
     def track_line(self, cmd: Command) -> None:
         """Update `typed_line` after a line that runs (command order)."""
+        other = self.line.if_backspace
+        if cmd.verb == "press" and cmd.args["keys"] == ["forwarddelete"]:
+            other = (self.typed_line if other is None else other)[:-1]
+        elif other is not None:
+            other, _ = self._line_with(cmd, other, False)
+        self.typed_line, self.typed_overflow = self._line_with(cmd, self.typed_line, self.typed_overflow)
+        self.line.if_backspace = None if other == self.typed_line else other
+
+    def _line_with(self, cmd: Command, line: str, overflow: bool) -> tuple[str, bool]:
+        """The typed line after `cmd`, and whether its start was cut off."""
         if cmd.verb in TEXT_VERBS and not self.chords():
-            line = self.typed_line + cmd.args["text"]
+            line += cmd.args["text"]
             rest = line_after(line)
             if rest is not None:
-                line, self.typed_overflow = rest, False
+                line, overflow = rest, False
         elif self.enters_line(cmd):
-            if not self.typed_line.endswith("\\"):
-                self.typed_line, self.typed_overflow = "", False
-                return
-            line = self.typed_line + "\n"  # a backslash continues the line
-        elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
-            line = self.typed_line[:-1]
-        else:
-            return
+            if not line.endswith("\\"):
+                return "", False
+            line += "\n"  # a backslash continues the line
+        elif cmd.verb == "press" and cmd.args["keys"] == ["backspace"]:
+            line = line[:-1]
         if len(line) > TYPED_LINE_CAP:
-            line, self.typed_overflow = line[-TYPED_LINE_CAP:], True
-        self.typed_line = line
+            line, overflow = line[-TYPED_LINE_CAP:], True
+        return line, overflow
 
     def closes(self, cmd: Command) -> str | None:
         """The close reason when the line, with the keys held now, quits an
         app or closes a window or tab, else None. Checked on its own, not
         through rule_check: an earlier rule (a delete combo, multiline text)
-        names the line first, and cmd+delete+q still quits."""
+        names the line first, and cmd+backspace+q still quits."""
         keys = self.keys_down(cmd)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             if any(c <= keys for c in self.close_combos):

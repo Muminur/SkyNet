@@ -21,6 +21,12 @@ validates against the schema; binary frames carry media with a 13-byte header
   started, and `draw.event` `cleared` on one Esc). The Linux client and the
   headless `skynet-windows` do not send `draw`.
 
+`key-names.v1.json` is the one list of key names for `press`, `hold` and
+`release` lines: each key, its other names (`del`, `pgdn`, `ctrl`) and the key
+it presses on macOS, Windows and Linux. `delete` is forward delete everywhere;
+the key that a Mac labels "delete" is `backspace`. The brain refuses a key its
+system does not have (`fn` on Windows and Linux).
+
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests. The one field sent outside the
 schema is `owner_token` (see below).
@@ -35,6 +41,15 @@ schema is `owner_token` (see below).
 | Rust brain | `clients/protocol/tests/spec.rs`: every client example decodes for each of its events, every payload accepts all of its schema's properties and rejects unknown ones |
 
 `make test-protocol` runs all four.
+
+Each table of key names is checked against `key-names.v1.json`:
+`tests/test_key_names.py` (Python brain, and `Keys.swift` as text),
+`clients/brain/lines/src/keys.rs` (Rust brain), `clients/core/src/lines.rs`,
+`clients/windows/src/keys.rs`, `clients/linux/src/keysyms.rs` and
+`ParserTests.swift`. `clients/brain/server/tests/client_lines.rs` runs every
+recorded line the brain accepts through the Rust clients' parser and compares
+what it means. To add a name, change the list first; the tests then name every
+table that lacks it.
 
 ## Changing the protocol
 
@@ -65,6 +80,15 @@ older client.
   brain (`client.state.frontmost_app` is the target's name or null).
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
+- After a Stop or takeover (`computer.input.nack`) nothing the brain had
+  already sent runs: `computer.commands` and `confirm.request` are refused until
+  the label is Paused or Listening or the user asks for something new. The Rust
+  client answers them as failed (`bad_command: stopped by the user`) and not
+  approved; the macOS client leaves them unanswered. The Rust client also ends
+  the refusal after 3 seconds when the label was already Paused (the brain sends
+  a label only when it changes), and it refuses lines planned on a frame from
+  before the stop also after Listening or a new request, until Paused or for 10
+  seconds.
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.

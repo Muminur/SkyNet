@@ -203,7 +203,8 @@ def wire(cfg, body, monkeypatch):
     from skynet.server import Hub
     from skynet.server.session import HEADER
 
-    planner = FakeProvider("scripted", SCRIPT)
+    # It writes done with its actions, and nothing here can judge the screen: it is asked once more.
+    planner = FakeProvider("scripted", [SCRIPT, 'done "typed hello"\n'])
     monkeypatch.setattr("skynet.server.session.get_provider", lambda *_a, **_k: planner)
     buf = io.BytesIO()
     Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
@@ -251,7 +252,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert c.of("task.updated")[0]["title"] == RECORDED[f"{lang}_open_type"]
         assert c.of("task.updated")[0]["origin"] == "user"
         assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
-        assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
+        assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', *['done "typed hello"'] * 2]
         assert [s["text"] for s in c.of("say")] == ["I typed hello"]
         assert c.of("error") == []
 

@@ -357,16 +357,8 @@ impl Iterator for ResponsesStream<'_> {
                 }
                 Ok(None) => {
                     self.done = true;
-                    let events = self.resp.header("content-type").is_some_and(|c| c.starts_with("text/event-stream"));
-                    if !self.saw_event && !events {
-                        let kind = self
-                            .resp
-                            .header("content-type")
-                            .and_then(|c| c.split(';').next())
-                            .filter(|c| !c.is_empty())
-                            .unwrap_or("no content type")
-                            .to_string();
-                        return Some(Err(perr(format!("{} sent no stream events (reply type {kind})", self.host))));
+                    if let Some(e) = self.resp.not_a_stream().filter(|_| !self.saw_event) {
+                        return Some(Err(perr(e)));
                     }
                     return Some(Err(CallError::ended("Responses stream ended prematurely")));
                 }
@@ -664,7 +656,7 @@ impl Iterator for ChatStream<'_> {
                 Some(Ok(ev)) => ev,
             };
             self.served.note(&ev, self.names_backend);
-            if let Some(err) = ev.get("error") {
+            if let Some(err) = ev.get("error").filter(|e| !e.is_null()) {
                 self.done = true;
                 let msg = match err {
                     Value::Object(m) => m.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -1121,7 +1113,7 @@ impl Iterator for GeminiStream<'_> {
                 }
                 Some(Ok(ev)) => ev,
             };
-            if let Some(err) = ev.get("error") {
+            if let Some(err) = ev.get("error").filter(|e| !e.is_null()) {
                 self.done = true;
                 let status = err.get("status").and_then(Value::as_str).unwrap_or("unknown");
                 let msg = err.get("message").and_then(Value::as_str).unwrap_or_default();

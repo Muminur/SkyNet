@@ -2,6 +2,14 @@
 # Advisories: any RustSec advisory, unmaintained or yanked crate fails.
 # Licenses: permissive only. Sources: crates.io only, no git dependencies.
 
+# No targets here: `make ci-deps` runs this once for each target (DENY_TARGETS
+# in the Makefile), each time over the whole workspace with the features that
+# target's release is built with. A run without
+# `--target` also reports crates that no build contains, such as the zbus
+# 5.13.2 that Slint asks for on Linux: it stays in Cargo.lock, but the app that
+# uses Slint does so on Windows only, where Slint has no zbus. That version has
+# RUSTSEC-2026-0724, so a scanner that only reads the lock file may still
+# report it. No ignore for it here: that would hide it in the Linux client too.
 [graph]
 all-features = false
 
@@ -11,14 +19,6 @@ yanked = "deny"
 unmaintained = "all"
 # Each ignore names one advisory and why; any other advisory fails the gate.
 ignore = [
-  # The Linux client (AT-SPI and portals over D-Bus) pins zbus =5.13.2, which
-  # still depends on these crates. zbus 6 folds them into zbus itself, so the
-  # notices say "no longer maintained as a standalone crate"; none is a
-  # vulnerability (z-galaxy/zbus issue 2043). Plan: move the Linux client to
-  # zbus 6, then delete these three lines.
-  { id = "RUSTSEC-2026-0370", reason = "zvariant: folded into zbus 6; we pin zbus =5.13.2 until the move" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names: folded into zbus 6; we pin zbus =5.13.2 until the move" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: folded into zbus 6; we pin zbus =5.13.2 until the move" },
   # The Windows app's UI (slint =1.15.1) brings these four. Unmaintained, not
   # vulnerable, and no newer version exists; they read only the fonts and
   # images built into the app (ttf-parser, rustybuzz), build it (pin-utils)
@@ -55,6 +55,12 @@ allow = [
   # Slint's royalty-free desktop license, the one the app uses Slint under
   # (clients/app/Cargo.toml; attribution in About).
   "LicenseRef-Slint-Royalty-free-2.0",
+]
+# target-lexicon only: Apache-2.0 (allowed above) plus an extra permission, the
+# LLVM exception. The Linux client's PipeWire crates bring it as a build
+# dependency (libspa, system-deps, cfg-expr); it does not ship.
+exceptions = [
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

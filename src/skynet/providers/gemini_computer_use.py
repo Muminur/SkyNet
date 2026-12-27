@@ -128,13 +128,7 @@ def normalize_gemini_key(raw: str) -> str | None:
     token = raw.strip().lower()
     if not token:
         return None
-    if token == "delete":
-        # X11 / Playwright `Delete` is forward delete; macOS Backspace is `BackSpace`.
-        return "forwarddelete"
-    token = _GEMINI_KEY_ALIASES.get(token, token)
-    key = normalize_key(token)
-    # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if sys.platform == "win32" and key == "delete" else key
+    return normalize_key(_GEMINI_KEY_ALIASES.get(token, token))
 
 
 def _extract_xy(
@@ -532,8 +526,8 @@ class GeminiComputerUseProvider:
                 async for event in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
-                    if "error" in event:
-                        err = event["error"]
+                    if event.get("error") is not None:
+                        err = event["error"] if isinstance(event["error"], dict) else {}
                         status = err.get("status") or err.get("code") or "unknown"
                         raise ProviderError(
                             f"Gemini Computer Use error: {status}", status=status_of(err), retry_after=retry_info(err)

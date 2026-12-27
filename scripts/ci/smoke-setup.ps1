@@ -15,6 +15,8 @@
          copied: the previous release is back, unchanged.
       4. The upgrade itself, while the previous SkyNet runs: the new version,
          one entry, no old process, settings and history kept, a dry run.
+      5. "Remove my data": all of it is gone, except a file that is held open,
+         which is named in the list; nothing beside it or behind a link.
 
     The dry run is the installed app with the scripted Demo model (no key, and
     nothing is clicked or typed): skynet.exe starts its own brain on a free
@@ -130,9 +132,9 @@ function Assert-Installed {
 }
 
 function Uninstall-Setup {
-    param([string]$Name)
+    param([string]$Name, [string[]]$Options = @())
     $log = Join-Path $work "$Name.log"
-    Invoke-Timed 'Removing' $Setup @('/uninstall', '/quiet', '/norestart', '/log', "`"$log`"") 300 $log
+    Invoke-Timed 'Removing' $Setup (@('/uninstall', '/quiet', '/norestart', '/log', "`"$log`"") + $Options) 300 $log
     foreach ($path in $installed, $shortcut, 'HKCU:\Software\SkyNet\Installer') {
         if (Test-Path $path) { throw "$path is still there after the uninstall" }
     }
@@ -291,4 +293,47 @@ Invoke-DryRun
 Uninstall-Setup 'uninstall-upgraded'
 if (-not (Test-Path $settings)) { throw 'the uninstall removed the settings without being asked' }
 
-Write-Host "SkyNet $Version installs, runs, upgrades $PreviousVersion, survives a failed upgrade and uninstalls."
+Write-Host '== 5. "Remove my data"'
+$roaming = Split-Path $settings
+$local = Split-Path $history
+$brainHome = Join-Path $env:USERPROFILE '.skynet'
+$list = Join-Path $env:LOCALAPPDATA 'Temp\SkyNet-data-removal.txt'
+# Not SkyNet's: a folder beside its own, which a junction in SkyNet's leads to.
+$beside = Join-Path $env:LOCALAPPDATA 'SkyNet-beside'
+New-Item -ItemType Directory -Force $beside | Out-Null
+Set-Content (Join-Path $beside 'mine.txt') 'mine'
+New-Item -ItemType Junction -Path (Join-Path $local 'junction') -Target $beside | Out-Null
+& cmdkey.exe /generic:SkyNet/SMOKE_TEST /user:smoke /pass:not-a-key | Out-Null
+if ((& cmdkey.exe /list | Out-String) -notmatch 'SMOKE_TEST') { throw 'could not store the test key' }
+
+Install-Setup 'Installing' $Setup 'install-data' @('InstallSpeechModel=0')
+$heldPath = Join-Path $local 'held.txt'
+$held = [IO.File]::Open($heldPath, 'Create', 'ReadWrite', 'None')
+try {
+    Uninstall-Setup 'uninstall-data-held' @('RemoveUserData=1')
+} finally {
+    $held.Dispose()
+}
+$said = Get-Content -Raw $list
+Write-Host $said
+# (With case: the first heading says "removed:" too.)
+$still, $removed = $said -csplit 'Removed:', 2
+if ($still -notmatch 'STILL ON THIS PC' -or -not $still.Contains($heldPath)) { throw 'the list does not name the held file' }
+if (-not $removed) { throw 'the list does not say what was removed' }
+$left = @(Get-ChildItem -Recurse -Force $local | ForEach-Object { $_.FullName })
+if ($left.Count -ne 1 -or $left[0] -ne $heldPath) { throw "not only the held file stayed: $($left -join ', ')" }
+if (Test-Path $roaming) { throw "$roaming is still there" }
+if ((& cmdkey.exe /list | Out-String) -match 'SMOKE_TEST') { throw 'the saved key is still there' }
+
+# Again with nothing in the way: no folder comes back, not even for a log.
+Install-Setup 'Installing again' $Setup 'install-data-again' @('InstallSpeechModel=0')
+Uninstall-Setup 'uninstall-data' @('RemoveUserData=1')
+$said = Get-Content -Raw $list
+Write-Host $said
+if ($said -match 'STILL ON THIS PC') { throw 'something was not removed' }
+foreach ($path in $roaming, $local, $brainHome) {
+    if (Test-Path $path) { throw "$path is still there: $(Get-ChildItem -Recurse -Force $path | Out-String)" }
+}
+if ((Get-Content (Join-Path $beside 'mine.txt')) -ne 'mine') { throw "a folder that is not SkyNet's was changed" }
+
+Write-Host "SkyNet $Version installs, runs, upgrades $PreviousVersion, survives a failed upgrade, uninstalls and removes its data when asked."

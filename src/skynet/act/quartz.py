@@ -9,8 +9,13 @@ from __future__ import annotations
 import time
 
 from .events import OSEvent
+from .keys import CHORD_FLAGS, KEY_CODES, normalize_key
 
 OUR_TAG = 0x05C7D1FE  # "skynet" marker in kCGEventSourceUserData
+
+
+# The keys of characters that have a name (typed_key in safety/gate.py).
+_CHORD_NAMES = {"\n": "return", "\r": "return", "\t": "tab", " ": "space"}
 
 
 class QuartzBackend:
@@ -107,6 +112,31 @@ class QuartzBackend:
             raise ValueError("unavailable key in active layout")
         return stroke
 
+    def chord_codes(self, text: str) -> list[int]:
+        """The key codes that type `text` as shortcuts, under a held Cmd or
+        Control. A plain unicode event has key code 0 ("a" on a US keyboard),
+        so an app that goes by the key code would run Cmd+A for "d".
+
+        The safety gate checked each character as its lowercased key with the
+        held keys (`typed_key` in safety/gate.py), so exactly that goes down:
+        "D" is Cmd+D, never Cmd+Shift+D. ValueError, and nothing may be
+        posted, when a character has no such key: one the gate does not know
+        as a key, or one that needs Shift or Option on this layout. The same
+        rule as `chordStrokes` in the Mac app (EventPoster.swift)."""
+        codes = []
+        for ch in text:
+            name = _CHORD_NAMES.get(ch)
+            if name is not None:
+                codes.append(KEY_CODES[name])
+                continue
+            key = ch.lower()
+            # Itself a key, not another name for one (the command sign).
+            code, layer = self.character_stroke(key) if normalize_key(key) == key else (0, 1)
+            if layer:
+                raise ValueError("no plain key for a character typed while Cmd or Control is held")
+            codes.append(code)
+        return codes
+
     def post(self, e: OSEvent) -> None:
         Q = self.Q
         if e.kind == "sleep":
@@ -146,6 +176,12 @@ class QuartzBackend:
             else:
                 self.down_codes.pop(e.key, None)
                 self.down_flags.pop(e.key, None)
+            return
+        if e.kind == "unicode" and e.flags & CHORD_FLAGS:
+            for code in self.chord_codes(e.text):
+                for down in (True, False):
+                    self._post(Q.CGEventCreateKeyboardEvent(self.source, code, down), e.flags)
+            time.sleep(0.004)
             return
         if e.kind == "unicode":
             for down in (True, False):

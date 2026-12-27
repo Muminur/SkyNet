@@ -114,7 +114,7 @@ class VercelProvider(OpenAICompatibleProvider):
             timing=self.timing,
             base_url=self.base_url,
         ):
-            if "error" in ev:
+            if ev.get("error") is not None:  # some servers send null in every event
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}", status=status_of(err))

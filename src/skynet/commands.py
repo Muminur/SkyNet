@@ -28,8 +28,10 @@ Coordinates are screenshot pixels. Element lines are valid only when the
 parser has the element table the model was shown (`elements=`); the id must
 be in it. They carry no coordinates: the client acts on the element itself. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
-numbers, `click(10, 20)` and smart quotes are accepted. Prose lines that do
-not start with a verb are ignored (kept in `LineParser.prose`).
+numbers, `click(10, 20)` and smart quotes are accepted. A line that starts
+with a verb and does not parse is rejected. Prose is ignored (kept in
+`LineParser.prose`): a line that does not start with a verb, or a sentence
+that does ("Move the mouse to the button", see `_prose`).
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from . import draw
-from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .act.keys import ALIASES, KEY_CODES, MODIFIERS, normalize_key, parse_combo
 from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -221,6 +223,14 @@ Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
+_TWO_WORD_CLICK = re.compile(r"^(double|right)[- ]click\b", re.I)
+_SPACED_CALL = re.compile(
+    r"^((?:(?:double|right)[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$", re.I
+)
+# A numbered or bulleted item that starts with a capital: "1. Open Chrome".
+_LIST_ITEM = re.compile(r"\s*(?:[-*•]+|\d+[.)])\s+[A-Z]")
+# "press page down", "press ctrl + Page Up": one key written as two words.
+_TWO_WORD_PAGE = re.compile(r"((?:[^\s+]+\s*\+\s*)*)page\s+(up|down)", re.I)
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
 
@@ -264,6 +274,10 @@ def _clean(line: str) -> str:
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    # click (10, 20) -> click 10, 20
+    s = _SPACED_CALL.sub(r"\1 \2", s)
+    # double-click 10 20 / right click 10 20 -> doubleclick 10 20
+    s = _TWO_WORD_CLICK.sub(r"\1click", s)
     return s
 
 
@@ -297,7 +311,107 @@ def _label(tail: str) -> str | None:
     return text
 
 
-def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
+# "Double-check it", "click's": a longer word that only starts with the verb.
+_LONGER_WORD = re.compile(r"-[A-Za-z]|'s\b")
+# Phrases that only start like a command, whatever their case.
+_PHRASE = re.compile(r"(?:move\s+(?:on|ahead|along)|double\s+check)\b", re.I)
+_QUOTED_START = re.compile(r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')(.*)$", re.S)
+
+
+_COORDINATE = re.compile(r"\d+(?:\.\d+)?")
+_POINT_VERBS = {"click", "double", "move", "drag", "scroll"}
+_KEY_VERBS = {"press", "hold", "release"}
+_WORDS = re.compile(r"[^\s+.,!?:;\"'()]+")
+_PAGE_KEY = re.compile(r"\bpage\s+(?:up|down)\b", re.I)
+
+
+def _lost(verb_word: str, after: str) -> bool:
+    """A line that does not parse was a command whatever else it says: a
+    pointer line with two numbers ("Click at 100, 200."), or a key line that
+    names a key ("Press Ctrl+S now.", "Press the Enter key."), or a line whose
+    argument is quoted (`Click: "Save".`, `Type "a" into the field`), unless
+    the quoted name goes on as a sentence (`Click "Save" to finish`)."""
+    verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
+    if verb not in _KEY_VERBS and _LONGER_WORD.match(after):
+        return False  # "Click-through", but "Press-and-hold Shift" names a key
+    if verb in _POINT_VERBS | _KEY_VERBS | {"type", "open", "focus"}:
+        quoted = _QUOTED_START.match(after.lstrip(" :("))
+        if quoted and (verb in {"type", "open"} or not any(c.isalnum() for c in quoted[2])):
+            return True
+    if verb in _POINT_VERBS:
+        return len(_COORDINATE.findall(after)) > 1
+    if verb not in _KEY_VERBS:
+        return False
+    first = after.split("+")[0].strip().rstrip(".!?").lower()
+    if first in KEY_CODES or first in ALIASES or _PAGE_KEY.search(after):
+        return True
+    words = [w.lower() for w in _WORDS.findall(after)]
+    return any(len(w) > 1 and (w in KEY_CODES or w in ALIASES or w == "mouse") for w in words)
+
+
+def _sentence(item: bool, verb_word: str, after: str) -> bool:
+    """A line that starts with a verb and does not parse is clearly a sentence
+    of the reply, not a command line that was lost: a list item ("1. Open
+    Chrome", `item`) or a sentence with its full stop ("Click the button.")
+    that starts with a capital, a heading ("Click:"), a quoted name in a
+    sentence (`Click "Save" to finish`), or a phrase ("move on to the next
+    step", "Double-check the total"). Never when a number or `#N` follows, or
+    when it names a key or two numbers (`_lost`): that was a command."""
+    rest = after.strip()
+    if _lost(verb_word, after):
+        return False
+    if _LONGER_WORD.match(after):
+        return True
+    if _PHRASE.match(verb_word + after) or after.rstrip() == ":":
+        return True
+    if not verb_word[0].isupper() or re.match(r"[-#0-9]", rest) or _unterminated_quote(rest):
+        return False
+    verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
+    if _QUOTED_START.match(rest):
+        return True
+    if item:
+        return True
+    if verb in _KEY_VERBS and all(len(part.split()) < 2 for part in rest.split("+")):
+        return False  # `Press Ctrl+?`: a key, not the end of a sentence
+    return rest.endswith((".", "!", "?"))
+
+
+# The lines of a list that act on the screen, as they are parsed.
+STEP_VERBS = (MUTATING - {"copy"}) | {"move"}
+EARLIER_STEP = (
+    "an earlier step of this list is not a command, so it did not run; write one command per line, no numbering"
+)
+_ANY_ITEM = re.compile(r"\s*(?:[-*•]+|\d+[.)])\s+\S")
+
+
+def _drops_a_step(line: str) -> bool:
+    """A capitalised list item that starts with an acting verb and was taken
+    for prose ("1. Open Chrome"), not a phrase ("- Double-check the total")."""
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", _clean(line))
+    if not _LIST_ITEM.match(line) or m is None:
+        return False
+    verb = VERB_ALIASES.get(m[1].lower(), m[1].lower())
+    phrase = _LONGER_WORD.match(m[2]) or _PHRASE.match(m[0])
+    return (verb in STEP_VERBS or verb == "focus") and not phrase
+
+
+def _prose(item: bool, verb_word: str, after: str) -> bool:
+    """`_sentence`, or any capitalised line of several words ("Move the mouse to
+    the button"), for the verbs whose arguments are places or quoted text. The
+    planner does not run the lines after a rejected command: they were
+    written for a screen that it was to change (`lost_verb` in brain/loop.py)."""
+    rest = after.strip()
+    return _sentence(item, verb_word, after) or (
+        not _lost(verb_word, after)
+        and verb_word[0].isupper()
+        and len(rest.split()) > 1
+        and not re.match(r"[-#0-9\"']", rest)
+    )
+
+
+def _element_line(
+    verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements, item: bool = False
+) -> Parsed | None:
     """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
     def bad(reason: str) -> Rejected:
@@ -305,7 +419,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
     m = _ELEMENT.match(rest)
     if not m:
-        return None if verb_word[0].isupper() else bad(f"{verb} needs #N (an element id from the table)")
+        return None if _prose(item, verb_word, rest) else bad(f"{verb} needs #N (an element id from the table)")
     n, tail = int(m.group(1)), m.group(2).strip()
     if not 1 <= n <= MAX_ELEMENT_ID:
         return bad(f"no element #{n} in the table")
@@ -375,12 +489,21 @@ def parse_line(
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:
         return None
-    # A capitalised prose sentence like "Move the mouse to..." has no numbers;
-    # treat verb lines that clearly aren't commands as prose, not errors.
     raw = s
+    after = m.group(2)
+    item = _LIST_ITEM.match(line) is not None
 
-    def bad(reason: str) -> Rejected:
+    def refuse(reason: str) -> Rejected:
         return Rejected(raw=raw, reason=reason, index=index)
+
+    def bad(reason: str) -> Rejected | None:
+        """The line does not parse: rejected, unless it is a sentence."""
+        nonlocal raw
+        if _lost(verb_word, after):
+            # `Press Ctrl + Foo now`, `Click at 100, 200.`: written as a command,
+            # so that the planner counts it as lost whatever its capital says.
+            raw = verb_raw + after
+        return None if _sentence(item, verb_word, after) else refuse(reason)
 
     def in_bounds(x: int, y: int) -> bool:
         if width is None or height is None:
@@ -396,7 +519,7 @@ def parse_line(
         verb, rest = sub_verb, sub.group(2).strip()
 
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
-        return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+        return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements, item)
 
     if verb == "point" and re.match(_NUM, rest):
         # Guide mode: show a place (the pointer overlay flies there with a label).
@@ -415,25 +538,30 @@ def parse_line(
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
 
     if verb in STRING_VERBS:
+        if verb in {"type", "open"} and rest.startswith(":") and _QUOTED_START.match(rest[1:].strip()):
+            rest = rest[1:].strip()  # `Type: "x"` is a command, like `type: "x"`
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
-        if not quoted and m.group(1)[0].isupper():
+        if not quoted and verb_word[0].isupper():
+            if verb in {"type", "open"} and not _prose(item, verb_word, after):
+                # `Open Safari`: the lines after it were written for Safari.
+                return bad(f'{verb} needs quoted text: {verb} "text"')
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
         if _unterminated_quote(rest):
-            return bad("unterminated quoted string")
+            return refuse("unterminated quoted string")
         text = _unquote(rest)
         if verb in {"type"} and not text:
-            return bad("type needs text")
+            return refuse("type needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
-            return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+            return refuse(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
-            return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
+            return refuse(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         if verb == "open":
             if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+                return refuse(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
-                return bad(error)
+                return refuse(error)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -441,7 +569,7 @@ def parse_line(
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return None if _prose(item, verb_word, after) else bad(f"{verb} needs X Y")
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
@@ -449,7 +577,7 @@ def parse_line(
     if verb == "click":
         xy = _nums(tokens, 2)
         if xy is None:
-            return bad("click needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
+            return None if _prose(item, verb_word, after) else bad("click needs X Y")
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
@@ -503,10 +631,16 @@ def parse_line(
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
+        if page := _TWO_WORD_PAGE.fullmatch(rest):
+            rest = f"{page[1]}page{page[2].lower()}"
+            raw, tokens = f"press {rest}", [rest]
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
+            parts = rest.split("+")
+            if len(parts) > 1 and all(len(part.split()) < 2 for part in parts):
+                raw = verb_raw + after  # `Press Foo + Bar`
             return bad(f"unknown key in {rest!r}")
-        return Command("press", {"keys": combo}, raw, index)
+        return Command("press", {"keys": combo}, raw, index, source=s if raw != s else None)
 
     if verb in {"hold", "release"}:
         if not tokens:
@@ -518,12 +652,16 @@ def parse_line(
             if button not in {"left", "right", "middle"}:
                 return bad(f"unknown mouse button {tokens[1]!r}")
             return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
+        page = _TWO_WORD_PAGE.fullmatch(rest)
+        if page and not page[1]:
+            tokens = [f"page{page[2].lower()}"]
+            raw = f"{verb} {tokens[0]}"
         key = normalize_key(tokens[0])
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
-        return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
+        return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index, source=s if raw != s else None)
 
     if verb == "wait":
         v = _nums(tokens, 1)
@@ -642,6 +780,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    dropped_item: bool = False  # an item of the reply's list that reads like a command was taken for prose
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -680,9 +819,15 @@ class LineParser:
         else:
             p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
         if p is None:
+            self.dropped_item |= _drops_a_step(line)
             if stripped:
                 self.prose.append(stripped)
             return []
+        if self.dropped_item and isinstance(p, Command) and p.verb in STEP_VERBS and _ANY_ITEM.match(line):
+            # `1. Open Chrome`, `2. Type "x"`, `3. Press Enter`: the first did
+            # not run, so the next steps of the list would act somewhere else.
+            said = p.as_written
+            p = Rejected(said[0].lower() + said[1:], EARLIER_STEP, p.index)
         self.count += 1
         return [p]
 

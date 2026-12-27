@@ -19,9 +19,10 @@ make build-clients      # release binaries
 The Windows client's real backends, its fixture app, end-to-end test and MSI
 packaging: `windows/README.md`.
 
-Every test runs on any OS: the OS seams (`core/src/backend.rs`: capture,
-accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
-never capture the real screen or touch the real pointer or keyboard. The
+Almost every test runs on any OS (the app's windows, `app/src/ui.rs` and
+`panels.rs`, are built and tested on Windows only): the OS seams
+(`core/src/backend.rs`: capture, accessibility, input, process identity) have
+fakes (`core/src/fakes.rs`) that never capture the real screen or touch the real pointer or keyboard. The
 end-to-end tests start the brain with the scripted fake model
 (`scripts/fake_brain.py`, loopback only, no key) when `SKYNET_PYTHON` points
 at a Python with the brain installed; `make test-clients` sets it. Without
@@ -70,8 +71,9 @@ Portal calls time out (10 s for a call, 120 s for a dialog answer, 10 s for the
 first picture of the shared screen).
 
 While a task runs the client looks at the screen every 250 ms and right after
-each command. An unchanged picture is sent again only once a second, and
-frames are at most 1920 pixels wide. A capture that fails is skipped and tried
+each command: 50 ms after it, then every 80 ms until two looks are the same, for
+0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
+once a second, and frames are at most 1920 pixels wide. A capture that fails is skipped and tried
 again; the run ends when at least 5 in a row failed over at least 5 s, or at
 once when the screen is no longer shared (Wayland). When the app of `--private`
 exits, the brain has 10 s to end the task (it may have been to close the app);
@@ -93,8 +95,9 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
-  at runtime have not run; the AppImage script has run there (see the PR).
+  passes, and `pw.rs` type-checks against libpipewire. Of the Wayland
+  portals only the stop shortcut runs there, against a stand-in portal
+  (`linux/tests/portal_e2e.rs`); the AppImage script has run there (see the PR).
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 
@@ -104,5 +107,5 @@ the client, the brain or its metadata.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
+Linux: `x11rb` 0.13.2, `zbus` 6.9.0 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).

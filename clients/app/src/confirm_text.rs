@@ -12,14 +12,29 @@ use skynet_client_core::protocol::{CONFIRM_SECURE_ENTRY, CONFIRM_SECURE_UNCHECKE
 /// The pill's text for a confirmation of `summary` (the brain's), asked for
 /// `reason` (the gate's), in `app` (Private mode's app, if any).
 pub fn describe(summary: &str, reason: Option<&str>, app: Option<&str>) -> String {
+    describe_without(summary, reason, app, &[])
+}
+
+/// `describe`, with `secrets` (passwords the session learned) masked in the
+/// text that would be typed, before it is shortened. Nowhere else: what is
+/// asked (the action, the element, the reason) stays readable, even when a
+/// password is an ordinary word.
+pub fn describe_without(summary: &str, reason: Option<&str>, app: Option<&str>, secrets: &[String]) -> String {
+    let hide = |text: String| crate::session::scrubbed(&text, secrets);
+    let hidden = |l: Line| match l {
+        Line::Type { text } => Line::Type { text: hide(text) },
+        Line::TypeElement { n, text } => Line::TypeElement { n, text: hide(text) },
+        l => l,
+    };
     let (line, notes) = split(summary);
     // For a password field (or one SkyNet could not check), what would be
     // typed is never shown, even if the summary came unmasked.
     let secure = reason.is_some_and(secure_reason);
-    let what = lines::parse(line).ok().map(|l| if secure { masked(l) } else { l }).and_then(|l| action(&l));
+    let what = lines::parse(line).ok().map(|l| if secure { masked(l) } else { hidden(l) }).and_then(|l| action(&l));
     let what = what.or_else(|| secure.then(|| "Enter text or keys".to_string()));
     let Some(mut what) = what else {
         // A line this client does not read: the brain's words as they are.
+        let summary = hide(summary.to_string());
         return match reason.and_then(why) {
             Some(w) => format!("{} — {w}", summary.trim()),
             None => summary.trim().to_string(),
@@ -86,7 +101,7 @@ fn secure_reason(reason: &str) -> bool {
 /// named key or a shortcut stays, as the app shows a masked line.
 fn masked(l: Line) -> Line {
     const SHORTCUT_KEYS: &[&str] = &["ctrl", "control", "alt", "option", "cmd", "command", "win", "super", "meta"];
-    let dot = |k: String| if k.chars().count() == 1 { "\u{2022}".to_string() } else { k };
+    let dot = |k: String| if lines::key_name(&k).chars().count() == 1 { "\u{2022}".to_string() } else { k };
     match l {
         Line::Type { .. } => Line::Type { text: PASSWORD_MASK.into() },
         Line::TypeElement { n, .. } => Line::TypeElement { n, text: PASSWORD_MASK.into() },
@@ -139,7 +154,7 @@ fn combo(keys: &[String]) -> String {
             "return" | "enter" => "Enter".to_string(),
             "escape" | "esc" => "Esc".to_string(),
             "backspace" => "Backspace".to_string(),
-            "delete" | "del" => "Delete".to_string(),
+            "delete" | "del" | "forwarddelete" => "Delete".to_string(),
             other => {
                 let mut c = other.chars();
                 match c.next() {
@@ -196,6 +211,26 @@ fn why(reason: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A learned password goes out of the text to type and out of nothing
+    /// else, though it is a word of the question.
+    #[test]
+    fn a_learned_password_hides_only_what_would_be_typed() {
+        let known: Vec<String> = ["Delete", "password", "380"].map(String::from).to_vec();
+        let say = |summary: &str, reason| describe_without(summary, reason, None, &known);
+        for (summary, reason) in [
+            ("click 380 300 (button \"Delete\")", Some("deletes text")),
+            ("type \"abc\"", Some(CONFIRM_SECURE_ENTRY)),
+        ] {
+            assert_eq!(say(summary, reason), describe(summary, reason, None));
+        }
+        let long = format!("type \"{} password\"", "word ".repeat(6));
+        assert!(say(&long, None).contains(PASSWORD_MASK) && !say(&long, None).contains("pass"));
+        for name in ["comma", "plus", "a"] {
+            let said = say(&format!("press {name}"), Some(CONFIRM_SECURE_ENTRY));
+            assert!(said.starts_with("Press \u{2022}"), "{name}: {said}");
+        }
+        assert_eq!(say("frobnicate password", None), format!("frobnicate {PASSWORD_MASK}"));
+    }
     #[test]
     fn plain_words_for_what_where_and_why() {
         let deletes = Some("deletes: control+backspace");
@@ -204,6 +239,8 @@ mod tests {
             ("click 380 300", deletes, Some("Notepad"), "Click in Notepad — this deletes text"),
             ("click 612 488 (button \"Send\")", Some("target is button \"Send\""), None, "Click on button \"Send\""),
             ("press control+enter", Some("sends: control+enter"), None, "Press Ctrl+Enter — this sends it"),
+            ("press forwarddelete", None, None, "Press Delete"),
+            ("press ctrl+plus", None, None, "Press Ctrl+Plus"),
             ("press alt+f4", Some("quits or closes: alt+f4"), None, "Press Alt+F4 — this quits or closes a window"),
             (
                 "type \"hi (there)\"",

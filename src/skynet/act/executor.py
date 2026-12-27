@@ -12,6 +12,7 @@ from ..commands import ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
+from .keys import CHORD_FLAGS
 from .mapping import Mapping
 
 WAIT_SLICE_S = 0.05  # how often a `wait` looks whether the user stopped it
@@ -29,6 +30,9 @@ class ExecResult:
     injected: bool = False
     error: str | None = None
     opened_app: str | None = None
+    # With an error: the line is known to have posted nothing (refused before
+    # anything was sent to the app). Any other error may have acted.
+    refused: bool = False
 
 
 class Executor:
@@ -62,6 +66,8 @@ class Executor:
             return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
+            if cmd.verb == "type" and self.held.flags & CHORD_FLAGS and hasattr(self.backend, "chord_codes"):
+                self.backend.chord_codes(cmd.args["text"])  # refuses the whole line before any key
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)

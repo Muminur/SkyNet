@@ -234,16 +234,19 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        # A key or button was down before this line (SessionBrain sets it): a
+        # client lets go of it when a line fails, which is input too.
+        self.holding = False
         # Letting go of a held mouse button (Brain._releasing).
         self.releasing = lambda: False
 
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
-            return ExecResult(cmd, error="dry_run_only")
+            return ExecResult(cmd, error="dry_run_only", refused=True)
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
-            return ExecResult(cmd, error="guide_mode: Guide never acts")
+            return ExecResult(cmd, error="guide_mode: Guide never acts", refused=True)
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -257,7 +260,7 @@ class WireSink(Executor):
         if not self.releasing():  # letting go needs no consent, also when it was just taken back
             s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
+            return ExecResult(cmd, error="stale_target", refused=True)
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -274,11 +277,11 @@ class WireSink(Executor):
             # exactly what it asked for and nothing the client did not send.
             image = crop_png(frame, cmd.args)
             if image is None:
-                return ExecResult(cmd, error="bad_command: nothing to copy in that region")
+                return ExecResult(cmd, error="bad_command: nothing to copy in that region", refused=True)
             item["image"] = image
         if cmd.verb in ELEMENT_REF_VERBS:
             if cmd.args.get("table") is None:
-                return ExecResult(cmd, error="no element table")
+                return ExecResult(cmd, error="no element table", refused=True)
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
             if cmd.args.get("ax_only"):
@@ -293,7 +296,8 @@ class WireSink(Executor):
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
-            return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+            error = (reply or {}).get("error") or "no acknowledgement"
+            return ExecResult(cmd, error=error, refused=not self.holding and posted_nothing(error, s.mode, reply))
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -341,12 +345,21 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "no_shortcut_key": "a key is held down, and a character of that text has no key of its own, so nothing was "
+    "typed. Release the held key first, then type the text.",
     "selection_unverified": "Cmd+A could not be confirmed there (the app may be busy), so its text may not be "
     "selected: anything typed now could be added to the text instead of replacing it. Look at the new screenshot, "
     "then select again before you type, or say what is blocking you.",
 }
 STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+# This many lines in a row refused as stale_target end the task: what is drawn
+# at the target never holds still (a video). planner.rs MAX_STALE.
+MAX_STALE = 5
+# After a stale_target the next turn waits this long for a newer picture. A
+# client whose capture is starting has its first one within about 5 s.
+# planner.rs FRESH_FRAME.
+FRESH_FRAME_S = 10
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -364,6 +377,19 @@ def recoverable(error, mode):
     return RECOVERY_HINTS.get(error.split(":")[0].strip())
 
 
+def posted_nothing(error, mode, reply=None):
+    """Whether the client's refusal is one it gives before it posts anything.
+    Everything else may have acted (planner.rs `hands_off`), also
+    selection_unverified: Cmd+A on macOS fails so after it tried to select.
+    Nor is it so while a key or button is held (WireSink.holding)."""
+    observed = (reply or {}).get("observed")
+    if isinstance(observed, dict) and observed.get("typed"):
+        return False  # part of the text went out first
+    if error.split(":")[0].strip() == "selection_unverified":
+        return False
+    return error == "stale_target" or recoverable(error, mode) is not None
+
+
 def client_to_session(at, frame):
     """A client-clock time on the session clock, offset by the newest frame
     (its client timestamp vs when it reached the brain; on loopback the
@@ -377,6 +403,7 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _stale_streak = 0  # lines in a row refused as stale_target
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -451,6 +478,7 @@ class SessionBrain(Brain):
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
+            self._turn_dropped = True
             self._not_run(cmd)
             if assessment:
                 assessment.cancel()
@@ -461,6 +489,7 @@ class SessionBrain(Brain):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
+        self.executor.holding = bool(s.held or s.state.get("held"))
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
@@ -502,7 +531,14 @@ class SessionBrain(Brain):
             self.interrupt(COMMAND_REJECTED)
             if error == "stale_target":
                 self.feedback.append(STALE_HINT)
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                self._stale_streak += 1
+                if self._stale_streak >= MAX_STALE:
+                    line = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.raw[:60]
+                    self.killswitch.trigger(
+                        f"command failed or denied: {line}: the screen kept changing at its target, "
+                        f"{MAX_STALE} tries in a row"
+                    )
+                elif not await s.ring.wait_for(lambda f: f.seq > frame.seq, FRESH_FRAME_S):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
@@ -514,7 +550,7 @@ class SessionBrain(Brain):
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
-            self._recoveries = 0
+            self._recoveries = self._stale_streak = 0
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:

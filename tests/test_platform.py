@@ -87,8 +87,6 @@ def test_gate_uses_the_clients_platform_not_the_brains(monkeypatch):
     assert win.rule_check(parse_line("press alt+f4")).action == "confirm"
     for line in ("press win+r", "press win+l"):
         assert win.rule_check(parse_line(line)).action == "confirm", line
-    # cmd+backspace is {cmd, delete}; a Windows brain reads the word "delete"
-    # as forward delete (act/keys.py normalize_key).
     assert win.rule_check(parse_line("press cmd+backspace")).action == "confirm", "macOS rules still hold"
     # A Windows client's typed text goes through the Windows shell deny rules.
     assert win.rule_check(parse_line('type "del /f /s /q *"')).action == "deny"

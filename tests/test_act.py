@@ -60,6 +60,44 @@ def test_layout_key_up_uses_original_code():
     assert sent == [((12, True), 0x20000), ((12, False), 0x20000)]
 
 
+@pytest.mark.parametrize("hold", ["hold cmd", "hold control", "hold rightcmd"])
+def test_text_typed_under_a_held_shortcut_key_goes_down_as_its_own_keys(hold):
+    """A unicode event has key code 0: `hold cmd` + `type "d"` could run Cmd+A."""
+    from types import SimpleNamespace
+
+    from skynet.act.quartz import QuartzBackend
+
+    us = {"d": (2, 0), "a": (0, 0), "/": (44, 0), "?": (44, MODIFIER_FLAGS["shift"])}
+    backend = QuartzBackend.__new__(QuartzBackend)
+    backend.source = None
+    backend.down_codes = {}
+    backend.down_flags = {}
+    backend.Q = SimpleNamespace(
+        CGEventCreateKeyboardEvent=lambda source, code, down: (code, down),
+        CGEventKeyboardSetUnicodeString=lambda ev, n, text: None,
+    )
+    sent = []
+    backend._post = lambda event, flags: sent.append((*event, flags))
+    backend.character_stroke = us.__getitem__
+    executor = Executor(backend, SessionClock())
+    asyncio.run(executor.execute(parse_line(hold), None))
+    flags = executor.held.flags
+    sent.clear()
+    assert asyncio.run(executor.execute(parse_line('type "D/ \\n"'), None)).error is None
+    assert sent == [(code, down, flags) for code in (2, 44, 49, 36) for down in (True, False)]
+    # A character with no key of its own: the whole line is refused, nothing goes out.
+    for text in ("d?", "dé", "d⌘"):
+        sent.clear()
+        res = asyncio.run(executor.execute(parse_line(f'type "{text}"'), None))
+        assert "no plain key" in (res.error or "") and not sent and not res.events, text
+    # Without them, and under Shift, it is text.
+    for line in ("release all", "hold shift"):
+        asyncio.run(executor.execute(parse_line(line), None))
+        sent.clear()
+        asyncio.run(executor.execute(parse_line('type "d?"'), None))
+        assert [s[:2] for s in sent] == [(0, True), (0, False)], line
+
+
 def test_parse_combo_plus_and_safety():
     from skynet.safety.gate import SafetyGate
 

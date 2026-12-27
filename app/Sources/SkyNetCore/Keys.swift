@@ -1,7 +1,7 @@
 import Foundation
 
 /// Key names -> macOS virtual key codes (ANSI layout) and modifier flags.
-/// Mirrors `skynet/act/keys.py`.
+/// Mirrors `skynet/act/keys.py`; the shared list of names is protocol/key-names.v1.json.
 public enum Keys {
     public static let codes: [String: UInt16] = [
         // letters
@@ -14,7 +14,7 @@ public enum Keys {
         "=": 24, "+": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
         ".": 47, "`": 50,
         // named keys
-        "return": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53,
+        "return": 36, "tab": 48, "space": 49, "backspace": 51, "escape": 53,
         "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
         "left": 123, "right": 124, "down": 125, "up": 126, "help": 114, "capslock": 57,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
@@ -33,7 +33,9 @@ public enum Keys {
         "⇧": "shift",
         "enter": "return", "ret": "return", "↩": "return",
         "esc": "escape",
-        "backspace": "delete", "bksp": "delete", "del": "forwarddelete",
+        // The name means forward delete everywhere. The key that a Mac labels
+        // "delete" is called backspace here.
+        "bksp": "backspace", "delete": "forwarddelete", "del": "forwarddelete",
         "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup", "page_down": "pagedown",
         "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
         "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",

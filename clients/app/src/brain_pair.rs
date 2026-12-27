@@ -26,7 +26,7 @@ use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::TargetBinding;
 use skynet_client_core::protocol::{FocusKind, Mode};
-use skynet_client_core::transport::WsTransport;
+use skynet_client_core::transport::{Pings, WsTransport};
 
 use crate::session::{Cmd, Event, Notify, Parts, Target, run};
 use crate::supervisor::{BrainConfig, brain_command, owner_token, read_port};
@@ -234,6 +234,17 @@ struct AppRun {
 
 impl AppRun {
     fn start(brain: &TestBrain, target: Target, input: PasswordFocus, binding: Option<TargetBinding>) -> AppRun {
+        Self::start_watched(brain, target, input, binding, None)
+    }
+
+    /// `start`, with a brain that hangs found out by `pings`.
+    fn start_watched(
+        brain: &TestBrain,
+        target: Target,
+        input: PasswordFocus,
+        binding: Option<TargetBinding>,
+        pings: Option<Pings>,
+    ) -> AppRun {
         let dir = scratch("app");
         let journal = Arc::new(Mutex::new(crate::journal::Journal::new(
             Some(dir.join("history.json")),
@@ -256,7 +267,7 @@ impl AppRun {
         let url = brain.url();
         let session = std::thread::spawn(move || {
             run(rx, notify, p2, move |_t| {
-                let transport = WsTransport::connect(&url, Duration::from_secs(5))?;
+                let transport = WsTransport::connect_watched(&url, Duration::from_secs(5), pings)?;
                 let (mut backends, _) = fakes::backends(binding);
                 backends.input = Box::new(input.clone());
                 Ok(Parts { transport, backends, monitor: None, binding, overlay: None, clipboard: None })
@@ -389,6 +400,45 @@ fn a_password_after_a_click_is_never_shown_or_kept_by_the_app_or_the_brain() {
             let _ = std::fs::remove_dir_all(&script_dir);
         }
     }
+}
+
+/// The brain answers pings while a task waits for its model: a model that
+/// takes longer than a hung brain is waited for never costs the connection.
+/// (Here the model is a local server that takes the request and says nothing.)
+#[test]
+fn a_brain_that_waits_for_its_model_is_no_hung_brain() {
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", model.local_addr().unwrap());
+    let (asked, was_asked) = channel();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        while let Ok((c, _)) = model.accept() {
+            open.push(c);
+            if asked.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    let dir = scratch("slow-model");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, format!("[base_urls]\nollama = \"{url}\"\n")).unwrap();
+    let env = vec![
+        ("SKYNET_PROVIDER".to_string(), "ollama:slow".to_string()),
+        ("SKYNET_DECIDER".to_string(), "fake".to_string()),
+    ];
+    let args = ["--config", &config.display().to_string()];
+    let Some(brain) = start_brain(env, Some(owner_token().to_string()), &args) else { return };
+    let limit = Duration::from_secs(10); // (a busy PC stops nobody for that long)
+    let pings = Pings { every: Duration::from_millis(200), limit };
+    let mut app = AppRun::start_watched(&brain, target(Mode::DryRun), PasswordFocus::default(), None, Some(pings));
+    // (Not one of the commands that run without a model.)
+    app.tx.send(Cmd::Ask("compare the two tables on this page".into())).unwrap();
+    assert!(was_asked.recv_timeout(Duration::from_secs(20)).is_ok(), "the model was never asked: {:?}", app.seen.lock().unwrap());
+    std::thread::sleep(limit + Duration::from_secs(3));
+    let seen = app.quit();
+    assert!(!seen.iter().any(|e| matches!(e, Event::Disconnected(_))), "{seen:?}");
+    assert!(!ended(&seen), "the task still waits for its model: {seen:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Drive opens between this app and the brain it started: the session

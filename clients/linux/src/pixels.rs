@@ -68,11 +68,11 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
         // The common X11 and PipeWire layouts already have byte-sized channels.
         // Drop the fourth byte without assembling a word and decoding three masks per pixel.
         if f == PixelFormat::BGRX {
-            out.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+            out.extend(row.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
             continue;
         }
         if f == PixelFormat::RGBX {
-            out.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            out.extend(row.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
             continue;
         }
         for px in row.chunks_exact(bytes) {
@@ -157,9 +157,9 @@ impl Canvas {
                 let y = first + i;
                 if line_of != y {
                     let source = &self.rgb[y * sw * 3..(y + 1) * sw * 3];
-                    for (out, (first, shares)) in line.chunks_exact_mut(3).zip(&columns) {
+                    for (out, (first, shares)) in line.as_chunks_mut::<3>().0.iter_mut().zip(&columns) {
                         let mut sum = [0u64; 3];
-                        for (px, &share) in source[first * 3..].chunks_exact(3).zip(shares) {
+                        for (px, &share) in source[first * 3..].as_chunks::<3>().0.iter().zip(shares) {
                             for (s, &v) in sum.iter_mut().zip(px) {
                                 *s += v as u64 * share;
                             }
@@ -399,11 +399,11 @@ mod tests {
         let mut canvas = Canvas::black(872, 576);
         canvas.rgb.fill(240);
         // The same samples as the core takes from the BGRA pixels.
-        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+        for (i, p) in canvas.rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             p[0] = (i % 251) as u8;
             p[2] = (i % 13) as u8;
         }
-        let bgra: Vec<u8> = canvas.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 0]).collect();
+        let bgra: Vec<u8> = canvas.rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[2], p[1], p[0], 0]).collect();
         assert_eq!(canvas.grid(), FrameGate::grid(&bgra, 872, 576, 872 * 4));
         assert!(Canvas::black(0, 0).grid().is_empty());
 

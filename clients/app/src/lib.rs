@@ -32,6 +32,7 @@ pub mod memory;
 pub mod monitors;
 pub mod notes;
 pub mod onboarding;
+#[cfg(windows)]
 pub mod panels;
 pub mod paths;
 pub mod pill;
@@ -46,6 +47,7 @@ pub mod speech_model;
 pub mod supervisor;
 pub mod targets;
 pub mod tray;
+#[cfg(windows)]
 pub mod ui;
 pub mod update;
 #[cfg(windows)]

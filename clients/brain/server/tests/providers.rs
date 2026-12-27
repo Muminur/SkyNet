@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use common::{Reply, error, serve, serve_full, sse};
 use serde_json::{Value, json};
-use skynet_brain::decider::{Decider, StructuredDecider, risk, step_done, structured_payload, target};
+use skynet_brain::decider::{
+    DecideError, Decider, JevDecider, NemotronDecider, OpenAIDecisions, StructuredDecider, risk, step_done, structured_payload, target,
+};
 use skynet_brain::http::CallError;
 use skynet_brain::provider::{
     Anthropic, ChatCompletions, Cut, Gemini, Image, Message, OpenAIResponses, Provider, Request, Served, anthropic_payload,
@@ -189,6 +191,82 @@ fn an_error_event_says_whether_the_call_can_be_made_again() {
         let e = call(&mut *adapters(&m.base)[i].1).unwrap_err();
         assert_eq!((e.status, e.transient()), (status, status.is_some_and(|s| s != 400)), "{event}");
     }
+}
+
+/// Some gateways put `"error": null` in every chunk: that is no error.
+#[test]
+fn an_error_of_null_in_an_event_is_no_error() {
+    let m = serve(vec![
+        sse(&[json!({"error": null, "choices": [{"delta": {"content": "wait 1\n"}, "finish_reason": "stop"}]})], true),
+        sse(&[json!({"error": null, "candidates": [{"content": {"parts": [{"text": "wait 1\n"}]}, "finishReason": "STOP"}]})], false),
+    ]);
+    let mut all = adapters(&m.base);
+    for i in [0, 4] {
+        let (api, p) = &mut all[i];
+        assert_eq!(call(&mut **p).as_deref(), Ok("wait 1\n"), "{api}");
+        assert_eq!(p.cut(), None, "{api}");
+    }
+}
+
+/// A redirect (a sign-in page, a moved address) and a page that is no event
+/// stream say what they are, not "the model said nothing".
+#[test]
+fn a_redirect_and_a_reply_that_is_no_stream_are_clear_errors() {
+    for i in 0..5 {
+        let api = adapters("")[i].0;
+        let page = |status, content_type| Reply { status, content_type, body: "<html>Sign in</html>".into(), chunk: 4096 };
+        let m = serve_full(vec![
+            (page(302, "text/html"), "Location: https://login.example/?token=abcdefghijklmnop1234567890\r\n", false),
+            (page(307, "text/html"), "", false),
+            (page(200, "text/html; charset=utf-8"), "", false),
+            (Reply { body: String::new(), ..page(200, "application/json") }, "", false),
+        ]);
+        let p = &mut *adapters(&m.base)[i].1;
+        for status in [302, 307] {
+            let e = call(p).unwrap_err();
+            assert_eq!((e.status, e.transient()), (Some(status), false), "{api}");
+            assert!(e.text.starts_with(&format!("HTTP {status} from 127.0.0.1")) && e.text.contains("redirect"), "{api}: {e:?}");
+            assert!(!e.text.contains("token") && !e.text.contains("<html>"), "{api}: {e:?}");
+        }
+        for kind in ["text/html", "application/json"] {
+            let e = call(p).unwrap_err();
+            assert_eq!(e.text, format!("127.0.0.1 sent no stream events (reply type {kind})"), "{api}");
+            assert!(!e.transient(), "{api}: {e:?}");
+        }
+        assert_eq!(m.requests.lock().unwrap().len(), 4, "{api}: nothing is followed or sent again");
+    }
+}
+
+/// The decider services say it as clearly.
+#[test]
+fn a_decider_says_that_it_was_redirected() {
+    for kind in ["openai", "jev", "nemotron"] {
+        let page = Reply { status: 302, content_type: "text/html", body: "<html>Sign in</html>".into(), chunk: 4096 };
+        let m = serve_full(vec![(page, "Location: https://login.example/?token=abcdefghijklmnop1234567890\r\n", false)]);
+        let mut d: Box<dyn Decider> = match kind {
+            "openai" => Box::new(OpenAIDecisions { key: Some(KEY.into()), base_url: m.base.clone() }),
+            "jev" => Box::new(JevDecider::new("m", Some(KEY.into()), &m.base, false)),
+            _ => Box::new(NemotronDecider::new("m", &m.base)),
+        };
+        let e = d.decide(&[step_done()], "x", &[], None).unwrap_err();
+        // An answer of no use from Nemotron makes the gate ask, whatever it is.
+        assert_eq!(matches!(e, DecideError::Malformed(_)), kind == "nemotron", "{kind}: {e}");
+        let e = e.to_string();
+        assert!(e.contains("HTTP 302 from 127.0.0.1: a redirect") && !e.contains("login"), "{kind}: {e}");
+    }
+}
+
+/// A server that sends its stream under another name is read all the same,
+/// and an event stream with nothing in it stays what it was: a cut reply.
+#[test]
+fn only_a_reply_with_no_event_at_all_is_judged_by_its_type() {
+    let as_plain = |r: Reply| Reply { content_type: "text/plain", ..r };
+    let m = serve(vec![as_plain(ending("chat", "wait 1\n", "stop")), ending("chat", "", "stop"), sse(&[], false), as_plain(sse(&[], true))]);
+    let p = &mut *adapters(&m.base)[0].1;
+    assert_eq!((call(p).as_deref(), p.cut()), (Ok("wait 1\n"), None));
+    assert_eq!((call(p).as_deref(), p.cut()), (Ok(""), None));
+    assert_eq!((call(p).as_deref(), p.cut()), (Ok(""), Some(Cut::Closed)));
+    assert_eq!((call(p).as_deref(), p.cut()), (Ok(""), None), "it said [DONE]");
 }
 
 #[test]
@@ -399,7 +477,7 @@ fn gemini_keys_of_both_shapes_go_in_the_header_never_the_url() {
             // A 400 is tried once more without the thinking setting.
             bad_key.clone(),
             bad_key,
-            error(200, r#"{"candidates": [{"content": {"parts": [{"text": "open the menu"}]}}]}"#),
+            error(200, r#"{"candidates": [{"content": {"parts": [{"text": "open the menu"}]}, "finishReason": "STOP"}]}"#),
         ]);
         let base = format!("{}/v1beta", m.base);
         let mut p = Gemini::new("gemini-3.1-flash-lite", Some(key.into()), &base);
