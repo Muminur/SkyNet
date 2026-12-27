@@ -486,7 +486,8 @@ How it is built, what stays after an uninstall and how to sign a release:
 
 ## Tests
 
-Everything that decides something is tested with fakes on any OS:
+Everything that decides something is tested with fakes on any OS, except
+the Slint windows and what fills them (`ui.rs`, `panels.rs`): Windows only.
 
 ```
 cargo test --manifest-path clients/Cargo.toml -p skynet-app --locked
