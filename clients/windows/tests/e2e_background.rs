@@ -26,23 +26,26 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{AxAction, Backends};
+use serde_json::{Value, json};
+use skynet_client_core::backend::{AxAction, Backends, Focused};
 use skynet_client_core::lines::{self, Line};
 use skynet_client_core::plan::{self, Mapping};
-use skynet_client_core::privacy::{self, AxNode, TargetBinding};
-use skynet_client_core::protocol::{AxElement, Mode, OFF_TARGET_UNSENT};
+use skynet_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use skynet_client_core::protocol::{self, AxElement, Mode, OFF_TARGET_UNSENT};
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
-use skynet_windows::win::{self, probe};
+use skynet_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use skynet_client_core::{Client, ClientConfig};
+use skynet_windows::win::{self, focus, probe};
 use skynet_windows::winlist;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GUITHREADINFO, GW_CHILD, GW_HWNDNEXT,
     GetAncestor, GetCursorPos, GetDlgItem, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow,
-    GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic,
+    GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic,
     IsZoomed, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_SHOWMINNOACTIVE, SWP_NOMOVE,
-    SWP_NOSIZE, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_GETTEXT,
+    PostMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_GETTEXT,
     WNDCLASSW, WS_EX_TOPMOST, WS_BORDER, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::w;
@@ -171,8 +174,13 @@ impl Fixture {
     /// foreground, and the fixture no longer holds a new process's right to
     /// take it, as a real app shown at launch (see the fixture's flags).
     fn start(flags: &[&str]) -> Fixture {
+        Fixture::shown(&[&["--inactive"], flags].concat())
+    }
+
+    /// As the person starts an app: Windows gives it the foreground when this
+    /// process may give it.
+    fn shown(flags: &[&str]) -> Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_skynet-fixture"))
-            .arg("--inactive")
             .args(flags)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1675,6 +1683,393 @@ fn input_bound_to_one_fixture_never_reaches_another_in_front() {
     let got = b.drain(300);
     assert!(got.is_empty(), "B got input: {got:?}");
     watch.check(&[&a, &b], "two instances");
+}
+
+/// What a session of `mode` bound to `target` tells of this desktop with a
+/// request: its `client.state`, from the real backends.
+fn told(mode: Mode, target: TargetBinding) -> Value {
+    Told::new(mode, target).state
+}
+
+/// A session of `mode` bound to `target` with the real backends, its brain
+/// played by the test, and the `client.state` told last.
+struct Told {
+    c: Client<MemTransport>,
+    brain: MemTransport,
+    state: Value,
+}
+
+impl Told {
+    fn new(mode: Mode, target: TargetBinding) -> Told {
+        let (c, brain, state) = told_session(mode, target);
+        Told { c, brain, state }
+    }
+
+    /// Runs `line`, which counts on the focus `id`; its result.
+    fn run(&mut self, line: &str, id: &str) -> Value {
+        let cmd = json!({"cmd_id": "c_0001", "line": line, "mode": self.c.cfg.mode, "expect_focus": id});
+        let text = protocol::encode(protocol::ev::COMMANDS, Some("s_1"), 0.0, 2, &json!({"cmds": [cmd]}));
+        self.brain.send_text(text).unwrap();
+        self.c.pump(Duration::from_secs(5)).unwrap();
+        self.pump_until("computer.command.results", 10)["results"][0].clone()
+    }
+
+    /// The next message `kind` within `ms`, the session going on meanwhile.
+    fn pump_until(&mut self, kind: &str, ms: u64) -> Value {
+        let mut found = Value::Null;
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            while let Some(m) = self.brain.recv(Duration::from_millis(1)).unwrap() {
+                if let Incoming::Text(t) = m {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "client.state" {
+                        self.state = v["data"].clone();
+                    }
+                    if v["type"] == kind {
+                        found = v["data"].clone();
+                    }
+                }
+            }
+            if Instant::now() >= end {
+                return found;
+            }
+            self.c.pump(Duration::from_millis(20)).unwrap();
+        }
+    }
+}
+
+fn told_session(mode: Mode, target: TargetBinding) -> (Client<MemTransport>, MemTransport, Value) {
+    let (client_end, mut brain) = mem_pair();
+    let created = json!({"session": "s_1", "brain": "test", "request_pointer": true, "expect_focus": true});
+    brain.send_text(protocol::encode(protocol::ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+    let mut cfg = ClientConfig::new("skynet-test/0.1");
+    cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
+    cfg.scope = CaptureScope::Private { display: 1, binding: target, name: "Bound app".into() };
+    let mut c = Client::new(cfg, client_end, win::backends(Some(target), mode == Mode::Background).unwrap());
+    c.start(Duration::from_secs(5)).unwrap();
+    // Once so that UI Automation has met the fixture; the second is told on.
+    let (mut state, mut took) = (Value::Null, vec![]);
+    for _ in 0..2 {
+        let begun = Instant::now();
+        let frame = c.capture_for_request();
+        took.push(begun.elapsed());
+        assert!(frame.is_ok(), "{frame:?}: {:?}", c.log);
+        let end = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < end {
+            c.pump(Duration::from_millis(20)).unwrap();
+        }
+        while let Some(m) = brain.recv(Duration::from_millis(20)).unwrap() {
+            if let Incoming::Text(t) = m
+                && let v = serde_json::from_str::<Value>(&t).unwrap()
+                && v["type"] == "client.state"
+            {
+                state = v["data"].clone();
+            }
+        }
+    }
+    eprintln!("{mode:?}: a request's frame and state took {took:?}; told {state}");
+    (c, brain, state)
+}
+
+/// One focus read, from its start to its answer.
+fn read_focus(mode: Mode, target: Option<TargetBinding>) -> (Focused, Duration) {
+    let begun = Instant::now();
+    let read = focus::Read::begin(mode, target, None);
+    loop {
+        if let Some(f) = read.answer() {
+            return (f, begun.elapsed());
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5), "a focus read never ended");
+        std::thread::yield_now(); // no sleep: this is timed
+    }
+}
+
+/// `client.state` in Background: the fixture's focused control with its role
+/// and name; a password field as one, without a name; the other fixture's
+/// focus is not told at all.
+#[test]
+fn the_state_tells_the_bound_apps_focus_with_role_and_name() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    for (id, role, name) in [(NAME_ID, "field", "Name"), (BUTTON_ID, "button", "Press me")] {
+        let fx = Fixture::start(&["--topmost", &format!("--focus={id}")]);
+        pump(200);
+        let mut took = vec![];
+        for _ in 0..10 {
+            let (f, t) = read_focus(Mode::Background, Some(fx.target));
+            took.push(t);
+            let Focused::Element { role: r, name: n, owner, .. } = &f else { panic!("{role}: {f:?}") };
+            assert_eq!((r.as_str(), n.as_str(), *owner), (role, name, fx.target));
+        }
+        took.sort();
+        eprintln!("a focus read of the fixture ({role}): median {:?}, slowest {:?}", took[5], took[9]);
+        let state = told(Mode::Background, fx.target);
+        assert_eq!(state["ax_focus"]["role"], role, "{state}");
+        assert_eq!(state["ax_focus"]["title"], name, "{state}");
+    }
+    let fx = Fixture::start(&["--topmost", "--focus=2"]);
+    pump(200);
+    let state = told(Mode::Background, fx.target);
+    assert_eq!(state["ax_focus"], json!({"role": "password", "title": ""}));
+    assert!(!state.to_string().contains(SECRET));
+}
+
+/// `client.state` in Drive: what the system's focus is on, only when that is
+/// in the bound app; of another app in front neither the focus nor the name.
+#[test]
+fn the_state_never_tells_the_focus_or_name_of_another_app() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let bound = Fixture::start(&["--topmost", "--focus=1"]);
+    let other = Fixture::shown(&["--focus=1"]);
+    pump(300);
+    assert_eq!(root(foreground()), other.hwnd, "the second fixture is not in front but {}", describe(foreground()));
+    let mut took = vec![];
+    for _ in 0..10 {
+        let (f, t) = read_focus(Mode::Drive, None);
+        took.push(t);
+        let Focused::Element { role, name, owner, .. } = &f else { panic!("{f:?}") };
+        assert_eq!((role.as_str(), name.as_str(), *owner), ("field", "Name", other.target));
+    }
+    took.sort();
+    eprintln!("a read of the system's focus: median {:?}, slowest {:?}", took[5], took[9]);
+    let begun = Instant::now();
+    let front = focus::front_app().expect("the app in front");
+    eprintln!("the app in front in {:?}: {front:?}", begun.elapsed());
+    assert_eq!(front.owner, other.target);
+
+    let state = told(Mode::Drive, bound.target);
+    assert_eq!((state.get("ax_focus"), &state["frontmost_app"]), (None, &Value::Null), "{state}");
+    assert!(state["held"].is_array(), "a state was told: {state}");
+    let state = told(Mode::Drive, other.target);
+    assert_eq!(state["ax_focus"]["role"], "field", "{state}");
+    assert_eq!((&state["ax_focus"]["title"], &state["frontmost_app"]), (&"Name".into(), &"Bound app".into()), "{state}");
+
+    // A password field in the app in front: told as one only of the bound app.
+    drop(other);
+    let other = Fixture::shown(&["--focus=2"]);
+    pump(300);
+    assert_eq!(read_focus(Mode::Drive, None).0, Focused::Password { owner: other.target });
+    assert_eq!(told(Mode::Drive, bound.target).get("ax_focus"), None);
+}
+
+/// Has the fixture open a window by itself (see its WM_APP), and waits for it.
+fn open_window(fx: &mut Fixture, kind: usize) {
+    // SAFETY: a message to the fixture's own window.
+    unsafe { PostMessageW(Some(fx.hwnd), WM_APP, WPARAM(kind), LPARAM(0)) }.unwrap();
+    fx.wait("its new window", |l| l == "opened");
+    pump(200);
+}
+
+/// The focus on a button in a dialog, and in a window that belongs to another,
+/// is unknown: "OK" does not say what it does. In a plain window of its own it
+/// is another element than the one before, though the app is the same.
+#[test]
+fn a_focus_in_a_dialog_or_an_owned_window_is_unknown() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    for (kind, what) in [(1, "a dialog"), (2, "an owned window"), (3, "a window of its own")] {
+        for mode in [Mode::Background, Mode::Drive] {
+            let mut fx = Fixture::shown(&["--topmost", "--focus=1"]);
+            pump(300);
+            let before = read_focus(mode, Some(fx.target)).0;
+            assert!(before.same(&read_focus(mode, Some(fx.target)).0), "{mode:?}: the same element twice: {before:?}");
+            open_window(&mut fx, kind);
+            let after = read_focus(mode, Some(fx.target)).0;
+            eprintln!("{mode:?}, {what}: {after:?}");
+            assert!(!after.same(&before), "{mode:?}, {what}");
+            if kind == 3 {
+                assert!(matches!(&after, Focused::Element { name, .. } if name == "OK"), "{mode:?}, {what}: {after:?}");
+            } else {
+                assert_eq!(after, Focused::Unknown, "{mode:?}, {what}");
+            }
+        }
+    }
+}
+
+/// The focus moves between the report and the key: the app opened a window of
+/// its own with a default button. Nothing is posted, and the brain is told why
+/// (it then asks: `secure_field.rs`). Where it did not move, the line goes out.
+#[test]
+fn a_key_that_counts_on_the_focus_is_refused_once_it_moved() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let told = |mode, fx: &Fixture| {
+        let s = Told::new(mode, fx.target);
+        let id = s.state["ax_focus"]["id"].as_str().unwrap_or_else(|| panic!("{}", s.state)).to_string();
+        (s, id)
+    };
+    // A session of its own for each line: after a refusal the client has
+    // nothing left to count on, and would refuse without looking.
+    for (kind, line) in [
+        (1, "press return"),
+        (2, "press return"),
+        (3, "press return"),
+        (1, "press space"),
+        (3, "press space"),
+        (1, "type \"c d\""),
+        (3, "type \"c d\""),
+    ] {
+        let mut fx = Fixture::start(&["--report", "--topmost", "--focus=1"]);
+        pump(200);
+        let (mut s, id) = told(Mode::Background, &fx);
+        open_window(&mut fx, kind);
+        let begun = Instant::now();
+        let r = s.run(line, &id);
+        eprintln!("window {kind}, {line}: refused in {:?}", begun.elapsed());
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(protocol::FOCUS_CHANGED)), "{line}: {r}");
+        let got = fx.drain(300);
+        assert!(got.is_empty(), "window {kind}: the fixture got input: {got:?}");
+    }
+    // Drive: the same, before SendInput is called.
+    for line in ["press return", "press space", "type \"c d\""] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        let (mut s, id) = told(Mode::Drive, &fx);
+        open_window(&mut fx, 1);
+        let r = s.run(line, &id);
+        assert_eq!(r["error"], json!(protocol::FOCUS_CHANGED), "{line}: {r}");
+        assert!(fx.drain(300).is_empty(), "{line}");
+    }
+    // Where it did not move, the line goes out, and the field is told again.
+    for (mode, fx) in [
+        (Mode::Background, Fixture::start(&["--report", "--topmost", "--focus=1"])),
+        (Mode::Drive, Fixture::shown(&["--report", "--topmost", "--focus=1"])),
+    ] {
+        let mut fx = fx;
+        pump(300);
+        let (mut s, id) = told(mode, &fx);
+        let r = s.run("type \"a b\"", &id);
+        assert_eq!(r["ok"], true, "{mode:?}: {r}");
+        fx.wait("the text", |l| l == "changed name=a b");
+        s.state = Value::Null;
+        s.pump_until("", 600);
+        assert_eq!(s.state["ax_focus"]["id"], json!(id), "{mode:?}: the same field, soon: {}", s.state);
+        let r = s.run("press return", &id);
+        assert_eq!(r["ok"], true, "{mode:?}: {r}");
+        if mode == Mode::Background {
+            continue;
+        }
+        // Return is no field to rest in: it is told once a dialog had its time.
+        s.state = Value::Null;
+        s.pump_until("", 600);
+        assert_eq!(s.state.get("ax_focus"), None, "{}", s.state);
+        s.pump_until("", 1200);
+        assert_eq!(s.state["ax_focus"]["id"], json!(id), "{}", s.state);
+    }
+}
+
+fn typed(text: &str) -> Vec<plan::PlannedEvent> {
+    vec![plan::PlannedEvent::Unicode { text: text.into() }]
+}
+
+/// Drive types into the system's focus. When that moves inside the window
+/// while the text goes out, the rest stays out: a space must not press a
+/// button, nor letters go on into a password field.
+#[test]
+fn text_stops_when_the_focus_moves_inside_the_window() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let spaced = "ab ".repeat(40);
+    let letters = "a".repeat(120);
+    for (to, text, error) in [
+        (BUTTON_ID, spaced.trim_end(), protocol::FOCUS_MOVED),
+        (BUTTON_ID, letters.as_str(), protocol::FOCUS_MOVED),
+        (PASSWORD_ID, letters.as_str(), protocol::SECURE_FIELD_KEYS),
+    ] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        let mut b = win::backends(Some(fx.target), false).unwrap();
+        let hwnd = fx.hwnd.0 as isize;
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: a message to the fixture's own window.
+            unsafe { PostMessageW(Some(probe::hwnd(hwnd)), WM_APP, WPARAM(10 + to as usize), LPARAM(0)) }.unwrap();
+        });
+        let got = b.input.post(&typed(text), Mode::Drive, Some(fx.target));
+        mover.join().unwrap();
+        let sent = b.input.take_typed();
+        let seen = fx.drain(400);
+        let count = |what: &str| seen.iter().filter(|l| l.starts_with(what)).count();
+        eprintln!("to {to}: {got:?}, {sent:?} of {} typed; {} went on after the move", text.len(), count("changed password"));
+        assert_eq!(got, Err(error.to_string()), "{seen:?}");
+        assert!(sent.is_some_and(|n| n > 0 && n < text.len()), "{sent:?}");
+        assert!(seen.iter().any(|l| l == "moved"), "{seen:?}");
+        assert_eq!(count("pressed"), 0, "a space pressed the button: {seen:?}");
+        // 250 ms of typing at most, and what the looks themselves take.
+        assert!(count("changed password") <= 30, "{seen:?}");
+    }
+}
+
+/// What looking at the focus costs the typing: the same text, and the same
+/// characters with the same pauses between them written out as a line's own
+/// events, which are typed without a look.
+#[test]
+fn looking_at_the_focus_hardly_slows_the_typing() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    // Also where the focus is unknown (a window that belongs to another).
+    for owned in [false, true] {
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        pump(300);
+        if owned {
+            open_window(&mut fx, 4);
+        }
+        let mut b = win::backends(Some(fx.target), false).unwrap();
+        for text in ["hello", "hello big world", &"the quick brown fox ".repeat(5), &"a".repeat(100)] {
+            let n = text.len();
+            let mut plain = vec![];
+            for c in text.chars() {
+                plain.extend([plan::PlannedEvent::Sleep { ms: skynet_windows::keys::type_gap_ms(n) }]);
+                plain.extend(typed(&c.to_string()));
+            }
+            let mut time = |events: &[plan::PlannedEvent]| {
+                let begun = Instant::now();
+                b.input.post(events, Mode::Drive, Some(fx.target)).unwrap();
+                begun.elapsed()
+            };
+            let (without, with) = (time(&plain[1..]), time(&typed(text)));
+            eprintln!("typing {n} characters (owned window {owned}): {without:?} without looks, {with:?} with");
+            assert!(with < without * 2 + Duration::from_millis(150), "{n}: {with:?} against {without:?}");
+        }
+    }
+}
+
+/// Where the pointer is, with the app whose window is under it; nothing over a
+/// window of this process. (The windows move under the pointer, never it.)
+#[test]
+fn the_pointer_is_told_with_the_app_under_it() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut at = POINT::default();
+    // SAFETY: fills `at`.
+    unsafe { GetCursorPos(&mut at) }.unwrap();
+    let under = |h: HWND| {
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        // SAFETY: moves a window of the test under the pointer.
+        unsafe { SetWindowPos(h, Some(HWND_TOPMOST), at.x - 40, at.y - 40, 200, 160, flags) }.unwrap();
+        pump(200);
+    };
+    let fx = Fixture::start(&["--topmost"]);
+    under(fx.hwnd);
+    let p = focus::pointer().expect("over the fixture");
+    assert_eq!((p.x, p.y, p.owner), (f64::from(at.x), f64::from(at.y), Some(fx.target)));
+    let helper = Helper::new([0, 0, 100, 100]);
+    under(helper.hwnd);
+    assert_eq!(focus::pointer(), None, "over a window of this process");
+}
+
+/// A focus read ends in time in an app that does not answer, as unknown.
+#[test]
+fn the_focus_of_an_app_that_does_not_answer_is_unknown() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let fx = Fixture::start(&["--focus=3", "--hang-uia"]);
+    pump(200);
+    let (f, took) = read_focus(Mode::Background, Some(fx.target));
+    assert_eq!(f, Focused::Unknown);
+    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 /// The backends are made again on a new thread after the thread that made

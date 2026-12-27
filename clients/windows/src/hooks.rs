@@ -10,6 +10,7 @@
 //! window messages that never pass through these hooks.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use skynet_client_core::safety::{UserEvent, UserEventKind};
 
@@ -54,11 +55,16 @@ pub fn pumped(get_message: i32) -> Pumped {
 /// seen. The one before stays in for one more round: a key on its way to it
 /// when the new one is put in still arrives. Both see a key meanwhile
 /// ([`Once`]).
+///
+/// The app's talk key hook (`hotkey.rs`) follows the same rule.
 pub struct Renewed<H> {
     now: H,
     before: Option<H>,
     failed: u32,
 }
+
+/// How often a hook is put in anew.
+pub const RENEW: Duration = Duration::from_secs(15);
 
 impl<H> Renewed<H> {
     /// So many failures to renew it in a row count as a lost hook.
@@ -92,26 +98,38 @@ impl<H> Renewed<H> {
 /// usually gets it inside the first one's CallNextHookEx, but it may also come
 /// later, after other events, when a hook of another thread sits between the
 /// two and is slow. An event is told from others by all it says, its time
-/// included: a key does not go down twice in one tick of the clock.
+/// included: a key does not go down twice in one tick of the clock. `A` is
+/// what the hook answered to it, which the second time is the same.
 #[derive(Debug, Default)]
-pub struct Once<E>(VecDeque<E>);
+pub struct Once<E, A = ()>(VecDeque<(E, A)>);
 
-impl<E: PartialEq> Once<E> {
+impl<E: PartialEq, A: Copy> Once<E, A> {
     /// So many events are remembered.
     const LAST: usize = 64;
 
-    pub const fn new() -> Once<E> {
+    pub const fn new() -> Once<E, A> {
         Once(VecDeque::new())
     }
 
+    /// What was answered to `event`; None: it is a new one.
+    pub fn answer(&self, event: &E) -> Option<A> {
+        self.0.iter().find(|(e, _)| e == event).map(|(_, a)| *a)
+    }
+
+    pub fn answered(&mut self, event: E, answer: A) {
+        self.0.truncate(Self::LAST - 1);
+        self.0.push_front((event, answer));
+    }
+}
+
+impl<E: PartialEq> Once<E> {
     /// Whether `event` is a new one.
     pub fn is_new(&mut self, event: E) -> bool {
-        if self.0.contains(&event) {
-            return false;
+        let new = self.answer(&event).is_none();
+        if new {
+            self.answered(event, ());
         }
-        self.0.truncate(Self::LAST - 1);
-        self.0.push_front(event);
-        true
+        new
     }
 }
 
@@ -223,7 +241,7 @@ mod tests {
         // it came up again, as a slow hook between the two lets it: it is no
         // second press.
         let (down, up) = (("esc down", 10), ("esc up", 90));
-        let mut once = Once::new();
+        let mut once: Once<(&str, i32)> = Once::new();
         let seen: Vec<_> = [down, up, up, down, ("esc down", 400), ("esc down", 400)]
             .into_iter()
             .filter(|e| once.is_new(*e))
@@ -233,6 +251,10 @@ mod tests {
             assert!(once.is_new(("move", i)));
         }
         assert!(once.0.len() <= Once::<(&str, i32)>::LAST);
+        // The talk key was kept from the app: the older hook keeps it too.
+        let mut once: Once<i32, bool> = Once::new();
+        once.answered(1, true);
+        assert_eq!((once.answer(&1), once.answer(&2)), (Some(true), None));
     }
 
     #[test]

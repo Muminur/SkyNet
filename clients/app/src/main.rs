@@ -2248,7 +2248,9 @@ mod app {
                 if text.trim().is_empty() {
                     return true;
                 }
-                let asked = session::asked_now(Cmd::Ask(text.to_string())); // looking for the app may take a while
+                // Where the pointer is now: looking for the app may take a while.
+                let pointer = skynet_windows::win::focus::pointer();
+                let asked = session::asked_now(session::pointing(pointer, Cmd::Ask(text.to_string())));
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow().clone();
                 let refused = bind_first(&s).or_else(|| lock(&changes).not_sent().map(str::to_owned));
@@ -3101,6 +3103,7 @@ mod app {
                                 p.set_talking(false);
                             }
                             let Some(l) = talking.borrow_mut().take() else { continue };
+                            let pointer = skynet_windows::win::focus::pointer(); // "click" means there
                             if settings.borrow().mode == "drive" {
                                 // As for a typed request: keys go to the person's window.
                                 skynet_windows::win::front::give_back();
@@ -3110,7 +3113,7 @@ mod app {
                             // (As running from here: it is on its way.)
                             lock(&changes).asked(Instant::now());
                             std::thread::spawn(move || {
-                                if l.finish() {
+                                if l.finish_at(pointer) {
                                     return;
                                 }
                                 lock(&changes).not_asked();

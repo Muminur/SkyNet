@@ -185,6 +185,70 @@ fn bad_events_get_an_error_and_the_session_stays_open() {
     assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event", "unknown media kind");
 }
 
+/// A frame of the whole display 1 (1280x720 points), 1280x800 pixels.
+fn frame(ws: &mut WebSocket<TcpStream>, seq: u32) {
+    let mut bin = vec![1u8];
+    bin.extend((f64::from(seq) * 0.1).to_be_bytes());
+    bin.extend(seq.to_be_bytes());
+    bin.extend(fakes::FIXTURE_JPEG);
+    ws.send(Message::binary(bin)).unwrap();
+    send(ws, "media.frame.meta", json!({"seq": seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0}));
+}
+
+/// The lines of the next request, each answered as done.
+fn lines_of(ws: &mut WebSocket<TcpStream>) -> Vec<String> {
+    let v = until(ws, "computer.commands").unwrap();
+    let cmds = v["data"]["cmds"].as_array().unwrap();
+    let results: Vec<Value> = cmds.iter().map(|c| json!({"cmd_id": c["cmd_id"], "ok": true, "at": 1.0})).collect();
+    send(ws, "computer.command.results", json!({"results": results}));
+    cmds.iter().map(|c| c["line"].as_str().unwrap().to_string()).collect()
+}
+
+/// "click" and "scroll down" land where the pointer was when the person asked,
+/// for that request only. A client that sends no pointer (an older one) and
+/// one that sends its state without one work as before.
+#[test]
+fn an_instant_click_lands_where_the_pointer_was_with_that_request() {
+    let b = start(None);
+    let mut ws = b.raw("/v1/session");
+    send(&mut ws, "session.create", create("dry-run", json!({})));
+    assert_eq!(until(&mut ws, "session.created").unwrap()["data"]["request_pointer"], true);
+    send(&mut ws, "client.state", json!({"held": [], "frontmost_app": null}));
+    send(&mut ws, "client.state", json!({"held": [], "frontmost_app": null, "pointer": {"x": 5, "y": 5}}));
+    frame(&mut ws, 1);
+    send(&mut ws, "input.text.append", json!({"text": "click", "pointer": {"x": 640, "y": 360}}));
+    assert_eq!(lines_of(&mut ws), ["click 640 400"]);
+    let done = |ws: &mut WebSocket<TcpStream>| while until(ws, "task.updated").unwrap()["data"]["state"] != "done" {};
+    done(&mut ws);
+    // Nothing of that pointer, nor of the state's, is left for the next one;
+    // and off that display it is not over the screen the brain sees.
+    // (Told of the end of a task, the brain may still be ending its thread and
+    // refuse the next request for a moment: asked again then.)
+    for refused in [json!({"text": "click"}), json!({"text": "click", "pointer": {"x": -10, "y": 360}})] {
+        let e = (0..100)
+            .find_map(|_| {
+                send(&mut ws, "input.text.append", refused.clone());
+                let e = until(&mut ws, "error").unwrap();
+                if e["data"]["code"] != "bad_event" {
+                    return Some(e);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            })
+            .expect("the brain stayed busy");
+        assert_eq!(e["data"]["code"], "instant", "{e}");
+        assert!(e["data"]["message"].as_str().unwrap().contains("pointer"), "{e}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    send(&mut ws, "input.text.append", json!({"text": "scroll down", "pointer": {"x": 128, "y": 72}}));
+    assert!(lines_of(&mut ws)[0].starts_with("scroll 128 80 "));
+    done(&mut ws);
+    send(&mut ws, "input.audio.end", json!({"pointer": {"x": 1, "y": 1}}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "audio_empty");
+    send(&mut ws, "input.audio.end", json!({"pointer": {"x": 1}}));
+    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "bad_event");
+}
+
 #[test]
 fn the_scripted_planner_never_acts_outside_dry_run_without_a_target_app() {
     let b = start(None);

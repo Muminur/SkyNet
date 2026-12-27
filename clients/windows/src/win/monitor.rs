@@ -20,11 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_TIMER,
 };
 
-use crate::hooks::{self, Once, Pumped, Renewed};
-
-/// How often the hooks are put in anew: as often as the app's own
-/// (`hotkey.rs`).
-const RENEW: Duration = Duration::from_secs(15);
+use crate::hooks::{self, Once, Pumped, RENEW, Renewed};
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread, or the hooks cannot be

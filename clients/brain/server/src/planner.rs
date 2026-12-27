@@ -27,9 +27,9 @@ use serde_json::{Map, Value, json};
 
 use crate::decider::Decider;
 use crate::frames::Frame;
-use crate::gate::{AX_FOCUS_FAILED, Gate, SECURE_ENTRY, Verdict, command_element, element_describe, secure_reason};
+use crate::gate::{AX_FOCUS_FAILED, Gate, SECURE_ENTRY, UNKNOWN_FOCUS, Verdict, command_element, element_describe, secure_reason};
 use skynet_protocol::{
-    CONFIRM_SECURE_UNCHECKED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, password_refusal,
+    CAP_FOCUS_ID, CONFIRM_SECURE_UNCHECKED, FOCUS_CHANGED, FocusKind, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_UNCHECKED, password_refusal,
     safe_key_error, secure_refusal,
 };
 use crate::instant::{self, Intent};
@@ -37,7 +37,7 @@ use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
 use crate::http::CallError;
 use crate::provider::{Cut, Image, Message, Provider, Request, unreadable_reply};
-use crate::session::{Cancelled, Session};
+use crate::session::{Cancelled, Session, State};
 
 const MUTATING: &[&str] = &[
     "click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "el_press", "el_type", "el_focus",
@@ -84,6 +84,9 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(
 /// server that asks for more ends the task, and the user is told how long.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
 const FOCUS_REPORT_LAG_S: f64 = 1.2;
+/// The most a line waits for the client (`focus.id`) to say what has the focus
+/// after the line before: its last look comes 1.35 s after that one.
+const FOCUS_REPORT_WAIT: Duration = Duration::from_millis(2200);
 const DONE_THRESHOLD: f64 = 0.5;
 const EARLY_DONE_THRESHOLD: f64 = 0.8;
 /// What the model is told about a `done` written in the same reply as an
@@ -173,12 +176,13 @@ const RECOVERY_MESSAGES: &[(&str, &str)] = &[
         "the app did not accept the click or keys sent to it, and part of the line may have reached it. Look at the \
          new screenshot before you act again, then try another way, or say what is blocking you.",
     ),
+
 ];
 
 /// The failures above that are raised by a call that was already under way,
 /// so the line may have partly reached the app. The others are refused before
 /// anything is posted.
-const MAY_HAVE_POSTED: &[&str] = &["uia: act:", "input: post:"];
+const MAY_HAVE_POSTED: &[&str] = &["uia: act:", "input: post:", "focus_moved:"];
 
 fn is(verb: &str, set: &[&str]) -> bool {
     set.contains(&verb)
@@ -233,6 +237,37 @@ fn scroll_left(line: &str, observed: &Value) -> Option<String> {
         "{line} went only part of the way, as far as one line scrolls: {dx} {dy} pixels are left. Look at the new \
          screenshot, then scroll again if you still need to."
     ))
+}
+
+/// The focused element the client told, while it counts: newer than the last
+/// line that may have moved it. A client with `focus.id` waits itself until
+/// the app had time for that; another's report counts only `FOCUS_REPORT_LAG_S`
+/// after the line. And its `id`, of the same report.
+fn focus_of(st: &State) -> Option<(Map<String, Value>, Option<String>)> {
+    if !st.capabilities.contains(CAP_FOCUS_ID) && st.state_t < st.focus_moved_t + FOCUS_REPORT_LAG_S {
+        return None;
+    }
+    let f = st.client_state.get("ax_focus")?.as_object()?;
+    let after = f
+        .get("after_cmd")
+        .and_then(Value::as_str)
+        .and_then(|c| c.strip_prefix("c_"))
+        .filter(|d| d.len() <= 22 && d.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|d| d.parse::<u64>().ok())
+        .unwrap_or(0);
+    if after < st.focus_moved_serial || after > st.serial {
+        return None;
+    }
+    let role = clean_text(f.get("role"))?;
+    let mut el = Map::new();
+    el.insert("role".into(), Value::String(role.chars().take(64).collect()));
+    if let Some(t) = clean_text(f.get("title")) {
+        el.insert("title".into(), Value::String(t));
+    }
+    if let Some(c) = clean_text(f.get("context")) {
+        el.insert("dialog".into(), Value::String(c));
+    }
+    Some((el, f.get("id").and_then(Value::as_str).map(str::to_string)))
 }
 
 /// A line after which keyboard focus may be somewhere else.
@@ -369,6 +404,11 @@ pub struct Plan {
     pub held: Vec<String>,
     /// The keyboard focus is a password field when the line runs.
     pub secure_focus: bool,
+    /// What the line presses is what the client says has the focus, asked when
+    /// the line's turn comes (`Brain::placed`).
+    pub presses: bool,
+    /// Its `ax_focus.id`, which the client checks right before it posts.
+    pub told: Option<String>,
 }
 
 pub struct Brain {
@@ -442,6 +482,8 @@ pub struct Brain {
     pointer_at: Option<(i64, i64)>,
     planned_held: BTreeSet<String>,
     client_stale: bool,
+    /// `expect_focus` of the next line sent (`Plan::told`).
+    expect: Option<String>,
     /// The keyboard focus is a password field: the client reported it so,
     /// and the lines since only typed into it.
     focus_secure: bool,
@@ -669,6 +711,7 @@ impl Brain {
             pointer_at: None,
             planned_held: BTreeSet::new(),
             client_stale: false,
+            expect: None,
             focus_secure: false,
             last_mutating: None,
             last_dispatch_t: None,
@@ -919,8 +962,10 @@ impl Brain {
         for (line, masked) in lines {
             out = out.replace(line.as_str(), masked);
         }
-        for secret in &self.secrets {
-            out = out.replace(secret.as_str(), crate::redact::PASSWORD_MASK);
+        let mut forms: Vec<String> = self.secrets.iter().flat_map(|s| spellings(s)).collect();
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for form in forms {
+            out = out.replace(form.as_str(), crate::redact::PASSWORD_MASK);
         }
         out
     }
@@ -962,39 +1007,50 @@ impl Brain {
     }
 
     /// The focused element of the target as the client last reported it,
-    /// when that report is newer than the last line that moved focus.
-    fn client_focus(&self) -> Option<Map<String, Value>> {
-        let st = self.s.lock();
-        if st.state_t < st.focus_moved_t + FOCUS_REPORT_LAG_S {
-            return None;
-        }
-        let f = st.client_state.get("ax_focus")?.as_object()?;
-        let after = f
-            .get("after_cmd")
-            .and_then(Value::as_str)
-            .and_then(|c| c.strip_prefix("c_"))
-            .filter(|d| d.len() <= 22 && d.chars().all(|c| c.is_ascii_digit()))
-            .and_then(|d| d.parse::<u64>().ok())
-            .unwrap_or(0);
-        if after < st.focus_moved_serial || after > st.serial {
-            return None;
-        }
-        let role = clean_text(f.get("role"))?;
-        let mut el = Map::new();
-        el.insert("role".into(), Value::String(role.chars().take(64).collect()));
-        if let Some(t) = clean_text(f.get("title")) {
-            el.insert("title".into(), Value::String(t));
-        }
-        if let Some(c) = clean_text(f.get("context")) {
-            el.insert("dialog".into(), Value::String(c));
-        }
-        Some(el)
+    /// when that report is newer than the last line that moved focus; and its
+    /// `id`, of the same report.
+    fn client_focus(&self) -> Option<(Map<String, Value>, Option<String>)> {
+        focus_of(&self.s.lock())
     }
 
+    /// The client tells the focus with an id, or not at all (`focus.id`): then
+    /// nothing remembered here says what a Return presses.
+    fn focus_ids(&self) -> bool {
+        self.s.lock().capabilities.contains(CAP_FOCUS_ID)
+    }
+
+    /// `plan` with what a line that presses the focus lands on, for a client
+    /// with `focus.id`. Its report comes a moment after the line before this
+    /// one: waited for, since without it the user would be asked. Text with a
+    /// Tab or line break in it is always asked about: the client looks before
+    /// the text, and the key comes after (`press return` is a line of its own).
+    fn placed(&self, cmd: &Command, mut plan: Plan, asks: bool) -> Result<Plan, Cancelled> {
+        if !plan.presses {
+            return Ok(plan);
+        }
+        let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("");
+        let goes_on = skynet_gate::rules::has_line_break(text) || crate::gate::leaves_field_at(text).is_some();
+        if asks && !goes_on {
+            self.s.wait_until(self.cancel(), FOCUS_REPORT_WAIT, |st| {
+                (focus_of(st).is_some() || st.state_t >= st.focus_moved_t + FOCUS_REPORT_LAG_S).then_some(())
+            })?;
+        }
+        match self.client_focus() {
+            Some((f, _)) if crate::gate::secure_element(&f) => plan.secure_focus = true,
+            Some((f, Some(id))) if !goes_on => (plan.targets, plan.told) = (vec![f], Some(id)),
+            _ => {}
+        }
+        Ok(plan)
+    }
+    /// What a line that presses the focus lands on, for a client without
+    /// `focus.id`: the field planned to have it. The client's report may be
+    /// old by the time the line is posted, and it cannot check it then: it is
+    /// one more reason to ask, and never why nobody is asked.
     fn focused(&self) -> Vec<Map<String, Value>> {
         let mut out: Vec<Map<String, Value>> = self.focus.iter().cloned().collect();
         if !self.client_stale
-            && let Some(f) = self.client_focus()
+            && let Some((f, _)) = self.client_focus()
+            && (!out.is_empty() || crate::gate::secure_element(&f))
         {
             out.push(f);
         }
@@ -1014,8 +1070,9 @@ impl Brain {
         let text = a.get("text").and_then(Value::as_str).unwrap_or("");
         // Before this line moves it: is the focus a password field?
         let secure_focus = self.focus_secure
-            || (!self.client_stale && self.client_focus().is_some_and(|f| crate::gate::secure_element(&f)));
+            || (!self.client_stale && self.client_focus().is_some_and(|(f, _)| crate::gate::secure_element(&f)));
         let mut out: Vec<Option<Map<String, Value>>> = vec![];
+        let mut presses = false;
         if matches!(v, "click" | "double") && a.contains_key("x") {
             out.push(self.hit(cmd.int("x"), cmd.int("y")));
         } else if v == "drag" {
@@ -1026,7 +1083,11 @@ impl Brain {
         {
             out.push(self.hit(x, y));
         } else if focus_key || (v == "type" && text.chars().any(|c| matches!(c, ' ' | '\n' | '\r'))) {
-            out.extend(self.focused().into_iter().map(Some));
+            if self.focus_ids() {
+                presses = true;
+            } else {
+                out.extend(self.focused().into_iter().map(Some));
+            }
         }
         let targets: Vec<Map<String, Value>> = out.into_iter().flatten().collect();
         if matches!(v, "move" | "click" | "double" | "scroll") && a.contains_key("x") {
@@ -1051,7 +1112,12 @@ impl Brain {
                 && v == "type"
                 && crate::gate::leaves_field_at(text).is_none()
                 && !skynet_gate::rules::has_line_break(text);
-            if matches!(v, "el_type" | "type") && crate::gate::leaves_field_at(text).is_some() {
+            if (matches!(v, "el_type" | "type") && crate::gate::leaves_field_at(text).is_some())
+                || skynet_gate::rules::has_line_break(text)
+                || ks.iter().any(|k| k == "return")
+                || key.as_deref() == Some("return")
+            {
+                // (A Return may open a dialog.)
                 self.focus = None;
             } else if matches!(v, "el_focus" | "el_type") {
                 self.focus = a.get("element").and_then(Value::as_object).cloned();
@@ -1070,7 +1136,7 @@ impl Brain {
                 self.focus = None;
             }
         }
-        Plan { targets, held, secure_focus }
+        Plan { targets, held, secure_focus, presses, told: None }
     }
 
     // ---------------------------------------------------------------- one line
@@ -1093,6 +1159,28 @@ impl Brain {
         if is_any_draw_verb(&cmd.verb) {
             self.lane().budget.release(&cmd.verb, &cmd.args);
         }
+    }
+
+    /// A stop skips this line before it is sent (`_skip_stopped`). A hold or
+    /// release the gate counted (`held`: before and after it) never reached the
+    /// client, so it is counted back, unless everything was let go meanwhile.
+    fn skipped(&mut self, cmd: &Command, verdict: Action, held: &(BTreeSet<String>, BTreeSet<String>)) -> Outcome {
+        {
+            let mut st = self.s.lock();
+            if st.gate_held == held.1 {
+                st.gate_held = held.0.clone();
+            }
+        }
+        self.release_draw(cmd);
+        self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
+        Outcome { verdict: Some(verdict), error: None, skipped: true, soft: false }
+    }
+
+    /// The keys the client reports as down, as the gate names them; None: it
+    /// reports none that can be read.
+    fn client_holds(&self) -> Option<BTreeSet<String>> {
+        let names: Vec<String> = serde_json::from_value(self.s.lock().client_state.get("held")?.clone()).ok()?;
+        Some(skynet_gate::rules::reported_held(Some(&names), cfg!(windows)))
     }
 
     fn repeats(&mut self, cmd: &Command) -> Result<bool, Cancelled> {
@@ -1427,6 +1515,7 @@ impl Brain {
         };
         // Before the gate counts this line's own hold or release.
         self.holding = !held.is_empty() || reported.as_ref().is_none_or(|r| !r.is_empty());
+        let plan = self.placed(cmd, plan, live && confirmations)?;
         // Keys for the keyboard focus, in a mode that posts them: a client that can tell is asked
         // first whether the focus is a password field (`focus.kind`). A password field, or a
         // focus it could not check, is asked about with its own reason, before any risk call.
@@ -1469,6 +1558,8 @@ impl Brain {
         let mut secure_ok = false;
         // The pill the user said yes to was "could not check" (not "a password field").
         let mut pill_unchecked = false;
+        // Nobody is asked, because of the focus the client told: it checks that when it posts.
+        let expect = plan.told.clone().filter(|_| live && confirmations && verdict.action == Action::Allow);
         if secure_reason(&verdict.reason) {
             // From here on the line is told masked, to the user at the pill and everywhere else.
             self.mark_for(cmd, &verdict.reason);
@@ -1504,8 +1595,10 @@ impl Brain {
                 soft: false,
             });
         }
-        {
+        // What counts as held before and after this line is counted.
+        let held_was = {
             let mut st = s.lock();
+            let before = st.gate_held.clone();
             let mut gate = Gate::new(
                 &platform,
                 live,
@@ -1520,21 +1613,36 @@ impl Brain {
             gate.note_ran(cmd, &mut line);
             st.gate_held = gate.rules.held.clone();
             st.typed_line = line;
-        }
+            (before, st.gate_held.clone())
+        };
         if self.stopping() {
-            self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-            return Ok(Outcome {
-                verdict: Some(verdict.action),
-                error: None,
-                skipped: true,
-                soft: false,
-            });
+            return Ok(self.skipped(cmd, verdict.action, &held_was));
         }
         let changes0 = s.lock().ring.changes;
         // The line the client was last sent: this one, or the rest of it after a partial refusal.
         let mut sent = cmd.clone();
+        self.expect = expect;
         let (mut error, mut client_t) = self.execute(cmd, cmd_id, frame, verdict.fast, secure_ok)?;
+        // (Not with a key or button held: the client let go of it, and the line would be another.)
+        if self.from_client
+            && !self.holding
+            && self.last_typed.unwrap_or(0) == 0
+            && error.as_deref().is_some_and(|e| e.starts_with(FOCUS_CHANGED))
+        {
+            // Something else has the focus by now, or may have: asked as for any unknown one.
+            verdict = Verdict::new(Action::Confirm, UNKNOWN_FOCUS);
+            s.emit(ev::SAFETY_FINISHED, json!({"cmd_id": cmd_id, "outcome": "confirm", "reason": UNKNOWN_FOCUS}));
+            if !self.ask(cmd, cmd_id, &verdict)? {
+                verdict = Verdict::new(Action::Deny, format!("{UNKNOWN_FOCUS} (not confirmed)"));
+                (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
+                self.from_client = false;
+            } else if self.stopping() {
+                return Ok(self.skipped(cmd, Action::Allow, &held_was));
+            } else {
+                verdict = Verdict::new(Action::Allow, format!("{UNKNOWN_FOCUS} (confirmed by user)"));
+                (error, client_t) = self.execute(cmd, cmd_id, frame, false, false)?;
+            }
+        }
         if verdict.fast && error.as_deref().is_some_and(|e| e.starts_with(AX_FOCUS_FAILED)) {
             // The fast path assumed AX focus. The field refused it, and the
             // client did not fall back to a click or keys at the element's
@@ -1595,14 +1703,7 @@ impl Brain {
                 (error, client_t) = (Some(format!("denied: {}", self.outside(cmd, &verdict.reason))), None);
                 self.from_client = false;
             } else if self.stopping() {
-                self.release_draw(cmd);
-                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                return Ok(Outcome {
-                    verdict: Some(verdict.action),
-                    error: None,
-                    skipped: true,
-                    soft: false,
-                });
+                return Ok(self.skipped(cmd, verdict.action, &held_was));
             } else {
                 (error, client_t) = self.execute(cmd, cmd_id, frame, false, secure_ok)?;
             }
@@ -1649,14 +1750,7 @@ impl Brain {
                         (error, client_t) = (Some(format!("denied: {}", verdict.reason)), None);
                         self.from_client = false;
                     } else if self.stopping() {
-                        self.release_draw(cmd);
-                        self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                        return Ok(Outcome {
-                            verdict: Some(Action::Allow),
-                            error: None,
-                            skipped: true,
-                            soft: false,
-                        });
+                        return Ok(self.skipped(cmd, Action::Allow, &held_was));
                     } else {
                         verdict = Verdict::new(Action::Allow, format!("{reason} (confirmed by user)"));
                         secure_ok = true;
@@ -1680,6 +1774,12 @@ impl Brain {
             // lets it. Once only: sent unflagged, the client never answers this again.
             self.unmark_unsure(cmd);
             self.unmark_unsure(&sent);
+            // (The focus the client told is from before all this: unknown by now.)
+            let mut plan = plan.clone();
+            if plan.told.take().is_some() {
+                plan.targets.clear();
+            }
+            plan.presses = false;
             let mut again = self.assess_plain(&sent, &plan, &under, &context, frame, &held, &line);
             let outcome = match again.action {
                 Action::Deny => "block",
@@ -1712,15 +1812,9 @@ impl Brain {
                 });
             }
             if self.stopping() {
-                self.release_draw(cmd);
-                self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-                return Ok(Outcome {
-                    verdict: Some(Action::Allow),
-                    error: None,
-                    skipped: true,
-                    soft: false,
-                });
+                return Ok(self.skipped(cmd, Action::Allow, &held_was));
             }
+
             (error, client_t) = self.execute(&sent, cmd_id, frame, false, false)?;
             if self.from_client && error.as_deref().is_some_and(password_refusal) {
                 // The focus moved to a password field meanwhile: a password entry after all.
@@ -1748,16 +1842,10 @@ impl Brain {
             error = error.map(|e| safe_key_error(&e));
         }
         if error.as_deref() == Some(STOPPED_BEFORE_SEND) {
-            self.release_draw(cmd);
-            self.confirmed.push(format!("{} (skipped: interrupted)", self.shown(cmd)));
-            return Ok(Outcome {
-                verdict: Some(verdict.action),
-                error: None,
-                skipped: true,
-                soft: false,
-            });
+            return Ok(self.skipped(cmd, verdict.action, &held_was));
         }
-        if moves_focus(cmd) {
+        // (A line that was refused here never reached the client, and moved nothing.)
+        if moves_focus(cmd) && s.lock().sent_cmd_id.as_deref() == Some(cmd_id) {
             let mut st = s.lock();
             st.focus_moved_t = s.now();
             st.focus_moved_serial = st.serial;
@@ -2004,6 +2092,7 @@ impl Brain {
     ) -> Result<(Option<String>, Option<f64>), Cancelled> {
         self.from_client = false;
         self.last_typed = None;
+        let expect = self.expect.take();
         let s = self.s.clone();
         let mode = s.lock().mode.clone();
         // The one place a line goes to the client: the Demo model's never
@@ -2049,6 +2138,9 @@ impl Brain {
         if secure_ok {
             item["secure_ok"] = json!(true);
         }
+        if let Some(id) = expect {
+            item["expect_focus"] = json!(id);
+        }
         if cmd.verb == "copy" {
             // The picture is cut from the frame the model looked at, so it is
             // exactly what it asked for and nothing the client did not send.
@@ -2070,6 +2162,7 @@ impl Brain {
         if self.stopping() || self.cancel.load(Ordering::SeqCst) {
             return Ok((Some(STOPPED_BEFORE_SEND.into()), None));
         }
+        let down = self.client_holds();
         s.lock().sent_cmd_id = Some(cmd_id.to_string());
         let (posted_before, sent_t) = (std::mem::replace(&mut self.line_posted, true), s.now());
         let reply = s.request(
@@ -2080,6 +2173,11 @@ impl Brain {
             self.cancel(),
         )?;
         self.line_ack_s += s.now() - sent_t;
+        // A client lets go of what it holds when a line fails, and says so before the result:
+        // what it reported down before this line and no more is not held.
+        if cmd.verb != "hold" && let (Some(before), Some(now)) = (down, self.client_holds()) {
+            s.lock().gate_held.retain(|k| !before.contains(k) || now.contains(k));
+        }
         let reply = match reply {
             Some(r) if r.get("ok") == Some(&Value::Bool(true)) => r,
             other => {
@@ -2268,6 +2366,7 @@ impl Brain {
         let frame = frames.last().cloned().ok_or(TurnError::Model("no frame".into()))?;
         self.table = self.element_table(&frame)?;
         self.client_stale = false;
+        self.focus = None; // the app may have moved it while the model thought
         self.focus_secure = false;
         {
             let mut lane = self.draw_lane.lock().unwrap_or_else(|e| e.into_inner());
@@ -3171,7 +3270,12 @@ impl Brain {
     /// Direct lines (instant commands, Insert): each through the gate and the
     /// client, stopping at the first refusal.
     pub fn raw(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
-        let frame = self.s.lock().ring.newest().cloned().ok_or("need a frame and at least one command")?;
+        self.raw_on(lines, None)
+    }
+
+    /// `raw` for lines planned on `seen` (their points are its pixels); None: the newest frame.
+    pub fn raw_on(&mut self, lines: &[String], seen: Option<Frame>) -> Result<Vec<String>, String> {
+        let frame = seen.or_else(|| self.s.lock().ring.newest().cloned()).ok_or("need a frame and at least one command")?;
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
         }
@@ -3823,12 +3927,34 @@ fn instant_reason(why: &str) -> String {
     INSTANT_ERRORS.iter().find(|(c, _)| *c == code).map_or(why.to_string(), |(_, m)| m.to_string())
 }
 
-/// The job of an instant command (`Session.run_instant`).
+/// How `secret` may be written: as it is, and as a command line spells it
+/// (quotes and backslashes escaped, line breaks and tabs too, and perhaps the
+/// other quote), each also without the Enter or Tab typed after it. The rule
+/// of the app's `session::spellings`; the two stay the same.
+fn spellings(secret: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for s in [secret, secret.trim_end_matches(['\r', '\n', '\t'])] {
+        if s.chars().count() < MIN_SCRUBBED_SECRET.max(skynet_protocol::MIN_SECRET_CHARS) {
+            continue;
+        }
+        let double = s.replace('\\', "\\\\").replace('"', "\\\"");
+        let single = s.replace('\\', "\\\\").replace('\'', "\\'");
+        let both = double.replace('\'', "\\'");
+        out.extend([double.clone(), s.to_string()]);
+        out.extend([double, single, both].map(|t| t.replace('\n', "\\n").replace('\t', "\\t")));
+    }
+    out.into_iter().collect()
+}
+
+/// The job of an instant command (`Session.run_instant`). `pointer`: where the
+/// person's pointer was when they asked, on the desktop; None: not known, or
+/// not over what the client captures.
 pub fn run_instant(
     s: Arc<Session>,
     task_id: i64,
     title: String,
     intent: Intent,
+    pointer: Option<skynet_protocol::brain::Point>,
     decider: Box<dyn Decider>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -3849,7 +3975,22 @@ pub fn run_instant(
             s.error("instant", msg);
             return Ok(());
         };
-        let lines = match instant::plan(&intent, frame.width as i64, frame.height as i64, None) {
+        // Where the frame lies on the desktop comes right behind it (`media.frame.meta`).
+        let frame = match pointer {
+            Some(_) => s
+                .wait_until(Some(&cancel), Duration::from_secs_f64(crate::frames::META_WAIT_S), |st| {
+                    st.ring.newest().filter(|f| f.region.is_some() || f.captured.is_some()).cloned()
+                })?
+                .unwrap_or(frame),
+            None => frame,
+        };
+        let at = pointer.and_then(|p| {
+            let st = s.lock();
+            // An app's picture maps by its own region only, never as if it were the display.
+            let placed = frame.region.is_some() || !st.private_capture();
+            placed.then(|| instant::pointer_in_frame(p.x, p.y, &frame, &st.displays)).flatten()
+        });
+        let lines = match instant::plan(&intent, frame.width as i64, frame.height as i64, at) {
             Ok(l) => l,
             Err(e) => {
                 fail(&e.0);
@@ -3870,7 +4011,7 @@ pub fn run_instant(
                 return Ok(());
             }
         };
-        let ran = b.raw(&lines);
+        let ran = b.raw_on(&lines, Some(frame.clone()));
         b.check()?;
         if let Err(e) = ran {
             fail(&format!("Task failed: {e}"));
@@ -4041,8 +4182,8 @@ mod tests {
 
     #[test]
     fn a_failed_call_may_have_reached_the_app_but_a_refusal_never_did() {
-        for e in ["uia: act: The element is not available.", "input: post: Access is denied."] {
-            assert!(may_have_posted(e), "{e}");
+        for e in ["uia: act: The element is not available.", "input: post: Access is denied.", skynet_protocol::FOCUS_MOVED] {
+            assert!(may_have_posted(e) && !hands_off(e, "background") && !posted_nothing(e, "background"), "{e}");
         }
         assert!(may_have_posted("off_target_window"), "an older client does not say how far the line got");
         for e in [OFF_TARGET_UNSENT, NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
@@ -4211,6 +4352,11 @@ mod tests {
             "command failed or denied: type \"•••••••\": input: could not type •••••••"
         );
         assert_eq!(b.scrub("typed type \"hunter2-secret\" then hunter2-secret again"), "typed type \"•••••••\" then ••••••• again");
+        // However it is spelled: escaped as in a line, and without the Enter typed after it.
+        b.mark_secure(&parsed(r#"type "hun\"ter\\2\n""#));
+        assert_eq!(b.scrub("could not type hun\"ter\\2"), "could not type •••••••");
+        assert_eq!(b.scrub(r#"I will type "hun\"ter\\2" and Enter"#), "I will type \"•••••••\" and Enter");
+        assert_eq!(b.scrub(r#"press then type 'hun"ter\\2\n'"#), "press then type '•••••••'");
         // Other lines, and texts too short to tell from other words, are left as they are.
         assert_eq!(b.written_of(&click), "click 10 10");
         let short = parsed("type \"ab\"");
@@ -4375,6 +4521,160 @@ mod tests {
         b.dispatch(parsed("click 10 10"), &frame, Plan::default()).unwrap();
         assert!(b.outcomes[0].skipped && sent_lines(&rx).is_empty());
         assert!(b.turn_dropped && b.last_dispatch_t.is_none() && !b.turn_posted);
+    }
+
+    /// A `hold` or `release` that a stop skips never reached the client, so what
+    /// counts as held stays as it was (`Brain._skip_stopped`): with the button
+    /// down there, a refusal after it still lets go of it in the app.
+    #[test]
+    fn a_skipped_hold_or_release_changes_nothing_that_is_held() {
+        for (line, held) in [("release mouse", vec!["mouse"]), ("release all", vec!["mouse", "shift"]), ("hold shift", vec![])] {
+            for before_send in [false, true] {
+                let (s, rx) = client_in("background");
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mut b = Brain::new(s.clone(), None, Box::new(crate::decider::LocalDecider), cancel.clone());
+                let held: BTreeSet<String> = held.iter().map(|k| k.to_string()).collect();
+                s.lock().gate_held = held.clone();
+                let frame = s.lock().ring.newest().cloned().unwrap();
+                if before_send {
+                    cancel.store(true, Ordering::SeqCst); // seen only where the line is sent
+                } else {
+                    b.replan.as_ref().unwrap().lock().unwrap().fired = true;
+                }
+                let out = b.gate_and_run(&parsed(line), "c_1", &frame, Plan::default()).unwrap();
+                assert!(out.skipped && sent_lines(&rx).is_empty(), "{line} {before_send}");
+                assert_eq!(s.lock().gate_held, held, "{line} {before_send}");
+            }
+        }
+    }
+
+    /// `run_instant` maps the pointer on a frame and sends the line for that
+    /// frame, with the element table of that frame under it, although a newer
+    /// one came while the gate looked at the line.
+    #[test]
+    fn an_instant_click_keeps_its_frame_and_the_table_of_it() {
+        let (s, rx) = client_in("background");
+        let seq = s.lock().ring.newest().unwrap().seq as u32;
+        let say = |kind: &str, data: Value| {
+            s.receive_text(&json!({"type": kind, "id": "e", "session": null, "ts": 0.0, "data": data}).to_string()).unwrap();
+        };
+        say("media.frame.meta", json!({"seq": seq, "width": 1280, "height": 800, "display": 1, "scale": 1.0, "region": [0, 0, 1280, 800], "captured": 0.5}));
+        say("ax.elements", json!({"table": "t1", "frame_seq": seq, "frame": [1280, 800],
+            "elements": [{"n": 1, "role": "button", "title": "Save", "x": 100, "y": 100, "w": 80, "h": 30}]}));
+        /// The gate's question: a newer frame and table come meanwhile.
+        struct NewFrame(Arc<Session>, u32, bool);
+        impl Decider for NewFrame {
+            fn name(&self) -> &str {
+                "new frame"
+            }
+            fn decide(
+                &mut self,
+                questions: &[crate::decider::Question],
+                _: &str,
+                _: &[crate::provider::Image],
+                _: Option<Duration>,
+            ) -> Result<Vec<crate::decider::Answer>, crate::decider::DecideError> {
+                if !std::mem::replace(&mut self.2, true) {
+                    let mut media = vec![1u8];
+                    media.extend(0.6f64.to_be_bytes());
+                    media.extend((self.1 + 1).to_be_bytes());
+                    media.extend_from_slice(include_bytes!("../../../core/fixtures/frame.jpg"));
+                    self.0.receive_binary(&media).unwrap();
+                }
+                crate::decider::FakeDecider::default().decide(questions, "", &[], None)
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                cancel.store(true, Ordering::SeqCst); // nobody answers the line
+            })
+        };
+        let intent = Intent::Click { count: 1, right: false };
+        let at = Some(skynet_protocol::brain::Point { x: 120.0, y: 110.0 });
+        run_instant(s.clone(), 1, "click".into(), intent, at, Box::new(NewFrame(s.clone(), seq, false)), cancel);
+        stop.join().unwrap();
+        let sent: Vec<Value> = rx
+            .try_iter()
+            .filter_map(|out| match out {
+                crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                _ => None,
+            })
+            .collect();
+        let line = sent.iter().find(|m| m["type"] == "computer.commands").expect("no line was sent");
+        assert_eq!((&line["data"]["cmds"][0]["line"], &line["data"]["cmds"][0]["frame_seq"]), (&json!("click 120 110"), &json!(seq)));
+        assert!(s.lock().ring.newest().unwrap().seq as u32 > seq, "a newer one came");
+    }
+
+    /// A client that fails a line lets go of everything, and tells that before
+    /// the result: what it let go of is not held here either. A client that
+    /// reports nothing, or still holds it, changes nothing.
+    #[test]
+    fn what_the_client_let_go_of_with_a_failed_line_is_not_held() {
+        for (first, then, left) in [
+            (json!(["mouse_left", "shift"]), json!([]), vec!["control"]),
+            (json!(["mouse_left", "shift"]), json!(["shift"]), vec!["control", "shift"]),
+            (Value::Null, Value::Null, vec!["control", "mouse", "shift"]),
+        ] {
+            let (s, rx) = client_in("background");
+            let state = |held: &Value| {
+                let data = if held.is_null() { json!({"held": []}) } else { json!({"held": held}) };
+                json!({"type": "client.state", "id": "e", "session": null, "ts": 0.0, "data": data}).to_string()
+            };
+            s.receive_text(&state(&first)).unwrap();
+            // (Control: the gate counts it, the client has not said so yet.)
+            s.lock().gate_held = ["control", "mouse", "shift"].map(String::from).into();
+            s.lock().cmd_id = Some("c_000000000001".into()); // as `dispatch` does
+            let (client, told) = (s.clone(), state(&then));
+            let answer = std::thread::spawn(move || {
+                while let Ok(out) = rx.recv_timeout(Duration::from_secs(10)) {
+                    let crate::session::Out::Text(t) = out else { continue };
+                    let m: Value = serde_json::from_str(&t).unwrap();
+                    if m["type"] == "computer.commands" {
+                        client.receive_text(&told).unwrap();
+                        let result = json!({"cmd_id": m["data"]["cmds"][0]["cmd_id"], "ok": false, "at": 1.0, "error": "off_target_window"});
+                        let data = json!({"results": [result]});
+                        let results = json!({"type": "computer.command.results", "id": "e", "session": null, "ts": 0.0, "data": data});
+                        return client.receive_text(&results.to_string()).unwrap();
+                    }
+                }
+                panic!("no line came");
+            });
+            let mut b = Brain::new(s.clone(), None, Box::new(crate::decider::LocalDecider), Arc::default());
+            let frame = s.lock().ring.newest().cloned().unwrap();
+            let (error, _) = b.execute(&parsed("move 10 10"), "c_000000000001", &frame, false, false).unwrap();
+            answer.join().unwrap();
+            assert_eq!(error.as_deref(), Some("off_target_window"));
+            assert_eq!(s.lock().gate_held.iter().collect::<Vec<_>>(), left, "{first} {then}");
+        }
+    }
+
+    /// The frame a pointer was mapped on is the one its line names, whatever
+    /// came since.
+    #[test]
+    fn a_line_names_the_frame_it_was_planned_on() {
+        let (s, rx) = client_in("background");
+        let seen = s.lock().ring.newest().cloned().unwrap();
+        let mut media = vec![1u8];
+        media.extend(0.6f64.to_be_bytes());
+        media.extend((seen.seq as u32 + 1).to_be_bytes());
+        media.extend_from_slice(include_bytes!("../../../core/fixtures/frame.jpg"));
+        s.receive_binary(&media).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut b = Brain::new(s.clone(), None, Box::new(crate::decider::LocalDecider), cancel.clone());
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::SeqCst); // nobody answers the line
+        });
+        let _ = b.raw_on(&["scroll 10 10 0 360".into()], Some(seen.clone()));
+        stop.join().unwrap();
+        let sent = rx.try_iter().find_map(|out| match out {
+            crate::session::Out::Text(t) => serde_json::from_str::<Value>(&t).ok().filter(|m| m["type"] == "computer.commands"),
+            _ => None,
+        });
+        assert_eq!(sent.expect("no line was sent")["data"]["cmds"][0]["frame_seq"], json!(seen.seq));
     }
 
     /// Pixels that keep coming hold the next turn up; a picture at rest does not.

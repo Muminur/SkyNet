@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, Focused, PointerAt};
 use crate::displays::{self, DisplayRule, Moment};
 use crate::frame_gate::FrameGate;
 use crate::lines::{self, Line};
@@ -21,6 +21,7 @@ use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, StopFlag, UserEvent};
+use crate::state::{self, StateLane};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Clone)]
@@ -274,6 +275,15 @@ pub struct Client<T: Transport> {
     said_dropped: usize,
     /// Why the last capture had no picture, noted when it changes.
     no_frame: Option<privacy::Refusal>,
+    /// What the brain is told of the app in front and the focus.
+    state: StateLane,
+    /// The brain reads the pointer of a request.
+    takes_pointer: bool,
+    /// Where the pointer was at the request about to be sent.
+    pointer: Option<PointerAt>,
+    /// The displays as `session.create` told them: the brain maps a pointer
+    /// on a whole display by them.
+    told_displays: Vec<DisplayInfo>,
 }
 
 /// Drop the oldest entries past [`KEEP_HISTORY`]; how many.
@@ -347,6 +357,10 @@ impl<T: Transport> Client<T> {
             results_dropped: 0,
             said_dropped: 0,
             no_frame: None,
+            state: StateLane::default(),
+            takes_pointer: false,
+            pointer: None,
+            told_displays: Vec::new(),
         }
     }
 
@@ -524,6 +538,9 @@ impl<T: Transport> Client<T> {
         if self.b.input.tells_focus_kind() {
             capabilities.push(CAPABILITIES[2].to_string()); // focus.kind: ax.query with focus
         }
+        if self.b.input.tells_state() {
+            capabilities.push(CAP_FOCUS_ID.to_string());
+        }
         if self.cfg.display_rule != DisplayRule::Fixed {
             self.choose_display();
         }
@@ -535,6 +552,7 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
+        self.told_displays = displays.clone();
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
@@ -567,13 +585,43 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.requested();
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        let data = self.with_pointer(json!({ "text": text }));
+        self.send(ev::INPUT_TEXT_APPEND, &data)
+    }
+
+    /// Where the pointer was when the person asked for what is sent next
+    /// (`send_text`, `audio_end`; for that one only): a spoken "click" lands
+    /// there. None: not known, or over the client's own windows.
+    pub fn set_request_pointer(&mut self, at: Option<PointerAt>) {
+        self.pointer = at;
+    }
+
+    /// `data` of a request with its pointer, when that is over what the brain
+    /// sees: on the captured display, in Private mode over the app's window in
+    /// the newest frame. Nothing is said of one that is elsewhere.
+    fn with_pointer(&mut self, mut data: Value) -> Value {
+        let Some(at) = self.pointer.take().filter(|_| self.takes_pointer) else { return data };
+        let inside = |[x, y, w, h]: [f64; 4]| x <= at.x && at.x < x + w && y <= at.y && at.y < y + h;
+        let seen = match self.binding() {
+            Some(app) => at.owner == Some(app) && self.newest_mapping().is_some_and(|m| inside(m.region)),
+            None => {
+                let display = self.cfg.scope.display();
+                let of = |list: &[DisplayInfo]| list.iter().find(|d| d.id == display).cloned();
+                let now = of(&self.b.capture.displays());
+                now.is_some() && now == of(&self.told_displays) && self.b.capture.display_bounds(display).is_some_and(inside)
+            }
+        };
+        if seen {
+            data["pointer"] = json!(Point { x: at.x, y: at.y });
+        }
+        data
     }
 
     /// History's "Replay in Dry-run": the brain starts it as a model task
     /// (the title may be model text), so it is never remembered.
     pub fn send_replay(&mut self, text: &str) -> Result<(), String> {
         self.requested();
+        self.pointer = None;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "replay": true }))
     }
 
@@ -631,7 +679,91 @@ impl<T: Transport> Client<T> {
             self.skip_reads = 0;
             self.last_sent = None;
         }
-        self.capture()
+        // The focus is read while the picture is taken.
+        self.state.requested();
+        self.look(true);
+        let sent = self.capture()?;
+        self.tell_request_state()?;
+        Ok(sent)
+    }
+
+    /// The brain plans or a line waits: the state is looked at now and then.
+    fn works(&self) -> bool {
+        self.planning || !self.queue.is_empty()
+    }
+
+    /// Looks at the app in front, and begins to read the focus. A session that
+    /// posts nothing asks no app for its focus.
+    fn look(&mut self, request: bool) {
+        if !self.state.on || self.stopped {
+            return;
+        }
+        let tell = self.state.look(request);
+        let front = self.b.input.front_app();
+        let display = self.b.capture.display_bounds(self.cfg.scope.display());
+        let name = privacy::frontmost_for_wire(front.as_ref(), &self.cfg.scope, display);
+        self.state.front = match front.zip(name) {
+            Some((f, name)) => self.state.front_name(name, f.owner),
+            None => None,
+        };
+        let ask = !self.cfg.mode.posts_nothing() && !self.state.settling();
+        if ask {
+            self.b.input.begin_focus_read(self.cfg.mode, self.binding());
+        }
+        self.state.reads(tell, ask);
+    }
+
+    /// The focus read in progress, when it is over. True when none goes on.
+    fn take_focus(&mut self) -> Option<bool> {
+        let read = if self.state.unread() { Focused::Unknown } else { self.b.input.focus_read()? };
+        let region = self.newest_mapping().map(|m| m.region);
+        let focus = privacy::focus_for_wire(&read, &self.cfg.scope, region, self.state.after());
+        let focus = focus.filter(|f| self.state.at_rest(f)).and_then(|f| self.state.tellable(&read, f));
+        Some(self.state.read_over(focus))
+    }
+
+    /// What a request goes with: the state as it is now, its focus only when
+    /// that is read within [`state::REQUEST_WAIT`] (it is told later otherwise).
+    fn tell_request_state(&mut self) -> Result<(), String> {
+        if !self.state.on || self.stopped {
+            return Ok(());
+        }
+        let end = Instant::now() + state::REQUEST_WAIT;
+        while self.state.reading() && self.take_focus().is_none() {
+            if self.stop.raised() || Instant::now() >= end {
+                break; // unknown so far
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.tell_state(true)
+    }
+
+    /// `client.state`, when something in it changed (`tell`: anyway).
+    fn tell_state(&mut self, tell: bool) -> Result<(), String> {
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: self.state.front.clone(),
+            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: self.state.focus(),
+        };
+        if self.state.tells(&state, tell) { self.send(ev::CLIENT_STATE, &state) } else { Ok(()) }
+    }
+
+    /// One step of `client.state`, after each message or when a look is due.
+    fn step_state(&mut self) -> Result<(), String> {
+        if !self.state.on || self.stopped {
+            return Ok(());
+        }
+        if self.state.expire() {
+            self.tell_state(false)?;
+        }
+        if self.state.reading() {
+            return self.take_focus().map_or(Ok(()), |tell| self.tell_state(tell));
+        }
+        if self.state.due(self.works()) {
+            self.look(false);
+        }
+        Ok(())
     }
 
     /// Background: with no window of the app on screen, show its minimized
@@ -876,10 +1008,18 @@ impl<T: Transport> Client<T> {
     }
 
     /// Receive and handle at most one message, and carry on after a `wait`
-    /// that is over. Returns early when a `wait` ends before `timeout`.
+    /// that is over. Returns early when a `wait` ends before `timeout`, or
+    /// when `client.state` has something to do.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        let event = self.receive(timeout)?;
+        self.step_state()?;
+        Ok(event)
+    }
+
+    fn receive(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = self.state.wait(self.works()).filter(|_| !self.stopped).map_or(timeout, |t| timeout.min(t));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -932,6 +1072,8 @@ impl<T: Transport> Client<T> {
                 self.session = Some(c.session.clone());
                 (self.planning, self.refusing, self.before_stop) = (false, false, None);
                 (self.paused, self.requested, self.owed) = (false, false, 0);
+                self.takes_pointer = c.request_pointer;
+                self.state.begin(c.request_pointer && self.b.input.tells_state(), c.expect_focus);
             }
             BrainEvent::Label(l) => {
                 let planning = matches!(l.label.as_str(), "Thinking" | "Working");
@@ -962,6 +1104,9 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    if self.state.on && !self.stopped && !self.state.told_held(&self.b.input.held()) {
+                        self.tell_state(false)?;
+                    }
                 }
                 self.labels.push(l.label.clone());
                 keep_newest(&mut self.labels);
@@ -1141,7 +1286,12 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            // After a long wait here the focus told last counts no more.
+            if self.state.expire() {
+                self.tell_state(false)?;
+            }
             let result = self.execute(&c);
+            self.state.ran(&c.cmd_id, &c.line);
             self.finished.push(result);
             self.queue.pop_front();
             if self.queue.is_empty() {
@@ -1157,6 +1307,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_results(&mut self) -> Result<(), String> {
+        // Before the results: the brain checks its next line by what is held,
+        // and "done" by the app in front.
+        if self.state.on && !self.state.told_held(&self.b.input.held()) {
+            self.tell_state(false)?;
+        }
         if self.finished.is_empty() {
             return Ok(());
         }
@@ -1246,10 +1401,17 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        // Nobody was asked, because that element had the focus: only if it still has.
+        let expected = match &c.expect_focus {
+            Some(id) => Some(self.state.expected(id).ok_or(FOCUS_CHANGED)?),
+            None => None,
+        };
+        self.b.input.expect_focus(expected);
         // A password field takes keys only for a line the user confirmed for it.
         self.b.input.confirm_secure_entry(c.secure_ok == Some(true));
         let posted = self.b.input.post(&events, self.cfg.mode, target);
         self.b.input.confirm_secure_entry(false);
+        self.b.input.expect_focus(None);
         let typed = self.b.input.take_typed();
         if posted.is_err() {
             self.typed = typed;
@@ -1447,7 +1609,8 @@ impl<T: Transport> Client<T> {
     /// The push to talk ended: the brain transcribes what it got.
     pub fn audio_end(&mut self) -> Result<(), String> {
         self.requested();
-        self.send(ev::INPUT_AUDIO_END, &json!({}))
+        let data = self.with_pointer(json!({}));
+        self.send(ev::INPUT_AUDIO_END, &data)
     }
 
     /// Live mode on (`provider` None: the brain's own choice). `speak`: the
@@ -1577,6 +1740,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": [found.plan()], "open": kind, "found": found.source() }));
         }
         let foreground = mode == Mode::Drive;
+        let before = if self.state.on && foreground { self.b.input.front_app().map(|f| f.owner) } else { None };
         let (launched, front) = match &found {
             crate::open::OpenTarget::Window(w) => (false, launcher.bring(w, foreground)?),
             other => {
@@ -1591,6 +1755,7 @@ impl<T: Transport> Client<T> {
         if mode == Mode::Drive
             && let Some(app) = found.app_name()
         {
+            self.state.opened(&app, before);
             observed["opened_app"] = json!(app);
         }
         // Asked to show itself again; an app that hangs does not.
@@ -1765,23 +1930,6 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_NACK, &nack)?;
         self.send_results()?;
         Ok(d)
-    }
-
-    /// `client.state` with the pointer and held keys. `frontmost` is the
-    /// frontmost app instance; only the target's name is ever sent.
-    pub fn send_state(
-        &mut self,
-        held: Vec<String>,
-        pointer: Point,
-        frontmost: Option<TargetBinding>,
-    ) -> Result<(), String> {
-        let state = ClientState {
-            held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
-            pointer,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-        };
-        self.send(ev::CLIENT_STATE, &state)
     }
 }
 

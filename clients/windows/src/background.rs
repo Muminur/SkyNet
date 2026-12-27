@@ -469,11 +469,18 @@ pub trait Desk {
     /// The control keys go to now. `settle`: a click just went out, the focus
     /// gets a moment to move.
     fn focus(&mut self, clicked: Option<isize>, settle: bool) -> Result<isize, String>;
-    /// Whether the line's keys may go to `h` (the password-field floor); the refusal.
-    fn allow(&mut self, h: isize) -> Result<(), String>;
+    /// Whether the line's keys may go to `h` after `sent` characters of its
+    /// text: the password-field floor, then whether what the line counts on
+    /// still has the focus. The refusal.
+    fn allow(&mut self, h: isize, sent: usize) -> Result<(), String>;
     /// [`Desk::focus`] and [`Desk::allow`] for the text after a Tab or line
     /// break, once the target had a moment to handle that.
-    fn again(&mut self, clicked: Option<isize>, settle: bool) -> Result<(isize, Result<(), String>), String>;
+    fn again(
+        &mut self,
+        clicked: Option<isize>,
+        settle: bool,
+        sent: usize,
+    ) -> Result<(isize, Result<(), String>), String>;
     /// The target's control a click at this global point reaches.
     fn under(&mut self, x: f64, y: f64) -> Result<isize, String>;
     /// The target's control a wheel turns at this point.
@@ -492,7 +499,7 @@ pub trait Desk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refused {
     pub error: String,
-    /// The password-field floor refused it after this many characters of its text.
+    /// The password-field floor, or a focus that moved, refused it after this many characters of its text.
     pub typed: Option<usize>,
 }
 
@@ -541,7 +548,7 @@ struct Out {
 }
 
 enum Ended {
-    /// A stop or the password-field floor: told as it is.
+    /// A stop, the password-field floor or the focus: told as it is.
     Refused(Refused),
     Failed(String),
 }
@@ -578,7 +585,7 @@ fn post_all(
         if let Some(before) = part {
             // The Tab or line break just posted may have moved the focus.
             sent = *before;
-            let found = desk.again(state.clicked, state.settle());
+            let found = desk.again(state.clicked, state.settle(), sent);
             going(desk, m)?; // a stop ends the check early: it is no refusal
             let (h, allowed) = found?;
             allowed.map_err(|e| refused(e, sent))?;
@@ -641,7 +648,7 @@ fn post_all(
                 if crate::secure::enters(m) && !checked {
                     // Before anything is typed there: never into a password
                     // field the user did not confirm this line for.
-                    let allowed = desk.allow(h);
+                    let allowed = desk.allow(h, sent);
                     going(desk, m)?;
                     allowed.map_err(|e| refused(e, sent))?;
                     checked = true;
@@ -1172,11 +1179,16 @@ mod tests {
             self.settled.push(settle);
             self.found(self.focus)
         }
-        fn allow(&mut self, _h: isize) -> Result<(), String> {
+        fn allow(&mut self, _h: isize, _sent: usize) -> Result<(), String> {
             self.ask("allow");
             self.allow.0.clone()
         }
-        fn again(&mut self, _clicked: Option<isize>, settle: bool) -> Result<(isize, Result<(), String>), String> {
+        fn again(
+            &mut self,
+            _clicked: Option<isize>,
+            settle: bool,
+            _sent: usize,
+        ) -> Result<(isize, Result<(), String>), String> {
             self.ask("again");
             self.settled.push(settle);
             Ok((self.found(self.focus)?, self.allow.1.clone()))

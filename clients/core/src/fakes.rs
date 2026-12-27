@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Focused, Frame, FrontApp, Input, Launcher};
 use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
@@ -127,6 +127,9 @@ pub struct FakeInput {
     /// What the focus is after the first Tab or line break of typed text
     /// (the text moved it to another field); None: the same as `focus_kind`.
     pub focus_after_tab: Rc<RefCell<Option<FocusKind>>>,
+    /// The app in front and the focus (`Input::front_app`, `focus_read`);
+    /// None: this backend cannot tell (`Input::tells_state`).
+    pub desk: Rc<RefCell<Option<FakeDesk>>>,
     /// The backend says it can tell the focus kind (`Input::tells_focus_kind`).
     pub tells_focus_kind: Rc<RefCell<bool>>,
     /// Every `Input::focus_kind` question, with its mode and target.
@@ -139,8 +142,19 @@ pub struct FakeInput {
     /// a secure desktop is up: what is held stays held.
     pub release_blocked: Rc<RefCell<u32>>,
     confirmed: bool,
+    expected: Option<Focused>,
     typed: Option<usize>,
     stuck: bool,
+}
+
+/// What `client.state` is made from.
+#[derive(Default)]
+pub struct FakeDesk {
+    pub front: Option<FrontApp>,
+    /// None: the app does not answer.
+    pub focus: Option<Focused>,
+    /// Every focus read that was begun, with its mode and target.
+    pub reads: Vec<(Mode, Option<TargetBinding>)>,
 }
 
 impl Default for FakeInput {
@@ -152,12 +166,14 @@ impl Default for FakeInput {
             fail_after: Rc::default(),
             focus_kind: Rc::new(RefCell::new(FocusKind::Plain)),
             focus_after_tab: Rc::default(),
+            desk: Rc::default(),
             tells_focus_kind: Rc::default(),
             focus_asked: Rc::default(),
             focus_moved: Rc::default(),
             release_retries: Rc::default(),
             release_blocked: Rc::default(),
             confirmed: false,
+            expected: None,
             typed: None,
             stuck: false,
         }
@@ -176,6 +192,12 @@ impl FakeInput {
         }
         let first = *self.focus_kind.borrow();
         crate::safety::secure_entry(first, self.confirmed).map_err(|e| (Vec::new(), e, 0))?;
+        if let Some(expected) = &self.expected {
+            let desk = self.desk.borrow();
+            if !desk.as_ref().and_then(|d| d.focus.as_ref()).is_some_and(|f| f.same(expected)) {
+                return Err((Vec::new(), crate::protocol::FOCUS_CHANGED.into(), 0));
+            }
+        }
         let later = self.focus_after_tab.borrow().unwrap_or(first);
         // A Tab or line break that went out moved the focus: from then on it is `later`.
         let moved = || {
@@ -213,12 +235,29 @@ impl Input for FakeInput {
     fn confirm_secure_entry(&mut self, confirmed: bool) {
         self.confirmed = confirmed;
     }
+    fn expect_focus(&mut self, expected: Option<Focused>) {
+        self.expected = expected;
+    }
     fn tells_focus_kind(&self) -> bool {
         *self.tells_focus_kind.borrow()
     }
     fn focus_kind(&mut self, mode: Mode, target: Option<TargetBinding>) -> FocusKind {
         self.focus_asked.borrow_mut().push((mode, target));
         *self.focus_kind.borrow()
+    }
+    fn tells_state(&self) -> bool {
+        self.desk.borrow().is_some()
+    }
+    fn front_app(&mut self) -> Option<FrontApp> {
+        self.desk.borrow().as_ref()?.front.clone()
+    }
+    fn begin_focus_read(&mut self, mode: Mode, target: Option<TargetBinding>) {
+        if let Some(d) = self.desk.borrow_mut().as_mut() {
+            d.reads.push((mode, target));
+        }
+    }
+    fn focus_read(&mut self) -> Option<Focused> {
+        self.desk.borrow().as_ref()?.focus.clone()
     }
     fn take_typed(&mut self) -> Option<usize> {
         self.typed.take()
@@ -428,6 +467,8 @@ pub struct FakeHandles {
     pub focus_kind: Rc<RefCell<FocusKind>>,
     /// What it is after a Tab or line break in typed text (`FakeInput::focus_after_tab`).
     pub focus_after_tab: Rc<RefCell<Option<FocusKind>>>,
+    /// The app in front and the focus (`FakeInput::desk`).
+    pub desk: Rc<RefCell<Option<FakeDesk>>>,
     /// The fake input offers `focus.kind` (`FakeInput::tells_focus_kind`).
     pub tells_focus_kind: Rc<RefCell<bool>>,
     pub focus_asked: Shared<(Mode, Option<TargetBinding>)>,
@@ -466,6 +507,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         fail_after: input.fail_after.clone(),
         focus_kind: input.focus_kind.clone(),
         focus_after_tab: input.focus_after_tab.clone(),
+        desk: input.desk.clone(),
         tells_focus_kind: input.tells_focus_kind.clone(),
         focus_asked: input.focus_asked.clone(),
         focus_moved: input.focus_moved.clone(),

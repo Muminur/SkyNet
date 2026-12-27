@@ -189,10 +189,12 @@ mod win {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_SPACE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, SetTimer,
-        SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER,
     };
 
     use skynet_client_core::safety::EVENT_TAG;
+    use skynet_windows::hooks::{Once, RENEW, Renewed};
 
     use super::{ESCAPES, Esc, Hold, Reports, Talk};
 
@@ -205,6 +207,11 @@ mod win {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     /// How often the watch looks while recording.
     const WATCH_MS: u32 = 250;
+    /// The keys the hook saw last, and whether it swallowed them: it is put in
+    /// anew every so often with the one before still in ([`Renewed`]), so a
+    /// key may pass twice. It counts once, and is answered the same.
+    /// Used on the hook thread only.
+    static SEEN: Mutex<Once<(usize, [u32; 4], usize), bool>> = Mutex::new(Once::new());
 
     fn now() -> f64 {
         CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -267,14 +274,22 @@ mod win {
             let msg = wp.0 as u32;
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            if down || up {
+            let event = (wp.0, [k.vkCode, k.scanCode, k.flags.0, k.time], k.dwExtraInfo);
+            let seen = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let answer = seen().answer(&event);
+            if answer == Some(true) {
+                return LRESULT(1);
+            }
+            if (down || up) && answer.is_none() {
                 // SAFETY: reads the key state.
                 let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
                 let own = k.dwExtraInfo as i64 == EVENT_TAG;
                 if k.vkCode == VK_ESCAPE.0 as u32 && ESC.lock().unwrap_or_else(|e| e.into_inner()).key(own, down, now()) {
                     ESCAPES.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now());
                 }
-                if on_key(own, ctrl, k.vkCode == VK_SPACE.0 as u32, down) {
+                let swallow = on_key(own, ctrl, k.vkCode == VK_SPACE.0 as u32, down);
+                seen().answered(event, swallow);
+                if swallow {
                     return LRESULT(1);
                 }
             }
@@ -292,13 +307,23 @@ mod win {
             .spawn(move || {
                 // SAFETY: a hook with a message loop on this thread.
                 unsafe {
-                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
-                        Ok(_h) => {
+                    let set = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0);
+                    match set() {
+                        Ok(h) => {
                             let _ = ready_tx.send(Ok(()));
+                            let mut h = Renewed::new(h);
+                            let renew = SetTimer(None, 0, RENEW.as_millis() as u32, None);
                             let mut m = MSG::default();
                             while GetMessageW(&mut m, None, 0, 0).as_bool() {
                                 if m.message == WM_TIMER && m.hwnd.is_invalid() {
-                                    on_watch();
+                                    if renew == 0 || m.wParam.0 != renew {
+                                        on_watch();
+                                    } else {
+                                        // (One that cannot be renewed stays as it is.)
+                                        h.renew(|| set().ok(), |old| {
+                                            let _ = UnhookWindowsHookEx(old); // fails when it was taken away
+                                        });
+                                    }
                                     continue;
                                 }
                                 let _ = TranslateMessage(&m);

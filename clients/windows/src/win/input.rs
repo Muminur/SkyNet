@@ -24,13 +24,13 @@
 //! (`Input::take_typed`). The same check answers the brain's question about
 //! the focus (`Input::focus_kind`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::Input;
+use skynet_client_core::backend::{Focused, FrontApp, Input};
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
-use skynet_client_core::protocol::{FocusKind, Mode, OFF_TARGET};
+use skynet_client_core::protocol::{FOCUS_CHANGED, FOCUS_MOVED, FocusKind, Mode, OFF_TARGET};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{front, monitor, probe};
+use super::{focus, front, monitor, probe};
 use crate::background::{self, Msg};
 use crate::bounded::{Slots, bounded};
 use crate::keys::{self, EXTRA_INFO, Record};
@@ -90,6 +90,27 @@ pub struct WinInput {
     /// When the last line that may move the focus (a click, a Tab or line
     /// break: [`keys::moves_focus`]) went out.
     focus_moved: Option<Instant>,
+    /// The focus being read for `client.state` (`Input::begin_focus_read`).
+    focus_read: Option<focus::Read>,
+    /// What must have the focus for this line (`Input::expect_focus`).
+    expected: Option<Focused>,
+}
+
+/// `expected` has the focus right now, as far as it can be told in time: the
+/// system's, or in Background it is `posted_to`, the control the keys go to.
+/// `sent`: how much of the line's text went out before.
+fn still_focused(
+    expected: &Option<Focused>,
+    posted_to: Option<HWND>,
+    sent: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let Some(e) = expected else { return Ok(()) };
+    let there = focus::now(posted_to, stopped).same(e);
+    if stopped() {
+        return Err(safety::STOPPED_BY_USER.into()); // it ended the look early
+    }
+    if there { Ok(()) } else { Err(if sent == 0 { FOCUS_CHANGED } else { FOCUS_MOVED }.into()) }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -161,7 +182,7 @@ fn key_state(h: isize) -> winlist::KeyTop {
 }
 
 /// The top-level window a window sits in (itself for a top-level one).
-fn root_of(h: HWND) -> isize {
+pub(super) fn root_of(h: HWND) -> isize {
     if h.0.is_null() {
         return 0;
     }
@@ -181,7 +202,7 @@ fn root_of(h: HWND) -> isize {
 /// `just_clicked`: a click went out moments ago, so the thread may still be
 /// moving its focus; up to [`FOCUS_SETTLE`] is given for it to settle
 /// ([`winlist::focus_settled`]) before the candidates are read.
-fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: bool) -> Result<HWND, String> {
+pub(super) fn focus_window(target: TargetBinding, clicked: Option<isize>, just_clicked: bool) -> Result<HWND, String> {
     let windows = probe::windows();
     let order = winlist::paint_order(&windows, target);
     let clicked_top = clicked.map(|c| root_of(probe::hwnd(c)));
@@ -225,27 +246,33 @@ pub(super) fn nothing_found(e: &windows::core::Error) -> bool {
     e.code().is_ok()
 }
 
-/// A UI Automation client for this thread, and the element of window `h`.
-/// None when it cannot be had (a window that is gone, an app that does not
-/// answer within a second).
-fn uia_window(h: HWND) -> Option<(IUIAutomation, IUIAutomationElement)> {
-    // SAFETY: COM is initialized on the calling thread (`win::init`); `h` is
-    // a window the caller checked.
+/// A UI Automation client for this thread, which gives an app that does not
+/// answer a second.
+pub(super) fn uia_client() -> Option<IUIAutomation> {
+    // SAFETY: COM is initialized on the calling thread (`win::init`).
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         if let Ok(u2) = uia.cast::<IUIAutomation2>() {
             let _ = u2.SetConnectionTimeout(1000);
             let _ = u2.SetTransactionTimeout(1000);
         }
-        let window = uia.ElementFromHandle(h).ok()?;
-        Some((uia, window))
+        Some(uia)
     }
+}
+
+/// [`uia_client`], and the element of window `h`. None when it cannot be had
+/// (a window that is gone, an app that does not answer within a second).
+fn uia_window(h: HWND) -> Option<(IUIAutomation, IUIAutomationElement)> {
+    let uia = uia_client()?;
+    // SAFETY: `h` is a window the caller checked.
+    let window = unsafe { uia.ElementFromHandle(h) }.ok()?;
+    Some((uia, window))
 }
 
 /// Whether the element `window` or anything under it is a password field:
 /// its own IsPassword, then one search that stops at the first. IsPassword
 /// only, never a value.
-fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement) -> secure::Scan {
+pub(super) fn search_password(uia: &IUIAutomation, window: &IUIAutomationElement) -> secure::Scan {
     use secure::Scan;
     // SAFETY: property reads and one search on elements UI Automation gave.
     unsafe {
@@ -547,11 +574,11 @@ fn receiver_kind(h: HWND, background: bool, deadline: Duration, stopped: &dyn Fn
     kind.unwrap_or(FocusKind::Unknown)
 }
 
-/// Drive: what the control that has the keyboard focus now, in the
-/// foreground window's thread (else the foreground window itself), is.
-fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
+/// Drive: the control that has the keyboard focus now, in the foreground
+/// window's thread, else the foreground window itself.
+pub(super) fn keys_window() -> HWND {
     // SAFETY: plain reads of the foreground window and its thread's focus.
-    let h = unsafe {
+    unsafe {
         let front = GetForegroundWindow();
         let thread = GetWindowThreadProcessId(front, None);
         let mut gui = GUITHREADINFO {
@@ -563,8 +590,12 @@ fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind
         } else {
             front
         }
-    };
-    receiver_kind(h, false, deadline, stopped) // a null window: nothing to tell by, Unknown
+    }
+}
+
+/// Drive: what [`keys_window`] is.
+fn drive_focus_kind(deadline: Duration, stopped: &dyn Fn() -> bool) -> FocusKind {
+    receiver_kind(keys_window(), false, deadline, stopped) // a null window: nothing to tell by, Unknown
 }
 
 /// Before each later part of a typed line is checked again
@@ -665,7 +696,7 @@ fn ancestry(h: HWND) -> Vec<isize> {
 }
 
 /// A window a real click passes through ([`winlist::click_through`]).
-fn is_click_through(h: HWND) -> bool {
+pub(super) fn is_click_through(h: HWND) -> bool {
     // SAFETY: plain queries on a window handle; a stale one answers 0.
     let (style, ex) = unsafe { (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) };
     winlist::click_through(&probe::class_name(h), style, ex)
@@ -843,6 +874,7 @@ impl WinInput {
             target,
             stopped: &stopped,
             secure_ok: self.secure_ok,
+            expected: &self.expected,
             line_end,
             recheck: Recheck::new(recheck_budget(later_parts(events))).until(line_end),
         };
@@ -869,14 +901,19 @@ struct Target<'a> {
     stopped: &'a dyn Fn() -> bool,
     /// The user confirmed this line for a password field.
     secure_ok: bool,
+    /// What must have the focus for this line.
+    expected: &'a Option<Focused>,
     line_end: Instant,
     recheck: Recheck,
 }
 
 impl Target<'_> {
-    /// Whether the line's keys may go to `h`, which is `kind`.
-    fn refusal(&self, kind: FocusKind) -> Result<(), String> {
-        safety::secure_entry(kind, self.secure_ok)
+    /// Whether the line's keys may go to `h`, which is `kind`, after `sent`
+    /// characters: the password-field floor, then a fresh look at the focus
+    /// when the line counts on it.
+    fn refusal(&self, h: HWND, kind: FocusKind, sent: usize) -> Result<(), String> {
+        safety::secure_entry(kind, self.secure_ok)?;
+        still_focused(self.expected, Some(h), sent, self.stopped)
     }
 }
 
@@ -896,12 +933,18 @@ impl background::Desk for Target<'_> {
         focus_window(self.target, clicked, settle).map(|h| h.0 as isize)
     }
 
-    fn allow(&mut self, h: isize) -> Result<(), String> {
+    fn allow(&mut self, h: isize, sent: usize) -> Result<(), String> {
+        let h = probe::hwnd(h);
         let left = self.line_end.saturating_duration_since(Instant::now());
-        self.refusal(receiver_kind(probe::hwnd(h), true, left, self.stopped))
+        self.refusal(h, receiver_kind(h, true, left, self.stopped), sent)
     }
 
-    fn again(&mut self, clicked: Option<isize>, settle: bool) -> Result<(isize, Result<(), String>), String> {
+    fn again(
+        &mut self,
+        clicked: Option<isize>,
+        settle: bool,
+        sent: usize,
+    ) -> Result<(isize, Result<(), String>), String> {
         let (target, stopped) = (self.target, self.stopped);
         let mut found = None;
         let kind = self.recheck.kind(|left| {
@@ -918,7 +961,7 @@ impl background::Desk for Target<'_> {
             Some(h) => h?,
             None => focus_window(target, clicked, settle)?,
         };
-        Ok((h.0 as isize, self.refusal(kind)))
+        Ok((h.0 as isize, self.refusal(h, kind, sent)))
     }
 
     fn under(&mut self, x: f64, y: f64) -> Result<isize, String> {
@@ -1116,25 +1159,33 @@ impl WinInput {
         )?;
         let (screen, layout) = screen_and_layout();
         let (stop, secure_ok) = (self.stop.clone(), self.secure_ok);
+        let expected = self.expected.clone();
+        let enters = safety::enters_keys(events);
+        // While text is typed: the focus is looked at again and again.
+        let gaps = keys::after_gaps(events);
+        let typing = RefCell::new(focus::Typing::new(&gaps, secure_ok, expected.clone()));
+        let gap = Cell::new(0);
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
-        let typing = safety::enters_keys(events);
         // Whether a drag or a scroll may go on at this point.
         let may = |x: f64, y: f64| match target {
             Some(t) if !in_app(window_there(x, y), t) => Err(OFF_TARGET.to_string()),
             None if front::is_own(window_there(x, y)) => Err(keys::OWN_WINDOW_THERE.to_string()),
             _ => Ok(()),
         };
-        let mut refused_at = None;
+        let refused_at = Cell::new(None);
         // The outcome of a password check made after `sent` characters. A
         // stop ends the check early: it is a stop, and no refusal.
-        let mut allowed = |kind: FocusKind, sent: usize| {
+        let allowed = |kind: FocusKind, sent: usize| {
             if stopped() {
                 return Err(safety::STOPPED_BY_USER.to_string());
             }
-            safety::secure_entry(kind, secure_ok).inspect_err(|_| refused_at = Some(sent))
+            safety::secure_entry(kind, secure_ok)
+                .and_then(|()| still_focused(&expected, None, sent, &stopped))
+                .and_then(|()| typing.borrow_mut().begin(&stopped))
+                .inspect_err(|_| refused_at.set(Some(sent)))
         };
-        if typing {
+        if enters {
             // Keys go to whatever has the focus: never a password field the
             // user did not confirm this line for (nor a confirmed line to a
             // field that is not one). Checked before anything is sent. It may
@@ -1144,7 +1195,7 @@ impl WinInput {
                 allowed(drive_focus_kind(SEARCH_DEADLINE, &stopped), 0)
             });
             if let Err(e) = checked.and_then(|()| running()) {
-                self.typed = refused_at;
+                self.typed = refused_at.get();
                 return Err(e);
             }
         }
@@ -1152,8 +1203,9 @@ impl WinInput {
             return Err(safety::STOPPED_BY_USER.into());
         }
         // Checked again before each step of a drag, each notch of a scroll and
-        // each typed character after the first (#939 review): Esc, a takeover, a held modifier or another window in
-        // front stops the line within one pause.
+        // each typed character after the first (#939 review): Esc, a takeover,
+        // a held modifier or another window in front stops the line within one
+        // pause.
         let watch = RefCell::new(watch);
         // Typed text is checked again before each part after a Tab or line
         // break: it may have moved the system's focus to a password field.
@@ -1166,12 +1218,25 @@ impl WinInput {
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
-                std::thread::sleep(Duration::from_millis(ms));
+                std::thread::sleep(typing.borrow_mut().pause(Duration::from_millis(ms)));
                 running()?;
                 if Instant::now() >= line_end {
                     return Err(keys::LINE_TOO_LONG.into());
                 }
-                if typing { watch.borrow_mut().check(held) } else { watch.borrow().check_pointer(held, &may) }
+                if !enters {
+                    return watch.borrow().check_pointer(held, &may);
+                }
+                // Another window in front, or the user's own input, comes first.
+                watch.borrow_mut().check(held)?;
+                match gaps.get(gap.replace(gap.get() + 1)) {
+                    Some(next) if typing.borrow().due(next) => {
+                        watch.borrow_mut().check_after(held, || {
+                            typing.borrow_mut().check(&stopped).inspect_err(|_| refused_at.set(Some(next.typed)))
+                        })?;
+                        running() // the look took a while
+                    }
+                    _ => Ok(()),
+                }
             },
             &mut |before, held| {
                 watch.borrow_mut().check_after(held, || {
@@ -1182,7 +1247,7 @@ impl WinInput {
             },
         );
         if driven.is_err() {
-            self.typed = refused_at;
+            self.typed = refused_at.get();
             // Everything held was let go of, except what Windows kept down.
             self.stuck = !self.held.is_empty();
         }
@@ -1225,6 +1290,28 @@ impl Input for WinInput {
             (Mode::Drive, _) => drive_focus_kind(SEARCH_DEADLINE, &stopped),
             _ => FocusKind::Unknown,
         }
+    }
+
+    fn tells_state(&self) -> bool {
+        true
+    }
+
+    fn expect_focus(&mut self, expected: Option<Focused>) {
+        self.expected = expected;
+    }
+
+    fn front_app(&mut self) -> Option<FrontApp> {
+        focus::front_app()
+    }
+
+    fn begin_focus_read(&mut self, mode: Mode, target: Option<TargetBinding>) {
+        self.focus_read = Some(focus::Read::begin(mode, target, self.posted.clicked));
+    }
+
+    fn focus_read(&mut self) -> Option<Focused> {
+        let answer = self.focus_read.as_ref().map_or(Some(Focused::Unknown), focus::Read::answer)?;
+        self.focus_read = None;
+        Some(answer)
     }
 
     fn take_typed(&mut self) -> Option<usize> {

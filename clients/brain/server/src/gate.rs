@@ -147,6 +147,9 @@ pub fn element_describe(el: &Map<String, Value>) -> String {
     role
 }
 
+/// Why a line that presses the focus is asked about when it is not known.
+pub const UNKNOWN_FOCUS: &str = "the focused element is unknown";
+
 /// Every name the element goes by, for the name floor.
 pub fn element_names(el: &Map<String, Value>) -> Vec<String> {
     let mut out: Vec<String> = NAME_KEYS.iter().map(|k| text_of(el, k)).filter(|s| !s.is_empty()).collect();
@@ -166,6 +169,7 @@ pub fn element_dialog(el: &Map<String, Value>) -> String {
 /// Space or Return reaching whatever has focus: the key, or typed text with
 /// a space or a line break.
 pub fn presses_focus(cmd: &skynet_gate::Command) -> bool {
+    // (Why it is asked about when nobody knows what that is: `UNKNOWN_FOCUS`.)
     if is_focus_key(cmd) {
         return true;
     }
@@ -521,11 +525,11 @@ impl<'a> Gate<'a> {
             let mut fl = floor(cmd, under, targets);
             if fl.is_empty() && presses_focus(&rc) && command_element(cmd).is_none() && targets.is_empty() && under.is_empty()
             {
-                fl = "the focused element is unknown".into();
+                fl = UNKNOWN_FOCUS.into();
             }
             if fl.is_empty() && TEXT_VERBS.contains(&rc.verb.as_str()) && tab_then_press(rc.text.as_deref().unwrap_or(""))
             {
-                fl = "the focused element is unknown".into();
+                fl = UNKNOWN_FOCUS.into();
             }
             let (action, reason) = match score {
                 None => (Action::Confirm, format!("no usable risk score: {backend}")),

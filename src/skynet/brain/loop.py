@@ -53,7 +53,7 @@ from ..providers.base import (
     unreadable_reply,
 )
 from ..redact import error_text
-from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
+from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, LINE_BREAKS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
@@ -901,11 +901,14 @@ class Brain:
             self._planned_held.discard(a["key"])
         if moves_focus(cmd):
             self._client_stale = True
-            if v in ("el_type", "type") and leaves_field_at(a["text"]) >= 0:
+            if v in ("el_type", "type") and (leaves_field_at(a["text"]) >= 0 or LINE_BREAKS & set(a["text"])):
                 # A typed Tab, backtab or Escape (any control character but a
                 # line break) can move focus to a control the brain cannot
-                # name: the next Space, Return or spaced text asks.
+                # name, and a Return can open a dialog: the next Space, Return
+                # or spaced text asks, unless the client reports the focus.
                 self._focus = None
+            elif (v == "press" and "return" in a["keys"]) or a.get("key") == "return":
+                self._focus = None  # as above
             elif v in ("el_focus", "el_type"):
                 self._focus = a.get("element")
             elif v == "type":
@@ -1652,6 +1655,7 @@ class Brain:
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
+        self._focus = None  # the app may have moved it while the model thought
         self._planned_held = set(self.gate.held)
         table = self.table
         request_t = self.clock.now()
