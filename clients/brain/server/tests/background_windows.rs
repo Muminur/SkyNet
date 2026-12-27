@@ -1026,3 +1026,36 @@ fn a_steps_clocks_are_filled_in() {
     let last = of_click.last().unwrap();
     assert!(last["app"].as_f64().is_some_and(|ms| ms >= 0.0) && last["fb"].as_f64().is_some_and(|ms| ms >= 0.0), "{of_click:?}");
 }
+
+/// The client lets go of what it holds when a line fails, whatever the error
+/// says: with a button down, a refusal puts a move and a button-up in the app.
+#[test]
+fn a_refusal_while_a_button_is_held_still_waits_for_the_screen() {
+    for (first, held) in [("move 300 300\nhold mouse\nmove 400 300\n", true), ("move 300 300\n", false)] {
+        let replies = vec![chat(first), chat("press control+z\n"), chat("say \"No.\"\ndone \"blocked\"\n")];
+        let (m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, "fake", "1.5"));
+        raw.refuse = vec![("press", NO_MODIFIERS)];
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "drag it")["data"]["state"], "done", "{:?}", raw.seen);
+        let t = start.elapsed();
+        println!("a refusal, held {held}: {} ms for the task", t.as_millis());
+        assert_eq!((requests(&m), t >= Duration::from_millis(3000)), (3, held), "{t:?}");
+    }
+}
+
+/// Letting go ends a drag: what it did is waited for like any action.
+#[test]
+fn a_release_is_waited_for_before_the_done_after_it() {
+    for (decider, asked) in [("fake", 2), ("local", 3)] {
+        let done = "done \"moved\"\n";
+        let replies = vec![chat("move 300 300\nhold mouse\nmove 400 300\n"), chat(&format!("release mouse\n{done}")), chat(done)];
+        let (m, _b, mut raw) =
+            start_on(replies, session_data("background", "windows"), |m| brain_with(m, ANSWERS, decider, "1.5"));
+        let start = Instant::now();
+        assert_eq!(ask(&mut raw, "drag it")["data"]["state"], "done", "{:?}", raw.seen);
+        let t = start.elapsed();
+        assert_eq!(requests(&m), asked, "{decider}");
+        assert!(t >= Duration::from_millis(3000), "{decider}: {t:?}");
+    }
+}

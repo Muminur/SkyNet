@@ -272,6 +272,51 @@ def test_only_a_known_refusal_is_said_to_have_posted_nothing():
     assert not posted_nothing("no_target_app", "background", {"observed": {"typed": 3}})
 
 
+@pytest.mark.parametrize(
+    ("first", "reply", "waits"),
+    [
+        ([], dict(ok=False, error="no_target_app"), False),
+        ([], dict(ok=False, error="selection_unverified"), True),
+        ([], dict(ok=False, error="no_target_app", observed=dict(typed=2)), True),
+        ([], None, True),  # no acknowledgement
+        # A client lets go of what it holds when a line fails: that is input too.
+        (["hold shift"], dict(ok=False, error="no_target_app"), True),
+        (["hold shift", "release shift"], dict(ok=False, error="no_target_app"), False),
+    ],
+)
+def test_only_a_line_that_posted_nothing_does_not_wait_for_the_screen(monkeypatch, first, reply, waits):
+    as_brain_host(monkeypatch, "macos")
+    seen, settled = [], []
+    planner(monkeypatch, [[*first, "note x"], ["press cmd+l"], ['done "ok"']], seen)
+
+    async def request(key, kind, timeout, *, cmds):
+        return reply if cmds[0]["line"] == "press cmd+l" else {"ok": True}
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            brain = s.brain(planning=True)
+            settle = brain._settle
+
+            async def noted():
+                settled.append((len(seen), brain._turn_posted))
+                return await settle()
+
+            brain._settle = noted
+            result = await brain.run("open it")
+            return result, brain._turn_posted
+
+    result, posted = asyncio.run(run())
+    if reply is None:
+        assert result.status == "stopped" and posted, "it may have acted"
+    else:
+        assert result.status == "done"
+        after = [posted for turn, posted in settled if turn == 2]
+        assert after and after[0] is waits
+
+
 def test_refusals_in_a_row_are_capped(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []

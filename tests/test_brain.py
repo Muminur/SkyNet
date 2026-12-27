@@ -13,7 +13,7 @@ from skynet.clock import SessionClock
 from skynet.decide.fake import FakeDecider
 from skynet.decide.local import LocalDecider
 from skynet.providers.fake import FakeProvider
-from skynet.safety.gate import SafetyGate
+from skynet.safety.gate import AX_FOCUS_FAILED, SafetyGate
 from skynet.safety.killswitch import KillSwitch
 from skynet.server.dispatch import RECOVERY_HINTS, STALE_HINT
 from skynet.types import DisplayGeometry, Frame
@@ -844,6 +844,69 @@ def test_an_action_is_waited_for_once_and_a_line_never_sent_not_at_all():
         assert waits[1] is None if refused else waits[1] >= 290, "an unknown failure may have acted"
 
 
+def test_a_release_is_waited_for_before_the_done_after_it():
+    """Letting go ends a drag: what it did is waited for like any action."""
+    scripts = ["move 300 300\nhold mouse\nmove 400 300\n", 'release mouse\ndone "moved"\n', 'done "moved"\n']
+    for decider, calls in ((LocalDecider(), 3), (FakeDecider({"risk": 0, "step_done": 0.6}), 2)):
+        brain, provider, _, _ = _live(scripts, decider=decider)
+        brain.cfg.app_response_timeout_s = 0.3
+        waits, settle, took = _settles(brain), brain._settle, []
+
+        async def settled(brain=brain, settle=settle, took=took):
+            before = brain._settled_t
+            await settle()
+            took.append(brain._settled_t != before)
+
+        brain._settle = settled
+        assert asyncio.run(brain.run("drag it")).status == "done" and len(provider.calls) == calls
+        assert waits[1] >= 290 and sum(took) == 2, "after the drag, and after the button-up"
+        if calls == 3:
+            assert waits[2] >= 290 and UNSEEN_DONE in _context(provider, 2)
+
+
+def test_a_button_let_go_between_two_turns_is_waited_for():
+    """A replan ends the turn with a button down: the brain moves back and lets go before it asks again."""
+    scripts = ["move 300 300\nhold mouse\nmove 400 300\n", 'done "ok"\n']
+    brain, provider, backend, _ = _live(scripts, decider=FakeDecider({"risk": 0, "step_done": 0.6}), replan_check=False)
+    brain.cfg.app_response_timeout_s = 0.3
+    turn, waited = brain._turn, []
+
+    async def then_replan(n):
+        waited.append(brain._last_dispatch_t == brain._settled_t)
+        ended = await turn(n)
+        if n == 1:
+            brain.interrupt("needs_replan")
+        return ended
+
+    brain._turn = then_replan
+    assert asyncio.run(brain.run("drag it")).status == "done"
+    assert any(e.kind == "mouse_up" for e in backend.posted) and waited == [True, True]
+
+
+def test_after_a_failed_fast_try_a_refusal_is_no_proof_that_nothing_happened():
+    """The first try may have moved the focus."""
+    brain, _, _, _ = _live(["click 10 10\n", 'done "ok"\n'], decider=FakeDecider({"risk": 0, "step_done": 0.6}))
+    brain.cfg.app_response_timeout_s = 0.3
+    brain.stops_on_refused_line = False
+    assess, tries = brain.gate.assess, []
+
+    async def fast(cmd, frame, context, *, allow_fast=True, **kw):
+        verdict = await assess(cmd, frame, context, allow_fast=allow_fast, **kw)
+        verdict.fast = allow_fast and cmd.verb == "click"
+        return verdict
+
+    async def fails(cmd, frame):
+        if cmd.verb != "click":
+            return ExecResult(cmd)
+        tries.append(cmd)
+        return ExecResult(cmd, error=AX_FOCUS_FAILED if len(tries) == 1 else "refused", refused=len(tries) > 1)
+
+    brain.gate.assess, brain.executor.execute = fast, fails
+    waits = _settles(brain)
+    assert asyncio.run(brain.run("t")).status == "done" and len(tries) == 2
+    assert waits[1] is not None and waits[1] >= 290
+
+
 def test_a_stop_or_a_takeover_in_the_pause_before_a_turn_sends_nothing_to_the_model():
     for how, status, calls in [("stop", "stopped", 1), ("mouse", "done", 2)]:
         brain, provider, _, _ = _live(["click 10 10\n", 'done "ok"\n'], decider=FakeDecider({"step_done": 0.6}))
@@ -873,8 +936,9 @@ def test_the_next_turn_waits_for_new_pixels_to_come_to_rest():
             frames.append(loop.time())
             brain.ring.push(Frame(f"part {i}".encode(), 1280, 831, brain.clock.now(), changed=True))
 
-        for i in range(4):
-            loop.call_later(0.08 * i, push, i)
+        # The last after 250 ms: a client that sends four pictures a second is still drawing.
+        for i, at in enumerate((0, 0.08, 0.16, 0.41)):
+            loop.call_later(at, push, i)
         await asyncio.sleep(0.02)
         await brain._quiet(None)
         assert len(frames) == 4 and loop.time() - frames[-1] >= QUIET_LEAST_S - 0.03

@@ -129,7 +129,7 @@ pub trait Decider: Send {
     fn text_only(&self) -> bool {
         false
     }
-    /// Whether it can tell from a screenshot that a task is done. One that
+    /// Whether it can tell that a task is done. One that
     /// cannot gives `step_done` no verdict, and the planner's model looks
     /// once more instead (`Brain::run`).
     fn judges_done(&self) -> bool {

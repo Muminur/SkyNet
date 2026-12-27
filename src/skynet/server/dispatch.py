@@ -234,6 +234,9 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        # A key or button was down before this line (SessionBrain sets it): a
+        # client lets go of it when a line fails, which is input too.
+        self.holding = False
         # Letting go of a held mouse button (Brain._releasing).
         self.releasing = lambda: False
 
@@ -294,7 +297,7 @@ class WireSink(Executor):
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
-            return ExecResult(cmd, error=error, refused=posted_nothing(error, s.mode, reply))
+            return ExecResult(cmd, error=error, refused=not self.holding and posted_nothing(error, s.mode, reply))
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -377,7 +380,8 @@ def recoverable(error, mode):
 def posted_nothing(error, mode, reply=None):
     """Whether the client's refusal is one it gives before it posts anything.
     Everything else may have acted (planner.rs `hands_off`), also
-    selection_unverified: Cmd+A on macOS fails so after it tried to select."""
+    selection_unverified: Cmd+A on macOS fails so after it tried to select.
+    Nor is it so while a key or button is held (WireSink.holding)."""
     observed = (reply or {}).get("observed")
     if isinstance(observed, dict) and observed.get("typed"):
         return False  # part of the text went out first
@@ -485,6 +489,7 @@ class SessionBrain(Brain):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
+        self.executor.holding = bool(s.held or s.state.get("held"))
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate

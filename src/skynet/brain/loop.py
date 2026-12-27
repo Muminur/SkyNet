@@ -118,7 +118,8 @@ UNSEEN_DONE = (
 # After an action the next turn is planned from a picture at rest (planner.rs
 # QUIET_LEAST, QUIET, QUIET_MOST): no new pixels for QUIET_LEAST_S; while the
 # early step_done question is out, no change for QUIET_S; QUIET_MOST_S at most.
-QUIET_LEAST_S = 0.2
+# Longer than the 250 ms between two pictures of a client that sends four a second.
+QUIET_LEAST_S = 0.3
 QUIET_S = 0.4
 QUIET_MOST_S = 1.0
 # What the model is told about a reply that ended too early (StreamTiming.cut).
@@ -1449,7 +1450,10 @@ class Brain:
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
         elif cmd.verb == "release" and not res.refused:
-            self._turn_posted = True  # a drag ends here
+            # A drag ends here: what it did is waited for like any action.
+            self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
+            self._last_dispatch_client_t = res.posted_client_t
+            self._turn_posted = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -2383,6 +2387,8 @@ class Brain:
                     self.feedback.append("The user interrupted; re-check the screen before acting.")
             if not await self._wait_until(retry_at):
                 continue  # handle the stop or the interrupt, then wait out the rest
+            if self._turn_posted:
+                await self._settle()  # a button let go just above, after the last wait
             turn += 1
             early = None
             if (

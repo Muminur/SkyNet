@@ -93,8 +93,9 @@ const UNSEEN_DONE: &str = "You wrote done in the same reply as an action, so you
 /// After an action the next turn is planned from a picture at rest, whatever
 /// the decider (`loop.QUIET_LEAST_S`): no new pixels for `QUIET_LEAST`. While
 /// the early step_done question is out there is time for more: no change for
-/// `QUIET`. `QUIET_MOST` at most (a page that never rests).
-const QUIET_LEAST: Duration = Duration::from_millis(200);
+/// `QUIET`. `QUIET_MOST` at most (a page that never rests). `QUIET_LEAST` is
+/// longer than the 250 ms between two pictures of a client that sends four a second.
+const QUIET_LEAST: Duration = Duration::from_millis(300);
 const QUIET: Duration = Duration::from_millis(400);
 const QUIET_MOST: Duration = Duration::from_millis(1000);
 
@@ -212,7 +213,8 @@ fn hands_off(error: &str, mode: &str) -> bool {
 /// one that `hands_off`: `selection_unverified` (Cmd+A on macOS) comes after
 /// the client tried to select, and Windows Background says
 /// `off_target_window` also when the app's window went away part way through
-/// a line (a press that closed it, the text before a Tab).
+/// a line (a press that closed it, the text before a Tab). Nor is it so while
+/// a key or button is held (`Brain::holding`).
 fn posted_nothing(error: &str, mode: &str) -> bool {
     let code = error.split(':').next().unwrap_or_default().trim();
     hands_off(error, mode) && !matches!(code, "selection_unverified" | "off_target_window")
@@ -437,6 +439,9 @@ pub struct Brain {
     settled_t: Option<f64>,
     /// The line under way was sent, and may have reached the app.
     line_posted: bool,
+    /// A key or button was down before the line under way: a client lets go
+    /// of it when a line fails, which is input too.
+    holding: bool,
     /// How long the client took over the line under way (seconds).
     line_ack_s: f64,
     /// This turn sent a line that may have changed the app.
@@ -652,6 +657,7 @@ impl Brain {
             last_dispatch_client_t: None,
             settled_t: None,
             line_posted: false,
+            holding: false,
             line_ack_s: 0.0,
             turn_posted: false,
             waited: Map::new(),
@@ -1226,7 +1232,7 @@ impl Brain {
             }
         }
         self.timings.push(timing);
-        if self.line_posted && mutating && cmd.verb != "copy" {
+        if self.line_posted && ((mutating && cmd.verb != "copy") || cmd.verb == "release") {
             self.watched = Some(self.timings.len() - 1);
         }
         if preview.is_some() && s.lock().sent_cmd_id.as_deref() != Some(cmd_id.as_str()) {
@@ -1399,6 +1405,8 @@ impl Brain {
                 st.typed_line.clone(),
             )
         };
+        // Before the gate counts this line's own hold or release.
+        self.holding = !held.is_empty() || reported.as_ref().is_none_or(|r| !r.is_empty());
         // Keys for the keyboard focus, in a mode that posts them: a client that can tell is asked
         // first whether the focus is a password field (`focus.kind`). A password field, or a
         // focus it could not check, is asked about with its own reason, before any risk call.
@@ -1747,8 +1755,11 @@ impl Brain {
                 self.changes_at_mutation = changes0;
             }
             self.turn_mutated |= error.is_none();
-        } else if cmd.verb == "release" {
-            self.turn_posted |= self.line_posted; // a drag ends here
+        } else if cmd.verb == "release" && self.line_posted {
+            // A drag ends here: what it did is waited for like any action.
+            (self.last_dispatch_t, self.settled_t) = (Some(s.now()), None);
+            self.last_dispatch_client_t = client_t;
+            self.turn_posted = true;
         }
         let mut status = match &error {
             None => "ok".to_string(),
@@ -2062,7 +2073,7 @@ impl Brain {
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
                 let error = said.unwrap_or("no acknowledgement").to_string();
-                if posted_nothing(&error, &mode) && self.last_typed.unwrap_or(0) == 0 {
+                if !self.holding && posted_nothing(&error, &mode) && self.last_typed.unwrap_or(0) == 0 {
                     self.line_posted = posted_before; // refused before anything was posted
                 }
                 return Ok((Some(error), None));
@@ -3028,7 +3039,7 @@ impl Brain {
                 "no turns left".into()
             };
             if let Some(summary) = self.done_summary.clone() {
-                if self.last_mutating.is_some() && self.settle()? {
+                if self.settle()? {
                     self.feedback.push(
                         "You wrote done, but your last action changed nothing on screen, so it did not take effect. \
                          If the task was already complete before it, reply with done alone; otherwise try another \
@@ -4313,6 +4324,7 @@ mod tests {
     }
 
     /// Pixels that keep coming hold the next turn up; a picture at rest does not.
+    /// A client that sends four pictures a second is still drawing between two of them.
     #[test]
     fn the_next_turn_waits_for_new_pixels_to_come_to_rest() {
         let (s, _rx) = client_in("background");
@@ -4322,7 +4334,7 @@ mod tests {
         let parts = std::thread::spawn(move || {
             for seq in 2..6 {
                 client.lock().ring.push(crate::frames::tests::frame(seq, client.now(), &[seq as u8], true));
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(if seq == 4 { 250 } else { 60 }));
             }
         });
         std::thread::sleep(Duration::from_millis(20));

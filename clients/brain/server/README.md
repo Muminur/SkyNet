@@ -840,11 +840,14 @@ All offline; every URL is http://127.0.0.1.
   the app, and once for it. A line known to have posted nothing (refused by
   the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
   any other failure does, `off_target_window` too (on Windows the app's window
-  can go away part way through a line). Then the picture has to rest for 200 ms, or for
-  400 ms while the early step_done question is out, 1 s at most.
-- `done`: a decider that sees the screen judges it (`step_done`). `local`
-  cannot, and gives no verdict. A `done` alone, on a picture taken after the
-  last action, is then accepted; one written in the same reply as an action
+  can go away part way through a line). So does any refusal while a key or
+  button is held: the client lets go of it when a line fails. Letting go
+  (`release`) is waited for like an action. Then the picture has to rest for
+  300 ms (longer than the 250 ms between two pictures of the macOS client), or
+  for 400 ms while the early step_done question is out, 1 s at most.
+- `done`: the decider judges it (`step_done`); Nemotron, which gets no
+  picture, does so from the text alone. `local` cannot, and gives no
+  verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action
   gets one more turn to look at the result. A `done` that is not accepted
   four times in a row ends the task as unverified, three replies in a row
   without a command end it as stuck (there Python's message does not quote
