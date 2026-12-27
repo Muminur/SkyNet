@@ -289,16 +289,28 @@ PIP_AUDIT_IGNORES := --ignore-vuln GHSA-rr9w-vmjp-9cg9
 # cargo-deny checks the whole workspace once for each of these targets. One run
 # with all of them would mix them up: it keeps a crate that is Linux only below
 # one that is Windows only, which no build contains (clients/deny.toml).
-DENY_TARGETS := $(WINDOWS_TARGET) aarch64-apple-darwin $(LINUX_TARGET)
+# Each is target=features=crate: the features its release is built with
+# (build-msi.ps1 -Speech, build-appimage.sh) and a crate that only they bring,
+# which the run must then have. Not --all-features: no Linux build has ONNX
+# Runtime (ort).
+DENY_TARGETS := $(WINDOWS_TARGET)=skynet-brain/onnx=ort aarch64-apple-darwin== \
+	$(LINUX_TARGET)=skynet-linux/pipewire=pipewire
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --no-deps --disable-pip -r .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock-linux.txt
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
-	@for target in $(DENY_TARGETS); do \
-		echo "cargo-deny for $$target"; \
-		PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked --target $$target check || exit 1; \
+	@PATH="$(TOOLCHAIN_BIN):$$PATH"; export PATH; \
+	for entry in $(DENY_TARGETS); do \
+		target=$${entry%%=*}; crate=$${entry##*=}; features=$${entry#*=}; features=$${features%=*}; \
+		echo "cargo-deny for $$target, features: $${features:-default}"; \
+		set -- --manifest-path $(CLIENTS) --locked --target $$target $${features:+--features $$features}; \
+		if [ -n "$$crate" ]; then \
+			$(TOOLS_BIN)/cargo-deny --color never "$$@" list --layout crate | grep -E "^($$crate|$$crate-sys|libspa|libspa-sys)@" \
+				|| { echo "$$crate is not in the run for $$target" >&2; exit 1; }; \
+		fi; \
+		$(TOOLS_BIN)/cargo-deny "$$@" check || exit 1; \
 	done
 
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,

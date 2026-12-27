@@ -535,6 +535,7 @@ pub mod win {
 /// run against this copy, plus the shims of the other CLIs.
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::collections::HashMap;
 
     use super::*;
@@ -596,6 +597,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn model(entries: Vec<(&str, Result<Descriptor, String>)>) -> impl Fn(&Path) -> Result<Descriptor, String> {
         let map: HashMap<PathBuf, Result<Descriptor, String>> =
             entries.into_iter().map(|(p, d)| (PathBuf::from(p), d)).collect();
