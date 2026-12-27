@@ -2374,6 +2374,7 @@ class Brain:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
+                lets_go = self._held_at is not None
                 await self._let_go_before_exit("interrupted")
                 released = self.executor.release_all()
                 if released:
@@ -2385,10 +2386,10 @@ class Brain:
                 if self._user_interrupted:  # else the feedback already has the reason
                     self._user_interrupted = False
                     self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if lets_go and not self.killswitch.stopped:
+                    await self._settle()  # the drag ended after the last wait
             if not await self._wait_until(retry_at):
                 continue  # handle the stop or the interrupt, then wait out the rest
-            if self._turn_posted:
-                await self._settle()  # a button let go just above, after the last wait
             turn += 1
             early = None
             if (
