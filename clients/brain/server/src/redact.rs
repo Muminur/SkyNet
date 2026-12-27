@@ -20,6 +20,12 @@ pub const MAX_SCAN: usize = 64 * 1024;
 const AUTH_SCHEMES: &str =
     r"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)";
 
+/// Where a key or a URL may start: not inside an ASCII word. `\b` would also
+/// take a letter of any other script for the same word, and miss a key right
+/// after one. The character before is part of the match, not a look-behind,
+/// which would make a long text slow; what follows a match never needs it.
+const START: &str = "(?:^|[^A-Za-z0-9_])";
+
 fn extra_envs() -> &'static Mutex<Vec<String>> {
     static E: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     E.get_or_init(|| Mutex::new(vec![]))
@@ -103,13 +109,12 @@ fn scrub_url_credentials(token: &str) -> String {
 }
 
 struct Patterns {
-    /// (pattern, what follows group 1 before the mark; None: replace all)
-    list: Vec<(Regex, Option<&'static str>)>,
+    /// (pattern, what follows its group 1, which stays, before the mark)
+    list: Vec<(Regex, &'static str)>,
     token: Regex,
     keyish: Regex,
     support_id: Regex,
     id_label: Regex,
-    split: Regex,
     url: Regex,
 }
 
@@ -120,39 +125,39 @@ fn patterns() -> &'static Patterns {
         let s = AUTH_SCHEMES;
         Patterns {
             list: vec![
-                (re(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"), Some(" ")),
-                (re(&format!(r#"(?i)(authorization"?\s*[:=]\s*"?{s}\s+)[^\s"',;&}}]{{6,}}"#)), Some("")),
+                (re(&format!(r"({START}(?i:Bearer|Basic))\s+[A-Za-z0-9._~+/=\-]{{6,}}")), " "),
+                (re(&format!(r#"(?i)(authorization"?\s*[:=]\s*"?{s}\s+)[^\s"',;&}}]{{6,}}"#)), ""),
                 (
                     re(&format!(
                         r#"(?i)(authorization"?\s*[:=]\s*"?)(?!\s*(?:(?:Bearer|Basic)|{s})\b)[^\r\n"']+"#
                     )),
-                    Some(""),
+                    "",
                 ),
                 (
                     re(r#"(?i)([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)[^&\s"'<>]+"#),
-                    Some(""),
+                    "",
                 ),
                 (
                     re(&format!(
                         r#"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)(?!Bearer\b|Basic\b|{s}\b)[^\s"',;&}}]{{6,}}"#
                     )),
-                    Some(""),
+                    "",
                 ),
                 (
-                    re(r#"(?i)(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#),
-                    Some(""),
+                    re(&format!(r#"({START}(?i:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}}]{{6,}}"#)),
+                    "",
                 ),
-                (re(r"\bsk-[A-Za-z0-9_\-]{8,}"), None),
-                (re(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), None),
-                (re(r"\bvck_[A-Za-z0-9_\-]{16,}"), None),
-                (re(r"\bAIza[0-9A-Za-z_\-]{30,}"), None),
+                (re(&format!(r"({START})sk-[A-Za-z0-9_\-]{{8,}}")), ""),
+                (re(&format!(r"({START})xox[abposr]-[A-Za-z0-9\-]{{8,}}")), ""),
+                (re(&format!(r"({START})vck_[A-Za-z0-9_\-]{{16,}}")), ""),
+                (re(&format!(r"({START})AIza[0-9A-Za-z_\-]{{30,}}")), ""),
                 // Gemini auth keys (AI Studio's keys since May 2026): "AQ." and a
                 // long URL-safe run. Their length and alphabet are not documented,
                 // so the whole token goes: 20+ characters after "AQ." (URL-safe,
                 // and dots between them, a short part after a dot included), never
-                // the period that ends a sentence, never "FAQ." (the `\b`).
-                (re(r"\bAQ\.[0-9A-Za-z_\-](?:[0-9A-Za-z_\-]|\.(?=[0-9A-Za-z_\-])){19,}"), None),
-                (re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), None),
+                // the period that ends a sentence, never "FAQ." (`START`).
+                (re(&format!(r"({START})AQ\.[0-9A-Za-z_\-](?:[0-9A-Za-z_\-]|\.(?=[0-9A-Za-z_\-])){{19,}}")), ""),
+                (re(&format!(r"({START})eyJ[A-Za-z0-9_-]{{8,}}\.[A-Za-z0-9_-]{{4,}}\.[A-Za-z0-9_-]{{4,}}")), ""),
             ],
             token: re(r"\S+"),
             keyish: re(r"(?<![A-Za-z0-9_\-*+/=])[A-Za-z0-9_\-*+/=]{12,}(?![A-Za-z0-9_\-*+/=])"),
@@ -160,8 +165,7 @@ fn patterns() -> &'static Patterns {
             id_label: re(
                 r#"(?i)\b(?:request[\s_-]?id|cf[\s_-]?ray|trace[\s_-]?id|trace|correlation[\s_-]?id)["']?\s*(?:[:=]|is)?\s*["'`(]?\s*$"#,
             ),
-            split: re(r"[-_*+/=]"),
-            url: re(r#"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"<>]+"#),
+            url: re(&format!(r#"({START})([A-Za-z][A-Za-z0-9+.\-]*://[^\s'"<>]+)"#)),
         }
     })
 }
@@ -173,8 +177,13 @@ fn cut(text: &str, n: usize) -> &str {
     }
 }
 
+/// `text` with every match of `re` replaced. The engine gives up on a text it
+/// would need too long for: what cannot be checked is not shown at all.
 fn sub(re: &Regex, text: &str, f: impl Fn(&Captures<'_, str>) -> String) -> String {
-    re.replace_all(text, |c: &Captures<'_, str>| f(c)).into_owned()
+    match re.try_replacen(text, 0, |c: &Captures<'_, str>| f(c)) {
+        Ok(t) => t.into_owned(),
+        Err(_) => MARK.to_string(),
+    }
 }
 
 /// A line that sends text or keys into a password field, as it may be shown,
@@ -266,10 +275,7 @@ pub fn redact(text: &str, extra: &[&str]) -> String {
         text = sub(&p.token, &text, |c| scrub_url_credentials(&c[0]));
     }
     for (re, keep) in &p.list {
-        text = match keep {
-            Some(sep) => sub(re, &text, |c| format!("{}{sep}{MARK}", &c[1])),
-            None => sub(re, &text, |_| MARK.to_string()),
-        };
+        text = sub(re, &text, |c| format!("{}{keep}{MARK}", &c[1]));
     }
     text
 }
@@ -306,7 +312,9 @@ pub fn scrub_long_tokens(text: &str) -> String {
     let p = patterns();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for m in p.keyish.find_iter(text).flatten() {
+    for m in p.keyish.find_iter(text) {
+        // As in `sub`: not checked, so not shown.
+        let Ok(m) = m else { return MARK.to_string() };
         let run = m.as_str();
         let before_start = text[..m.start()]
             .char_indices()
@@ -317,7 +325,7 @@ pub fn scrub_long_tokens(text: &str) -> String {
             || p.id_label.is_match(&text[before_start..m.start()]).unwrap_or(false);
         let scrub = !support
             && ((run.contains("****") && run.chars().any(|c| c.is_ascii_alphanumeric()))
-                || p.split.split(run).filter_map(Result::ok).any(looks_random)
+                || run.split(['-', '_', '*', '+', '/', '=']).any(looks_random)
                 || (run.contains(['+', '/', '=']) && looks_base64(run)));
         out.push_str(&text[last..m.start()]);
         out.push_str(if scrub { MARK } else { run });
@@ -406,9 +414,7 @@ fn url_origin(whole: &str) -> String {
     {
         end = first;
     }
-    while end > 0 && ".,;:!?".contains(&whole[..end][end - 1..]) {
-        end -= 1;
-    }
+    end = whole[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']).len();
     let (url, tail) = whole.split_at(end);
     let tail = if tail.contains("://") { cut_urls(tail) } else { tail.to_string() };
     let scheme_end = url.find("://").unwrap_or(0);
@@ -436,7 +442,7 @@ fn url_origin(whole: &str) -> String {
 }
 
 fn cut_urls(text: &str) -> String {
-    patterns().url.replace_all(text, |c: &Captures<'_, str>| url_origin(&c[0])).into_owned()
+    sub(&patterns().url, text, |c| format!("{}{}", &c[1], url_origin(&c[2])))
 }
 
 /// One line naming what went wrong, safe to show and log (`error_text`):
@@ -570,5 +576,72 @@ mod tests {
         assert_eq!(error_text("failed: https://api.example.com/v1/x?key=1 (retry)", 300), "failed: https://api.example.com/… (retry)");
         assert_eq!(error_text("see http://localhost:8000.", 300), "see http://localhost:8000.");
         assert_eq!(error_text("a\nb", 300), "a b");
+    }
+
+    /// A URL is cut a character at a time, never in the middle of one: this
+    /// text comes from servers and from apps in every language.
+    #[test]
+    fn a_url_next_to_letters_of_more_than_one_byte_is_cut_and_never_panics() {
+        for (text, want) in [
+            ("échec: https://h.example/v1/clé", "échec: https://h.example/…"),
+            ("见 https://h.example/v1/x。", "见 https://h.example/…"),
+            ("https://h.example/v1/モデル", "https://h.example/…"),
+            ("https://h.example/🙂", "https://h.example/…"),
+            ("🙂https://h.example/v1🙂.", "🙂https://h.example/…."),
+            ("https://h.example/é...", "https://h.example/…..."),
+            ("(https://h.example/é)é", "(https://h.example/…)é"),
+            ("https://h.example/v1?key=é", "https://h.example/…"),
+        ] {
+            assert_eq!(error_text(text, 300), want, "{text}");
+        }
+        // Every end a URL can have, its scheme alone too: some answer, no panic, and no secret in it.
+        let secret = "sk-abcdefghijklmnop";
+        for end in ["", ".", "...", ":", "é", "é.", "。", "🙂", "🙂!", "(é", "é)", "@é", "/é?", "#é", ":é", "]é", "[é", "(🙂)", "@"] {
+            for head in ["http://", "https://h", "https://[::1", "https://h:80", "https://é", "a://(", "https://u:p@h"] {
+                let text = format!("{head}{end}");
+                error_text(&text, 300);
+                let out = error_text(&format!("{text} {secret} {head}/{secret}{end}"), 300);
+                assert!(!out.contains("abcdefgh"), "{text} -> {out}");
+            }
+        }
+    }
+
+    /// The pattern engine gives up on a text it would need too long for.
+    /// Nothing of such a text is shown: it could not be checked.
+    #[test]
+    fn a_text_that_cannot_be_checked_is_redacted_whole() {
+        let hard = Regex::new(r"^(?:(a+)\1?)+$").unwrap();
+        let text = format!("{}! fake-secret", "a".repeat(200));
+        assert!(hard.is_match(&text).is_err(), "the test needs a text the engine gives up on");
+        assert_eq!(sub(&hard, &text, |c| c[0].to_string()), MARK);
+    }
+
+    /// Text of any script may stand right beside a key or a URL.
+    #[test]
+    fn a_key_or_url_beside_a_letter_of_any_script_is_found() {
+        let long = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7d";
+        let keys = [
+            "sk-abcdefghijklmnop".to_string(),
+            "xoxb-123456789012".into(),
+            format!("vck_{long}"),
+            format!("AIza{long}"),
+            format!("AQ.{long}"),
+            "eyJhbGciOiJI.eyJzdWIi.abcdEFGH".into(),
+            "Bearer abcdef123456".into(),
+            "basic abcdef123456".into(),
+            "Signature=abcdef123456".into(),
+        ];
+        for beside in ["\u{5bc6}\u{94a5}", "\u{e9}", "e\u{301}", "\u{17f}", "\u{212a}", " "] {
+            for key in &keys {
+                let secret = key.split([' ', '=']).next_back().unwrap();
+                let text = format!("{beside}{key}{beside}{beside}{key}\u{65e0}");
+                for out in [redact(&text, &[]), error_text(&text, 300)] {
+                    assert!(out.contains(MARK) && !out.contains(secret), "{text} -> {out}");
+                }
+            }
+            let out = error_text(&format!("{beside}https://h/v1/x?session=abc{beside}"), 300);
+            assert!(out.contains("https://h/\u{2026}") && !out.contains("session"), "{out}");
+        }
+        assert_eq!(redact("task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx", &[]), "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx");
     }
 }

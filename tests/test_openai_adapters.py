@@ -25,9 +25,11 @@ QUESTIONS = [
 @contextmanager
 def mock_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    # Decisions uses the pooled client from providers._http; Jev opens its own.
+    # The pooled client of providers._http, where each adapter looks it up.
     with (
         patch("httpx.AsyncClient", return_value=client),
+        patch("skynet.decide.jev.client", return_value=client),
+        patch("skynet.providers.openai_responses.client", return_value=client),
         patch("skynet.decide.openai_decisions.client", return_value=client),
         patch("skynet.decide.nemotron.client", return_value=client),
     ):

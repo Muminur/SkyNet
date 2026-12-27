@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 /// How to start the brain.
@@ -163,6 +163,21 @@ impl Supervisor {
         false
     }
 
+    /// The brain at `url` does not answer: when it is the one this supervisor
+    /// started (its child, at its port), it is stopped, and killed if it does
+    /// not go; the next `ensure` starts another. Any other brain, and one
+    /// started since, is left alone. Whether it was stopped.
+    pub fn hung(&mut self, url: &str) -> bool {
+        let mine = self.current.as_ref().is_some_and(|(_, run)| {
+            skynet_client_core::transport::loopback_addr(url).is_ok_and(|a| a.port() == run.port())
+        });
+        if mine {
+            self.stop();
+            self.restarts += 1;
+        }
+        mine
+    }
+
     pub fn stop(&mut self) {
         if let Some((_, mut run)) = self.current.take() {
             run.stop();
@@ -174,6 +189,24 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The supervisor, unless a brain is being started right now (which holds it
+/// for up to 20 s). A panic under the lock leaves it usable.
+pub fn free(sup: &Mutex<Supervisor>) -> Option<std::sync::MutexGuard<'_, Supervisor>> {
+    match sup.try_lock() {
+        Ok(s) => Some(s),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// What the session told, before it tries to connect again: a brain that does
+/// not answer is stopped (`Supervisor::hung`), so that try gets a new one.
+/// None: another event. Otherwise whether it was stopped.
+pub fn heard(sup: &Mutex<Supervisor>, e: &crate::session::Event) -> Option<bool> {
+    let crate::session::Event::BrainSilent(url) = e else { return None };
+    Some(sup.lock().unwrap_or_else(|e| e.into_inner()).hung(url))
 }
 
 /// How long to wait before starting a brain that died by itself again: at
@@ -413,7 +446,7 @@ mod job {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -483,6 +516,56 @@ mod tests {
         assert!(s.crashed(), "a second death is news again");
         s.stop();
         assert!(!s.crashed(), "a brain it stopped is no crash");
+    }
+
+    /// A brain that hangs is alive, so `ensure` alone would go on handing out
+    /// its port for ever.
+    #[test]
+    fn a_hung_brain_is_replaced_and_only_the_apps_own() {
+        let log = Log::default();
+        let alive = Arc::new(Mutex::new(false));
+        let mut s = Supervisor::new(Box::new(FakeSpawner { next: Mutex::new(9000), alive, log: log.clone() }));
+        let a = cfg(&[("SKYNET_PROVIDER", "fake:demo")]);
+        let url = |port: u16| format!("ws://127.0.0.1:{port}/v1/session");
+        assert!(!s.hung(&url(9001)), "none was started");
+        assert_eq!(s.ensure(&a).unwrap(), 9001);
+        assert!(!s.hung(&url(8765)) && !s.hung("ws://10.0.0.2:9001/v1/session"), "somebody else's");
+        assert_eq!(s.ensure(&a).unwrap(), 9001, "left alone");
+        assert!(s.hung(&url(9001)));
+        assert!(!s.running() && !s.crashed(), "no crash to tell as well");
+        assert_eq!(s.ensure(&a).unwrap(), 9002);
+        assert!(!s.hung(&url(9001)), "told late: the new one stays");
+        assert!(s.running());
+        assert_eq!(*log.0.lock().unwrap(), ["spawn 9001 SKYNET_PROVIDER", "stop 9001", "spawn 9002 SKYNET_PROVIDER"]);
+    }
+
+    #[test]
+    fn only_a_silent_brain_is_stopped_for_what_the_session_tells() {
+        use crate::session::Event;
+        let log = Log::default();
+        let alive = Arc::new(Mutex::new(false));
+        let s = Mutex::new(Supervisor::new(Box::new(FakeSpawner { next: Mutex::new(9000), alive, log: log.clone() })));
+        s.lock().unwrap().ensure(&cfg(&[("SKYNET_PROVIDER", "fake:demo")])).unwrap();
+        assert_eq!(heard(&s, &Event::Disconnected("lost".into())), None);
+        assert_eq!(heard(&s, &Event::BrainSilent("ws://127.0.0.1:8765/v1/session".into())), Some(false));
+        assert!(s.lock().unwrap().running());
+        assert_eq!(heard(&s, &Event::BrainSilent("ws://127.0.0.1:9001/v1/session".into())), Some(true));
+        assert!(!s.lock().unwrap().running());
+    }
+
+    /// A panic while the brain was started: the watchdog goes on all the same.
+    #[test]
+    fn a_panic_under_the_lock_does_not_switch_the_watchdog_off() {
+        let alive = Arc::new(Mutex::new(false));
+        let s = Arc::new(Mutex::new(Supervisor::new(Box::new(FakeSpawner { next: Mutex::new(9000), alive, log: Log::default() }))));
+        let s2 = s.clone();
+        let failed = std::thread::spawn(move || {
+            let _held = s2.lock().unwrap();
+            assert!(free(&s2).is_none(), "a start in progress");
+            panic!("a panic this test asked for");
+        });
+        assert!(failed.join().is_err() && s.is_poisoned());
+        assert!(free(&s).is_some_and(|mut s| !s.running()));
     }
 
     #[test]

@@ -136,5 +136,9 @@ class StructuredDecider:
 
 def create(spec_rest, config):
     from ..providers import get_provider
+    from ..providers.chatgpt import ChatGPTProvider
 
-    return StructuredDecider(get_provider(spec_rest, config))
+    provider = get_provider(spec_rest, config)
+    if isinstance(provider, ChatGPTProvider):
+        provider.for_checks = True
+    return StructuredDecider(provider)

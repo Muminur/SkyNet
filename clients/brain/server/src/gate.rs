@@ -558,7 +558,11 @@ impl<'a> Gate<'a> {
 {context}").trim().to_string();
         let name = self.decider.name().to_string();
         let mut backend;
-        let answers = match self.decider.decide(std::slice::from_ref(&question), &text, images, Some(self.timeout)) {
+        // The time of the whole check, whatever the decider does with it.
+        let time = crate::cancel::deadline(self.timeout);
+        let decided = self.decider.decide(std::slice::from_ref(&question), &text, images, Some(self.timeout));
+        drop(time);
+        let answers = match decided {
             Ok(a) => {
                 backend = name;
                 Some(a)
@@ -916,6 +920,61 @@ mod tests {
         ] {
             let e = el(json!({"role": role, "subrole": subrole, "title": "Password"}));
             assert_eq!(secure_element(&e), secure, "{role} {subrole}");
+        }
+    }
+
+    /// A server that sends `head`, then `piece` every `pause` ms for as long
+    /// as anyone reads.
+    fn drips(head: &'static str, piece: &str, pause: u64) -> String {
+        let piece = piece.to_string();
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}/v1", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (mut s, piece) = (s.unwrap(), piece.clone());
+                std::thread::spawn(move || {
+                    let _ = s.read(&mut [0; 4096]);
+                    let _ = s.write_all(head.as_bytes());
+                    while s.write_all(piece.as_bytes()).is_ok() {
+                        std::thread::sleep(Duration::from_millis(pause));
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// `risk_timeout_s` is the time of the whole check. A server that sends a
+    /// byte now and then is as late as one that sends none, and what follows
+    /// is what follows an unreachable one: the offline check, which asks.
+    #[test]
+    fn a_decider_that_drips_its_answer_is_out_of_time_and_the_line_still_asks() {
+        use crate::decider::{NemotronDecider, StructuredDecider};
+        use crate::provider::ChatCompletions;
+        const BODY: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 90000\r\n\r\n";
+        const EVENTS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        const WORD: &str = "data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n\n";
+        let system_one = |base: String| -> Box<dyn Decider> { Box::new(NemotronDecider::new("m", &base)) };
+        let model = |base: String| -> Box<dyn Decider> {
+            Box::new(StructuredDecider::new(Box::new(ChatCompletions::new("ollama", "m", None, &base, false, ""))))
+        };
+        for (what, mut d) in [
+            ("nothing", system_one(drips("", "", 50))),
+            ("its head", system_one(drips("HTTP/1.1 200 OK\r\nX-A: ", "a", 50))),
+            ("its body", system_one(drips(BODY, " ", 50))),
+            ("comments", model(drips(EVENTS, ": still here\n\n", 50))),
+            ("comments without a pause", model(drips(EVENTS, &": still here\n\n".repeat(2000), 0))),
+            ("words without a pause", model(drips(EVENTS, &WORD.repeat(2000), 0))),
+            ("events", model(drips(EVENTS, WORD, 50))),
+        ] {
+            let mut g = Gate::new("windows", true, "mutating", true, 0.6, &BTreeSet::new(), Some(&[]), &mut *d);
+            g.timeout = Duration::from_millis(500);
+            let t0 = std::time::Instant::now();
+            let v = g.assess(&cmd("click 10 10"), &[], "button \"Delete account\"", &[], "", &[]);
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}: {:?}", t0.elapsed());
+            assert_eq!(v.action, Action::Confirm, "{what}");
+            assert_eq!(v.backend, "local (decider failed: ProviderError)", "{what}");
         }
     }
 

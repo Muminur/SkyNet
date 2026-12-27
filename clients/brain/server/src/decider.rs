@@ -581,6 +581,9 @@ impl Decider for OpenAIDecisions {
         let timeout = timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30));
         let resp = crate::http::post_json(&url, &headers, &body, Some(timeout))
             .map_err(|e| DecideError::Failed(crate::redact::redact(&e, &[])))?;
+        if let Some(e) = crate::http::redirected(resp.status, &resp.host) {
+            return Err(DecideError::Failed(e));
+        }
         if resp.status >= 400 {
             let (status, host) = (resp.status, resp.host.clone());
             let reason = crate::redact::safe_error_text(&resp.bytes(1 << 20).unwrap_or_default(), 200);
@@ -743,6 +746,9 @@ impl Decider for JevDecider {
         headers.extend(extra);
         let timeout = timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30));
         let (status, host, bytes) = post_systemone(&format!("{}/{path}", self.base_url), &headers, &body, timeout)?;
+        if let Some(e) = crate::http::redirected(status, &host) {
+            return Err(DecideError::Failed(e));
+        }
         if status >= 400 {
             let reason = crate::redact::safe_error_text(&bytes, 200);
             let tail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
@@ -812,8 +818,11 @@ impl Decider for NemotronDecider {
         let start = Instant::now();
         let timeout = timeout.unwrap_or(Duration::from_secs(10)).min(Duration::from_secs(10));
         let url = format!("{}/systemone", self.base_url);
-        let (status, _, bytes) = post_systemone(&url, &[], &self.body(questions, text), timeout)
+        let (status, host, bytes) = post_systemone(&url, &[], &self.body(questions, text), timeout)
             .map_err(|_| DecideError::Failed("the Nemotron server could not be reached".into()))?;
+        if let Some(e) = crate::http::redirected(status, &host) {
+            return Err(DecideError::Malformed(e));
+        }
         if status >= 400 {
             return Err(DecideError::Malformed(format!("Nemotron server answered HTTP {status}")));
         }

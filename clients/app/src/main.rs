@@ -636,6 +636,11 @@ mod app {
         static TAKE_TALK: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     }
 
+    thread_local! {
+        /// Ends a push to talk that is open, unsent (UI thread only).
+        static END_TALK: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
     /// The talk keys went down or came up: the UI thread takes it now, not at
     /// the next look of its timer. From any thread.
     fn talk_came() {
@@ -1277,6 +1282,7 @@ mod app {
     /// Drive's consent dialog: its words, then on screen.
     fn fill_consent(w: &DriveConsent) {
         w.set_heading(drive::TITLE.into());
+        w.on_closes(|key| drive::closes(&key));
         let points: Vec<SharedString> = drive::POINTS.iter().map(|p| (*p).into()).collect();
         w.set_points(ModelRc::new(VecModel::from(points)));
     }
@@ -1284,6 +1290,7 @@ mod app {
     fn show_consent(w: &DriveConsent, dark: bool) {
         w.global::<Theme>().set_dark(dark);
         let _ = w.show();
+        w.invoke_shown();
         system::title_bar("SkyNet Drive mode", dark);
         system::no_maximize("SkyNet Drive mode");
         system::to_front("SkyNet Drive mode");
@@ -1578,7 +1585,10 @@ mod app {
         }
         let backends = win::backends(binding, background)?;
         let monitor = win::monitor::Monitor::start()?;
-        let transport = skynet_client_core::transport::WsTransport::connect(&t.url, Duration::from_secs(5))?;
+        let transport = {
+            use skynet_client_core::transport::{PINGS, WsTransport};
+            WsTransport::connect_watched(&t.url, Duration::from_secs(5), Some(PINGS)).map_err(ConnectError::Silent)?
+        };
         // The overlay is a nicety: without it the session runs, just without drawings.
         let overlay = win::overlay::WinOverlay::start()
             .ok()
@@ -1614,7 +1624,7 @@ mod app {
     /// (`session::check_target`): go ahead, bind again first, or why not.
     fn check_background(s: &Settings, bound: &Mutex<session::Binding>) -> TargetCheck {
         let rec = lock(bound).clone();
-        session::check_target(&s.app, &running_names(), &rec, target_alive, skynet_windows::win::find_target)
+        session::check_target(&s.app, running_names, &rec, target_alive, skynet_windows::win::find_target)
     }
 
     /// What the popover says while Background's app is not there (its header
@@ -1816,6 +1826,8 @@ mod app {
         let changes: Arc<Mutex<Changes>> = Arc::default();
         // The popover's tasks: this session's, and the finished ones before it.
         let task_list: Arc<Mutex<popover::TaskList>> = Arc::default();
+        let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
+        let hung = sup.clone();
         let (kept_ui, changes_ui) = (kept.clone(), changes.clone());
         let notify: session::Notify = Arc::new(move |e: Event| {
             if let Some(text) = panels::lock(&journal_feed).on_event(&e, history::now_ms()) {
@@ -1823,6 +1835,11 @@ mod app {
             }
             if rp.on_event(&e) {
                 return; // sound only
+            }
+            // Here, before the session tries again: it gets the new one.
+            if let Some(stopped) = skynet_app::supervisor::heard(&hung, &e) {
+                skynet_app::applog::line(&format!("the brain does not answer; stopped to start it again: {stopped}"));
+                return;
             }
             let weak = weak.clone();
             let (ls, st, tr) = (ls.clone(), st.clone(), tr.clone());
@@ -1895,8 +1912,21 @@ mod app {
                     }
                     // `session::run` has said why a stop stopped (`explain::brain_error`).
                     Event::Error(s) => p.set_message(s.into()),
+                    Event::Note(s) => p.set_message(lock(&kept).add(s).into()),
+                    e @ Event::NotSent(_) => {
+                        if let Some(text) = e.gives_back() {
+                            p.invoke_give_back(text.into());
+                        }
+                    }
+                    Event::EndTalk => {
+                        let end = END_TALK.with_borrow(|t| t.clone());
+                        if let Some(end) = end {
+                            end();
+                        }
+                    }
                     Event::Confirm
                     | Event::Voice(_)
+                    | Event::BrainSilent(_)
                     | Event::Stopped
                     // (Under its task, in a Dry-run: `popover::TaskList`.)
                     | Event::Planned(_)
@@ -1931,9 +1961,8 @@ mod app {
         let session_bound = bound.clone();
         let session_thread = std::thread::Builder::new()
             .name("skynet-session".into())
-            .spawn(move || session::run(rx, notify, session_pill, move |t: &Target| connect(t, &session_bound)))
+            .spawn(move || session::run_with(rx, notify, session_pill, skynet_app::hotkey::escapes, move |t: &Target| connect(t, &session_bound)))
             .map_err(|e| e.to_string())?;
-        let sup = Arc::new(Mutex::new(Supervisor::new(Box::new(ProcessSpawner))));
 
         // History, Memory and per-app notes (the notes through the brain's own command).
         let panels = panels::Panels::new(journal, panels::Hooks {
@@ -1979,7 +2008,7 @@ mod app {
             replay: {
                 let cmds = cmds.clone();
                 Box::new(move |text| {
-                    let _ = cmds.send(Cmd::Replay(text));
+                    let _ = cmds.send(session::asked_now(Cmd::Replay(text)));
                 })
             },
             copy: Box::new(system::copy),
@@ -2218,6 +2247,7 @@ mod app {
                 if text.trim().is_empty() {
                     return true;
                 }
+                let asked = session::asked_now(Cmd::Ask(text.to_string())); // looking for the app may take a while
                 // Background aims at one app: if it is not open, say so first.
                 let s = settings.borrow().clone();
                 let refused = bind_first(&s).or_else(|| lock(&changes).not_sent().map(str::to_owned));
@@ -2228,7 +2258,7 @@ mod app {
                         skynet_windows::win::front::give_back();
                     }
                     lock(&changes).asked(Instant::now());
-                    let _ = cmds.send(Cmd::Ask(text.to_string()));
+                    let _ = cmds.send(asked);
                 }
                 // (Sent: what an earlier request was told is not about this one.)
                 if let Some(p) = pw.upgrade() {
@@ -2239,6 +2269,16 @@ mod app {
         }
         // Push to talk while Ctrl+Space is held (None: not talking).
         let talking: Rc<std::cell::RefCell<Option<voice::Listening>>> = Rc::default();
+        END_TALK.set(Some({
+            let (talking, pw) = (talking.clone(), popover.as_weak());
+            Rc::new(move || {
+                if voice::end_talk(&talking)
+                    && let Some(p) = pw.upgrade()
+                {
+                    p.set_talking(false);
+                }
+            })
+        }));
         {
             let (cmds, pill, replies, talking, pw) = (cmds.clone(), pill.clone(), replies.clone(), talking.clone(), popover.as_weak());
             let (live_switch, streaming) = (live_switch.clone(), streaming.clone());
@@ -3037,7 +3077,10 @@ mod app {
                                 }
                                 continue;
                             }
+                            let stops = skynet_app::hotkey::escapes(session::JUST_SENT);
                             match listen(&cmds, &settings.borrow().mic_device, true) {
+                                // Esc twice while the microphone opened.
+                                Ok(l) if skynet_app::hotkey::escapes(Duration::ZERO) != stops => l.cancel(),
                                 Ok(l) => {
                                     *talking.borrow_mut() = Some(l);
                                     if let Some(p) = pw.upgrade() {
@@ -3085,9 +3128,7 @@ mod app {
                             if let Some(p) = pw.upgrade() {
                                 p.set_message(skynet_app::hotkey::CUT_OFF.into());
                             }
-                            // As above: it waits for the microphone.
-                            let cmds = cmds.clone();
-                            std::thread::spawn(move || l.discard(&cmds));
+                            l.cancel();
                         }
                     }
                 }
@@ -3467,7 +3508,7 @@ mod app {
                     let prepare = Cmd::Prepare(Box::new(move || prepare_target(&sup, &keys, &dry).map(Some)));
                     let sent = cmds
                         .send(prepare)
-                        .and_then(|_| cmds.send(Cmd::Ask(onboarding::TRY_TEXT.into())))
+                        .and_then(|_| cmds.send(session::asked_now(Cmd::Ask(onboarding::TRY_TEXT.into()))))
                         .map_err(|_| "the session has ended".to_string());
                     if let Err(e) = sent {
                         let _ = slint::invoke_from_event_loop(move || to_try(&Event::Error(e)));
@@ -3612,7 +3653,7 @@ mod app {
                         return;
                     }
                     let Ok(s) = settings.try_borrow().map(|s| s.clone()) else { return };
-                    let running = sup.try_lock().ok().map(|mut sup| sup.running());
+                    let running = skynet_app::supervisor::free(&sup).map(|mut sup| sup.running());
                     let step = skynet_app::supervisor::again(!disclosure::needed(s.disclosure), running);
                     if step != Again::Wait {
                         restart_at.set(None);
@@ -3624,7 +3665,7 @@ mod app {
                     return;
                 }
                 // A spawn in progress holds the lock: look again next tick.
-                let Ok(mut sup) = sup.try_lock() else { return };
+                let Some(mut sup) = skynet_app::supervisor::free(&sup) else { return };
                 if !sup.crashed() {
                     // Up again: the note has done its job.
                     if sup.running()
@@ -3678,6 +3719,7 @@ mod app {
         // however long the rest takes.
         instance.leave();
         TAKE_TALK.set(None); // no key report is taken from here on
+        END_TALK.set(None);
         if let Some(l) = lock(&streaming).take() {
             l.cancel(); // the microphone closes; Quit ends Live at the brain
         }
@@ -3695,10 +3737,9 @@ mod app {
         panels::lock(&journal_end).retry_now();
         // Not while the brain is still being started (up to 20 s, with the
         // supervisor locked): the job object ends it with this process.
-        match sup.try_lock() {
-            Ok(mut s) => s.stop(),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stop(),
-            Err(std::sync::TryLockError::WouldBlock) => skynet_app::applog::line("quit while the brain was starting"),
+        match skynet_app::supervisor::free(&sup) {
+            Some(mut s) => s.stop(),
+            None => skynet_app::applog::line("quit while the brain was starting"),
         }
         ended
     }

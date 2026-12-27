@@ -192,6 +192,11 @@ for text in [
     "model google/gemini-2.5-flash-lite-preview-06-17 ok",
     "AccountKey=abcdEFGH1234+/ijklMNOP5678qrstUVWX== end",
     "plain message with nothing secret",
+    "\u5bc6\u94a5sk-abcdefghijklmnop\u65e0\u6548",
+    "\u00e9Bearer abcdef123456\u00e9 e\u0301xoxb-123456789012 \u017fbasic abcdef123456",
+    "\u5bc6AQ.Ab3dEf6hIj9kLm2nOp5qRs8t\u5bc6AIzaSyA1234567890123456789012345678901\u5bc6",
+    "\u5bc6Signature=abcdef123456\u5bc6eyJhbGciOiJI.eyJzdWIi.abcdEFGH\u5bc6vck_abcdefghijklmnopqrst",
+    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
 ]:
     out["redact"].append([text, redact.redact(text), redact.redact_provider_text(text)])
 for body in [b'{"error": {"message": "Invalid key sk-abcdefghijklmnopqrst", "code": "invalid_api_key"}}',
