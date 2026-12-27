@@ -220,14 +220,26 @@ fn an_instant_click_lands_where_the_pointer_was_with_that_request() {
     assert_eq!(lines_of(&mut ws), ["click 640 400"]);
     let done = |ws: &mut WebSocket<TcpStream>| while until(ws, "task.updated").unwrap()["data"]["state"] != "done" {};
     done(&mut ws);
-    // Nothing of that pointer, nor of the state's, is left for the next one.
-    send(&mut ws, "input.text.append", json!({"text": "click"}));
-    let e = until(&mut ws, "error").unwrap();
-    assert_eq!(e["data"]["code"], "instant");
-    assert!(e["data"]["message"].as_str().unwrap().contains("pointer"), "{e}");
-    // Off that display it is not over the screen the brain sees.
-    send(&mut ws, "input.text.append", json!({"text": "click", "pointer": {"x": -10, "y": 360}}));
-    assert_eq!(until(&mut ws, "error").unwrap()["data"]["code"], "instant");
+    // Nothing of that pointer, nor of the state's, is left for the next one;
+    // and off that display it is not over the screen the brain sees.
+    // (Told of the end of a task, the brain may still be ending its thread and
+    // refuse the next request for a moment: asked again then.)
+    for refused in [json!({"text": "click"}), json!({"text": "click", "pointer": {"x": -10, "y": 360}})] {
+        let e = (0..100)
+            .find_map(|_| {
+                send(&mut ws, "input.text.append", refused.clone());
+                let e = until(&mut ws, "error").unwrap();
+                if e["data"]["code"] != "bad_event" {
+                    return Some(e);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            })
+            .expect("the brain stayed busy");
+        assert_eq!(e["data"]["code"], "instant", "{e}");
+        assert!(e["data"]["message"].as_str().unwrap().contains("pointer"), "{e}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
     send(&mut ws, "input.text.append", json!({"text": "scroll down", "pointer": {"x": 128, "y": 72}}));
     assert!(lines_of(&mut ws)[0].starts_with("scroll 128 80 "));
     done(&mut ws);
