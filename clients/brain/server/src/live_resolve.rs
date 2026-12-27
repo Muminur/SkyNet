@@ -230,13 +230,15 @@ fn by_place(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 }
 
 /// The kinds these role words mean together; None: there are none. Two can be
-/// one ("the radio button" is no push button). Any others side by side mean what
+/// one ("the radio button" is no push button; Windows and Linux call a menu
+/// button a button). Any others side by side mean what
 /// both do ("menu button"), which can be nothing.
 fn meant(run: &[&str]) -> Option<Roles> {
     let sets: Vec<Roles> = run.iter().filter_map(|w| role_words(w)).map(|r| r.iter().copied().collect()).collect();
     match run {
         ["radio", "button"] => Some(["radio"].into()),
         ["tab", "button"] => role_words("tab").map(|r| r.iter().copied().collect()),
+        ["menu", "button"] => role_words("button").map(|r| r.iter().copied().collect()),
         _ => sets.into_iter().reduce(|a, b| &a & &b),
     }
 }
@@ -331,10 +333,10 @@ fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// The element a click at this point is for: one of an open menu or dialog
-/// before what it covers.
+/// The element a click at this point is for: one of an open menu before what it
+/// covers. (A dialog can lie behind another window.)
 fn smallest_at(cands: &[Candidate], x: i64, y: i64) -> Option<&Candidate> {
-    let layer = |c: &Candidate| c.get("layer").is_some_and(truthy);
+    let layer = |c: &Candidate| c.get("layer").is_some_and(|l| truthy(l) && l != "dialog");
     let there: Vec<&Candidate> =
         cands.iter().filter(|c| usable(c) && !kind(c).is_empty() && covers(c, x as f64, y as f64)).collect();
     let on_top = there.iter().any(|c| layer(c));
@@ -434,7 +436,9 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
         let mut rest = toks.clone();
         rest.remove(n);
         let mut rest = apart(on_top(exact(&rest), cands), cands);
-        if rest.len() < 2 {
+        if rest.len() < 2 && !simple {
+            rest.clear();
+        } else if rest.len() < 2 {
             // No two of one name: controls of one role ("second button"), or the
             // rows of a list and what is named like them but for a number.
             rest = if content.is_empty() {
@@ -457,17 +461,24 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
             }
             let kinds: Roles = rest.iter().map(|&i| kind(&cands[i])).collect();
             if kinds == ROWS.iter().copied().collect() {
-                rest.retain(|&i| kind(&cands[i]) == "row"); // not the cells in them
+                // Not the cells in them; other cells are of another list.
+                let (lines, cells): (Vec<usize>, Vec<usize>) = rest.iter().partition(|&&i| kind(&cands[i]) == "row");
+                let loose = cells.iter().any(|&c| !lines.iter().any(|&r| holds(&cands[r], &cands[c])));
+                rest = if loose { vec![] } else { lines };
             }
             rest = apart(on_top(rest, cands), cands);
         }
         rest.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
         let at = if ord == -1 { rest.len().wrapping_sub(1) } else { (ord - 1) as usize };
         let one_kind = rest.windows(2).all(|w| kind(&cands[w[0]]) == kind(&cands[w[1]]));
-        // Cells side by side are no list.
-        let lines: BTreeSet<i64> = rest.iter().map(|&i| py_round(num(&cands[i], "y", 0.0) / 8.0)).collect();
-        let listed = rest.first().is_some_and(|&i| kind(&cands[i]) != "cell") || lines.len() == rest.len();
-        if simple && one_kind && listed && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
+        let mut listed = true;
+        if one_kind && rest.first().is_some_and(|&i| ROWS.contains(&kind(&cands[i]))) {
+            // Side by side they are no list. (Two pixels for a shared border.)
+            let mut down: Vec<(f64, f64)> = rest.iter().map(|&i| (rect(&cands[i]).1, rect(&cands[i]).3)).collect();
+            down.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            listed = down.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0 + 2.0);
+        }
+        if one_kind && listed && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
             return Match { found: Some(rest[at]), score: 0.9, ..Match::default() };
         }
     } else if content.is_empty() && named_roles {
@@ -646,7 +657,7 @@ impl Resolver {
         Found {
             x,
             y,
-            label: describe(c),
+            label: top.map_or_else(|| describe(c), |t| format!("{}, at its {}", describe(c), describe(t))),
             via: via.into(),
             ms: t0.elapsed().as_secs_f64() * 1000.0,
             score,
@@ -682,8 +693,8 @@ impl Resolver {
                 let value = text_of(c.get("value"));
                 let tail = if value.is_empty() {
                     String::new()
-                } else if FIELDS.contains(&kind(c)) {
-                    " (has text)".into() // which can be a password
+                } else if FIELDS.contains(&kind(c)) || (kind(c) != "text" && !CONTROLS.contains(&kind(c))) {
+                    " (has text)".into() // what one types into: it can be a password
                 } else {
                     format!(" = {}", skynet_pycompat::text::repr(&value.chars().take(40).collect::<String>()))
                 };
@@ -1009,7 +1020,7 @@ mod tests {
         let button = el(serde_json::json!({"role": "button", "title": "Delete", "x": 490, "y": 0, "w": 25, "h": 20}));
         let cands = [row, button];
         let f = Resolver::found(&cands[0], &cands, "Invoice 42", "ax", Instant::now(), 1.0, None);
-        assert_eq!((f.label.as_str(), f.asked.as_str()), ("row 'Invoice 42'", "Invoice 42"));
+        assert_eq!((f.label.as_str(), f.asked.as_str()), ("row 'Invoice 42', at its button 'Delete'", "Invoice 42"));
         assert_eq!(f.element.as_ref(), Some(&cands[1]), "the gate hears of the button");
         let link = el(serde_json::json!({"role": "link", "title": "Home", "x": 20, "y": 10, "w": 60, "h": 18}));
         let menu = el(serde_json::json!({"role": "menuitem", "title": "Delete all", "layer": "menu", "x": 10, "y": 10, "w": 200, "h": 30}));

@@ -23160,6 +23160,22 @@
      "y": 622,
      "w": 90,
      "h": 30
+    },
+    {
+     "role": "AXButton",
+     "title": "Row actions",
+     "x": 1200,
+     "y": 40,
+     "w": 60,
+     "h": 20
+    },
+    {
+     "role": "AXButton",
+     "title": "Row actions",
+     "x": 1200,
+     "y": 80,
+     "w": 60,
+     "h": 20
     }
    ],
    "cases": [
@@ -23547,9 +23563,18 @@
     },
     {
      "target": "second row",
-     "found": 28,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -23568,9 +23593,18 @@
     },
     {
      "target": "third row",
-     "found": 29,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -23591,6 +23625,30 @@
      "tie": false
     },
     {
+     "target": "second row actions button",
+     "found": 37,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the edit menu button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": true
+    },
+    {
+     "target": "last cell",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
      "target": "second order",
      "found": 28,
      "score": 0.9,
@@ -23606,9 +23664,18 @@
     },
     {
      "target": "third row",
-     "found": 29,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -23662,7 +23729,9 @@
     "AXCell 'Order 2 part 1'",
     "AXCell 'Order 2 part 2'",
     "AXCell 'Order 3 part 1'",
-    "AXCell 'Order 3 part 2'"
+    "AXCell 'Order 3 part 2'",
+    "AXButton 'Row actions'",
+    "AXButton 'Row actions'"
    ]
   },
   {
@@ -23956,6 +24025,22 @@
      "y": 622,
      "w": 90,
      "h": 30
+    },
+    {
+     "role": "button",
+     "title": "Row actions",
+     "x": 1200,
+     "y": 40,
+     "w": 60,
+     "h": 20
+    },
+    {
+     "role": "button",
+     "title": "Row actions",
+     "x": 1200,
+     "y": 80,
+     "w": 60,
+     "h": 20
     }
    ],
    "cases": [
@@ -24343,9 +24428,18 @@
     },
     {
      "target": "second row",
-     "found": 28,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -24364,9 +24458,18 @@
     },
     {
      "target": "third row",
-     "found": 29,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -24387,6 +24490,30 @@
      "tie": false
     },
     {
+     "target": "second row actions button",
+     "found": 37,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the edit menu button",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": true
+    },
+    {
+     "target": "last cell",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
      "target": "second order",
      "found": 28,
      "score": 0.9,
@@ -24402,9 +24529,18 @@
     },
     {
      "target": "third row",
-     "found": 29,
-     "score": 0.9,
-     "options": [],
+     "found": null,
+     "score": 0.0,
+     "options": [
+      3,
+      4,
+      5,
+      16,
+      27,
+      30,
+      28,
+      29
+     ],
      "tie": false
     },
     {
@@ -24458,7 +24594,9 @@
     "cell 'Order 2 part 1'",
     "cell 'Order 2 part 2'",
     "cell 'Order 3 part 1'",
-    "cell 'Order 3 part 2'"
+    "cell 'Order 3 part 2'",
+    "button 'Row actions'",
+    "button 'Row actions'"
    ]
   }
  ],

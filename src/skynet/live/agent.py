@@ -114,7 +114,10 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
-_ONE_KEY = re.compile(r"^\W*[A-Za-z_]+\s+[\"']?\S[\"']?\s*(?:\(|$)")
+# A key that types a character, whatever follows it.
+_ONE_KEY = re.compile(
+    r"(?i)^\W*[a-z_]+\s+[\"']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*\S(?:[\s(\"'+]|$)"
+)
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
@@ -782,8 +785,9 @@ class LiveAgent:
         self.mid_turn = self.calling = self.old_turn = self.cut = False
         self.owed_t, self.more = None, 0
         typed = sum(t in self.typed_texts for t in ev.texts)
+        self.said_over = True  # what the user says now is a new request
         if ev.dropped or ev.state_age is None:
-            self.said_over, self.said_t = True, -1e9  # what the user says now is a new request
+            self.said_t = -1e9  # (else a sentence can go on, for NEW_WORDS_S)
         if old or self.typing is None or not typed:
             self.typing = None
         else:  # the words typed after the stop: in a new session the first it hears
@@ -1208,6 +1212,9 @@ class LiveAgent:
                 there = next((f for f in near if (f.x, f.y) == (x, y)), None)
                 if there is None and near:
                     there = await self.resolver.at(x, y)
+                    same = next((f for f in near if there and f.element == there.element), None)
+                    if there and same:
+                        there = replace(there, asked=same.asked, frame=same.frame)
                 if there is None:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []
                 used.append((x, y, there))

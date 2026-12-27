@@ -428,6 +428,12 @@ async def test_a_new_connection_starts_a_new_request_and_refuses_parked_calls(st
     st.says(LiveEvent("moved", dropped=False, state_age=1.0), LiveEvent("transcript_in", text=" and no more"))
     await st.settle()
     assert st.agent._about([]).task == "open the settings and no more"
+    st.says(LiveEvent("moved", dropped=False, state_age=1.0))
+    await st.settle()
+    st.agent.said_t -= 10
+    st.says(LiveEvent("transcript_in", text="thanks"))
+    await st.settle()
+    assert st.agent._about([]).task == "thanks"
     assert st.ran == [] and st.agent._parked == [] and st.cancelled() == ["parked"]
 
 

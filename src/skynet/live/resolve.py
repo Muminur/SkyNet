@@ -81,9 +81,14 @@ ROLE_WORDS: dict[str, set[str]] = {
     "menu": {"menuitem", "menubutton"},
     "row": ROWS,
 }
-# Two role words that are one ("the radio button" is no push button). Any others
+# Two role words that are one ("the radio button" is no push button; Windows and
+# Linux call a menu button a button). Any others
 # side by side mean what both do ("menu button"), which can be nothing.
-COMPOUND = {("radio", "button"): {"radio"}, ("tab", "button"): ROLE_WORDS["tab"]}
+COMPOUND: dict[tuple[str, ...], set[str]] = {
+    ("radio", "button"): {"radio"},
+    ("tab", "button"): ROLE_WORDS["tab"],
+    ("menu", "button"): ROLE_WORDS["button"],
+}
 # A client sends at most this many elements (`privacy.rs`; LiveSupport.swift) and
 # does not say whether there were more: nothing is counted in a list that full.
 CUT_AT = (150, 300)
@@ -298,10 +303,11 @@ def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str] | None]]:
 
 
 def _holding(c: dict) -> str:
-    """Its value for the chooser; not a field's, which can be a password."""
+    """Its value for the chooser; not of what one types into (a field, a
+    terminal, a document), which can be a password."""
     if not c.get("value"):
         return ""
-    return " (has text)" if kind(c) in FIELDS else f" = {str(c['value'])[:40]!r}"
+    return f" = {str(c['value'])[:40]!r}" if kind(c) in CONTROLS - FIELDS | {"text"} else " (has text)"
 
 
 def _bare(name: list[str]) -> list[str]:
@@ -346,10 +352,11 @@ def _inner(c: dict) -> tuple[bool, float]:
 
 
 def smallest_at(cands: list[dict], x: float, y: float) -> dict | None:
-    """The element a click at this point is for: one of an open menu or dialog
-    before what it covers."""
+    """The element a click at this point is for: one of an open menu before what
+    it covers. (A dialog can lie behind another window.)"""
     there = [c for c in cands if _usable(c) and kind(c) and covers(c, x, y)]
-    return min([c for c in there if c.get("layer")] or there, key=_inner, default=None)
+    on_top = [c for c in there if c.get("layer") not in (None, "", "dialog")]
+    return min(on_top or there, key=_inner, default=None)
 
 
 def _one_control(some: list[int], cands: list[dict]) -> int | None:
@@ -449,7 +456,9 @@ def look(target: str, candidates: list[dict]) -> Match:
     if ordinal is not None:
         n = counts[0]
         rest = _apart(_on_top(exact(_variants(toks[:n] + toks[n + 1 :])), cands), cands)
-        if len(rest) < 2:
+        if len(rest) < 2 and not simple:
+            rest = []
+        elif len(rest) < 2:
             # No two of one name: controls of one role ("second button"), or the
             # rows of a list and what is named like them but for a number.
             words_of = {i: set(words(candidate_text(cands[i]))) for i in usable}
@@ -467,15 +476,19 @@ def look(target: str, candidates: list[dict]) -> Match:
             else:
                 rest = [i for i in usable if kind(cands[i]) in roles]
             if {kind(cands[i]) for i in rest} == ROWS:
-                rest = [i for i in rest if kind(cands[i]) == "row"]  # not the cells in them
+                # Not the cells in them; other cells are of another list.
+                lines = [i for i in rest if kind(cands[i]) == "row"]
+                loose = [i for i in rest if i not in lines and not any(_holds(cands[r], cands[i]) for r in lines)]
+                rest = [] if loose else lines
             rest = _apart(_on_top(rest, cands), cands)
         rows = sorted(rest, key=lambda i: _place(cands[i]))
         at = len(rows) - 1 if ordinal == -1 else ordinal - 1
         one_kind = len({kind(cands[i]) for i in rows}) == 1
-        # Cells side by side are no list.
-        lines = {_place(cands[i])[0] for i in rows}
-        one_kind = one_kind and (kind(cands[rows[0]]) != "cell" or len(lines) == len(rows))
-        if simple and one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
+        if one_kind and kind(cands[rows[0]]) in ROWS:
+            # Side by side they are no list. (Two pixels for a shared border.)
+            down = sorted((_box(cands[i])[1], _box(cands[i])[3]) for i in rows)
+            one_kind = all(y + h <= below + 2 for (y, h), (below, _) in zip(down, down[1:]))
+        if one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
             return Match(rows[at], 0.9)
     elif not content and roles:
         pool = _on_top([i for i in usable if cover[i] > 0], cands)
@@ -594,7 +607,7 @@ class Resolver:
         return Found(
             x,
             y,
-            describe(c),
+            describe(c) if hit is c else f"{describe(c)}, at its {describe(hit)}",
             via,
             (time.perf_counter() - t0) * 1000,
             score,

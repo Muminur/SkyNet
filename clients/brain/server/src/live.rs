@@ -186,7 +186,10 @@ pub fn act_failed(status: &str) -> bool {
 /// typed, which can be a password the person dictated.
 pub fn without_text(done: &str) -> String {
     static ONE_KEY: OnceLock<Regex> = OnceLock::new();
-    let one_key = ONE_KEY.get_or_init(|| Regex::new(r#"^\W*[A-Za-z_]+\s+["']?\S["']?\s*(?:\(|$)"#).unwrap());
+    let one_key = ONE_KEY.get_or_init(|| {
+        // A key that types a character, whatever follows it.
+        Regex::new(r#"(?i)^\W*[a-z_]+\s+["']?(?:(?:left|right)?(?:shift|alt|option|altgr)\s*\+\s*)*\S(?:[\s("'+]|$)"#).unwrap()
+    });
     let said = match verb_of(done).as_str() {
         "type" | "el_type" => "type [text not shown]".to_string(),
         v @ ("press" | "hold" | "release") if one_key.is_match(done) => format!("{v} [key not shown]"), // a PIN, key by key
@@ -1218,8 +1221,9 @@ impl LiveAgent {
         let (told, dropped, ran) = {
             let mut inner = self.inner();
             inner.halt.moved(m, now);
+            inner.said_over = true; // what the user says now is a new request
             if m.dropped || m.state_age.is_none() {
-                (inner.said_over, inner.said_t) = (true, None); // what the user says now is a new request
+                inner.said_t = None; // (else a sentence can go on, for NEW_WORDS_S)
             }
             // The model goes on from before these, and would do them again.
             let from = m.state_age.map(|age| now - age.as_secs_f64()).filter(|_| !inner.halt.waiting);
@@ -1656,7 +1660,12 @@ impl LiveAgent {
                 let there = match near.iter().position(|f| far(f) == 0.0) {
                     Some(i) => Some(near.swap_remove(i)),
                     None if near.is_empty() => None,
-                    None => self.resolver.at(x as i64, y as i64, Some(cancel)),
+                    None => self.resolver.at(x as i64, y as i64, Some(cancel)).map(|there| {
+                        match near.iter().find(|f| f.element == there.element) {
+                            Some(same) => Found { asked: same.asked.clone(), frame: same.frame.clone(), ..there },
+                            None => there,
+                        }
+                    }),
                 };
                 let Some(f) = there else {
                     return Err(format!(
@@ -3129,7 +3138,7 @@ mod tests {
             let told = without_text(line);
             assert!(told.starts_with("type [text not shown]") && !told.contains("hunter2"), "{told}");
         }
-        for line in ["press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
+        for line in ["press shift+a (ok)", "press 4 now (ok)", "press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
             assert!(without_text(line).contains("[key not shown] ("), "{line}");
         }
         for line in ["click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"] {

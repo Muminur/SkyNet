@@ -126,6 +126,9 @@ def test_words_for_a_kind_mean_that_kind_and_no_other(system):
     lone = [el("Button", "Delete"), el("TextField", "Name", y=50)]
     for target in ("the radio button", "the menu bar", "second radio button"):
         assert match_ax(target, lone) is None, target
+    assert name_of("the File menu button", [el("Button", "File")]) == "File"
+    named = [el("Button", "Row actions", y=10), el("Button", "Row actions", y=50)]
+    assert match_ax("second row actions button", named)[0] is named[1]
     two = [el("Button", "Delete", y=10), el("Button", "Delete", y=50)]
     assert match_ax("second delete link", two) is None and match_ax("second delete field", two) is None
     assert match_ax("second delete button", two)[0] is two[1]
@@ -140,6 +143,10 @@ def test_rows_are_counted_and_not_their_cells_or_buttons(system):
     assert match_ax("second row", rows + cells)[0] is rows[1]
     assert match_ax("last row", rows + cells + buttons)[0] is rows[2]
     assert match_ax("second row", cells) is None  # side by side: which way to count?
+    uneven = [el("Cell", "a", x=0, y=3, h=30), el("Cell", "b", x=200, y=5, h=26)]
+    assert match_ax("second row", uneven) is None
+    # Rows of one list, and cells that lie in none of them: which list?
+    assert match_ax("second row", rows + [el("Cell", f"g{i}", x=900, y=40 * i) for i in range(5)]) is None
     assert match_ax("second row", cells[::3])[0] is cells[3]
     assert match_ax("the button in the second row", rows + buttons) is None
 
@@ -191,10 +198,12 @@ def test_the_chooser_hears_that_a_field_has_text_and_not_which():
             asked.extend(questions[0].options)
             return await super().decide(questions, **kw)
 
-    r = resolver([el("TextField", "Key", value="hunter2"), el("Button", "Save all", y=50, value="on")])
+    shell = dict(role="terminal", title="Shell", x=0, y=90, w=99, h=99, value="hunter2")
+    r = resolver([el("TextField", "Key", value="hunter2"), el("Button", "Save all", y=50, value="on"), shell])
     r.chooser = Hears("none of these", 0.9)
     asyncio.run(r.find("save it now", wait_s=0))
     assert asked[:2] == ["1. AXTextField 'Key' (has text)", "2. AXButton 'Save all' = 'on'"]
+    assert asked[2] == "3. terminal 'Shell' (has text)"
 
 
 def test_a_chooser_settles_a_partial_match_and_a_tie_goes_back():
@@ -327,11 +336,25 @@ def test_a_button_on_a_row_is_what_a_click_there_is_for(system):
         els[1].update(x=490)  # right in the middle of it
         assert not (await a.tool_act(['click @"Invoice 42"']))["ok"]
         assert c.asked == ['click 500 20 (button "Delete" (asked for as "Invoice 42"))'] and c.lines == []
+        label = (await a.tool_find("Invoice 42"))["label"]
+        assert "'Invoice 42', at its " in label and label.endswith("'Delete'")
 
     live(els, body, approve=False, decider="fake")
     # What an open menu covers cannot be clicked.
     page = [el("Link", "Home", x=20, w=60, h=18), el("MenuItem", "Delete all", w=200, h=30, layer="menu")]
     assert smallest_at(page, 40, 20) is page[1]
+    page[1]["layer"] = "dialog"  # which can lie behind the window
+    assert smallest_at(page, 40, 20) is page[0]
+
+
+def test_a_point_on_a_found_element_keeps_the_words_for_it():
+    async def body(c, a):
+        a.resolver.chooser = Chooses("1. AXButton ''", 0.9)
+        assert (await a.tool_find("the delete icon"))["found"]
+        assert not (await a.tool_act(["click 51 20"]))["ok"]
+        assert c.asked == ['click 51 20 (button (asked for as "the delete icon"))']
+
+    live([el("Button", "")], body, approve=False, decider="fake")
 
 
 def test_a_disabled_control_is_named_and_not_clicked(system):
@@ -568,7 +591,13 @@ def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatc
     live([], body)
     for line in ("type hunter2", '- type "hunter2" (denied: x)', 'type #3 "hunter2" (hunter2)'):
         assert "hunter2" not in live_agent.without_text(line), line
-    for line in ("press 4 (ok)", 'press "a" (ok, simulated)', "hold x (denied: y)"):
+    for line in (
+        "press shift+a (ok)",
+        "press 4 now (ok)",
+        "press 4 (ok)",
+        'press "a" (ok, simulated)',
+        "hold x (denied: y)",
+    ):
         assert "[key not shown] (" in live_agent.without_text(line), line
     for line in ("click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"):
         assert live_agent.without_text(line) == line

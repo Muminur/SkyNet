@@ -695,7 +695,8 @@ cands += [{"role": "AXRow", "title": f"Order {i}", "x": 0, "y": 500 + 40 * i, "w
     {"role": "AXCell", "title": f"Order {i} part {j}", "x": 10 + 100 * j, "y": 502 + 40 * i, "w": 90, "h": 30}
     for i in (1, 2, 3) for j in (1, 2)
 ]
-targets += ["second order", "last order", "third row", "second part"]
+cands += [{"role": "AXButton", "title": "Row actions", "x": 1200, "y": 40 * i, "w": 60, "h": 20} for i in (1, 2)]
+targets += ["second row actions button", "the edit menu button", "last cell", "second order", "last order", "third row", "second part"]
 OTHER = {"AXRow": "row", "AXSearchField": "field", "AXTextField": "field", "AXButton": "button", "AXStaticText": "text", "AXCell": "cell",
          "AXLink": "link", "AXCheckBox": "checkbox"}
 windows = [{**c, "role": OTHER[c["role"]]} for c in cands]
