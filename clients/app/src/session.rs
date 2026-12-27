@@ -20,7 +20,7 @@ use skynet_client_core::protocol::{
     NOT_SECURE_FIELD, SAFE_BAD_COMMANDS, password_refusal, replace_token, safe_key_error,
 };
 use skynet_client_core::safety::{ConfirmPolicy, STOPPED_BY_USER, line_enters_keys};
-use skynet_client_core::session::{ELEMENTS_NOT_READ, UserMonitor};
+use skynet_client_core::session::{CAPTURE_NOTE, ELEMENTS_NOT_READ, UserMonitor};
 use skynet_client_core::transport::{Transport, Waker};
 use skynet_client_core::{Client, ClientConfig};
 
@@ -928,7 +928,8 @@ pub fn run<T: Transport>(
         if (busy || live.on()) && last_frame.elapsed() >= FRAME_EVERY {
             let from = c.log.len();
             let looked = c.capture_once();
-            for line in c.log[from..].iter().filter(|l| l.starts_with(ELEMENTS_NOT_READ)) {
+            let told = |l: &&String| l.starts_with(ELEMENTS_NOT_READ) || l.starts_with(CAPTURE_NOTE);
+            for line in c.log[from..].iter().filter(told) {
                 crate::applog::line(line);
             }
             match looked {

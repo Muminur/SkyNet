@@ -37,7 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG,
     PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result as WinResult, w};
@@ -231,6 +232,11 @@ impl Layer {
                 None,
             )?;
             let mut canvas = Canvas { hwnd, ..Default::default() };
+            // Not in any picture of the screen: the model must see the app
+            // under the badge, and the badge's own way across the screen is
+            // no change of it. Windows before 10 2004 refuses this: the
+            // layer is then in the pictures, as it always was.
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let screen = GetDC(None);
             canvas.dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
@@ -309,6 +315,18 @@ impl Layer {
         true
     }
 
+    /// Put what it shows already at (x, y).
+    fn put(&mut self, x: i32, y: i32) {
+        if (x, y) != (self.x, self.y) {
+            // SAFETY: our own window.
+            let moved =
+                unsafe { SetWindowPos(self.canvas.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+            if moved.is_ok() {
+                (self.x, self.y) = (x, y);
+            }
+        }
+    }
+
     fn hide(&mut self) {
         if self.shown {
             // SAFETY: our own window.
@@ -354,6 +372,10 @@ struct Painter {
     dwrite: IDWriteFactory,
     drawings: Layer,
     buddy: Layer,
+    /// What the badge's layer holds now.
+    badge: Option<Companion>,
+    #[cfg(test)]
+    badges_painted: u32,
 }
 
 impl Painter {
@@ -392,7 +414,18 @@ impl Painter {
             let [vx, vy, vw, vh] = virtual_screen();
             let drawings = Layer::new(&factory, vx, vy, vw, vh).map_err(e)?;
             let buddy = Layer::new(&factory, 0, 0, BADGE.0, BADGE.1).map_err(e)?;
-            Ok(Painter { factory, text, bold, round, dwrite, drawings, buddy })
+            Ok(Painter {
+                factory,
+                text,
+                bold,
+                round,
+                dwrite,
+                drawings,
+                buddy,
+                badge: None,
+                #[cfg(test)]
+                badges_painted: 0,
+            })
         }
     }
 
@@ -471,8 +504,19 @@ impl Painter {
             let _ = GetCursorPos(&mut cur);
         }
         let (bx, by) = flight.step((cur.x as f64, cur.y as f64), now);
+        let (x, y) = (bx as i32 - 4, by as i32 - 4);
+        // Looked at 30 times a second: painted only when it looks different.
+        if self.buddy.shown && self.badge == Some(companion) {
+            self.buddy.put(x, y);
+            return;
+        }
         let (factory, dwrite, bold) = (&self.factory, &self.dwrite, &self.bold);
-        self.buddy.paint(bx as i32 - 4, by as i32 - 4, |rt| draw_badge(rt, factory, dwrite, bold, companion));
+        let painted = self.buddy.paint(x, y, |rt| draw_badge(rt, factory, dwrite, bold, companion));
+        self.badge = painted.then_some(companion);
+        #[cfg(test)]
+        {
+            self.badges_painted += 1;
+        }
     }
 }
 
@@ -741,6 +785,53 @@ fn draw_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The affinity Windows has for the window now.
+    fn affinity(h: HWND) -> u32 {
+        let mut now = 0;
+        // SAFETY: a valid out pointer and this test's own window.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(h, &mut now) }.unwrap();
+        now
+    }
+
+    #[test]
+    fn neither_layer_is_in_pictures_of_the_screen() {
+        let p = Painter::new().unwrap();
+        for (what, layer) in [("the drawings", &p.drawings), ("the badge", &p.buddy)] {
+            assert_eq!(
+                affinity(layer.canvas.hwnd),
+                WDA_EXCLUDEFROMCAPTURE.0,
+                "{what}: this Windows did not take WDA_EXCLUDEFROMCAPTURE (10 version 2004 and later do)"
+            );
+        }
+    }
+
+    #[test]
+    fn the_badge_is_painted_again_only_when_it_looks_different() {
+        let mut p = Painter::new().unwrap();
+        let mut flight = Flight::default();
+        for i in 0..30 {
+            p.paint_buddy(Companion::Working, &mut flight, i as f64 / 30.0);
+        }
+        assert_eq!(p.badges_painted, 1);
+        // On its way to a click it moves, with the same picture.
+        flight.go((400.0, 300.0), 1.0);
+        for i in 0..30 {
+            p.paint_buddy(Companion::Working, &mut flight, 1.0 + i as f64 / 30.0);
+        }
+        assert_eq!(p.badges_painted, 1);
+        assert_eq!((p.buddy.x, p.buddy.y), (flight.at.0 as i32 - 4, flight.at.1 as i32 - 4));
+        let mut r = RECT::default();
+        // SAFETY: a valid out pointer and this test's own window.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(p.buddy.canvas.hwnd, &mut r) }.unwrap();
+        assert_eq!((r.left, r.top), (p.buddy.x, p.buddy.y), "the window went along");
+        p.paint_buddy(Companion::Error, &mut flight, 2.0);
+        assert_eq!(p.badges_painted, 2, "another state");
+        p.paint_buddy(Companion::Idle, &mut Flight::default(), 9.0);
+        assert!(!p.buddy.shown);
+        p.paint_buddy(Companion::Error, &mut flight, 9.1);
+        assert_eq!(p.badges_painted, 3, "shown again");
+    }
 
     /// The badge was a plain orange drop: it is the logo now, white pointer
     /// on an orange tile, with a dot only for a state worth a look.

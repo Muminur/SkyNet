@@ -34,6 +34,64 @@ pub struct PathName {
     pub path: String,
 }
 
+/// The monitors' names between two looks at the screen. Windows is asked for
+/// them (QueryDisplayConfig) only when the list of monitors changed. When it
+/// does not answer, or leaves a name out, the last good name stays: a
+/// monitor's key is its device path, and with another key it would count as
+/// another monitor. It is then asked again, ever more rarely.
+#[derive(Debug, Default)]
+pub struct Names {
+    asked: Option<Vec<RawMonitor>>,
+    names: Vec<PathName>,
+    /// The monitors that `names` belong to.
+    of: Vec<RawMonitor>,
+    /// Looks left before the next try, and before the one after that.
+    skip: u32,
+    next_skip: u32,
+}
+
+/// The most looks (four a second) between two tries for names that are missing.
+const NAMES_SKIP_MOST: u32 = 64;
+
+impl Names {
+    /// The names of `raw`; `query` asks Windows (None: no answer).
+    pub fn of(&mut self, raw: &[RawMonitor], query: impl FnOnce() -> Option<Vec<PathName>>) -> &[PathName] {
+        if self.asked.as_deref() != Some(raw) {
+            self.asked = Some(raw.to_vec());
+            (self.skip, self.next_skip) = (0, 1);
+        } else if self.next_skip == 0 {
+            return &self.names; // all of them are known
+        } else if self.skip > 0 {
+            self.skip -= 1;
+            return &self.names;
+        }
+        let fresh = query().unwrap_or_default();
+        let mut names = Vec::new();
+        let mut whole = true;
+        for r in raw {
+            let named = |list: &[PathName]| list.iter().find(|n| n.device.eq_ignore_ascii_case(&r.device)).cloned();
+            let now = named(&fresh);
+            if let Some(n) = now.as_ref().filter(|n| !n.path.trim().is_empty()) {
+                names.push(n.clone());
+                continue;
+            }
+            whole = false;
+            // Only for a monitor still in its place: another one may have
+            // been plugged in under the same device name.
+            let stayed = |o: &&RawMonitor| o.device == r.device && (o.handle == r.handle || o.rect == r.rect);
+            names.extend(self.of.iter().find(stayed).and_then(|_| named(&self.names)).or(now));
+        }
+        self.names = names;
+        self.of = raw.to_vec();
+        (self.skip, self.next_skip) = if whole {
+            (0, 0)
+        } else {
+            (self.next_skip, (self.next_skip * 2).min(NAMES_SKIP_MOST))
+        };
+        &self.names
+    }
+}
+
 /// "Display 2" for `\\.\DISPLAY2`.
 fn generic_name(device: &str) -> String {
     match device.trim_start_matches(r"\\.\").strip_prefix("DISPLAY") {
@@ -175,6 +233,56 @@ mod tests {
         assert_eq!((side.0, side.1.id), (30, 2));
         assert_eq!(stale_ids(&before, &after), vec![2], "its old stream does not survive the move");
         assert!(stale_ids(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn names_are_asked_for_once_per_layout_and_survive_a_failed_query() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |answer: Option<Vec<PathName>>| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        let (mut n, mut ids) = (Names::default(), MonitorIds::default());
+        let first = describe(&desk(), n.of(&desk(), || ask(Some(names()))), &mut ids);
+        for _ in 0..100 {
+            assert_eq!(n.of(&desk(), || ask(None)), names());
+        }
+        assert_eq!(asked.get(), 1, "the list of monitors is the same");
+        // Another scale: asked again, without an answer. Same names, keys and ids.
+        let mut scaled = desk();
+        scaled[0].dpi = 120;
+        for _ in 0..200 {
+            let after = describe(&scaled, n.of(&scaled, || ask(None)), &mut ids);
+            for ((_, a), (_, b)) in after.iter().zip(&first) {
+                assert_eq!((a.id, &a.key, &a.name), (b.id, &b.key, &b.name));
+            }
+        }
+        assert!((3..=12).contains(&asked.get()), "asked {} times", asked.get());
+        // It answers again: then never asked any more.
+        for _ in 0..200 {
+            n.of(&scaled, || ask(Some(names())));
+        }
+        let settled = asked.get();
+        n.of(&scaled, || ask(None));
+        assert_eq!(asked.get(), settled);
+        // A name left out counts as no answer for that monitor alone.
+        scaled[1].dpi = 168;
+        let mut half = names();
+        half[1].path.clear();
+        let after = describe(&scaled, n.of(&scaled, || ask(Some(half))), &mut ids);
+        assert_eq!((after[0].1.id, &after[0].1.key), (1, &first[0].1.key));
+    }
+
+    #[test]
+    fn another_monitor_under_the_same_device_name_does_not_get_the_old_name() {
+        let (mut n, mut ids) = (Names::default(), MonitorIds::default());
+        describe(&desk(), n.of(&desk(), || Some(names())), &mut ids);
+        let mut other = desk();
+        other[0] = raw(77, 2, [3840, 0, 5120, 1024], false, 96);
+        let after = describe(&other, n.of(&other, || None), &mut ids);
+        let new = after.iter().find(|(_, m)| !m.primary).unwrap();
+        assert_eq!((new.1.id, new.1.key.as_str()), (3, r"\\.\DISPLAY2"), "not taken for the DELL");
+        assert_eq!(after[0].1.id, 1, "the one that stayed is itself");
     }
 
     #[test]

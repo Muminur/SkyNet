@@ -225,6 +225,10 @@ struct Reader {
     /// The last read left elements out: past [`MAX_NODES`] or [`MAX_DEPTH`],
     /// or in a part of the app that could not be read.
     cut: bool,
+    /// The windows of the last read that was not given up, and how many were
+    /// since then because one of these did not answer ([`uia::partial_failed`]).
+    had: Vec<isize>,
+    given_up: u32,
     /// [`MAX_NODES`]; a test sets its own.
     most: usize,
     limits: SearchLimits,
@@ -481,6 +485,8 @@ impl Reader {
                 store: Vec::new(),
                 last: Vec::new(),
                 cut: false,
+                had: Vec::new(),
+                given_up: 0,
                 most: MAX_NODES,
                 limits: uia::SEARCH_LIMITS,
                 now: Box::new(Instant::now),
@@ -663,6 +669,7 @@ impl Reader {
         // Only the target's own top-level windows: no other process is read.
         let windows = probe::windows();
         let mut failed = None;
+        let (mut have, mut missed) = (Vec::new(), Vec::new());
         for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -680,6 +687,7 @@ impl Reader {
                 Err(_) if !unsafe { IsWindow(Some(probe::hwnd(root))) }.as_bool() => continue, // closed since the list
                 Err(e) => {
                     failed = Some(e);
+                    missed.push(hwnd);
                     continue;
                 }
             };
@@ -691,14 +699,22 @@ impl Reader {
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+            have.push(hwnd);
         }
         if let Some(e) = failed {
             // Not one window read: that is no app without elements.
             if self.last.is_empty() {
                 return Err(unreadable(&e));
             }
+            if uia::partial_failed(&missed, &self.had, self.given_up) {
+                self.given_up += 1;
+                self.last.clear();
+                self.store.clear();
+                return Err(unreadable(&e));
+            }
             self.cut = true;
         }
+        (self.had, self.given_up) = (have, 0);
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }

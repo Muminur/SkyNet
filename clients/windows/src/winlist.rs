@@ -6,6 +6,10 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::time::{Duration, Instant};
+
 use skynet_client_core::privacy::{TargetBinding, WindowInfo};
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
@@ -265,6 +269,53 @@ pub fn still_there(raws: &[RawWindow], hwnd: isize) -> bool {
     raws.is_empty() || raws.iter().any(|w| w.hwnd == hwnd && w.on_screen())
 }
 
+/// The target's windows that could not be captured, and when each was last
+/// tried. They are left black and never waited for again; a capture that
+/// cannot even be opened is tried once in [`TRY_AGAIN`]. A window whose
+/// capture is open but shows nothing costs nothing to look at: its first
+/// picture is taken as soon as there is one.
+#[derive(Debug, Default)]
+pub struct Unseen(HashMap<isize, Instant>);
+
+pub const TRY_AGAIN: Duration = Duration::from_secs(10);
+
+impl Unseen {
+    /// It could not be captured. True the first time: worth a word in the log.
+    pub fn failed(&mut self, hwnd: isize, now: Instant) -> bool {
+        match self.0.entry(hwnd) {
+            Entry::Vacant(e) => {
+                e.insert(now);
+                true
+            }
+            Entry::Occupied(mut e) => {
+                if now.saturating_duration_since(*e.get()) >= TRY_AGAIN {
+                    e.insert(now);
+                }
+                false
+            }
+        }
+    }
+
+    /// It was captured. True when it could not be before.
+    pub fn captured(&mut self, hwnd: isize) -> bool {
+        self.0.remove(&hwnd).is_some()
+    }
+
+    pub fn has(&self, hwnd: isize) -> bool {
+        self.0.contains_key(&hwnd)
+    }
+
+    /// Whether its capture may be opened now.
+    pub fn may_open(&self, hwnd: isize, now: Instant) -> bool {
+        self.0.get(&hwnd).is_none_or(|t| now.saturating_duration_since(*t) >= TRY_AGAIN)
+    }
+
+    /// Only `live` windows are remembered: a handle can be used again.
+    pub fn keep(&mut self, live: &[isize]) {
+        self.0.retain(|h, _| live.contains(h));
+    }
+}
+
 const WS_EX_TRANSPARENT: u32 = 0x20;
 const BS_TYPEMASK: u32 = 0xF;
 const BS_GROUPBOX: u32 = 7;
@@ -498,6 +549,27 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_captured_is_told_once_and_tried_rarely() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut u = Unseen::default();
+        assert!(u.may_open(5, t) && !u.has(5));
+        assert!(u.failed(5, t), "told in the log");
+        assert!(u.has(5) && u.may_open(6, t), "only that window");
+        for ms in (0..10_000).step_by(250) {
+            let now = t + Duration::from_millis(ms);
+            assert!(!u.may_open(5, now) && !u.failed(5, now), "{ms}");
+        }
+        assert!(u.may_open(5, t + s(10)));
+        assert!(!u.failed(5, t + s(10)), "not told again");
+        assert!(!u.may_open(5, t + s(19)));
+        assert!(u.captured(5) && !u.captured(5));
+        assert!(u.failed(5, t + s(30)), "a new failure is told again");
+        u.keep(&[6]);
+        assert!(!u.has(5), "closed: its handle may be another window's now");
     }
 
     #[test]

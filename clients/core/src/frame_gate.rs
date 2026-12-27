@@ -90,6 +90,28 @@ impl FrameGate {
         ])
     }
 
+    /// Take `grid` as the baseline inside `rects`, in the coordinates of
+    /// `region`, the area the frame shows: what is different there now is no
+    /// change ([`crate::backend::Look::sight`]). Everything else is still
+    /// measured against the baseline it had.
+    pub fn overlook(&mut self, grid: &[u8], region: [f64; 4], rects: &[[f64; 4]]) {
+        let Some(last) = self.last.as_mut().filter(|l| l.len() == grid.len() && l.len() == COLS * ROWS) else {
+            return;
+        };
+        // The cells a span touches, its edges included.
+        let cells = |at: f64, len: f64, all: f64, n: usize| {
+            let cell = |v: f64| (v / all * n as f64).clamp(0.0, n as f64);
+            cell(at).floor() as usize..cell(at + len).ceil() as usize
+        };
+        for r in rects {
+            for row in cells(r[1] - region[1], r[3], region[3], ROWS) {
+                for col in cells(r[0] - region[0], r[2], region[2], COLS) {
+                    last[row * COLS + col] = grid[row * COLS + col];
+                }
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         self.last = None;
     }
@@ -112,6 +134,33 @@ mod tests {
         grid[changed_cell] = 88;
         assert_eq!(gate.feed(&grid, 1280, 800), Some([45, 50, 5, 5]));
         assert_eq!(gate.feed(&grid, 1280, 800), None);
+    }
+
+    #[test]
+    fn what_is_overlooked_is_no_change_and_the_rest_still_is() {
+        let mut gate = FrameGate::new(6);
+        let was = vec![80u8; COLS * ROWS];
+        let _ = gate.feed(&was, 1280, 800);
+        // The left half of a 1280 x 800 area at (100, 200) went black.
+        let region = [100.0, 200.0, 1280.0, 800.0];
+        let mut now = was.clone();
+        for row in now.chunks_exact_mut(COLS) {
+            row[..COLS / 2].fill(0);
+        }
+        let left = [100.0, 200.0, 640.0, 800.0];
+        gate.overlook(&now, region, &[left]);
+        assert_eq!(gate.feed(&now, 1280, 800), None);
+        // A change beside it at the same time is one.
+        let mut both = was.clone();
+        both[10 * COLS + 200] = 200;
+        gate.overlook(&both, region, &[left]);
+        assert_eq!(gate.feed(&both, 1280, 800), Some([1000, 50, 5, 5]));
+        // Nothing to compare with yet, and a rect outside the area: no panic.
+        let mut fresh = FrameGate::default();
+        fresh.overlook(&was, region, &[left]);
+        assert_eq!(fresh.last(), None);
+        gate.overlook(&was, region, &[[-500.0, 0.0, 100.0, 100.0], [5000.0, 5000.0, 10.0, 10.0]]);
+        assert_eq!(gate.last(), Some(&both[..]));
     }
 
     fn paint(pixels: &mut [u8], w: usize, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, v: u8) {

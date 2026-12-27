@@ -1,6 +1,8 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Instant;
+
 use crate::displays::Monitor;
 use crate::open::{AppWindow, KnownFolder, OpenTarget, PackagedApp, Shortcut};
 use crate::plan::PlannedEvent;
@@ -21,6 +23,31 @@ pub struct Frame {
     /// the session's change gate. None: the backend cannot tell, and every
     /// frame is sent.
     pub grid: Option<Vec<u8>>,
+}
+
+/// What [`Capture::look`] saw.
+#[derive(Debug, Clone)]
+pub struct Look {
+    /// `jpeg` may still be empty: [`Capture::encode`] fills it in.
+    pub frame: Frame,
+    /// When the pixels were taken, if that was before the look began (the
+    /// newest picture the OS had is an older one). None: they show the screen
+    /// as it was when the look began.
+    pub taken: Option<Instant>,
+    /// Where (global points) the picture differs from the last look's because
+    /// a window could not be captured, or can be again: what is different
+    /// there is no change of the screen.
+    pub sight: Vec<[f64; 4]>,
+}
+
+impl From<Frame> for Look {
+    fn from(frame: Frame) -> Look {
+        Look {
+            frame,
+            taken: None,
+            sight: Vec::new(),
+        }
+    }
 }
 
 pub trait Capture {
@@ -64,6 +91,23 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// [`Capture::grab`] for the session, which looks far more often than it
+    /// sends: a backend may leave the JPEG out and make it in
+    /// [`Capture::encode`], called only for a frame that goes out. Default:
+    /// the whole frame, at once.
+    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Look, String> {
+        self.grab(display, plan).map(Look::from)
+    }
+    /// The frame of the last [`Capture::look`], with its JPEG.
+    fn encode(&mut self, frame: Frame) -> Result<Frame, String> {
+        Ok(frame)
+    }
+    /// What the backend has to say for the local log since the last call
+    /// (times, a window that could not be captured): never pixels, text or
+    /// window titles.
+    fn notes(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

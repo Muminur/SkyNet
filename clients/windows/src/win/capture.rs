@@ -1,9 +1,12 @@
 //! Windows.Graphics.Capture. Full screen (the default): one capture item for
 //! the chosen monitor. Private mode (opt-in): one item per top-level window of
-//! the bound app instance, composited on black; no window means no frame,
-//! and a failed window capture means no frame, except for a window that
-//! closed meanwhile, which is left out (never a fallback to the monitor).
-//! D3D11 staging readback, then JPEG through WIC.
+//! the bound app instance, composited on black; no window means no frame. A
+//! window that closed meanwhile is left out, one that cannot be captured is
+//! left black (never a fallback to the monitor), and with no window captured
+//! at all there is no frame. D3D11 staging readback, then JPEG through WIC,
+//! only for a frame that is sent (`Capture::look`, `Capture::encode`). While
+//! nothing that decides its pixels changed ([`frame::Key`]), the finished
+//! frame is used again; who owns each window is checked on every look.
 //!
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
@@ -14,13 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::{Capture, Frame};
+use skynet_client_core::backend::{Capture, Frame, Look};
 use skynet_client_core::displays::{Monitor, MonitorIds};
 use skynet_client_core::frame_gate::FrameGate;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::DisplayInfo;
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -38,6 +43,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -46,12 +52,14 @@ use windows::core::{BOOL, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
-use crate::frame::{self, Bgra, Layer};
+use crate::frame::{self, Bgra, Key, Layer, Newest, Part, Waited};
 use crate::monitors::{self as layout, PathName, RawMonitor};
+use crate::timings::Timings;
 use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// Between two looks into a stream that is waited for.
+const POLL: Duration = Duration::from_millis(5);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
@@ -104,25 +112,37 @@ impl D3d {
         unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
-    fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid out pointer; the staging texture is created, copied,
-        // mapped and unmapped on this thread, and read only while mapped.
+    /// `staging`: the stream's own copy the CPU can read, kept between its
+    /// pictures and made again when their size changes.
+    fn read(
+        &self,
+        staging: &mut Option<Staging>,
+        texture: &ID3D11Texture2D,
+        size: SizeInt32,
+    ) -> Result<Bgra, String> {
+        let mut desc = texture_desc(texture);
+        // SAFETY: the staging texture is created, copied, mapped and unmapped
+        // on this thread, and read only while mapped.
         unsafe {
-            texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
-            self.context.CopyResource(&staging, texture);
+            if staging.as_ref().is_none_or(|s| s.size != (desc.Width, desc.Height)) {
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                let mut made: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut made))
+                    .map_err(err("staging texture"))?;
+                *staging = made.map(|texture| Staging {
+                    texture,
+                    size: (desc.Width, desc.Height),
+                });
+            }
+            let staging = &staging.as_ref().ok_or("capture: no staging texture")?.texture;
+            self.context.CopyResource(staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(err("map"))?;
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
@@ -137,10 +157,95 @@ impl D3d {
                 let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
                 Bgra::from_rows(w, h, pitch, bytes)
             };
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
             img
         }
     }
+}
+
+struct Staging {
+    texture: ID3D11Texture2D,
+    size: (u32, u32),
+}
+
+fn texture_desc(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a valid out pointer.
+    unsafe { texture.GetDesc(&mut desc) };
+    desc
+}
+
+/// A frame of the pool, given back to it when dropped.
+struct Queued(Direct3D11CaptureFrame);
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
+impl Queued {
+    fn texture(&self) -> Result<ID3D11Texture2D, String> {
+        let surface = self.0.Surface().map_err(err("surface"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+        // SAFETY: the surface wraps a D3D11 texture on our device.
+        unsafe { access.GetInterface() }.map_err(err("texture"))
+    }
+
+    /// When Windows composed it, on the clock of `Instant` (both are the
+    /// performance counter); never later than now.
+    fn taken(&self) -> Instant {
+        let now = Instant::now();
+        let (mut count, mut per_s) = (0i64, 0i64);
+        // SAFETY: valid out pointers.
+        let clock = unsafe {
+            QueryPerformanceCounter(&mut count).is_ok() && QueryPerformanceFrequency(&mut per_s).is_ok() && per_s > 0
+        };
+        let Some(at) = self.0.SystemRelativeTime().ok().filter(|_| clock) else {
+            return now;
+        };
+        // In units of 100 ns, as a TimeSpan.
+        let ticks = (count as i128 * 10_000_000 / per_s as i128) as i64;
+        let age = u64::try_from(ticks.saturating_sub(at.Duration)).unwrap_or(0);
+        now.checked_sub(Duration::from_nanos(age.saturating_mul(100))).unwrap_or(now)
+    }
+}
+
+/// The newest picture of a stream during a look: still in the pool, or read
+/// back already (its pool was made again).
+struct Picture {
+    queued: Option<Queued>,
+    read: Option<Bgra>,
+    size: SizeInt32,
+    taken: Instant,
+    whole: bool,
+}
+
+/// Why a look got nothing from a stream.
+enum Miss {
+    /// Windows sent no picture yet. The stream is good: one may still come.
+    Nothing,
+    /// It failed, ended, or shows a part of the window only: to be opened again.
+    Broken(String),
+}
+
+impl From<String> for Miss {
+    fn from(why: String) -> Miss {
+        Miss::Broken(why)
+    }
+}
+
+const NO_FRAME: &str = "capture: Windows.Graphics.Capture sent no frame";
+
+/// How a look reads a stream.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// When the look began.
+    began: Instant,
+    /// The window has another size than at the look before.
+    resized: bool,
+    /// Its first picture is worth a wait.
+    patient: bool,
 }
 
 /// One open capture: an item (monitor or window), its frame pool and session,
@@ -152,10 +257,14 @@ struct Stream {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
+    staging: Option<Staging>,
     last: Option<Bgra>,
+    /// When that was taken.
+    taken: Instant,
     /// The last frame's number, of all streams (`NEXT_FRAME`): unchanged
     /// while Windows sent nothing new, and never one another stream had.
     serial: u64,
+    opened: Instant,
     /// When it was last asked for a frame.
     read: Instant,
 }
@@ -182,8 +291,11 @@ impl Stream {
             pool,
             session,
             size,
+            staging: None,
             last: None,
+            taken: Instant::now(),
             serial: 0,
+            opened: Instant::now(),
             read: Instant::now(),
         })
     }
@@ -193,68 +305,110 @@ impl Stream {
         frame::stream_state(d3d.lost(), self.closed.load(Ordering::SeqCst), failed, self.read.elapsed())
     }
 
-    /// The newest frame: drain what Windows queued, keep the last, read it
-    /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one. A stream that ended is an error, never "unchanged".
-    fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+    /// The newest frame, into `last`: drain what Windows queued, keep the
+    /// last, and wait a moment for a better one when it is from before the
+    /// look or not whole ([`frame::enough`]). Waits longer for the first
+    /// frame; later, an unchanged screen keeps the previous one at once. A
+    /// stream that ended is an error, never "unchanged". `part_will_do`: take
+    /// a part of a window that keeps growing rather than nothing.
+    fn latest(&mut self, d3d: &D3d, ask: Ask, part_will_do: bool, times: &mut Timings) -> Result<(), Miss> {
         self.read = Instant::now();
-        let deadline = Instant::now()
-            + if self.last.is_none() {
-                FIRST_FRAME_WAIT
-            } else {
-                Duration::ZERO
-            };
+        let had = self.last.as_ref().map(|b| (b.width as i32, b.height as i32));
+        let mut best: Option<Picture> = None;
+        let mut found_old = false;
         loop {
-            let mut newest = None;
             let failed = loop {
                 match self.pool.TryGetNextFrame() {
                     Ok(f) => {
-                        if let Some(old) = newest.replace(f) {
-                            let _ = old.Close();
+                        let queued = Queued(f);
+                        let size = queued.0.ContentSize().map_err(err("content size"))?;
+                        // A minimized or mid-resize window sends an empty frame:
+                        // skip it (Recreate would fail with E_INVALIDARG) and keep
+                        // the last frame, as for an unchanged screen.
+                        if frame::has_pixels(size.Width, size.Height) {
+                            best = Some(Picture {
+                                taken: queued.taken(),
+                                queued: Some(queued),
+                                read: None,
+                                size,
+                                whole: true, // looked at below, for the newest only
+                            });
                         }
                     }
                     Err(e) => break Some(e).filter(|e| frame::failure(e.code().0)),
                 }
             };
             if self.state(d3d, failed.is_some()) != frame::Stream::Keep {
-                return Err(match failed {
+                return Err(Miss::Broken(match failed {
                     Some(e) => err("next frame")(e),
                     None => "capture: Windows ended the capture".into(),
-                });
+                }));
             }
-            if let Some(f) = newest {
-                let content = f.ContentSize().map_err(err("content size"))?;
-                if !frame::has_pixels(content.Width, content.Height) {
-                    // A minimized or mid-resize window sends an empty frame:
-                    // skip it (Recreate would fail with E_INVALIDARG) and keep
-                    // the last frame, as for an unchanged screen.
-                    let _ = f.Close();
-                } else {
-                    let surface = f.Surface().map_err(err("surface"))?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                    // SAFETY: the surface wraps a D3D11 texture on our device.
-                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                    let img = d3d.read(&texture, content);
-                    let _ = f.Close();
-                    if content.Width != self.size.Width || content.Height != self.size.Height {
-                        // The window or monitor changed size: new buffers for the next frames.
-                        self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
-                            .map_err(err("recreate"))?;
-                        self.size = content;
-                    }
-                    self.last = Some(img?);
-                    self.serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
+            if let Some(p) = &mut best
+                && let Some(queued) = &p.queued
+            {
+                let desc = texture_desc(&queued.texture()?);
+                p.whole = p.size.Width as u32 <= desc.Width && p.size.Height as u32 <= desc.Height;
+                if p.size != self.size {
+                    // The window or monitor changed size: new buffers for the
+                    // next frames. This one is read first, in case none comes.
+                    p.read = Some(Self::read_back(d3d, &mut self.staging, queued, p.size, times)?);
+                    p.queued = None;
+                    self.pool
+                        .Recreate(&d3d.winrt, FORMAT, 2, p.size)
+                        .map_err(err("recreate"))?;
+                    self.size = p.size;
                 }
             }
-            if self.last.is_some() || Instant::now() >= deadline {
+            let newest = best.as_ref().map(|p| Newest {
+                older: p.taken < ask.began,
+                whole: p.whole,
+                old_size: ask.resized && had == Some((p.size.Width, p.size.Height)),
+            });
+            if let Some(p) = best.as_ref().filter(|p| p.taken < ask.began && !found_old) {
+                found_old = true;
+                times.queued.add(ask.began - p.taken);
+            }
+            let waited = Waited {
+                look: ask.began.elapsed(),
+                open: self.opened.elapsed(),
+            };
+            if frame::enough(newest, self.last.is_some(), ask.resized, ask.patient, waited) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(POLL);
         }
-        self.last
-            .as_ref()
-            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
+        let Some(p) = best else {
+            return if self.last.is_some() { Ok(()) } else { Err(Miss::Nothing) };
+        };
+        if !p.whole && !part_will_do {
+            return Err(Miss::Broken("capture: only a part of the window".into()));
+        }
+        if found_old && p.taken >= ask.began {
+            times.replaced += 1;
+        }
+        let img = match (p.read, &p.queued) {
+            (Some(img), _) => img,
+            (None, Some(queued)) => Self::read_back(d3d, &mut self.staging, queued, p.size, times)?,
+            (None, None) => return Err(Miss::Nothing),
+        };
+        self.last = Some(img);
+        self.taken = p.taken;
+        self.serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn read_back(
+        d3d: &D3d,
+        staging: &mut Option<Staging>,
+        queued: &Queued,
+        size: SizeInt32,
+        times: &mut Timings,
+    ) -> Result<Bgra, String> {
+        let began = Instant::now();
+        let img = d3d.read(staging, &queued.texture()?, size);
+        times.read.add(began.elapsed());
+        img
     }
 }
 
@@ -262,7 +416,6 @@ impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
-
     }
 }
 
@@ -303,25 +456,25 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lpa
 }
 
 /// Each active display path's GDI source name with its monitor's friendly
-/// name and device path (QueryDisplayConfig). Empty when Windows says no:
-/// the monitors then go by their GDI names.
-fn path_names() -> Vec<PathName> {
+/// name and device path (QueryDisplayConfig). None when Windows says no: the
+/// monitors then keep the names they had, or go by their GDI names.
+fn path_names() -> Option<Vec<PathName>> {
     let (mut np, mut nm) = (0u32, 0u32);
     // SAFETY: sizes first, then buffers of those sizes; each device-info
     // request carries its own size in its header.
     unsafe {
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
-            return Vec::new();
+            return None;
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
         if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
             != ERROR_SUCCESS
         {
-            return Vec::new();
+            return None;
         }
         paths.truncate(np as usize);
-        paths
+        let names = paths
             .iter()
             .filter_map(|p| {
                 let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -352,31 +505,36 @@ fn path_names() -> Vec<PathName> {
                     path: if named { wide(&target.monitorDevicePath) } else { String::new() },
                 })
             })
-            .collect()
+            .collect();
+        Some(names)
     }
 }
 
 /// Every monitor now, ids from `ids`, the primary first (display 1 at
 /// startup), each with its HMONITOR as an integer.
-fn enumerate(ids: &mut MonitorIds) -> Vec<(isize, Monitor)> {
+fn enumerate(names: &mut layout::Names, ids: &mut MonitorIds) -> Vec<(isize, Monitor)> {
     let mut found: Vec<RawMonitor> = Vec::new();
     // SAFETY: the callback only pushes into `found`, which outlives the call.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    layout::describe(&found, &path_names(), ids)
+    layout::describe(&found, names.of(&found, path_names), ids)
 }
 
 /// The monitors as Settings lists them (name, size, scale), the primary first.
 pub fn monitors() -> Vec<Monitor> {
-    enumerate(&mut MonitorIds::default()).into_iter().map(|(_, m)| m).collect()
+    enumerate(&mut layout::Names::default(), &mut MonitorIds::default())
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
 }
 
-/// The last full-screen frame sent out, for a monitor stream that has had
-/// nothing new from Windows since (an unchanged screen is not encoded again).
-struct Encoded {
-    display: u32,
-    serial: u64,
-    region: [f64; 4],
-    frame: Frame,
+/// The frame of the last look, for as long as the next looks have the same
+/// key. Its pixels are dropped once it is encoded.
+struct Ready {
+    key: Key,
+    size: (u32, u32),
+    grid: Vec<u8>,
+    pixels: Option<Bgra>,
+    jpeg: Option<Vec<u8>>,
 }
 
 pub struct WinCapture {
@@ -384,8 +542,16 @@ pub struct WinCapture {
     jpeg: Jpeg,
     /// Ids stay with their monitor while the process runs.
     ids: MonitorIds,
+    names: layout::Names,
     monitors: Vec<(isize, Monitor)>,
-    encoded: Option<Encoded>,
+    /// Gone after a look that failed.
+    ready: Option<Ready>,
+    /// What the last frame was made of.
+    shown: Vec<Part>,
+    /// The app's windows that are left black.
+    unseen: winlist::Unseen,
+    notes: Vec<String>,
+    times: Timings,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
@@ -397,8 +563,8 @@ impl WinCapture {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
         }
-        let mut ids = MonitorIds::default();
-        let monitors = enumerate(&mut ids);
+        let (mut names, mut ids) = (layout::Names::default(), MonitorIds::default());
+        let monitors = enumerate(&mut names, &mut ids);
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
@@ -406,11 +572,34 @@ impl WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             ids,
+            names,
             monitors,
-            encoded: None,
+            ready: None,
+            shown: Vec::new(),
+            unseen: Default::default(),
+            notes: Vec::new(),
+            times: Timings::default(),
             streams: HashMap::new(),
             target,
         })
+    }
+
+    /// For tests of real windows: the pixels of the last look (None once it
+    /// is encoded), and what was counted since the last line in the log.
+    #[doc(hidden)]
+    pub fn pixels(&self) -> Option<&Bgra> {
+        self.ready.as_ref()?.pixels.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn times(&self) -> &Timings {
+        &self.times
+    }
+
+    /// For tests: the next look puts its frame together again.
+    #[doc(hidden)]
+    pub fn forget(&mut self) {
+        self.ready = None;
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -420,10 +609,11 @@ impl WinCapture {
     /// Re-enumerate monitors and drop streams whose layout moved (#748).
     /// The session calls this at the top of every capture cycle, so
     /// bounds, the display list and the frame crop can never disagree
-    /// with live window/input coordinates. Cheap (EnumDisplayMonitors
-    /// only); a failed enumeration keeps the last known layout.
+    /// with live window/input coordinates. Cheap (EnumDisplayMonitors, and
+    /// the names only when that changed); a failed enumeration keeps the last
+    /// known layout.
     fn refresh_layout(&mut self) {
-        let fresh = enumerate(&mut self.ids);
+        let fresh = enumerate(&mut self.names, &mut self.ids);
         if fresh.is_empty() {
             return;
         }
@@ -449,28 +639,44 @@ impl WinCapture {
             }
             frame::Stream::NewDevice => {
                 self.streams.clear();
-                self.encoded = None;
+                self.ready = None;
                 self.d3d = D3d::new()?;
             }
         }
         Ok(())
     }
 
-    /// The newest frame of `key`'s stream, opened with `item` when there is
-    /// none (or it ended). A stream that fails is dropped with its picture,
-    /// and tried once more from the start; then the capture fails.
-    fn read_stream(&mut self, key: isize, item: impl Fn() -> Result<GraphicsCaptureItem, String>) -> Result<(), String> {
+    /// `key`'s stream, opened with `item` when there is none (or it ended).
+    fn open_stream(&mut self, key: isize, item: impl Fn() -> Result<GraphicsCaptureItem, String>) -> Result<(), String> {
+        self.renew(key)?;
+        if !self.streams.contains_key(&key) {
+            self.streams.insert(key, Stream::open(&self.d3d, item()?)?);
+        }
+        Ok(())
+    }
+
+    /// The newest frame of `key`'s stream. A stream that fails is dropped
+    /// with its picture, and tried once more from the start; then the capture
+    /// fails. One that has sent nothing yet stays open.
+    fn read_stream(
+        &mut self,
+        key: isize,
+        item: impl Fn() -> Result<GraphicsCaptureItem, String>,
+        ask: Ask,
+    ) -> Result<(), String> {
         let mut again = true;
         loop {
-            self.renew(key)?;
-            if !self.streams.contains_key(&key) {
-                self.streams.insert(key, Stream::open(&self.d3d, item()?)?);
-            }
+            self.open_stream(key, &item)?;
             let stream = self.streams.get_mut(&key).ok_or("capture: no stream")?;
-            let Err(e) = stream.latest(&self.d3d) else { return Ok(()) };
-            self.streams.remove(&key);
-            if !std::mem::replace(&mut again, false) {
-                return Err(e);
+            match stream.latest(&self.d3d, ask, !again, &mut self.times) {
+                Ok(()) => return Ok(()),
+                Err(Miss::Nothing) => return Err(NO_FRAME.into()),
+                Err(Miss::Broken(e)) => {
+                    self.streams.remove(&key);
+                    if !std::mem::replace(&mut again, false) {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -479,50 +685,218 @@ impl WinCapture {
         self.monitors.iter().find(|(_, m)| m.id == display)
     }
 
-    /// Read the monitor's newest image into its stream (`monitor_image`);
-    /// returns the monitor's rect and the stream's serial.
-    fn monitor_stream(&mut self, display: u32) -> Result<([i32; 4], u64), String> {
+    /// The last picture of a stream, whose number is `serial`.
+    fn picture(&self, key: isize, serial: u64) -> Result<&Bgra, String> {
+        self.streams
+            .get(&key)
+            .filter(|s| s.serial == serial)
+            .and_then(|s| s.last.as_ref())
+            // Its device was replaced while the other windows were read.
+            .ok_or_else(|| "capture: a picture is gone".into())
+    }
+
+    /// The whole screen: the monitor, cropped to the plan's region.
+    fn whole_screen(&mut self, display: u32, plan: &CapturePlan, began: Instant) -> Result<Key, String> {
         self.refresh_layout();
-        let (handle, rect) = self
+        let (handle, rect, dpi) = self
             .monitor(display)
-            .map(|(h, m)| (*h, m.rect))
+            .map(|(h, m)| (*h, m.rect, m.dpi))
             .ok_or("capture: unknown display")?;
         let key = -(display as isize);
-        self.read_stream(key, || {
+        let item = || {
             // SAFETY: a monitor handle from EnumDisplayMonitors, just now.
             unsafe { Self::interop()?.CreateForMonitor(HMONITOR(handle as *mut _)) }.map_err(err("monitor item"))
-        })?;
-        Ok((rect, self.streams.get(&key).map_or(0, |s| s.serial)))
+        };
+        let ask = Ask { began, resized: false, patient: true };
+        if let Err(e) = self.read_stream(key, item, ask) {
+            self.streams.remove(&key);
+            return Err(e);
+        }
+        Ok(Key {
+            owner: None,
+            display,
+            monitor: rect,
+            dpi,
+            region: plan.region,
+            parts: vec![Part {
+                hwnd: key,
+                rect: [
+                    rect[0] as f64,
+                    rect[1] as f64,
+                    (rect[2] - rect[0]) as f64,
+                    (rect[3] - rect[1]) as f64,
+                ],
+                keep: plan.region,
+                serial: self.streams.get(&key).map_or(0, |s| s.serial),
+            }],
+        })
     }
 
-    fn monitor_image(&self, display: u32) -> Result<&Bgra, String> {
-        self.streams
-            .get(&-(display as isize))
-            .and_then(|s| s.last.as_ref())
-            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
+    /// Private mode: only the bound instance's own windows, each from its own
+    /// capture item, bottom first. A window that cannot be captured is left
+    /// black; nothing is ever captured in its place.
+    fn own_windows(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+        keep: &[[f64; 4]],
+        began: Instant,
+    ) -> Result<Key, String> {
+        const NONE: &str = "capture: no window of the target app on screen";
+        let target = self.target.ok_or("capture: Private mode without a bound target")?;
+        let (monitor, dpi) = self
+            .monitor(display)
+            .map(|(_, m)| (m.rect, m.dpi))
+            .ok_or("capture: unknown display")?;
+        // The app the window belongs to (a Store app frame: the app, not the frame host).
+        let owned = |hwnd: isize| {
+            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+            pid == target.pid && probe::start_time(pid) == Some(target.start_time)
+        };
+        let windows = probe::windows();
+        let mut wanted: Vec<(isize, [f64; 4], Vec<[f64; 4]>)> = Vec::new();
+        for (hwnd, rect) in winlist::paint_order(&windows, target) {
+            if !owned(hwnd) {
+                if !still_there(hwnd) {
+                    continue; // a menu or tooltip that closed since the list was read
+                }
+                return Err("capture: a window changed owner".into());
+            }
+            let parts: Vec<[f64; 4]> = keep.iter().filter_map(|k| intersect(rect, *k)).collect();
+            if !parts.is_empty() {
+                wanted.push((hwnd, rect, parts));
+            }
+        }
+        if wanted.is_empty() {
+            return Err(NONE.into());
+        }
+        // Close streams of windows that are gone; the monitor streams stay.
+        let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
+        self.streams.retain(|k, _| *k < 0 || live.contains(k));
+        self.unseen.keep(&live);
+        let item = |hwnd: isize| {
+            move || {
+                // SAFETY: a top-level window of the bound target, checked just above.
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))
+            }
+        };
+        // All are opened before the first is waited for, so one that shows
+        // nothing takes no time from the others.
+        for hwnd in &live {
+            if self.unseen.may_open(*hwnd, began) || self.streams.contains_key(hwnd) {
+                let _ = self.open_stream(*hwnd, item(*hwnd)); // told below, when it is read
+            }
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        for (hwnd, rect, kept) in wanted {
+            let read = if self.streams.contains_key(&hwnd) || self.unseen.may_open(hwnd, began) {
+                let resized = |p: &Part| p.hwnd == hwnd && p.rect[2..] != rect[2..];
+                let ask = Ask {
+                    began,
+                    resized: self.shown.iter().any(resized),
+                    patient: !self.unseen.has(hwnd),
+                };
+                self.read_stream(hwnd, item(hwnd), ask)
+            } else {
+                Err("tried a moment ago".into())
+            };
+            let serial = match read {
+                Ok(()) => {
+                    if self.unseen.captured(hwnd) {
+                        self.notes.push("a window that could not be captured is captured now".into());
+                    }
+                    self.streams.get(&hwnd).map_or(0, |s| s.serial)
+                }
+                // It closed meanwhile (a menu, a tooltip): the frame shows what
+                // is left of the app.
+                Err(_) if !still_there(hwnd) => continue,
+                Err(e) => {
+                    if self.unseen.failed(hwnd, began) {
+                        self.notes.push(format!(
+                            "a window of the app could not be captured and is left black ({} x {}): {e}",
+                            rect[2], rect[3]
+                        ));
+                    }
+                    0
+                }
+            };
+            // Checked again after the read: a Store frame can be handed to
+            // another app between the check above and the capture. Its pixels
+            // are dropped, never composited.
+            if !owned(hwnd) {
+                self.streams.remove(&hwnd);
+                continue;
+            }
+            parts.extend(kept.into_iter().map(|keep| Part { hwnd, rect, keep, serial }));
+        }
+        if parts.is_empty() {
+            return Err(NONE.into());
+        }
+        if parts.iter().all(|p| p.serial == 0) {
+            return Err("capture: no window of the target app could be captured".into());
+        }
+        Ok(Key {
+            owner: Some(target),
+            display,
+            monitor,
+            dpi,
+            region: plan.region,
+            parts,
+        })
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        self.read_stream(hwnd, || {
-            // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))
-        })?;
-        self.streams
-            .get(&hwnd)
-            .and_then(|s| s.last.as_ref())
-            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
-    }
-
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    /// The frame `key` stands for, not encoded yet.
+    fn compose(&mut self, key: Key) -> Result<Ready, String> {
+        let began = Instant::now();
+        let img = if key.owner.is_none() {
+            let p = key.parts.first().ok_or(NO_FRAME)?;
+            frame::crop(self.picture(p.hwnd, p.serial)?, [p.rect[0], p.rect[1]], key.region)?
+        } else {
+            // A window that could not be captured covers what is below it, as
+            // on the screen, with black.
+            let black = |r: [f64; 4]| Bgra::black(r[2].ceil().max(1.0) as u32, r[3].ceil().max(1.0) as u32);
+            let blacks: Vec<Option<Bgra>> =
+                key.parts.iter().map(|p| (p.serial == 0).then(|| black(p.rect))).collect();
+            let layers = key
+                .parts
+                .iter()
+                .zip(&blacks)
+                .map(|(p, black)| {
+                    Ok(Layer {
+                        image: match black {
+                            Some(b) => b,
+                            None => self.picture(p.hwnd, p.serial)?,
+                        },
+                        origin: [p.rect[0], p.rect[1]],
+                        keep: p.keep,
+                    })
+                })
+                .collect::<Result<Vec<Layer>, String>>()?;
+            frame::composite(key.region, &layers)
+        };
         let img = frame::downscale(img, frame::MAX_WIDTH);
         let (w, h) = (img.width as usize, img.height as usize);
-        Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
-            width: img.width,
-            height: img.height,
-            owner,
-            grid: Some(FrameGate::grid(&img.data, w, h, w * 4)),
-        })
+        let ready = Ready {
+            key,
+            size: (img.width, img.height),
+            grid: FrameGate::grid(&img.data, w, h, w * 4),
+            pixels: Some(img),
+            jpeg: None,
+        };
+        self.times.compose.add(began.elapsed());
+        Ok(ready)
+    }
+
+    /// When the pixels of a frame that are new since the last one were taken,
+    /// if before `began` (the oldest of them). What is not new shows the
+    /// screen as it is: Windows had nothing newer when it was asked.
+    fn taken(&self, key: &Key, began: Instant) -> Option<Instant> {
+        key.parts
+            .iter()
+            .filter(|p| p.serial != 0 && !self.shown.iter().any(|s| s.serial == p.serial))
+            .filter_map(|p| self.streams.get(&p.hwnd).map(|s| s.taken))
+            .filter(|t| *t < began)
+            .min()
     }
 }
 
@@ -579,84 +953,63 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let Some(keep) = &plan.keep else {
-            // Full screen: the monitor, cropped to the plan's region. While
-            // Windows sends nothing new, the last frame is reused as it was.
-            let (rect, serial) = self.monitor_stream(display)?;
-            if let Some(e) = &self.encoded
-                && (e.display, e.serial, e.region) == (display, serial, plan.region)
-            {
-                return Ok(e.frame.clone());
-            }
-            let img = frame::crop(self.monitor_image(display)?, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let out = self.encode(img, None)?;
-            self.encoded = Some(Encoded {
-                display,
-                serial,
-                region: plan.region,
-                frame: out.clone(),
-            });
-            return Ok(out);
+        let look = self.look(display, plan)?;
+        self.encode(look.frame)
+    }
+
+    fn look(&mut self, display: u32, plan: &CapturePlan) -> Result<Look, String> {
+        let began = Instant::now();
+        self.times.looks += 1;
+        let before = self.ready.take();
+        let key = match &plan.keep {
+            None => self.whole_screen(display, plan, began)?,
+            Some(keep) => self.own_windows(display, plan, keep, began)?,
         };
-        // Private mode: only the bound instance's own windows, each from its
-        // own capture item. Anything missing fails closed.
-        let target = self.target.ok_or("capture: Private mode without a bound target")?;
-        let windows = probe::windows();
-        let order = winlist::paint_order(&windows, target);
-        let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect) in order {
-            // The app the window belongs to (a Store app frame: the app, not the frame host).
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                if !still_there(hwnd) {
-                    continue; // a menu or tooltip that closed since the list was read
-                }
-                return Err("capture: a window changed owner".into());
+        let taken = self.taken(&key, began);
+        let sight = frame::sight_changes(&self.shown, &key.parts);
+        let ready = match before {
+            Some(r) if r.key == key => {
+                self.times.reused += 1;
+                r
             }
-            for k in keep {
-                if let Some(part) = intersect(rect, *k) {
-                    wanted.push((hwnd, rect, part));
-                }
-            }
+            _ => self.compose(key)?,
+        };
+        self.shown = ready.key.parts.clone();
+        let frame = Frame {
+            jpeg: Vec::new(),
+            width: ready.size.0,
+            height: ready.size.1,
+            owner: ready.key.owner,
+            grid: Some(ready.grid.clone()),
+        };
+        self.ready = Some(ready);
+        Ok(Look { frame, taken, sight })
+    }
+
+    fn encode(&mut self, mut frame: Frame) -> Result<Frame, String> {
+        if !frame.jpeg.is_empty() {
+            return Ok(frame);
         }
-        if wanted.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
-        // Close streams of windows that are gone; the monitor streams stay.
-        let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect, part) in wanted {
-            let img = match self.window_image(hwnd) {
-                Ok(img) => img.clone(),
-                // It closed meanwhile (a menu, a tooltip): the frame shows what
-                // is left of the app. A window still there is never left out
-                // without a word, and nothing else is captured in its place.
-                Err(_) if !still_there(hwnd) => continue,
-                Err(e) => return Err(e),
-            };
-            // Checked again after the read: a Store frame can be handed to
-            // another app between the check above and the capture. Its pixels
-            // are dropped, never composited.
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                self.streams.remove(&hwnd);
-                continue;
-            }
-            images.push((img, rect, part));
-        }
-        if images.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
-        let layers: Vec<Layer> = images
-            .iter()
-            .map(|(image, rect, part)| Layer {
-                image,
-                origin: [rect[0], rect[1]],
-                keep: *part,
+        let ready = self
+            .ready
+            .as_mut()
+            .filter(|r| {
+                r.size == (frame.width, frame.height) && r.key.owner == frame.owner && frame.grid.as_ref() == Some(&r.grid)
             })
-            .collect();
-        let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+            .ok_or("capture: that frame is gone")?;
+        if let Some(img) = &ready.pixels {
+            let began = Instant::now();
+            ready.jpeg = Some(self.jpeg.encode(img)?);
+            ready.pixels = None;
+            self.times.encode.add(began.elapsed());
+        }
+        frame.jpeg = ready.jpeg.clone().ok_or("capture: that frame is gone")?;
+        Ok(frame)
+    }
+
+    fn notes(&mut self) -> Vec<String> {
+        let mut notes = std::mem::take(&mut self.notes);
+        notes.extend(self.times.line(Instant::now()));
+        notes
     }
 }

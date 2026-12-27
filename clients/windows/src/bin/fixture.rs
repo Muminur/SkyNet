@@ -32,6 +32,14 @@
 //! - `--hang-uia`: the window does not answer an accessibility client (its
 //!   thread sleeps 20 s in WM_GETOBJECT): an app that is hung as far as UI
 //!   Automation can tell. Nothing else of it is changed.
+//! - `--clock=MS`: a strip at the bottom of the window (client y 160 to 200)
+//!   is painted every 15 ms or so for MS ms, in the gray that tells the time:
+//!   the performance counter in units of 8 ms, modulo 256. After that it is
+//!   painted green once, and `settled` is printed.
+//! - `--unpainted=MS`: a second window, owned by the first, over its lower
+//!   right corner (200 x 200 at 500, 200). It is on screen as far as every
+//!   call can tell, but Windows has no picture of it: a layered window that
+//!   never said how it looks. After MS ms it does (white); 0: never.
 //! - `--dialog-keys`: Tab moves the focus to the next field, as in a
 //!   dialog or a login form (the message loop goes through
 //!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
@@ -57,12 +65,17 @@ mod app {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_WINDOW, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, HBRUSH, ReleaseDC,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
+        GetClientRect, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
         TranslateMessage, WINDOW_EX_STYLE,
         WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -89,6 +102,38 @@ mod app {
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
+    /// The timers: the end of the fixture, a step of `--clock`, the end of
+    /// `--clock`, and `--unpainted` getting its picture (its own window's).
+    const END: usize = 1;
+    const TICK: usize = 2;
+    const SETTLE: usize = 3;
+    const SHOW: usize = 4;
+
+    /// `--clock`: paints the strip in `color`.
+    fn strip(hwnd: HWND, color: u32) {
+        // SAFETY: painting in our own window; every object is released.
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let dc = GetDC(Some(hwnd));
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(dc, &RECT { top: 160, bottom: 200, ..r }, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd), dc);
+            let _ = GdiFlush();
+        }
+    }
+
+    /// The performance counter in ms: one clock for every process.
+    fn now_ms() -> i64 {
+        let (mut count, mut per_s) = (0i64, 1i64);
+        // SAFETY: valid out pointers.
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut count);
+            let _ = QueryPerformanceFrequency(&mut per_s);
+        }
+        (count as i128 * 1000 / per_s as i128) as i64
+    }
 
     fn text(hwnd: HWND, id: i32) -> String {
         // SAFETY: a child of our own window; the buffer outlives the call.
@@ -155,10 +200,29 @@ mod app {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_TIMER => {
-                // SAFETY: our own window and timer.
+                // SAFETY: our own windows and timers.
                 unsafe {
-                    let _ = KillTimer(Some(hwnd), 1);
-                    PostQuitMessage(0);
+                    match wparam.0 {
+                        TICK => {
+                            let gray = (now_ms() / 8).rem_euclid(256) as u32;
+                            strip(hwnd, gray * 0x01_01_01);
+                        }
+                        SETTLE => {
+                            let _ = KillTimer(Some(hwnd), TICK);
+                            let _ = KillTimer(Some(hwnd), SETTLE);
+                            strip(hwnd, 0x00_FF_00);
+                            say("settled");
+                        }
+                        SHOW => {
+                            let _ = KillTimer(Some(hwnd), SHOW);
+                            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                            say("painted");
+                        }
+                        _ => {
+                            let _ = KillTimer(Some(hwnd), END);
+                            PostQuitMessage(0);
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -305,7 +369,35 @@ mod app {
                 // foreground a new process has; given back at once.
                 let _ = SetForegroundWindow(front);
             }
-            SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
+            SetTimer(Some(hwnd), END, LIFETIME_MS, None);
+            let number = |f: &str| {
+                std::env::args().skip(1).find_map(|a| a.strip_prefix(f).and_then(|n| n.parse::<u32>().ok()))
+            };
+            if let Some(ms) = number("--clock=") {
+                SetTimer(Some(hwnd), TICK, 10, None);
+                SetTimer(Some(hwnd), SETTLE, ms, None);
+            }
+            if let Some(ms) = number("--unpainted=") {
+                let class = w!("SkyNetFixtureUnpainted");
+                RegisterClassW(&WNDCLASSW { lpszClassName: class, ..wc });
+                let second = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                    class,
+                    w!("SkyNet Fixture"),
+                    WS_POPUP | WS_VISIBLE,
+                    500,
+                    200,
+                    200,
+                    200,
+                    Some(hwnd),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?;
+                if ms > 0 {
+                    SetTimer(Some(second), SHOW, ms, None);
+                }
+            }
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
             let dialog_keys = flag("--dialog-keys");
