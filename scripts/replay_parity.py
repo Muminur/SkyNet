@@ -94,6 +94,19 @@ LINES = [
     'Type "hello" into the box',
     '1. Type "hello" into the box',
     'Open "Safari" first.',
+    "Click (10, 20)",
+    "Double-click (10, 20)",
+    "scroll (10, 20, 0, 120)",
+    "type (555)",
+    "Click: 10 20",
+    "Click at 100, 200.",
+    "Move on to 10 20",
+    "hold page down",
+    "Release Page Up",
+    "hold ctrl + page up",
+    "Press the Enter key",
+    "Hold the Shift key.",
+    "Hold mouse sideways.",
     "Press Ctrl+?",
     "Press Cmd+T.",
     "Press Foo.",
@@ -147,6 +160,17 @@ LINES = [
     "press super",
 ]
 
+# Whole replies: what one line does to the lines after it.
+REPLIES = [
+    '1. Click Save\n2. Type "hello"\n3. Press Enter\n',
+    '1. Open Chrome\nclick 10 10\ntype "x"\n',
+    "- Open Chrome\n- Click 10 10\n- release all\n",
+    "1) Focus on the field\n2) Press Ctrl + S\n",
+    "- Double-check the total\n- click 10 10\n",
+    "1. First, look at the page\n2. click 10 10\n",
+    '1. click 10 10\n2. type "x"\n3. Click OK\n4. press enter\n',
+]
+
 
 class Host:
     """Stands in for pytest's monkeypatch: the brain's own OS for a while."""
@@ -157,6 +181,12 @@ class Host:
 
 def host(windows: bool) -> None:
     lines_test.host(Host(), windows)
+
+
+def shapes() -> list[str]:
+    """The lines of the table that says command, rejected or prose for each."""
+    path = lines_test.FIXTURE.with_name("line_shapes.json")
+    return [line for line, _ in json.loads(path.read_text(encoding="utf-8"))]
 
 
 def answer(case: dict, tables: list) -> object:
@@ -171,12 +201,19 @@ def answer(case: dict, tables: list) -> object:
 def replay_lines(f: dict) -> None:
     tables = f["tables"]
     have = {(c["l"], c["k"]) for c in f["lines"] if (c["w"], c["h"], c["i"], c["e"]) == (1280, 800, 0, None)}
-    for line in LINES:
+    for line in LINES + shapes():
         for windows in (False, True):
             if (line, windows) not in have:
                 f["lines"].append({"l": line, "w": 1280, "h": 800, "i": 0, "k": windows, "o": None, "e": None})
     for c in f["lines"]:
         c["o"] = answer(c, tables)
+    known = [s["ops"] for s in f["sessions"]]
+    for reply in REPLIES:
+        ops = [["feed", reply], ["flush"]]
+        for space in ("pixels", "norm1000"):
+            if known.count(ops) < 2:
+                s = {"w": 1280, "h": 800, "space": space, "e": None, "k": False, "ops": ops}
+                f["sessions"].append({**s, "results": [], "prose": [], "count": 0})
     for s in f["sessions"]:
         host(s["k"])
         e = None if s["e"] is None else tables[s["e"]]

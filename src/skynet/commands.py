@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from . import draw
-from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .act.keys import ALIASES, KEY_CODES, MODIFIERS, normalize_key, parse_combo
 from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -224,6 +224,7 @@ Parsed = Union[Command, Rejected]
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _TWO_WORD_CLICK = re.compile(r"^(double|right)[- ]click\b", re.I)
+_SPACED_CALL = re.compile(r"^((?:\w+[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$", re.I)
 # A numbered or bulleted item that starts with a capital: "1. Open Chrome".
 _LIST_ITEM = re.compile(r"\s*(?:[-*•]+|\d+[.)])\s+[A-Z]")
 # "press page down", "press ctrl + Page Up": one key written as two words.
@@ -271,6 +272,8 @@ def _clean(line: str) -> str:
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    # click (10, 20) -> click 10, 20
+    s = _SPACED_CALL.sub(r"\1 \2", s)
     # double-click 10 20 / right click 10 20 -> doubleclick 10 20
     s = _TWO_WORD_CLICK.sub(r"\1click", s)
     return s
@@ -313,30 +316,79 @@ _PHRASE = re.compile(r"(?:move\s+(?:on|ahead|along)|double\s+check)\b", re.I)
 _QUOTED_START = re.compile(r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')(.*)$", re.S)
 
 
+_COORDINATE = re.compile(r"\d+(?:\.\d+)?")
+_POINT_VERBS = {"click", "double", "move", "drag", "scroll"}
+_KEY_VERBS = {"press", "hold", "release"}
+_WORDS = re.compile(r"[^\s+.,!?:;\"'()]+")
+_PAGE_KEY = re.compile(r"\bpage\s+(?:up|down)\b", re.I)
+
+
+def _lost(verb_word: str, after: str) -> bool:
+    """A line that does not parse was a command whatever else it says: a
+    pointer line with two numbers ("Click at 100, 200."), or a key line that
+    names a key ("Press Ctrl+S now.", "Press the Enter key."), or a line whose
+    argument is quoted (`Click: "Save".`, `Type "a" into the field`), unless
+    the quoted name goes on as a sentence (`Click "Save" to finish`)."""
+    verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
+    if verb in _POINT_VERBS | _KEY_VERBS | {"type", "open", "focus"}:
+        quoted = _QUOTED_START.match(after.lstrip(" :("))
+        if quoted and (verb in {"type", "open"} or not any(c.isalnum() for c in quoted[2])):
+            return True
+    if verb in _POINT_VERBS:
+        return len(_COORDINATE.findall(after)) > 1
+    if verb not in _KEY_VERBS:
+        return False
+    first = after.split("+")[0].strip().rstrip(".!?").lower()
+    if first in KEY_CODES or first in ALIASES or _PAGE_KEY.search(after):
+        return True
+    words = [w.lower() for w in _WORDS.findall(after)]
+    return any(len(w) > 1 and (w in KEY_CODES or w in ALIASES or w == "mouse") for w in words)
+
+
 def _sentence(item: bool, verb_word: str, after: str) -> bool:
     """A line that starts with a verb and does not parse is clearly a sentence
     of the reply, not a command line that was lost: a list item ("1. Open
     Chrome", `item`) or a sentence with its full stop ("Click the button.")
     that starts with a capital, a heading ("Click:"), a quoted name in a
     sentence (`Click "Save" to finish`), or a phrase ("move on to the next
-    step", "Double-check the total"). Never when a number or `#N` follows:
-    that was a command."""
+    step", "Double-check the total"). Never when a number or `#N` follows, or
+    when it names a key or two numbers (`_lost`): that was a command."""
     rest = after.strip()
-    if _LONGER_WORD.match(after) or _PHRASE.match(verb_word + after) or after.rstrip() == ":":
+    if _LONGER_WORD.match(after):
+        return True
+    if _lost(verb_word, after):
+        return False
+    if _PHRASE.match(verb_word + after) or after.rstrip() == ":":
         return True
     if not verb_word[0].isupper() or re.match(r"[-#0-9]", rest) or _unterminated_quote(rest):
         return False
     verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
-    quoted = _QUOTED_START.match(rest)
-    if quoted and verb in {"type", "open"}:
-        return False  # `Type "alice" into the field`: the text was to be typed
+    if _QUOTED_START.match(rest):
+        return True
     if item:
         return True
-    if verb in {"press", "hold", "release"} and all(len(part.split()) < 2 for part in rest.split("+")):
+    if verb in _KEY_VERBS and all(len(part.split()) < 2 for part in rest.split("+")):
         return False  # `Press Ctrl+?`: a key, not the end of a sentence
-    if quoted:
-        return bool(quoted[2].strip())
     return rest.endswith((".", "!", "?"))
+
+
+# The lines of a list that act on the screen, as they are parsed.
+STEP_VERBS = (MUTATING - {"copy"}) | {"move"}
+EARLIER_STEP = (
+    "an earlier step of this list is not a command, so it did not run; write one command per line, no numbering"
+)
+_ANY_ITEM = re.compile(r"\s*(?:[-*•]+|\d+[.)])\s+\S")
+
+
+def _drops_a_step(line: str) -> bool:
+    """A capitalised list item that starts with an acting verb and was taken
+    for prose ("1. Open Chrome"), not a phrase ("- Double-check the total")."""
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", _clean(line))
+    if not _LIST_ITEM.match(line) or m is None:
+        return False
+    verb = VERB_ALIASES.get(m[1].lower(), m[1].lower())
+    phrase = _LONGER_WORD.match(m[2]) or _PHRASE.match(m[0])
+    return (verb in STEP_VERBS or verb == "focus") and not phrase
 
 
 def _prose(item: bool, verb_word: str, after: str) -> bool:
@@ -346,7 +398,10 @@ def _prose(item: bool, verb_word: str, after: str) -> bool:
     written for a screen that it was to change (`lost_verb` in brain/loop.py)."""
     rest = after.strip()
     return _sentence(item, verb_word, after) or (
-        verb_word[0].isupper() and len(rest.split()) > 1 and not re.match(r"[-#0-9\"']", rest)
+        not _lost(verb_word, after)
+        and verb_word[0].isupper()
+        and len(rest.split()) > 1
+        and not re.match(r"[-#0-9\"']", rest)
     )
 
 
@@ -439,6 +494,11 @@ def parse_line(
 
     def bad(reason: str) -> Rejected | None:
         """The line does not parse: rejected, unless it is a sentence."""
+        nonlocal raw
+        if _lost(verb_word, after) and not _LONGER_WORD.match(after):
+            # `Press Ctrl + Foo now`, `Click at 100, 200.`: written as a command,
+            # so that the planner counts it as lost whatever its capital says.
+            raw = verb_raw + after
         return None if _sentence(item, verb_word, after) else refuse(reason)
 
     def in_bounds(x: int, y: int) -> bool:
@@ -474,6 +534,8 @@ def parse_line(
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
 
     if verb in STRING_VERBS:
+        if verb in {"type", "open"} and rest.startswith(":") and _QUOTED_START.match(rest[1:].strip()):
+            rest = rest[1:].strip()  # `Type: "x"` is a command, like `type: "x"`
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
         if not quoted and verb_word[0].isupper():
             if verb in {"type", "open"} and not _prose(item, verb_word, after):
@@ -571,11 +633,8 @@ def parse_line(
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
             parts = rest.split("+")
-            named = normalize_key(parts[0]) is not None or re.match(r"page\s+(?:up|down)\b", rest, re.I)
-            if named or len(parts) > 1 and all(len(part.split()) < 2 for part in parts):
-                # `Press Ctrl + Foo now` is a key line, whatever its capital
-                # says: written as one, so that the planner counts it as lost.
-                raw = verb_word.lower() + after
+            if len(parts) > 1 and all(len(part.split()) < 2 for part in parts):
+                raw = verb_raw + after  # `Press Foo + Bar`
             return bad(f"unknown key in {rest!r}")
         return Command("press", {"keys": combo}, raw, index, source=s if raw != s else None)
 
@@ -589,12 +648,16 @@ def parse_line(
             if button not in {"left", "right", "middle"}:
                 return bad(f"unknown mouse button {tokens[1]!r}")
             return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
+        page = _TWO_WORD_PAGE.fullmatch(rest)
+        if page and not page[1]:
+            tokens = [f"page{page[2].lower()}"]
+            raw = f"{verb} {tokens[0]}"
         key = normalize_key(tokens[0])
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
-        return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
+        return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index, source=s if raw != s else None)
 
     if verb == "wait":
         v = _nums(tokens, 1)
@@ -713,6 +776,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    dropped_item: bool = False  # an item of the reply's list that reads like a command was taken for prose
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -751,9 +815,15 @@ class LineParser:
         else:
             p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
         if p is None:
+            self.dropped_item |= _drops_a_step(line)
             if stripped:
                 self.prose.append(stripped)
             return []
+        if self.dropped_item and isinstance(p, Command) and p.verb in STEP_VERBS and _ANY_ITEM.match(line):
+            # `1. Open Chrome`, `2. Type "x"`, `3. Press Enter`: the first did
+            # not run, so the next steps of the list would act somewhere else.
+            said = p.as_written
+            p = Rejected(said[0].lower() + said[1:], EARLIER_STEP, p.index)
         self.count += 1
         return [p]
 

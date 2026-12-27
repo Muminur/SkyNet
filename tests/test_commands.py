@@ -91,6 +91,20 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         ("Press Ctrl+Shift+Foo now", "press"),
         ("Press Page Down twice", "press"),
         ("Press Ctrl+?", "press"),
+        ("Press Ctrl+S now.", "press"),
+        ("Press Cmd+S to save the file.", "press"),
+        ("Press Page Down.", "press"),
+        ("Press the Enter key.", "press"),
+        ("1. Press Enter.", "press"),
+        ("1. Press Ctrl+S.", "press"),
+        ("- Hold Shift.", "hold"),
+        ('Click "Save".', "click"),
+        ('1. Click "Save"', "click"),
+        ("Click: 10 20", "click"),
+        ("Click at 100, 200.", "click"),
+        ("1. Click at 100, 200", "click"),
+        ("Move to 10 20", "move"),
+        ("Drag from 10 10 to 50 50.", "drag"),
         ("Press Cmd+T.", "press"),
         ("press :", "press"),
         ('Type "alice" into the user field', "type"),
@@ -116,7 +130,6 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         "Click Save.",
         "Open Chrome!",
         "Scroll down to the prices.",
-        "Press Cmd+S to save the file.",
         "Click:",
         "press:",
         "Move on",
@@ -136,12 +149,33 @@ def test_two_word_clicks_and_page_keys():
     for line in ("double-click 10 20", "Double-click 10 20", "Double click 10 20", "doubleclick 10 20"):
         assert cmd(line).verb == "double" and cmd(line).args == {"x": 10, "y": 20}, line
     assert cmd("right-click 3 4").args["button"] == "right"
+    for line in ("Click (10, 20)", "Double-click (10, 20)", "move (10 20)"):
+        assert cmd(line).args["x"] == 10 and cmd(line).args["y"] == 20, line
+    held = cmd("Hold page down")
+    assert held.args == {"key": "pagedown", "modifier": False} and held.raw == "hold pagedown"
     for line, keys, raw in [
         ("Press Page Down", ["pagedown"], "press pagedown"),
         ("press ctrl + page up", ["control", "pageup"], "press ctrl + pageup"),
     ]:
         p = cmd(line)
         assert p.args == {"keys": keys} and p.raw == raw and p.as_written == line
+
+
+def test_the_steps_after_a_list_item_that_was_dropped_do_not_run():
+    from skynet.brain.loop import lost_verb
+
+    for first in ("1. Click Save", "- Open Chrome", "1) Focus on the field"):
+        a, b = parse_all(f'{first}\n2. Type "hello"\n3. Press ctrl + s\n')
+        assert isinstance(a, Rejected) and lost_verb(a) == "type", first
+        assert isinstance(b, Rejected) and lost_verb(b) == "press" and "earlier step" in b.reason
+    for reply in (
+        "1. Open Chrome\nclick 10 10\n",  # no item of the list
+        "- Double-check the total\n- click 10 10\n",  # no step was dropped
+        "1. First, look at the page\n2. click 10 10\n",
+        '1. click 10 10\n2. type "x"\n',
+        "1. Open Chrome\n2. release all\n",  # letting go always works
+    ):
+        assert isinstance(parse_all(reply)[0], Command), reply
 
 
 def test_rejections():

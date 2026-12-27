@@ -79,6 +79,20 @@ def test_every_line_parses_the_same(monkeypatch):
     assert len(fixture()["lines"]) > 5_000
 
 
+def test_every_shape_of_a_command_is_what_the_table_says(monkeypatch):
+    """line_shapes.json, decided line by line: verb by shape, whether the line is a
+    command, rejected (the lines after it do not run) or prose."""
+    host(monkeypatch, False)
+    shapes = json.loads(FIXTURE.with_name("line_shapes.json").read_text(encoding="utf-8"))
+    wrong = []
+    for line, want in shapes:
+        p = c.parse_line(line, width=1280, height=800)
+        got = "prose" if p is None else "command" if isinstance(p, c.Command) else "rejected"
+        if got != want:
+            wrong.append((line, want, got))
+    assert not wrong and len(shapes) > 400, wrong[:10]
+
+
 def test_every_session_streams_the_same(monkeypatch):
     bad = []
     for s in fixture()["sessions"]:
