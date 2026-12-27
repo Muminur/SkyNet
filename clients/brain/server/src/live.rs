@@ -40,7 +40,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::decider::{Decider, Kind, Question};
-use crate::live_backends::{Asked, LiveBackend, LiveEvent, Usage, voiced};
+use crate::live_backends::{Asked, LiveBackend, LiveEvent, Moved, Usage, voiced};
 use crate::frames::Frame;
 use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver};
 use crate::provider::Image;
@@ -75,6 +75,8 @@ const PARK_S: f64 = 3.0;
 /// From here on after a stop, words count without a voice: a microphone can
 /// be too quiet for `voiced`.
 const QUIET_S: f64 = 10.0;
+/// The end of a turn that comes this soon after an answer was sent before it.
+const HEARD_S: f64 = 0.3;
 /// The answer to a call whose turn has failed before it.
 const NOT_RUN: &str = "not run: the step before failed";
 /// How long the answer to an action waits for a picture of what it did.
@@ -278,6 +280,8 @@ struct Halt {
     /// user, or the answer to a call (also "stopped").
     owed_t: Option<f64>,
     typed: Typed,
+    /// Words typed since, before that reply was over: as many turns more.
+    more: u32,
     /// Calls refused since the stop.
     refused: u32,
 }
@@ -319,7 +323,7 @@ impl Halt {
         self.waiting = true;
         self.heard = false;
         self.mid_voice = self.voice_t.is_some_and(|t| now - t < silence_s);
-        self.typed = Typed::No;
+        (self.typed, self.more) = (Typed::No, 0);
         self.refused = 0;
     }
 
@@ -347,12 +351,14 @@ impl Halt {
         }
     }
 
-    /// The model's turn is over, or was cut off.
-    fn turn_end(&mut self, cut_off: bool) {
+    /// The model's turn is over, or was cut off. `open`: a call has no answer
+    /// yet, or got it so lately that the model had not heard it here.
+    fn turn_end(&mut self, cut_off: bool, open: bool) {
         // Right after a call: the model goes on with its answer.
-        let goes_on = self.mid_turn && self.calling && !cut_off;
+        let goes_on = self.mid_turn && self.calling && !cut_off && open;
         match self.typed {
             Typed::Sent(_) => self.typed = Typed::Reply,
+            Typed::Reply if !goes_on && (cut_off || !self.cut) && self.more > 0 => self.more -= 1,
             Typed::Reply if !goes_on && (cut_off || !self.cut) => self.typed = Typed::No,
             _ => {}
         }
@@ -364,6 +370,23 @@ impl Halt {
         self.cut = cut_off;
     }
 
+    /// What comes from here on is from a new connection: the turn on the old
+    /// one has no end. The model may go on from a state before the stop: what it
+    /// calls then is no new request, though the user has spoken since.
+    fn moved(&mut self, m: &Moved, now: f64) {
+        if self.stops > 0 && m.state_age.is_some_and(|age| now - age.as_secs_f64() <= self.stopped_t) {
+            (self.waiting, self.heard) = (true, false);
+        }
+        (self.mid_turn, self.calling, self.old_turn, self.cut) = (false, false, false, false);
+        (self.owed_t, self.more) = (None, 0);
+        self.typed = match m.state_age {
+            // The words typed after the stop are the first it hears.
+            _ if !m.typed || self.passed != self.stops => Typed::No,
+            None => Typed::Reply,
+            Some(_) => Typed::Sent(now),
+        };
+    }
+
     /// The events from here on came after stop `n`.
     fn mark(&mut self, n: u64) {
         self.passed = n;
@@ -373,7 +396,13 @@ impl Halt {
     /// The events from here on came after the words typed after stop `n`.
     fn typed(&mut self, n: u64, now: f64) {
         if n == self.stops {
-            let owed = self.owed_t.is_some_and(|t| now - t < QUIET_S) && !self.replies(now);
+            if self.replies(now) {
+                // No stop since the words before these: what runs for them goes on.
+                self.more += u32::from(self.typed == Typed::Reply);
+                self.typed = Typed::Reply;
+                return;
+            }
+            let owed = self.owed_t.is_some_and(|t| now - t < QUIET_S);
             self.typed = if self.mid_turn || owed { Typed::Sent(now) } else { Typed::Reply };
         }
     }
@@ -442,6 +471,10 @@ struct Inner {
     repeated_calls: u64,
     agent_text: String,
     user_text: String,
+    /// What the model said in its last finished turn.
+    last_said: String,
+    /// The client was told that the connection is lost.
+    told_lost: bool,
     /// The person's newest request, for the safety gate, when its last words
     /// came, and whether the model has ended a turn since.
     said: String,
@@ -552,6 +585,19 @@ struct Shown {
     seq: u64,
     sent: Option<Instant>,
     jpeg: Option<Arc<Vec<u8>>>,
+}
+
+/// The lines of an `act` are over, however they end. (Nothing is told when the
+/// last one told it.)
+struct Listening<'a>(&'a Session);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        let working = self.0.lock().status == "Working";
+        if working {
+            self.0.label("Listening");
+        }
+    }
 }
 
 /// A run is over, however it ends: the next one may begin.
@@ -986,7 +1032,10 @@ impl LiveAgent {
                     shut
                 }
                 LiveEvent::TurnComplete | LiveEvent::Interrupted => {
-                    inner.halt.turn_end(ev == LiveEvent::Interrupted);
+                    let open = inner.runs.values().any(|r| !r.watches)
+                        || !inner.parked.is_empty()
+                        || inner.halt.owed_t.is_some_and(|t| now - t < HEARD_S);
+                    inner.halt.turn_end(ev == LiveEvent::Interrupted, open);
                     shut
                 }
                 _ => false,
@@ -1001,6 +1050,8 @@ impl LiveAgent {
                 | LiveEvent::ToolCancel(_)
                 | LiveEvent::StopMark(_)
                 | LiveEvent::Typed(_)
+                | LiveEvent::Reconnecting
+                | LiveEvent::Moved(_)
         ) {
             self.used();
         }
@@ -1046,6 +1097,7 @@ impl LiveAgent {
                 for p in calls {
                     self.take_call(p.call);
                 }
+                self.recap();
                 s.emit("live.transcript", json!({"role": "user", "text": tail(&user, 400), "final": last}));
             }
             LiveEvent::TranscriptOut(text) => {
@@ -1096,8 +1148,13 @@ impl LiveAgent {
                 let said = {
                     let mut inner = self.inner();
                     inner.said_over = true;
-                    std::mem::take(&mut inner.agent_text)
+                    let said = std::mem::take(&mut inner.agent_text);
+                    if !said.trim().is_empty() {
+                        inner.last_said.clone_from(&said);
+                    }
+                    said
                 };
+                self.recap();
                 if !said.trim().is_empty() {
                     self.trace(json!({"t": t, "agent": tail(&said, 200)}));
                     s.emit("live.transcript", json!({"role": "agent", "text": tail(&said, 400), "final": true}));
@@ -1110,9 +1167,50 @@ impl LiveAgent {
                 inner.last_error = Some(e);
             }
             LiveEvent::Closed => {}
+            LiveEvent::Reconnecting => {
+                self.inner().told_lost = true;
+                self.trace(json!({"t": t, "live": "reconnecting"}));
+                s.emit("say", json!({"text": "Live lost its connection. Reconnecting\u{2026}"}));
+            }
+            LiveEvent::Moved(m) => self.moved(&m, now),
             LiveEvent::StopMark(n) => self.inner().halt.mark(n),
             LiveEvent::Typed(n) => self.inner().halt.typed(n, now),
         }
+    }
+
+    /// The model is on a new connection.
+    fn moved(self: &Arc<Self>, m: &Moved, now: f64) {
+        let (told, dropped) = {
+            let mut inner = self.inner();
+            inner.halt.moved(m, now);
+            note(&mut inner.trace, json!({"t": now, "live": "moved", "dropped": m.dropped, "resumed": m.state_age.is_some()}));
+            // Nobody on this connection waits for these.
+            (std::mem::take(&mut inner.told_lost), inner.drop_parked(SHUT, |_| true))
+        };
+        self.send_dropped(dropped);
+        lock(&self.shown).jpeg = None; // it has not seen this screen, or not surely
+        if told {
+            self.s.emit("say", json!({"text": "Live is connected again."}));
+        }
+    }
+
+    /// What a new session is to know, should the connection be lost: words
+    /// only. What was asked for before is over, never to be done again.
+    fn recap(&self) {
+        let line = |text: &str| tail(&text.split_whitespace().collect::<Vec<_>>().join(" "), 300);
+        let (said, answered) = {
+            let inner = self.inner();
+            (line(&inner.said), line(&inner.last_said))
+        };
+        let ran = self.s.lock().live_recent.join("; ");
+        let mut out = String::from("The connection was lost and this is a new one. What came before, for your information only:");
+        for (what, text) in [("The user said last", said), ("You said last", answered), ("You ran last", ran)] {
+            if !text.is_empty() {
+                out.push_str(&format!("\n{what}: {text}"));
+            }
+        }
+        out.push_str("\nThat is over: do not repeat or continue any of it by yourself. Wait until the user asks for something.");
+        self.backend.recap(&out);
     }
 
     // ------------------------------------------------------------ tools
@@ -1501,6 +1599,7 @@ impl LiveAgent {
             aims: used.iter().map(|(x, y, f)| Aim { x: *x, y: *y, element: f.element.clone(), asked: f.asked.clone() }).collect(),
             frame: used.iter().filter_map(|(_, _, f)| f.frame.clone()).min_by_key(|f| f.seq),
             recent: vec![],
+            more: false,
         }
     }
 
@@ -1526,7 +1625,11 @@ impl LiveAgent {
         let Some(_turn) = self.s.live_turn() else {
             return Ok(json!({"ok": false, "done": done, "error": BUSY}));
         };
-        for line in lines.iter().take(12) {
+        // Between two lines SkyNet is still at work: in Drive the user's own
+        // input then stops it (the client goes by the label).
+        let _done = Listening(&self.s);
+        let last = lines.len().min(12) - 1;
+        for (i, line) in lines.iter().take(12).enumerate() {
             let (resolved, used) = match self.resolve_line(line.trim(), cancel) {
                 Ok(r) => r,
                 Err(e) => return result(false, &done, &targets, Some(&e)),
@@ -1534,11 +1637,12 @@ impl LiveAgent {
             let verb = verb_of(&resolved);
             let changes = crate::routines::MUTATING.contains(&verb.as_str());
             let before = self.s.lock().serial;
-            let ran = self.s.live_act(&[resolved], cancel, self.scripted(), Some(self.about(&used)));
+            let ran = self.s.live_act(&[resolved], cancel, self.scripted(), Some(LiveAct { more: i < last, ..self.about(&used) }));
             if KEEPS_REFS.contains(&verb.as_str()) || skynet_lines::draw::is_any_draw_verb(&verb) {
                 let after = self.s.lock().serial;
                 self.inner().still += after - before;
             }
+            self.recap();
             // Its words for a target can fit something else: what it was.
             targets.extend(used.into_iter().map(|(_, _, f)| f.label));
             let out = ran?;
@@ -2773,6 +2877,135 @@ mod tests {
         st.call_say("reply");
         st.step();
         assert_eq!(st.ran(), ["reply"]);
+    }
+
+    /// Nobody pressed stop between the two: the first goes on, and the second
+    /// has a turn of its own.
+    #[test]
+    fn a_second_typed_message_does_not_stop_the_first_ones_work() {
+        let st = Stage::new();
+        st.a.s.stop(true);
+        type_text(&st, "open the mail");
+        st.call_say("mail1");
+        st.step();
+        type_text(&st, "then answer Anna");
+        st.call_say("mail2");
+        st.step();
+        assert_eq!(st.ran(), ["mail1", "mail2"]);
+        st.a.s.clock.set(5.0);
+        st.say(LiveEvent::TranscriptOut("Open.".into()));
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("anna");
+        st.step();
+        assert_eq!(st.ran(), ["anna"]);
+        st.say(LiveEvent::AudioOut(vec![1]));
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("more");
+        st.step();
+        assert_eq!(st.ran(), NONE, "both replies are over");
+        // And a stop ends both.
+        type_text(&st, "one");
+        type_text(&st, "two");
+        st.a.s.stop(true);
+        for id in ["s1", "s2"] {
+            st.call_say(id);
+            st.say(LiveEvent::TurnComplete);
+        }
+        st.step();
+        assert_eq!(st.ran(), NONE);
+    }
+
+    /// The reply is one call, and the model ends without a word once it has the
+    /// result: that is the end of the reply.
+    #[test]
+    fn a_reply_that_ends_silently_after_its_result_is_over() {
+        let st = Stage::new();
+        st.a.s.clock.set(100.0);
+        st.a.s.stop(true);
+        type_text(&st, "scroll down");
+        st.call_say("reply");
+        st.step();
+        st.a.s.clock.set(101.0);
+        st.say(LiveEvent::TurnComplete);
+        st.call_say("more");
+        st.step();
+        assert_eq!(st.ran(), ["reply"]);
+        lock(&st.m.answers).retain(|(id, _)| id != "reply");
+        assert_eq!(st.cancelled(), ["more"]);
+    }
+
+    /// A new connection never opens the gate a stop has shut, and shuts it
+    /// again when the model goes on from a state before the stop.
+    #[test]
+    fn a_stop_holds_on_a_new_connection() {
+        let moved = |age: Option<u64>, typed| {
+            LiveEvent::Moved(Moved { dropped: true, state_age: age.map(Duration::from_secs), typed })
+        };
+        for (age, spoke, typed, sent, runs) in [
+            (None, false, false, false, false),
+            (Some(1), false, false, false, false),
+            (Some(8), true, false, false, false), // the state is older than the stop
+            (Some(1), true, false, false, true),
+            (None, true, false, false, true),
+            (None, false, true, false, true), // typed after the stop, and about to go out
+            (None, false, true, true, false), // gone with the old connection
+            (Some(1), false, true, false, false), // an older turn may come first
+        ] {
+            let st = Stage::new();
+            st.a.s.clock.set(100.0);
+            st.say(LiveEvent::Activity(true));
+            st.step();
+            st.a.s.stop(true);
+            st.a.s.clock.set(103.0);
+            if spoke {
+                st.say(LiveEvent::Activity(true));
+            }
+            if typed {
+                type_text(&st, "scroll down");
+            }
+            st.a.s.clock.set(105.0);
+            st.say(moved(age, typed && !sent));
+            st.call_say("c1");
+            st.step();
+            assert_eq!(st.ran().len(), usize::from(runs), "{age:?} {spoke} {typed} {sent}");
+            // New speech opens it as ever, and a stop shuts it.
+            st.say(LiveEvent::Activity(true));
+            st.call_say("c2");
+            st.step();
+            assert_eq!(st.ran(), ["c2"]);
+            st.a.s.stop(true);
+            st.say(moved(None, false));
+            st.call_say("c3");
+            st.step();
+            assert_eq!(st.ran(), NONE);
+        }
+    }
+
+    /// Between two lines SkyNet still works, for the client: in Drive the
+    /// user's own input then takes over.
+    #[test]
+    fn the_label_stays_at_working_between_the_lines_of_a_call() {
+        let st = Stage::new();
+        let _ = st.told();
+        st.call("c1", "act", json!({"lines": ["press tab", "press enter"]}));
+        st.hand_over();
+        let mut labels = vec![];
+        for _ in 0..2 {
+            let id = loop {
+                let Some(m) = message(st.rx.recv_timeout(LONG).unwrap()) else { continue };
+                match m["type"].as_str().unwrap() {
+                    "computer.label.updated" => labels.push(m["data"]["label"].as_str().unwrap().to_string()),
+                    "computer.commands" => break m["data"]["cmds"][0]["cmd_id"].clone(),
+                    _ => {}
+                }
+            };
+            let done = json!({"type": "computer.command.results", "id": "evt_1", "session": null, "ts": 0.0,
+                              "data": {"results": [{"cmd_id": id, "ok": true, "at": 1.0}]}});
+            st.a.s.receive_text(&done.to_string()).unwrap();
+        }
+        st.step();
+        assert_eq!(labels, ["Working"]);
+        assert_eq!(st.a.s.lock().status, "Listening");
     }
 
     #[test]

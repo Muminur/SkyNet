@@ -2062,6 +2062,7 @@ impl Session {
                 return Ok(vec![format!("denied: {DRY_RUN_ONLY}")]);
             }
         }
+        let more = about.as_ref().is_some_and(|a| a.more);
         let result = (|| {
             self.fresh(Some(cancel)).map_err(|_| "stopped".to_string())?;
             let decider = crate::decider::get_decider(&self.cfg.decider, &self.cfg)?;
@@ -2081,7 +2082,9 @@ impl Session {
             }
             r
         })();
-        self.label("Listening");
+        if !more {
+            self.label("Listening");
+        }
         result
     }
 

@@ -198,6 +198,12 @@ class LiveSessionState:
         return self.resumption_handle
 
 
+class SocketClosed(ProviderError):
+    """The server closed the Live socket, or it was lost (1006)."""
+
+    code = 1006
+
+
 class GeminiLiveSession:
     """Managed persistent Gemini Live WebSocket session with 1 fps cap,
     barge-in cancel, context compression, and automatic session resumption.
@@ -283,7 +289,9 @@ class GeminiLiveSession:
         code = close.code if close is not None else 1006
         reason = redact((close.reason or "").strip(), (self._key,)) if close is not None else ""
         detail = f"code={code}, reason={reason}" if reason else f"code={code}"
-        return ProviderError(f"Gemini Live WebSocket closed ({detail})")
+        error = SocketClosed(f"Gemini Live WebSocket closed ({detail})")
+        error.code = code
+        return error
 
     async def _await_setup_complete(self) -> None:
         deadline = self._clock() + self.config.recv_timeout_s
@@ -349,6 +357,19 @@ class GeminiLiveSession:
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
         """Answer `toolCall.functionCalls` (each: id, name, response)."""
         await self._send_json({"toolResponse": {"functionResponses": [dict(r) for r in responses]}})
+
+    async def recv_one(self) -> dict[str, Any]:
+        """The next server message of this socket. SocketClosed: there is none,
+        and the caller decides what to do about it."""
+        if self._ws is None:
+            raise ProviderError("Gemini Live WebSocket is not connected")
+        try:
+            raw = await self._ws.recv()
+        except ConnectionClosed as exc:
+            raise self._ws_closed_error(exc) from exc
+        msg = _decode_ws_message(raw)
+        self._handle_control_fields(msg)
+        return msg
 
     async def recv_message(self) -> dict[str, Any]:
         """Next server message for an always-on session (no turn boundaries).

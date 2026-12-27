@@ -300,6 +300,14 @@ fn send(ws: &mut WebSocket<TcpStream>, v: Value) {
     ws.send(Message::text(v.to_string())).unwrap();
 }
 
+/// Close as a server that will not have this client again.
+fn refuse(ws: &mut WebSocket<TcpStream>) {
+    use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let _ = ws.close(Some(CloseFrame { code: CloseCode::Policy, reason: "".into() }));
+    // With messages left unread the close would be a reset, and the reason lost.
+    while ws.read().is_ok() {}
+}
+
 /// Read until `f`, keeping everything read.
 fn read_until(ws: &mut WebSocket<TcpStream>, got: &mut Vec<Value>, f: impl Fn(&Value) -> bool) -> Value {
     loop {
@@ -486,7 +494,7 @@ fn a_failed_move_keeps_the_old_gemini_socket() {
     mock.join().unwrap();
 }
 
-/// A provider that closes the moment it is ready: the client still hears
+/// A provider that ends it the moment it is ready: the client still hears
 /// that Live is on, then off, never on for good.
 #[test]
 fn an_instant_close_is_not_lost() {
@@ -497,8 +505,7 @@ fn an_instant_close_is_not_lost() {
             let (mut ws, _, _) = accept(&listener);
             read_json(&mut ws);
             send(&mut ws, json!({"setupComplete": {}}));
-            let _ = ws.close(None);
-            let _ = ws.flush();
+            refuse(&mut ws);
         }
     });
     let b = gemini_brain(port);
@@ -605,9 +612,7 @@ fn gemini_live_setup_tools_resumption_and_a_repeated_call() {
         // messages nobody reads, so its close is a reset, and Windows then
         // drops what the brain has not read yet.
         let _ = all_told.recv();
-        drop(listener); // no third socket: the drop below ends the session
-        let _ = ws2.close(None);
-        let _ = ws2.flush();
+        refuse(&mut ws2);
         got
     });
     let b = brain(&[
@@ -629,7 +634,7 @@ fn gemini_live_setup_tools_resumption_and_a_repeated_call() {
     let off = r.until(|m| m["type"] == "live.state").unwrap();
     assert_eq!((&off["data"]["on"], &off["data"]["provider"]), (&json!(false), &json!("gemini-live:gemini-4-live")));
     let why = off["data"]["error"].as_str().unwrap();
-    assert!(why.starts_with("live session closed: Gemini Live could not reconnect: no server answered"), "{why}");
+    assert!(why.starts_with("live session closed: Gemini Live WebSocket closed (code=1008"), "{why}");
     let says = r.seen.iter().filter(|m| m["type"] == "say").count();
     assert_eq!(says, 1, "the repeated call did not run again");
     let got = mock.join().unwrap();
@@ -682,8 +687,8 @@ fn openai_realtime_session_update_function_calls_and_transcripts() {
         send(&mut ws, json!({"type": "response.output_text.delta", "delta": "lo"}));
         send(&mut ws, json!({"type": "response.done", "response": {"status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2}}}));
         let _ = all_told.recv(); // the brain has read all that
-        send(&mut ws, json!({"type": "error", "error": {"type": "server_error", "code": "session_expired",
-            "message": "Your session hit the maximum duration of 60 minutes."}}));
+        send(&mut ws, json!({"type": "error", "error": {"type": "insufficient_quota", "code": "insufficient_quota",
+            "message": "You exceeded your current quota."}}));
         let _ = ws.close(None);
         let _ = ws.flush();
         got
@@ -705,7 +710,7 @@ fn openai_realtime_session_update_function_calls_and_transcripts() {
     told.send(()).unwrap();
     let off = r.until(|m| m["type"] == "live.state").unwrap();
     let why = off["data"]["error"].as_str().unwrap();
-    let last = "live session closed: Your session hit the maximum duration of 60 minutes. (session_expired) \
+    let last = "live session closed: You exceeded your current quota. (insufficient_quota) \
                 (OpenAI Realtime closed the connection (code=";
     assert!(why.starts_with(last), "the provider's own words: {why}");
     assert_eq!(r.seen.iter().filter(|m| m["type"] == "say").count(), 1, "the incomplete call never ran");
@@ -958,6 +963,123 @@ fn a_frame_taken_after_an_action_goes_before_its_result() {
     mock.join().unwrap();
 }
 
+/// The network is gone for `wait`, the socket with it, and then there again.
+fn away(listener: TcpListener, ws: WebSocket<TcpStream>, wait: Duration) -> TcpListener {
+    let at = listener.local_addr().unwrap();
+    drop(listener);
+    drop(ws);
+    std::thread::sleep(wait);
+    TcpListener::bind(at).unwrap()
+}
+
+/// The network is away for ten seconds: Live says so and goes on. The answer
+/// the model waits for goes out then, one it never asked for does not, nor does
+/// any sound from before.
+#[test]
+fn gemini_live_outlasts_ten_seconds_without_a_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        read_json(&mut ws);
+        send(&mut ws, json!({"setupComplete": {}}));
+        send(&mut ws, json!({"toolCall": {"functionCalls": [{"id": "c1", "name": "act", "args": {"lines": ["press enter"]}}]}}));
+        std::thread::sleep(Duration::from_millis(100));
+        send(&mut ws, json!({"sessionResumptionUpdate": {"newHandle": "h1", "resumable": true}}));
+        std::thread::sleep(Duration::from_millis(100));
+        send(&mut ws, json!({"toolCall": {"functionCalls": [{"id": "c2", "name": "say", "args": {"text": "once"}}]}}));
+        read_until(&mut ws, &mut vec![], |v| v["toolResponse"]["functionResponses"][0]["id"] == "c2");
+        let listener = away(listener, ws, Duration::from_secs(10));
+        let (mut ws, _, _) = accept(&listener);
+        assert_eq!(read_json(&mut ws)["setup"]["sessionResumption"], json!({"handle": "h1"}));
+        send(&mut ws, json!({"setupComplete": {}}));
+        let mut got = vec![];
+        let r = read_until(&mut ws, &mut got, |v| v.get("toolResponse").is_some());
+        assert_eq!(r["toolResponse"]["functionResponses"][0]["id"], "c1", "{r}");
+        assert_eq!(r["toolResponse"]["functionResponses"][0]["response"]["ok"], true, "{r}");
+        assert_eq!(gemini_call(&mut ws, "c3", "say", json!({"text": "back"}))["ok"], true);
+        assert!(!got.iter().any(|v| v["realtimeInput"].get("audio").is_some()), "old sound");
+    });
+    let b = gemini_brain(port);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    std::thread::sleep(Duration::from_millis(700)); // the answer to c1 waits for this client, past the handle
+    r.until(|m| m["type"] == "say" && m["data"]["text"] == "once").unwrap();
+    r.until(|m| m["type"] == "say" && m["data"]["text"].as_str().unwrap().contains("Reconnecting")).unwrap();
+    r.talk(0.2, true); // nobody hears that
+    r.until(|m| m["type"] == "say" && m["data"]["text"] == "back").unwrap();
+    let said: Vec<&str> = r.seen.iter().filter(|m| m["type"] == "say").map(|m| m["data"]["text"].as_str().unwrap()).collect();
+    assert_eq!(said, ["once", "Live lost its connection. Reconnecting\u{2026}", "Live is connected again.", "back"]);
+    assert!(!r.seen.iter().any(|m| m["type"] == "live.state" && m["data"]["on"] == false), "it stayed on");
+    mock.join().unwrap();
+}
+
+/// A Realtime session cannot be resumed: a new one gets a recap in words, and
+/// no old call, answer or request. A stop from before holds in it.
+#[test]
+fn a_new_openai_session_starts_with_a_recap_and_still_stopped() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stopped, on_stop) = std::sync::mpsc::channel::<()>();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        let first = read_json(&mut ws);
+        assert!(!first["session"]["instructions"].as_str().unwrap().contains("The connection was lost"));
+        take_session(&mut ws);
+        send(&mut ws, json!({"type": "input_audio_buffer.speech_started"}));
+        send(&mut ws, json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "open the mail"}));
+        send(&mut ws, json!({"type": "response.created", "response": {"id": "r1", "metadata": null}}));
+        send(&mut ws, json!({"type": "response.output_item.done", "response_id": "r1", "item": {"type": "function_call",
+            "status": "completed", "call_id": "c1", "name": "act", "arguments": "{\"lines\": [\"press enter\", \"wait 5000\"]}"}}));
+        on_stop.recv().unwrap();
+        send(&mut ws, json!({"type": "error", "error": {"type": "invalid_request_error", "code": "session_expired",
+            "message": "Your session hit the maximum duration of 60 minutes."}}));
+        let _ = ws.close(None);
+        let _ = ws.flush();
+        let (ws, _, _) = accept(&listener);
+        let mut s = Strict { ws, got: vec![], busy: false, refused: 0 };
+        let update = read_json(&mut s.ws);
+        let told = update["session"]["instructions"].as_str().unwrap();
+        assert!(told.starts_with("You are SkyNet") && told.contains("The user said last: open the mail"), "{told}");
+        assert!(told.contains("do not repeat"), "{told}");
+        assert_eq!(update["session"]["tools"], first["session"]["tools"]);
+        take_session(&mut s.ws);
+        s.nothing_asked();
+        assert!(!s.got.iter().any(|v| v["item"]["type"] == "function_call_output"), "{:?}", s.got);
+        // What it begins by itself is no request of the user.
+        s.created("n1", &Value::Null);
+        assert_eq!(s.until(|v| v["type"] == "response.cancel")["response_id"], "n1");
+        s.call("n1", "n1c", "say", json!({"text": "after the stop"}));
+        assert_eq!(s.output("n1c")["ok"], false);
+        s.ended("n1", "cancelled");
+        s.send(json!({"type": "input_audio_buffer.speech_started"}));
+        s.send(json!({"type": "input_audio_buffer.speech_stopped"}));
+        s.created("n2", &Value::Null);
+        s.call("n2", "n2c", "say", json!({"text": "new"}));
+        assert_eq!(s.output("n2c")["ok"], true);
+        s.ended("n2", "completed");
+        s.until(|v| v["type"] == "response.create");
+    });
+    let b = brain(&[
+        ("OPENAI_API_KEY", "sk-test-realtime-0123456789".into()),
+        ("SKYNET_OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+        ("SKYNET_LIVE_PROVIDER", "openai-realtime:x".into()),
+    ]);
+    let mut r = Raw::connect(&b, json!([]));
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    r.until(|m| m["type"] == "computer.commands").unwrap();
+    r.send("computer.input.nack", json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused").unwrap();
+    stopped.send(()).unwrap();
+    let said = r.until(|m| m["type"] == "say").unwrap();
+    assert_eq!(said["data"]["text"], "new", "at once: nobody is told of a loss that short");
+    mock.join().unwrap();
+}
+
 /// One call of the Gemini mock, and the answer to it.
 fn gemini_call(ws: &mut WebSocket<TcpStream>, id: &str, name: &str, args: Value) -> Value {
     send(ws, json!({"toolCall": {"functionCalls": [{"id": id, "name": name, "args": args}]}}));
@@ -1164,8 +1286,7 @@ fn openai_live_with_its_consent_hears_sees_speaks_and_gates_its_lines() {
         // messages nobody reads, so its close is a reset, and Windows then
         // drops what the brain has not read yet.
         let _ = all_heard.recv();
-        let _ = ws.close(None);
-        let _ = ws.flush();
+        refuse(&mut ws);
         (got, out)
     });
     let mut envs = local_speech(OPENAI_LIVE, &["openai"]);

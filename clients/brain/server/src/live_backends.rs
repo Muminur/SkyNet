@@ -99,9 +99,26 @@ pub enum LiveEvent {
     /// Not the provider's: mark_stop put it here. What comes before it had
     /// arrived when the user pressed stop, what comes after it had not.
     StopMark(u64),
+    /// Not the provider's either: the connection is lost, and the first try at
+    /// a new one failed.
+    Reconnecting,
+    /// A new connection is up: what comes from here on is from it.
+    Moved(Moved),
     /// Not the provider's either: here `typed` sent the user's words, after
     /// stop `n`, to a model without response ids.
     Typed(u64),
+}
+
+/// What the model knows on a new connection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moved {
+    /// The old one was lost (or else left in time).
+    pub dropped: bool,
+    /// How old the state is that the model goes on from: nothing later has
+    /// happened for it. None: a new session, which knows only the `recap`.
+    pub state_age: Option<Duration>,
+    /// Words typed after the newest stop are still to go out.
+    pub typed: bool,
 }
 
 pub trait LiveBackend: Send + Sync {
@@ -142,6 +159,8 @@ pub trait LiveBackend: Send + Sync {
     /// The user pressed stop: put `StopMark(n)` behind every event that has
     /// arrived. Never blocks.
     fn mark_stop(&self, n: u64);
+    /// What a new session is told of this one, should the connection be lost.
+    fn recap(&self, _text: &str) {}
     /// Seconds since the last message went out (the 120 s idle close).
     fn idle_s(&self) -> f64 {
         0.0
@@ -370,12 +389,20 @@ impl LiveBackend for FakeBackend {
 trait Proto: Send {
     /// Events for one server message (JSON text).
     fn parse(&mut self, text: &str, out: &mut Vec<LiveEvent>);
-    /// A fresh socket to move to now (Gemini's goAway, or a drop when
-    /// `dropped`), None to keep this one (or end on a drop). Asked after
-    /// every read; `stop` ends it.
-    fn rotate(&mut self, _dropped: bool, _stop: &Arc<AtomicBool>) -> Option<Result<WsClient, String>> {
-        None
+    /// This server told that it closes the socket soon.
+    fn leaving(&self) -> bool {
+        false
     }
+    /// A fresh socket, set up, with the messages already read from it.
+    /// `dropped`: the old one is gone.
+    fn open(&mut self, dropped: bool, stop: &Arc<AtomicBool>) -> Result<(WsClient, Vec<String>), String>;
+    /// The fresh socket is the one in use now: what waits in `out` for the
+    /// model as it was, and means nothing to it as it is, goes.
+    fn moved(&mut self, dropped: bool, out: &Mutex<Outbox>) -> Moved;
+    /// The model waits for the answer to this call.
+    fn expects(&self, call_id: &str) -> bool;
+    /// That answer went out.
+    fn answered(&mut self, _call_id: &str, _text: &str) {}
     fn closed_error(&self, code: u16, reason: &str) -> String;
     /// A message that is due by now, asked for before every send.
     fn due(&mut self) -> Option<Value> {
@@ -383,15 +410,110 @@ trait Proto: Send {
     }
 }
 
+/// How long a lost connection is tried again before Live ends.
+const RETRY_FOR: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 60_000 });
+/// The waits before each try; the last one repeats.
+const RETRY_WAITS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+/// A socket that lasted this long is a good one: the next loss is a new one.
+const STABLE: Duration = Duration::from_secs(10);
+
+/// The provider will say the same again: a wrong key, no credit, no such model.
+fn hopeless(why: &str) -> bool {
+    let why = why.to_lowercase();
+    let http = why.split_once("http error: 4").is_some_and(|(_, code)| !code.starts_with("08") && !code.starts_with("29"));
+    http || ["api key", "api_key", "quota", "billing", "permission", "unauthenticated", "not found", "not_found", "invalid argument", "invalid_argument"]
+        .iter()
+        .any(|w| why.contains(w))
+}
+
+/// A close that a new connection does not mend: the code says the client did
+/// something wrong, or is the provider's own.
+fn refuses(code: u16, why: &str) -> bool {
+    // (Its time was up, whatever the code: a new session has its own.)
+    !why.contains("session_expired") && (matches!(code, 1002 | 1003 | 1007..=1010 | 3000..=4999) || hopeless(why))
+}
+
+/// The tries at a fresh socket.
+#[derive(Default)]
+struct Retry {
+    since: Option<Instant>,
+    dropped: bool,
+    tries: usize,
+    last: Option<Instant>,
+}
+
+impl Retry {
+    /// A fresh socket. A server that only leaves soon still answers on the old
+    /// one: None keeps that, and the next try waits its turn. When the socket
+    /// is lost the tries follow each other here. `tell`: the first one failed.
+    fn next(
+        &mut self,
+        proto: &mut dyn Proto,
+        dropped: bool,
+        stop: &Arc<AtomicBool>,
+        tell: impl Fn(),
+    ) -> Option<Result<(WsClient, Vec<String>), String>> {
+        if self.last.is_none_or(|t| t.elapsed() >= STABLE) || (dropped && !self.dropped) {
+            *self = Retry { since: Some(Instant::now()), dropped, ..Retry::default() };
+        }
+        let mut why = String::from("it kept closing");
+        loop {
+            let wait = RETRY_WAITS[self.tries.min(RETRY_WAITS.len() - 1)];
+            while self.last.is_some_and(|t| t.elapsed() < wait) {
+                if !dropped {
+                    return None;
+                }
+                if stop.load(Ordering::SeqCst) {
+                    return Some(Err(crate::cancel::STOPPED.into()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if dropped && self.since.is_some_and(|t| t.elapsed() >= RETRY_FOR) {
+                return Some(Err(format!("could not reconnect: {why}")));
+            }
+            self.tries += 1;
+            let fresh = proto.open(dropped, stop);
+            self.last = Some(Instant::now());
+            match fresh {
+                Ok(ws) => return Some(Ok(ws)),
+                Err(e) if stop.load(Ordering::SeqCst) => return Some(Err(e)),
+                Err(e) if dropped && hopeless(&e) => return Some(Err(e)),
+                Err(e) if dropped => {
+                    if self.tries == 1 {
+                        tell();
+                    }
+                    why = e;
+                }
+                Err(e) => {
+                    eprintln!("skynet-brain: Live stays on its old connection: {e}");
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Audio and screenshots that could not go out for this long are of no use
 /// any more: the conversation has moved on.
 const STALE: Duration = Duration::from_secs(10);
 
-/// What a message is to the queue: `Must` always goes out, in order; sound
-/// and pictures are dropped when they are late.
+/// What a message is to the queue: sound and pictures are dropped when they
+/// are late, the rest goes out in order, unless a new connection makes it
+/// meaningless (`Proto::moved`).
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
     Must,
+    /// The answer to the call with this id.
+    Answer(String),
+    /// Words for the model; `true`: the user typed them.
+    Text(bool),
     Audio,
     /// A screenshot, with the id it can be deleted by.
     Frame(Option<String>),
@@ -399,11 +521,13 @@ enum Kind {
     FrameGone(String),
 }
 
+type Item = (Instant, Kind, String);
+
 /// What waits for the socket. A slow or stuck connection never piles up
 /// more than `STALE` of audio and the newest screenshot.
 #[derive(Default)]
 struct Outbox {
-    items: VecDeque<(Instant, Kind, String)>,
+    items: VecDeque<Item>,
     /// Screenshots that never went out: nothing to delete later.
     never_sent: HashSet<String>,
     open: bool,
@@ -420,9 +544,29 @@ impl Outbox {
         self.drop_media(|at, _| now.saturating_duration_since(at) > STALE);
     }
 
-    fn pop(&mut self, now: Instant) -> Option<String> {
+    fn pop(&mut self, now: Instant) -> Option<Item> {
         self.drop_media(|at, _| now.saturating_duration_since(at) > STALE);
-        self.items.pop_front().map(|(_, _, text)| text)
+        self.items.pop_front()
+    }
+
+    /// It could not be sent: it is the next one again, unless Live is off.
+    fn put_back(&mut self, item: Item) {
+        if self.open {
+            self.items.push_front(item);
+        }
+    }
+
+    fn keep(&mut self, which: impl Fn(&Kind) -> bool) {
+        self.items.retain(|(_, kind, _)| which(kind));
+    }
+
+    /// The user pressed stop: no words from before it go out after it.
+    fn stop(&mut self) {
+        self.keep(|k| !matches!(k, Kind::Text(_)));
+    }
+
+    fn has_typed(&self) -> bool {
+        self.items.iter().any(|(_, k, _)| *k == Kind::Text(true))
     }
 
     /// Drop the sound and pictures `late` picks.
@@ -504,18 +648,27 @@ impl Link {
             .spawn(move || {
                 let _shut = Shut(out.clone());
                 let mut events = vec![];
+                let mut retry = Retry::default();
                 for t in &first {
                     proto.parse(t, &mut events);
                 }
-                'io: loop {
+                loop {
                     // Once Live is off not one more message goes out.
                     let mut broken = false;
                     if let Some(m) = proto.due() {
                         lock(&out).push(Instant::now(), Kind::Must, m.to_string());
                     }
                     while !broken && !closing.load(Ordering::SeqCst) {
-                        let Some(text) = lock(&out).pop(Instant::now()) else { break };
-                        broken = ws.send_text(text).is_err();
+                        let Some(item) = lock(&out).pop(Instant::now()) else { break };
+                        if matches!(&item.1, Kind::Answer(id) if !proto.expects(id)) {
+                            continue; // the model on this connection never made that call
+                        }
+                        broken = ws.send_text(item.2.clone()).is_err();
+                        if broken {
+                            lock(&out).put_back(item);
+                        } else if let Kind::Answer(id) = &item.1 {
+                            proto.answered(id, &item.2);
+                        }
                         *lock(&last_send) = Instant::now();
                     }
                     if closing.load(Ordering::SeqCst) {
@@ -547,25 +700,44 @@ impl Link {
                         ws.close();
                         return;
                     }
-                    match proto.rotate(dropped.is_some(), &closing) {
-                        Some(Ok(fresh)) => {
-                            ws.close();
-                            ws = fresh;
+                    let end = |why: String| {
+                        let _ = ev_tx.send(LiveEvent::Error(why));
+                        let _ = ev_tx.send(LiveEvent::Closed);
+                    };
+                    let is_dropped = dropped.is_some();
+                    if let Some((code, reason)) = dropped {
+                        let why = proto.closed_error(code, &reason);
+                        if refuses(code, &why) {
+                            return end(why);
+                        }
+                    } else if !proto.leaving() {
+                        continue;
+                    }
+                    let tell = || drop(ev_tx.send(LiveEvent::Reconnecting));
+                    match retry.next(proto.as_mut(), is_dropped, &closing, tell) {
+                        Some(Ok((fresh, read))) => {
+                            let mut old = std::mem::replace(&mut ws, fresh);
+                            {
+                                // A stop falls before or after all of it.
+                                let _ordered = lock(&order);
+                                let _ = ev_tx.send(LiveEvent::Moved(proto.moved(is_dropped, &out)));
+                                for t in &read {
+                                    proto.parse(t, &mut events);
+                                }
+                                for e in events.drain(..) {
+                                    let _ = ev_tx.send(e);
+                                }
+                            }
                             rotations.fetch_add(1, Ordering::Relaxed);
-                            continue 'io;
+                            if !is_dropped {
+                                old.close();
+                            }
                         }
                         Some(Err(e)) => {
                             ws.close();
-                            let _ = ev_tx.send(LiveEvent::Error(e));
-                            let _ = ev_tx.send(LiveEvent::Closed);
-                            return;
+                            return end(e);
                         }
                         None => {}
-                    }
-                    if let Some((code, reason)) = dropped {
-                        let _ = ev_tx.send(LiveEvent::Error(proto.closed_error(code, &reason)));
-                        let _ = ev_tx.send(LiveEvent::Closed);
-                        return;
                     }
                 }
             })
@@ -595,6 +767,14 @@ impl Link {
         let _order = lock(&self.order);
         first();
         let _ = lock(&self.marks).send(ev);
+    }
+
+    /// The user pressed stop for the `n`-th time; `then` may queue something.
+    fn mark_stop(&self, n: u64, then: impl FnOnce()) {
+        self.mark(LiveEvent::StopMark(n), || {
+            lock(&self.out).stop();
+            then();
+        });
     }
 
     fn close(&self) {
@@ -868,15 +1048,19 @@ struct GeminiOpen {
     cfg: GeminiConfig,
     system: String,
     tools: Vec<Value>,
+    recap: Arc<Mutex<String>>,
 }
 
 impl GeminiOpen {
     /// Open the socket, send setup, wait up to `wait` for setupComplete.
+    /// Without a resumption handle the model is told the recap.
     fn open(&self, res: &mut Resumption, wait: Duration, stop: &Arc<AtomicBool>) -> Result<WsClient, String> {
+        let handle = res.valid();
+        let system = if handle.is_some() { self.system.clone() } else { with_recap(&self.system, &lock(&self.recap)) };
         let scrub = |m: String| crate::redact::redact(&m, &[self.key.as_str()]);
         let headers = [("x-goog-api-key", self.key.clone())];
         let mut ws = WsClient::connect_until(&self.url, &headers, Some(stop.clone())).map_err(scrub)?;
-        let setup = gemini_setup(&self.model, &self.cfg, &self.system, &self.tools, res.valid().as_deref());
+        let setup = gemini_setup(&self.model, &self.cfg, &system, &self.tools, handle.as_deref());
         ws.send_text(setup.to_string()).map_err(scrub)?;
         let deadline = Instant::now() + wait;
         loop {
@@ -902,6 +1086,11 @@ impl GeminiOpen {
     }
 }
 
+/// The instructions of a new session that takes over from a lost one.
+fn with_recap(system: &str, recap: &str) -> String {
+    if recap.is_empty() { system.into() } else { format!("{system}\n\n{recap}") }
+}
+
 fn gemini_closed(code: u16, reason: &str, key: &str) -> String {
     let reason = crate::redact::redact(reason.trim(), &[key]);
     if reason.is_empty() {
@@ -911,12 +1100,6 @@ fn gemini_closed(code: u16, reason: &str, key: &str) -> String {
     }
 }
 
-/// The waits before each try at a fresh Gemini socket. When all are used up
-/// Live ends (on a drop) or stays on the old socket (on a goAway).
-const RETRY_WAITS: [Duration; 4] =
-    [Duration::ZERO, Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
-/// This long without a try: the socket is a good one, the tries start over.
-const STABLE: Duration = Duration::from_secs(60);
 /// The most a fresh socket's setup may take while the conversation waits.
 const ROTATE_SETUP: Duration = Duration::from_secs(15);
 
@@ -924,9 +1107,14 @@ struct GeminiProto {
     open: GeminiOpen,
     res: Resumption,
     last_error: LastError,
-    /// Tries at a fresh socket since the last stable one, and when the last was.
-    tries: usize,
-    last_try: Option<Instant>,
+    /// When the newest calls came, and which of them the model does not know of
+    /// on this connection: it goes on from a state before them.
+    calls: VecDeque<(String, Instant)>,
+    lost: HashSet<String>,
+    /// The answers that went out since the state that would be resumed.
+    sent: Vec<(String, Instant, String)>,
+    /// The state this connection was resumed from.
+    from: Option<Instant>,
     /// Messages with tool calls so far (`LiveEvent::ToolCall::batch`).
     batch: u64,
 }
@@ -939,54 +1127,72 @@ impl Proto for GeminiProto {
         };
         self.res.control(&msg);
         self.last_error.note(&msg, &self.open.key);
+        if let Some(at) = self.res.at {
+            self.sent.retain(|(_, sent, _)| *sent > at);
+        }
         let from = out.len();
         gemini_events(&msg, out);
         self.batch += 1;
         for e in &mut out[from..] {
-            if let LiveEvent::ToolCall { batch, .. } = e {
+            if let LiveEvent::ToolCall { call_id, batch, .. } = e {
                 *batch = self.batch;
+                self.lost.remove(call_id);
+                self.calls.retain(|(id, _)| id != call_id);
+                self.calls.push_back((call_id.clone(), Instant::now()));
+                if self.calls.len() > 64 {
+                    self.calls.pop_front();
+                }
             }
         }
     }
 
-    /// A new socket with the resumption handle. On a goAway the old one still
-    /// works: a failed try keeps it, and the next one waits its turn. On a
-    /// drop there is nothing to keep: the tries follow each other here.
-    fn rotate(&mut self, dropped: bool, stop: &Arc<AtomicBool>) -> Option<Result<WsClient, String>> {
-        if !(dropped || self.res.go_away) || self.res.valid().is_none() {
-            return None;
+    fn leaving(&self) -> bool {
+        self.res.go_away && self.res.valid().is_some()
+    }
+
+    /// With the resumption handle, or without one a new session.
+    fn open(&mut self, dropped: bool, stop: &Arc<AtomicBool>) -> Result<(WsClient, Vec<String>), String> {
+        self.from = self.res.valid().and(self.res.at);
+        let mut ws = self.open.open(&mut self.res, ROTATE_SETUP, stop);
+        if let Err(e) = &ws
+            && self.from.is_some()
+            && dropped
+            && ["setup error", "code=1007", "code=1008"].iter().any(|w| e.contains(w))
+        {
+            // The server answers, and does not take the handle.
+            self.from = None;
+            self.res = Resumption::default();
+            ws = self.open.open(&mut self.res, ROTATE_SETUP, stop);
         }
-        if self.last_try.is_some_and(|t| t.elapsed() >= STABLE) {
-            self.tries = 0;
+        let ws = ws?;
+        self.res.go_away = false; // the new socket's own goAway counts again
+        Ok((ws, vec![]))
+    }
+
+    fn moved(&mut self, dropped: bool, out: &Mutex<Outbox>) -> Moved {
+        let mut out = lock(out);
+        let from = self.from;
+        self.lost = self.calls.iter().filter(|(_, at)| from.is_none_or(|f| *at > f)).map(|(id, _)| id.clone()).collect();
+        if dropped {
+            out.keep(|k| *k != Kind::Audio); // never old sound
         }
-        let mut why = String::from("it kept closing");
-        loop {
-            let Some(wait) = RETRY_WAITS.get(self.tries) else {
-                return dropped.then(|| Err(format!("Gemini Live could not reconnect: {why}")));
-            };
-            while self.last_try.is_some_and(|t| t.elapsed() < *wait) {
-                if !dropped {
-                    return None;
-                }
-                if stop.load(Ordering::SeqCst) {
-                    return Some(Err(crate::cancel::STOPPED.into()));
-                }
-                std::thread::sleep(Duration::from_millis(20));
+        // Answers from after that state: the model waits for them again.
+        for (id, at, text) in std::mem::take(&mut self.sent).into_iter().rev() {
+            if from.is_some_and(|f| at > f) {
+                out.put_back((Instant::now(), Kind::Answer(id), text));
             }
-            self.tries += 1;
-            self.res.go_away = false; // the new socket's own goAway counts again
-            let fresh = self.open.open(&mut self.res, ROTATE_SETUP, stop);
-            self.last_try = Some(Instant::now());
-            match fresh {
-                Ok(ws) => return Some(Ok(ws)),
-                Err(e) if stop.load(Ordering::SeqCst) => return Some(Err(e)),
-                Err(e) if dropped => why = e,
-                Err(e) => {
-                    eprintln!("skynet-brain: Gemini Live stays on its old connection: {e}");
-                    self.res.go_away = true;
-                    return None;
-                }
-            }
+        }
+        Moved { dropped, state_age: from.map(|f| f.elapsed()), typed: out.has_typed() }
+    }
+
+    fn expects(&self, call_id: &str) -> bool {
+        !self.lost.contains(call_id)
+    }
+
+    fn answered(&mut self, call_id: &str, text: &str) {
+        self.sent.push((call_id.into(), Instant::now(), text.into()));
+        if self.sent.len() > 64 {
+            self.sent.remove(0);
         }
     }
 
@@ -1077,6 +1283,7 @@ pub struct GeminiBackend {
     base_url: String,
     cfg: GeminiConfig,
     link: Link,
+    recap: Arc<Mutex<String>>,
     last_frame: Mutex<Option<Instant>>,
     frames: AtomicU64,
 }
@@ -1091,6 +1298,7 @@ impl GeminiBackend {
             base_url: if base_url.is_empty() { GEMINI_BASE_URL.into() } else { base_url.trim_end_matches('/').into() },
             cfg: GeminiConfig { silence_ms: Some(silence_ms), ..GeminiConfig::default() },
             link: Link::idle(),
+            recap: Arc::default(),
             last_frame: Mutex::new(None),
             frames: AtomicU64::new(0),
         })
@@ -1118,10 +1326,20 @@ impl LiveBackend for GeminiBackend {
             cfg: self.cfg.clone(),
             system: system.into(),
             tools: tools.to_vec(),
+            recap: self.recap.clone(),
         };
         let mut res = Resumption::default();
         let ws = open.open(&mut res, Duration::from_secs_f64(RECV_TIMEOUT_S), &self.link.closing)?;
-        let proto = GeminiProto { open, res, last_error: LastError::default(), tries: 0, last_try: None, batch: 0 };
+        let proto = GeminiProto {
+            open,
+            res,
+            last_error: LastError::default(),
+            calls: VecDeque::new(),
+            lost: HashSet::new(),
+            sent: vec![],
+            from: None,
+            batch: 0,
+        };
         self.link.start(ws, Box::new(proto), vec![]);
         Ok(())
     }
@@ -1158,7 +1376,7 @@ impl LiveBackend for GeminiBackend {
         if text.is_empty() {
             return Ok(());
         }
-        self.link.send(&json!({"realtimeInput": {"text": text}}))
+        self.link.send_as(Kind::Text(false), &json!({"realtimeInput": {"text": text}}))
     }
 
     fn takes_text(&self) -> bool {
@@ -1167,12 +1385,14 @@ impl LiveBackend for GeminiBackend {
 
     fn typed(&self, text: &str, n: u64) -> Result<(), String> {
         let mut sent = Ok(());
-        self.link.mark(LiveEvent::Typed(n), || sent = self.send_text(text));
+        let text = json!({"realtimeInput": {"text": text}});
+        self.link.mark(LiveEvent::Typed(n), || sent = self.link.send_as(Kind::Text(true), &text));
         sent
     }
 
     fn send_tool_result(&self, call_id: &str, name: &str, result: &Value) -> Result<(), String> {
-        self.link.send(&json!({"toolResponse": {"functionResponses": [{"id": call_id, "name": name, "response": result}]}}))
+        let answer = json!({"toolResponse": {"functionResponses": [{"id": call_id, "name": name, "response": result}]}});
+        self.link.send_as(Kind::Answer(call_id.into()), &answer)
     }
 
     fn next_event(&self, timeout: Duration) -> Option<LiveEvent> {
@@ -1184,11 +1404,15 @@ impl LiveBackend for GeminiBackend {
     }
 
     fn mark_stop(&self, n: u64) {
-        self.link.mark(LiveEvent::StopMark(n), || ());
+        self.link.mark_stop(n, || ());
     }
 
     fn idle_s(&self) -> f64 {
         self.link.idle_s()
+    }
+
+    fn recap(&self, text: &str) {
+        *lock(&self.recap) = text.into();
     }
 
     fn reconnects(&self) -> u64 {
@@ -1323,6 +1547,22 @@ struct Turns {
 }
 
 impl Turns {
+    /// A new session: no response and no call of the old one exists in it. What
+    /// a stop has shut stays shut.
+    fn renew(&mut self, text: Option<Instant>) {
+        *self = Turns {
+            tagless: self.tagless,
+            stops: self.stops,
+            silent: self.silent,
+            batch: self.batch,
+            asks: self.asks,
+            ..Turns::default()
+        };
+        if let Some(now) = text {
+            self.text(now);
+        }
+    }
+
     /// A response starts. Returns its id when it belongs to something from
     /// before a stop, so it is to be cancelled.
     fn created(&mut self, resp: &Map<String, Value>, now: Instant) -> Option<String> {
@@ -1513,11 +1753,65 @@ fn cancel_message(vendor: RealtimeVendor, id: &str) -> Value {
     }
 }
 
-struct RealtimeProto {
+/// How a Realtime session is opened.
+#[derive(Clone)]
+struct RealtimeOpen {
     vendor: RealtimeVendor,
+    url: String,
     key: String,
+    /// The `session.update`, with the instructions of the first session.
+    update: Value,
+    recap: Arc<Mutex<String>>,
+}
+
+impl RealtimeOpen {
+    /// The socket, once the server took the session, and what else it said.
+    fn open(&self, stop: &Arc<AtomicBool>) -> Result<(WsClient, Vec<String>), String> {
+        let scrub = |e: String| crate::redact::redact(&e, &[self.key.as_str()]);
+        let headers = [("Authorization", format!("Bearer {}", self.key))];
+        let mut ws = WsClient::connect_until(&self.url, &headers, Some(stop.clone())).map_err(scrub)?;
+        let mut update = self.update.clone();
+        let system = update["session"]["instructions"].as_str().unwrap_or_default().to_string();
+        update["session"]["instructions"] = json!(with_recap(&system, &lock(&self.recap)));
+        ws.send_text(update.to_string()).map_err(scrub)?;
+        let read = self.accepted(&mut ws, stop)?;
+        Ok((ws, read))
+    }
+
+    /// Wait for the server's answer to `session.update`: the messages read
+    /// (they are events too), or why it refused (a wrong key, no credit, a
+    /// model this key may not use), which it says only on the open socket.
+    fn accepted(&self, ws: &mut WsClient, stop: &AtomicBool) -> Result<Vec<String>, String> {
+        let deadline = Instant::now() + ACCEPT_WAIT;
+        let mut read = vec![];
+        loop {
+            let ev = match recv_json(ws, deadline, stop) {
+                Ok(ev) => ev,
+                Err(e) if e == "timed out" => return Ok(read),
+                Err(e) => match e.strip_prefix("closed:").and_then(|r| r.split_once(':')) {
+                    Some((code, reason)) => return Err(self.vendor.closed(code.parse().unwrap_or(1006), reason, &self.key)),
+                    None => return Err(e),
+                },
+            };
+            match ev.get("type").and_then(Value::as_str) {
+                Some("error") => {
+                    let err = ev.get("error").unwrap_or(&Value::Null);
+                    return Err(format!("{} refused the session: {}", self.vendor.label(), provider_error(err, &self.key)));
+                }
+                Some("session.updated") => return Ok(read),
+                _ => read.push(Value::Object(ev).to_string()),
+            }
+        }
+    }
+}
+
+struct RealtimeProto {
+    open: RealtimeOpen,
     last_error: LastError,
     turns: Arc<Mutex<Turns>>,
+    images: Arc<Mutex<Images>>,
+    /// The calls made on this connection.
+    calls: HashSet<String>,
     out: Arc<Mutex<Outbox>>,
 }
 
@@ -1531,7 +1825,7 @@ impl Proto for RealtimeProto {
         match ev.get("type").and_then(Value::as_str).unwrap_or_default() {
             "response.created" => {
                 if let Some(id) = turns.created(part("response"), now) {
-                    lock(&self.out).push(now, Kind::Must, cancel_message(self.vendor, &id).to_string());
+                    lock(&self.out).push(now, Kind::Must, cancel_message(self.open.vendor, &id).to_string());
                 }
             }
             "response.done" => {
@@ -1544,26 +1838,49 @@ impl Proto for RealtimeProto {
             "error" if turns.error(part("error"), now) => return,
             _ => {}
         }
-        self.last_error.note(&ev, &self.key);
+        self.last_error.note(&ev, &self.open.key);
         let from = out.len();
-        realtime_events(self.vendor, &ev, out);
+        realtime_events(self.open.vendor, &ev, out);
         for e in &mut out[from..] {
             if let LiveEvent::ToolCall { call_id, batch, asked, .. } = e {
                 (*batch, *asked) = turns.call(&ev.get("response_id").map(s).unwrap_or_default(), call_id);
+                self.calls.insert(call_id.clone());
             }
         }
     }
 
     fn due(&mut self) -> Option<Value> {
         let tag = lock(&self.turns).due(Instant::now())?;
-        Some(match self.vendor {
+        Some(match self.open.vendor {
             RealtimeVendor::OpenAi => json!({"type": "response.create", "event_id": tag, "response": {"metadata": {TAG: tag}}}),
             RealtimeVendor::Qwen => json!({"type": "response.create"}),
         })
     }
 
     fn closed_error(&self, code: u16, reason: &str) -> String {
-        self.last_error.explain(self.vendor.closed(code, reason, &self.key))
+        self.last_error.explain(self.open.vendor.closed(code, reason, &self.open.key))
+    }
+
+    fn open(&mut self, _dropped: bool, stop: &Arc<AtomicBool>) -> Result<(WsClient, Vec<String>), String> {
+        self.open.open(stop)
+    }
+
+    /// A Realtime session cannot be resumed: this is a new one.
+    fn moved(&mut self, dropped: bool, out: &Mutex<Outbox>) -> Moved {
+        // In this order, as `send_frame` and `parse` take them.
+        let (mut images, mut turns, mut out) = (lock(&self.images), lock(&self.turns), lock(out));
+        images.renew();
+        out.keep(|k| matches!(k, Kind::Text(_)));
+        out.never_sent.clear();
+        self.calls.clear();
+        self.last_error = LastError::default();
+        let typed = out.has_typed();
+        turns.renew(typed.then(Instant::now));
+        Moved { dropped, state_age: None, typed }
+    }
+
+    fn expects(&self, call_id: &str) -> bool {
+        self.calls.contains(call_id)
     }
 }
 
@@ -1637,6 +1954,15 @@ struct Images {
     prefers_crops: bool,
 }
 
+impl Images {
+    /// No screen is in the new conversation yet.
+    fn renew(&mut self) {
+        self.ids.clear();
+        self.crops_since_full = 0;
+        self.prefers_crops = false;
+    }
+}
+
 /// OpenAI Realtime (`openai-realtime:gpt-realtime-2.1`): server VAD with
 /// barge-in, audio in at 24 kHz, screen frames as `input_image` items (old
 /// ones deleted so the context does not fill up), function calling. With
@@ -1651,7 +1977,8 @@ pub struct RealtimeBackend {
     speak: bool,
     transcribe: Option<String>,
     link: Link,
-    images: Mutex<Images>,
+    recap: Arc<Mutex<String>>,
+    images: Arc<Mutex<Images>>,
     frames: AtomicU64,
     turns: Arc<Mutex<Turns>>,
 }
@@ -1685,7 +2012,8 @@ impl RealtimeBackend {
             speak: false,
             transcribe: Some("gpt-4o-mini-transcribe".into()),
             link: Link::idle(),
-            images: Mutex::new(Images { ids: VecDeque::new(), crops_since_full: 0, seq: 0, prefers_crops: true }),
+            recap: Arc::default(),
+            images: Arc::new(Mutex::new(Images { ids: VecDeque::new(), crops_since_full: 0, seq: 0, prefers_crops: true })),
             frames: AtomicU64::new(0),
             turns: Arc::default(),
         })
@@ -1719,38 +2047,22 @@ impl RealtimeBackend {
         }
     }
 
-    /// Wait for the server's answer to `session.update`: the messages read
-    /// (they are events too), or why it refused (a wrong key, no credit, a
-    /// model this key may not use), which it says only on the open socket.
-    fn accepted(&self, ws: &mut WsClient) -> Result<Vec<String>, String> {
-        let deadline = Instant::now() + ACCEPT_WAIT;
-        let mut read = vec![];
-        loop {
-            let ev = match recv_json(ws, deadline, &self.link.closing) {
-                Ok(ev) => ev,
-                Err(e) if e == "timed out" => return Ok(read),
-                Err(e) => match e.strip_prefix("closed:").and_then(|r| r.split_once(':')) {
-                    Some((code, reason)) => return Err(self.vendor.closed(code.parse().unwrap_or(1006), reason, &self.key)),
-                    None => return Err(e),
-                },
-            };
-            match ev.get("type").and_then(Value::as_str) {
-                Some("error") => {
-                    let err = ev.get("error").unwrap_or(&Value::Null);
-                    return Err(format!("{} refused the session: {}", self.vendor.label(), provider_error(err, &self.key)));
-                }
-                Some("session.updated") => return Ok(read),
-                _ => read.push(Value::Object(ev).to_string()),
-            }
-        }
+    fn text(&self, text: &str, typed: bool) -> Result<(), String> {
+        // Not while the connection changes: the request for its reply goes with it.
+        let _order = lock(&self.link.order);
+        let item = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+        self.link.send_as(Kind::Text(typed), &json!({"type": "conversation.item.create", "item": item}))?;
+        lock(&self.turns).text(Instant::now());
+        Ok(())
     }
 
     /// The answer to a call; `go_on`: a reply to it is asked for once that may
     /// be (`Turns`).
     fn output(&self, call_id: &str, result: &Value, go_on: bool) -> Result<(), String> {
         let output = crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(result));
-        self.link.send(&json!({"type": "conversation.item.create",
-            "item": {"type": "function_call_output", "call_id": call_id, "output": output}}))?;
+        let answer = json!({"type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": call_id, "output": output}});
+        self.link.send_as(Kind::Answer(call_id.into()), &answer)?;
         lock(&self.turns).answered(call_id, go_on, Instant::now());
         Ok(())
     }
@@ -1815,24 +2127,25 @@ impl LiveBackend for RealtimeBackend {
     }
 
     fn connect(&self, system: &str, tools: &[Value]) -> Result<(), String> {
-        let scrub = |e: String| crate::redact::redact(&e, &[self.key.as_str()]);
-        let headers = [("Authorization", format!("Bearer {}", self.key))];
-        let mut ws = WsClient::connect_until(&self.url(), &headers, Some(self.link.closing.clone())).map_err(scrub)?;
-        ws.send_text(self.session_update(system, tools).to_string()).map_err(scrub)?;
-        let first = self.accepted(&mut ws)?;
-        *lock(&self.turns) = Turns { tagless: self.vendor == RealtimeVendor::Qwen, ..Turns::default() };
-        let proto = RealtimeProto {
+        let open = RealtimeOpen {
             vendor: self.vendor,
+            url: self.url(),
             key: self.key.clone(),
+            update: self.session_update(system, tools),
+            recap: self.recap.clone(),
+        };
+        let (ws, first) = open.open(&self.link.closing)?;
+        *lock(&self.turns) = Turns { tagless: self.vendor == RealtimeVendor::Qwen, ..Turns::default() };
+        lock(&self.images).renew();
+        let proto = RealtimeProto {
+            open,
             last_error: LastError::default(),
             turns: self.turns.clone(),
+            images: self.images.clone(),
+            calls: HashSet::new(),
             out: self.link.out.clone(),
         };
         self.link.start(ws, Box::new(proto), first);
-        let mut im = lock(&self.images);
-        im.ids.clear();
-        im.crops_since_full = 0;
-        im.prefers_crops = false; // no full screen in the new conversation yet
         Ok(())
     }
 
@@ -1882,10 +2195,11 @@ impl LiveBackend for RealtimeBackend {
     }
 
     fn send_text(&self, text: &str) -> Result<(), String> {
-        self.link.send(&json!({"type": "conversation.item.create",
-            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}))?;
-        lock(&self.turns).text(Instant::now());
-        Ok(())
+        self.text(text, false)
+    }
+
+    fn typed(&self, text: &str, _n: u64) -> Result<(), String> {
+        self.text(text, true)
     }
 
     /// Qwen takes no text into the conversation (its `conversation.item.create`
@@ -1912,7 +2226,7 @@ impl LiveBackend for RealtimeBackend {
     }
 
     fn mark_stop(&self, n: u64) {
-        self.link.mark(LiveEvent::StopMark(n), || {
+        self.link.mark_stop(n, || {
             if let Some(id) = lock(&self.turns).stop(n) {
                 let _ = self.link.send(&cancel_message(self.vendor, &id));
             }
@@ -1921,6 +2235,14 @@ impl LiveBackend for RealtimeBackend {
 
     fn idle_s(&self) -> f64 {
         self.link.idle_s()
+    }
+
+    fn recap(&self, text: &str) {
+        *lock(&self.recap) = text.into();
+    }
+
+    fn reconnects(&self) -> u64 {
+        self.link.rotations.load(Ordering::Relaxed)
     }
 
     fn frames_sent(&self) -> u64 {
@@ -2073,6 +2395,165 @@ mod tests {
         assert!(voiced(&loud, 0.01));
     }
 
+    /// A Gemini connection whose state is resumed from `handle`, after `calls`.
+    fn resumed(calls: &[(&str, bool)]) -> GeminiProto {
+        let open = GeminiOpen {
+            url: String::new(),
+            key: String::new(),
+            model: String::new(),
+            cfg: GeminiConfig::default(),
+            system: String::new(),
+            tools: vec![],
+            recap: Arc::default(),
+        };
+        let mut p = GeminiProto {
+            open,
+            res: Resumption::default(),
+            last_error: LastError::default(),
+            calls: VecDeque::new(),
+            lost: HashSet::new(),
+            sent: vec![],
+            from: None,
+            batch: 0,
+        };
+        for before in [true, false] {
+            for (id, _) in calls.iter().filter(|c| c.1 == before) {
+                std::thread::sleep(Duration::from_millis(2));
+                p.parse(&json!({"toolCall": {"functionCalls": [{"id": id, "name": "say"}]}}).to_string(), &mut vec![]);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            if before {
+                p.parse(r#"{"sessionResumptionUpdate": {"newHandle": "h1", "resumable": true}}"#, &mut vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        p.from = p.res.valid().and(p.res.at);
+        p
+    }
+
+    fn texts(out: &Mutex<Outbox>) -> Vec<String> {
+        lock(out).items.iter().map(|i| i.2.clone()).collect()
+    }
+
+    /// An answer that could not be sent is the next one again. It goes out on
+    /// the new connection when the model made that call there.
+    #[test]
+    fn a_lost_answer_goes_out_again_only_to_a_model_that_waits_for_it() {
+        let now = Instant::now();
+        let out = Mutex::new(Outbox { open: true, ..Outbox::default() });
+        let push = |kind, text: &str| lock(&out).push(now, kind, text.into());
+        push(Kind::Answer("c1".into()), "a1");
+        push(Kind::Audio, "old sound");
+        push(Kind::Answer("c2".into()), "a2");
+        push(Kind::Text(true), "typed");
+        let item = lock(&out).pop(now).unwrap();
+        lock(&out).put_back(item);
+        assert_eq!(texts(&out)[0], "a1");
+        let mut p = resumed(&[("c0", true), ("c1", true), ("c2", false)]);
+        p.answered("c0", "a0"); // went out, and nobody knows whether it arrived
+        assert!(p.expects("c2"), "on the connection it was made on");
+        let m = p.moved(true, &out);
+        assert!(m.dropped && m.typed && m.state_age.is_some());
+        assert_eq!(texts(&out), ["a0", "a1", "a2", "typed"], "no old sound");
+        assert_eq!(["c0", "c1", "c2"].map(|c| p.expects(c)), [true, true, false]);
+        // The model makes that call again: now it waits for the answer.
+        p.parse(&json!({"toolCall": {"functionCalls": [{"id": "c2", "name": "say"}]}}).to_string(), &mut vec![]);
+        assert!(p.expects("c2"));
+        // A stop: no words from before it.
+        lock(&out).stop();
+        assert_eq!(texts(&out), ["a0", "a1", "a2"]);
+        // A new session knows of no call.
+        p.from = None;
+        p.moved(true, &out);
+        assert!(!p.expects("c0") && !p.expects("c1"));
+        // Live is off: nothing is kept.
+        *lock(&out) = Outbox::default();
+        lock(&out).put_back((now, Kind::Must, "x".into()));
+        assert!(texts(&out).is_empty());
+    }
+
+    #[test]
+    fn a_new_realtime_session_gets_no_old_message_and_keeps_the_stop() {
+        let out = Arc::new(Mutex::new(Outbox { open: true, ..Outbox::default() }));
+        let b = RealtimeBackend::new(RealtimeVendor::OpenAi, "x", Some("k".into()), "", 300).unwrap();
+        let open = RealtimeOpen { vendor: b.vendor, url: String::new(), key: String::new(), update: json!({}), recap: Arc::default() };
+        let mut p = RealtimeProto {
+            open,
+            last_error: LastError::default(),
+            turns: b.turns.clone(),
+            images: b.images.clone(),
+            calls: HashSet::new(),
+            out: out.clone(),
+        };
+        let call = json!({"type": "response.output_item.done", "item": {"type": "function_call", "status": "completed", "call_id": "c1", "name": "say"}});
+        p.parse(&call.to_string(), &mut vec![]);
+        assert!(p.expects("c1"));
+        let batch = lock(&b.turns).batch;
+        lock(&b.turns).stop(3);
+        lock(&b.turns).text(Instant::now());
+        for (kind, text) in [
+            (Kind::Must, "response.cancel"),
+            (Kind::Answer("c1".into()), "answer"),
+            (Kind::Audio, "sound"),
+            (Kind::Frame(Some("i1".into())), "screen"),
+            (Kind::Text(true), "typed"),
+        ] {
+            lock(&out).push(Instant::now(), kind, text.into());
+        }
+        assert_eq!(p.moved(true, &out), Moved { dropped: true, state_age: None, typed: true });
+        assert_eq!(texts(&out), ["typed"]);
+        assert!(!p.expects("c1"));
+        let mut t = lock(&b.turns);
+        assert!(t.silent && t.stops == 3 && t.batch == batch, "still stopped");
+        assert_eq!(t.due(Instant::now()).as_deref(), Some("3-1"), "the reply to the typed words");
+        drop(t);
+        lock(&out).stop();
+        p.moved(true, &out);
+        assert!(lock(&b.turns).due(Instant::now()).is_none(), "nothing is asked for");
+    }
+
+    #[test]
+    fn only_a_loss_is_tried_again() {
+        for (code, why) in [(1000, ""), (1001, ""), (1005, ""), (1006, "closed"), (1011, "internal error"), (4000, "x (session_expired)")] {
+            assert!(!refuses(code, why), "{code} {why}");
+        }
+        for (code, why) in [(1008, ""), (1007, ""), (3000, "x"), (1011, "You exceeded your current quota"), (1000, "invalid_api_key")] {
+            assert!(refuses(code, why), "{code} {why}");
+        }
+        assert!(hopeless("WebSocket handshake failed: HTTP error: 401 Unauthorized"));
+        assert!(!hopeless("WebSocket handshake failed: HTTP error: 429 Too Many Requests"));
+        assert!(!hopeless("WebSocket handshake failed: HTTP error: 503 Service Unavailable"));
+        assert!(!hopeless("cannot resolve api.openai.com") && !hopeless("no server answered at x:443"));
+    }
+
+    /// A lost connection is tried for a while and then given up, with the
+    /// reason; Live turned off ends the tries at once.
+    #[test]
+    fn the_tries_end() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/x", l.local_addr().unwrap());
+        drop(l);
+        let mut p = resumed(&[]);
+        p.open.url = url;
+        let told = std::cell::Cell::new(0);
+        let tell = || told.set(told.get() + 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let end = Retry::default().next(&mut p, true, &stop, tell).unwrap().err().unwrap();
+        assert!(end.starts_with("could not reconnect: no server answered"), "{end}");
+        assert!(t0.elapsed() >= RETRY_FOR && told.get() == 1, "{:?} {}", t0.elapsed(), told.get());
+        let s2 = stop.clone();
+        let off = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            s2.store(true, Ordering::SeqCst);
+        });
+        let mut r = Retry { since: Some(Instant::now()), dropped: true, tries: 5, last: Some(Instant::now()) };
+        let t0 = Instant::now();
+        assert!(r.next(&mut p, true, &stop, tell).unwrap().is_err());
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+        off.join().unwrap();
+    }
+
     #[test]
     fn late_sound_and_pictures_are_dropped_and_nothing_else() {
         let t0 = Instant::now();
@@ -2088,7 +2569,7 @@ mod tests {
         o.push(at(6), Kind::FrameGone("i1".into()), "del i1".into());
         o.push(at(6), Kind::FrameGone("i0".into()), "del i0".into());
         let mut got = vec![];
-        while let Some(t) = o.pop(at(11)) {
+        while let Some((_, _, t)) = o.pop(at(11)) {
             got.push(t);
         }
         assert_eq!(got, ["tool", "a5", "f2", "del i0"]);

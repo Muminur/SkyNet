@@ -8,8 +8,11 @@ agent transcripts, agent audio, function calls, barge-in, usage). The
 
 from __future__ import annotations
 
+import asyncio
+import re
+import time
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Protocol, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol, Sequence
 
 from ..types import Frame, ToolSpec
 
@@ -59,7 +62,9 @@ class LiveEvent:
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
           interrupted | activity | turn_complete | usage | error | closed |
-          typed (not the provider's: LiveAgent.typed sent words after a stop)
+          typed (not the provider's: LiveAgent.typed sent words after a stop) |
+          reconnecting (the connection is lost, and the first try at a new one
+          failed) | moved (what comes from here on is from a new connection)
     """
 
     kind: str
@@ -79,6 +84,11 @@ class LiveEvent:
     batch: int = field(default=0, compare=False)
     asked: str = field(default="", compare=False)
     seq: int = field(default=0, compare=False)
+    # moved: how old the state is that the model goes on from (nothing later has
+    # happened for it; None: a new session, which knows only the recap), and the
+    # words that went out on the new connection first.
+    state_age: float | None = None
+    texts: tuple[str, ...] = ()
 
 
 class LiveBackend(Protocol):
@@ -87,6 +97,7 @@ class LiveBackend(Protocol):
     max_fps: float  # frames per second the provider accepts
     audio_rate: int  # PCM16 sample rate the provider wants (we resample if needed)
     prefers_crops: bool  # each image is a separate, costly item: send changed regions
+    recap: str  # what a new session is told, should the connection be lost
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None: ...
     async def send_audio(self, pcm: bytes, rate: int) -> None: ...
@@ -104,6 +115,82 @@ class LiveBackend(Protocol):
     #   mark_stop(n): the user pressed stop, the n-th time
     def events(self) -> AsyncIterator[LiveEvent]: ...
     async def close(self) -> None: ...
+
+
+# How long a lost connection is tried again before Live ends, the waits before
+# each try (the last one repeats), and how long a socket has to last to be a good
+# one: the next loss is a new one.
+RETRY_FOR_S = 60.0
+RETRY_WAITS_S = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0)
+STABLE_S = 10.0
+HOPELESS = (
+    "api key",
+    "api_key",
+    "quota",
+    "billing",
+    "permission",
+    "unauthenticated",
+    "not found",
+    "not_found",
+    "invalid argument",
+    "invalid_argument",
+)
+
+
+def hopeless(why: str) -> bool:
+    """The provider will say the same again: a wrong key, no credit, no such model."""
+    why = why.lower()
+    http = re.search(r"\bhttp (?:error: )?4(?!08|29)\d\d\b", why)
+    return http is not None or any(w in why for w in HOPELESS)
+
+
+def refuses(code: int, why: str) -> bool:
+    """A close that a new connection does not mend: the code says the client did
+    something wrong, or is the provider's own."""
+    if "session_expired" in why:
+        return False  # its time was up, whatever the code: a new session has its own
+    return code in (1002, 1003) or 1007 <= code <= 1010 or 3000 <= code <= 4999 or hopeless(why)
+
+
+def with_recap(system: str, recap: str) -> str:
+    """The instructions of a new session that takes over from a lost one."""
+    return f"{system}\n\n{recap}" if recap else system
+
+
+class Retry:
+    """The tries at a fresh connection (`Retry` in live_backends.rs)."""
+
+    def __init__(self) -> None:
+        self.since = 0.0
+        self.last = float("-inf")
+        self.tries = 0
+        self.error = ""  # why they ended, when no connection is up
+
+    async def again(self, connect: Callable[[], Awaitable[None]]) -> AsyncIterator[LiveEvent]:
+        """`connect` until it works, or there is no more hope of that."""
+        if time.monotonic() - self.last >= STABLE_S:
+            self.since, self.tries = time.monotonic(), 0
+        why = "it kept closing"
+        while True:
+            wait = RETRY_WAITS_S[min(self.tries, len(RETRY_WAITS_S) - 1)]
+            await asyncio.sleep(max(0.0, self.last + wait - time.monotonic()))
+            if time.monotonic() - self.since >= RETRY_FOR_S:
+                self.error = f"could not reconnect: {why}"
+                return
+            self.tries += 1
+            try:
+                await connect()
+                self.error = ""
+                return
+            except Exception as exc:
+                why = str(exc) or type(exc).__name__
+            finally:
+                self.last = time.monotonic()
+            if hopeless(why):
+                self.error = why
+                return
+            if self.tries == 1:
+                yield LiveEvent("reconnecting")
 
 
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:

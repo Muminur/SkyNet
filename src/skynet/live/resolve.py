@@ -180,6 +180,7 @@ class LiveAct:
     task: str  # the person's own last words
     aims: list[Aim] = field(default_factory=list)
     frame: Frame | None = None  # the picture the points are from; None: the newest
+    more: bool = False  # another line of the same call follows
 
 
 @dataclass

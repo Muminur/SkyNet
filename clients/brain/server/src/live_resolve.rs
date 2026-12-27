@@ -455,6 +455,8 @@ pub struct LiveAct {
     pub frame: Option<Frame>,
     /// What this Live did before, with the outcomes (`Session::live_act`).
     pub recent: Vec<String>,
+    /// Another line of the same call follows.
+    pub more: bool,
 }
 
 /// What a lookup made of a description.

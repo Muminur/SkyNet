@@ -1594,7 +1594,8 @@ class Session:
             finally:
                 if about is not None:
                     self.live_recent = [*self.live_recent, *b.confirmed][-4:]
-                await self.label("Listening")
+                if about is None or not about.more:
+                    await self.label("Listening")
 
     async def insert_answer(self, text):
         """Type an answer SkyNet gave into the focused field: one `type`

@@ -138,6 +138,8 @@ PARK_S = 3.0
 # From here on after a stop, words count without a voice: a microphone can be
 # too quiet for `voiced`.
 QUIET_S = 10.0
+# The end of a turn that comes this soon after an answer was sent before it.
+HEARD_S = 0.3
 # The answer to a call whose turn has failed before it.
 NOT_RUN = {"ok": False, "error": "not run: the step before failed"}
 # How long the answer to an action waits for a picture of what it did.
@@ -368,6 +370,7 @@ class LiveAgent:
         # they let through the calls of its reply to them, and no others. None,
         # when they were sent while an older turn is still to end, or "reply".
         self.typing: float | str | None = None
+        self.more = 0  # words typed since, before that reply was over: as many turns more
         self.refused = 0  # calls refused since the stop
         # The calls that have their task, by it: `_waits` puts them in order.
         self._runs: dict[asyncio.Task | None, _Run] = {}
@@ -403,6 +406,9 @@ class LiveAgent:
         self.said = ""
         self.said_t = -1e9
         self.said_over = False
+        self.last_said = ""  # by the model, in its last finished turn
+        self.typed_text = ""
+        self.told_lost = False  # the client was told that the connection is lost
         self.closed = False
 
     # ---------------------------------------------------------------- lifecycle
@@ -439,7 +445,7 @@ class LiveAgent:
             self.stopped_t = now
             self.waiting, self.heard = True, False
             self.mid_voice = self.voice_t is not None and now - self.voice_t < self._silence_s()
-            self.typing, self.refused = None, 0
+            self.typing, self.more, self.refused = None, 0, 0
             mark = getattr(self.backend, "mark_stop", None)
             if mark is not None:
                 mark(self.stops)
@@ -643,20 +649,32 @@ class LiveAgent:
             self.cut = False
         elif ev.kind in ("turn_complete", "interrupted"):
             cut_off = ev.kind == "interrupted"
-            # Right after a call: the model goes on with its answer.
-            goes_on = self.mid_turn and self.calling and not cut_off
+            # Right after a call: the model goes on with its answer. It has
+            # none yet, or got it so lately that the model had not heard it here.
+            open_ = (
+                any(not r.watches for r in self._runs.values())
+                or bool(self._parked)
+                or (self.owed_t is not None and now - self.owed_t < HEARD_S)
+            )
+            goes_on = self.mid_turn and self.calling and not cut_off and open_
             if isinstance(self.typing, float):
                 self.typing = "reply"
             elif not goes_on and (cut_off or not self.cut):
-                self.typing = None
+                if self.typing is not None and self.more:
+                    self.more -= 1
+                else:
+                    self.typing = None
             if not goes_on:
                 self.owed_t = None
             self.mid_turn, self.old_turn, self.cut = False, False, cut_off
         if ev.kind == "typed":
-            if not old:
-                owed = self.owed_t is not None and now - self.owed_t < QUIET_S and not self._replies()
-                older = self.mid_turn or owed
-                self.typing = float(now) if older else "reply"
+            if not old and self._replies():
+                # No stop since the words before these: what runs for them goes on.
+                self.more += self.typing == "reply"
+                self.typing = "reply"
+            elif not old:
+                owed = self.owed_t is not None and now - self.owed_t < QUIET_S
+                self.typing = float(now) if self.mid_turn or owed else "reply"
         elif ev.kind == "tool_call":
             await self._call(ev, self.stops if arrived is None else arrived)
         elif ev.kind == "tool_cancel":
@@ -685,6 +703,7 @@ class LiveAgent:
             self._hear(ev.text, ev.final)
             self.user_text = ((self.user_text + ev.text) if not ev.final else ev.text)[-KEEP_TEXT:]
             _keep(self.trace, {"t": round(now, 3), "user": self.user_text[-200:]})
+            self._recap()
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
             self.agent_text = (self.agent_text + ev.text)[-KEEP_TEXT:]
@@ -716,11 +735,59 @@ class LiveAgent:
             if self.agent_text.strip():
                 _keep(self.trace, {"t": round(now, 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                self.last_said = self.agent_text
             self.agent_text = ""
+            self._recap()
+        elif ev.kind == "reconnecting":
+            self.told_lost = True
+            _keep(self.trace, {"t": round(now, 3), "live": "reconnecting"})
+            await s.emit("say", text="Live lost its connection. Reconnecting\u2026")
+        elif ev.kind == "moved":
+            await self._on_moved(ev, old)
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             _keep(self.metrics.errors, ev.text[:200])
+
+    async def _on_moved(self, ev: LiveEvent, old: bool) -> None:
+        """The model is on a new connection: the turn on the old one has no end.
+        It may go on from a state before the last stop: what it calls then is no
+        new request, though the user has spoken since."""
+        now = self.s.clock.now()
+        if self.stops and ev.state_age is not None and now - ev.state_age <= self.stopped_t:
+            self.waiting, self.heard = True, False
+        self.mid_turn = self.calling = self.old_turn = self.cut = False
+        self.owed_t, self.more = None, 0
+        if old or self.typing is None or self.typed_text not in ev.texts:
+            self.typing = None
+        else:  # the words typed after the stop: in a new session the first it hears
+            self.typing = "reply" if ev.state_age is None else float(now)
+        _keep(self.trace, {"t": round(now, 3), "live": "moved", "resumed": ev.state_age is not None})
+        self._shown = None  # it has not seen this screen, or not surely
+        told, self.told_lost = self.told_lost, False
+        await self._drop_parked(0.0)  # nobody on this connection waits for these
+        if told:
+            await self.s.emit("say", text="Live is connected again.")
+
+    def _recap(self) -> None:
+        """What a new session is to know, should the connection be lost: words
+        only. What was asked for before is over, never to be done again."""
+
+        def line(text: str) -> str:
+            return " ".join(text.split())[-300:]
+
+        parts = ["The connection was lost and this is a new one. What came before, for your information only:"]
+        for what, text in (
+            ("The user said last", line(self.said)),
+            ("You said last", line(self.last_said)),
+            ("You ran last", "; ".join(self.s.live_recent)),
+        ):
+            if text:
+                parts.append(f"{what}: {text}")
+        parts.append(
+            "That is over: do not repeat or continue any of it by yourself. Wait until the user asks for something."
+        )
+        self.backend.recap = "\n".join(parts)
 
     def _hear(self, text: str, final: bool) -> None:
         """Words of the person. `final`: the whole of what they said."""
@@ -760,6 +827,7 @@ class LiveAgent:
             return True
         if self.closed or not self.waiting:
             return False
+        self.typed_text = text
         try:
             await self.backend.send_text(text)
         except Exception as exc:
@@ -1127,23 +1195,31 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
-                for line in lines[:12]:
-                    resolved, err, used = await self._resolve_line(line.strip())
-                    if err:
-                        return out_of(ok=False, done=done, error=err)
-                    before = self.s.serial
-                    out = await self.s.live_act([resolved], self._about(used))
-                    if _verb(resolved or "") in KEEPS_REFS:
-                        self._still += self.s.serial - before
-                    status = out[-1] if out else "no result"
-                    # Its words for a target can fit something else: what it was.
-                    targets += [f.label for _, _, f in used]
-                    done.append(status)
-                    self.last_act_t = self.s.clock.now()
-                    if act_failed(status):
-                        return out_of(ok=False, done=done, error=status)
-                    if _verb(resolved or "") in MUTATING and (run := self._runs.get(asyncio.current_task())):
-                        self._unseen[run.batch] = self.last_act_t
+                try:
+                    for i, line in enumerate(lines[:12], 1):
+                        resolved, err, used = await self._resolve_line(line.strip())
+                        if err:
+                            return out_of(ok=False, done=done, error=err)
+                        before = self.s.serial
+                        about = replace(self._about(used), more=i < len(lines[:12]))
+                        out = await self.s.live_act([resolved], about)
+                        if _verb(resolved or "") in KEEPS_REFS:
+                            self._still += self.s.serial - before
+                        self._recap()
+                        status = out[-1] if out else "no result"
+                        # Its words for a target can fit something else: what it was.
+                        targets += [f.label for _, _, f in used]
+                        done.append(status)
+                        self.last_act_t = self.s.clock.now()
+                        if act_failed(status):
+                            return out_of(ok=False, done=done, error=status)
+                        if _verb(resolved or "") in MUTATING and (run := self._runs.get(asyncio.current_task())):
+                            self._unseen[run.batch] = self.last_act_t
+                finally:
+                    # Between two lines SkyNet is still at work: in Drive the
+                    # user's own input then stops it (the client goes by the label).
+                    if self.s.status == "Working":
+                        await self.s.label("Listening")
         return out_of(ok=True, done=done)
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:

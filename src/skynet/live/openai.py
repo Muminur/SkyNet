@@ -25,7 +25,7 @@ from websockets.exceptions import ConnectionClosed
 from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage
+from .base import LiveEvent, Retry, Usage, refuses, with_recap
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -47,6 +47,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 TAG = "skynet"  # the metadata key of a response SkyNet asked for: the server gives it back
 ASK_WAIT_S = 10.0  # an asked-for response that has not started after this never will
+ACCEPT_WAIT_S = 5.0  # how long a new session waits to hear that it was taken
 # The server answers speech by itself (server VAD). It has not, this long after
 # the speech ended: SkyNet may ask again.
 VAD_WAIT_S = 3.0
@@ -99,6 +100,13 @@ class Turns:
         self.doing: dict[str, float] = {}  # what the running response is to answer
         self.tries = 0  # requests that failed in a row, and when the next may go out
         self.hold_t = 0.0
+
+    def renew(self) -> "Turns":
+        """For a new session: no response and no call of the old one exists in
+        it. What a stop has shut stays shut."""
+        new = Turns(self.tagless)
+        new.stops, new.silent, new.batch, new.asks = self.stops, self.silent, self.batch, self.asks
+        return new
 
     def created(self, resp: dict[str, Any], now: float) -> str | None:
         """A response starts. Returns its id when it belongs to something from
@@ -267,8 +275,8 @@ class OpenAIRealtimeBackend:
         self.silence_ms = silence_ms
         self.speak = speak
         self.transcribe = transcribe
-        self._ws = None
-        self._cm = None
+        self._ws: Any = None
+        self._cm: Any = None
         self._lock = asyncio.Lock()
         self._images: list[str] = []
         self._crops_since_full = 0
@@ -278,6 +286,14 @@ class OpenAIRealtimeBackend:
         self._last_audio = 0
         self.turns = Turns(tagless=self.vendor == "qwen")
         self._cancels: set[asyncio.Task] = set()
+        self.recap = ""  # what a new session is told of this one
+        self._setup: tuple[str, Sequence[ToolSpec]] = ("", ())
+        self._closed = False
+        self._retry = Retry()
+        self._texts: list[str] = []  # words that wait for a new connection
+        self._calls: set[str] = set()  # made on this connection
+        self._old_calls: set[str] = set()  # and before it: nobody waits for their answers
+        self._first: list[dict] = []  # read before the session was taken
 
     def url(self) -> str:
         return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
@@ -307,27 +323,90 @@ class OpenAIRealtimeBackend:
         }
         return {"type": "session.update", "session": session}
 
-    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+    async def _open(self, system: str, tools: Sequence[ToolSpec]) -> None:
         url = self.url()
         self._cm = connect(
             url,
-            ssl=ssl.create_default_context(cafile=certifi.where()),
+            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None,
             additional_headers={"Authorization": f"Bearer {self._key}"},
             max_size=16 << 20,
             proxy=ws_proxy(url),
         )
-        self._ws = await self._cm.__aenter__()
+        ws = await self._cm.__aenter__()
+        await ws.send(json.dumps(self.session_update(system, tools)))
+        self._ws = ws
+
+    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        self._setup, self._closed = (system, tools), False
+        await self._open(system, tools)
         self.turns = Turns(tagless=self.vendor == "qwen")
-        await self._send(self.session_update(system, tools))
+        self._no_screen()
+
+    def _no_screen(self) -> None:
+        """No full screen is in the new conversation yet."""
         self._images.clear()
         self._crops_since_full = 0
-        self.prefers_crops = False  # no full screen in the new conversation yet
+        self.prefers_crops = False
 
-    async def _send(self, payload: dict) -> None:
+    async def _hang_up(self) -> None:
+        cm, self._cm, self._ws = self._cm, None, None
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    async def _reopen(self) -> None:
+        """A Realtime session cannot be resumed: a new one, which is told in
+        words what came before (`recap`), and gets no old call, answer or sound."""
+        await self._hang_up()
+        system, tools = self._setup
+        try:
+            await self._open(with_recap(system, self.recap), tools)
+            ws, self._ws = self._ws, None  # nobody sends before the server took it
+            self._first = await self._accepted(ws)
+        except BaseException:
+            await self._hang_up()
+            raise
+        self._old_calls |= self._calls
+        self._calls = set()
+        self.turns = self.turns.renew()
+        self._no_screen()
+        self.reconnects += 1
+        self._ws = ws
+
+    async def _accepted(self, ws) -> list[dict]:
+        """Wait until the server took the session: what else it said. One that
+        says nothing (a compatible one) is taken at its open socket."""
+        read: list[dict] = []
+        try:
+            async with asyncio.timeout(ACCEPT_WAIT_S):
+                while True:
+                    ev = json.loads(await ws.recv())
+                    if ev.get("type") == "error":
+                        err = ev.get("error") or {}
+                        raise ProviderError(f"the session was refused: {err.get('code')} {err.get('message')}")
+                    if ev.get("type") == "session.updated":
+                        return read
+                    read.append(ev)
+        except TimeoutError:
+            return read
+
+    async def _send(self, payload: dict) -> bool:
+        """False: the connection is lost, and a new one on its way."""
         if self._ws is None:
-            raise ProviderError("Realtime WebSocket is not connected")
+            if self._closed or not self._setup[0]:
+                raise ProviderError("Realtime WebSocket is not connected")
+            return False
         async with self._lock:
-            await self._ws.send(json.dumps(payload))
+            ws = self._ws
+            if ws is None:
+                return False
+            try:
+                await ws.send(json.dumps(payload))
+            except ConnectionClosed:
+                return False  # `events` finds that too
+        return True
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         from .base import resample_pcm16
@@ -348,19 +427,19 @@ class OpenAIRealtimeBackend:
         content = [self.image_content(frame)]
         if note:
             content.insert(0, {"type": "input_text", "text": note})
-        await self._send(
+        if not await self._send(
             {
                 "type": "conversation.item.create",
                 "item": {"id": item_id, "type": "message", "role": "user", "content": content},
             }
-        )
+        ):
+            return False
         # Crops are relative to the previous update. Keep the whole chain
         # from its full screen, then replace it with a fresh full screen.
         rebase = self._crops_since_full > 0 and not crop
         while self._images and (rebase or len(self._images) >= self.keep_images):
-            index = -1 if rebase else 0  # retire dependent crops before their base
-            await self._send({"type": "conversation.item.delete", "item_id": self._images[index]})
-            self._images.pop(index)
+            # Retire dependent crops before their base.
+            await self._send({"type": "conversation.item.delete", "item_id": self._images.pop(-1 if rebase else 0)})
         self._images.append(item_id)
         self._crops_since_full = self._crops_since_full + 1 if crop else 0
         self.prefers_crops = self._crops_since_full + 1 < self.keep_images
@@ -384,10 +463,11 @@ class OpenAIRealtimeBackend:
             cancel["response_id"] = rid
         try:
             await self._send(cancel)
-        except (ConnectionClosed, ProviderError):
-            pass  # `events` tells that it is closed
+        except ProviderError:
+            pass  # closed
 
     def mark_stop(self, n: int) -> None:
+        self._texts.clear()  # no words from before it go out after it
         rid = self.turns.stop(n)
         if rid is not None:
             task = asyncio.get_running_loop().create_task(self._cancel(rid))
@@ -396,38 +476,60 @@ class OpenAIRealtimeBackend:
 
     async def send_text(self, text: str) -> None:
         stops = self.turns.stops
-        await self._send(
-            {
-                "type": "conversation.item.create",
-                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
-            }
-        )
-        if self.turns.stops == stops:
-            self.turns.text(time.monotonic())
+        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+        sent = await self._send({"type": "conversation.item.create", "item": item})
+        if self.turns.stops != stops:
+            return
+        if not sent:
+            self._texts.append(text)
+            return
+        self.turns.text(time.monotonic())
         await self._ask()
 
     async def send_tool_result(self, call_id: str, name: str, result: dict, reply: bool = True) -> None:
-        await self._send(
-            {
-                "type": "conversation.item.create",
-                "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)},
-            }
-        )
+        if call_id in self._old_calls:
+            return  # the model of this session never made that call
+        item = {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)}
+        if not await self._send({"type": "conversation.item.create", "item": item}):
+            return  # nor will the next one have
         # If not `reply`, the next speech starts one (server VAD).
         self.turns.answered(call_id, reply, time.monotonic())
         await self._ask()
 
+    async def _flush(self) -> tuple[str, ...]:
+        """Send the words that waited for this connection, unless a stop comes."""
+        texts, self._texts = tuple(self._texts), []
+        stops = self.turns.stops
+        for text in texts:
+            if self.turns.stops == stops:
+                await self.send_text(text)
+        return texts if self.turns.stops == stops else ()
+
     async def events(self) -> AsyncIterator[LiveEvent]:
+        said = ""  # the provider's last error
         while True:
             try:
                 await self._ask()
-                # Looks again now and then: the limits in Turns are in time.
-                async with asyncio.timeout(0.5):
-                    ev = json.loads(await self._ws.recv())
+                if self._first:
+                    ev = self._first.pop(0)
+                else:
+                    # Looks again now and then: the limits in Turns are in time.
+                    async with asyncio.timeout(0.5):
+                        ev = json.loads(await self._ws.recv())
             except TimeoutError:
                 continue
             except ConnectionClosed as exc:
-                yield LiveEvent("error", text=f"closed ({exc.code})")
+                code = exc.rcvd.code if exc.rcvd else 1006
+                why = f"closed ({code})"
+                if not self._closed and not refuses(code, f"{said} {exc.rcvd.reason if exc.rcvd else ''}"):
+                    async for told in self._retry.again(self._reopen):
+                        yield told
+                    why = self._retry.error
+                    said = ""
+                    if not why:
+                        yield LiveEvent("moved", texts=await self._flush())
+                        continue
+                yield LiveEvent("error", text=why)
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
@@ -464,6 +566,7 @@ class OpenAIRealtimeBackend:
                     args = {"_raw": ev.get("arguments")}
                 cid = ev.get("call_id", "")
                 batch, asked = self.turns.call(rid, cid)
+                self._calls.add(cid)
                 yield LiveEvent("tool_call", call_id=cid, name=ev.get("name", ""), args=args, batch=batch, asked=asked)
             elif kind == "response.done":
                 resp = ev.get("response") or {}
@@ -477,15 +580,12 @@ class OpenAIRealtimeBackend:
                 err = ev.get("error") or {}
                 if self.turns.error(err, now):
                     continue
+                said = f"{err.get('code') or ''} {err.get('message') or ''}"
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
 
     async def close(self) -> None:
-        cm, self._cm, self._ws = self._cm, None, None
-        if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+        self._closed = True
+        await self._hang_up()
 
 
 def create(model: str, config, **kw) -> OpenAIRealtimeBackend:
