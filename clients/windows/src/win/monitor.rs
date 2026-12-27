@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_TIMER,
 };
 
-use crate::hooks::{self, Once, Pumped, RENEW, Renewed};
+use crate::hooks::{self, KeyEvent, Once, Pumped, RENEW, Renewed};
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread, or the hooks cannot be
@@ -105,7 +105,7 @@ type MouseEvent = (usize, [i32; 3], [u32; 2], usize);
 
 thread_local! {
     /// The events that passed the hooks of this thread last.
-    static KEYS: RefCell<Once<(usize, [u32; 4], usize)>> = const { RefCell::new(Once::new()) };
+    static KEYS: RefCell<Once<KeyEvent>> = const { RefCell::new(Once::new()) };
     static MOUSE: RefCell<Once<MouseEvent>> = const { RefCell::new(Once::new()) };
 }
 

@@ -194,7 +194,7 @@ mod win {
     };
 
     use skynet_client_core::safety::EVENT_TAG;
-    use skynet_windows::hooks::{Once, RENEW, Renewed};
+    use skynet_windows::hooks::{KeyEvent, Once, RENEW, Renewed};
 
     use super::{ESCAPES, Esc, Hold, Reports, Talk};
 
@@ -211,7 +211,7 @@ mod win {
     /// anew every so often with the one before still in ([`Renewed`]), so a
     /// key may pass twice. It counts once, and is answered the same.
     /// Used on the hook thread only.
-    static SEEN: Mutex<Once<(usize, [u32; 4], usize), bool>> = Mutex::new(Once::new());
+    static SEEN: Mutex<Once<KeyEvent, bool>> = Mutex::new(Once::new());
 
     fn now() -> f64 {
         CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()

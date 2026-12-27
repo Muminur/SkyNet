@@ -94,6 +94,10 @@ impl<H> Renewed<H> {
     }
 }
 
+/// What a keyboard event says, for [`Once`]: its message; key, scan code, flags
+/// and time; tag.
+pub type KeyEvent = (usize, [u32; 4], usize);
+
 /// One event that passes two hooks of this thread counts once. The second
 /// usually gets it inside the first one's CallNextHookEx, but it may also come
 /// later, after other events, when a hook of another thread sits between the
