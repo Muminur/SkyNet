@@ -95,7 +95,8 @@ capability), so the brain asks the user first, with confirmations off too.
   because UI Automation's own timeouts did not bound a window whose app did
   not answer: one search took 140 s. Stop and Esc twice end the wait at once.
 - Cost: while the focus is unknown, each line that types costs one search of
-  the window's UI Automation tree, measured on the fixture only: about 20 ms
+  the window's UI Automation tree (one also where a browser engine draws its
+  page in a window inside another, which took two), measured on the fixture only: about 20 ms
   with no other controls in the window, 0.6 s with 500 more and 1.9 s with
   2,000 more. A classic edit control decides from its style in a few
   milliseconds.
@@ -123,9 +124,30 @@ reports those lines, negative for down and right. Three lines are one wheel
 notch, Windows' default (`plan::scroll_notches`): `scroll X Y 0 360` is 9
 lines, 3 notches down. As a real wheel does, each wheel message (Background)
 or input (Drive) carries one notch, 120 (`keys::wheel_deltas`). One line sends
-at least one for an amount that is not zero, and at most 100 on each axis; a
-longer scroll is cut to that. How far a notch goes is up to the app and the
+at least one for an amount that is not zero, and at most 100 on each axis; of a
+longer scroll the result tells how much is left (`observed.scroll_left`), and
+the brain tells the model. Between two notches the app gets 5 ms, and Stop or
+Esc twice ends the scroll there. In Background every notch goes to the control
+the first one found; it is not looked for again, only checked (still the
+app's, shown, not behind a dialog). How far a notch goes is up to the app and the
 user's mouse settings; the distance in real apps was not measured.
+
+**A line that ends part way.** Stop and Esc twice are looked at right before
+every message a Background line posts, after everything that was asked of the
+app for it; only the key up of a key that went down still goes out. When a line
+ends because of the app (its window closed on the first press, a dialog opened
+under a scroll), the error says what is known: `input: post: only part of the
+line reached the app: ...` (or how many notches a scroll went), or
+`off_target_window: nothing was sent to the app`. The loop that decides this is
+pure (`background.rs`, `post_line`). Keys and buttons a line holds (`hold w`,
+`hold mouse`) are reported as held, and come up in the window they went down in
+on Stop, `release all`, a failed line, another target app and exit. After a
+click, keys wait once for the app to move its focus (250 ms at most), not again
+for each line.
+
+A drag in Drive waits 50 ms after the press and then travels in 8 steps of
+12 ms, as in the Python brain; Stop or your own input takes it back to where it
+began and lets go there.
 
 **Where input is refused.** In Background a window that its app's own modal
 dialog disabled gets no click and no key: keys go to the topmost window that
@@ -135,7 +157,12 @@ bar, scroll bar), which a posted message does not reach: use the numbered
 elements. A Store app's frame belongs to another process and counts as the
 app in Drive. A key or button that Windows would not let go of (a `SendInput`
 blocked by an elevated window) stays held and is let go of on a later poll;
-until then Drive lines are refused.
+until then Drive lines are refused. A window of an app that runs as
+administrator is refused before anything is sent: Windows drops input for it,
+and `SendInput` does not say so
+([Microsoft's page](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)).
+`PostMessage` does, so the client asks with a message that means nothing
+(`probe::shuts_us_out`). Not tried with a real elevated window yet.
 
 **An app that does not answer.** Reading an app's elements may take 8 s and an
 element action 5 s, each on a thread of its own, so a hung app never holds the
@@ -160,7 +187,7 @@ element name for the rule that asks before a "Delete" or "Send". A line by eleme
 brain takes a fresh frame and goes on. The answer to `ax.query` has no such mark:
 its list is just empty, and only the log says why.
 
-Esc twice stops the session in every mode, and in Background it also releases a mouse button the agent holds, where the press went down. Takeover (user input interrupting
+Esc twice stops the session in every mode, and in Background it also releases a key or mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button, in
 Drive also while the brain plans, and not in background or guide mode, as in
 the macOS app: the rest of the batch never runs and held keys are let go.
@@ -173,6 +200,12 @@ for long on a screen that never stands still. A position on a frame more than
 element number from more than 8 tables ago when the app has several elements
 of that name. Keys and text need no position, only a frame from the last two
 minutes (or the newest one sent).
+
+Windows takes a low-level hook away when it once answers too late, and tells
+nobody ([Microsoft's page](https://learn.microsoft.com/windows/win32/winmsg/lowlevelkeyboardproc)).
+So the hooks that see Esc twice and your own input are put in anew every 15 s,
+the one before staying in for one more round so that no key falls in between
+(`hooks::Renewed`). When that fails three times in a row the session stops.
 
 Esc twice may not reach SkyNet while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
@@ -224,7 +257,9 @@ fixture in Private mode, types into the field and presses the button through
 UI Automation, and checks that the fixture saw the press, the secret never
 appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
-twice into a stop while ignoring the agent's own tagged Esc.
+twice into a stop while ignoring the agent's own tagged Esc. Hooks renewed all
+the time lose no key and count none twice, a Drive drag is seen to travel, and
+a Drive scroll ends at a stop.
 
 Without those variables the gated tests print "skipped: ..." and pass, unless
 `SKYNET_REQUIRE_E2E=1` is set: then they fail. The Windows CI job sets all of
@@ -242,7 +277,8 @@ made, is reported in the output with a "note:" line and not failed, and so
 is a pointer that moved elsewhere; `type #N` may bring the fixture itself to
 the front, which the test accepts as the documented limit. It also checks
 minimized and restarted fixtures; plain keys and refused modifier shortcuts;
-double click and held buttons; radio buttons; and the password field: never
+double click and held buttons; a held key that comes up; a line whose window
+closes part way; a long scroll, whole and stopped part way; radio buttons; and the password field: never
 read, listed or acted on by element, keys refused after a click on it unless
 the user confirmed the line, a confirmed line refused at a plain field, a Tab
 inside typed text that reaches it, a field that turned into a password field

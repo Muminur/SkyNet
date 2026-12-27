@@ -196,9 +196,12 @@ fn recoverable(error: &str, mode: &str) -> Option<&'static str> {
     })
 }
 
+/// `off_target_window` with nothing after it comes from an older Windows
+/// client, which says it also when the window went away part way through a
+/// line. Today's says `OFF_TARGET_UNSENT`, or `input: post:` after a part.
 fn may_have_posted(error: &str) -> bool {
-    let error = error.trim_start();
-    MAY_HAVE_POSTED.iter().any(|start| error.starts_with(start))
+    let error = error.trim();
+    error == skynet_protocol::OFF_TARGET || MAY_HAVE_POSTED.iter().any(|start| error.starts_with(start))
 }
 
 /// Whether a routine step that failed with `error` hands the rest to the
@@ -211,13 +214,25 @@ fn hands_off(error: &str, mode: &str) -> bool {
 /// Whether the client gives this refusal before it posts anything, so that
 /// the screen has nothing to answer (`dispatch.posted_nothing`). Not every
 /// one that `hands_off`: `selection_unverified` (Cmd+A on macOS) comes after
-/// the client tried to select, and Windows Background says
-/// `off_target_window` also when the app's window went away part way through
-/// a line (a press that closed it, the text before a Tab). Nor is it so while
-/// a key or button is held (`Brain::holding`).
+/// the client tried to select, and `off_target_window` only counts from a
+/// client that says so itself (`OFF_TARGET_UNSENT`). Nor is it so while a key
+/// or button is held (`Brain::holding`).
 fn posted_nothing(error: &str, mode: &str) -> bool {
     let code = error.split(':').next().unwrap_or_default().trim();
-    hands_off(error, mode) && !matches!(code, "selection_unverified" | "off_target_window")
+    let unsure = matches!(code, "selection_unverified" | skynet_protocol::OFF_TARGET);
+    hands_off(error, mode) && (!unsure || error == skynet_protocol::OFF_TARGET_UNSENT)
+}
+
+/// What the model is told of a scroll that was longer than the client does in
+/// one line (`observed.scroll_left`: the pixels left, across and down), or None.
+fn scroll_left(line: &str, observed: &Value) -> Option<String> {
+    let left = observed.get("scroll_left")?.as_array()?;
+    let [dx, dy] = &left[..] else { return None };
+    let (dx, dy) = (dx.as_i64()?, dy.as_i64()?);
+    Some(format!(
+        "{line} went only part of the way, as far as one line scrolls: {dx} {dy} pixels are left. Look at the new \
+         screenshot, then scroll again if you still need to."
+    ))
 }
 
 /// A line after which keyboard focus may be somewhere else.
@@ -2091,6 +2106,7 @@ impl Brain {
         }
         if cmd.verb == "scroll" {
             s.lock().last_scroll = Some((s.now(), cmd.int("dx"), cmd.int("dy")));
+            self.feedback.extend(scroll_left(&cmd.raw, &reply["observed"]));
         }
         if cmd.verb == "open" {
             let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -3960,6 +3976,8 @@ mod tests {
         assert_eq!(recoverable("off_target_app", "drive"), None);
     }
 
+    use skynet_protocol::OFF_TARGET_UNSENT;
+
     const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
 
     #[test]
@@ -4026,7 +4044,8 @@ mod tests {
         for e in ["uia: act: The element is not available.", "input: post: Access is denied."] {
             assert!(may_have_posted(e), "{e}");
         }
-        for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
+        assert!(may_have_posted("off_target_window"), "an older client does not say how far the line got");
+        for e in [OFF_TARGET_UNSENT, NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
             assert!(!may_have_posted(e), "{e}");
         }
         // The macOS client's Cmd+A in an app that does not answer.
@@ -4042,7 +4061,7 @@ mod tests {
     fn a_routine_hands_off_only_after_a_refusal_that_posted_nothing() {
         for e in [
             "stale_target",
-            "off_target_window",
+            OFF_TARGET_UNSENT,
             NO_MODIFIERS,
             "bad_command: element takes no text",
             "no_target_app",
@@ -4050,7 +4069,7 @@ mod tests {
             "off_target_app: Background acts only in Notepad.",
         ] {
             assert!(hands_off(e, "background"), "{e}");
-            assert_eq!(posted_nothing(e, "background"), e != "off_target_window", "{e}");
+            assert!(posted_nothing(e, "background"), "{e}");
         }
         assert!(!posted_nothing("selection_unverified", "background"));
         assert!(!posted_nothing("off_target_window: the target app is not in front", "background"));
@@ -4058,6 +4077,8 @@ mod tests {
         for e in [
             "uia: act: The element is not available.",
             "input: post: Access is denied.",
+            "input: post: only part of the line reached the app: the app's window there went away",
+            "off_target_window",
             "bad_command: stopped by the user",
             "uia: the target app exited",
             "",
@@ -4067,6 +4088,15 @@ mod tests {
         // A stale target is the same in every mode; the hints are Background's and Dry-run's.
         assert!(hands_off("stale_target", "drive"));
         assert!(!hands_off(NO_MODIFIERS, "drive"));
+    }
+
+    #[test]
+    fn a_scroll_that_was_cut_tells_what_is_left() {
+        let told = scroll_left("scroll 5 5 0 20000", &json!({"via": "pid-events", "scroll_left": [0, 8000]})).unwrap();
+        assert!(told.starts_with("scroll 5 5 0 20000 went only part of the way") && told.contains(": 0 8000 pixels"), "{told}");
+        for observed in [json!(null), json!({"via": "x"}), json!({"scroll_left": 5}), json!({"scroll_left": ["a", 1]}), json!({"scroll_left": [1]})] {
+            assert_eq!(scroll_left("scroll", &observed), None, "{observed}");
+        }
     }
 
     #[test]

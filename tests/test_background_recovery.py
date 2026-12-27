@@ -28,6 +28,7 @@ from skynet.server.dispatch import (
     STALE_HINT,
     posted_nothing,
     recoverable,
+    scroll_left,
 )
 from skynet.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
@@ -263,7 +264,9 @@ def test_only_a_known_refusal_is_said_to_have_posted_nothing():
     assert posted_nothing("stale_target", "drive")
     # Cmd+A on macOS: the selection may have been set before it could not be confirmed.
     assert not posted_nothing("selection_unverified", "background")
-    # Windows: the app's window can also go away between the parts of a line.
+    # Windows: a client that knows nothing went out says so; the bare code may come part way through a line.
+    assert posted_nothing("off_target_window: nothing was sent to the app", "background")
+    assert not posted_nothing("off_target_window: nothing was sent to the app", "drive")
     assert not posted_nothing("off_target_window", "background")
     assert not posted_nothing("off_target_window: blocked by another app's window", "background")
     for error in ("no acknowledgement", "uia: act: gone", "input: post: denied", "no_accessibility: x", "boom"):
@@ -315,6 +318,28 @@ def test_only_a_line_that_posted_nothing_does_not_wait_for_the_screen(monkeypatc
         assert result.status == "done"
         after = [posted for turn, posted in settled if turn == 2]
         assert after and after[0] is waits
+
+
+def test_a_scroll_that_was_cut_tells_the_planner_what_is_left(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["scroll 10 10 0 20000"], ['done "ok"']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            await send(ws, "input.text.append", text="scroll to the end")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            result = dict(cmd_id=c["cmd_id"], at=1, ok=True, observed=dict(via="pid-events", scroll_left=[0, 8000]))
+            await send(ws, "computer.command.results", results=[result])
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert "scroll 10 10 0 20000 went only part of the way" in seen[1][1] and "0 8000 pixels are left" in seen[1][1]
+    for observed in (None, {}, {"scroll_left": 5}, {"scroll_left": ["a", 1]}, {"scroll_left": [1]}):
+        assert scroll_left("scroll", observed) is None, observed
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

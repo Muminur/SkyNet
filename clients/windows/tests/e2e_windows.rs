@@ -116,7 +116,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn fixture_with(flags: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_skynet-fixture"))
+        .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -369,6 +374,75 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     std::thread::sleep(Duration::from_millis(200));
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
+}
+
+/// The hooks are put in anew all the time here: every key still arrives, and
+/// arrives once. (F24, which no app does anything with.)
+#[test]
+fn renewed_hooks_lose_no_key_and_count_none_twice() {
+    let Some(_desktop) = enabled() else { return };
+    use skynet_client_core::safety::UserEventKind;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_F24,
+    };
+    let monitor = win::monitor::Monitor::renewing(Duration::from_millis(15)).unwrap();
+    const KEYS: usize = 200;
+    for i in 0..KEYS * 2 {
+        let flags = if i % 2 == 0 { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+        let key = KEYBDINPUT { wVk: VK_F24, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+        let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } };
+        // SAFETY: one initialized keyboard record.
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let events = monitor.drain();
+    let count = |kind: UserEventKind| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!((count(UserEventKind::KeyDown { escape: false }), count(UserEventKind::KeyUp)), (KEYS, KEYS));
+}
+
+/// A drag in Drive is a press, a pointer that travels and a release for the
+/// app under it; a long scroll arrives notch by notch and ends at a stop.
+#[test]
+fn a_drive_drag_travels_and_a_drive_scroll_ends_at_a_stop() {
+    let Some(_desktop) = enabled() else { return };
+    use skynet_client_core::plan::{self, Mapping};
+    use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
+    win::init().unwrap();
+    let fx = fixture_with(&["--report", "--report-input", "--topmost"]);
+    let mut b = win::backends(None, false).unwrap();
+    let stop = StopFlag::default();
+    b.input.watch_stop(stop.clone());
+    // One pixel per point. The blank corner of the fixture, which sits at 120,120.
+    let map = Mapping { region: [0.0, 0.0, 1000.0, 1000.0], frame: [1000, 1000] };
+    let events = |line: &str| plan::plan(&skynet_client_core::lines::parse(line).unwrap(), &map).unwrap();
+    let seen = |ms: u64| {
+        std::thread::sleep(Duration::from_millis(ms));
+        fx.out.try_iter().collect::<Vec<String>>()
+    };
+    seen(300);
+    b.input.post(&events("drag 140 230 210 300"), Mode::Drive, None).unwrap();
+    let drag = seen(500);
+    let kinds: Vec<&str> = drag.iter().filter_map(|l| l.strip_prefix("mouse ")?.split(' ').next()).collect();
+    eprintln!("the drag as the app saw it: {drag:?}");
+    assert_eq!((kinds.first(), kinds.last()), (Some(&"down"), Some(&"up")), "{drag:?}");
+    let steps: std::collections::BTreeSet<&String> = drag.iter().filter(|l| l.starts_with("mouse drag")).collect();
+    assert!(steps.len() >= 4, "it saw the pointer travel: {drag:?}");
+    assert!(b.input.held().is_empty());
+
+    let begun = Instant::now();
+    b.input.post(&events("scroll 150 260 0 12000"), Mode::Drive, None).unwrap();
+    eprintln!("100 notches in Drive took {:?}", begun.elapsed());
+    assert_eq!(seen(500).iter().filter(|l| l.starts_with("wheel ")).count(), 100);
+    let raise = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        stop.raise();
+    });
+    let r = b.input.post(&events("scroll 150 260 0 12000"), Mode::Drive, None);
+    raise.join().unwrap();
+    assert_eq!(r, Err(STOPPED_BY_USER.into()));
+    let got = seen(500).iter().filter(|l| l.starts_with("wheel ")).count();
+    assert!((1..100).contains(&got), "{got} notches arrived");
 }
 
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);

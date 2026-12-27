@@ -239,6 +239,8 @@ class WireSink(Executor):
         self.holding = False
         # Letting go of a held mouse button (Brain._releasing).
         self.releasing = lambda: False
+        # Feedback for the planner's next turn (SessionBrain sets it).
+        self.told = lambda text: None
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -316,6 +318,8 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
+            if left := scroll_left(cmd.raw, reply.get("observed")):
+                self.told(left)
         at = reply.get("at")
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
@@ -351,6 +355,9 @@ RECOVERY_HINTS = {
     "selected: anything typed now could be added to the text instead of replacing it. Look at the new screenshot, "
     "then select again before you type, or say what is blocking you.",
 }
+# planner.rs OFF_TARGET_UNSENT: only this off_target_window says that no part of
+# the line went out (an older Windows client says the bare code part way too).
+OFF_TARGET_UNSENT = "off_target_window: nothing was sent to the app"
 STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 # This many lines in a row refused as stale_target end the task: what is drawn
@@ -387,7 +394,22 @@ def posted_nothing(error, mode, reply=None):
         return False  # part of the text went out first
     if error.split(":")[0].strip() == "selection_unverified":
         return False
+    if mode == "background" and error == OFF_TARGET_UNSENT:
+        return True
     return error == "stale_target" or recoverable(error, mode) is not None
+
+
+def scroll_left(line, observed):
+    """What the planner is told of a scroll that was longer than the client does
+    in one line (`observed.scroll_left`: the pixels left, across and down), else
+    None (planner.rs `scroll_left`)."""
+    left = observed.get("scroll_left") if isinstance(observed, dict) else None
+    if not isinstance(left, list) or len(left) != 2 or any(type(px) is not int for px in left):
+        return None
+    return (
+        f"{line} went only part of the way, as far as one line scrolls: {left[0]} {left[1]} pixels are left. Look at "
+        "the new screenshot, then scroll again if you still need to."
+    )
 
 
 def client_to_session(at, frame):
@@ -411,6 +433,7 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+            self.executor.told = lambda text: self.feedback.append(text)
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
