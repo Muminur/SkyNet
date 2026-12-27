@@ -2,21 +2,23 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS. Needs a
-//! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
-//! `pipewire` feature.
+//! Never run on a real desktop by its author. The stop shortcut runs in CI
+//! against a stand-in portal (`tests/portal_e2e.rs`); the rest is only
+//! compiled. Needs a portal backend (GNOME, KDE, wlroots, Hyprland) and, for
+//! frames, the `pipewire` feature.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures_core::Stream as MessageSource;
 use skynet_client_core::backend::{Capture, Frame, Input};
 use skynet_client_core::plan::PlannedEvent;
 use skynet_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use skynet_client_core::protocol::{DisplayInfo, Mode};
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, MessageStream, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant, block_on};
 
 use crate::input::{self, Op};
 use crate::keysyms;
@@ -28,7 +30,14 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
 }
 
-type Options<'a> = HashMap<&'a str, Value<'a>>;
+/// Wait for the next message; None once the connection is closed. Any thread
+/// may wait: zbus reads the connection on a thread of its own while the one
+/// that opened it is busy elsewhere.
+fn next<S: MessageSource + Unpin>(messages: &mut S) -> Option<S::Item> {
+    block_on(std::future::poll_fn(|cx| Pin::new(&mut *messages).poll_next(cx)))
+}
+
+type Options<'a> = HashMap<&'a str, Variant<'a>>;
 
 /// One portal session on the session bus (closed when dropped).
 pub struct Portal {
@@ -45,11 +54,12 @@ const FIRST_FRAME: Duration = Duration::from_secs(10);
 
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
-        let conn = zbus::blocking::connection::Builder::session()
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
+        let conn = block_on(
+            zbus::connection::Builder::session()
+                .method_timeout(CALL_TIMEOUT)
+                .build(),
+        )
+        .map_err(e)?;
         Ok(Portal { conn, tokens: 0 })
     }
 
@@ -66,9 +76,9 @@ impl Portal {
         method: &str,
         token: &str,
         body: &B,
-    ) -> Result<HashMap<String, OwnedValue>, String>
+    ) -> Result<HashMap<String, OwnedVariant>, String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + zbus::DynamicType,
     {
         let unique = self
             .conn
@@ -76,29 +86,26 @@ impl Portal {
             .ok_or("no unique name on the session bus")?
             .to_string();
         let path = portal::request_path(&unique, token);
-        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&self.conn)
-            .destination(DESTINATION)
-            .map_err(e)?
-            .path(path)
-            .map_err(e)?
-            .interface("org.freedesktop.portal.Request")
-            .map_err(e)?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .map_err(e)?;
+        let proxy = block_on(
+            zbus::proxy::Builder::<zbus::Proxy>::new(&self.conn)
+                .destination(DESTINATION)
+                .path(path)
+                .interface("org.freedesktop.portal.Request")
+                .cache_properties(CacheProperties::No)
+                .build(),
+        )
+        .map_err(e)?;
         // Subscribe before the call so the Response can not be missed; wait
         // for it on a helper thread so a portal that never answers times out.
-        let mut responses = proxy.receive_signal("Response").map_err(e)?;
+        let mut responses = block_on(proxy.receive_signal("Response")).map_err(e)?;
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("skynet-portal-response".into())
             .spawn(move || {
-                let _ = answer.send(responses.next());
+                let _ = answer.send(next(&mut responses));
             })
             .map_err(|err| format!("portal thread: {err}"))?;
-        self.conn
-            .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)
-            .map_err(e)?;
+        block_on(self.conn.call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)).map_err(e)?;
         let msg = match answered.recv_timeout(RESPONSE_TIMEOUT) {
             Ok(Some(msg)) => msg,
             Ok(None) => return Err("the portal went away".into()),
@@ -109,16 +116,16 @@ impl Portal {
                 ));
             }
         };
-        let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(e)?;
+        let (code, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize().map_err(e)?;
         portal::response(code)?;
         Ok(results)
     }
 
-    fn session_handle(results: &HashMap<String, OwnedValue>) -> Result<OwnedObjectPath, String> {
+    fn session_handle(results: &HashMap<String, OwnedVariant>) -> Result<OwnedObjectPath, String> {
         let v = results.get("session_handle").ok_or("no session handle")?;
         let s: String = match &**v {
-            Value::Str(s) => s.to_string(),
-            Value::ObjectPath(p) => p.to_string(),
+            Variant::Str(s) => s.to_string(),
+            Variant::ObjectPath(p) => p.to_string(),
             _ => return Err("bad session handle".into()),
         };
         OwnedObjectPath::try_from(s).map_err(e)
@@ -128,8 +135,8 @@ impl Portal {
         let token = self.token();
         let session_token = self.token();
         let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("session_handle_token", Value::from(session_token.as_str()));
+        o.insert("handle_token", Variant::from(token.as_str()));
+        o.insert("session_handle_token", Variant::from(session_token.as_str()));
         let r = self.request(iface, "CreateSession", &token, &(o,))?;
         Self::session_handle(&r)
     }
@@ -137,18 +144,17 @@ impl Portal {
     /// Everything that arrives on this connection from now on, with the
     /// signals that tell the end of `session` among it ([`read_event`]). Read
     /// it soon: what is not read queues up.
-    fn watch(&self, session: &OwnedObjectPath) -> Result<MessageIterator, String> {
-        let messages = MessageIterator::from(&self.conn);
+    fn watch(&self, session: &OwnedObjectPath) -> Result<MessageStream, String> {
+        let messages = MessageStream::from(&self.conn);
         for rule in portal::match_rules(session.as_str()) {
-            self.conn
-                .call_method(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    Some("org.freedesktop.DBus"),
-                    "AddMatch",
-                    &(rule.as_str(),),
-                )
-                .map_err(e)?;
+            block_on(self.conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &(rule.as_str(),),
+            ))
+            .map_err(e)?;
         }
         Ok(messages)
     }
@@ -165,47 +171,45 @@ impl Portal {
         if remote {
             let token = self.token();
             let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            o.insert("handle_token", Variant::from(token.as_str()));
+            o.insert("types", Variant::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
         let token = self.token();
         let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("types", Value::from(portal::source_type(private)));
-        o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        o.insert("handle_token", Variant::from(token.as_str()));
+        o.insert("types", Variant::from(portal::source_type(private)));
+        o.insert("multiple", Variant::from(false));
+        o.insert("cursor_mode", Variant::from(portal::CURSOR_EMBEDDED));
         if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
             // Some backends do not offer an embedded cursor: ask without it.
             let token = self.token();
             let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
+            o.insert("handle_token", Variant::from(token.as_str()));
+            o.insert("types", Variant::from(portal::source_type(private)));
+            o.insert("multiple", Variant::from(false));
             self.request(SC, "SelectSources", &token, &(&handle, o))?;
         }
         let token = self.token();
         let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("handle_token", Variant::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
             return Err("Private mode needs a window, and a whole screen was picked".into());
         }
-        let fd: OwnedFd = self
-            .conn
-            .call_method(
-                Some(DESTINATION),
-                OBJECT,
-                Some(SC),
-                "OpenPipeWireRemote",
-                &(&handle, Options::new()),
-            )
-            .map_err(e)?
-            .body()
-            .deserialize()
-            .map_err(e)?;
+        let fd: OwnedFd = block_on(self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some(SC),
+            "OpenPipeWireRemote",
+            &(&handle, Options::new()),
+        ))
+        .map_err(e)?
+        .body()
+        .deserialize()
+        .map_err(e)?;
         Ok(PortalSession {
             conn: self.conn,
             handle: session,
@@ -231,7 +235,7 @@ fn read_event<T>(msg: &zbus::Message, with: impl FnOnce(SessionEvent) -> T) -> O
         }
         ("org.freedesktop.portal.GlobalShortcuts", "Activated") => {
             let (session, id, _ts, _o) = body
-                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
                 .ok()?;
             Some(with(SessionEvent::Activated {
                 session: session.as_str(),
@@ -242,14 +246,14 @@ fn read_event<T>(msg: &zbus::Message, with: impl FnOnce(SessionEvent) -> T) -> O
     }
 }
 
-fn parse_streams(v: &Value) -> Vec<Stream> {
-    let v = if let Value::Value(inner) = v { &**inner } else { v };
-    let Value::Array(items) = v else { return Vec::new() };
+fn parse_streams(v: &Variant) -> Vec<Stream> {
+    let v = if let Variant::Variant(inner) = v { &**inner } else { v };
+    let Variant::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();
     for item in items.iter() {
-        let item = if let Value::Value(inner) = item { &**inner } else { item };
-        let Value::Structure(s) = item else { continue };
-        let (Some(Value::U32(node)), Some(Value::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
+        let item = if let Variant::Variant(inner) = item { &**inner } else { item };
+        let Variant::Structure(s) = item else { continue };
+        let (Some(Variant::U32(node)), Some(Variant::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
             continue;
         };
         let mut stream = Stream {
@@ -257,18 +261,18 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
             ..Default::default()
         };
         for (k, val) in props.iter() {
-            let val = if let Value::Value(inner) = val { &**inner } else { val };
-            let pair = |v: &Value| match v {
-                Value::Structure(p) => match p.fields() {
-                    [Value::I32(a), Value::I32(b)] => Some([*a, *b]),
+            let val = if let Variant::Variant(inner) = val { &**inner } else { val };
+            let pair = |v: &Variant| match v {
+                Variant::Structure(p) => match p.fields() {
+                    [Variant::I32(a), Variant::I32(b)] => Some([*a, *b]),
                     _ => None,
                 },
                 _ => None,
             };
             match (k, val) {
-                (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
-                (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
-                (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
+                (Variant::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
+                (Variant::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
+                (Variant::Str(k), Variant::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
                 _ => {}
             }
         }
@@ -279,20 +283,20 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
 
 /// BindShortcuts results: `shortcuts` is `a(sa{sv})`; each id with its
 /// `trigger_description` (empty when the compositor gives none).
-fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
-    let v = if let Value::Value(inner) = v { &**inner } else { v };
-    let Value::Array(items) = v else { return Vec::new() };
+fn parse_shortcuts(v: &Variant) -> Vec<(String, String)> {
+    let v = if let Variant::Variant(inner) = v { &**inner } else { v };
+    let Variant::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();
     for item in items.iter() {
-        let item = if let Value::Value(inner) = item { &**inner } else { item };
-        let Value::Structure(s) = item else { continue };
-        let (Some(Value::Str(id)), Some(Value::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
+        let item = if let Variant::Variant(inner) = item { &**inner } else { item };
+        let Variant::Structure(s) = item else { continue };
+        let (Some(Variant::Str(id)), Some(Variant::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
             continue;
         };
         let mut trigger = String::new();
         for (k, val) in props.iter() {
-            let val = if let Value::Value(inner) = val { &**inner } else { val };
-            if let (Value::Str(k), Value::Str(t)) = (k, val)
+            let val = if let Variant::Variant(inner) = val { &**inner } else { val };
+            if let (Variant::Str(k), Variant::Str(t)) = (k, val)
                 && k.as_str() == "trigger_description"
             {
                 trigger = t.to_string();
@@ -311,7 +315,7 @@ pub struct PortalSession {
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
     /// Taken by [`PortalSession::end_with`].
-    messages: Option<MessageIterator>,
+    messages: Option<MessageStream>,
 }
 
 impl PortalSession {
@@ -319,13 +323,12 @@ impl PortalSession {
     /// compositor closed it, or the portal or the bus went away. Watched from
     /// a thread of its own for as long as the client runs.
     pub fn end_with(&mut self, sharing: Sharing) -> Result<(), String> {
-        let messages = self.messages.take().ok_or("the session is watched already")?;
+        let mut messages = self.messages.take().ok_or("the session is watched already")?;
         let ours = self.handle.to_string();
         std::thread::Builder::new()
             .name("skynet-sharing".into())
             .spawn(move || {
-                for msg in messages {
-                    let Ok(msg) = msg else { break };
+                while let Some(Ok(msg)) = next(&mut messages) {
                     if let Some(why) = read_event(&msg, |event| portal::session_over(event, &ours)).flatten() {
                         return sharing.end(why);
                     }
@@ -338,30 +341,29 @@ impl PortalSession {
 
     fn notify<B>(&self, method: &str, body: &B) -> Result<(), String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + zbus::DynamicType,
     {
-        self.conn
-            .call_method(
-                Some(DESTINATION),
-                OBJECT,
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                method,
-                body,
-            )
-            .map(|_| ())
-            .map_err(e)
+        block_on(self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            method,
+            body,
+        ))
+        .map(|_| ())
+        .map_err(e)
     }
 }
 
 impl Drop for PortalSession {
     fn drop(&mut self) {
-        let _ = self.conn.call_method(
+        let _ = block_on(self.conn.call_method(
             Some(DESTINATION),
             &self.handle,
             Some("org.freedesktop.portal.Session"),
             "Close",
             &(),
-        );
+        ));
     }
 }
 
@@ -552,13 +554,13 @@ pub fn start_shortcut_monitor(tx: monitor::SignalSender) -> Result<(), String> {
     let mut p = Portal::connect()?;
     let session = p.create_session(GS)?;
     // Before the bind, so neither an activation nor an end is missed.
-    let messages = p.watch(&session)?;
+    let mut messages = p.watch(&session)?;
     let token = p.token();
     let mut o = Options::new();
-    o.insert("handle_token", Value::from(token.as_str()));
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop SkyNet (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
+    o.insert("handle_token", Variant::from(token.as_str()));
+    let mut props: HashMap<&str, Variant> = HashMap::new();
+    props.insert("description", Variant::from("Stop SkyNet (everything it is doing)"));
+    props.insert("preferred_trigger", Variant::from(monitor::STOP_SHORTCUT_TRIGGER));
     let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
     let results = p.request(
         GS,
@@ -574,8 +576,7 @@ pub fn start_shortcut_monitor(tx: monitor::SignalSender) -> Result<(), String> {
         .spawn(move || {
             let _keep = p;
             // Returning drops `tx`, which is a stop too.
-            for msg in messages {
-                let Ok(msg) = msg else { return };
+            while let Some(Ok(msg)) = next(&mut messages) {
                 let signal = read_event(&msg, |event| portal::shortcut_signal(event, session.as_str())).flatten();
                 if let Some(signal) = signal
                     && tx.send(signal).is_err()
