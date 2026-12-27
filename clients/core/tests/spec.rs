@@ -161,6 +161,7 @@ fn client_payloads_fit_the_spec() {
                 role: "field".into(),
                 title: "Name".into(),
                 after_cmd: Some("c_1".into()),
+                id: Some("f_1".into()),
             }),
         },
     );

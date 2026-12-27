@@ -142,6 +142,7 @@ pub struct FakeInput {
     /// a secure desktop is up: what is held stays held.
     pub release_blocked: Rc<RefCell<u32>>,
     confirmed: bool,
+    expected: Option<Focused>,
     typed: Option<usize>,
     stuck: bool,
 }
@@ -172,6 +173,7 @@ impl Default for FakeInput {
             release_retries: Rc::default(),
             release_blocked: Rc::default(),
             confirmed: false,
+            expected: None,
             typed: None,
             stuck: false,
         }
@@ -190,6 +192,12 @@ impl FakeInput {
         }
         let first = *self.focus_kind.borrow();
         crate::safety::secure_entry(first, self.confirmed).map_err(|e| (Vec::new(), e, 0))?;
+        if let Some(expected) = &self.expected {
+            let desk = self.desk.borrow();
+            if !desk.as_ref().and_then(|d| d.focus.as_ref()).is_some_and(|f| f.same(expected)) {
+                return Err((Vec::new(), crate::protocol::FOCUS_CHANGED.into(), 0));
+            }
+        }
         let later = self.focus_after_tab.borrow().unwrap_or(first);
         // A Tab or line break that went out moved the focus: from then on it is `later`.
         let moved = || {
@@ -226,6 +234,9 @@ impl Input for FakeInput {
     }
     fn confirm_secure_entry(&mut self, confirmed: bool) {
         self.confirmed = confirmed;
+    }
+    fn expect_focus(&mut self, expected: Option<Focused>) {
+        self.expected = expected;
     }
     fn tells_focus_kind(&self) -> bool {
         *self.tells_focus_kind.borrow()

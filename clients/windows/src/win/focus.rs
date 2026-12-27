@@ -21,16 +21,17 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element, UIA_AriaRolePropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_FrameworkIdPropertyId,
     UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
 };
+use windows::Win32::System::Variant::VariantToInt32Array;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_STYLE, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowDisplayAffinity,
-    GetWindowLongPtrW, IsWindowVisible,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, IsWindowVisible, WS_EX_DLGMODALFRAME,
 };
 use windows::core::BSTR;
 
 use super::{desktop, front, input, probe};
-use crate::bounded::{Later, Slots, later};
+use crate::bounded::{Later, Slots, bounded, later};
 use crate::uia::control;
 use crate::{apps, secure, uia, winlist};
 
@@ -38,9 +39,9 @@ use crate::{apps, secure, uia, winlist};
 /// each app: one that hangs is asked no more until that call came back.
 const READ_DEADLINE: Duration = Duration::from_secs(1);
 static READS: Slots = Slots::new(1);
-
-/// The most parents looked at for a dialog around the focus.
-const MAX_PARENTS: usize = 40;
+/// The same for the look right before a line is posted ([`now`]): a read for
+/// `client.state` that hangs, or just runs, does not stand in its way.
+static CHECKS: Slots = Slots::new(2);
 
 /// The app instance that process is now.
 fn binding(pid: u32) -> Option<TargetBinding> {
@@ -102,15 +103,7 @@ impl Read {
     /// focus in Drive; in Background the control of `target` they are posted
     /// to (`clicked`: the one clicked last).
     pub fn begin(mode: Mode, target: Option<TargetBinding>, clicked: Option<isize>) -> Read {
-        Read(match (mode, target) {
-            (Mode::Background, Some(t)) => Some(later(&READS, t.pid, READ_DEADLINE, move || posted_focus(t, clicked))),
-            (Mode::Drive, _) => {
-                // SAFETY: a plain read.
-                let h = unsafe { GetForegroundWindow() };
-                Some(later(&READS, probe::pid_of(h), READ_DEADLINE, system_focus))
-            }
-            _ => None,
-        })
+        Read(question(mode, target, clicked).map(|(app, work)| later(&READS, app, READ_DEADLINE, work)))
     }
 
     /// What it came to; None: not yet.
@@ -120,6 +113,38 @@ impl Read {
             Some(read) => read.answer().map(|a| a.unwrap_or(Focused::Unknown)),
         }
     }
+}
+
+/// What is asked for `mode`, and of which app.
+fn question(
+    mode: Mode,
+    target: Option<TargetBinding>,
+    clicked: Option<isize>,
+) -> Option<(u32, Box<dyn FnOnce() -> Focused + Send>)> {
+    match (mode, target) {
+        (Mode::Background, Some(t)) => Some((t.pid, Box::new(move || posted_focus(t, clicked)))),
+        // SAFETY: a plain read.
+        (Mode::Drive, _) => Some((probe::pid_of(unsafe { GetForegroundWindow() }), Box::new(system_focus))),
+        _ => None,
+    }
+}
+
+/// What keys go to, waited for, right before a line is posted that counts on
+/// it: the control `posted_to` (Background), else what has the system's focus
+/// (Drive). Unknown past the deadline, or once `stopped`.
+pub fn now(posted_to: Option<HWND>, stopped: &dyn Fn() -> bool) -> Focused {
+    let answer = match posted_to {
+        Some(h) => {
+            let (app, h) = (probe::pid_of(h), h.0 as isize);
+            bounded(&CHECKS, app, READ_DEADLINE, stopped, move || {
+                let _ = super::init(); // this thread's COM apartment
+                control(probe::hwnd(h))
+            })
+        }
+        // SAFETY: a plain read.
+        None => bounded(&CHECKS, probe::pid_of(unsafe { GetForegroundWindow() }), READ_DEADLINE, stopped, system_focus),
+    };
+    answer.unwrap_or(Focused::Unknown)
 }
 
 /// Drive: the element that has the system's focus, while the same window is
@@ -142,12 +167,16 @@ fn system_focus() -> Focused {
     if in_front() == front { focused } else { Focused::Unknown }
 }
 
-/// Background: the control of `target` keys are posted to. Only one that is
-/// itself what has the focus: a window that draws its controls itself (a
-/// browser, a Store app) does not say which of them has it.
+/// Background: the control of `target` keys are posted to.
 fn posted_focus(target: TargetBinding, clicked: Option<isize>) -> Focused {
     let _ = super::init(); // this thread's COM apartment
-    let Ok(h) = input::focus_window(target, clicked, false) else { return Focused::Unknown };
+    input::focus_window(target, clicked, false).map_or(Focused::Unknown, control)
+}
+
+/// The control `h`. Only one that is itself what has the focus: a window that
+/// draws its controls itself (a browser, a Store app) does not say which of
+/// them has it.
+fn control(h: HWND) -> Focused {
     if let Some(owner) = password_window(h) {
         return Focused::Password { owner };
     }
@@ -195,6 +224,7 @@ fn describe(
             UIA_BoundingRectanglePropertyId,
             UIA_FrameworkIdPropertyId,
             UIA_ClassNamePropertyId,
+            UIA_RuntimeIdPropertyId,
         ],
     )?;
     let e = find(&uia, &cache)?;
@@ -214,7 +244,10 @@ fn describe(
         let web = secure::web_framework(&text(e.CachedFrameworkId())) || secure::web_class(&text(e.CachedClassName()));
         let role = uia::role(control_type);
         let page = web && secure::bare_focus(control_type, false);
-        if !listed_role(role) || page || (whole && !single(control_type)) || hides(root) || in_dialog(&uia, &e, root) {
+        if !listed_role(role) || page || (whole && !single(control_type)) || !plain_window(root, owner) {
+            return None;
+        }
+        if !winlist::plainly_in(parents(&uia, &e)?, root.0 as isize) {
             return None;
         }
         // As in the element table: with a password field inside it is one.
@@ -231,6 +264,7 @@ fn describe(
             name: full_name(&text(e.CachedName()), &text(e.CachedHelpText())),
             owner,
             rect: [r.left, r.top, r.right - r.left, r.bottom - r.top].map(f64::from),
+            id: format!("{:x} {:?}", root.0 as isize, runtime_id(&e)?),
         })
     }
 }
@@ -238,12 +272,22 @@ fn describe(
 /// The element's name with its help text, which may say what the name does
 /// not (a bin for a name, "Delete" for the help): the gate judges by both.
 fn full_name(name: &str, help: &str) -> String {
-    let part = |t: &str| t.trim().chars().take(95).collect::<String>();
-    match (part(name), part(help)) {
-        (name, help) if help.is_empty() || name.contains(&help) => name,
-        (name, help) if name.is_empty() => help,
+    match (name.trim(), help.trim()) {
+        (name, help) if name.contains(help) => name.into(),
+        ("", help) => help.into(),
         (name, help) => format!("{name} ({help})"),
     }
+}
+
+/// What UI Automation tells this element from every other of its time by.
+fn runtime_id(e: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let (mut id, mut n) = ([0; 64], 0);
+    // SAFETY: a cached read, then a copy of its numbers into `id`.
+    unsafe {
+        let v = e.GetCachedPropertyValue(UIA_RuntimeIdPropertyId).ok()?;
+        VariantToInt32Array(&v, &mut id, &mut n).ok()?;
+    }
+    id.get(..n as usize).filter(|id| !id.is_empty()).map(<[i32]>::to_vec)
 }
 
 /// A control that is one window and has no parts that take the focus.
@@ -265,22 +309,25 @@ fn cached(uia: &IUIAutomation, properties: &[UIA_PROPERTY_ID]) -> Option<IUIAuto
     }
 }
 
-/// Whether the focus is in a dialog or in a window of its own inside `root`,
-/// so that its name alone does not say what it does, or under a password
-/// field, of which nothing is told. Yes when that cannot be told.
-fn in_dialog(uia: &IUIAutomation, e: &IUIAutomationElement, root: HWND) -> bool {
-    if probe::class_name(root) == "#32770" {
-        return true;
-    }
+/// The top-level window `root` is an ordinary one of `owner`: no dialog, none
+/// that belongs to another window (as dialogs do), and none that [`hides`].
+fn plain_window(root: HWND, owner: TargetBinding) -> bool {
     // SAFETY: plain queries. (Some programs own their main window through a hidden one.)
-    if unsafe { GetWindow(root, GW_OWNER).is_ok_and(|o| IsWindowVisible(o).as_bool()) } {
-        return true;
-    }
-    parent_dialog(uia, e, root).unwrap_or(true)
+    let (owned, ex) = unsafe {
+        (
+            GetWindow(root, GW_OWNER).is_ok_and(|o| IsWindowVisible(o).as_bool()),
+            GetWindowLongPtrW(root, GWL_EXSTYLE) as u32,
+        )
+    };
+    !owned
+        && ex & WS_EX_DLGMODALFRAME.0 == 0
+        && probe::class_name(root) != winlist::DIALOG_CLASS
+        && winlist::owner(&probe::raw_window(root)).0 == owner.pid
+        && !hides(root)
 }
 
-/// None: it could not be told.
-fn parent_dialog(uia: &IUIAutomation, e: &IUIAutomationElement, root: HWND) -> Option<bool> {
+/// What is around `e`, inside out, for [`winlist::plainly_in`].
+fn parents(uia: &IUIAutomation, e: &IUIAutomationElement) -> Option<impl Iterator<Item = Option<winlist::Parent>>> {
     let cache = cached(
         uia,
         &[
@@ -291,32 +338,27 @@ fn parent_dialog(uia: &IUIAutomation, e: &IUIAutomationElement, root: HWND) -> O
             UIA_IsPasswordPropertyId,
         ],
     )?;
-    // SAFETY: steps up from an element of this client, then cached reads.
-    unsafe {
-        let walker = uia.ControlViewWalker().ok()?;
-        let mut here = e.clone();
-        for _ in 0..MAX_PARENTS {
-            here = match walker.GetParentElementBuildCache(&here, &cache) {
-                Ok(parent) => parent,
-                Err(none) if input::nothing_found(&none) => return Some(false),
-                Err(_) => return None,
-            };
-            let top = here.CachedNativeWindowHandle().is_ok_and(|h| h == root);
+    // SAFETY: a walker of this client.
+    let walker = unsafe { uia.ControlViewWalker() }.ok()?;
+    let mut here = e.clone();
+    let mut step = move || {
+        // SAFETY: one step up from an element of this client, then cached reads.
+        // Above the desktop there is nothing: an error like any other here.
+        unsafe {
+            here = walker.GetParentElementBuildCache(&here, &cache).ok()?;
+            let window = here.CachedNativeWindowHandle().unwrap_or_default();
             let aria = here.CachedAriaRole().unwrap_or_default().to_string().to_ascii_lowercase();
             let dialog = here.GetCachedPropertyValue(UIA_IsDialogPropertyId);
-            if (!top && here.CachedControlType().ok()?.0 == control::WINDOW)
-                || here.CachedIsPassword().ok()?.as_bool()
-                || aria.contains("dialog")
-                || dialog.is_ok_and(|v| bool::try_from(&v).unwrap_or(false))
-            {
-                return Some(true);
-            }
-            if top {
-                return Some(false);
-            }
+            Some(winlist::Parent {
+                window: window.0 as isize,
+                class: if window.0.is_null() { String::new() } else { probe::class_name(window) },
+                is_window: here.CachedControlType().ok()?.0 == control::WINDOW,
+                dialog: aria.contains("dialog") || dialog.is_ok_and(|v| bool::try_from(&v).unwrap_or(false)),
+                password: here.CachedIsPassword().ok()?.as_bool(),
+            })
         }
-        None
-    }
+    };
+    Some(std::iter::from_fn(move || Some(step())))
 }
 
 #[cfg(test)]
@@ -329,7 +371,6 @@ mod tests {
         assert_eq!(full_name("", "Delete item"), "Delete item");
         assert_eq!(full_name("\u{e74d}", "Delete item"), "\u{e74d} (Delete item)");
         assert_eq!(full_name("Save as", "Save"), "Save as");
-        let long = full_name(&"n".repeat(500), &"h".repeat(500));
-        assert!(long.len() < 200 && long.ends_with("h)"), "neither pushes the other out");
+        assert_eq!(full_name(&"n".repeat(500), "Delete").len(), 509, "never cut: too long is not told at all");
     }
 }

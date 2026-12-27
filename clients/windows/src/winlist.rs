@@ -286,6 +286,43 @@ pub fn top_at<'a>(raws: &'a [RawWindow], [x, y]: [i32; 2], through: &dyn Fn(isiz
     })
 }
 
+/// Whether a focused element sits plainly in the top-level window `root`:
+/// `parents` are what is around it, inside out (None: one could not be read).
+/// Not in a dialog or another window inside it (what a button there does its
+/// name alone does not say: "OK" may delete), not under a password field, and
+/// not when `root` is never met (a popup in a window of its own).
+pub fn plainly_in(parents: impl Iterator<Item = Option<Parent>>, root: isize) -> bool {
+    /// The most parents looked at.
+    const MAX_PARENTS: usize = 40;
+    for p in parents.take(MAX_PARENTS) {
+        let Some(p) = p else { return false };
+        let top = p.window == root;
+        if p.dialog || p.password || (p.is_window && !top) || p.class == DIALOG_CLASS {
+            return false;
+        }
+        if top {
+            return true;
+        }
+    }
+    false
+}
+
+/// The class of Windows' own dialogs.
+pub const DIALOG_CLASS: &str = "#32770";
+
+/// What UI Automation says of one element around the focus.
+#[derive(Debug, Clone, Default)]
+pub struct Parent {
+    /// Its window handle, 0 without one, and that window's class.
+    pub window: isize,
+    pub class: String,
+    /// Its control type is Window.
+    pub is_window: bool,
+    /// It says it is a dialog (IsDialog, or its ARIA role).
+    pub dialog: bool,
+    pub password: bool,
+}
+
 /// The child a real click reaches among a window's children under the
 /// point (topmost first, each with whether it is [`click_through`]): the
 /// first solid one, else the first click-through one (nothing below it).
@@ -507,6 +544,49 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_click_lands_in_the_topmost_window_it_does_not_pass_through() {
+        let mut minimized = raw(1, 1, [0, 0, 500, 500]);
+        minimized.iconic = true;
+        let mut cloaked = raw(2, 2, [0, 0, 500, 500]);
+        cloaked.cloaked = true;
+        // An overlay, a window left of the main monitor, and one below both.
+        let all = [minimized, cloaked, raw(3, 3, [-500, -500, 500, 500]), raw(4, 4, [-300, 0, 0, 200]), raw(5, 5, [-400, 0, 400, 400])];
+        let at = |p: [i32; 2]| top_at(&all, p, &|h| h == 3).map(|w| w.hwnd);
+        assert_eq!(at([-300, 0]), Some(4), "its first pixel");
+        assert_eq!(at([-1, 199]), Some(4));
+        assert_eq!(at([0, 199]), Some(5), "its right edge is outside");
+        assert_eq!(at([-1, 200]), Some(5), "and its bottom edge");
+        assert_eq!(at([400, 10]), None, "only what is not there, not shown or passed through");
+        assert_eq!(top_at(&all, [400, 10], &|_| false).map(|w| w.hwnd), Some(3));
+    }
+
+    #[test]
+    fn a_focus_counts_only_plainly_in_its_window() {
+        const ROOT: isize = 7;
+        let root = || Parent { window: ROOT, is_window: true, class: "Editor".into(), ..Default::default() };
+        let pane = Parent::default;
+        let placed = |chain: Vec<Option<Parent>>| plainly_in(chain.into_iter(), ROOT);
+        assert!(placed(vec![Some(root())]));
+        assert!(placed(vec![Some(pane()), Some(pane()), Some(root()), None]), "nothing above it matters");
+        // The window is never met: a popup in a top-level window of its own.
+        assert!(!placed(vec![]) && !placed(vec![Some(pane())]));
+        assert!(!placed(vec![Some(Parent { window: 8, ..root() })]));
+        assert!(!placed(vec![Some(pane()), None, Some(root())]), "a step could not be read");
+        assert!(!placed((0..50).map(|_| Some(pane())).chain([Some(root())]).collect()), "too deep to tell");
+        // A dialog, a window or a password field around it, also when that is the window itself.
+        for around in [
+            Parent { dialog: true, ..pane() },
+            Parent { password: true, ..pane() },
+            Parent { is_window: true, ..pane() },
+            Parent { window: 9, class: DIALOG_CLASS.into(), ..pane() },
+        ] {
+            assert!(!placed(vec![Some(around.clone()), Some(root())]), "{around:?}");
+        }
+        assert!(!placed(vec![Some(Parent { dialog: true, ..root() })]));
+        assert!(!placed(vec![Some(Parent { class: DIALOG_CLASS.into(), ..root() })]));
     }
 
     #[test]

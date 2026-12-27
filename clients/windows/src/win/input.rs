@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use skynet_client_core::backend::{Focused, FrontApp, Input};
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
-use skynet_client_core::protocol::{FocusKind, Mode};
+use skynet_client_core::protocol::{FOCUS_CHANGED, FocusKind, Mode};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -96,6 +96,17 @@ pub struct WinInput {
     focus_moved: Option<Instant>,
     /// The focus being read for `client.state` (`Input::begin_focus_read`).
     focus_read: Option<focus::Read>,
+    /// What must have the focus for this line (`Input::expect_focus`).
+    expected: Option<Focused>,
+}
+
+/// `expected` has the focus right now, as far as it can be told in time: the
+/// system's, or in Background it is `posted_to`, the control the keys go to.
+fn still_focused(expected: &Option<Focused>, posted_to: Option<HWND>, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+    match expected {
+        Some(e) if !focus::now(posted_to, stopped).same(e) => Err(FOCUS_CHANGED.into()),
+        _ => Ok(()),
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -870,7 +881,8 @@ impl WinInput {
                     Some(h) => h?,
                     None => focus_window(target, clicked, just)?,
                 };
-                if let Err(e) = safety::secure_entry(kind, secure_ok) {
+                let there = || still_focused(&self.expected, Some(h), &stopped);
+                if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
                     self.typed = Some(sent);
                     return Err(e);
                 }
@@ -890,7 +902,8 @@ impl WinInput {
                     if stopped() && !background::completes(&m) {
                         return Err(safety::STOPPED_BY_USER.into());
                     }
-                    if let Err(e) = safety::secure_entry(kind, secure_ok) {
+                    let there = || still_focused(&self.expected, Some(h), &stopped);
+                    if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
                         self.typed = Some(sent);
                         return Err(e);
                     }
@@ -1101,6 +1114,7 @@ impl WinInput {
         }
         let (screen, layout) = screen_and_layout();
         let (stop, secure_ok) = (self.stop.clone(), self.secure_ok);
+        let expected = self.expected.clone();
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
         let mut refused_at = None;
@@ -1110,7 +1124,9 @@ impl WinInput {
             if stopped() {
                 return Err(safety::STOPPED_BY_USER.to_string());
             }
-            safety::secure_entry(kind, secure_ok).inspect_err(|_| refused_at = Some(sent))
+            safety::secure_entry(kind, secure_ok)
+                .and_then(|()| still_focused(&expected, None, &stopped))
+                .inspect_err(|_| refused_at = Some(sent))
         };
         if safety::enters_keys(events) {
             // Keys go to whatever has the focus: never a password field the
@@ -1204,6 +1220,10 @@ impl Input for WinInput {
 
     fn tells_state(&self) -> bool {
         true
+    }
+
+    fn expect_focus(&mut self, expected: Option<Focused>) {
+        self.expected = expected;
     }
 
     fn front_app(&mut self) -> Option<FrontApp> {

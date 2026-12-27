@@ -715,6 +715,7 @@ impl<T: Transport> Client<T> {
         let read = if self.state.unread() { Focused::Unknown } else { self.b.input.focus_read()? };
         let region = self.newest_mapping().map(|m| m.region);
         let focus = privacy::focus_for_wire(&read, &self.cfg.scope, region, self.state.after());
+        let focus = focus.and_then(|f| self.state.tellable(&read, f));
         Some(self.state.read_over(focus))
     }
 
@@ -1069,7 +1070,7 @@ impl<T: Transport> Client<T> {
                 (self.planning, self.refusing, self.before_stop) = (false, false, None);
                 (self.paused, self.requested, self.owed) = (false, false, 0);
                 self.takes_pointer = c.request_pointer;
-                self.state.begin(c.request_pointer && self.b.input.tells_state());
+                self.state.begin(c.request_pointer && self.b.input.tells_state(), c.expect_focus);
             }
             BrainEvent::Label(l) => {
                 let planning = matches!(l.label.as_str(), "Thinking" | "Working");
@@ -1100,6 +1101,9 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    if self.state.on && !self.stopped && !self.state.told_held(&self.b.input.held()) {
+                        self.tell_state(false)?;
+                    }
                 }
                 self.labels.push(l.label.clone());
                 keep_newest(&mut self.labels);
@@ -1279,6 +1283,10 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            // After a long wait here the focus told last counts no more.
+            if self.state.expire() {
+                self.tell_state(false)?;
+            }
             let result = self.execute(&c);
             self.state.ran(&c.cmd_id, &c.line);
             self.finished.push(result);
@@ -1390,10 +1398,17 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        // Nobody was asked, because that element had the focus: only if it still has.
+        let expected = match &c.expect_focus {
+            Some(id) => Some(self.state.expected(id).ok_or(FOCUS_CHANGED)?),
+            None => None,
+        };
+        self.b.input.expect_focus(expected);
         // A password field takes keys only for a line the user confirmed for it.
         self.b.input.confirm_secure_entry(c.secure_ok == Some(true));
         let posted = self.b.input.post(&events, self.cfg.mode, target);
         self.b.input.confirm_secure_entry(false);
+        self.b.input.expect_focus(None);
         let typed = self.b.input.take_typed();
         if posted.is_err() {
             self.typed = typed;

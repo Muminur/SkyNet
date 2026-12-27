@@ -723,6 +723,7 @@ impl Session {
             "decider": self.cfg.decider,
             "voice_local": crate::stt::voice_stays_local(&self.cfg),
             "request_pointer": true,
+            "expect_focus": true,
         });
         if routines {
             created["routines"] = json!(true);

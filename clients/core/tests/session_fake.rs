@@ -100,6 +100,7 @@ fn told_session(mode: Mode, private: bool, new_brain: bool, desk: FakeDesk) -> (
     let mut created = json!({"session": "s_1", "brain": "skynet/0.2"});
     if new_brain {
         created["request_pointer"] = json!(true);
+        created["expect_focus"] = json!(true);
     }
     let mut s = session_created(mode, private, created, |_, h| *h.desk.borrow_mut() = Some(desk));
     s.0.cfg.drive_consent = mode == Mode::Drive;
@@ -111,7 +112,7 @@ fn front(owner: TargetBinding, name: &str) -> Option<FrontApp> {
 }
 
 fn focused(owner: TargetBinding, role: &str, name: &str) -> Option<Focused> {
-    Some(Focused::Element { role: role.into(), name: name.into(), owner, rect: [200.0, 200.0, 90.0, 20.0] })
+    Some(Focused::Element { role: role.into(), name: name.into(), owner, rect: [200.0, 200.0, 90.0, 20.0], id: "1".into() })
 }
 
 /// What was sent up to and with the first `kind`, by kind, frames left out.
@@ -1324,7 +1325,8 @@ fn a_request_goes_with_the_state_and_the_pointer() {
     assert_eq!(sent[0].0, "client.state");
     assert_eq!(
         sent[0].1,
-        json!({"held": [], "frontmost_app": "FixtureApp", "drive_consent": true, "ax_focus": {"role": "field", "title": "Name"}})
+        json!({"held": [], "frontmost_app": "FixtureApp", "drive_consent": true,
+               "ax_focus": {"role": "field", "title": "Name", "id": "f_1"}})
     );
     assert_eq!(sent[1].1, json!({"text": "click", "pointer": {"x": 300.0, "y": 200.0}}));
     assert_eq!(h.desk.borrow().as_ref().unwrap().reads, [(Mode::Drive, Some(APP))]);
@@ -1411,7 +1413,7 @@ fn a_password_field_is_told_as_one_and_an_unread_focus_as_none() {
     // It is told once it is read.
     h.desk.borrow_mut().as_mut().unwrap().focus = focused(APP, "button", "Save");
     let later = states(&mut c, &mut brain, Duration::from_millis(100));
-    assert_eq!(later.last().unwrap()["ax_focus"], json!({"role": "button", "title": "Save"}));
+    assert_eq!(later.last().unwrap()["ax_focus"], json!({"role": "button", "title": "Save", "id": "f_1"}));
 }
 
 /// After a command the focus is read again, with the command it came after,
@@ -1428,19 +1430,24 @@ fn the_state_follows_commands_and_rests_with_them() {
     c.pump(T).unwrap();
     let sent = sent_until(&mut brain, "computer.command.results");
     assert_eq!((sent[0].0.as_str(), &sent[0].1["held"]), ("client.state", &json!(["shift"])), "{sent:?}");
-    assert_eq!(sent[0].1.get("ax_focus"), None, "from before the command");
+    assert_eq!(sent[0].1["ax_focus"]["id"], "f_1", "Shift leaves the focus where it is");
     brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0002", "line": "release shift", "mode": "drive"}]}));
     c.pump(T).unwrap();
     assert_eq!(sent_until(&mut brain, "computer.command.results")[0].1["held"], json!([]));
 
-    // Not before the brain trusts it: the app may still be moving it.
+    // After a line that may move the focus it is not looked at before the
+    // brain trusts it: the app may still be moving it.
+    brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0003", "line": "press tab", "mode": "drive"}]}));
+    c.pump(T).unwrap();
+    sent_until(&mut brain, "computer.command.results");
     let reads = |h: &FakeHandles| h.desk.borrow().as_ref().unwrap().reads.len();
     let before = reads(&h);
-    assert!(states(&mut c, &mut brain, Duration::from_millis(900)).is_empty());
+    let told = states(&mut c, &mut brain, Duration::from_millis(900));
+    assert!(told.len() == 1 && told[0].get("ax_focus").is_none(), "unknown meanwhile: {told:?}");
     assert_eq!(reads(&h), before);
     let told = states(&mut c, &mut brain, Duration::from_millis(800));
     let want = json!({"held": [], "frontmost_app": "Editor", "drive_consent": true,
-                      "ax_focus": {"role": "field", "title": "Name", "after_cmd": "c_0002"}});
+                      "ax_focus": {"role": "field", "title": "Name", "after_cmd": "c_0003", "id": "f_1"}});
     assert_eq!(told, [want]);
     assert_eq!(reads(&h), before + 1);
     // Then nobody looks, and the focus is taken back: the person may move it.
@@ -1484,6 +1491,93 @@ fn a_request_does_not_go_with_a_focus_from_before_it() {
     for (kind, data) in sent_until(&mut brain, "input.text.append") {
         assert!(kind != "client.state" || data.get("ax_focus").is_none(), "{data}");
     }
+}
+
+/// A line nobody was asked about because of the focus told is posted only
+/// while that very element has the focus.
+#[test]
+fn a_line_that_counts_on_the_focus_is_posted_only_there() {
+    let name = || focused(APP, "field", "Name");
+    let other = |id: &str| match name() {
+        Some(Focused::Element { role, name, owner, rect, .. }) => Some(Focused::Element { role, name, owner, rect, id: id.into() }),
+        f => f,
+    };
+    for (now, id, posts) in [
+        (name(), "f_1", true),
+        (other("2"), "f_1", false),
+        (focused(APP, "button", "Delete all"), "f_1", false),
+        (Some(Focused::Unknown), "f_1", false),
+        (None, "f_1", false),
+        (name(), "f_7", false),
+    ] {
+        let desk = FakeDesk { front: front(APP, "Editor"), focus: name(), ..Default::default() };
+        let (mut c, mut brain, h) = told_session(Mode::Drive, false, true, desk);
+        c.capture_for_request().unwrap();
+        c.send_text("enter it").unwrap();
+        assert_eq!(sent_until(&mut brain, "input.text.append")[0].1["ax_focus"]["id"], "f_1");
+        // The app opens its own dialog; the session has not looked since.
+        h.desk.borrow_mut().as_mut().unwrap().focus = now.clone();
+        let r = command(&mut brain, &mut c, json!([{"cmd_id": "c_0001", "line": "press return", "mode": "drive", "expect_focus": id}]));
+        assert_eq!(r[0]["ok"], posts, "{now:?} {id}: {r:?}");
+        assert_eq!(h.posted.borrow().is_empty(), !posts, "{now:?} {id}");
+        if !posts {
+            assert_eq!(r[0]["error"], FOCUS_CHANGED);
+            // Confirmed by the person: it goes where the focus is.
+            let r = command(&mut brain, &mut c, json!([{"cmd_id": "c_0001", "line": "press return", "mode": "drive"}]));
+            assert_eq!((&r[0]["ok"], h.posted.borrow().is_empty()), (&json!(true), false));
+        }
+    }
+}
+
+/// The session's thread was held up for so long that the focus told counts no
+/// more: it is taken back before the waiting line runs, which posts nothing.
+#[test]
+fn an_old_focus_is_taken_back_before_a_waiting_line_runs() {
+    let desk = FakeDesk { front: front(APP, "Editor"), focus: focused(APP, "field", "Name"), ..Default::default() };
+    let (mut c, mut brain, h) = told_session(Mode::Drive, false, true, desk);
+    c.capture_for_request().unwrap();
+    c.send_text("enter it").unwrap();
+    sent_until(&mut brain, "input.text.append");
+    brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0001", "line": "press return", "mode": "drive", "expect_focus": "f_1"}]}));
+    std::thread::sleep(Duration::from_millis(2600));
+    c.pump(T).unwrap();
+    let sent = sent_until(&mut brain, "computer.command.results");
+    assert_eq!((sent[0].0.as_str(), sent[0].1.get("ax_focus")), ("client.state", None), "{sent:?}");
+    assert_eq!(sent.last().unwrap().1["results"][0]["error"], FOCUS_CHANGED);
+    assert!(h.posted.borrow().is_empty());
+}
+
+/// A brain that takes the state but would not have the focus checked (the
+/// Python one) is told of a password field and of no other focus.
+#[test]
+fn a_brain_that_does_not_have_the_focus_checked_hears_of_password_fields_only() {
+    for (focus, told) in [
+        (focused(APP, "field", "Name"), None),
+        (Some(Focused::Password { owner: APP }), Some(json!({"role": "password", "title": ""}))),
+    ] {
+        let desk = FakeDesk { front: front(APP, "Editor"), focus, ..Default::default() };
+        let created = json!({"session": "s_1", "brain": "skynet/0.2", "request_pointer": true});
+        let (mut c, mut brain, _) = session_created(Mode::Drive, false, created, |_, h| *h.desk.borrow_mut() = Some(desk));
+        c.capture_for_request().unwrap();
+        c.send_text("enter it").unwrap();
+        let sent = sent_until(&mut brain, "input.text.append");
+        assert_eq!((sent[0].1.get("ax_focus"), &sent[0].1["frontmost_app"]), (told.as_ref(), &json!("Editor")));
+    }
+}
+
+/// The end of a task lets go of what is held, and the brain is told so.
+#[test]
+fn keys_let_go_of_with_a_label_are_told() {
+    let (mut c, mut brain, _) = told_session(Mode::Drive, false, true, FakeDesk::default());
+    c.capture_for_request().unwrap();
+    c.send_text("hold it").unwrap();
+    sent_until(&mut brain, "input.text.append");
+    brain.say("computer.commands", json!({"cmds": [{"cmd_id": "c_0001", "line": "hold shift", "mode": "drive"}]}));
+    c.pump(T).unwrap();
+    assert_eq!(sent_until(&mut brain, "computer.command.results")[0].1["held"], json!(["shift"]));
+    brain.say("computer.label.updated", json!({"label": "Listening"}));
+    let told = states(&mut c, &mut brain, Duration::from_millis(60));
+    assert_eq!(told[0]["held"], json!([]), "{told:?}");
 }
 
 /// While the brain plans, a change is told within about a second; the same

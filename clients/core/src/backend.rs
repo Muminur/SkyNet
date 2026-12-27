@@ -108,10 +108,24 @@ pub struct FrontApp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Focused {
     /// `role` as in [`crate::privacy::AxNode`], `rect` in global points.
-    Element { role: String, name: String, owner: TargetBinding, rect: [f64; 4] },
+    /// `id`: what the OS tells this very element and its window from others by.
+    Element { role: String, name: String, owner: TargetBinding, rect: [f64; 4], id: String },
     Password { owner: TargetBinding },
     /// Not read in time, or there is nothing to tell by.
     Unknown,
+}
+
+impl Focused {
+    /// Both are the same known element, wherever it is by now.
+    pub fn same(&self, other: &Focused) -> bool {
+        match (self, other) {
+            (
+                Focused::Element { role, name, owner, id, .. },
+                Focused::Element { role: role2, name: name2, owner: owner2, id: id2, .. },
+            ) => !id.is_empty() && (role, name, owner, id) == (role2, name2, owner2, id2),
+            _ => false,
+        }
+    }
 }
 
 /// Where the pointer was when the person asked for something, in global
@@ -151,6 +165,13 @@ pub trait Input {
     fn focus_kind(&mut self, _mode: Mode, _target: Option<TargetBinding>) -> FocusKind {
         FocusKind::Unknown
     }
+    /// What must have the focus for the lines posted from now on; None: they
+    /// need not care. Read anew after the password-field check, right before
+    /// the first key, and again before each later part of typed text; another
+    /// focus, or one that is not known in time, refuses the line with
+    /// `protocol::FOCUS_CHANGED`. Only asked of a backend that
+    /// [`Input::tells_state`].
+    fn expect_focus(&mut self, _expected: Option<Focused>) {}
     /// Whether this backend can tell the app in front and the focus
     /// ([`Input::front_app`], [`Input::focus_read`]): the session then sends
     /// `client.state`.

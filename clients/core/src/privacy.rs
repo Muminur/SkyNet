@@ -319,9 +319,12 @@ pub fn focus_for_wire(focused: &Focused, scope: &CaptureScope, region: Option<[f
     let ours = |owner: &TargetBinding| scope.binding().is_none_or(|b| b == *owner);
     match focused {
         Focused::Password { owner } if ours(owner) => {
-            Some(AxFocus { role: AxFocus::PASSWORD.into(), title: String::new(), after_cmd: after })
+            Some(AxFocus { role: AxFocus::PASSWORD.into(), title: String::new(), after_cmd: after, id: None })
         }
-        Focused::Element { role, name, owner, rect } if ours(owner) && listed_role(role) => {
+        // (A name too long to be told in full may end in what the gate looks for.)
+        Focused::Element { role, name, owner, rect, .. }
+            if ours(owner) && listed_role(role) && name.trim().chars().count() <= MAX_STATE_NAME =>
+        {
             let ([x, y, w, h], r) = (region?, rect);
             let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
             let shown = x <= cx && cx < x + w && y <= cy && cy < y + h;
@@ -329,7 +332,7 @@ pub fn focus_for_wire(focused: &Focused, scope: &CaptureScope, region: Option<[f
             let text = matches!(role.as_str(), "field" | "combobox" | "document" | "terminal");
             // (A glyph is no name either: the brain leaves it out.)
             let named = title.chars().any(char::is_alphanumeric);
-            (shown && (text || named)).then(|| AxFocus { role: role.clone(), title, after_cmd: after })
+            (shown && (text || named)).then(|| AxFocus { role: role.clone(), title, after_cmd: after, id: None })
         }
         _ => None,
     }
@@ -519,6 +522,7 @@ mod tests {
             name: name.into(),
             owner,
             rect: [x, 10.0, 80.0, 20.0],
+            id: "1".into(),
         };
         let told = |f: Focused, scope: &CaptureScope| {
             focus_for_wire(&f, scope, region, Some("c_1".into())).map(|f| (f.role, f.title))
@@ -540,7 +544,7 @@ mod tests {
         }
         assert_eq!(told(el("field", "Dear diary", OTHER, 0.0), &full), some("field", "Dear diary"));
         assert_eq!(focus_for_wire(&el("field", "x", APP, 0.0), &full, None, None), None, "no frame yet");
-        let long = told(el("row", &"x".repeat(500), APP, 0.0), &private).unwrap().1;
-        assert_eq!(long.len(), MAX_STATE_NAME);
+        let named = |n: usize| told(el("row", &"x".repeat(n), APP, 0.0), &private);
+        assert!(named(MAX_STATE_NAME).is_some() && named(MAX_STATE_NAME + 1).is_none(), "told whole or not at all");
     }
 }

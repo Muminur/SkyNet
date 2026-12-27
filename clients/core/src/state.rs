@@ -11,6 +11,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::backend::Focused;
+use crate::lines;
+use crate::plan::key_name;
 use crate::privacy::TargetBinding;
 use crate::protocol::{AxFocus, ClientState};
 
@@ -49,6 +52,10 @@ struct Read {
 pub(crate) struct StateLane {
     /// The brain takes what this client sends, and the backend can tell.
     pub on: bool,
+    /// It has the client check a focus it counts on (`WireCommand::expect_focus`).
+    checks: bool,
+    /// The element told last, and the number in its `AxFocus::id`.
+    element: Option<(u64, Focused)>,
     told: Option<ClientState>,
     looked: Option<Instant>,
     soon: Option<Instant>,
@@ -67,8 +74,33 @@ pub(crate) struct StateLane {
 
 impl StateLane {
     /// A session begins: nothing was told yet.
-    pub fn begin(&mut self, on: bool) {
-        *self = StateLane { on, ..StateLane::default() };
+    pub fn begin(&mut self, on: bool, checks: bool) {
+        *self = StateLane { on, checks, ..StateLane::default() };
+    }
+
+    /// `focus` as it is told, `read` being what it was made from: with an id,
+    /// which stays the same for as long as the element does. None for a brain
+    /// that would count on it unchecked, but for a password field.
+    pub fn tellable(&mut self, read: &Focused, focus: AxFocus) -> Option<AxFocus> {
+        if focus.role == AxFocus::PASSWORD {
+            return Some(focus);
+        }
+        if !self.checks {
+            return None;
+        }
+        let n = match &self.element {
+            Some((n, last)) if last.same(read) => *n,
+            Some((n, _)) => n + 1,
+            None => 1,
+        };
+        self.element = Some((n, read.clone()));
+        Some(AxFocus { id: Some(format!("f_{n}")), ..focus })
+    }
+
+    /// The element told as `id`, while that still counts.
+    pub fn expected(&self, id: &str) -> Option<Focused> {
+        let told = self.focus.as_ref()?.id.as_deref() == Some(id);
+        self.element.as_ref().filter(|_| told).map(|(_, f)| f.clone())
     }
 
     /// The command `id` ran. When it may have moved the focus, what had it
@@ -77,7 +109,7 @@ impl StateLane {
     pub fn ran(&mut self, id: &str, line: &str) {
         let now = Instant::now();
         self.last_cmd = Some(id.to_string());
-        if !matches!(line.split_whitespace().next(), Some("move" | "scroll" | "wait")) {
+        if !leaves_focus(line) {
             (self.focus, self.read) = (None, None);
             self.settled = Some(now + SETTLE);
         }
@@ -208,6 +240,21 @@ impl StateLane {
     }
 }
 
+/// A line after which the focus is where it was: what the brain's
+/// `moves_focus` says no to. Any line this does not know may move it.
+fn leaves_focus(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some("move" | "scroll" | "copy") => true,
+        Some("press" | "hold" | "release") => {
+            let mut keys = words.flat_map(|w| w.split('+')).peekable();
+            let modifier = |k: &str| matches!(key_name(k).as_str(), "shift" | "control" | "option" | "cmd" | "fn");
+            keys.peek().is_some() && keys.all(modifier)
+        }
+        _ => lines::parse(line).is_ok_and(|l| !l.posts_input()) || crate::draw::verb_of(line).is_some(),
+    }
+}
+
 /// The brain's own comparison of the app asked for with the app in front
 /// ("Chrome" is "Google Chrome").
 fn alike(a: &str, b: &str) -> bool {
@@ -225,7 +272,7 @@ mod tests {
     #[test]
     fn nothing_is_looked_at_while_nothing_runs() {
         let mut s = StateLane::default();
-        s.begin(true);
+        s.begin(true, true);
         assert_eq!((s.wait(false), s.due(false)), (None, false));
         assert!(s.due(true), "the brain plans: at once");
         assert!(!s.look(false));
@@ -250,21 +297,22 @@ mod tests {
         assert!(s.reading());
         s.ran("c_3", "press tab");
         assert!(!s.reading());
-        s.begin(false);
+        s.begin(false, false);
         assert_eq!(s.wait(true), None, "a brain that does not take it");
     }
 
     #[test]
     fn a_focus_counts_only_while_it_is_looked_at() {
         let mut s = StateLane::default();
-        s.begin(true);
-        let field = || Some(AxFocus { role: "field".into(), title: "Name".into(), after_cmd: None });
+        s.begin(true, true);
+        let field = || Some(AxFocus { role: "field".into(), title: "Name".into(), after_cmd: None, id: Some("f_1".into()) });
         s.reads(false, true);
         assert!(!s.read_over(field()));
         assert!(!s.expire() && s.focus() == field());
         assert!(s.wait(false).is_some_and(|t| t <= FRESH), "somebody has to take it back");
         s.stale = Some(Instant::now());
         assert!(s.expire() && s.focus().is_none() && !s.expire());
+        assert_eq!(s.expected("f_1"), None);
         assert_eq!(s.wait(false), None);
         // An answer that is late, or was never asked for, is none.
         s.reads(false, false);
@@ -272,6 +320,44 @@ mod tests {
         s.reads(false, true);
         s.read.as_mut().unwrap().begun -= READ_MOST;
         assert!(s.unread());
+    }
+
+    #[test]
+    fn only_lines_that_may_move_the_focus_make_it_unknown() {
+        for line in ["say \"Submitting\"", "note \"x\"", "inspect 1 2 3 4", "wait 100", "move 1 2", "scroll 1 2 0 3", "hold shift", "release ctrl"] {
+            assert!(leaves_focus(line), "{line}");
+        }
+        for line in ["press return", "press tab", "press shift+tab", "type \"a\"", "click 1 2", "press #3", "type #3 \"a\"", "open \"X\"", "hold mouse", "hold return", "release all", "press", "gibberish"] {
+            assert!(!leaves_focus(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_element_keeps_its_id_and_another_never_gets_it() {
+        let read = |id: &str| Focused::Element {
+            role: "field".into(),
+            name: "Name".into(),
+            owner: A,
+            rect: [0.0; 4],
+            id: id.into(),
+        };
+        let wire = || AxFocus { role: "field".into(), title: "Name".into(), after_cmd: None, id: None };
+        let mut s = StateLane::default();
+        s.begin(true, true);
+        let mut ids = vec![];
+        for id in ["a", "a", "b", "a"] {
+            let told = s.tellable(&read(id), wire());
+            ids.push(told.as_ref().unwrap().id.clone().unwrap());
+            s.read_over(told);
+        }
+        assert_eq!(ids, ["f_1", "f_1", "f_2", "f_3"]);
+        assert!(s.expected("f_3").is_some_and(|f| f.same(&read("a"))));
+        assert_eq!((s.expected("f_2"), s.expected("")), (None, None), "only the one told last");
+        assert!(!read("").same(&read("")), "nothing to tell it by");
+        // A brain that would not have it checked hears of a password field only.
+        s.begin(true, false);
+        assert_eq!(s.tellable(&read("a"), wire()), None);
+        assert!(s.tellable(&Focused::Password { owner: A }, AxFocus { role: AxFocus::PASSWORD.into(), ..wire() }).is_some());
     }
 
     #[test]

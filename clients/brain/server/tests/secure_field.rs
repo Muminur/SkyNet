@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use common::{Mock, Reply, serve, sse};
 use serde_json::{Value, json};
-use skynet_protocol::{CONFIRM_SECURE_UNCHECKED, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_KEYS};
+use skynet_protocol::{CONFIRM_SECURE_UNCHECKED, FOCUS_CHANGED, NOT_SECURE_FIELD, SECURE_FIELD_ELEMENT, SECURE_FIELD_KEYS};
 use tungstenite::{Message, WebSocket};
 
 const SECURE_ENTRY: &str = "enters text into a password field";
@@ -129,6 +129,8 @@ struct Client {
     once: Vec<(&'static str, bool, &'static str, u64)>,
     /// Answers to the confirm pills, in order, before `yes` answers the rest.
     answers: Vec<bool>,
+    /// Every line sent with an `expect_focus`, and that.
+    expected: Vec<(String, String)>,
 }
 
 impl Client {
@@ -143,7 +145,7 @@ impl Client {
         let url = format!("ws://127.0.0.1:{}/v1/session", b.port);
         let ws = tungstenite::client::client(url, stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let mut c = Client { ws, seq: 0, seen: vec![], yes, lines: vec![], focus_secure: false, fail: vec![], kind, once: vec![], answers: vec![] };
+        let mut c = Client { ws, seq: 0, seen: vec![], yes, lines: vec![], focus_secure: false, fail: vec![], kind, once: vec![], answers: vec![], expected: vec![] };
         let capabilities = if kind.is_some() { json!(["ax.query", "ax.elements", "focus.kind"]) } else { json!(["ax.query", "ax.elements"]) };
         c.send("session.create", json!({"client": "test/0.1", "modes": ["dry-run", mode], "mode": mode,
             "target_app": "Fixture", "platform": "windows", "drive_consent": mode == "drive", "capture": "app",
@@ -194,6 +196,9 @@ impl Client {
                     for c in msg["data"]["cmds"].as_array().unwrap() {
                         let line = c["line"].as_str().unwrap_or_default().to_string();
                         let ok = c["secure_ok"] == json!(true);
+                        if let Some(id) = c["expect_focus"].as_str() {
+                            self.expected.push((line.clone(), id.to_string()));
+                        }
                         if let Some(i) = self.once.iter().position(|(l, s, _, _)| *l == line && *s == ok) {
                             let (_, _, error, typed) = self.once.remove(i);
                             // Posted only what it says it typed.
@@ -377,9 +382,11 @@ fn a_client_that_reports_a_password_focus_is_asked_before_the_line_goes_out() {
 #[test]
 fn return_where_the_focus_is_known_to_be_an_ordinary_field_asks_nothing() {
     for (focus, asks) in [
-        (json!({"role": "field", "title": "Name"}), 0),
+        (json!({"role": "field", "title": "Name", "id": "f_1"}), 0),
+        // A client that cannot check it when it posts: asked, as for an unknown one.
+        (json!({"role": "field", "title": "Name"}), 1),
         (Value::Null, 1),
-        (json!({"role": "button", "title": "Delete account"}), 1),
+        (json!({"role": "button", "title": "Delete account", "id": "f_1"}), 1),
     ] {
         let m = serve(vec![chat("press return\n"), chat("done \"entered\"\n")]);
         let b = brain(&m);
@@ -395,9 +402,95 @@ fn return_where_the_focus_is_known_to_be_an_ordinary_field_asks_nothing() {
         assert_eq!(end["data"]["state"], "done", "{:?}", c.seen);
         assert_eq!(c.asked().len(), asks, "{focus}: {:?}", c.asked());
         assert_eq!(c.typed(), [("press return".to_string(), false)], "{focus}");
-        if focus.is_null() {
+        if focus.is_null() || focus.get("id").is_none() {
             assert_eq!(c.asked()[0].1, "the focused element is unknown");
         }
+        // The client is told what the line counts on, only when nobody was asked.
+        let want = if asks == 0 { vec![("press return".to_string(), "f_1".to_string())] } else { vec![] };
+        assert_eq!(c.expected, want, "{focus}");
+    }
+}
+
+/// A client that tells of an ordinary field with the focus, once the brain trusts it.
+fn focused_client(b: &Brain, yes: bool) -> Client {
+    let mut c = Client::connect_with(b, "background", yes, Some("plain"));
+    std::thread::sleep(Duration::from_millis(1300)); // the report lag, as below
+    c.send("client.state", json!({"held": [], "frontmost_app": "Fixture", "ax_focus": {"role": "field", "title": "Name", "id": "f_1"}}));
+    c
+}
+
+/// The app opened its own "Delete all?" between the report and the key: the
+/// client posts nothing, and the person is asked as for an unknown focus.
+#[test]
+fn a_focus_that_moved_since_it_was_told_is_asked_about() {
+    for yes in [true, false] {
+        let m = serve(vec![chat("press return\n"), chat("done \"entered\"\n")]);
+        let b = brain(&m);
+        let mut c = focused_client(&b, yes);
+        c.once = vec![("press return", false, FOCUS_CHANGED, 0)];
+        c.send("input.text.append", json!({"text": "enter it"}));
+        let end = c.run(ended).unwrap();
+        assert_eq!(end["data"]["state"], if yes { "done" } else { "stopped" }, "{:?}", c.seen);
+        let asked = c.asked();
+        assert_eq!((asked.len(), asked[0].1.as_str()), (1, "the focused element is unknown"), "{asked:?}");
+        assert_eq!(c.expected.len(), 1, "a line the person confirmed needs no check: {:?}", c.expected);
+        let posted = if yes { vec![("press return".to_string(), false)] } else { vec![] };
+        assert_eq!(c.typed(), posted);
+    }
+}
+
+/// The client lets go of what it holds when it refuses a line, so a chord or a
+/// Shift+Return is not sent again as something else.
+#[test]
+fn a_line_refused_with_a_key_held_is_not_sent_again_without_it() {
+    let m = serve(vec![chat("hold shift\npress return\n"), chat("done \"entered\"\n")]);
+    let b = brain(&m);
+    let mut c = focused_client(&b, true);
+    c.once = vec![("press return", false, FOCUS_CHANGED, 0)];
+    c.send("input.text.append", json!({"text": "a new line"}));
+    c.run(ended).unwrap();
+    assert_eq!(c.expected.len(), 1, "{:?}", c.lines);
+    assert!(c.typed().is_empty(), "{:?}", c.lines);
+}
+
+/// Yes to "could not check", then no password field after all: the focus told
+/// before all that is no answer any more, and the line is asked about once more.
+#[test]
+fn a_focus_told_before_a_password_question_does_not_vouch_after_it() {
+    let m = serve(vec![chat("type \"hello world\"\n"), chat("done \"typed\"\n")]);
+    let b = brain(&m);
+    let mut c = Client::connect_with(&b, "background", true, Some("unknown"));
+    std::thread::sleep(Duration::from_millis(1300)); // the report lag, as below
+    c.send("client.state", json!({"held": [], "ax_focus": {"role": "field", "title": "Name", "id": "f_1"}}));
+    c.once = vec![("type \"hello world\"", true, NOT_SECURE_FIELD, 0)];
+    c.send("input.text.append", json!({"text": "greet"}));
+    let end = c.run(ended).unwrap();
+    assert_eq!(end["data"]["state"], "done", "{:?}", c.seen);
+    assert_eq!(c.typed(), [("type \"hello world\"".to_string(), false)]);
+    let asked = c.asked();
+    assert_eq!((asked.len(), asked[1].1.as_str()), (2, "the focused element is unknown"), "{asked:?}");
+    assert!(c.expected.is_empty());
+}
+
+/// One report vouches for one line: not for text that goes on after a key
+/// that may move the focus, nor for the line after a Return.
+#[test]
+fn a_told_focus_does_not_vouch_for_what_comes_after_a_key_that_moves_it() {
+    for (lines, asks, counted) in [
+        ("type \"a b\"\n", 0, vec!["type \"a b\""]),
+        ("type \"a b\\nc d\"\n", 1, vec![]),
+        ("type \"a b\\tc d\"\n", 1, vec![]),
+        ("type \"a b\\n\"\n", 1, vec![]),
+        ("press return\npress return\n", 1, vec!["press return"]),
+    ] {
+        let m = serve(vec![chat(lines), chat("done \"entered\"\n")]);
+        let b = brain(&m);
+        let mut c = focused_client(&b, true);
+        c.send("input.text.append", json!({"text": "enter it"}));
+        let end = c.run(ended).unwrap();
+        assert_eq!(end["data"]["state"], "done", "{:?}", c.seen);
+        assert_eq!(c.asked().len(), asks, "{lines}: {:?}", c.asked());
+        assert_eq!(c.expected.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), counted, "{lines}");
     }
 }
 

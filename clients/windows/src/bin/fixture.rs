@@ -34,6 +34,9 @@
 //!   Automation can tell. Nothing else of it is changed.
 //! - `--focus=ID`: the control with this id takes the keyboard focus of the
 //!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
+//! - WM_APP posted to it opens one more window with an OK button that takes the
+//!   focus, as an app does by itself (wParam 1: a dialog, 2: a window the main
+//!   one owns, 3: a top-level window of its own), and prints `opened`.
 //! - `--dialog-keys`: Tab moves the focus to the next field, as in a
 //!   dialog or a login form (the message loop goes through
 //!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
@@ -67,7 +70,7 @@ mod app {
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE,
+        TranslateMessage, WINDOW_EX_STYLE, WM_APP,
         WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
         WM_TIMER,
         WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_GROUP, WS_MAXIMIZE, WS_POPUP, WS_TABSTOP,
@@ -157,6 +160,13 @@ mod app {
                 // SAFETY: default handling, after the wait.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_APP => {
+                match open_window(hwnd, wparam.0) {
+                    Ok(()) => say("opened"),
+                    Err(e) => say(&format!("not opened: {e}")),
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 // SAFETY: our own window and timer.
                 unsafe {
@@ -172,6 +182,31 @@ mod app {
             }
             // SAFETY: default handling for everything else.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// The window WM_APP asks for (`kind`, see the module doc).
+    fn open_window(main: HWND, kind: usize) -> windows::core::Result<()> {
+        // SAFETY: a plain window of this thread, and its button.
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOPMOST,
+                if kind == 1 { w!("#32770") } else { w!("SkyNetFixture") },
+                w!("Delete everything?"),
+                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                200,
+                160,
+                260,
+                120,
+                (kind == 2).then_some(main),
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?;
+            let ok = child(h, w!("BUTTON"), w!("OK"), WS_TABSTOP.0 | BS_PUSHBUTTON as u32, BUTTON_ID, [20, 40, 120, 34])?;
+            let _ = SetForegroundWindow(h);
+            let _ = SetFocus(Some(ok));
+            Ok(())
         }
     }
 

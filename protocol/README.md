@@ -142,8 +142,21 @@ The client leaves it out over another display, over another app in Private mode
 and over its own windows; "click" then says that the pointer is not over the
 screen.
 
+What the brain knows of the focus is always a little old, and the app may open a
+dialog of its own meanwhile. So `ax_focus` has an `id`, and a line that nobody was
+asked about because of that focus carries it as `expect_focus`. The client reads
+the focus anew right before it posts (after the password-field check, and again
+before each later part of typed text) and compares window, element, role, name
+and process. When another element has the focus, or it cannot tell within a
+second, it posts nothing more and answers `focus_changed: ...`; the brain then
+asks the user, as for an unknown focus. A told focus vouches for one line only:
+not for the one after a Return, nor for text that goes on after a Tab or line
+break. The Rust brain asks as before about a focus without an `id`.
+
 A brain that reads both says `request_pointer: true` in `session.created`. The
-Rust clients send neither to a brain that does not.
+Rust clients send neither to a brain that does not. One that sends
+`expect_focus` says `expect_focus: true`; the Rust clients tell any other (the
+Python brain) of a focus only when it is a password field.
 
 ## Other optional fields
 
