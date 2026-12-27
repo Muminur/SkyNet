@@ -461,5 +461,15 @@
   ["1. Wait: Here", "prose"],
   ["Wait (Here)", "rejected"],
   ["1. Wait (Here)", "prose"],
-  ["Wait \"Here\".", "prose"]
+  ["Wait \"Here\".", "prose"],
+  ["type move (10, 20)", "command"],
+  ["type click (10)", "command"],
+  ["open move (2)", "command"],
+  ["say click (3, 4)", "command"],
+  ["right click (10, 20)", "command"],
+  ["Press-and-hold Shift", "rejected"],
+  ["press-and-hold Shift", "rejected"],
+  ["1. Press-and-hold Shift", "rejected"],
+  ["Press-and-hold the button", "prose"],
+  ["Click-through 10 of 20", "prose"]
 ]

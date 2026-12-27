@@ -209,7 +209,7 @@ pub(crate) fn res() -> &'static Res {
             two_word_page: PyRe::new(r"((?:[^\s+]+\s*\+\s*)*)page\s+(up|down)", any_case),
             page_key: PyRe::new(r"\bpage\s+(?:up|down)\b", any_case),
             spaced_call: PyRe::new(
-                r"^((?:\w+[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$",
+                r"^((?:(?:double|right)[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$",
                 any_case,
             ),
             coordinate: PyRe::plain(r"\d+(?:\.\d+)?"),
@@ -377,6 +377,9 @@ fn first_upper(word: &str) -> bool {
 fn lost(verb_word: &str, after: &str) -> bool {
     let r = res();
     let verb = alias(&verb_word.to_ascii_lowercase());
+    if !["press", "hold", "release"].contains(&verb.as_str()) && r.longer_word.match_(after).is_some() {
+        return false; // "Click-through", but "Press-and-hold Shift" names a key
+    }
     let text_verb = verb == "type" || verb == "open";
     if (text_verb || ["click", "double", "move", "drag", "scroll", "press", "hold", "release", "focus"].contains(&verb.as_str()))
         && let Some(q) = r.quoted_start.match_(after.trim_start_matches([' ', ':', '(']))
@@ -437,11 +440,11 @@ fn drops_a_step(line: &str) -> bool {
 fn sentence(item: bool, verb_word: &str, after: &str) -> bool {
     let r = res();
     let rest = strip(after);
-    if r.longer_word.match_(after).is_some() {
-        return true;
-    }
     if lost(verb_word, after) {
         return false;
+    }
+    if r.longer_word.match_(after).is_some() {
+        return true;
     }
     if r.phrase.match_(&format!("{verb_word}{after}")).is_some() || rstrip(after) == ":" {
         return true;
@@ -624,7 +627,7 @@ pub fn parse_line(
     let refuse = |reason: String| rejected(raw, reason, index);
     // The line does not parse: rejected, unless it is a sentence.
     let bad = |reason: String| {
-        if lost(&verb_word, after) && r.longer_word.match_(after).is_none() {
+        if lost(&verb_word, after) {
             // `Press Ctrl + Foo now`, `Click at 100, 200.`: written as a command,
             // so that the planner counts it as lost whatever its capital says.
             return rejected(&format!("{verb_raw}{after}"), reason, index);

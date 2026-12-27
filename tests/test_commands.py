@@ -95,6 +95,8 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         ("Press Cmd+S to save the file.", "press"),
         ("Press Page Down.", "press"),
         ("Press the Enter key.", "press"),
+        ("Press-and-hold Shift", "press"),
+        ("press-and-hold Shift", "press"),
         ("1. Press Enter.", "press"),
         ("1. Press Ctrl+S.", "press"),
         ("- Hold Shift.", "hold"),
@@ -151,6 +153,13 @@ def test_two_word_clicks_and_page_keys():
     assert cmd("right-click 3 4").args["button"] == "right"
     for line in ("Click (10, 20)", "Double-click (10, 20)", "move (10 20)"):
         assert cmd(line).args["x"] == 10 and cmd(line).args["y"] == 20, line
+    # Only a click or a move is read that way: other words are text.
+    for line, text in [
+        ("type move (10, 20)", "move (10, 20)"),
+        ("type click (10)", "click (10)"),
+        ("say click (3, 4)", "click (3, 4)"),
+    ]:
+        assert cmd(line).args == {"text": text} and cmd(line).raw == line
     held = cmd("Hold page down")
     assert held.args == {"key": "pagedown", "modifier": False} and held.raw == "hold pagedown"
     for line, keys, raw in [
