@@ -30,6 +30,9 @@ class ExecResult:
     injected: bool = False
     error: str | None = None
     opened_app: str | None = None
+    # With an error: the line is known to have posted nothing (refused before
+    # anything was sent to the app). Any other error may have acted.
+    refused: bool = False
 
 
 class Executor:

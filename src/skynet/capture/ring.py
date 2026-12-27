@@ -115,6 +115,12 @@ class FrameRing:
                     return f
         return None
 
+    def last_differing_t(self) -> float | None:
+        """When the newest frame whose bytes differ from the one before came,
+        counted as a screen change or not."""
+        with self._lock:
+            return next((f.t for f in reversed(self._frames) if f.changed or f.seq in self._differ), None)
+
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
         """Wait for a matching frame. Pass poll for predicates that can change without a push."""
         loop = asyncio.get_running_loop()

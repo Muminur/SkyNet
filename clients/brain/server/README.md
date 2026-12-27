@@ -255,8 +255,44 @@ Both transcripts were right. `tests/local_speech_live.rs` reruns this on a
 model and WAV of your choice. Parity with onnx-asr is not checked (it is
 not installed here).
 
-A model is loaded on demand: by the first transcription that needs it, when
-the selected speech to text is that model, and never before. The brain's
+Whisper hears 30 s at a time, so a longer push to talk is cut into parts and
+the texts are joined (`split_at_quiet`). A cut is made only in the middle of a
+pause: at least 240 ms, no frame of it more than 6 dB above the quietest frame
+of the recording, so that no cough or shout moves it. (A frame is 30 ms.
+Digital silence, -90 dBFS or less, and the frames next to it are left out of
+that measure.) Only stretches at that
+level may be left out (a part that holds nothing else, and what follows the
+last word), so a voice within 6 dB of the room can be; everything louder is
+transcribed. Below -55 dBFS all is silence. Where the quietest frames may be a
+soft voice, only that silence counts as a pause: when the quietest 2 % of the
+recording lie more than 3 dB apart (a room heard more seldom, or one frame far
+below the rest), and, in a room of about -51 dBFS or louder, when it shows in
+fewer than three pauses, for less than a tenth of the time or for more than half
+of it, or lies above -38 dBFS. (A room below -45 dBFS that fails only the number
+of pauses or the half still counts, up to -45 dBFS.) Uneven noise therefore
+makes a refusal likely, the more so the longer the recording: in
+simulated talk with pauses over noise that varies by about 3 dB, 45 and 90 s
+long, 68 to 95 % of the recordings were refused in a room at -53 dBFS and 93 to
+100 % from -50 dBFS up, against at most 12 % over even noise and none at -58
+dBFS or below.
+And where no room is heard at all, soft words can be taken for it, and be
+cut or left out: above about -51 dBFS when they come as three stretches or more
+and fill over a tenth of the time, below it already when they fill 2 %.
+Without a pause to cut in
+the whole recording is refused with a message and nothing runs. The same happens
+when a part comes back without words or fails, or when the decoder fills its
+token limit: a part of a request never runs as the whole. All parts are
+transcribed in one language: `stt_language` when it is set (for a short
+recording too), else the one Whisper detects in the first part. Parakeet and
+Canary get the recording in one piece.
+
+A Gemini transcript is used only with the finish reason `STOP`. Any other one,
+or none, is an error (Google: when it is empty, "the model has not stopped
+generating tokens"), and so is a reply without candidates.
+
+A model is loaded on demand: from the first audio of the first push to talk,
+on a thread of its own, so it loads while the person talks, and only when the
+selected speech to text is that model. The brain's
 startup, `speech-model status`, `doctor` and the app's Settings only look at
 the files (at startup the brain prints a note when the selected model cannot
 run: not downloaded, or no runtime); an online speech service never loads
@@ -269,6 +305,11 @@ longer, as above), and a brain set to an online service, or never used by
 voice, holds no model in memory. How much memory a loaded model takes was
 not measured. `tests/speech_on_demand.rs` checks the
 on-demand rule.
+
+An early transcription (`stt_early`) of someone who goes on talking is
+cancelled: it ends between two tokens and frees the model for the whole
+recording. The encoder's single run, before the first token, cannot be
+interrupted.
 
 ### MCP and the command line
 
@@ -705,10 +746,14 @@ All offline; every URL is http://127.0.0.1.
 - `tests/secure_field.rs` and `tests/client_pair.rs`: keys into a password
   field, over the wire with a scripted client and with the real Rust client
   (see Password fields above).
-- `tests/speech_on_demand.rs`: the on-device speech model is loaded by the
-  first transcription that needs it, once, never at startup, for status or
-  doctor, or for an online service (a counting stand-in replaces the ONNX
-  runtime, so it needs no model files).
+- `tests/speech_split_parity.rs` (against `python.json`, `speech_split`):
+  where long speech is cut for Whisper, or that it is refused.
+- `tests/speech_on_demand.rs`: the on-device speech model is loaded from the
+  first audio of a push to talk, once, never at startup, for status or
+  doctor, or for an online service; long speech reaches Whisper in parts, no
+  word lost, all in one language, and one part without words fails it all; a
+  superseded early transcription ends (stand-ins replace the ONNX runtime, so
+  it needs no model files).
 - `tests/demo_never_acts.rs` and `tests/demo_keys.rs`: the Demo model shows a
   plan and never acts outside Dry-run (instant commands, picked tasks, MCP
   calls, the planner's lines, the offline Live try-out's script), the refusal
@@ -723,8 +768,9 @@ All offline; every URL is http://127.0.0.1.
 - `tests/pointer.rs` (`test_pointer.py`): a fake dexter-server on ws://:
   the masked capture and view, steps to lines, dry-run stopping after the
   first press, a denied line, the press limit, the guard box, an
-  unreachable server; gestures and lines against Python; and a `point` line
-  from the planner through the gate and the client end to end.
+  unreachable server; gestures and lines against Python; a `point` line
+  from the planner through the gate and the client end to end; and a stop
+  during each step of the setup, which also lets go of the acting lock.
 - `tests/draw_parity.rs` (against `python.json`, `draw`): Guide's verbs,
   which draw lines a client with or without `draw` gets and the draw
   budget's answers, `draw.event` feedback, and `copy`'s crop sizes.
@@ -736,7 +782,7 @@ All offline; every URL is http://127.0.0.1.
 - `image.rs` and `privacy.rs` unit tests: the encoder round trip through
   the decoder, zoom sizes as Pillow computes them, lit-outside shares and
   the frame guard's hold, pass and trip.
-- `tests/background_windows.rs`: Background on Windows over the wire. A line the client refuses (a shortcut with a modifier, a point outside the window, an element that takes no text, an app error) comes back as a hint and the model replans, up to two times in a row; a failed `uia: act:` or `input: post:` line is worded as maybe taken effect, not as not run. Safety denials, stops and secure fields still end the task. The model is told Background on Windows has no modifier shortcuts, instant commands with modifiers go to the model, and only typing is judged by the screen.
+- `tests/background_windows.rs`: Background on Windows over the wire. A line the client refuses (a shortcut with a modifier, a point outside the window, an element that takes no text, an app error) comes back as a hint and the model replans, up to two times in a row; a failed `uia: act:` or `input: post:` line is worded as maybe taken effect, not as not run. Safety denials, stops and secure fields still end the task. The model is told Background on Windows has no modifier shortcuts, instant commands with modifiers go to the model, and only typing is judged by the screen. With the `local` decider a `done` written together with an action is confirmed on a new picture; a line that was never posted does not wait for the screen; a step's clocks are filled in.
 - Test brains run with a home folder of their own (USERPROFILE/HOME), so
   they never touch `~/.skynet` or the user's acting lock.
 
@@ -774,7 +820,8 @@ All offline; every URL is http://127.0.0.1.
   bound to its target app (Private mode) gets a pointer. Python runs the
   pointer's lines on their own task while frames keep streaming; here a
   line runs between two frames (the stream pauses while the gate and the
-  client handle it), and no acknowledgement timeout applies.
+  client handle it), and no acknowledgement timeout applies. A stop ends the
+  connect and every wait of the setup at once.
 - `inspect` zooms (`image.rs`): the region is cut from the frame the line
   was planned on, enlarged up to 4x (longest side 640 px, bicubic as
   Pillow's resize) and sent with the next turn as JPEG at quality 80, from
@@ -817,9 +864,15 @@ All offline; every URL is http://127.0.0.1.
   matter (fullwidth, ligatures, case, marks, lookalikes) and read Unicode
   scripts by code point range, without full NFKC or name tables.
 - Run logs: the `turn` record has no `context` (Python's leaves out
-  private hints; this brain logs none), and timings have no app-response
-  or feedback clocks (no screen-change watchers yet), so replay shows `-`
-  there. `input_tokens` and `output_tokens` are what a chat-completions
+  private hints; this brain logs none). The app-response and feedback
+  clocks come from the wait after a turn, so only its last line that acted
+  has them (Python watches each line); the others show `-` in replay. Both
+  brains log the waits before a turn in its `turn` record (`settle_ms`,
+  `quiet_ms`; only when there was one), the time spent on the model in
+  `turn_done` (`model_ms`), and per line, in the `extra` of its `timing`,
+  `gate_ms` (until it was sent, the user's answer included) and `ack_ms`.
+  `clock.report` carries the same clocks as Python's: one report when the
+  line ran, one more when the app's answer was seen. `input_tokens` and `output_tokens` are what a chat-completions
   server reports at the end of its stream (`openrouter:`, `deepseek:`,
   `vercel:`, local servers), and null for the other providers, for a server
   that reports none and for a turn that ended early. `cached_tokens` (how
@@ -827,7 +880,26 @@ All offline; every URL is http://127.0.0.1.
   (`openrouter:` only) are there only when they were reported.
 - The model stream is read on the task thread and lines are gated as they
   are dispatched; the stream guard and the needs_replan watch (a thread per
-  turn) are as in Python. The watch ends with its turn.
+  turn) are as in Python. The watch ends with its turn: a question it may
+  still be asking the decider is given up, and its answer changes nothing.
+- Between two turns (both brains): the wait for the screen to react
+  (`app_response_timeout_s`) comes only after a line that may have changed
+  the app, and once for it. A line known to have posted nothing (refused by
+  the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
+  any other failure does, `off_target_window` too (on Windows the app's window
+  can go away part way through a line). So does any refusal while a key or
+  button is held: the client lets go of it when a line fails. Letting go
+  (`release`) is waited for like an action. Then the picture has to rest for
+  300 ms (longer than the 250 ms between two pictures of the macOS client), or
+  for 400 ms while the early step_done question is out, 1 s at most.
+- `done`: the decider judges it (`step_done`); Nemotron, which gets no
+  picture, does so from the text alone. `local` cannot, and gives no
+  verdict. A `done` alone, on a picture taken after the last action, is then accepted; one written in the same reply as an action
+  gets one more turn to look at the result. A `done` that is not accepted
+  four times in a row ends the task as unverified, three replies in a row
+  without a command end it as stuck (there Python's message does not quote
+  the model), and Python does not count turns that change nothing on screen: its
+  turn limit is lower.
 - Each connection has two threads: one waits for the client's events, one
   sends what the session queues, in order and as soon as it is queued. A
   client that lets one write to the socket wait for 30 seconds counts as
@@ -835,8 +907,9 @@ All offline; every URL is http://127.0.0.1.
 - Frames: the JPEG header is read, not decoded (except for `inspect`,
   `copy`, the frame guard and a late pixel line). A pixel line planned on a
   frame over 1.5 s old is refused as `stale_target` only when the picture
-  changed at its target, as in Python; five such refusals in a row end the
-  task (Python has no such limit).
+  changed at its target; five such refusals in a row, the client's own
+  included, end the task. After each the next turn waits up to 10 s for a
+  newer picture (a capture that is starting needs about 5 s). As in Python.
 - A heartbeat (`changed_rect: []`) is no screen change, even when its JPEG
   bytes differ (a blinking caret), as in Python. Such a frame only ends the
   wait after a line (the caret in a field just clicked), and then a click,

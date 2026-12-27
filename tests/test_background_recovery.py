@@ -20,7 +20,15 @@ import pytest
 from skynet.brain.prompt import BACKGROUND_HINT, system_prompt
 from skynet.decide.fake import FakeDecider
 from skynet.providers.fake import FakeProvider
-from skynet.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, STALE_HINT, recoverable
+from skynet.server.dispatch import (
+    CLIPBOARD_NOTICE,
+    MAX_RECOVERIES,
+    MAX_STALE,
+    RECOVERY_HINTS,
+    STALE_HINT,
+    posted_nothing,
+    recoverable,
+)
 from skynet.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, frame, send, until
@@ -196,6 +204,117 @@ def test_a_line_refused_as_stale_is_no_repeat(monkeypatch):
     asyncio.run(run())
     assert len(seen) == 5 and STALE_HINT in seen[3][1]
     assert not any("exactly the same actions" in context for _, context in seen)
+
+
+@pytest.mark.parametrize("line", ["click 10 10", 'type "hunter2"'])
+def test_a_target_that_never_holds_still_ends_the_task(monkeypatch, line):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[line]], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 20
+            await send(ws, "input.text.append", text="press play")
+            for i in range(MAX_STALE):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                await ws.send(frame(18 + i, "red" if i % 2 else "green"))
+                await refuse(ws, c, "stale_target")
+            error = await until(ws, "error")
+            assert "the screen kept changing at its target, 5 tries in a row" in error["message"]
+            assert "hunter2" not in error["message"]
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == MAX_STALE
+
+
+def test_a_capture_that_takes_seconds_to_start_does_not_end_the_task(monkeypatch):
+    """A client whose capture is starting refuses every line until its first
+    picture, about five seconds later: one refusal, one wait."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ["click 10 10"], ['done "ok"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            await send(ws, "input.text.append", text="send it")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "stale_target")
+            await asyncio.sleep(5.5)
+            assert len(seen) == 1 and not s.stopped
+            await ws.send(frame(18, "red"))
+            for line in ("click 10 10", 'done "ok"'):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == 3
+
+
+def test_only_a_known_refusal_is_said_to_have_posted_nothing():
+    for error in ("stale_target", "no_target_app", "element_disabled", "no_shortcut_key: nothing was typed"):
+        assert posted_nothing(error, "background"), error
+    assert posted_nothing("stale_target", "drive")
+    # Cmd+A on macOS: the selection may have been set before it could not be confirmed.
+    assert not posted_nothing("selection_unverified", "background")
+    # Windows: the app's window can also go away between the parts of a line.
+    assert not posted_nothing("off_target_window", "background")
+    assert not posted_nothing("off_target_window: blocked by another app's window", "background")
+    for error in ("no acknowledgement", "uia: act: gone", "input: post: denied", "no_accessibility: x", "boom"):
+        assert not posted_nothing(error, "background"), error
+    assert not posted_nothing("no_target_app", "drive")
+    assert not posted_nothing("no_target_app", "background", {"observed": {"typed": 3}})
+
+
+@pytest.mark.parametrize(
+    ("first", "reply", "waits"),
+    [
+        ([], dict(ok=False, error="no_target_app"), False),
+        ([], dict(ok=False, error="selection_unverified"), True),
+        ([], dict(ok=False, error="no_target_app", observed=dict(typed=2)), True),
+        ([], None, True),  # no acknowledgement
+        # A client lets go of what it holds when a line fails: that is input too.
+        (["hold shift"], dict(ok=False, error="no_target_app"), True),
+        (["hold shift", "release shift"], dict(ok=False, error="no_target_app"), False),
+    ],
+)
+def test_only_a_line_that_posted_nothing_does_not_wait_for_the_screen(monkeypatch, first, reply, waits):
+    as_brain_host(monkeypatch, "macos")
+    seen, settled = [], []
+    planner(monkeypatch, [[*first, "note x"], ["press cmd+l"], ['done "ok"']], seen)
+
+    async def request(key, kind, timeout, *, cmds):
+        return reply if cmds[0]["line"] == "press cmd+l" else {"ok": True}
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            brain = s.brain(planning=True)
+            settle = brain._settle
+
+            async def noted():
+                settled.append((len(seen), brain._turn_posted))
+                return await settle()
+
+            brain._settle = noted
+            result = await brain.run("open it")
+            return result, brain._turn_posted
+
+    result, posted = asyncio.run(run())
+    if reply is None:
+        assert result.status == "stopped" and posted, "it may have acted"
+    else:
+        assert result.status == "done"
+        after = [posted for turn, posted in settled if turn == 2]
+        assert after and after[0] is waits
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

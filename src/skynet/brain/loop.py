@@ -103,6 +103,25 @@ CUT_STUCK = {
     "request or model",
     "": f"the model's last {CUT_TURNS} replies were cut off. Try again, or pick another model",
 }
+# So many turns in a row without one command line, and with a `done` that is not
+# accepted, end the task: each is a paid model call (planner.rs TALK_TURNS,
+# DONE_TURNS).
+TALK_TURNS = 3
+TALK_STUCK = f"the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model"
+DONE_TURNS = 4
+# What the model is told about a `done` written in the same reply as an action,
+# when the decider cannot judge the screen (Decider.judges_done).
+UNSEEN_DONE = (
+    "You wrote done in the same reply as an action, so you have not seen its result. Look at the new screenshot: "
+    "if the task is complete, reply with done alone; otherwise continue."
+)
+# After an action the next turn is planned from a picture at rest (planner.rs
+# QUIET_LEAST, QUIET, QUIET_MOST): no new pixels for QUIET_LEAST_S; while the
+# early step_done question is out, no change for QUIET_S; QUIET_MOST_S at most.
+# Longer than the 250 ms between two pictures of a client that sends four a second.
+QUIET_LEAST_S = 0.3
+QUIET_S = 0.4
+QUIET_MOST_S = 1.0
 # What the model is told about a reply that ended too early (StreamTiming.cut).
 CUT_NOTES = {
     "length": "Your last reply was cut off at its length limit. The line it broke off in did not run. Look at the new "
@@ -458,6 +477,9 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._settled_t: float | None = None  # the _last_dispatch_t the screen was already waited for
+        self._turn_posted = False  # this turn sent a line that may have changed the app
+        self._wait_ms: dict[str, float] = {}  # settle_ms and quiet_ms before the coming turn, for the run log
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
@@ -484,6 +506,7 @@ class Brain:
         self._turn_dropped = False
         self._turn_halted = False
         self._retry_shown = False  # the user is told that the model is called again
+        self._only_talked = False  # this turn's whole reply had no command line
         self._turn_cut: str | None = None  # why this turn's reply ended too early (StreamTiming.cut)
         # What this turn's prompt used up (the feedback, the zooms, the repeat
         # warning), for when its model call has to be made again.
@@ -1251,6 +1274,7 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             return
+        started = self.clock.now()
         self._turn_verbs.add(cmd.verb)
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
@@ -1357,6 +1381,7 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        sent_t = self.clock.now()
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
@@ -1366,6 +1391,8 @@ class Brain:
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return
+        timing.extra["gate_ms"] = round(1000 * (sent_t - started), 1)
+        timing.extra["ack_ms"] = round(1000 * (self.clock.now() - sent_t), 1)
         if verdict.fast and res.error and res.error.startswith(AX_FOCUS_FAILED):
             # The fast path assumed AX focus. The field refused it, and the
             # client did not fall back to a click or keys at the element's
@@ -1397,6 +1424,7 @@ class Brain:
                 if res.error == STOPPED_BEFORE_SEND:
                     self._skip_stopped(cmd, timing, held)
                     return
+                res.refused = False  # the first try may have moved the focus
         if res.error == "stale_target":
             self._forget_action(cmd)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
@@ -1412,12 +1440,20 @@ class Brain:
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
-            self._last_dispatch_t = timing.dispatched_t
-            self._last_dispatch_client_t = res.posted_client_t
-            if res.error is None:
+            # A line that posted nothing, and `copy`, change nothing on screen.
+            if cmd.verb != "copy" and not res.refused:
+                self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
+                self._last_dispatch_client_t = res.posted_client_t
+                self._turn_posted = True
+            if cmd.verb != "copy" and res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+        elif cmd.verb == "release" and not res.refused:
+            # A drag ends here: what it did is waited for like any action.
+            self._last_dispatch_t, self._settled_t = timing.dispatched_t, None
+            self._last_dispatch_client_t = res.posted_client_t
+            self._turn_posted = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1692,7 +1728,9 @@ class Brain:
             request_t=request_t,
             context=logged,
             elements=len(table) if table else 0,
+            **self._wait_ms,
         )
+        self._wait_ms = {}
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
@@ -1843,6 +1881,7 @@ class Brain:
                 else:
                     cut = None  # its last line came whole
                     handle(parser.flush(), self.clock.now(), line_start)
+            model_ms = round(1000 * (self.clock.now() - request_t), 1)
             queue.put_nowait(None)
             await disp_task
             if cut and not stopped:
@@ -1883,6 +1922,7 @@ class Brain:
             text="".join(text_parts),
             prose=parser.prose[-5:],
             ttft_ms=ttft,
+            model_ms=model_ms,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
             repeated_chunks=guard.repeats,
@@ -1890,6 +1930,7 @@ class Brain:
             restarts=guard.restarts,
         )
         # Then the feedback says why nothing ran.
+        self._only_talked = n_cmds == 0 and not (cut or stopped or self.interrupted.is_set())
         told = cut or stopped or self.interrupted.is_set() or self._turn_halted
         if n_cmds == 0 and not told:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
@@ -1911,10 +1952,11 @@ class Brain:
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done. Never when a line it wrote did not
-        run (rejected, skipped, or cut off by an interrupt): then it was
-        saying what it does, and the next turn has to do it. A question that
-        came whole stays one when the user moves the mouse just after it."""
-        if self._turn_dropped or (self.interrupted.is_set() and not self._user_interrupted):
+        run (rejected, refused, skipped, or cut off by an interrupt): then it
+        was saying what it does, and the next turn has to do it. A question
+        that came whole stays one when the user moves the mouse just after it,
+        or the screen changes under it (needs_replan)."""
+        if self._turn_dropped or self._refused_turn:
             return False
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
@@ -2082,9 +2124,13 @@ class Brain:
         A client's frame can reach the brain before the action's
         acknowledgement; when the client says when it posted the input and
         when each frame was captured, that frame counts (ring.shows_after).
-        Any frame with other bytes ends the wait, also a heartbeat."""
+        Any frame with other bytes ends the wait, also a heartbeat.
+
+        Only after a line that may have changed the app, and once for it: what
+        followed (a refused line, a note) gives the screen nothing to answer."""
         no_change = False
-        if not self.cfg.dry_run and self._last_dispatch_t is not None:
+        if not self.cfg.dry_run and self._last_dispatch_t is not None and self._settled_t != self._last_dispatch_t:
+            began = self.clock.now()
             changed = await self.ring.wait_reaction_after(
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
@@ -2105,7 +2151,40 @@ class Brain:
                         "Verify the target position or try a different control."
                     )
             self._last_mutating_cmd = None
+            self._settled_t = self._last_dispatch_t
+            self._wait_ms["settle_ms"] = round(1000 * (self.clock.now() - began), 1)
         return no_change
+
+    def _judges_done(self) -> bool:
+        """The decider can tell from a screenshot whether a task is done."""
+        return getattr(self.decider, "judges_done", True)
+
+    def _says_done(self, early: asyncio.Task | None) -> bool:
+        """The early step_done question is answered, and ends the task."""
+        if early is None or not early.done() or early.cancelled() or early.exception() is not None:
+            return False
+        p, least = early.result(), self.cfg.early_done_threshold
+        return p is not None and least is not None and p >= least
+
+    async def _quiet(self, early: asyncio.Task | None) -> None:
+        """The model plans from the newest picture: let the app finish drawing
+        first (QUIET_LEAST_S and the lines below it). `early`: the step_done
+        question on its way, if one is."""
+        start = since = time.monotonic()
+        changes = getattr(self.ring, "changes", None)
+        last_t = getattr(self.ring, "last_differing_t", lambda: None)
+        while not self._says_done(early) and not self._stopping():
+            now, last = time.monotonic(), last_t()
+            if early is not None and not early.done():
+                rests = now - since >= QUIET_S
+            else:
+                rests = last is None or self.clock.now() - last >= QUIET_LEAST_S
+            if rests or now - start >= QUIET_MOST_S:
+                break
+            await asyncio.sleep(0.02)
+            if getattr(self.ring, "changes", None) != changes:
+                changes, since = self.ring.changes, time.monotonic()
+        self._wait_ms["quiet_ms"] = round(1000 * (time.monotonic() - start), 1)
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
@@ -2189,7 +2268,7 @@ class Brain:
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or not self._judges_done():
             return None
         answers = await self._decide(
             [dq.step_done()],
@@ -2282,6 +2361,8 @@ class Brain:
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         retries = 0  # how often this turn's model call was made again after a failure
         retry_at = 0.0  # when the next of these is due (time.monotonic())
+        talks = 0  # turns in a row without one command line (TALK_TURNS)
+        dones = 0  # turns in a row whose `done` was not accepted (DONE_TURNS)
         cuts: list[str] = []  # why, for the turns in a row whose reply was cut off (CUT_TURNS)
         self._answer_s = 0.0
         while turn < self.cfg.max_turns:
@@ -2293,6 +2374,7 @@ class Brain:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
+                lets_go = self._held_at is not None
                 await self._let_go_before_exit("interrupted")
                 released = self.executor.release_all()
                 if released:
@@ -2304,6 +2386,8 @@ class Brain:
                 if self._user_interrupted:  # else the feedback already has the reason
                     self._user_interrupted = False
                     self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if lets_go and not self.killswitch.stopped:
+                    await self._settle()  # the drag ended after the last wait
             if not await self._wait_until(retry_at):
                 continue  # handle the stop or the interrupt, then wait out the rest
             turn += 1
@@ -2315,13 +2399,30 @@ class Brain:
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
+                and self._judges_done()
                 and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
                 # judges it; the planner's commands wait for the answer.
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
-            self._turn_mutated = False
+            if early is not None or (self._turn_posted and not self.cfg.dry_run):
+                try:
+                    await self._quiet(early)
+                except BaseException:
+                    if early is not None:
+                        early.cancel()
+                        await asyncio.gather(early, return_exceptions=True)
+                    raise
+                if self._stopping() and not self._says_done(early):
+                    # Nothing goes to a model after a stop: handled above, then this turn starts over.
+                    if early is not None:
+                        early.cancel()
+                        await asyncio.gather(early, return_exceptions=True)
+                        self._hold = None
+                    turn -= 1
+                    continue
+            self._turn_mutated = self._turn_posted = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = False
             self._turn_cut = None
@@ -2405,6 +2506,11 @@ class Brain:
                 result.status = "stuck"
                 result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
                 break
+            talks = 0 if n else talks + self._only_talked
+            if talks >= TALK_TURNS:
+                result.status = "stuck"
+                result.error = result.notice = TALK_STUCK
+                break
             goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
             if goes_on and self._turn_cut == "closed":
                 # Not at once: the connection may be gone for a moment.
@@ -2431,6 +2537,10 @@ class Brain:
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
+            # An accepted `done` ends the task, so this counts the ones that were not.
+            dones = dones + 1 if self._done_summary is not None else 0
+            last_done = turn >= self.cfg.max_turns or dones >= DONE_TURNS
+            no_more = f"it said so {DONE_TURNS} times in a row" if dones >= DONE_TURNS else "no turns left"
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
@@ -2446,15 +2556,33 @@ class Brain:
                     )
                     if await self._after_repeat(result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if not last_done:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
-                    result.error = "model said done but its last action changed nothing on screen (no turns left)"
+                    result.error = f"model said done but its last action changed nothing on screen ({no_more})"
+                    break
+                if (
+                    self.cfg.verify_done
+                    and not self.cfg.dry_run
+                    and self._turn_posted
+                    and not self._judges_done()
+                    and self._app_check() is None
+                ):
+                    # Nobody has looked at what the action did: the model does.
+                    self._log("done_check", ok=False, reason="written with an action")
+                    if await self._after_repeat(result):
+                        break
+                    if not last_done:
+                        self.feedback.append(UNSEEN_DONE)
+                        self._done_summary = None
+                        continue
+                    result.status, result.summary = "unverified", summary
+                    result.error = f"model said done without seeing the result of its last action ({no_more})"
                     break
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                if self.cfg.verify_done and not self.cfg.dry_run and p is None and self._judges_done():
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but step_done returned no verdict"
@@ -2464,14 +2592,14 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and await self._after_repeat(result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and not last_done:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
                         )
                         self._done_summary = None
                         continue
-                    why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
+                    why = "dry-run: the screen never changes" if self.cfg.dry_run else no_more
                     result.status = "unverified"
                     result.summary = summary
                     result.error = (

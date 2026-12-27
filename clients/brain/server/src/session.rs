@@ -1429,6 +1429,9 @@ impl Session {
             st.audio_overflow = true;
             return Ok(());
         }
+        if st.audio.is_empty() {
+            crate::local_speech::load_soon(&self.cfg.stt); // it loads while they talk
+        }
         st.audio.extend_from_slice(payload);
         if st.early.is_none()
             && crate::audio::early_enabled(&self.cfg.stt_early, crate::stt::voice_stays_local(&self.cfg))
