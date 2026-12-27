@@ -229,26 +229,38 @@ fn by_place(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
 }
 
+/// The kinds these role words mean together; None: there are none. Two can be
+/// one ("the radio button" is no push button). Any others side by side mean what
+/// both do ("menu button"), which can be nothing.
+fn meant(run: &[&str]) -> Option<Roles> {
+    let sets: Vec<Roles> = run.iter().filter_map(|w| role_words(w)).map(|r| r.iter().copied().collect()).collect();
+    match run {
+        ["radio", "button"] => Some(["radio"].into()),
+        ["tab", "button"] => role_words("tab").map(|r| r.iter().copied().collect()),
+        _ => sets.into_iter().reduce(|a, b| &a & &b),
+    }
+}
+
 /// The names a description may mean, the fullest first: (words left out, the
-/// name, the roles that were left out). "the Save button" is a control named
-/// "the Save button", or a button named "Save".
-fn variants(toks: &[String]) -> Vec<(usize, Vec<String>, Roles)> {
-    let mut fronts = vec![(0, Roles::new())];
-    let mut roles = Roles::new();
+/// name, the kinds those meant). "the Save button" is a control named "the Save
+/// button", or a button named "Save".
+fn variants(toks: &[String]) -> Vec<(usize, Vec<String>, Option<Roles>)> {
+    let mut fronts = vec![(0, vec![])];
+    let mut roles: Vec<&str> = vec![];
     for (i, t) in toks.iter().enumerate() {
-        if let Some(r) = role_words(t) {
-            roles.extend(r);
+        if role_words(t).is_some() {
+            roles.push(t);
         } else if !LEAD.contains(&t.as_str()) && !NAMED.contains(&t.as_str()) {
             break;
         }
         fronts.push((i + 1, roles.clone()));
     }
-    let mut backs = vec![(toks.len(), Roles::new())];
-    let (mut n, mut roles) = (toks.len(), Roles::new());
+    let mut backs = vec![(toks.len(), vec![])];
+    let (mut n, mut roles) = (toks.len(), vec![]);
     while n > 0 {
         let at = |i: usize| toks[i].as_str();
-        if let Some(r) = role_words(at(n - 1)) {
-            roles.extend(r);
+        if role_words(at(n - 1)).is_some() {
+            roles.insert(0, at(n - 1));
             n -= 1;
         } else if ["please", "element", "item"].contains(&at(n - 1)) {
             n -= 1;
@@ -266,7 +278,7 @@ fn variants(toks: &[String]) -> Vec<(usize, Vec<String>, Roles)> {
     let mut out = vec![];
     for (a, ra) in &fronts {
         for (b, rb) in backs.iter().filter(|(b, _)| a < b) {
-            out.push((a + toks.len() - b, toks[*a..*b].to_vec(), ra | rb));
+            out.push((a + toks.len() - b, toks[*a..*b].to_vec(), meant(&[&ra[..], &rb[..]].concat())));
         }
     }
     out.sort_by_key(|v| v.0);
@@ -319,9 +331,14 @@ fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// The element a click at this point is for.
+/// The element a click at this point is for: one of an open menu or dialog
+/// before what it covers.
 fn smallest_at(cands: &[Candidate], x: i64, y: i64) -> Option<&Candidate> {
-    cands.iter().filter(|c| usable(c) && !kind(c).is_empty() && covers(c, x as f64, y as f64)).min_by(|a, b| inner(a, b))
+    let layer = |c: &Candidate| c.get("layer").is_some_and(truthy);
+    let there: Vec<&Candidate> =
+        cands.iter().filter(|c| usable(c) && !kind(c).is_empty() && covers(c, x as f64, y as f64)).collect();
+    let on_top = there.iter().any(|c| layer(c));
+    there.into_iter().filter(|c| !on_top || layer(c)).min_by(|a, b| inner(a, b))
 }
 
 /// The one control all of these are (a link in a cell of the same name).
@@ -361,7 +378,7 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
     let exact = |toks: &[String]| -> Vec<usize> {
         let all = variants(toks);
         for same in all.chunk_by(|a, b| a.0 == b.0) {
-            let goes_by = |i: usize| same.iter().any(|(_, name, roles)| named[&i].contains(name) && (roles.is_empty() || has_role(i, roles)));
+            let goes_by = |i: usize| same.iter().any(|(_, name, roles)| named[&i].contains(name) && roles.as_ref().is_none_or(|r| has_role(i, r)));
             let hits: Vec<usize> = usable.iter().copied().filter(|&i| goes_by(i)).collect();
             if !hits.is_empty() {
                 return hits;
@@ -386,7 +403,12 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
     // ("Last name" is a name, whatever else is there.)
     let counts = |i: usize| ordinal(&toks[i]).filter(|_| toks.get(i + 1).is_none_or(|t| t != "name"));
     let ord = (0..toks.len()).find_map(|i| Some((i, counts(i)?)));
-    let roles: Roles = toks.iter().filter_map(|t| role_words(t)).flatten().copied().collect();
+    let at_role: Vec<usize> = (0..toks.len()).filter(|&i| role_words(&toks[i]).is_some()).collect();
+    // One kind is meant, not one inside another ("the button in the second row").
+    let simple = at_role.is_empty() || at_role[at_role.len() - 1] - at_role[0] == at_role.len() - 1;
+    let roles = meant(&at_role.iter().map(|&i| toks[i].as_str()).collect::<Vec<_>>());
+    let named_roles = roles.is_some();
+    let roles = roles.unwrap_or_default();
     let field = |t: Option<&String>| t.and_then(|t| role_words(t)).is_some_and(|r| r == FIELDS);
     let content: Vec<&String> = toks
         .iter()
@@ -422,7 +444,8 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
                     let have: BTreeSet<String> = words(&candidate_text(&cands[i])).into_iter().collect();
                     content.iter().all(|w| whole(w, &have))
                 };
-                usable.iter().copied().filter(|&i| !["", "text"].contains(&kind(&cands[i])) && has_all(i)).collect()
+                let of_kind = |i: usize| !["", "text"].contains(&kind(&cands[i])) && (!named_roles || has_role(i, &roles));
+                usable.iter().copied().filter(|&i| of_kind(i) && has_all(i)).collect()
             };
             let no_number = |i: &usize| -> Vec<String> {
                 let name = named[i].first().cloned().unwrap_or_default();
@@ -432,24 +455,31 @@ pub fn look(target: &str, cands: &[Candidate]) -> Match {
             if !content.is_empty() && alike.len() > 1 && !rest.iter().all(|&i| ROWS.contains(&kind(&cands[i]))) {
                 rest.clear();
             }
+            let kinds: Roles = rest.iter().map(|&i| kind(&cands[i])).collect();
+            if kinds == ROWS.iter().copied().collect() {
+                rest.retain(|&i| kind(&cands[i]) == "row"); // not the cells in them
+            }
             rest = apart(on_top(rest, cands), cands);
         }
         rest.sort_by(|&a, &b| by_place(&cands[a], &cands[b]));
         let at = if ord == -1 { rest.len().wrapping_sub(1) } else { (ord - 1) as usize };
         let one_kind = rest.windows(2).all(|w| kind(&cands[w[0]]) == kind(&cands[w[1]]));
-        if one_kind && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
+        // Cells side by side are no list.
+        let lines: BTreeSet<i64> = rest.iter().map(|&i| py_round(num(&cands[i], "y", 0.0) / 8.0)).collect();
+        let listed = rest.first().is_some_and(|&i| kind(&cands[i]) != "cell") || lines.len() == rest.len();
+        if simple && one_kind && listed && rest.len() > 1 && at < rest.len() && !CUT_AT.contains(&cands.len()) {
             return Match { found: Some(rest[at]), score: 0.9, ..Match::default() };
         }
-    } else if content.is_empty() && !roles.is_empty() {
+    } else if content.is_empty() && named_roles {
         let pool = on_top(usable.iter().copied().filter(|i| cover[i] > 0.0).collect(), cands);
         let plain = toks.iter().all(|t| role_words(t).is_some() || ARTICLES.contains(&t.as_str()));
-        if pool.len() == 1 && plain {
+        if pool.len() == 1 && plain && simple {
             return Match { found: Some(pool[0]), score: 0.9, ..Match::default() };
         }
         return Match { options: options(&pool), ..Match::default() };
     }
     let weight = |i: usize| {
-        let s = if !roles.is_empty() && !has_role(i, &roles) { cover[&i] * 0.5 } else { cover[&i] };
+        let s = if named_roles && !has_role(i, &roles) { cover[&i] * 0.5 } else { cover[&i] };
         match kind(&cands[i]) {
             "text" => s * 0.8,
             "" => s * 0.6,
@@ -606,18 +636,24 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    fn found(c: &Candidate, via: &str, t0: Instant, score: f64, frame: Option<Frame>, asked: &str) -> Found {
+    fn found(c: &Candidate, cands: &[Candidate], target: &str, via: &str, t0: Instant, score: f64, frame: Option<Frame>) -> Found {
+        let x = (num(c, "x", 0.0) + num(c, "w", 0.0) / 2.0) as i64;
+        let y = (num(c, "y", 0.0) + num(c, "h", 0.0) / 2.0) as i64;
+        // A button in the middle of a row is what a click on the row presses.
+        let control = |c: &Candidate| CONTROLS.contains(&kind(c));
+        let top = smallest_at(cands, x, y).filter(|top| !control(c) && control(top));
+        let exact = via == "ax" && score == 1.0 && top.is_none();
         Found {
-            x: (num(c, "x", 0.0) + num(c, "w", 0.0) / 2.0) as i64,
-            y: (num(c, "y", 0.0) + num(c, "h", 0.0) / 2.0) as i64,
+            x,
+            y,
             label: describe(c),
             via: via.into(),
             ms: t0.elapsed().as_secs_f64() * 1000.0,
             score,
             role: role(c),
             frame,
-            element: Some(c.clone()),
-            asked: asked.into(),
+            element: Some(top.unwrap_or(c).clone()),
+            asked: if exact { String::new() } else { target.into() },
             acts: 0,
         }
     }
@@ -646,6 +682,8 @@ impl Resolver {
                 let value = text_of(c.get("value"));
                 let tail = if value.is_empty() {
                     String::new()
+                } else if FIELDS.contains(&kind(c)) {
+                    " (has text)".into() // which can be a password
                 } else {
                     format!(" = {}", skynet_pycompat::text::repr(&value.chars().take(40).collect::<String>()))
                 };
@@ -732,7 +770,7 @@ impl Resolver {
             m = look(target, &cands);
             if let Some(i) = m.found {
                 self.count("ax");
-                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, if m.score < 1.0 { target } else { "" })));
+                return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
             }
             // Several of that name will not become one. Others that share a
             // word with it: one more look, then somebody has to choose.
@@ -757,7 +795,7 @@ impl Resolver {
             m = look(target, &cands);
             if let Some(i) = m.found {
                 self.count("ax");
-                return Look::Found(Box::new(Self::found(&cands[i], "ax", t0, m.score, None, if m.score < 1.0 { target } else { "" })));
+                return Look::Found(Box::new(Self::found(&cands[i], &cands, target, "ax", t0, m.score, None)));
             }
         }
         let options: Vec<&Candidate> = m.options.iter().map(|&i| &cands[i]).collect();
@@ -769,7 +807,7 @@ impl Resolver {
                 Ok(_) if stopped() => return Look::Nothing,
                 Ok(c) => {
                     self.count("ax_choice");
-                    return Look::Found(Box::new(Self::found(&c, "ax+choice", t0, 0.8, src, target)));
+                    return Look::Found(Box::new(Self::found(&c, &cands, target, "ax+choice", t0, 0.8, src)));
                 }
                 Err(none) => none_of_them = none,
             }
@@ -788,14 +826,14 @@ impl Resolver {
         if options.is_empty() || stopped() {
             return Look::Nothing;
         }
-        Look::Unsure(options.into_iter().map(|c| Self::found(c, "ax", t0, 0.5, src.clone(), target)).collect())
+        Look::Unsure(options.into_iter().map(|c| Self::found(c, &cands, target, "ax", t0, 0.5, src.clone())).collect())
     }
 
     /// What the element tree has at this point.
     pub fn at(&self, x: i64, y: i64, cancel: Option<&AtomicBool>) -> Option<Found> {
         let t0 = Instant::now();
         let cands = if self.ax { self.s.ax_query(cancel)? } else { return None };
-        smallest_at(&cands, x, y).map(|c| Self::found(c, "ax", t0, 1.0, None, ""))
+        smallest_at(&cands, x, y).map(|c| Found { x, y, ..Self::found(c, &[], "", "ax", t0, 1.0, None) })
     }
 
     fn ground(&self, target: &str, cands: &[Candidate], t0: Instant, frame: &Frame) -> Option<Found> {
@@ -962,6 +1000,20 @@ mod tests {
             let got = r.choose("edit", &cands.iter().collect::<Vec<_>>());
             assert_eq!(got.map(|c| text_of(c.get("title"))), want.map(str::to_string), "{picks} {sure:?}");
         }
+    }
+
+    #[test]
+    fn a_click_is_for_what_lies_on_top() {
+        let el = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let row = el(serde_json::json!({"role": "row", "title": "Invoice 42", "x": 0, "y": 0, "w": 1000, "h": 20}));
+        let button = el(serde_json::json!({"role": "button", "title": "Delete", "x": 490, "y": 0, "w": 25, "h": 20}));
+        let cands = [row, button];
+        let f = Resolver::found(&cands[0], &cands, "Invoice 42", "ax", Instant::now(), 1.0, None);
+        assert_eq!((f.label.as_str(), f.asked.as_str()), ("row 'Invoice 42'", "Invoice 42"));
+        assert_eq!(f.element.as_ref(), Some(&cands[1]), "the gate hears of the button");
+        let link = el(serde_json::json!({"role": "link", "title": "Home", "x": 20, "y": 10, "w": 60, "h": 18}));
+        let menu = el(serde_json::json!({"role": "menuitem", "title": "Delete all", "layer": "menu", "x": 10, "y": 10, "w": 200, "h": 30}));
+        assert_eq!(smallest_at(&[link, menu.clone()], 40, 20), Some(&menu));
     }
 
     #[test]

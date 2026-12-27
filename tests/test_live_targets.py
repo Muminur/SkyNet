@@ -14,13 +14,15 @@ from skynet.config import Config
 from skynet.decide.fake import FakeDecider
 from skynet.live import agent as live_agent
 from skynet.live.base import LiveEvent
-from skynet.live.resolve import Found, Resolver, Unsure, look, match_ax
+from skynet.live.resolve import Found, Resolver, Unsure, look, match_ax, smallest_at
 from skynet.server.session import Session
 from skynet.types import Frame
 
 
 # What the Windows and Linux clients call these roles.
-OTHER = dict(Button="button", TextField="field", Link="link", StaticText="text", Cell="cell", MenuItem="menuitem")
+OTHER = dict(
+    Button="button", TextField="field", Link="link", StaticText="text", Cell="cell", Row="row", MenuItem="menuitem"
+)
 AX = [True]
 
 
@@ -120,6 +122,28 @@ def test_only_equals_are_counted(system):
     assert name_of("B7", many) == "B7"
 
 
+def test_words_for_a_kind_mean_that_kind_and_no_other(system):
+    lone = [el("Button", "Delete"), el("TextField", "Name", y=50)]
+    for target in ("the radio button", "the menu bar", "second radio button"):
+        assert match_ax(target, lone) is None, target
+    two = [el("Button", "Delete", y=10), el("Button", "Delete", y=50)]
+    assert match_ax("second delete link", two) is None and match_ax("second delete field", two) is None
+    assert match_ax("second delete button", two)[0] is two[1]
+
+
+def test_rows_are_counted_and_not_their_cells_or_buttons(system):
+    rows = [el("Row", "", y=40 * r, w=600, h=36) for r in range(3)]
+    cells = [el("Cell", f"r{r}c{c}", x=20 + 200 * c, y=40 * r, w=150, h=30) for r in range(3) for c in range(3)]
+    buttons = [
+        el("Button", n, x=x, y=40 * r + 5, w=60, h=20) for r in range(3) for n, x in (("Edit", 620), ("Delete", 700))
+    ]
+    assert match_ax("second row", rows + cells)[0] is rows[1]
+    assert match_ax("last row", rows + cells + buttons)[0] is rows[2]
+    assert match_ax("second row", cells) is None  # side by side: which way to count?
+    assert match_ax("second row", cells[::3])[0] is cells[3]
+    assert match_ax("the button in the second row", rows + buttons) is None
+
+
 def test_hidden_elements_are_never_a_target():
     assert match_ax("Save", [el("Button", "Save", w=0)]) is None
 
@@ -157,6 +181,20 @@ class Points:
         if self.during:
             await self.during()
         return self.at
+
+
+def test_the_chooser_hears_that_a_field_has_text_and_not_which():
+    asked = []
+
+    class Hears(Chooses):
+        async def decide(self, questions, **kw):
+            asked.extend(questions[0].options)
+            return await super().decide(questions, **kw)
+
+    r = resolver([el("TextField", "Key", value="hunter2"), el("Button", "Save all", y=50, value="on")])
+    r.chooser = Hears("none of these", 0.9)
+    asyncio.run(r.find("save it now", wait_s=0))
+    assert asked[:2] == ["1. AXTextField 'Key' (has text)", "2. AXButton 'Save all' = 'on'"]
 
 
 def test_a_chooser_settles_a_partial_match_and_a_tie_goes_back():
@@ -277,6 +315,23 @@ def test_a_raw_point_is_what_is_there_not_what_is_near(system):
         assert not out["ok"] and "find ref" in out["error"] and c.lines == ["click 52 22"]
 
     live(els, body, approve=False, decider="fake")
+
+
+def test_a_button_on_a_row_is_what_a_click_there_is_for(system):
+    els = [el("Row", "Invoice 42", x=0, w=1000, h=20), el("Button", "Delete", x=505, w=25, h=20)]
+
+    async def body(c, a):
+        await a.tool_find("Invoice 42")
+        assert not (await a.tool_act(["click 510 20"]))["ok"] and c.asked == ['click 510 20 (button "Delete")']
+        c.asked.clear()
+        els[1].update(x=490)  # right in the middle of it
+        assert not (await a.tool_act(['click @"Invoice 42"']))["ok"]
+        assert c.asked == ['click 500 20 (button "Delete" (asked for as "Invoice 42"))'] and c.lines == []
+
+    live(els, body, approve=False, decider="fake")
+    # What an open menu covers cannot be clicked.
+    page = [el("Link", "Home", x=20, w=60, h=18), el("MenuItem", "Delete all", w=200, h=30, layer="menu")]
+    assert smallest_at(page, 40, 20) is page[1]
 
 
 def test_a_disabled_control_is_named_and_not_clicked(system):
@@ -513,7 +568,10 @@ def test_typed_text_reaches_neither_the_recap_nor_the_next_risk_check(monkeypatc
     live([], body)
     for line in ("type hunter2", '- type "hunter2" (denied: x)', 'type #3 "hunter2" (hunter2)'):
         assert "hunter2" not in live_agent.without_text(line), line
-    assert live_agent.without_text("click 1 2 (ok)") == "click 1 2 (ok)"
+    for line in ("press 4 (ok)", 'press "a" (ok, simulated)', "hold x (denied: y)"):
+        assert "[key not shown] (" in live_agent.without_text(line), line
+    for line in ("click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"):
+        assert live_agent.without_text(line) == line
 
 
 def test_new_speech_is_a_new_request_before_its_words_are_known():

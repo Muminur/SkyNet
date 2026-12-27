@@ -430,7 +430,7 @@ clicked. Only the one element that goes by exactly that name is taken from the
 AX tree (`ax.query`), in any script and with or without its kind ("the Save
 button" is a button named "Save"; the `*` of a required field does not count), or
 one counted out of equals: elements of one name, of one kind ("second button",
-never a link), or the rows of a list ("second result"). Nothing is counted in a
+never a link), or the rows of a list ("second result"; not the cells in them). Nothing is counted in a
 list as long as a client sends (150, on macOS 300), for it may have been cut.
 Of two with the same name the one in an open menu or dialog comes
 first; two equal ones are a tie. Anything less (names that only share words with

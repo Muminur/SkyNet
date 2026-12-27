@@ -23,6 +23,7 @@ from ..providers.gemini_live import (
     ProviderError,
     SocketClosed,
 )
+from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Retry, Usage, refuses, resample_pcm16, with_recap
 
@@ -231,7 +232,7 @@ class GeminiLiveBackend:
         """The new socket is in use. What the model waits for goes out first:
         never sound, and no answer to a call it does not know of."""
         self._moving = False
-        since, texts, stops = self._since, tuple(self._texts), self._stops
+        since, texts, stops, dropped = self._since, tuple(self._texts), self._stops, not self._leaving
         again = [(cid, r) for t, cid, r in self._sent if since is not None and t > since]
         again += self._unsent
         self._sent, self._unsent, self._texts = [], [], []
@@ -246,7 +247,7 @@ class GeminiLiveBackend:
             if self._stops == stops:
                 await self.send_text(text)
         age = None if since is None or self.session is None else self.session._clock() - since
-        return LiveEvent("moved", state_age=age, texts=texts if self._stops == stops else ())
+        return LiveEvent("moved", dropped=dropped, state_age=age, texts=texts if self._stops == stops else ())
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
@@ -261,10 +262,11 @@ class GeminiLiveBackend:
                 msg = await recv()
             except ProviderError as exc:
                 why = str(exc)
-                if time.monotonic() - said_t < SAID_S:
+                if not self._leaving and time.monotonic() - said_t < SAID_S:
                     why = f"{said} ({why})"
                     said_t = 0.0
-                if isinstance(exc, SocketClosed) and not s._closed and not refuses(exc.code, why):
+                goes_on = self._leaving or isinstance(exc, SocketClosed) and not refuses(exc.code, why)
+                if goes_on and not s._closed:
                     async for ev in self._retry.again(self._reopen):
                         self._leaving, self._sound = False, []
                         yield ev
@@ -283,6 +285,7 @@ class GeminiLiveBackend:
                     f"{err.get('status') or err.get('code') or ''} {err.get('message') or ''}",
                     time.monotonic(),
                 )
+                said = redact(said, (self._key,))
                 yield LiveEvent("error", text=str(err.get("status") or err.get("code") or "error"))
                 continue
             call = msg.get("toolCall")

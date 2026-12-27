@@ -37,7 +37,7 @@ from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
-from .resolve import Aim, Found, LiveAct, Resolver, Unsure, covers
+from .resolve import Aim, Found, LiveAct, Resolver, Unsure
 
 LIVE_PROMPT = f"""You are SkyNet, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -114,6 +114,7 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
+_ONE_KEY = re.compile(r"^\W*[A-Za-z_]+\s+[\"']?\S[\"']?\s*(?:\(|$)")
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
@@ -171,11 +172,16 @@ def _verb(line: str) -> str:
 def without_text(done: str) -> str:
     """A line with its outcome, as it may be told to somebody else: not what was
     typed, which can be a password the person dictated."""
-    if _verb(done) not in ("type", "el_type"):
+    verb = _verb(done)
+    if verb in ("type", "el_type"):
+        said = "type [text not shown]"
+    elif verb in ("press", "hold", "release") and _ONE_KEY.match(done):  # a PIN, key by key
+        said = f"{verb} [key not shown]"
+    else:
         return done
-    outcome = _trailing_group(done)
+    outcome = _trailing_group(done.strip())
     known = outcome is not None and outcome.startswith((*_ACT_FAIL, "ok"))
-    return f"type [text not shown] ({outcome})" if known else "type [text not shown]"
+    return f"{said} ({outcome})" if known else said
 
 
 def _only_stops(ev: LiveEvent) -> bool:
@@ -776,7 +782,8 @@ class LiveAgent:
         self.mid_turn = self.calling = self.old_turn = self.cut = False
         self.owed_t, self.more = None, 0
         typed = sum(t in self.typed_texts for t in ev.texts)
-        self.said_over, self.said_t = True, -1e9  # what the user says now is a new request
+        if ev.dropped or ev.state_age is None:
+            self.said_over, self.said_t = True, -1e9  # what the user says now is a new request
         if old or self.typing is None or not typed:
             self.typing = None
         else:  # the words typed after the stop: in a new session the first it hears
@@ -1197,13 +1204,10 @@ class LiveAgent:
                     for f in self.refs.values()
                     if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX and not self._gone(f)
                 ]
-                on = [f for f in near if f.element and covers(f.element, x, y)]
                 # Near it is not on it: what the tree has there now, or nothing.
-                there = (
-                    (min(on, key=lambda f: abs(f.x - x) + abs(f.y - y)) if on else await self.resolver.at(x, y))
-                    if near
-                    else None
-                )
+                there = next((f for f in near if (f.x, f.y) == (x, y)), None)
+                if there is None and near:
+                    there = await self.resolver.at(x, y)
                 if there is None:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []
                 used.append((x, y, there))

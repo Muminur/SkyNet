@@ -23088,6 +23088,78 @@
      "y": 200,
      "w": 80,
      "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Order 1",
+     "x": 0,
+     "y": 540,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "AXRow",
+     "title": "Order 2",
+     "x": 0,
+     "y": 580,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "AXRow",
+     "title": "Order 3",
+     "x": 0,
+     "y": 620,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 1 part 1",
+     "x": 110,
+     "y": 542,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 1 part 2",
+     "x": 210,
+     "y": 542,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 2 part 1",
+     "x": 110,
+     "y": 582,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 2 part 2",
+     "x": 210,
+     "y": 582,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 3 part 1",
+     "x": 110,
+     "y": 622,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "AXCell",
+     "title": "Order 3 part 2",
+     "x": 210,
+     "y": 622,
+     "w": 90,
+     "h": 30
     }
    ],
    "cases": [
@@ -23426,6 +23498,61 @@
      "tie": false
     },
     {
+     "target": "the radio button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second radio button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the menu bar",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second edit link",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": false
+    },
+    {
+     "target": "second save field",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "the button in the second row",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second row",
+     "found": 28,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
      "target": "second link",
      "found": 24,
      "score": 0.9,
@@ -23441,7 +23568,7 @@
     },
     {
      "target": "third row",
-     "found": 5,
+     "found": 29,
      "score": 0.9,
      "options": [],
      "tie": false
@@ -23461,6 +23588,41 @@
      "found": 26,
      "score": 1.0,
      "options": [],
+     "tie": false
+    },
+    {
+     "target": "second order",
+     "found": 28,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last order",
+     "found": 29,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third row",
+     "found": 29,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second part",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      30,
+      31,
+      32,
+      33,
+      34,
+      35
+     ],
      "tie": false
     }
    ],
@@ -23491,7 +23653,16 @@
     "AXLink 'Article 1'",
     "AXLink 'Article 2'",
     "AXLink 'Article 3'",
-    "AXButton 'Submit' (disabled)"
+    "AXButton 'Submit' (disabled)",
+    "AXRow 'Order 1'",
+    "AXRow 'Order 2'",
+    "AXRow 'Order 3'",
+    "AXCell 'Order 1 part 1'",
+    "AXCell 'Order 1 part 2'",
+    "AXCell 'Order 2 part 1'",
+    "AXCell 'Order 2 part 2'",
+    "AXCell 'Order 3 part 1'",
+    "AXCell 'Order 3 part 2'"
    ]
   },
   {
@@ -23713,6 +23884,78 @@
      "y": 200,
      "w": 80,
      "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Order 1",
+     "x": 0,
+     "y": 540,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "row",
+     "title": "Order 2",
+     "x": 0,
+     "y": 580,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "row",
+     "title": "Order 3",
+     "x": 0,
+     "y": 620,
+     "w": 600,
+     "h": 36
+    },
+    {
+     "role": "cell",
+     "title": "Order 1 part 1",
+     "x": 110,
+     "y": 542,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Order 1 part 2",
+     "x": 210,
+     "y": 542,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Order 2 part 1",
+     "x": 110,
+     "y": 582,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Order 2 part 2",
+     "x": 210,
+     "y": 582,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Order 3 part 1",
+     "x": 110,
+     "y": 622,
+     "w": 90,
+     "h": 30
+    },
+    {
+     "role": "cell",
+     "title": "Order 3 part 2",
+     "x": 210,
+     "y": 622,
+     "w": 90,
+     "h": 30
     }
    ],
    "cases": [
@@ -24051,6 +24294,61 @@
      "tie": false
     },
     {
+     "target": "the radio button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second radio button",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "the menu bar",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second edit link",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      14,
+      15
+     ],
+     "tie": false
+    },
+    {
+     "target": "second save field",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      10,
+      11
+     ],
+     "tie": false
+    },
+    {
+     "target": "the button in the second row",
+     "found": null,
+     "score": 0.0,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second row",
+     "found": 28,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
      "target": "second link",
      "found": 24,
      "score": 0.9,
@@ -24066,7 +24364,7 @@
     },
     {
      "target": "third row",
-     "found": 5,
+     "found": 29,
      "score": 0.9,
      "options": [],
      "tie": false
@@ -24086,6 +24384,41 @@
      "found": 26,
      "score": 1.0,
      "options": [],
+     "tie": false
+    },
+    {
+     "target": "second order",
+     "found": 28,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "last order",
+     "found": 29,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "third row",
+     "found": 29,
+     "score": 0.9,
+     "options": [],
+     "tie": false
+    },
+    {
+     "target": "second part",
+     "found": null,
+     "score": 0.0,
+     "options": [
+      30,
+      31,
+      32,
+      33,
+      34,
+      35
+     ],
      "tie": false
     }
    ],
@@ -24116,7 +24449,16 @@
     "link 'Article 1'",
     "link 'Article 2'",
     "link 'Article 3'",
-    "button 'Submit' (disabled)"
+    "button 'Submit' (disabled)",
+    "row 'Order 1'",
+    "row 'Order 2'",
+    "row 'Order 3'",
+    "cell 'Order 1 part 1'",
+    "cell 'Order 1 part 2'",
+    "cell 'Order 2 part 1'",
+    "cell 'Order 2 part 2'",
+    "cell 'Order 3 part 1'",
+    "cell 'Order 3 part 2'"
    ]
   }
  ],

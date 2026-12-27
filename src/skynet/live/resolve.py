@@ -81,6 +81,9 @@ ROLE_WORDS: dict[str, set[str]] = {
     "menu": {"menuitem", "menubutton"},
     "row": ROWS,
 }
+# Two role words that are one ("the radio button" is no push button). Any others
+# side by side mean what both do ("menu button"), which can be nothing.
+COMPOUND = {("radio", "button"): {"radio"}, ("tab", "button"): ROLE_WORDS["tab"]}
 # A client sends at most this many elements (`privacy.rs`; LiveSupport.swift) and
 # does not say whether there were more: nothing is counted in a list that full.
 CUT_AT = (150, 300)
@@ -256,23 +259,32 @@ def _place(c: dict) -> tuple[int, float]:
     return round(c.get("y", 0) / 8), c.get("x", 0)
 
 
-def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str]]]:
+def _meant(run: list[str]) -> set[str] | None:
+    """The kinds these role words mean together; None: there are none."""
+    if not run:
+        return None
+    if tuple(run) in COMPOUND:
+        return COMPOUND[tuple(run)]
+    return set.intersection(*(ROLE_WORDS[w] for w in run)) or {"-"}  # ("-": no kind at all)
+
+
+def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str] | None]]:
     """The names a description may mean, the fullest first: (words left out,
-    the name, the roles that were left out). "the Save button" is a control
-    named "the Save button", or a button named "Save"."""
-    fronts: list[tuple[int, set[str]]] = [(0, set())]
-    roles: set[str] = set()
+    the name, the kinds those meant). "the Save button" is a control named "the
+    Save button", or a button named "Save"."""
+    fronts: list[tuple[int, list[str]]] = [(0, [])]
+    roles: list[str] = []
     for i, t in enumerate(toks):
         if t in ROLE_WORDS:
-            roles = roles | ROLE_WORDS[t]
+            roles = [*roles, t]
         elif t not in LEAD and t not in NAMED:
             break
         fronts.append((i + 1, roles))
-    backs: list[tuple[int, set[str]]] = [(len(toks), set())]
-    n, roles = len(toks), set()
+    backs: list[tuple[int, list[str]]] = [(len(toks), [])]
+    n, roles = len(toks), []
     while n:
         if toks[n - 1] in ROLE_WORDS:
-            roles = roles | ROLE_WORDS[toks[n - 1]]
+            roles = [toks[n - 1], *roles]
             n -= 1
         elif toks[n - 1] in ("please", "element", "item"):
             n -= 1
@@ -281,8 +293,15 @@ def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str]]]:
         else:
             break
         backs.append((n, roles))
-    out = [(a + len(toks) - b, toks[a:b], ra | rb) for a, ra in fronts for b, rb in backs if a < b]
+    out = [(a + len(toks) - b, toks[a:b], _meant(ra + rb)) for a, ra in fronts for b, rb in backs if a < b]
     return sorted(out, key=lambda v: v[0])
+
+
+def _holding(c: dict) -> str:
+    """Its value for the chooser; not a field's, which can be a password."""
+    if not c.get("value"):
+        return ""
+    return " (has text)" if kind(c) in FIELDS else f" = {str(c['value'])[:40]!r}"
 
 
 def _bare(name: list[str]) -> list[str]:
@@ -327,8 +346,10 @@ def _inner(c: dict) -> tuple[bool, float]:
 
 
 def smallest_at(cands: list[dict], x: float, y: float) -> dict | None:
-    """The element a click at this point is for."""
-    return min((c for c in cands if _usable(c) and kind(c) and covers(c, x, y)), key=_inner, default=None)
+    """The element a click at this point is for: one of an open menu or dialog
+    before what it covers."""
+    there = [c for c in cands if _usable(c) and kind(c) and covers(c, x, y)]
+    return min([c for c in there if c.get("layer")] or there, key=_inner, default=None)
 
 
 def _one_control(some: list[int], cands: list[dict]) -> int | None:
@@ -379,13 +400,13 @@ def look(target: str, candidates: list[dict]) -> Match:
     usable = [i for i, c in enumerate(cands) if _usable(c)]
     names = {i: _names(cands[i]) for i in usable}
 
-    def exact(variants: list[tuple[int, list[str], set[str]]]) -> list[int]:
+    def exact(variants: list[tuple[int, list[str], set[str] | None]]) -> list[int]:
         for cut in sorted({v[0] for v in variants}):
             hits = [
                 i
                 for i in usable
                 if any(
-                    n == cut and name in names[i] and (not roles or kind(cands[i]) in roles)
+                    n == cut and name in names[i] and (roles is None or kind(cands[i]) in roles)
                     for n, name, roles in variants
                 )
             ]
@@ -404,7 +425,10 @@ def look(target: str, candidates: list[dict]) -> Match:
     # ("Last name" is a name, whatever else is there.)
     counts = [n for n, t in enumerate(toks) if t in ORDINALS and toks[n + 1 : n + 2] != ["name"]]
     ordinal = ORDINALS[toks[counts[0]]] if counts else None
-    roles: set[str] = set().union(*(ROLE_WORDS[t] for t in toks if t in ROLE_WORDS))
+    at_role = [n for n, t in enumerate(toks) if t in ROLE_WORDS]
+    # One kind is meant, not one inside another ("the button in the second row").
+    simple = not at_role or at_role[-1] - at_role[0] == len(at_role) - 1
+    roles = _meant([toks[n] for n in at_role]) or set()
     after = toks[1:] + [""]
     content = [
         t
@@ -433,23 +457,30 @@ def look(target: str, candidates: list[dict]) -> Match:
                 rest = [
                     i
                     for i in usable
-                    if all(_in(w, words_of[i]) for w in content) and kind(cands[i]) not in ("", "text")
+                    if all(_in(w, words_of[i]) for w in content)
+                    and kind(cands[i]) not in ("", "text")
+                    and (not roles or kind(cands[i]) in roles)
                 ]
                 alike = {tuple(w for w in (names[i] or [[]])[0] if not (w.isascii() and w.isdigit())) for i in rest}
                 if len(alike) > 1 and not all(kind(cands[i]) in ROWS for i in rest):
                     rest = []
             else:
                 rest = [i for i in usable if kind(cands[i]) in roles]
+            if {kind(cands[i]) for i in rest} == ROWS:
+                rest = [i for i in rest if kind(cands[i]) == "row"]  # not the cells in them
             rest = _apart(_on_top(rest, cands), cands)
         rows = sorted(rest, key=lambda i: _place(cands[i]))
         at = len(rows) - 1 if ordinal == -1 else ordinal - 1
         one_kind = len({kind(cands[i]) for i in rows}) == 1
-        if one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
+        # Cells side by side are no list.
+        lines = {_place(cands[i])[0] for i in rows}
+        one_kind = one_kind and (kind(cands[rows[0]]) != "cell" or len(lines) == len(rows))
+        if simple and one_kind and at < len(rows) > 1 and len(cands) not in CUT_AT:
             return Match(rows[at], 0.9)
     elif not content and roles:
         pool = _on_top([i for i in usable if cover[i] > 0], cands)
         plain = all(t in ROLE_WORDS or t in ARTICLES for t in toks)
-        if len(pool) == 1 and plain:
+        if len(pool) == 1 and plain and simple:
             return Match(pool[0], 0.9)
         return Match(options=options(pool))
 
@@ -552,18 +583,25 @@ class Resolver:
         self.max_choices = max_choices
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
-    def _found(self, c: dict, via: str, t0: float, score: float, frame: Frame | None = None, asked: str = "") -> Found:
+    def _found(
+        self, c: dict, cands: list[dict], target: str, via: str, t0: float, score: float, frame: Frame | None = None
+    ) -> Found:
+        x, y = int(c.get("x", 0) + c.get("w", 0) / 2), int(c.get("y", 0) + c.get("h", 0) / 2)
+        # A button in the middle of a row is what a click on the row presses.
+        top = smallest_at(cands, x, y) if kind(c) not in CONTROLS else None
+        hit = top if top is not None and kind(top) in CONTROLS else c
+        exact = via == "ax" and score == 1.0 and hit is c
         return Found(
-            int(c.get("x", 0) + c.get("w", 0) / 2),
-            int(c.get("y", 0) + c.get("h", 0) / 2),
+            x,
+            y,
             describe(c),
             via,
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
             frame=frame,
-            element=c,
-            asked=asked,
+            element=hit,
+            asked="" if exact else target,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> tuple[dict | None, bool]:
@@ -576,10 +614,7 @@ class Resolver:
             return None, False
         # Reading order, numbered, so "second" and "below X" are answerable.
         usable.sort(key=_place)
-        options = [
-            f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
-            for i, c in enumerate(usable)
-        ]
+        options = [f"{i + 1}. {describe(c)}" + _holding(c) for i, c in enumerate(usable)]
         says = [o.split(". ", 1)[1] for o in options]
         if len(says) > 1 and len(set(says)) == 1:
             return None, False  # they all read the same: nothing to choose by
@@ -641,7 +676,7 @@ class Resolver:
             m = look(target, cands)
             if m.found is not None:
                 self.stats["ax"] += 1
-                return self._found(cands[m.found], "ax", t0, m.score, None, target if m.score < 1 else "")
+                return self._found(cands[m.found], cands, target, "ax", t0, m.score)
             # Several of that name will not become one. Others that share a word
             # with it: one more look, then somebody has to choose.
             if m.tie or m.options and looked > 1:
@@ -661,7 +696,7 @@ class Resolver:
             m = look(target, cands or [])
             if cands and m.found is not None:
                 self.stats["ax"] += 1
-                return self._found(cands[m.found], "ax", t0, m.score, None, target if m.score < 1 else "")
+                return self._found(cands[m.found], cands, target, "ax", t0, m.score)
         options = [cands[i] for i in m.options] if cands else []
         none_of_them = False
         if cands and self.chooser is not None:
@@ -670,7 +705,7 @@ class Resolver:
             c, none_of_them = await self._choose(target, options + rest)
             if c is not None:
                 self.stats["ax_choice"] += 1
-                return self._found(c, "ax+choice", t0, 0.8, src, target)
+                return self._found(c, cands, target, "ax+choice", t0, 0.8, src)
         # A grounder is no tie-breaker: it looks only for what the tree does not have.
         if src is not None and (not options or none_of_them and not m.tie):
             f = await self._ground(target, cands or [], t0, src)
@@ -678,14 +713,16 @@ class Resolver:
                 self.stats["grounder"] += 1
                 return f
         self.stats["miss"] += 1
-        return Unsure([self._found(c, "ax", t0, 0.5, src, target) for c in options]) if options else None
+        return Unsure([self._found(c, cands or [], target, "ax", t0, 0.5, src) for c in options]) if options else None
 
     async def at(self, x: int, y: int) -> Found | None:
         """What the element tree has at this point."""
         t0 = time.perf_counter()
         cands = await self.ax_query() if self.ax_query is not None else None
         el = smallest_at(cands or [], x, y)
-        return self._found(el, "ax", t0, 1.0) if el else None
+        if el is None:
+            return None
+        return Found(x, y, describe(el), "ax", (time.perf_counter() - t0) * 1000, role=el.get("role", ""), element=el)
 
     async def _ground(self, target: str, cands: list[dict], t0: float, frame: Frame) -> Found | None:
         if self.grounder is None:

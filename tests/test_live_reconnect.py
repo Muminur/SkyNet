@@ -175,6 +175,8 @@ async def test_gemini_hears_what_is_said_while_the_server_moves_it(server):
     await connecting
     reader, until = reading(b)
     await c.tell(sessionResumptionUpdate={"newHandle": "h1", "resumable": True})
+    # (An error it lived through is no reason to end it.)
+    await c.tell(error={"status": "INVALID_ARGUMENT", "message": "invalid argument near key-k-1"})
     await c.tell(goAway={"timeLeft": "10s"})
     c2 = await server.next()
     await c2.until(lambda m: "setup" in m)
@@ -184,7 +186,8 @@ async def test_gemini_hears_what_is_said_while_the_server_moves_it(server):
     await c2.tell(setupComplete={})
     (sound,) = await c2.until(lambda m: "audio" in m.get("realtimeInput", {}))
     assert base64.b64decode(sound["realtimeInput"]["audio"]["data"])[:2] == b"\2\0"  # not the one from before the stop
-    assert [ev.kind for ev in await until("moved")] == ["moved"]  # nobody is told of a loss
+    told = await until("moved")
+    assert [ev.kind for ev in told] == ["error", "moved"] and not told[-1].dropped  # nobody is told of a loss
     reader.cancel()
     await b.close()
 
@@ -421,6 +424,10 @@ async def test_a_new_connection_starts_a_new_request_and_refuses_parked_calls(st
     st.says(moved(None), LiveEvent("transcript_in", text=" open the settings"))
     await st.settle()
     assert st.agent._about([]).task == "open the settings"
+    # Left in time, the sentence goes on.
+    st.says(LiveEvent("moved", dropped=False, state_age=1.0), LiveEvent("transcript_in", text=" and no more"))
+    await st.settle()
+    assert st.agent._about([]).task == "open the settings and no more"
     assert st.ran == [] and st.agent._parked == [] and st.cancelled() == ["parked"]
 
 

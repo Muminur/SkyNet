@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use crate::decider::{Decider, Kind, Question};
 use crate::live_backends::{Asked, LiveBackend, LiveEvent, Moved, Usage, voiced};
 use crate::frames::Frame;
-use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver, covers, disabled};
+use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver, disabled};
 use crate::provider::Image;
 use crate::session::Session;
 
@@ -185,12 +185,16 @@ pub fn act_failed(status: &str) -> bool {
 /// A line with its outcome, as it may be told to somebody else: not what was
 /// typed, which can be a password the person dictated.
 pub fn without_text(done: &str) -> String {
-    if !["type", "el_type"].contains(&verb_of(done).as_str()) {
-        return done.into();
-    }
+    static ONE_KEY: OnceLock<Regex> = OnceLock::new();
+    let one_key = ONE_KEY.get_or_init(|| Regex::new(r#"^\W*[A-Za-z_]+\s+["']?\S["']?\s*(?:\(|$)"#).unwrap());
+    let said = match verb_of(done).as_str() {
+        "type" | "el_type" => "type [text not shown]".to_string(),
+        v @ ("press" | "hold" | "release") if one_key.is_match(done) => format!("{v} [key not shown]"), // a PIN, key by key
+        _ => return done.into(),
+    };
     match trailing_group(done.trim()).filter(|o| ACT_FAIL.iter().chain(&["ok"]).any(|p| o.starts_with(p))) {
-        Some(outcome) => format!("type [text not shown] ({outcome})"),
-        None => "type [text not shown]".into(),
+        Some(outcome) => format!("{said} ({outcome})"),
+        None => said,
     }
 }
 
@@ -1214,7 +1218,9 @@ impl LiveAgent {
         let (told, dropped, ran) = {
             let mut inner = self.inner();
             inner.halt.moved(m, now);
-            (inner.said_over, inner.said_t) = (true, None); // what the user says now is a new request
+            if m.dropped || m.state_age.is_none() {
+                (inner.said_over, inner.said_t) = (true, None); // what the user says now is a new request
+            }
             // The model goes on from before these, and would do them again.
             let from = m.state_age.map(|age| now - age.as_secs_f64()).filter(|_| !inner.halt.waiting);
             let ran: Vec<String> = inner.ran.iter().filter(|(t, _)| from.is_some_and(|f| *t > f)).map(|(_, l)| l.clone()).collect();
@@ -1643,14 +1649,15 @@ impl LiveAgent {
                 if used.iter().any(|u| (u.0 as f64, u.1 as f64) == (x, y)) {
                     continue;
                 }
-                let far = |f: &Found| ((f.x as f64 - x).abs(), (f.y as f64 - y).abs());
+                let far = |f: &Found| (f.x as f64 - x).abs().max((f.y as f64 - y).abs());
                 let mut near: Vec<Found> = self.inner().refs.iter().map(|(_, f)| f.clone()).collect();
-                near.retain(|f| far(f).0.max(far(f).1) <= RAW_TOLERANCE_PX as f64 && !self.gone(f));
-                let known = !near.is_empty();
+                near.retain(|f| far(f) <= RAW_TOLERANCE_PX as f64 && !self.gone(f));
                 // Near it is not on it: what the tree has there now, or nothing.
-                near.retain(|f| f.element.as_ref().is_some_and(|e| covers(e, x, y)));
-                let on = near.into_iter().min_by(|a, b| (far(a).0 + far(a).1).total_cmp(&(far(b).0 + far(b).1)));
-                let there = on.or_else(|| known.then(|| self.resolver.at(x as i64, y as i64, Some(cancel))).flatten());
+                let there = match near.iter().position(|f| far(f) == 0.0) {
+                    Some(i) => Some(near.swap_remove(i)),
+                    None if near.is_empty() => None,
+                    None => self.resolver.at(x as i64, y as i64, Some(cancel)),
+                };
                 let Some(f) = there else {
                     return Err(format!(
                         "{}: use @\"description\" or a find ref, not raw coordinates",
@@ -2030,17 +2037,14 @@ mod tests {
         assert_eq!(a.resolve_line("click @t1", &no).unwrap_err(), "unknown ref t1");
         a.add_ref(found(100, 100));
         assert_eq!(a.resolve_line("click @t1", &no).unwrap().0, "click 100 100");
-        assert_eq!(a.resolve_line("click 116 84", &no).unwrap().0, "click 116 84", "within 16 px");
-        assert!(a.resolve_line("click 117 100", &no).is_err());
-        // Near it and not on it, with no tree to ask what is there.
-        a.add_ref(Found { element: json!({"x": 396, "y": 396, "w": 8, "h": 8}).as_object().cloned(), ..found(400, 400) });
-        assert!(a.resolve_line("click 403 403", &no).is_ok());
-        assert!(a.resolve_line("click 400 406", &no).unwrap_err().contains("raw coordinates"));
+        assert_eq!(a.resolve_line("click 100 100", &no).unwrap().0, "click 100 100");
+        // Near it is not on it, and there is no tree to ask what is there.
+        assert!(a.resolve_line("click 101 100", &no).unwrap_err().contains("raw coordinates"));
         let off = json!({"role": "button", "title": "Submit", "enabled": false, "x": 480, "y": 480, "w": 40, "h": 40});
         let label = "button 'Submit' (disabled)".to_string();
         a.add_ref(Found { element: off.as_object().cloned(), label, ..found(500, 500) });
-        assert_eq!(a.resolve_line("click @t3", &no).unwrap_err(), "not done: button 'Submit' (disabled) cannot be used now");
-        assert!(a.resolve_line("move @t3", &no).is_ok());
+        assert_eq!(a.resolve_line("click @t2", &no).unwrap_err(), "not done: button 'Submit' (disabled) cannot be used now");
+        assert!(a.resolve_line("move @t2", &no).is_ok());
         assert!(a.resolve_line("drag 100 100 300 300", &no).is_err(), "both ends of a drag count");
         assert_eq!(a.resolve_line("type \"x 5 5\"", &no).unwrap().0, "type \"x 5 5\"", "not a pointer line");
         assert_eq!(a.resolve_line("- click @t1", &no).unwrap().0, "- click 100 100", "list markers are fine");
@@ -2071,10 +2075,10 @@ mod tests {
         let r = a.add_ref(here(a.acts()));
         look_again(&a, 2, false);
         assert_eq!(click(&r).unwrap().0, "click 100 100", "the same picture");
-        assert_eq!(a.resolve_line("click 101 100", &no).unwrap().1[0].2.x, 100, "the target near it");
+        assert_eq!(a.resolve_line("click 100 100", &no).unwrap().1[0].2.x, 100);
         look_again(&a, 3, true);
         assert!(click(&r).unwrap_err().ends_with("find it again"));
-        assert!(a.resolve_line("click 101 100", &no).unwrap_err().contains("raw coordinates"));
+        assert!(a.resolve_line("click 100 100", &no).unwrap_err().contains("raw coordinates"));
         let r = a.add_ref(here(a.acts()));
         assert!(click(&r).is_ok());
         a.s.lock().serial += 1; // a line of anybody
@@ -3125,7 +3129,12 @@ mod tests {
             let told = without_text(line);
             assert!(told.starts_with("type [text not shown]") && !told.contains("hunter2"), "{told}");
         }
-        assert_eq!(without_text("click 1 2 (ok)"), "click 1 2 (ok)");
+        for line in ["press 4 (ok)", "press \"a\" (ok, simulated)", "hold x (denied: y)"] {
+            assert!(without_text(line).contains("[key not shown] ("), "{line}");
+        }
+        for line in ["click 1 2 (ok)", "press enter (ok)", "press ctrl+a (ok)", "press f4 (ok)"] {
+            assert_eq!(without_text(line), line);
+        }
     }
 
     /// New speech, or a new connection: what comes is a new request. Calls that
@@ -3148,6 +3157,11 @@ mod tests {
         st.step();
         assert_eq!(st.a.about(&[]).task, "open the settings");
         assert_eq!((st.ran(), st.cancelled()), (vec![], vec!["p".to_string()]));
+        // Left in time, the sentence goes on.
+        st.say(LiveEvent::Moved(Moved { dropped: false, state_age: Some(Duration::from_secs(1)), typed: 0 }));
+        st.say(words(" and no more"));
+        st.step();
+        assert_eq!(st.a.about(&[]).task, "open the settings and no more");
         st.say(LiveEvent::Activity(true));
         st.step();
         assert_eq!(st.a.about(&[]).task, "a spoken request, its words not known yet");

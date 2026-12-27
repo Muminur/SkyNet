@@ -687,10 +687,16 @@ cands += [
     for i, n in enumerate(["First", "Last", "Company"])
 ] + [{"role": "AXLink", "title": f"Article {i}", "x": 1000, "y": 30 * i, "w": 80, "h": 20} for i in (1, 2, 3)]
 targets += ["last name field", "First name:", "last name", "company name field", "first save", "second save button", "second button",
-            "last button", "second link", "last article", "third row", "second report", "submit"]
+            "last button", "the radio button", "second radio button", "the menu bar", "second edit link", "second save field",
+            "the button in the second row", "second row", "second link", "last article", "third row", "second report", "submit"]
 cands.append({"role": "AXButton", "title": "Submit", "enabled": False, "x": 700, "y": 200, "w": 80, "h": 30})
 # The same screen as the Windows and Linux clients tell it.
-OTHER = {"AXSearchField": "field", "AXTextField": "field", "AXButton": "button", "AXStaticText": "text", "AXCell": "cell",
+cands += [{"role": "AXRow", "title": f"Order {i}", "x": 0, "y": 500 + 40 * i, "w": 600, "h": 36} for i in (1, 2, 3)] + [
+    {"role": "AXCell", "title": f"Order {i} part {j}", "x": 10 + 100 * j, "y": 502 + 40 * i, "w": 90, "h": 30}
+    for i in (1, 2, 3) for j in (1, 2)
+]
+targets += ["second order", "last order", "third row", "second part"]
+OTHER = {"AXRow": "row", "AXSearchField": "field", "AXTextField": "field", "AXButton": "button", "AXStaticText": "text", "AXCell": "cell",
          "AXLink": "link", "AXCheckBox": "checkbox"}
 windows = [{**c, "role": OTHER[c["role"]]} for c in cands]
 

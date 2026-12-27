@@ -86,7 +86,9 @@ class LiveEvent:
     seq: int = field(default=0, compare=False)
     # moved: how old the state is that the model goes on from (nothing later has
     # happened for it; None: a new session, which knows only the recap), and the
-    # words that went out on the new connection first.
+    # words that went out on the new connection first. `dropped`: the old one was
+    # lost (or else left in time, and the user's sentence goes on).
+    dropped: bool = True
     state_age: float | None = None
     texts: tuple[str, ...] = ()
 
