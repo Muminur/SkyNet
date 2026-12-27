@@ -286,13 +286,20 @@ ci-secrets: tools-gitleaks
 # out, remove this ignore and bump the pin (pyproject.toml, and the brain
 # locks with scripts/dmg_brain.py lock).
 PIP_AUDIT_IGNORES := --ignore-vuln GHSA-rr9w-vmjp-9cg9
+# cargo-deny checks the whole workspace once for each of these targets. One run
+# with all of them would mix them up: it keeps a crate that is Linux only below
+# one that is Windows only, which no build contains (clients/deny.toml).
+DENY_TARGETS := $(WINDOWS_TARGET) aarch64-apple-darwin $(LINUX_TARGET)
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --no-deps --disable-pip -r .scratch/ci/pins.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock.txt
 	$(TPY)/pip-audit --strict --progress-spinner off $(PIP_AUDIT_IGNORES) --require-hashes --disable-pip -r scripts/brain-lock-linux.txt
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
-	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
+	@for target in $(DENY_TARGETS); do \
+		echo "cargo-deny for $$target"; \
+		PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked --target $$target check || exit 1; \
+	done
 
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,
 # actions pinned by commit, read-only token by default, a timeout on every
