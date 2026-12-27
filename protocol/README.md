@@ -172,7 +172,7 @@ types: before each space and every 250 ms. When the focus moved it stops with
 `focus_moved: ...` (or the password-field refusal), and `observed.typed` says
 how much was typed. A suggestion that is reported as focused (a list, tree or menu
 item) stops nothing while the field the text goes to says itself that it has the
-keyboard focus.
+keyboard focus, or that it controls the list the item is in (`aria-controls`).
 
 A client with the capability `focus.id` tells every focus with an `id`, or does
 not tell it. The Rust brain then counts on nothing else for what a Return, Space

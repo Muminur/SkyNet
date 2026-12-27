@@ -19,8 +19,8 @@ use skynet_client_core::protocol::{FOCUS_MOVED, Mode};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern2, TreeScope_Element,
-    UIA_AriaRolePropertyId, UIA_TextPattern2Id,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern2, IUIAutomationValuePattern,
+    TreeScope_Element, UIA_AriaRolePropertyId, UIA_TextPattern2Id, UIA_ValuePatternId,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_FrameworkIdPropertyId,
     UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
@@ -266,16 +266,92 @@ fn is_suggestion(start: &Focused, focus: &Focused) -> bool {
     }
 }
 
-/// Whether the field itself still says that it has the keyboard focus: its
-/// HasKeyboardFocus, or that its caret is the active one
-/// (`IUIAutomationTextPattern2::GetCaretRange`). No when it cannot be asked.
+/// Whether the field still has the keys as far as it says itself: its
+/// HasKeyboardFocus, that its caret is the active one
+/// (`IUIAutomationTextPattern2::GetCaretRange`), or that the suggestion is in
+/// a list of its own ([`on_its_list`]). No when it cannot be asked.
 ///
-/// Chromium says neither while a suggestion is highlighted (its
-/// HasKeyboardFocus is `GetFocus() == this`, which is then the suggestion, and
-/// it has no TextPattern2: ax_platform_node_win.cc), so there the text stops.
+/// Chromium has only the last: its HasKeyboardFocus is `GetFocus() == this`,
+/// which is the highlighted suggestion, and it has no TextPattern2
+/// (ax_platform_node_win.cc). A list the field controls (`aria-controls`) does
+/// not prove that the field has the keys. The risk taken: if the focus really
+/// went into that list, the rest of the text selects one of the field's own
+/// suggestions. This is for text that is under way only: it never lets a line
+/// begin, and never vouches for a Return or a Space of its own.
 fn keeps_keys(field: &Field) -> bool {
     let _ = super::init(); // this thread's COM apartment
     let Ok(e) = field.resolve() else { return false };
+    if asked_field_has_keys(&e) {
+        return true;
+    }
+    // SAFETY: reads of one element, on a thread of its own with a deadline.
+    let (editable, password) = unsafe {
+        (
+            e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|v| v.CurrentIsReadOnly())
+                .is_ok_and(|read_only| !read_only.as_bool()),
+            e.CurrentIsPassword().map_or(true, |p| p.as_bool()),
+        )
+    };
+    around_focus(&e).is_some_and(|chain| on_its_list(editable, password, chain))
+}
+
+/// One step from the focused item up to the list it is in.
+#[derive(Debug, Clone, Copy)]
+struct Around {
+    control_type: i32,
+    /// One of what the field says it controls.
+    controlled: bool,
+}
+
+/// `chain` goes from the focused element outwards (None: it could not be read):
+/// a list, tree or menu item in a list, tree or menu that the field controls,
+/// with no window between them. And that field takes text and no password.
+fn on_its_list(editable: bool, password: bool, chain: impl IntoIterator<Item = Option<Around>>) -> bool {
+    use control::*;
+    let mut chain = chain.into_iter().take(12);
+    if !editable || password || !matches!(chain.next(), Some(Some(Around { control_type: LIST_ITEM | TREE_ITEM | MENU_ITEM, .. }))) {
+        return false;
+    }
+    for step in chain {
+        match step {
+            None | Some(Around { control_type: WINDOW, .. }) => return false,
+            Some(Around { control_type: LIST | TREE | MENU, controlled: true }) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// The chain for [`on_its_list`] of what has the focus now, in the app of
+/// `field`; None: it controls nothing, or the focus is in another app.
+fn around_focus(field: &IUIAutomationElement) -> Option<impl Iterator<Item = Option<Around>>> {
+    let uia = input::uia_client()?;
+    // SAFETY: questions to this client's and the field's elements.
+    let (controlled, item, walker) = unsafe {
+        let lists = field.CurrentControllerFor().ok()?;
+        let n = lists.Length().ok()?.min(8);
+        let lists: Vec<IUIAutomationElement> = (0..n).filter_map(|i| lists.GetElement(i).ok()).collect();
+        let item = uia.GetFocusedElement().ok()?;
+        if lists.is_empty() || item.CurrentProcessId().ok()? != field.CurrentProcessId().ok()? {
+            return None;
+        }
+        (lists, item, uia.ControlViewWalker().ok()?)
+    };
+    let mut next = Some(item);
+    Some(std::iter::from_fn(move || {
+        let e = next.take();
+        // SAFETY: as above, and one step up.
+        Some(e.and_then(|e| unsafe {
+            let same = |l: &IUIAutomationElement| uia.CompareElements(l, &e).is_ok_and(|same| same.as_bool());
+            let around = Around { control_type: e.CurrentControlType().ok()?.0, controlled: controlled.iter().any(same) };
+            next = walker.GetParentElement(&e).ok();
+            Some(around)
+        }))
+    }))
+}
+
+fn asked_field_has_keys(e: &IUIAutomationElement) -> bool {
     // SAFETY: questions to one element, on a thread of its own with a deadline.
     unsafe {
         if e.CurrentHasKeyboardFocus().is_ok_and(|has| has.as_bool()) {
@@ -604,6 +680,32 @@ mod tests {
         }
         let other = Focused::Element { role: "row".into(), name: "x".into(), owner: TargetBinding { pid: 2, start_time: 1 }, rect: [0.0; 4], id: "a1 [42, 2]".into() };
         assert!(!is_suggestion(&field, &other), "another app");
+    }
+
+    /// A page's `aria-controls`: the highlighted item counts only in a list the
+    /// field controls.
+    #[test]
+    fn a_suggestion_counts_only_in_a_list_the_field_controls() {
+        use control::*;
+        let own = |control_type| Some(Around { control_type, controlled: true });
+        let step = |control_type| Some(Around { control_type, controlled: false });
+        for (item, list) in [(LIST_ITEM, LIST), (TREE_ITEM, TREE), (MENU_ITEM, MENU)] {
+            assert!(on_its_list(true, false, [step(item), own(list)]), "{item}");
+            assert!(on_its_list(true, false, [step(item), step(PANE), step(list), own(list), None]), "{item}: in a group of its list");
+            assert!(!on_its_list(true, false, [step(item), step(list), step(PANE), step(WINDOW)]), "{item}: the page does not say so");
+            assert!(!on_its_list(true, false, [step(item), None, own(list)]), "{item}: a step could not be read");
+            assert!(!on_its_list(true, false, [step(item), step(WINDOW), own(list)]), "{item}: another window");
+        }
+        let good = || [step(LIST_ITEM), own(LIST)];
+        assert!(!on_its_list(false, false, good()), "a field that takes no text");
+        assert!(!on_its_list(true, true, good()), "a password field");
+        // Nothing but an item, and nothing but a list around it.
+        for other in [BUTTON, EDIT, LIST, DATA_ITEM, HYPERLINK] {
+            assert!(!on_its_list(true, false, [step(other), own(LIST)]), "{other}");
+        }
+        assert!(!on_its_list(true, false, [own(LIST_ITEM), own(PANE)]), "it controls a part of the page");
+        assert!(!on_its_list(true, false, []) && !on_its_list(true, false, [None, own(LIST)]) && !on_its_list(true, false, [step(LIST_ITEM)]));
+        assert!(!on_its_list(true, false, [step(LIST_ITEM)].into_iter().chain([step(PANE); 20]).chain([own(LIST)])), "too deep to tell");
     }
 
     #[test]
