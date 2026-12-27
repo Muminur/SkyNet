@@ -57,6 +57,7 @@ const SECRET: &str = "fixture-secret-7f3a";
 const NAME_ID: i32 = 1;
 const PASSWORD_ID: i32 = 2;
 const BUTTON_ID: i32 = 3;
+const LIST_ID: i32 = 7;
 const GROUP_ID: i32 = 4;
 const RADIO_A_ID: i32 = 5;
 const RADIO_B_ID: i32 = 6;
@@ -1874,9 +1875,11 @@ fn text_stops_when_the_focus_moves_inside_the_window() {
     for (to, text, error) in [
         (BUTTON_ID, spaced.trim_end(), protocol::FOCUS_MOVED),
         (BUTTON_ID, letters.as_str(), protocol::FOCUS_MOVED),
+        // An item of a list, but the focus is really there: the field says no.
+        (LIST_ID, spaced.trim_end(), protocol::FOCUS_MOVED),
         (PASSWORD_ID, letters.as_str(), protocol::SECURE_FIELD_KEYS),
     ] {
-        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1"]);
+        let mut fx = Fixture::shown(&["--report", "--topmost", "--focus=1", "--list"]);
         pump(300);
         let mut b = win::backends(Some(fx.target), false).unwrap();
         let hwnd = fx.hwnd.0 as isize;
@@ -1888,6 +1891,10 @@ fn text_stops_when_the_focus_moves_inside_the_window() {
         let got = b.input.post(&typed(text), Mode::Drive, Some(fx.target));
         mover.join().unwrap();
         let sent = b.input.take_typed();
+        if to == LIST_ID {
+            let now = read_focus(Mode::Drive, None).0;
+            assert!(matches!(&now, Focused::Element { role, .. } if role == "row"), "a list item has it: {now:?}");
+        }
         let seen = fx.drain(400);
         let count = |what: &str| seen.iter().filter(|l| l.starts_with(what)).count();
         eprintln!("to {to}: {got:?}, {sent:?} of {} typed; {} went on after the move", text.len(), count("changed password"));
