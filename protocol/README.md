@@ -170,7 +170,9 @@ would be another one. A told focus vouches for one line only, and never for
 text with a Tab or line break in it. In Drive the client also looks while it
 types: before each space and every 250 ms. When the focus moved it stops with
 `focus_moved: ...` (or the password-field refusal), and `observed.typed` says
-how much was typed.
+how much was typed. A suggestion that is reported as focused (a list, tree or menu
+item) stops nothing while the field the text goes to says itself that it has the
+keyboard focus.
 
 A client with the capability `focus.id` tells every focus with an `id`, or does
 not tell it. The Rust brain then counts on nothing else for what a Return, Space
