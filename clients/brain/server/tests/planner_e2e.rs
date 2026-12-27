@@ -291,9 +291,9 @@ fn a_turn_stopped_by_a_rejected_line_is_not_a_model_that_only_talks() {
     assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("done", 4));
     let m = serve((0..12).map(|_| lost()).collect());
     let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
-    let (_, state) = run_in(Mode::Background, &b.1);
-    let calls = m.requests.lock().unwrap().len();
-    assert!(state == "stopped" && calls < 12, "{state} after {calls}");
+    let (c, state) = run(&b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("stopped", 5), "{:?}", c.log);
+    assert!(c.log.iter().any(|l| l.contains("commands that SkyNet cannot read 5 times")), "{:?}", c.log);
 }
 
 #[test]

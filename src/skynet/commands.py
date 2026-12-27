@@ -322,13 +322,19 @@ def _sentence(item: bool, verb_word: str, after: str) -> bool:
     step", "Double-check the total"). Never when a number or `#N` follows:
     that was a command."""
     rest = after.strip()
-    if _LONGER_WORD.match(after) or _PHRASE.match(verb_word + after) or rest == ":":
+    if _LONGER_WORD.match(after) or _PHRASE.match(verb_word + after) or after.rstrip() == ":":
         return True
     if not verb_word[0].isupper() or re.match(r"[-#0-9]", rest) or _unterminated_quote(rest):
         return False
+    verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
+    quoted = _QUOTED_START.match(rest)
+    if quoted and verb in {"type", "open"}:
+        return False  # `Type "alice" into the field`: the text was to be typed
     if item:
         return True
-    if quoted := _QUOTED_START.match(rest):
+    if verb in {"press", "hold", "release"} and all(len(part.split()) < 2 for part in rest.split("+")):
+        return False  # `Press Ctrl+?`: a key, not the end of a sentence
+    if quoted:
         return bool(quoted[2].strip())
     return rest.endswith((".", "!", "?"))
 

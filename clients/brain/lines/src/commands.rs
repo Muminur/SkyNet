@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use skynet_pycompat::pattern::Flags;
 use skynet_pycompat::re::{PyRe, group};
-use skynet_pycompat::text::{self, is_printable, len, lower, prefix, repr, round, strip, suffix};
+use skynet_pycompat::text::{self, is_printable, len, lower, prefix, repr, round, rstrip, strip, suffix};
 use serde_json::{Map, Value, json};
 
 use crate::draw;
@@ -368,7 +368,7 @@ fn first_upper(word: &str) -> bool {
 fn sentence(item: bool, verb_word: &str, after: &str) -> bool {
     let r = res();
     let rest = strip(after);
-    if r.longer_word.match_(after).is_some() || r.phrase.match_(&format!("{verb_word}{after}")).is_some() || rest == ":" {
+    if r.longer_word.match_(after).is_some() || r.phrase.match_(&format!("{verb_word}{after}")).is_some() || rstrip(after) == ":" {
         return true;
     }
     if !first_upper(verb_word)
@@ -377,10 +377,18 @@ fn sentence(item: bool, verb_word: &str, after: &str) -> bool {
     {
         return false;
     }
+    let verb = alias(&verb_word.to_ascii_lowercase());
+    let quoted = r.quoted_start.match_(rest);
+    if quoted.is_some() && (verb == "type" || verb == "open") {
+        return false; // `Type "alice" into the field`: the text was to be typed
+    }
     if item {
         return true;
     }
-    if let Some(q) = r.quoted_start.match_(rest) {
+    if ["press", "hold", "release"].contains(&verb.as_str()) && rest.split('+').all(|part| text::split(part).len() < 2) {
+        return false; // `Press Ctrl+?`: a key, not the end of a sentence
+    }
+    if let Some(q) = quoted {
         return !strip(group(&q, 2)).is_empty();
     }
     rest.ends_with(['.', '!', '?'])

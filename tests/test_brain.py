@@ -7,7 +7,7 @@ from skynet.act.ax import AXElement
 from skynet.act.executor import Executor, ExecResult
 from skynet.act.quartz import DryRunBackend
 from skynet.brain import Brain, BrainConfig, timing_table
-from skynet.brain.loop import DONE_TURNS, QUIET_LEAST_S, TALK_STUCK, TALK_TURNS, UNSEEN_DONE
+from skynet.brain.loop import DONE_TURNS, LOST_STUCK, LOST_TURNS, QUIET_LEAST_S, TALK_STUCK, TALK_TURNS, UNSEEN_DONE
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
 from skynet.decide.fake import FakeDecider
@@ -579,8 +579,9 @@ def test_a_turn_stopped_by_a_rejected_line_is_not_a_model_that_only_talks():
     brain, provider, _, _ = make(["click Save\n"] * TALK_TURNS + ['done "ok"\n'], max_turns=TALK_TURNS + 1)
     assert asyncio.run(brain.run("t")).status == "done" and len(provider.calls) == TALK_TURNS + 1
     # Still bounded.
-    brain, provider, _, _ = make("click Save\n", max_turns=TALK_TURNS + 2)
-    assert asyncio.run(brain.run("t")).status == "max_turns" and len(provider.calls) == TALK_TURNS + 2
+    brain, provider, _, _ = make("click Save\n", max_turns=LOST_TURNS + 2)
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "stuck" and result.error == LOST_STUCK and len(provider.calls) == LOST_TURNS
 
 
 def test_a_question_with_a_malformed_wait_is_still_a_question():

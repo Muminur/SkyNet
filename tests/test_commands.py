@@ -90,6 +90,11 @@ def test_a_line_that_starts_with_a_verb_and_does_not_parse_is_rejected():
         ("Double-click Save", "double"),
         ("Press Ctrl+Shift+Foo now", "press"),
         ("Press Page Down twice", "press"),
+        ("Press Ctrl+?", "press"),
+        ("Press Cmd+T.", "press"),
+        ("press :", "press"),
+        ('Type "alice" into the user field', "type"),
+        ('Open "Safari" first.', "open"),
         ("Press Ctrl + Foo", "press"),
         ("press Ctrl + Foo", "press"),
     ]:

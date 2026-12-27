@@ -109,6 +109,10 @@ CUT_STUCK = {
 TALK_TURNS = 3
 TALK_STUCK = f"the model gave no usable answer {TALK_TURNS} times. Try again, or pick another model"
 DONE_TURNS = 4
+# So many turns in a row in which a line that does not parse came before any
+# that ran end the task, also when the screen keeps changing (planner.rs LOST_TURNS).
+LOST_TURNS = 5
+LOST_STUCK = f"the model wrote commands that SkyNet cannot read {LOST_TURNS} times in a row. Pick another model"
 # What the model is told about a `done` written in the same reply as an action,
 # when the decider cannot judge the screen (Decider.judges_done).
 UNSEEN_DONE = (
@@ -2367,6 +2371,7 @@ class Brain:
         retries = 0  # how often this turn's model call was made again after a failure
         retry_at = 0.0  # when the next of these is due (time.monotonic())
         talks = 0  # turns in a row without one command line (TALK_TURNS)
+        losts = 0  # turns in a row that a rejected line stopped before any ran (LOST_TURNS)
         dones = 0  # turns in a row whose `done` was not accepted (DONE_TURNS)
         cuts: list[str] = []  # why, for the turns in a row whose reply was cut off (CUT_TURNS)
         self._answer_s = 0.0
@@ -2512,9 +2517,10 @@ class Brain:
                 result.error = result.notice = CUT_STUCK[cuts[0] if len(set(cuts)) == 1 else ""]
                 break
             talks = 0 if n else talks + self._only_talked
-            if talks >= TALK_TURNS:
+            losts = 0 if n else losts + self._turn_halted
+            if talks >= TALK_TURNS or losts >= LOST_TURNS:
                 result.status = "stuck"
-                result.error = result.notice = TALK_STUCK
+                result.error = result.notice = TALK_STUCK if talks >= TALK_TURNS else LOST_STUCK
                 break
             goes_on = self._turn_cut is not None and turn < self.cfg.max_turns  # the rest of the answer is due
             if goes_on and self._turn_cut == "closed":

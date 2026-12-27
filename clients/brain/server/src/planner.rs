@@ -461,6 +461,7 @@ pub struct Brain {
     still_streak: u32,
     wait_streak: u32,
     talk_streak: u32,
+    lost_streak: u32,
     /// The step_done check on its way, with the decider it borrowed
     /// (`start_early_done`), and what it said when that ends the task.
     early: Option<std::sync::mpsc::Receiver<EarlyDone>>,
@@ -682,6 +683,7 @@ impl Brain {
             still_streak: 0,
             wait_streak: 0,
             talk_streak: 0,
+            lost_streak: 0,
             done_streak: 0,
             early: None,
             early_done: None,
@@ -2597,11 +2599,21 @@ impl Brain {
     /// After a turn of `n` commands: the model has only talked, several
     /// times in a row. It may be saying why it cannot do the task, so the
     /// person is told its words. A turn cut short (`cut`) before its first
-    /// line says nothing about that, nor does one that a rejected line stopped
-    /// (`goes_nowhere` ends those).
+    /// line says nothing about that. Turns that a rejected line stopped before
+    /// any ran are counted apart (`LOST_TURNS`), also when the screen keeps
+    /// changing.
     fn only_talks(&mut self, n: u32, cut: bool, result: &mut RunResult) -> bool {
         if n > 0 {
-            self.talk_streak = 0;
+            (self.talk_streak, self.lost_streak) = (0, 0);
+        }
+        if n == 0 && self.turn_halted {
+            self.lost_streak += 1;
+            if self.lost_streak >= LOST_TURNS {
+                result.status = "stuck".into();
+                result.summary =
+                    format!("the model wrote commands that SkyNet cannot read {LOST_TURNS} times in a row. Pick another model");
+                return true;
+            }
         }
         if n > 0 || cut || self.turn_halted || self.turn_cut.is_some() || self.stopping() {
             return false;
@@ -3535,6 +3547,9 @@ const STILL_TURNS: u32 = 5;
 const DRY_TURNS: u32 = 20;
 const WAIT_TURNS: u32 = 60;
 const TALK_TURNS: u32 = 3;
+/// Turns in a row that a line that does not parse stopped before any ran
+/// (`loop.LOST_TURNS`).
+const LOST_TURNS: u32 = 5;
 /// So many turns in a row whose reply was cut off, whatever ran in them, end
 /// the task (`loop.CUT_TURNS`).
 const CUT_TURNS: usize = 3;
