@@ -104,10 +104,13 @@ fn forward(e: Option<UserEvent>) {
     }
 }
 
+/// What a mouse event says: its message, point and data, flags and time, tag.
+type MouseEvent = (usize, [i32; 3], [u32; 2], usize);
+
 thread_local! {
     /// The events that passed the hooks of this thread last.
     static KEYS: RefCell<Once<(usize, [u32; 4], usize)>> = const { RefCell::new(Once::new()) };
-    static MOUSE: RefCell<Once<(usize, [i32; 3], [u32; 2], usize)>> = const { RefCell::new(Once::new()) };
+    static MOUSE: RefCell<Once<MouseEvent>> = const { RefCell::new(Once::new()) };
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
