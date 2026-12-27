@@ -224,7 +224,9 @@ Parsed = Union[Command, Rejected]
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _TWO_WORD_CLICK = re.compile(r"^(double|right)[- ]click\b", re.I)
-_SPACED_CALL = re.compile(r"^((?:\w+[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$", re.I)
+_SPACED_CALL = re.compile(
+    r"^((?:(?:double|right)[- ])?(?:\w*click|move|hover|drag|scroll|double))\s+\(([\d\s.,-]+)\)\s*;?$", re.I
+)
 # A numbered or bulleted item that starts with a capital: "1. Open Chrome".
 _LIST_ITEM = re.compile(r"\s*(?:[-*•]+|\d+[.)])\s+[A-Z]")
 # "press page down", "press ctrl + Page Up": one key written as two words.
@@ -330,6 +332,8 @@ def _lost(verb_word: str, after: str) -> bool:
     argument is quoted (`Click: "Save".`, `Type "a" into the field`), unless
     the quoted name goes on as a sentence (`Click "Save" to finish`)."""
     verb = VERB_ALIASES.get(verb_word.lower(), verb_word.lower())
+    if verb not in _KEY_VERBS and _LONGER_WORD.match(after):
+        return False  # "Click-through", but "Press-and-hold Shift" names a key
     if verb in _POINT_VERBS | _KEY_VERBS | {"type", "open", "focus"}:
         quoted = _QUOTED_START.match(after.lstrip(" :("))
         if quoted and (verb in {"type", "open"} or not any(c.isalnum() for c in quoted[2])):
@@ -354,10 +358,10 @@ def _sentence(item: bool, verb_word: str, after: str) -> bool:
     step", "Double-check the total"). Never when a number or `#N` follows, or
     when it names a key or two numbers (`_lost`): that was a command."""
     rest = after.strip()
-    if _LONGER_WORD.match(after):
-        return True
     if _lost(verb_word, after):
         return False
+    if _LONGER_WORD.match(after):
+        return True
     if _PHRASE.match(verb_word + after) or after.rstrip() == ":":
         return True
     if not verb_word[0].isupper() or re.match(r"[-#0-9]", rest) or _unterminated_quote(rest):
@@ -495,7 +499,7 @@ def parse_line(
     def bad(reason: str) -> Rejected | None:
         """The line does not parse: rejected, unless it is a sentence."""
         nonlocal raw
-        if _lost(verb_word, after) and not _LONGER_WORD.match(after):
+        if _lost(verb_word, after):
             # `Press Ctrl + Foo now`, `Click at 100, 200.`: written as a command,
             # so that the planner counts it as lost whatever its capital says.
             raw = verb_raw + after
