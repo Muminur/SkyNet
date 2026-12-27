@@ -1794,12 +1794,13 @@ mod app {
         // Nobody is at a locked or sleeping PC: Live, which hears the room, ends.
         let _lock_watch = {
             let end_live = end_live.clone();
-            skynet_windows::win::lockwatch::LockWatch::start(move |away| {
+            let failed = |e: String| skynet_app::applog::line(&format!("Live will not end when the PC is locked: {e}"));
+            let told = move |away| {
                 if away {
                     end_live.now("Live mode turned itself off because this PC was locked or went to sleep.".into());
                 }
-            })
-            .inspect_err(|e| eprintln!("skynet: Live will not end when the PC is locked: {e}"))
+            };
+            skynet_windows::win::lockwatch::LockWatch::start(told, failed).inspect_err(|e| failed(e.clone()))
         };
         // History and Memory, kept on this PC; fed on the session's thread.
         let memory_on = settings.borrow().memory;

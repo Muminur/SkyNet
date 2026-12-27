@@ -12,8 +12,12 @@
 //! path. Posted messages do not change the keyboard state, so shortcuts with
 //! modifiers (ctrl+s) are refused here: they need drive mode.
 
+use std::time::{Duration, Instant};
+
 use skynet_client_core::lines::Button;
 use skynet_client_core::plan::PlannedEvent;
+use skynet_client_core::protocol::{OFF_TARGET, OFF_TARGET_UNSENT};
+use skynet_client_core::safety::STOPPED_BY_USER;
 
 use crate::keys::{self, Vk};
 
@@ -370,6 +374,293 @@ pub fn messages_with(events: &[PlannedEvent], pointer: &Pointer) -> Result<Vec<M
         }
     }
     Ok(out)
+}
+
+/// How recent a click must be for the keys after it to wait for the target
+/// to move its focus.
+const JUST_CLICKED: Duration = Duration::from_secs(2);
+
+/// The pause between two notches of one scroll: what a Stop part way leaves
+/// unsent never reaches the app. (Messages already posted cannot be taken back.)
+pub const WHEEL_GAP_MS: u64 = 5;
+
+/// What the posted messages have left the target with, from one line to the
+/// next.
+#[derive(Debug, Default)]
+pub struct Posted {
+    pub pointer: Pointer,
+    pub grab: Grab,
+    /// The control the last click landed in (keys go there).
+    pub clicked: Option<isize>,
+    /// When that click went out, until keys waited for the focus once.
+    pressed: Option<Instant>,
+    /// The keys that went down and did not come up, each with the window it
+    /// went down in, first one first.
+    keys: Vec<(u16, isize)>,
+}
+
+impl Posted {
+    /// A click went out moments ago and nothing waited for the focus since:
+    /// once per click, whether the focus settled in that wait or not.
+    pub fn settle(&mut self) -> bool {
+        self.pressed.take().is_some_and(|t| t.elapsed() < JUST_CLICKED)
+    }
+
+    /// The names of what is held down, buttons first.
+    pub fn held(&self) -> Vec<String> {
+        let keys = self.keys.iter().map(|(vk, _)| keys::vk_name(*vk));
+        let mut names: Vec<String> = Vec::new();
+        for name in button_names(self.pointer.buttons).into_iter().map(String::from).chain(keys) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Lets go of everything held: the button ups ([`release_messages`];
+    /// `back` for a stop) to the window they went down in, then the key ups,
+    /// last one first, each to its own. Only to windows that are still the
+    /// target's (`owned`). Nothing counts as held after it, whether `post`
+    /// (false: it failed) took it or not. The names, and whether all went out.
+    pub fn let_go(
+        &mut self,
+        back: bool,
+        owned: &dyn Fn(isize) -> bool,
+        post: &mut dyn FnMut(isize, &Msg) -> bool,
+    ) -> (Vec<String>, bool) {
+        let names = self.held();
+        let mut all = true;
+        if let Some(h) = self.grab.held().filter(|h| owned(*h)) {
+            for m in release_messages(&self.pointer, back) {
+                if !post(h, &m) {
+                    all = false;
+                    break;
+                }
+                self.pointer.posted(&m);
+            }
+        }
+        self.forget_buttons();
+        for (vk, h) in std::mem::take(&mut self.keys).into_iter().rev() {
+            all &= !owned(h) || post(h, &Msg::Key { msg: WM_KEYUP, vk });
+        }
+        (names, all)
+    }
+
+    fn forget_buttons(&mut self) {
+        self.grab.clear();
+        self.pointer.buttons = 0;
+        self.pointer.pressed_at = None;
+    }
+}
+
+/// What a line is posted through: the desktop, or a fake of it. Windows are
+/// raw handles.
+pub trait Desk {
+    /// The person stopped it.
+    fn stopped(&self) -> bool;
+    fn sleep(&mut self, ms: u64);
+    /// The control keys go to now. `settle`: a click just went out, the focus
+    /// gets a moment to move.
+    fn focus(&mut self, clicked: Option<isize>, settle: bool) -> Result<isize, String>;
+    /// Whether the line's keys may go to `h` (the password-field floor); the refusal.
+    fn allow(&mut self, h: isize) -> Result<(), String>;
+    /// [`Desk::focus`] and [`Desk::allow`] for the text after a Tab or line
+    /// break, once the target had a moment to handle that.
+    fn again(&mut self, clicked: Option<isize>, settle: bool) -> Result<(isize, Result<(), String>), String>;
+    /// The target's control a click at this global point reaches.
+    fn under(&mut self, x: f64, y: f64) -> Result<isize, String>;
+    /// The target's control a wheel turns at this point.
+    fn wheel_under(&mut self, x: f64, y: f64) -> Result<isize, String>;
+    /// `h` can still take the next notch of a scroll that began in it. Quick.
+    fn still_takes(&mut self, h: isize) -> Result<(), String>;
+    /// `h` is still a window of the target.
+    fn owned(&mut self, h: isize) -> bool;
+    fn takes_double_clicks(&mut self, h: isize) -> bool;
+    fn post(&mut self, h: isize, m: &Msg) -> Result<(), String>;
+}
+
+/// Why a line ended early.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused {
+    pub error: String,
+    /// The password-field floor refused it after this many characters of its text.
+    pub typed: Option<usize>,
+}
+
+/// Posts a line's messages, each with how many characters of the line's text
+/// went before it when it begins a later part of it (after a Tab or line
+/// break: the focus is found and checked again there).
+///
+/// `state` follows each message as it is posted, never ahead of it: a line
+/// refused part way leaves it as the target saw it (a press that went out
+/// stays held, so [`Posted::let_go`] lets go of it; one that did not go out
+/// holds nothing). The person's stop is looked at right before every post,
+/// after all that is asked of the target for it; only what finishes the
+/// message before it ([`completes`]) still goes out then. An error after a
+/// part of the line went out says so.
+pub fn post_line(msgs: &[(Msg, Option<usize>)], state: &mut Posted, desk: &mut dyn Desk) -> Result<(), Refused> {
+    let mut out = Out::default();
+    let error = match post_all(msgs, state, desk, &mut out) {
+        Ok(()) => return Ok(()),
+        Err(Ended::Refused(refused)) => return Err(refused),
+        Err(Ended::Failed(error)) => error,
+    };
+    let error = if out.posts == 0 {
+        if error == OFF_TARGET { OFF_TARGET_UNSENT.into() } else { error }
+    } else {
+        let notches = msgs.iter().filter(|(m, _)| matches!(m, Msg::Wheel { .. })).count();
+        let part = if notches == 0 {
+            "only part of the line reached the app".to_string()
+        } else {
+            format!("the scroll went {} of {notches} notches", out.notches)
+        };
+        let why = if error == OFF_TARGET {
+            "the app's window there went away"
+        } else {
+            error.strip_prefix("input: post: ").unwrap_or(&error)
+        };
+        format!("input: post: {part}: {why}")
+    };
+    Err(Refused { error, typed: None })
+}
+
+/// What went out of a line so far.
+#[derive(Default)]
+struct Out {
+    posts: usize,
+    notches: usize,
+}
+
+enum Ended {
+    /// A stop or the password-field floor: told as it is.
+    Refused(Refused),
+    Failed(String),
+}
+
+impl From<String> for Ended {
+    fn from(error: String) -> Ended {
+        Ended::Failed(error)
+    }
+}
+
+fn post_all(
+    msgs: &[(Msg, Option<usize>)],
+    state: &mut Posted,
+    desk: &mut dyn Desk,
+    out: &mut Out,
+) -> Result<(), Ended> {
+    let going = |desk: &dyn Desk, m: &Msg| {
+        if desk.stopped() && !completes(m) {
+            return Err(Ended::Refused(Refused { error: STOPPED_BY_USER.into(), typed: None }));
+        }
+        Ok(())
+    };
+    let refused = |error, typed| Ended::Refused(Refused { error, typed: Some(typed) });
+    // Where keys go, and whether that was checked for a password field (again
+    // after every click: it may move the focus inside a window).
+    let mut focus: Option<isize> = None;
+    let mut checked = false;
+    // Characters of the line's text sent before the part being posted.
+    let mut sent = 0;
+    // Where the scroll in progress goes: every notch to the same control.
+    let mut wheel: Option<((f64, f64), isize)> = None;
+    for (m, part) in msgs {
+        going(desk, m)?;
+        if let Some(before) = part {
+            // The Tab or line break just posted may have moved the focus.
+            sent = *before;
+            let found = desk.again(state.clicked, state.settle());
+            going(desk, m)?; // a stop ends the check early: it is no refusal
+            let (h, allowed) = found?;
+            allowed.map_err(|e| refused(e, sent))?;
+            (focus, checked) = (Some(h), true);
+        }
+        match *m {
+            Msg::Mouse { msg, x, y, wparam } => {
+                // While a button is held, the window it went down in (mouse
+                // capture), else the target's control under the point.
+                let mut grab = state.grab.clone();
+                let h = grab.window(wparam, || desk.under(x, y))?;
+                if !desk.owned(h) {
+                    // The window the buttons went down in is gone: no one is
+                    // left to let go of them.
+                    state.forget_buttons();
+                    return Err(Ended::Failed(OFF_TARGET.into()));
+                }
+                let single = single_click(msg);
+                let msg = if single != msg && !desk.takes_double_clicks(h) { single } else { msg };
+                going(desk, m)?;
+                desk.post(h, &Msg::Mouse { msg, x, y, wparam })?;
+                state.grab = grab;
+                state.pointer.posted(m);
+                if is_press(msg) {
+                    // Keys typed next go to the window clicked.
+                    state.clicked = Some(h);
+                    state.pressed = Some(Instant::now());
+                    (focus, checked) = (None, false);
+                }
+            }
+            Msg::Wheel { x, y, .. } => {
+                let h = match wheel {
+                    Some((at, h)) if at == (x, y) => {
+                        desk.sleep(WHEEL_GAP_MS);
+                        desk.still_takes(h)?;
+                        h
+                    }
+                    _ => desk.wheel_under(x, y)?,
+                };
+                wheel = Some(((x, y), h));
+                going(desk, m)?;
+                desk.post(h, m)?;
+                out.notches += 1;
+            }
+            Msg::Key { msg: WM_KEYUP, vk } if state.keys.iter().any(|(k, _)| *k == vk) => {
+                // Up where it went down, wherever the focus is by now. A
+                // window that is gone (the key closed it) needs no key up.
+                let i = state.keys.iter().rposition(|(k, _)| *k == vk).unwrap_or_default();
+                let h = state.keys[i].1;
+                if desk.owned(h) {
+                    desk.post(h, m)?;
+                }
+                state.keys.remove(i);
+            }
+            Msg::Key { .. } | Msg::Char { .. } => {
+                let h = match focus {
+                    Some(h) => h,
+                    None => *focus.insert(desk.focus(state.clicked, state.settle())?),
+                };
+                if crate::secure::enters(m) && !checked {
+                    // Before anything is typed there: never into a password
+                    // field the user did not confirm this line for.
+                    let allowed = desk.allow(h);
+                    going(desk, m)?;
+                    allowed.map_err(|e| refused(e, sent))?;
+                    checked = true;
+                }
+                going(desk, m)?;
+                desk.post(h, m)?;
+                if let Msg::Key { msg: WM_KEYDOWN, vk } = *m
+                    && !state.keys.contains(&(vk, h))
+                {
+                    state.keys.push((vk, h));
+                }
+            }
+            Msg::Sleep { ms } => {
+                desk.sleep(ms);
+                continue;
+            }
+        }
+        out.posts += 1;
+    }
+    Ok(())
+}
+
+pub fn is_press(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK
+    )
 }
 
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
@@ -801,5 +1092,260 @@ mod tests {
         assert!(!in_client((0, 0), (0, 0)));
         assert!(OUTSIDE_CLIENT.starts_with("input: post:"), "the brain tries another way after this one");
         assert!(OUTSIDE_CLIENT.contains("numbered"));
+    }
+
+    /// A target app of two windows, 1 and 2, whose controls are 10 and 20.
+    /// What is posted is kept; `stop_in` names the question during which the
+    /// person stops.
+    struct Fake {
+        log: Vec<(isize, Msg)>,
+        asked: Vec<&'static str>,
+        stop: bool,
+        stop_in: &'static str,
+        /// The person stops once this many messages went out.
+        stop_after: usize,
+        /// The target's windows go away once this many went out.
+        gone_after: usize,
+        focus: isize,
+        /// The floor's answers: at first, and after a Tab or line break.
+        allow: (Result<(), String>, Result<(), String>),
+        settled: Vec<bool>,
+    }
+
+    fn fake() -> Fake {
+        Fake {
+            log: vec![],
+            asked: vec![],
+            stop: false,
+            stop_in: "",
+            stop_after: usize::MAX,
+            gone_after: usize::MAX,
+            focus: 10,
+            allow: (Ok(()), Ok(())),
+            settled: vec![],
+        }
+    }
+
+    impl Fake {
+        fn ask(&mut self, what: &'static str) {
+            self.asked.push(what);
+            self.stop |= self.stop_in == what;
+        }
+        fn here(&self) -> bool {
+            self.log.len() < self.gone_after
+        }
+        fn found(&self, h: isize) -> Result<isize, String> {
+            if self.here() { Ok(h) } else { Err(OFF_TARGET.into()) }
+        }
+        fn count(&self, what: &str) -> usize {
+            self.asked.iter().filter(|a| **a == what).count()
+        }
+        fn run(&mut self, state: &mut Posted, events: &[PlannedEvent]) -> Result<(), Refused> {
+            let mut msgs = Vec::new();
+            for (before, part) in keys::typed_parts(events) {
+                let new = messages_with(&part, &state.pointer).unwrap();
+                msgs.extend(new.into_iter().enumerate().map(|(i, m)| (m, (i == 0 && before > 0).then_some(before))));
+            }
+            post_line(&msgs, state, self)
+        }
+    }
+
+    impl Desk for Fake {
+        fn stopped(&self) -> bool {
+            self.stop || self.log.len() >= self.stop_after
+        }
+        fn sleep(&mut self, _ms: u64) {
+            self.ask("sleep");
+        }
+        fn focus(&mut self, _clicked: Option<isize>, settle: bool) -> Result<isize, String> {
+            self.ask("focus");
+            self.settled.push(settle);
+            self.found(self.focus)
+        }
+        fn allow(&mut self, _h: isize) -> Result<(), String> {
+            self.ask("allow");
+            self.allow.0.clone()
+        }
+        fn again(&mut self, _clicked: Option<isize>, settle: bool) -> Result<(isize, Result<(), String>), String> {
+            self.ask("again");
+            self.settled.push(settle);
+            Ok((self.found(self.focus)?, self.allow.1.clone()))
+        }
+        fn under(&mut self, _x: f64, _y: f64) -> Result<isize, String> {
+            self.ask("under");
+            self.found(10)
+        }
+        fn wheel_under(&mut self, _x: f64, _y: f64) -> Result<isize, String> {
+            self.ask("wheel_under");
+            self.found(10)
+        }
+        fn still_takes(&mut self, h: isize) -> Result<(), String> {
+            self.ask("still_takes");
+            self.found(h).map(|_| ())
+        }
+        fn owned(&mut self, _h: isize) -> bool {
+            self.ask("owned");
+            self.here()
+        }
+        fn takes_double_clicks(&mut self, _h: isize) -> bool {
+            self.ask("double");
+            true
+        }
+        fn post(&mut self, h: isize, m: &Msg) -> Result<(), String> {
+            self.log.push((h, m.clone()));
+            Ok(())
+        }
+    }
+
+    fn line_events(line: &str) -> Vec<PlannedEvent> {
+        use skynet_client_core::{lines, plan};
+        let map = plan::Mapping { region: [0.0, 0.0, 1000.0, 1000.0], frame: [1000, 1000] };
+        plan::plan(&lines::parse(line).unwrap(), &map).unwrap()
+    }
+
+    fn stopped() -> Result<(), Refused> {
+        Err(Refused { error: STOPPED_BY_USER.into(), typed: None })
+    }
+
+    /// Whatever the target is asked before a message, a stop during it comes
+    /// before the message.
+    #[test]
+    fn a_stop_while_the_target_is_asked_something_posts_nothing_more() {
+        for (line, question, posted) in [
+            ("press return", "focus", 0),
+            ("press return", "allow", 0),
+            ("type \"abc\"", "focus", 0),
+            ("type \"abc\"", "allow", 0),
+            // "a", and the Tab down and up.
+            ("type \"a\tb\"", "again", 3),
+            ("click 5 5", "under", 0),
+            ("click 5 5", "owned", 0),
+            // The move, down and up, then the second press.
+            ("double 5 5", "double", 3),
+            ("scroll 5 5 0 600", "wheel_under", 1),
+            ("scroll 5 5 0 600", "sleep", 2),
+            ("scroll 5 5 0 600", "still_takes", 2),
+        ] {
+            let events = match line.strip_prefix("type ") {
+                Some(text) => vec![PlannedEvent::Unicode { text: text.trim_matches('"').into() }],
+                None => line_events(line),
+            };
+            let mut desk = Fake { stop_in: question, ..fake() };
+            assert_eq!(desk.run(&mut Posted::default(), &events), stopped(), "{line}: {question}");
+            assert_eq!(desk.log.len(), posted, "{line}: {question}: {:?}", desk.log);
+        }
+        // The up of a key that went down still goes out, so it is not left down.
+        let (mut desk, mut state) = (Fake { stop_after: 1, ..fake() }, Posted::default());
+        assert_eq!(desk.run(&mut state, &line_events("press return")), Ok(()));
+        assert_eq!(desk.log.len(), 2);
+        assert!(state.held().is_empty());
+    }
+
+    #[test]
+    fn a_line_that_ended_part_way_says_so_and_one_that_sent_nothing_says_that() {
+        let text = |t: &str| vec![PlannedEvent::Unicode { text: t.into() }];
+        for (events, gone_after, says) in [
+            (line_events("click 5 5"), 0, OFF_TARGET_UNSENT),
+            (line_events("press return"), 0, OFF_TARGET_UNSENT),
+            (line_events("scroll 5 5 0 600"), 0, OFF_TARGET_UNSENT),
+            // The first press closed the window.
+            (line_events("double 5 5"), 2, "input: post: only part of the line reached the app: "),
+            (text("a\nb"), 3, "input: post: only part of the line reached the app: "),
+            // Five notches after the move.
+            (line_events("scroll 5 5 0 600"), 3, "input: post: the scroll went 2 of 5 notches: "),
+        ] {
+            let mut desk = Fake { gone_after, ..fake() };
+            let r = desk.run(&mut Posted::default(), &events).unwrap_err();
+            assert!(r.error.starts_with(says), "{events:?}: {r:?}");
+            assert_eq!((desk.log.len(), r.typed), (gone_after, None), "{events:?}");
+        }
+        // A refusal by the floor is told as it is, with what was typed before it.
+        let no = || Err("bad_command: secure".to_string());
+        let mut desk = Fake { allow: (Ok(()), no()), ..fake() };
+        let r = desk.run(&mut Posted::default(), &text("user\tpw"));
+        assert_eq!(r, Err(Refused { error: "bad_command: secure".into(), typed: Some(5) }));
+        assert_eq!(desk.log.len(), 6, "user, and the Tab down and up");
+        let mut desk = Fake { allow: (no(), Ok(())), ..fake() };
+        let r = desk.run(&mut Posted::default(), &text("pw"));
+        assert_eq!((r.unwrap_err().typed, desk.log.len()), (Some(0), 0));
+    }
+
+    #[test]
+    fn a_key_held_in_background_is_told_and_let_go_of_where_it_went_down() {
+        let key = |msg, vk| Msg::Key { msg, vk };
+        let hold = || {
+            let (mut desk, mut state) = (fake(), Posted::default());
+            desk.run(&mut state, &line_events("hold w")).unwrap();
+            desk.focus = 20;
+            desk.run(&mut state, &line_events("hold up")).unwrap();
+            assert_eq!(state.held(), ["w", "up"]);
+            desk.log.clear();
+            (desk, state)
+        };
+        // A stop, `release all` and exit: the last one first, each in its window.
+        let (_, mut state) = hold();
+        let mut ups = Vec::new();
+        let let_go = |state: &mut Posted, ups: &mut Vec<(isize, Msg)>, owned: &dyn Fn(isize) -> bool| {
+            state.let_go(true, owned, &mut |h, m| {
+                ups.push((h, m.clone()));
+                true
+            })
+        };
+        assert_eq!(let_go(&mut state, &mut ups, &|_| true), (vec!["w".to_string(), "up".into()], true));
+        assert_eq!(ups, [(20, key(WM_KEYUP, 0x26)), (10, key(WM_KEYUP, 0x57))]);
+        assert!(state.held().is_empty());
+        assert_eq!(let_go(&mut state, &mut ups, &|_| true), (vec![], true));
+        // A window that is gone, or not the target's any more, gets nothing.
+        let (_, mut state) = hold();
+        ups.clear();
+        let_go(&mut state, &mut ups, &|h| h == 10);
+        assert_eq!(ups, [(10, key(WM_KEYUP, 0x57))]);
+        assert!(state.held().is_empty());
+        // One that Windows would not take is told.
+        let (_, mut state) = hold();
+        assert!(!state.let_go(false, &|_| true, &mut |_, _| false).1);
+        // `release w`: up where it went down, not where the focus is now.
+        let (mut desk, mut state) = hold();
+        desk.run(&mut state, &line_events("release w")).unwrap();
+        assert_eq!(desk.log, [(10, key(WM_KEYUP, 0x57))]);
+        assert_eq!(state.held(), ["up"]);
+        // Held twice, or pressed meanwhile: one name, and it comes up.
+        desk.run(&mut state, &line_events("hold up")).unwrap();
+        assert_eq!(state.held(), ["up"]);
+        desk.run(&mut state, &line_events("release up")).unwrap();
+        assert!(state.held().is_empty());
+    }
+
+    /// Return on "OK" closes the dialog that got it: the line did its work.
+    #[test]
+    fn a_key_whose_window_closed_needs_no_key_up() {
+        let (mut desk, mut state) = (Fake { gone_after: 1, ..fake() }, Posted::default());
+        assert_eq!(desk.run(&mut state, &line_events("press return")), Ok(()));
+        assert_eq!(desk.log, [(10, Msg::Key { msg: WM_KEYDOWN, vk: keys::VK_RETURN })]);
+        assert!(state.held().is_empty());
+    }
+
+    #[test]
+    fn a_scroll_looks_for_its_window_once_and_stays_in_it() {
+        let mut desk = fake();
+        desk.run(&mut Posted::default(), &line_events("scroll 5 5 0 12000")).unwrap();
+        assert_eq!(desk.log.len(), 1 + 100, "the move and every notch");
+        assert_eq!((desk.count("wheel_under"), desk.count("still_takes"), desk.count("sleep")), (1, 99, 99));
+        // Stopped part way: nothing after it, and it is a stop.
+        let mut desk = Fake { stop_after: 7, ..fake() };
+        assert_eq!(desk.run(&mut Posted::default(), &line_events("scroll 5 5 0 12000")), stopped());
+        assert_eq!(desk.log.len(), 7);
+    }
+
+    #[test]
+    fn the_focus_is_waited_for_once_after_a_click() {
+        let (mut desk, mut state) = (fake(), Posted::default());
+        desk.run(&mut state, &line_events("press a")).unwrap();
+        desk.run(&mut state, &line_events("click 5 5")).unwrap();
+        desk.run(&mut state, &line_events("press a")).unwrap();
+        desk.run(&mut state, &[PlannedEvent::Unicode { text: "a\tb".into() }]).unwrap();
+        assert_eq!(desk.settled, [false, true, false, false]);
+        desk.run(&mut state, &line_events("click 5 5")).unwrap();
+        assert!(state.settle() && !state.settle(), "the next click is waited for again");
     }
 }

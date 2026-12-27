@@ -46,6 +46,71 @@ pub fn pumped(get_message: i32) -> Pumped {
     }
 }
 
+/// A hook that is put in anew every so often. Windows takes one away that
+/// answered too late (a PC short of memory, or just awake) and tells nobody
+/// (LowLevelKeyboardProc's documentation), and then Esc twice would not be
+/// seen. The one before stays in for one more round: a key on its way to it
+/// when the new one is put in still arrives. Both see a key meanwhile
+/// ([`Once`]).
+pub struct Renewed<H> {
+    now: H,
+    before: Option<H>,
+    failed: u32,
+}
+
+impl<H> Renewed<H> {
+    /// So many failures to renew it in a row count as a lost hook.
+    const MOST_FAILED: u32 = 3;
+
+    pub fn new(hook: H) -> Renewed<H> {
+        Renewed { now: hook, before: None, failed: 0 }
+    }
+
+    /// `set` puts a new hook in, `unset` takes one out. False: it has failed
+    /// too often, so the hook in place may be gone too.
+    pub fn renew(&mut self, set: impl FnOnce() -> Option<H>, unset: impl FnOnce(H)) -> bool {
+        let Some(new) = set() else {
+            self.failed += 1;
+            return self.failed < Self::MOST_FAILED;
+        };
+        self.failed = 0;
+        if let Some(old) = self.before.replace(std::mem::replace(&mut self.now, new)) {
+            unset(old);
+        }
+        true
+    }
+
+    /// The hooks that are in place.
+    pub fn end(self) -> impl Iterator<Item = H> {
+        std::iter::once(self.now).chain(self.before)
+    }
+}
+
+/// One event that passes two hooks of this thread counts once. The second is
+/// called inside the first one's CallNextHookEx, with the same event. Another
+/// event may come in there too (a hook of another thread is waited for): it is
+/// a different one, and counts.
+#[derive(Debug, Default)]
+pub struct Once<E>(std::cell::RefCell<Vec<E>>);
+
+impl<E: PartialEq> Once<E> {
+    pub const fn new() -> Once<E> {
+        Once(std::cell::RefCell::new(Vec::new()))
+    }
+
+    /// `event` is passed on inside `next`; `count` runs unless it is there already.
+    pub fn pass<R>(&self, event: E, count: impl FnOnce(), next: impl FnOnce() -> R) -> R {
+        if self.0.borrow().contains(&event) {
+            return next();
+        }
+        self.0.borrow_mut().push(event);
+        count();
+        let r = next();
+        self.0.borrow_mut().pop();
+        r
+    }
+}
+
 /// When the hook thread dies, Esc twice can no longer be seen: the session
 /// stops as if the user pressed it (fail-safe), and the run ends.
 pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
@@ -128,6 +193,42 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+    }
+
+    #[test]
+    fn a_renewed_hook_is_never_out_and_one_that_cannot_be_renewed_is_lost() {
+        let mut inside = vec![0];
+        let mut hook = Renewed::new(0);
+        for new in 1..5 {
+            let mut out = None;
+            inside.push(new);
+            assert!(hook.renew(|| Some(new), |old| out = Some(old)));
+            inside.retain(|h| Some(*h) != out);
+            assert_eq!(inside, [new - 1, new], "the one before is still in");
+        }
+        let fail = |hook: &mut Renewed<i32>| hook.renew(|| None, |_| panic!("nothing is taken out"));
+        assert!(fail(&mut hook) && fail(&mut hook));
+        assert!(hook.renew(|| Some(5), |_| {}), "it works again, and counts anew");
+        assert!(fail(&mut hook) && fail(&mut hook) && !fail(&mut hook));
+        assert_eq!(hook.end().collect::<Vec<_>>(), [5, 4]);
+    }
+
+    #[test]
+    fn an_event_that_passes_two_hooks_counts_once() {
+        let once = Once::new();
+        let seen = std::cell::RefCell::new(vec![]);
+        let count = |e: &'static str| {
+            let seen = &seen;
+            move || seen.borrow_mut().push(e)
+        };
+        // The new hook passes "a" on to the old one; meanwhile "b" comes in.
+        let r = once.pass("a", count("a"), || {
+            once.pass("b", count("b"), || once.pass("b", count("b"), || ()));
+            once.pass("a", count("a"), || 7)
+        });
+        assert_eq!((r, seen.borrow().clone()), (7, vec!["a", "b"]));
+        once.pass("a", count("a"), || ());
+        assert_eq!(*seen.borrow(), ["a", "b", "a"], "the same key pressed again");
     }
 
     #[test]

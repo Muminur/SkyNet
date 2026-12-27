@@ -3,9 +3,12 @@
 //! [`crate::winlist`]; this only reads the raw values.
 
 use std::ffi::c_void;
+use std::sync::LazyLock;
 
 use skynet_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -13,9 +16,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PWSTR, w};
 
 use crate::winlist::{self, RawWindow};
 
@@ -168,17 +171,22 @@ fn frame_host(pid: u32, class: &str) -> bool {
 fn raw_window(h: HWND) -> RawWindow {
     // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
     unsafe {
+        // Most top-level windows are hidden, and DWM is not asked about those:
+        // each question goes to another process.
+        let visible = IsWindowVisible(h).as_bool();
         let mut cloaked = 0u32;
-        let cloaked =
-            DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
+        let cloaked = visible
+            && DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok()
+            && cloaked != 0;
         let mut r = RECT::default();
-        if DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut RECT as *mut c_void,
-            size_of::<RECT>() as u32,
-        )
-        .is_err()
+        if !visible
+            || DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut r as *mut RECT as *mut c_void,
+                size_of::<RECT>() as u32,
+            )
+            .is_err()
         {
             let _ = GetWindowRect(h, &mut r);
         }
@@ -191,7 +199,7 @@ fn raw_window(h: HWND) -> RawWindow {
             hosted: hosted(h, &class),
             frame_host: frame_host(pid, &class),
             class,
-            visible: IsWindowVisible(h).as_bool(),
+            visible,
             cloaked,
             iconic: IsIconic(h).as_bool(),
             layered: ex & WS_EX_LAYERED.0 != 0,
@@ -203,7 +211,23 @@ fn raw_window(h: HWND) -> RawWindow {
 
 /// Visible top-level windows with their app instance, topmost first.
 pub fn windows() -> Vec<(isize, WindowInfo)> {
-    winlist::window_infos(&raw_windows(), &start_time)
+    winlist::window_infos(&raw_windows(), &memo_start_time())
+}
+
+/// Windows keeps this process's input away from `h`: its app runs at a higher
+/// integrity level (as administrator). A posted message is refused for the
+/// same reason, and says so (PostMessage's documentation: access denied),
+/// which SendInput does not. The message is one no app knows, so nothing is
+/// done with it where it does arrive.
+pub fn shuts_us_out(h: HWND) -> bool {
+    static ASK: LazyLock<u32> = LazyLock::new(|| {
+        // SAFETY: a constant name.
+        unsafe { RegisterWindowMessageW(w!("SkyNetMayPost")) }
+    });
+    // SAFETY: a message without pointers; a stale handle is another error.
+    *ASK != 0
+        && !h.0.is_null()
+        && unsafe { PostMessageW(Some(h), *ASK, WPARAM(0), LPARAM(0)) }.is_err_and(|e| e.code() == E_ACCESSDENIED)
 }
 
 /// The real process probe for the frame guard.
@@ -219,7 +243,7 @@ impl ProcessProbe for WinProbe {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
-    use windows::core::{PCWSTR, w};
+    use windows::core::PCWSTR;
 
     #[test]
     fn a_live_process_has_a_stable_start_time_and_an_exited_one_has_none() {
@@ -261,6 +285,16 @@ mod tests {
             // SAFETY: this thread's own window.
             unsafe { DestroyWindow(h) }.unwrap();
         }
+    }
+
+    #[test]
+    fn a_window_of_our_own_level_does_not_shut_us_out() {
+        let h = own_window(w!("STATIC"));
+        assert!(!shuts_us_out(h));
+        // SAFETY: this thread's own window.
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!shuts_us_out(h), "gone is another error");
+        assert!(!shuts_us_out(HWND::default()));
     }
 
     #[test]
