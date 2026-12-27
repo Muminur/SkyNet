@@ -263,6 +263,40 @@ fn a_command_line_that_does_not_parse_stops_the_lines_after_it() {
 }
 
 #[test]
+fn a_question_followed_only_by_rejected_lines_is_still_a_question() {
+    let q = "say \"Which account?\"\n";
+    for (reply, calls) in [
+        (format!("{q}click Save\n"), 1),
+        (format!("{q}Click OK\nOpen Safari\n"), 1),
+        // No question, one that comes after the lost line, and a line that can run is lost too.
+        ("say \"Saving it.\"\nclick Save\n".to_string(), 2),
+        (format!("click Save\n{q}"), 2),
+        (format!("{q}click Save\nclick 10 10\n"), 2),
+    ] {
+        let m = serve(vec![chat(&reply), chat("done \"ok\"\n")]);
+        let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+        run(&b.1);
+        assert_eq!(m.requests.lock().unwrap().len(), calls, "{reply}");
+    }
+}
+
+/// The model wrote commands, though none it can use: it is told so, and not
+/// that it only talks. A model that never writes a usable one still ends.
+#[test]
+fn a_turn_stopped_by_a_rejected_line_is_not_a_model_that_only_talks() {
+    let lost = || chat("click Save\n");
+    let m = serve(vec![lost(), lost(), lost(), chat("done \"ok\"\n")]);
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (_, state) = run_in(Mode::Background, &b.1);
+    assert_eq!((state.as_str(), m.requests.lock().unwrap().len()), ("done", 4));
+    let m = serve((0..12).map(|_| lost()).collect());
+    let b = brain("ollama:test-vl", &format!("{}/v1", m.base));
+    let (_, state) = run_in(Mode::Background, &b.1);
+    let calls = m.requests.lock().unwrap().len();
+    assert!(state == "stopped" && calls < 12, "{state} after {calls}");
+}
+
+#[test]
 fn a_cut_guide_answer_goes_on_in_the_next_turn() {
     let m = serve(vec![ending("say \"First.\"\nsay \"Sec", "length"), chat("say \"Second.\"\n")]);
     let b = brain("ollama:test-vl", &format!("{}/v1", m.base));

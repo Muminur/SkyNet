@@ -481,6 +481,8 @@ pub struct Brain {
     /// stopped the rest of it.
     turn_dropped: bool,
     turn_halted: bool,
+    /// The last line that ran in this turn is a question to the user.
+    turn_question: bool,
     /// The model's reply ended before it was done.
     turn_cut: Option<Cut>,
     /// Why, for the turns in a row whose reply was cut off (`CUT_TURNS`).
@@ -693,6 +695,7 @@ impl Brain {
             refused_turn: false,
             turn_dropped: false,
             turn_halted: false,
+            turn_question: false,
             turn_cut: None,
             cuts: vec![],
             retry_shown: false,
@@ -2442,8 +2445,8 @@ impl Brain {
                 let raw = skynet_pycompat::text::repr(&r.raw);
                 self.feedback.push(format!("rejected {raw}: {}", r.reason));
                 if let Some(verb) = lost_verb(&r.raw) {
-                    // These lose no action: a question before "wait for the user" stays one.
-                    self.turn_dropped |= !matches!(verb.as_str(), "note" | "task" | "wait_for");
+                    // These lose no action, and a whole question stays one before any of them.
+                    self.turn_dropped |= !matches!(verb.as_str(), "note" | "task" | "wait_for") && !self.turn_question;
                     if !self.guide && !harmless(&verb) {
                         // The lines after it were written for a screen it was to change
                         // (`click #99`, then `type "x"`): they do not run (Guide never acts).
@@ -2461,6 +2464,10 @@ impl Brain {
                 Ok(())
             }
             Parsed::Command(cmd) => {
+                if !matches!(cmd.verb.as_str(), "note" | "task") {
+                    let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default();
+                    self.turn_question = cmd.verb == "say" && text.trim_end().ends_with(['?', '？', '؟']);
+                }
                 *n += 1;
                 self.turn_commands = *n;
                 if cmd.verb == "done" {
@@ -2487,7 +2494,8 @@ impl Brain {
     /// This turn said something and did nothing else (`_asked`). Never when a
     /// line it wrote did not run (rejected, refused, skipped, or cut off by a
     /// replan): then it was saying what it does, and the next turn has to do
-    /// it. A question that came whole stays one when the screen changes under it.
+    /// it. A question that came whole stays one when the screen changes under it,
+    /// and when only lines that do not parse come after it.
     fn asked(&self) -> bool {
         if self.turn_dropped || self.interrupted || self.killswitch.is_some() {
             return false;
@@ -2589,12 +2597,13 @@ impl Brain {
     /// After a turn of `n` commands: the model has only talked, several
     /// times in a row. It may be saying why it cannot do the task, so the
     /// person is told its words. A turn cut short (`cut`) before its first
-    /// line says nothing about that.
+    /// line says nothing about that, nor does one that a rejected line stopped
+    /// (`goes_nowhere` ends those).
     fn only_talks(&mut self, n: u32, cut: bool, result: &mut RunResult) -> bool {
         if n > 0 {
             self.talk_streak = 0;
         }
-        if n > 0 || cut || self.turn_cut.is_some() || self.stopping() {
+        if n > 0 || cut || self.turn_halted || self.turn_cut.is_some() || self.stopping() {
             return false;
         }
         self.talk_streak += 1;
@@ -2940,7 +2949,7 @@ impl Brain {
             self.inspected = false;
             self.showed = false;
             self.refused_turn = false;
-            (self.turn_dropped, self.turn_halted, self.turn_stale) = (false, false, false);
+            (self.turn_dropped, self.turn_halted, self.turn_question, self.turn_stale) = (false, false, false, false);
             self.turn_cut = None;
             self.turn_verbs.clear();
             self.turn_actions.clear();

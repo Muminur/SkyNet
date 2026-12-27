@@ -557,6 +557,32 @@ def test_lines_after_a_rejected_line_do_not_run():
         assert f"rejected '{bad}'" in _context(provider, 1) and REST_SKIPPED in _context(provider, 1), bad
 
 
+def test_a_question_followed_only_by_rejected_lines_is_still_a_question():
+    for after in ("click Save\n", "Click OK\nOpen Safari\n", 'note "x"\nclick Save\nsay "Tell me."\n'):
+        brain, provider, _, _ = make('say "Which account?"\n' + after)
+        result = asyncio.run(brain.run("log in"))
+        assert result.status == "asked" and len(provider.calls) == 1, after
+        assert result.summary == "Which account?", after
+    # Not when it was no question, came after the lost line, or a line that can run is lost too.
+    for reply in (
+        'say "Saving it."\nclick Save\n',
+        'click Save\nsay "Which account?"\n',
+        'say "Which account?"\nclick Save\nclick 10 10\n',
+        'click 10 10\nsay "Which account?"\nclick Save\n',
+    ):
+        brain, provider, _, _ = make([reply, 'done "ok"\n'])
+        assert asyncio.run(brain.run("log in")).status == "done", reply
+        assert len(provider.calls) == 2, reply
+
+
+def test_a_turn_stopped_by_a_rejected_line_is_not_a_model_that_only_talks():
+    brain, provider, _, _ = make(["click Save\n"] * TALK_TURNS + ['done "ok"\n'], max_turns=TALK_TURNS + 1)
+    assert asyncio.run(brain.run("t")).status == "done" and len(provider.calls) == TALK_TURNS + 1
+    # Still bounded.
+    brain, provider, _, _ = make("click Save\n", max_turns=TALK_TURNS + 2)
+    assert asyncio.run(brain.run("t")).status == "max_turns" and len(provider.calls) == TALK_TURNS + 2
+
+
 def test_a_question_with_a_malformed_wait_is_still_a_question():
     question = 'say "Which account?"\nwait for the user\n'
     brain, provider, _, _ = make(question)
