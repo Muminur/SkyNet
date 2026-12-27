@@ -802,6 +802,10 @@ class Brain:
         el = self._hit(cmd.args["x"], cmd.args["y"])
         return element_describe(el) if el else ""
 
+    def _gate_context(self) -> str:
+        """What the risk check is told about the job around a line."""
+        return f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
         (client.state `ax_focus`), as an element dict; None here."""
@@ -1307,7 +1311,7 @@ class Brain:
             self._done_summary = cmd.args["text"] or "done"
 
         if assessment is None:
-            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            context = self._gate_context()
             plan = self._plan(cmd)
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context, **plan))
         mouse = cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse"
@@ -1373,7 +1377,7 @@ class Brain:
             # and the user if it asks), then send it without the flag.
             self.print(f"  {cmd.raw}: AX focus failed, checking it the normal way")
             self._log("fast_path_fallback", line=cmd.raw)
-            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            context = self._gate_context()
             again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
             verdict = await self._finalize(cmd, again)
             timing.extra["verdict"] = verdict.action
@@ -1775,7 +1779,7 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                context = self._gate_context()
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)

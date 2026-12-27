@@ -145,6 +145,8 @@ pub struct State {
     pub state_t: f64,
     pub focus_moved_t: f64,
     pub focus_moved_serial: u64,
+    /// The newest lines of this Live, with their outcomes.
+    pub live_recent: Vec<String>,
     /// Keys and buttons the session's lines hold (the gate's `held`).
     pub gate_held: BTreeSet<String>,
     pub typed_line: TypedLine,
@@ -223,6 +225,7 @@ impl State {
             state_t: 0.0,
             focus_moved_t: 0.0,
             focus_moved_serial: 0,
+            live_recent: vec![],
             gate_held: BTreeSet::new(),
             typed_line: TypedLine::default(),
             status: "Listening".into(),
@@ -1953,6 +1956,7 @@ impl Session {
                 return Err(crate::cancel::STOPPED.into());
             }
             st.live_starting = None;
+            st.live_recent.clear();
             // What was said meanwhile, before anything newer.
             for pcm in std::mem::take(&mut st.live_early).chunks(4800) {
                 agent.feed_audio(pcm);
@@ -2034,12 +2038,14 @@ impl Session {
     }
 
     /// Live `act` / `draw`: the lines through the safety gate and the
-    /// current mode, like an Insert. Err is a tool error.
+    /// current mode, like an Insert. `about`: what the gate cannot read from
+    /// them. Err is a tool error.
     pub fn live_act(
         self: &Arc<Self>,
         lines: &[String],
         cancel: &Arc<AtomicBool>,
         scripted: bool,
+        mut about: Option<crate::live_resolve::LiveAct>,
     ) -> Result<Vec<String>, String> {
         let Some(_turn) = self.live_turn() else {
             return Ok(vec![BUSY.into()]);
@@ -2061,8 +2067,18 @@ impl Session {
             let decider = crate::decider::get_decider(&self.cfg.decider, &self.cfg)?;
             let mut b = planner::Brain::new(self.clone(), None, decider, cancel.clone());
             let lock = b.acting().map_err(|e| format!("AgentActing: {}", e.message()))?;
-            let r = b.raw(lines).map_err(|e| format!("ValueError: {e}"));
+            let live = about.is_some();
+            if let Some(a) = &mut about {
+                a.recent.clone_from(&self.lock().live_recent);
+            }
+            let r = b.raw_about(lines, about).map_err(|e| format!("ValueError: {e}"));
             drop(lock);
+            if live {
+                let mut st = self.lock();
+                st.live_recent.extend(b.confirmed.iter().cloned());
+                let old = st.live_recent.len().saturating_sub(4);
+                st.live_recent.drain(..old);
+            }
             r
         })();
         self.label("Listening");

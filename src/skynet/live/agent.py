@@ -14,7 +14,8 @@ the screen; its function calls become SkyNet line commands.
 Order: the calls of one model turn run one after another, as the model gave
 them, and so do all `act`, `draw` and `check` calls (`_waits`). A call that fails
 takes the rest of its turn with it. The model sees what an action did before it
-hears the result (`_show_after`). A user stop drops every call; the model's own
+hears the result (`_show_after`). What `find` returned is good until the next
+action, or until the screen changes there (`_gone`). A user stop drops every call; the model's own
 `task stop` ends only what came before it.
 """
 
@@ -25,7 +26,7 @@ import json
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any
 
@@ -36,7 +37,7 @@ from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import Aim, Found, LiveAct, Resolver, Unsure
 
 LIVE_PROMPT = f"""You are SkyNet, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -46,9 +47,10 @@ Tools:
 - act(lines): run SkyNet command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 360
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); SkyNet locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  @"target" is a short description of a visible element ("search field", "Search button", "second result"); SkyNet locates it. Use the element's own name when it has one. A ref (@t1) also works, until the next action. Never write pixel coordinates.
+  When SkyNet is not sure which element you mean it clicks nothing and lists what it could be, each with a ref: act on the right ref, or ask the user.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
-- find(target): check whether an element exists and where; returns a ref like t1.
+- find(target): check whether an element exists and where; returns a ref like t1, or the elements it could be.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
 - draw(lines): draw on the user's screen to show where, never acting, one line per item:
@@ -73,7 +75,7 @@ TOOLS = [
     ),
     ToolSpec(
         "find",
-        "Locate a visible UI element by description. Returns a ref (t1, t2...) for act, or found=false.",
+        "Locate a visible UI element by description. Returns a ref (t1, t2...) for the next act, or found=false, with options when it could be one of several.",
         {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
     ),
     ToolSpec(
@@ -118,6 +120,14 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+MAX_REFS = 64  # targets kept for a later call, the newest; each holds its frame
+# How long a lookup waits for a picture of what the last action did: the client
+# sends one a second even of a screen that does not change.
+FRESH_S = 2.0
+# Lines that leave the screen as it is: what `find` returned stays good.
+KEEPS_REFS = {"move", "wait", "say", "point", "inspect", "note", "task"} | draw.ALL_DRAW_VERBS
+# Words that come this long after the model's turn ended are a new request.
+NEW_WORDS_S = 2.0
 # The answer to a call a stop cancelled, and to one that came too late: that
 # says what the model may do now, or it would only try again.
 STOPPED = {"ok": False, "error": "stopped by the user"}
@@ -323,7 +333,9 @@ class LiveAgent:
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
-        self.refs: dict[str, Found] = {}
+        self.refs: dict[str, Found] = {}  # the newest (MAX_REFS)
+        self._ref_n = 0
+        self._still = 0  # how many of the session's commands were lines of ours that KEEPS_REFS
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -386,6 +398,11 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
+        # The person's newest request, for the safety gate, when its last words
+        # came, and whether the model has ended a turn since.
+        self.said = ""
+        self.said_t = -1e9
+        self.said_over = False
         self.closed = False
 
     # ---------------------------------------------------------------- lifecycle
@@ -665,6 +682,7 @@ class LiveAgent:
                 stops, (parked, self._parked) = self.stops, (self._parked, [])
                 for _, call in parked:
                     await self._call(call, stops)
+            self._hear(ev.text, ev.final)
             self.user_text = ((self.user_text + ev.text) if not ev.final else ev.text)[-KEEP_TEXT:]
             _keep(self.trace, {"t": round(now, 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
@@ -682,6 +700,7 @@ class LiveAgent:
                 if not old:
                     self.waiting = self.old_turn = False
                 self.user_text = ""
+                self.said_over, self.said_t = True, -1e9  # what comes is a new request
                 # This model does tell: what it called before this speech is
                 # not about it.
                 await self._drop_parked(0.0)
@@ -693,6 +712,7 @@ class LiveAgent:
             await self._drop_parked(0.0)  # its calls are cut off with it
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            self.said_over = True
             if self.agent_text.strip():
                 _keep(self.trace, {"t": round(now, 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -701,6 +721,13 @@ class LiveAgent:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             _keep(self.metrics.errors, ev.text[:200])
+
+    def _hear(self, text: str, final: bool) -> None:
+        """Words of the person. `final`: the whole of what they said."""
+        now = self.s.clock.now()
+        new = final or self.said_over and now - self.said_t > NEW_WORDS_S
+        self.said = (text if new else self.said + text)[-KEEP_TEXT:]
+        self.said_over, self.said_t = final, now
 
     # -------------------------------------------------------------------- stops
     def _silence_s(self) -> float:
@@ -740,6 +767,7 @@ class LiveAgent:
             return stops != self.stops
         if not getattr(self.backend, "response_ids", False):  # else they tell which calls are the reply's
             self.inbox.put_nowait((stops, LiveEvent("typed")))
+        self._hear(text, True)
         _keep(self.trace, {"t": round(self.s.clock.now(), 3), "typed": text[-200:]})
         await self.s.emit("live.transcript", role="user", text=text[-400:], final=True)
         return True
@@ -938,15 +966,78 @@ class LiveAgent:
         except Exception as exc:
             _keep(self.metrics.errors, f"tool reply: {exc}"[:200])
 
+    def _acts(self) -> int:
+        """Grows with every line that may have changed the screen, whoever ran
+        it: Live, a delegated task, an instant command."""
+        return self.s.serial - self._still
+
+    async def _after_act(self) -> Frame | None:
+        """The newest frame, once there is one from after the last action.
+        None: none came, so nobody knows what the screen shows."""
+        ring, t = self.s.ring, self.last_act_t
+        if t is not None and not await ring.wait_for(lambda f: f.t > t + 0.15, timeout=FRESH_S):
+            return None
+        return ring.newest()
+
+    async def _find(self, target: str, wait_s: float = 1.5) -> Found | Unsure | None:
+        acts = self._acts()  # before the look: an action meanwhile makes it an old one
+        f = await self.resolver.find(target, wait_s=wait_s, newest=self._after_act)
+        for one in f.options if isinstance(f, Unsure) else [f] if f else []:
+            one.acts = acts
+        return f
+
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
+        self._ref_n += 1
+        key = f"t{self._ref_n}"
         self.refs[key] = found
+        while len(self.refs) > MAX_REFS:
+            self.refs.pop(next(iter(self.refs)))
         return key
 
+    def _gone(self, f: Found) -> bool:
+        """The screen may no longer have `f` where it was seen."""
+        from ..server.dispatch import changed_there
+
+        latest = self.s.ring.newest()
+        if f.acts != self._acts():
+            return True
+        if f.frame is None or latest is None or latest.seq == f.frame.seq:
+            return False
+        return changed_there(f.frame, latest, f.x, f.y, f.x, f.y)
+
+    def _by_ref(self, key: str) -> tuple[Found | None, str]:
+        """What `find` returned as `key`, or why it cannot be used."""
+        f = self.refs.get(key)
+        if f is None:
+            old = key[1:].isdecimal() and 0 < int(key[1:]) <= self._ref_n
+            return None, f"@{key} is too old: find it again" if old else f"unknown ref {key}"
+        if self._gone(f):
+            return None, f"not done: the screen has changed since @{key} was found, find it again"
+        return f, ""
+
+    def _options(self, unsure: Unsure) -> list[dict]:
+        """What a description could be, each with a ref to act on."""
+        return [{"ref": self._ref(o), "label": o.label, "at": [o.x, o.y]} for o in unsure.options]
+
+    async def _by_name(self, desc: str) -> tuple[Found | None, str]:
+        """The element a description means, or why nothing was done."""
+        f = await self._find(desc)
+        if isinstance(f, Found):
+            self._ref(f if f.frame else replace(f, frame=self.s.ring.newest()))
+            return f, ""
+        if f is None:
+            return None, f"could not find {desc!r} on screen"
+        could = ", ".join(f"@{o['ref']} {o['label']} at {o['at'][0]} {o['at'][1]}" for o in self._options(f))
+        return None, f"not done: not sure what {desc!r} is. It could be {could}. Use the right ref, or ask the user"
+
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.6)
+        f = await self._find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
+        if isinstance(f, Unsure):
+            return {"ok": True, "found": False, "target": target, "options": self._options(f)}
+        if f.frame is None:
+            f.frame = await self._after_act() or self.s.ring.newest()
         await self.s.emit(
             "ink.draw",
             shape="circle",
@@ -956,11 +1047,13 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
-    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+    async def _resolve_line(self, line: str) -> tuple[str | None, str | None, list[tuple[int, int, Found]]]:
+        """Replace @"target" / @tN with coordinates. Returns (line, error, what
+        is at each of its points)."""
         m_verb = _VERB.match(line)
         verb = _verb(line)
         resolved = line
+        used: list[tuple[int, int, Found]] = []
         if m_verb and verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -970,15 +1063,10 @@ class LiveAgent:
                     continue
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
-                if desc:
-                    f = await self.resolver.find(desc)
-                    if f is None:
-                        return None, f"could not find {desc!r} on screen"
-                    self._ref(f)
-                else:
-                    f = self.refs.get(m.group(3))
-                    if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                f, err = await self._by_name(desc) if desc else self._by_ref(m.group(3))
+                if f is None:
+                    return None, err, []
+                used.append((f.x, f.y, f))
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -986,9 +1074,9 @@ class LiveAgent:
         frame = self.s.ring.newest()
         p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
         if isinstance(p, Rejected):
-            return None, f"bad line {line!r}: {p.reason}"
+            return None, f"bad line {line!r}: {p.reason}", []
         if p is None:
-            return None, f"not a command: {line!r}"
+            return None, f"not a command: {line!r}", []
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -996,12 +1084,26 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
-                near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-                )
+                if any((x, y) == (a, b) for a, b, _ in used):
+                    continue
+                near = [
+                    f
+                    for f in self.refs.values()
+                    if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX and not self._gone(f)
+                ]
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
-        return resolved, None
+                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []
+                used.append((x, y, min(near, key=lambda f: abs(f.x - x) + abs(f.y - y))))
+        return resolved, None, used
+
+    def _about(self, used: list[tuple[int, int, Found]]) -> LiveAct:
+        """What the safety gate is to know of a line that lands on `used`."""
+        frames = [f.frame for _, _, f in used if f.frame is not None]
+        return LiveAct(
+            self.said.strip() or "a spoken request, its words not known yet",
+            [Aim(x, y, f.element, f.asked) for x, y, f in used],
+            min(frames, key=lambda f: f.seq, default=None),
+        )
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
@@ -1009,6 +1111,11 @@ class LiveAgent:
         if not lines:
             return {"ok": False, "error": "no lines"}
         done: list[str] = []
+        targets: list[str] = []
+
+        def out_of(**result) -> dict:
+            return {**result, "targets": targets} if targets else result
+
         async with self.act_lock:
             # One turn for the whole batch: a typed request, an instant
             # command or a delegated task cannot start between two lines
@@ -1021,18 +1128,23 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in lines[:12]:
-                    resolved, err = await self._resolve_line(line.strip())
+                    resolved, err, used = await self._resolve_line(line.strip())
                     if err:
-                        return {"ok": False, "done": done, "error": err}
-                    out = await self.s.live_act([resolved])
+                        return out_of(ok=False, done=done, error=err)
+                    before = self.s.serial
+                    out = await self.s.live_act([resolved], self._about(used))
+                    if _verb(resolved or "") in KEEPS_REFS:
+                        self._still += self.s.serial - before
                     status = out[-1] if out else "no result"
+                    # Its words for a target can fit something else: what it was.
+                    targets += [f.label for _, _, f in used]
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
-                        return {"ok": False, "done": done, "error": status}
+                        return out_of(ok=False, done=done, error=status)
                     if _verb(resolved or "") in MUTATING and (run := self._runs.get(asyncio.current_task())):
                         self._unseen[run.batch] = self.last_act_t
-        return {"ok": True, "done": done}
+        return out_of(ok=True, done=done)
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
@@ -1047,11 +1159,9 @@ class LiveAgent:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                f, err = await self._by_name(desc) if desc else self._by_ref(m.group(3))
                 if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
-                if desc:
-                    self._ref(f)
+                    return {"ok": False, "error": err}
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:

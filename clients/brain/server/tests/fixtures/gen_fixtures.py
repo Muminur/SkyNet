@@ -663,7 +663,30 @@ cands = [
 ]
 targets = ["search field", "the Search button", "second result", "last result", "first jev", "ok", "settings link",
            "results", "nothing like this", "third item in the list", "Search", "jevs"]
-out["live_match"] = {"candidates": cands, "cases": [[t, (lambda m: [cands.index(m[0]), m[1]] if m else None)(LR.match_ax(t, cands))] for t in targets]}
+cands += [
+    {"role": "AXButton", "title": "Create account", "x": 10, "y": 200, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Don\u2019t Save", "x": 10, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Save", "x": 110, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "\u4fdd\u5b58", "x": 210, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "\u0423\u0434\u0430\u043b\u0438\u0442\u044c", "x": 310, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Edit", "x": 10, "y": 280, "w": 60, "h": 30},
+    {"role": "AXButton", "title": "Edit", "x": 10, "y": 320, "w": 60, "h": 30},
+    {"role": "AXCell", "title": "Report", "x": 10, "y": 360, "w": 300, "h": 40},
+    {"role": "AXLink", "title": "Report", "x": 20, "y": 370, "w": 60, "h": 20},
+    {"role": "AXButton", "label": "+", "x": 500, "y": 10, "w": 30, "h": 30},
+    {"role": "AXCheckBox", "title": "Remember me", "x": 10, "y": 410, "w": 100, "h": 20},
+]
+targets += ["delete account button", "\u4fdd\u5b58 button", "\u4fdd\u5b58", "\u524a\u9664 button", "Save", "the Save button",
+            "don't save", "save changes", "\u0423\u0414\u0410\u041b\u0418\u0422\u042c", "edit", "second edit button", "last edit", "Report", "+",
+            "click the + button on the page, please", "the button", "the checkbox", "remember", "create an account", "", "\u4fdd"]
+
+
+def _look(t):
+    m = LR.look(t, cands)
+    return {"target": t, "found": m.found, "score": m.score, "options": m.options, "tie": m.tie}
+
+
+out["live_match"] = {"candidates": cands, "cases": [_look(t) for t in targets]}
 
 # Gemini Live: the setup message and socket URL.
 for _name in ("certifi", "websockets", "websockets.asyncio", "websockets.asyncio.client", "websockets.exceptions"):

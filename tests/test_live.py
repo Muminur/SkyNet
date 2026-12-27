@@ -579,8 +579,8 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
         raw = await a.tool_act(["click 100 100"])
         ref = await a.tool_act(["click @t9"])
         found = await a.tool_find("Search button")
+        near = await a.tool_act(["move 1200 567"])  # within 16 px of a find result
         by_ref = await a.tool_act([f"click @{found['ref']}"])
-        near = await a.tool_act(["click 1200 567"])  # within 16 px of a find result
         await s.live_stop()
         return raw, ref, found, by_ref, near
 
@@ -739,9 +739,9 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
         acted: list[list[str]] = []
         real_live_act = s.live_act
 
-        async def live_act(lines):
+        async def live_act(lines, about=None):
             acted.append(list(lines))
-            return await real_live_act(lines)
+            return await real_live_act(lines, about)
 
         s.live_act = live_act
         agent = LiveAgent(s, FakeLiveBackend(), None, None)
@@ -876,7 +876,7 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
         agent = LiveAgent(s, None, None, None)
         seen = []
 
-        async def live_act(lines):
+        async def live_act(lines, about=None):
             seen.append(lines[0])
             if len(seen) == 1:
                 return [f"{lines[0]} (denied: risky element {name} (not confirmed))"]
@@ -898,7 +898,7 @@ def test_tool_act_does_not_stop_after_typing_those_words():
         agent = LiveAgent(s, None, None, None)
         seen = []
 
-        async def live_act(lines):
+        async def live_act(lines, about=None):
             seen.append(lines[0])
             if lines[0].startswith("press"):
                 return [f"{lines[0]} (denied: risk 1.00 (not confirmed))"]

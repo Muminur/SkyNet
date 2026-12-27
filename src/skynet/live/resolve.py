@@ -1,21 +1,23 @@
 """Resolve a spoken target ("the search field", "the second result") to a point.
 
 Order, cheapest first:
-1. the accessibility tree from the client (zero model cost, a few ms);
-2. a grounding model on the newest frame (configurable: Gemini computer use,
+1. the one element of the accessibility tree that goes by exactly that name
+   (from the client: zero model cost, a few ms);
+2. a choice question over the numbered tree (the decider, text only);
+3. a grounding model on the newest frame (configurable: Gemini computer use,
    any vision model through a provider spec, or a local MLX/LM Studio server
    through `openai-compatible:` / `lmstudio:`).
 
 The live model never sends raw coordinates it is unsure of: it names the
-target and this module finds it.
+target and this module finds it. What none of them is sure of is not clicked:
+the model gets what it could be (`Unsure`).
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from ..commands import POINTER, Command, parse_line
@@ -99,12 +101,45 @@ STOP = {
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
+# Around a name: "click the Save button on the page, please".
+LEAD = {"click", "press", "tap", "open", "please", "the", "a", "an", "this", "that", "on", "to"}
+NAMED = {"named", "called", "labeled", "labelled"}
+ARTICLES = {"the", "a", "an", "this", "that", "please", "text"}
+PLACES = {"page", "screen", "window", "list"}
+# Characters outside ASCII that end a word, as inclusive ranges: spaces,
+# punctuation, arrows, icons and emoji. Everything else there belongs to a word,
+# whatever its script (`live_resolve.rs` has the same table).
+NOT_WORD = (
+    (0x80, 0xA9), (0xAB, 0xB4), (0xB6, 0xB9), (0xBB, 0xBF), (0xD7, 0xD7), (0xF7, 0xF7),
+    (0x60C, 0x60C), (0x61B, 0x61F), (0x964, 0x965), (0x2000, 0x2BFF), (0x2E00, 0x2E7F),
+    (0x3000, 0x3004), (0x3008, 0x3020), (0x3030, 0x3030), (0xE000, 0xF8FF), (0xFE00, 0xFE6F),
+    (0xFF00, 0xFF0F), (0xFF1A, 0xFF20), (0xFF3B, 0xFF40), (0xFF5B, 0xFF65), (0x1F000, 0x1FAFF),
+)  # fmt: skip
+# Signs that can be all there is to a name ("+", "×"): words of their own.
+SIGNS = set("+&#@%$*=<>|~^×÷−←↑→↓✕✖✓✔")
+
+
+def _in_word(c: str) -> bool:
+    n = ord(c)
+    if n < 0x80:
+        return "a" <= c <= "z" or "0" <= c <= "9"
+    return not any(a <= n <= b for a, b in NOT_WORD)
 
 
 def words(text: str) -> list[str]:
-    out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    """The words of any script and the signs, lower case, a plural `s` dropped."""
+    out: list[str] = []
+    cur = ""
+    for c in text.lower() + " ":
+        if _in_word(c):
+            cur += c
+            continue
+        if cur:
+            plural = cur.isascii() and len(cur) > 3 and cur.endswith("s") and not cur.endswith("ss")
+            out.append(cur[:-1] if plural else cur)
+            cur = ""
+        if c in SIGNS:
+            out.append(c)
     return out
 
 
@@ -113,13 +148,56 @@ class Found:
     x: int
     y: int
     label: str
-    via: str  # "ax" | "grounder:<name>"
+    via: str  # "ax" | "ax+choice" | "grounder:<name>"
     ms: float
     score: float = 1.0
     role: str = ""
+    # The frame that showed it there. None: the element tree said so this
+    # moment, whatever the newest frame shows.
+    frame: Frame | None = None
+    element: dict | None = None  # as the client sent it
+    asked: str = ""  # the description, when `label` is not exactly that
+    acts: int = 0  # the agent's count of actions then (LiveAgent._acts)
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
+
+
+@dataclass
+class Aim:
+    """What Live meant by the point (x, y) of a line, for the safety gate."""
+
+    x: int
+    y: int
+    element: dict | None = None
+    asked: str = ""  # the model's words for it, when the element is not named exactly so
+
+
+@dataclass
+class LiveAct:
+    """What the safety gate cannot see in the pixel lines of a Live call."""
+
+    task: str  # the person's own last words
+    aims: list[Aim] = field(default_factory=list)
+    frame: Frame | None = None  # the picture the points are from; None: the newest
+
+
+@dataclass
+class Unsure:
+    """Nothing on screen is surely the target. `options`: what it could be, in
+    reading order. Whoever asked decides; nothing is clicked."""
+
+    options: list[Found]
+
+
+@dataclass
+class Match:
+    """What `look` made of a description: indexes into the candidates."""
+
+    found: int | None = None
+    score: float = 0.0
+    options: list[int] = field(default_factory=list)  # what else it could be
+    tie: bool = False  # the options all go by exactly this name
 
 
 def candidate_text(c: dict) -> str:
@@ -131,65 +209,184 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{name}'".strip()
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
-    if not target_words:
-        s = 0.6 if roles else 0.0
-    else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
-        s = hit / len(target_words)
-    role = c.get("role", "")
-    if roles:
-        s = s + 0.3 if role in roles else s * 0.5
-    if role == "AXStaticText":
-        s *= 0.8
-    elif role not in INTERACTIVE:
-        s *= 0.6
-    if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
-        s = 0.0
-    return min(s, 1.0)
+def _usable(c: dict) -> bool:
+    return c.get("w", 1) > 0 and c.get("h", 1) > 0
 
 
-def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
-    """Best AX candidate for a description, with ordinals ("second result")."""
-    toks = words(target)
-    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
-    roles: set[str] | None = None
-    for t in toks:
+def _place(c: dict) -> tuple[int, float]:
+    """Reading order: rows of 8 px, then left to right."""
+    return round(c.get("y", 0) / 8), c.get("x", 0)
+
+
+def _variants(toks: list[str]) -> list[tuple[int, list[str], set[str]]]:
+    """The names a description may mean, the fullest first: (words left out,
+    the name, the roles that were left out). "the Save button" is a control
+    named "the Save button", or a button named "Save"."""
+    fronts: list[tuple[int, set[str]]] = [(0, set())]
+    roles: set[str] = set()
+    for i, t in enumerate(toks):
         if t in ROLE_WORDS:
-            roles = (roles or set()) | ROLE_WORDS[t]
-    content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
-    scored = [(s, c) for s, c in scored if s > 0]
-    if not scored:
+            roles = roles | ROLE_WORDS[t]
+        elif t not in LEAD and t not in NAMED:
+            break
+        fronts.append((i + 1, roles))
+    backs: list[tuple[int, set[str]]] = [(len(toks), set())]
+    n, roles = len(toks), set()
+    while n:
+        if toks[n - 1] in ROLE_WORDS:
+            roles = roles | ROLE_WORDS[toks[n - 1]]
+            n -= 1
+        elif toks[n - 1] in ("please", "element", "item"):
+            n -= 1
+        elif n > 3 and toks[n - 1] in PLACES and toks[n - 2] in ("the", "this") and toks[n - 3] in ("on", "in"):
+            n -= 3
+        else:
+            break
+        backs.append((n, roles))
+    out = [(a + len(toks) - b, toks[a:b], ra | rb) for a, ra in fronts for b, rb in backs if a < b]
+    return sorted(out, key=lambda v: v[0])
+
+
+def _names(c: dict) -> list[list[str]]:
+    keys = ("title", "label", "placeholder") + (("value",) if c.get("role") == "AXStaticText" else ())
+    return [words(str(c[k])) for k in keys if c.get(k)]
+
+
+def _on_top(some: list[int], cands: list[dict]) -> list[int]:
+    """What sits in an open menu, popover, sheet or dialog comes first: it is
+    on top, and the same name behind it may be covered. Then controls, before
+    plain text and what cannot be clicked."""
+    some = [i for i in some if cands[i].get("layer")] or some
+    return [
+        i for i in some if cands[i].get("role", "") in INTERACTIVE and cands[i].get("role") != "AXStaticText"
+    ] or some
+
+
+def _one_control(some: list[int], cands: list[dict]) -> int | None:
+    """The one control all of these are (a link in a cell of the same name)."""
+
+    def box(i: int) -> tuple[float, float, float, float]:
+        c = cands[i]
+        return c.get("x", 0), c.get("y", 0), c.get("w", 1), c.get("h", 1)
+
+    def holds(a: int, b: int) -> bool:
+        (ax, ay, aw, ah), (bx, by, bw, bh) = box(a), box(b)
+        return ax <= bx + bw / 2 < ax + aw and ay <= by + bh / 2 < ay + ah
+
+    if not some:
         return None
-    best = max(s for s, _ in scored)
-    if best < threshold:
-        return None
-    if ordinal is None:
-        # Equal matches: what sits in an open menu, popover, sheet or dialog
-        # wins (it is on top; the one behind may be covered), then the higher.
-        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
-        return c, s
-    # Ordinals: among good matches, keep the most common role (rows of
-    # results rather than the heading that also says "results"), then count
-    # in reading order.
-    group = [(s, c) for s, c in scored if s >= best - 0.15]
-    counts: dict[str, int] = {}
-    for _, c in group:
-        counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
-    role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
-    group = sorted(
-        (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
-    )
-    if not group:
-        return None
-    i = len(group) - 1 if ordinal == -1 else ordinal - 1
-    if i >= len(group):
-        return None
-    return group[i], best
+    control = TEXT_ROLES | BUTTON_ROLES
+    best = min(some, key=lambda i: (cands[i].get("role", "") not in control, box(i)[2] * box(i)[3]))
+    return best if all(i == best or holds(i, best) for i in some) else None
+
+
+def _hit(w: str, names: set[str]) -> bool:
+    for x in names:
+        if x == w:
+            return True
+        short, long = sorted((w, x), key=len)
+        if short.isascii():
+            if len(short) > 2 and long.startswith(short):
+                return True
+        elif len(short) > 1 and short in long:  # no spaces between the words of some scripts
+            return True
+    return False
+
+
+MAX_OPTIONS = 8
+
+
+def look(target: str, candidates: list[dict]) -> Match:
+    """Which candidate a description means. Only one that goes by exactly that
+    name is found, or one counted out of a list ("second result"). The rest
+    (several of that name, names that only share words with it) are options."""
+    toks = words(target)
+    cands = candidates
+    usable = [i for i, c in enumerate(cands) if _usable(c)]
+    names = {i: _names(cands[i]) for i in usable}
+
+    def exact(variants: list[tuple[int, list[str], set[str]]]) -> list[int]:
+        for cut in sorted({v[0] for v in variants}):
+            hits = [
+                i
+                for i in usable
+                if any(
+                    n == cut and name in names[i] and (not roles or cands[i].get("role", "") in roles)
+                    for n, name, roles in variants
+                )
+            ]
+            if hits:
+                return hits
+        return []
+
+    def options(some: list[int]) -> list[int]:
+        return sorted(some[:MAX_OPTIONS], key=lambda i: _place(cands[i]))
+
+    hits = _on_top(exact(_variants(toks)), cands)
+    if hits:
+        one = _one_control(hits, cands)
+        return Match(one, 1.0) if one is not None else Match(options=options(hits), tie=True)
+
+    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+    roles: set[str] = set().union(*(ROLE_WORDS[t] for t in toks if t in ROLE_WORDS))
+    after = toks[1:] + [""]
+    content = [
+        t
+        for t, nxt in zip(toks, after)
+        if t not in STOP
+        and t not in ORDINALS
+        and t not in ROLE_WORDS
+        and not (t == "text" and ROLE_WORDS.get(nxt) == TEXT_ROLES)
+    ]
+
+    def coverage(i: int) -> float:
+        if not content:
+            return 1.0 if cands[i].get("role", "") in roles else 0.0
+        have = set(words(candidate_text(cands[i])))
+        return sum(_hit(w, have) for w in content) / len(content)
+
+    cover = {i: coverage(i) for i in usable}
+    if ordinal is not None:
+        # The rows that all go by these words, of the most common role (rows
+        # of results rather than the heading that also says "results"),
+        # counted in reading order.
+        pool = [i for i in usable if cover[i] >= 1.0]
+        pool = [i for i in pool if cands[i].get("role", "") in roles] or pool
+        rest = [t for t in toks if t not in ORDINALS]
+        same = [i for i in exact(_variants(rest)) if i in pool and cands[i].get("role") != "AXStaticText"]
+        if len(same) > 1:
+            pool = same
+        counts: dict[str, int] = {}
+        for i in pool:
+            counts[cands[i].get("role", "")] = counts.get(cands[i].get("role", ""), 0) + 1
+        most = [r for r, n in counts.items() if n == max(counts.values())]
+        rows = sorted((i for i in pool if cands[i].get("role", "") in most), key=lambda i: _place(cands[i]))
+        at = len(rows) - 1 if ordinal == -1 else ordinal - 1
+        # A list has more than one row, and not just one of that very name.
+        if len(most) == 1 and len(same) != 1 and at < len(rows) > 1:
+            return Match(rows[at], 0.9)
+        if pool:
+            return Match(options=options(pool))
+    elif not content and roles:
+        pool = _on_top([i for i in usable if cover[i] > 0], cands)
+        plain = all(t in ROLE_WORDS or t in ARTICLES for t in toks)
+        if len(pool) == 1 and plain:
+            return Match(pool[0], 0.9)
+        return Match(options=options(pool))
+
+    def weight(i: int) -> float:
+        role = cands[i].get("role", "")
+        s = cover[i] * (0.5 if roles and role not in roles else 1.0)
+        return s * (0.8 if role == "AXStaticText" else 1.0 if role in INTERACTIVE else 0.6)
+
+    some = [i for i in usable if cover[i] >= 0.5]
+    return Match(options=options(sorted(some, key=weight, reverse=True)))
+
+
+def match_ax(target: str, candidates: list[dict]) -> tuple[dict, float] | None:
+    """The candidate a description surely means, or None (`look`)."""
+    m = look(target, candidates)
+    return (candidates[m.found], m.score) if m.found is not None else None
 
 
 class ProviderGrounder:
@@ -250,11 +447,13 @@ class ProviderGrounder:
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
 AX_POLL_S = 0.25
+Newest = Callable[[], Awaitable[Frame | None]]
 
 
 class Resolver:
-    """Tiers: AX fuzzy match (free, ms) -> a choice question over the numbered
-    AX table (Decisions API, text only) -> pixel grounder on the frame."""
+    """Tiers: the exact name in the AX tree (free, ms) -> a choice question over
+    the numbered AX table (Decisions API, text only) -> pixel grounder on the
+    frame. What none of them is sure of comes back as `Unsure`."""
 
     def __init__(
         self,
@@ -274,29 +473,37 @@ class Resolver:
         self.max_choices = max_choices
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
-    def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+    def _found(self, c: dict, via: str, t0: float, score: float, frame: Frame | None = None, asked: str = "") -> Found:
         return Found(
-            int(c["x"] + c["w"] / 2),
-            int(c["y"] + c["h"] / 2),
+            int(c.get("x", 0) + c.get("w", 0) / 2),
+            int(c.get("y", 0) + c.get("h", 0) / 2),
             describe(c),
             via,
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            frame=frame,
+            element=c,
+            asked=asked,
         )
 
-    async def _choose(self, target: str, cands: list[dict]) -> dict | None:
+    async def _choose(self, target: str, cands: list[dict]) -> tuple[dict | None, bool]:
+        """(the element it chose, whether it answered at all): no element and
+        an answer means that none of them is the target."""
         from ..decide.base import Question
 
         usable = [c for c in cands if c.get("w", 0) > 0 and c.get("h", 0) > 0][: self.max_choices]
         if not usable:
-            return None
+            return None, False
         # Reading order, numbered, so "second" and "below X" are answerable.
-        usable.sort(key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
+        usable.sort(key=_place)
         options = [
             f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
             for i, c in enumerate(usable)
         ]
+        says = [o.split(". ", 1)[1] for o in options]
+        if len(says) > 1 and len(set(says)) == 1:
+            return None, False  # they all read the same: nothing to choose by
         options.append("none of these")
         q = Question(
             name="target",
@@ -308,14 +515,19 @@ class Resolver:
             async with asyncio.timeout(6):
                 answers = await self.chooser.decide([q])
         except Exception:
-            return None
+            return None, False
         a = answers[0] if answers else None
-        if a is None or not a.choice or a.choice == "none of these":
-            return None
+        if a is None or not a.choice or a.choice not in options:
+            return None, False
         p = (a.probabilities or {}).get(a.choice, a.confidence if a.confidence is not None else 1.0)
-        if p is not None and p < 0.4:
-            return None
-        return usable[options.index(a.choice)] if a.choice in options else None
+        if p is not None and p <= 0.5:  # no better than a guess
+            return None, False
+        if a.choice == "none of these":
+            return None, True
+        i = options.index(a.choice)
+        if says.count(says[i]) > 1:
+            return None, False  # another one reads the same: the choice was a guess
+        return usable[i], True
 
     async def _wait_for_retry(self, target: str, previous: ElementTable | None, delay: float) -> None:
         """A matching push wakes a fresh AX query; never act on the pushed coordinates."""
@@ -331,43 +543,78 @@ class Resolver:
         except TimeoutError:
             pass  # The table can be truncated or the client may not push one.
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 1.5, newest: Newest | None = None) -> Found | Unsure | None:
         """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        then the choice question, then the grounder. `newest`: waits for a
+        frame that shows what the last action did (None: there is none)."""
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
+        m = Match()
+        looked = 0
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            m = match_ax(target, cands)
-            if m:
-                c, s = m
+            looked += 1
+            m = look(target, cands)
+            if m.found is not None:
                 self.stats["ax"] += 1
-                return self._found(c, "ax", t0, s)
+                return self._found(cands[m.found], "ax", t0, m.score)
+            # Several of that name will not become one. Others that share a word
+            # with it: one more look, then somebody has to choose.
+            if m.tie or m.options and looked > 1:
+                break
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining))
+        if not cands and self.grounder is None:
+            self.stats["miss"] += 1
+            return None
+        # What follows is slow: the picture it is about is this one.
+        src = await newest() if newest is not None else self.frame()
+        options = [cands[i] for i in m.options] if cands else []
+        none_of_them = False
         if cands and self.chooser is not None:
-            c = await self._choose(target, cands)
+            # The likely ones first: only so many are asked about.
+            rest = [] if m.tie else [c for i, c in enumerate(cands) if i not in m.options]
+            c, none_of_them = await self._choose(target, options + rest)
             if c is not None:
                 self.stats["ax_choice"] += 1
-                return self._found(c, "ax+choice", t0, 0.8)
-        frame = self.frame()
-        if self.grounder is not None and frame is not None:
-            try:
-                async with asyncio.timeout(15):
-                    pt = await self.grounder.locate(target, frame)
-            except Exception:
-                pt = None
-            if pt:
+                return self._found(c, "ax+choice", t0, 0.8, src, target)
+        # A grounder is no tie-breaker: it looks only for what the tree does not have.
+        if src is not None and (not options or none_of_them and not m.tie):
+            f = await self._ground(target, cands or [], t0, src)
+            if f is not None:
                 self.stats["grounder"] += 1
-                return Found(
-                    pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.7
-                )
+                return f
         self.stats["miss"] += 1
-        return None
+        return Unsure([self._found(c, "ax", t0, 0.5, src, target) for c in options]) if options else None
+
+    async def _ground(self, target: str, cands: list[dict], t0: float, frame: Frame) -> Found | None:
+        if self.grounder is None:
+            return None
+        try:
+            async with asyncio.timeout(15):
+                pt = await self.grounder.locate(target, frame)
+        except Exception:
+            return None
+        if not pt:
+            return None
+        x, y = pt
+        # What the tree has at that point, for the safety gate to read.
+        there = [
+            c
+            for c in cands
+            if _usable(c)
+            and c.get("role") in INTERACTIVE
+            and c.get("x", 0) <= x < c.get("x", 0) + c.get("w", 0)
+            and c.get("y", 0) <= y < c.get("y", 0) + c.get("h", 0)
+        ]
+        el = min(there, key=lambda c: c["w"] * c["h"], default=None)
+        ms = (time.perf_counter() - t0) * 1000
+        label = describe(el) if el else target
+        return Found(x, y, label, f"grounder:{self.grounder.name}", ms, 0.7, frame=frame, element=el, asked=target)

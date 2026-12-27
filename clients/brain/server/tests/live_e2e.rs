@@ -74,16 +74,22 @@ struct Raw {
     binary: usize,
     /// The payloads of the Live model's voice (media kind 3) as they came.
     voice: Vec<Vec<u8>>,
+    /// What it answers `ax.query` with.
+    tree: Value,
 }
 
 impl Raw {
     fn connect(b: &Brain, capabilities: Value) -> Raw {
+        Raw::connect_in(b, capabilities, "dry-run")
+    }
+
+    fn connect_in(b: &Brain, capabilities: Value, mode: &str) -> Raw {
         let stream = TcpStream::connect(format!("127.0.0.1:{}", b.port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let ws = tungstenite::client::client(format!("ws://127.0.0.1:{}/v1/session", b.port), stream).unwrap().0;
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let mut r = Raw { ws, seq: 0, seen: vec![], binary: 0, voice: vec![] };
-        r.send("session.create", json!({"client": "test/0.1", "modes": ["dry-run"], "mode": "dry-run",
+        let mut r = Raw { ws, seq: 0, seen: vec![], binary: 0, voice: vec![], tree: ax_tree() };
+        r.send("session.create", json!({"client": "test/0.1", "modes": ["dry-run", mode], "mode": mode,
             "capabilities": capabilities,
             "displays": [{"id": 1, "width_pt": 1280.0, "height_pt": 800.0, "scale": 1.0, "origin": [0.0, 0.0]}]}));
         r.until(|m| m["type"] == "session.created").unwrap();
@@ -132,7 +138,7 @@ impl Raw {
                     self.seen.push(v.clone());
                     if v["type"] == "ax.query" {
                         let id = v["data"]["query_id"].clone();
-                        self.send("ax.result", json!({"query_id": id, "elements": ax_tree()}));
+                        self.send("ax.result", json!({"query_id": id, "elements": self.tree}));
                     }
                     if v["type"] == "computer.commands" {
                         let results: Vec<Value> = v["data"]["cmds"]
@@ -949,6 +955,67 @@ fn a_frame_taken_after_an_action_goes_before_its_result() {
         r.media(1, &after);
         std::thread::sleep(Duration::from_millis(50));
     }
+    mock.join().unwrap();
+}
+
+/// One call of the Gemini mock, and the answer to it.
+fn gemini_call(ws: &mut WebSocket<TcpStream>, id: &str, name: &str, args: Value) -> Value {
+    send(ws, json!({"toolCall": {"functionCalls": [{"id": id, "name": name, "args": args}]}}));
+    let r = read_until(ws, &mut vec![], |v| v.get("toolResponse").is_some());
+    let r = &r["toolResponse"]["functionResponses"][0];
+    assert_eq!(r["id"], id);
+    r["response"].clone()
+}
+
+/// Two controls of one name: nothing is clicked, and the model hears of both.
+/// "Delete", with no element table: the user is asked, by that name. A target
+/// from before a scroll is not clicked after it.
+#[test]
+fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        read_json(&mut ws);
+        send(&mut ws, json!({"setupComplete": {}}));
+        read_until(&mut ws, &mut vec![], |v| v["realtimeInput"].get("video").is_some());
+        send(&mut ws, json!({"serverContent": {"inputTranscription": {"text": "tidy up"}}}));
+        let r = gemini_call(&mut ws, "c1", "act", json!({"lines": ["click @\"edit\""]}));
+        let why = r["error"].as_str().unwrap();
+        assert!(why.contains("@t1 AXButton 'Edit' at 50 20") && why.contains("@t2 AXButton 'Edit' at 50 60"), "{r}");
+        let r = gemini_call(&mut ws, "c2", "act", json!({"lines": ["click @\"Delete\""]}));
+        assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
+        assert_eq!(r["targets"], json!(["AXButton 'Delete'"]));
+        let r = gemini_call(&mut ws, "c3", "find", json!({"target": "Next"}));
+        let old = r["ref"].as_str().unwrap().to_string();
+        let r = gemini_call(&mut ws, "c4", "act", json!({"lines": [format!("scroll @{old} 0 300")]}));
+        assert_eq!(r["ok"], true, "{r}");
+        let r = gemini_call(&mut ws, "c5", "act", json!({"lines": [format!("click @{old}")]}));
+        assert!(r["error"].as_str().unwrap().ends_with("find it again"), "{r}");
+        let r = gemini_call(&mut ws, "c6", "act", json!({"lines": ["click @\"Next\""]}));
+        assert_eq!(r["ok"], true, "{r}");
+    });
+    let b = brain(&[
+        ("GEMINI_API_KEY", "gm-test-key-0123456789".into()),
+        ("SKYNET_GEMINI_BASE_URL", format!("http://127.0.0.1:{port}/v1beta")),
+        ("SKYNET_DECIDER", "fake".into()), // it sees no risk in anything
+    ]);
+    let mut r = Raw::connect_in(&b, json!(["ax.query"]), "background");
+    r.tree = json!([
+        cand("AXButton", "Edit", 10, 10, 80, 20),
+        cand("AXButton", "Edit", 10, 50, 80, 20),
+        cand("AXButton", "Delete", 10, 90, 80, 20),
+        cand("AXButton", "Next", 10, 130, 80, 20),
+    ]);
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
+    assert_eq!(ask["data"]["summary"], "click 50 100 (button \"Delete\")", "{ask}");
+    assert!(r.lines().is_empty(), "{:?}", r.lines());
+    r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
+    let lines = r.wait_lines(2);
+    assert_eq!(lines, ["scroll 50 140 0 300", "click 50 140"]);
     mock.join().unwrap();
 }
 

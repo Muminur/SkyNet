@@ -19,7 +19,8 @@
 //! Order: the calls of one model turn run one after another, as the model gave
 //! them, and so do all `act`, `draw` and `check` calls (`Inner::waits`). A call
 //! that fails takes the rest of its turn with it. The model sees what an
-//! action did before it hears the result (`show_after`).
+//! action did before it hears the result (`show_after`). What `find` returned is
+//! good until the next action, or until the screen changes there (`gone`).
 //!
 //! Stop means stop (`stop_calls`): a call that had not started never runs,
 //! nor does one that comes later, until the user says or types something new
@@ -40,11 +41,22 @@ use serde_json::{Value, json};
 
 use crate::decider::{Decider, Kind, Question};
 use crate::live_backends::{Asked, LiveBackend, LiveEvent, Usage, voiced};
-use crate::live_resolve::{Found, Resolver};
+use crate::frames::Frame;
+use crate::live_resolve::{Aim, Found, LiveAct, Look, Resolver};
 use crate::provider::Image;
 use crate::session::Session;
 
 pub const RAW_TOLERANCE_PX: i64 = 16;
+/// Targets kept for a later call, the newest; each holds its frame.
+const MAX_REFS: usize = 64;
+/// How long a lookup waits for a picture of what the last action did: the
+/// client sends one a second even of a screen that does not change.
+const FRESH: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// Lines that leave the screen as it is, with every drawing: what `find`
+/// returned stays good.
+const KEEPS_REFS: &[&str] = &["move", "wait", "say", "point", "inspect", "note", "task"];
+/// Words that come this long after the model's turn ended are a new request.
+const NEW_WORDS_S: f64 = 2.0;
 /// `live.state` when the provider closed Live, before the provider's reason.
 const CLOSED: &str = "live session closed";
 /// How long `close` waits for Live's threads.
@@ -221,6 +233,9 @@ struct Parked {
     t: f64,
     call: Call,
 }
+
+/// A point of a line, and what `find` or a name said is there.
+type Used = (i64, i64, Found);
 
 /// A finished call.
 struct Answer {
@@ -405,7 +420,11 @@ struct Inner {
     last_used_t: f64,
     /// The provider's last error: why Live ended, when it did.
     last_error: Option<String>,
-    refs: Vec<(String, Found)>,
+    /// What `find` returned, by its number (`@t<n>`): the newest `MAX_REFS`.
+    refs: VecDeque<(u64, Found)>,
+    last_ref: u64,
+    /// How many of the session's commands were lines of ours that `KEEPS_REFS`.
+    still: u64,
     runs: HashMap<u64, ToolRun>,
     next_run: u64,
     /// Calls the model cancelled (`toolCallCancellation`): they get no reply.
@@ -423,6 +442,11 @@ struct Inner {
     repeated_calls: u64,
     agent_text: String,
     user_text: String,
+    /// The person's newest request, for the safety gate, when its last words
+    /// came, and whether the model has ended a turn since.
+    said: String,
+    said_t: Option<f64>,
+    said_over: bool,
     trace: Vec<Value>,
     metrics: Metrics,
 }
@@ -434,6 +458,16 @@ impl Inner {
         let Some(me) = self.runs.get(&id).filter(|r| !r.stops) else { return false };
         let before = |r: &ToolRun| r.seq < me.seq && !r.watches;
         self.runs.values().any(|r| before(r) && (r.stops || r.batch == me.batch || (r.ordered && me.ordered)))
+    }
+
+    /// Words of the person. `whole`: all of what they said.
+    fn hear(&mut self, text: &str, whole: bool, now: f64) {
+        if whole || self.said_over && self.said_t.is_none_or(|t| now - t > NEW_WORDS_S) {
+            self.said.clear();
+        }
+        self.said.push_str(text);
+        keep_tail(&mut self.said);
+        (self.said_over, self.said_t) = (whole, Some(now));
     }
 
     /// Note the answer to a call, before anybody can find the call gone.
@@ -728,6 +762,7 @@ impl LiveAgent {
                 return false;
             }
             inner.last_used_t = now;
+            inner.hear(text, true, now);
             note(&mut inner.trace, json!({"t": now, "typed": tail(text, 200)}));
         }
         self.s.emit("live.transcript", json!({"role": "user", "text": tail(text, 400), "final": true}));
@@ -996,6 +1031,7 @@ impl LiveAgent {
                     }
                     inner.halt.words(now);
                     let calls = if inner.halt.shut(now) { vec![] } else { std::mem::take(&mut inner.parked) };
+                    inner.hear(&text, last, now);
                     inner.user_text = if last { text } else { format!("{}{text}", inner.user_text) };
                     keep_tail(&mut inner.user_text);
                     let user = inner.user_text.clone();
@@ -1035,6 +1071,7 @@ impl LiveAgent {
                         inner.halt.owed_t = Some(now);
                         inner.halt.speech();
                         inner.user_text.clear();
+                        (inner.said_over, inner.said_t) = (true, None); // what comes is a new request
                         // This model does tell: what it called before this
                         // speech is not about it.
                         inner.drop_parked(SHUT, |_| true)
@@ -1056,7 +1093,11 @@ impl LiveAgent {
                 s.emit("live.activity", json!({"who": "agent", "active": false, "interrupted": true}));
             }
             LiveEvent::TurnComplete => {
-                let said = std::mem::take(&mut self.inner().agent_text);
+                let said = {
+                    let mut inner = self.inner();
+                    inner.said_over = true;
+                    std::mem::take(&mut inner.agent_text)
+                };
                 if !said.trim().is_empty() {
                     self.trace(json!({"t": t, "agent": tail(&said, 200)}));
                     s.emit("live.transcript", json!({"role": "agent", "text": tail(&said, 400), "final": true}));
@@ -1277,17 +1318,110 @@ impl LiveAgent {
         }
     }
 
+    /// Grows with every line that may have changed the screen, whoever ran it:
+    /// Live, a delegated task, an instant command.
+    fn acts(&self) -> u64 {
+        let still = self.inner().still; // first: it only follows the other
+        self.s.lock().serial - still
+    }
+
+    /// The newest frame, once there is one from after the last action. None:
+    /// none came, so nobody knows what the screen shows.
+    fn after_act(&self, cancel: &AtomicBool) -> Option<Frame> {
+        let after = self.inner().last_act_t.map_or(f64::MIN, |t| t + 0.15);
+        self.s.wait_until(Some(cancel), FRESH, |st| st.ring.newest().filter(|f| f.t > after).cloned()).ok().flatten()
+    }
+
+    fn newest(&self) -> Option<Frame> {
+        self.s.lock().ring.newest().cloned()
+    }
+
+    fn look(&self, target: &str, wait: Duration, cancel: &AtomicBool) -> Look {
+        let acts = self.acts(); // before the look: an action meanwhile makes it an old one
+        let mut seen = self.resolver.find(target, wait, Some(cancel), &|| self.after_act(cancel));
+        match &mut seen {
+            Look::Found(f) => f.acts = acts,
+            Look::Unsure(some) => some.iter_mut().for_each(|f| f.acts = acts),
+            Look::Nothing => {}
+        }
+        seen
+    }
+
     fn add_ref(&self, found: Found) -> String {
         let mut inner = self.inner();
-        let key = format!("t{}", inner.refs.len() + 1);
-        inner.refs.push((key.clone(), found));
-        key
+        inner.last_ref += 1;
+        let n = inner.last_ref;
+        inner.refs.push_back((n, found));
+        if inner.refs.len() > MAX_REFS {
+            inner.refs.pop_front();
+        }
+        format!("t{n}")
+    }
+
+    /// The screen may no longer have `f` where it was seen.
+    fn gone(&self, f: &Found) -> bool {
+        if f.acts != self.acts() {
+            return true;
+        }
+        let (Some(was), Some(is)) = (&f.frame, self.newest()) else { return false };
+        was.seq != is.seq && crate::planner::changed_there(was, &is, (f.x, f.y), (f.x, f.y))
+    }
+
+    /// What `find` returned as `key`, or why it cannot be used.
+    fn by_ref(&self, key: &str) -> Result<Found, String> {
+        let n: u64 = key[1..].parse().unwrap_or(0);
+        let (f, last) = {
+            let inner = self.inner();
+            (inner.refs.iter().find(|(r, _)| *r == n).map(|(_, f)| f.clone()), inner.last_ref)
+        };
+        match f {
+            Some(f) if self.gone(&f) => {
+                Err(format!("not done: the screen has changed since @{key} was found, find it again"))
+            }
+            Some(f) => Ok(f),
+            None if 0 < n && n <= last => Err(format!("@{key} is too old: find it again")),
+            None => Err(format!("unknown ref {key}")),
+        }
+    }
+
+    /// The element a description means, or why nothing was done.
+    fn by_name(&self, desc: &str, cancel: &AtomicBool) -> Result<Found, String> {
+        let quoted = skynet_pycompat::text::repr(desc);
+        match self.look(desc, Duration::from_millis(1500), cancel) {
+            Look::Found(f) => {
+                let seen = f.frame.clone().or_else(|| self.newest());
+                self.add_ref(Found { frame: seen, ..(*f).clone() });
+                Ok(*f)
+            }
+            Look::Unsure(some) => {
+                let could: Vec<String> =
+                    some.into_iter().map(|o| { let at = format!("{} at {} {}", o.label, o.x, o.y); format!("@{} {at}", self.add_ref(o)) }).collect();
+                let could = could.join(", ");
+                Err(format!("not done: not sure what {quoted} is. It could be {could}. Use the right ref, or ask the user"))
+            }
+            Look::Nothing => Err(format!("could not find {quoted} on screen")),
+        }
     }
 
     fn tool_find(&self, target: &str, cancel: &AtomicBool) -> Value {
-        let Some(f) = self.resolver.find(target, Duration::from_millis(600), Some(cancel)) else {
-            return json!({"ok": true, "found": false, "target": target});
+        let mut f = match self.look(target, Duration::from_millis(600), cancel) {
+            Look::Found(f) => *f,
+            Look::Unsure(some) => {
+                // What it could be, each with a ref to act on.
+                let options: Vec<Value> = some
+                    .into_iter()
+                    .map(|o| {
+                        let (label, at) = (o.label.clone(), [o.x, o.y]);
+                        json!({"ref": self.add_ref(o), "label": label, "at": at})
+                    })
+                    .collect();
+                return json!({"ok": true, "found": false, "target": target, "options": options});
+            }
+            Look::Nothing => return json!({"ok": true, "found": false, "target": target}),
         };
+        if f.frame.is_none() {
+            f.frame = self.after_act(cancel).or_else(|| self.newest());
+        }
         self.s.emit(
             "ink.draw",
             json!({"shape": "circle", "params": {"x": f.x - 14, "y": f.y - 14, "w": 28, "h": 28},
@@ -1298,8 +1432,10 @@ impl LiveAgent {
     }
 
     /// Replace @"target" / @tN with coordinates, then check the line: a
-    /// pointer action only lands near something `find` returned.
-    fn resolve_line(&self, line: &str, cancel: &AtomicBool) -> Result<String, String> {
+    /// pointer action only lands near something `find` returned. Ok: the line,
+    /// and what is at each of its points.
+    fn resolve_line(&self, line: &str, cancel: &AtomicBool) -> Result<(String, Vec<Used>), String> {
+        let mut used: Vec<Used> = vec![];
         let m_verb = verb_re().captures(line);
         let verb = verb_of(line);
         let mut resolved = line.to_string();
@@ -1315,27 +1451,12 @@ impl LiveAgent {
                     continue;
                 }
                 parts.push_str(&line[pos..whole.start()]);
-                let desc = m.get(1).or(m.get(2)).map(|g| g.as_str().to_string());
-                let f = match &desc {
-                    Some(d) => {
-                        let f = self
-                            .resolver
-                            .find(d, Duration::from_millis(1500), Some(cancel))
-                            .ok_or_else(|| format!("could not find {} on screen", skynet_pycompat::text::repr(d)))?;
-                        self.add_ref(f.clone());
-                        f
-                    }
-                    None => {
-                        let key = m.get(3).map_or("", |g| g.as_str());
-                        self.inner()
-                            .refs
-                            .iter()
-                            .find(|(k, _)| k == key)
-                            .map(|(_, f)| f.clone())
-                            .ok_or_else(|| format!("unknown ref {key}"))?
-                    }
+                let f = match m.get(1).or(m.get(2)) {
+                    Some(d) => self.by_name(d.as_str(), cancel)?,
+                    None => self.by_ref(m.get(3).map_or("", |g| g.as_str()))?,
                 };
                 parts.push_str(&format!("{} {}", f.x, f.y));
+                used.push((f.x, f.y, f));
                 pos = whole.end();
             }
             parts.push_str(&line[pos..]);
@@ -1353,20 +1474,34 @@ impl LiveAgent {
         if POINTER.contains(&p.verb.as_str()) {
             let n = |k: &str| p.args.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
             let pts = if p.verb == "drag" { vec![(n("x1"), n("y1")), (n("x2"), n("y2"))] } else { vec![(n("x"), n("y"))] };
-            let inner = self.inner();
             for (x, y) in pts {
-                let near = inner.refs.iter().any(|(_, f)| {
-                    (f.x as f64 - x).abs() <= RAW_TOLERANCE_PX as f64 && (f.y as f64 - y).abs() <= RAW_TOLERANCE_PX as f64
-                });
-                if !near {
+                if used.iter().any(|u| (u.0 as f64, u.1 as f64) == (x, y)) {
+                    continue;
+                }
+                let far = |f: &Found| ((f.x as f64 - x).abs(), (f.y as f64 - y).abs());
+                let mut near: Vec<Found> = self.inner().refs.iter().map(|(_, f)| f.clone()).collect();
+                near.retain(|f| far(f).0.max(far(f).1) <= RAW_TOLERANCE_PX as f64 && !self.gone(f));
+                let Some(f) = near.into_iter().min_by(|a, b| (far(a).0 + far(a).1).total_cmp(&(far(b).0 + far(b).1))) else {
                     return Err(format!(
                         "{}: use @\"description\" or a find ref, not raw coordinates",
                         skynet_pycompat::text::repr(line)
                     ));
-                }
+                };
+                used.push((x as i64, y as i64, f));
             }
         }
-        Ok(resolved)
+        Ok((resolved, used))
+    }
+
+    /// What the safety gate is to know of a line that lands on `used`.
+    fn about(&self, used: &[Used]) -> LiveAct {
+        let said = self.inner().said.trim().to_string();
+        LiveAct {
+            task: if said.is_empty() { "a spoken request, its words not known yet".into() } else { said },
+            aims: used.iter().map(|(x, y, f)| Aim { x: *x, y: *y, element: f.element.clone(), asked: f.asked.clone() }).collect(),
+            frame: used.iter().filter_map(|(_, _, f)| f.frame.clone()).min_by_key(|f| f.seq),
+            recent: vec![],
+        }
     }
 
     fn tool_act(&self, lines: Vec<String>, cancel: &Arc<AtomicBool>) -> Result<Value, String> {
@@ -1374,6 +1509,17 @@ impl LiveAgent {
             return Ok(json!({"ok": false, "error": "no lines"}));
         }
         let mut done: Vec<String> = vec![];
+        let mut targets: Vec<String> = vec![];
+        let result = |ok: bool, done: &[String], targets: &[String], error: Option<&str>| {
+            let mut out = json!({"ok": ok, "done": done});
+            if let Some(e) = error {
+                out["error"] = json!(e);
+            }
+            if !targets.is_empty() {
+                out["targets"] = json!(targets);
+            }
+            Ok(out)
+        };
         let _act = lock(&self.act_lock);
         // One turn for the whole batch: a typed request, an instant command
         // or a delegated task cannot start between two lines and act in the middle.
@@ -1381,19 +1527,28 @@ impl LiveAgent {
             return Ok(json!({"ok": false, "done": done, "error": BUSY}));
         };
         for line in lines.iter().take(12) {
-            let resolved = match self.resolve_line(line.trim(), cancel) {
+            let (resolved, used) = match self.resolve_line(line.trim(), cancel) {
                 Ok(r) => r,
-                Err(e) => return Ok(json!({"ok": false, "done": done, "error": e})),
+                Err(e) => return result(false, &done, &targets, Some(&e)),
             };
-            let changes = crate::routines::MUTATING.contains(&verb_of(&resolved).as_str());
-            let out = self.s.live_act(&[resolved], cancel, self.scripted())?;
+            let verb = verb_of(&resolved);
+            let changes = crate::routines::MUTATING.contains(&verb.as_str());
+            let before = self.s.lock().serial;
+            let ran = self.s.live_act(&[resolved], cancel, self.scripted(), Some(self.about(&used)));
+            if KEEPS_REFS.contains(&verb.as_str()) || skynet_lines::draw::is_any_draw_verb(&verb) {
+                let after = self.s.lock().serial;
+                self.inner().still += after - before;
+            }
+            // Its words for a target can fit something else: what it was.
+            targets.extend(used.into_iter().map(|(_, _, f)| f.label));
+            let out = ran?;
             let status = out.last().cloned().unwrap_or_else(|| "no result".into());
             done.push(status.clone());
             let now = self.s.now();
             let mut inner = self.inner();
             inner.last_act_t = Some(now);
             if act_failed(&status) {
-                return Ok(json!({"ok": false, "done": done, "error": status}));
+                return result(false, &done, &targets, Some(&status));
             }
             if changes {
                 let me = std::thread::current().id();
@@ -1401,7 +1556,7 @@ impl LiveAgent {
                 inner.unseen.extend(batch.map(|b| (b, now)));
             }
         }
-        Ok(json!({"ok": true, "done": done}))
+        result(true, &done, &targets, None)
     }
 
     fn scripted(&self) -> bool {
@@ -1420,23 +1575,15 @@ impl LiveAgent {
             let mut line = line.trim().to_string();
             while let Ok(Some(m)) = ref_re().captures(&line) {
                 let whole = m.get(0).unwrap();
-                let desc = m.get(1).or(m.get(2)).map(|g| g.as_str().to_string());
-                let key = m.get(3).map(|g| g.as_str().to_string());
+                let f = match m.get(1).or(m.get(2)) {
+                    Some(d) => self.by_name(d.as_str(), cancel),
+                    None => self.by_ref(m.get(3).map_or("", |g| g.as_str())),
+                };
+                let f = match f {
+                    Ok(f) => f,
+                    Err(e) => return Ok(json!({"ok": false, "error": e})),
+                };
                 let (start, end) = (whole.start(), whole.end());
-                let f = match &desc {
-                    Some(d) => self.resolver.find(d, Duration::from_millis(1500), Some(cancel)),
-                    None => {
-                        let k = key.clone().unwrap_or_default();
-                        self.inner().refs.iter().find(|(r, _)| *r == k).map(|(_, f)| f.clone())
-                    }
-                };
-                let Some(f) = f else {
-                    let what = desc.or(key).unwrap_or_default();
-                    return Ok(json!({"ok": false, "error": format!("could not find {} on screen", skynet_pycompat::text::repr(&what))}));
-                };
-                if desc.is_some() {
-                    self.add_ref(f.clone());
-                }
                 line = format!("{}{} {}{}", &line[..start], f.x, f.y, &line[end..]);
             }
             match parse_line(&line, w, h, 0, None, cfg!(windows)) {
@@ -1452,7 +1599,7 @@ impl LiveAgent {
         }
         let out = {
             let _act = lock(&self.act_lock);
-            self.s.live_act(&ready, cancel, self.scripted())?
+            self.s.live_act(&ready, cancel, self.scripted(), None)?
         };
         let ok = !out.iter().any(|o| o.contains("denied") || o.contains("error") || o.contains("not drawn"));
         Ok(json!({"ok": ok, "done": out}))
@@ -1689,7 +1836,8 @@ mod tests {
     }
 
     fn found(x: i64, y: i64) -> Found {
-        Found { x, y, label: "AXButton 'OK'".into(), via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into() }
+        let (label, asked) = ("AXButton 'OK'".into(), String::new());
+        Found { x, y, label, via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into(), frame: None, element: None, asked, acts: 0 }
     }
 
     #[test]
@@ -1700,15 +1848,85 @@ mod tests {
         assert_eq!(err, "'click 100 100': use @\"description\" or a find ref, not raw coordinates");
         assert_eq!(a.resolve_line("click @t1", &no).unwrap_err(), "unknown ref t1");
         a.add_ref(found(100, 100));
-        assert_eq!(a.resolve_line("click @t1", &no).unwrap(), "click 100 100");
-        assert_eq!(a.resolve_line("click 116 84", &no).unwrap(), "click 116 84", "within 16 px");
+        assert_eq!(a.resolve_line("click @t1", &no).unwrap().0, "click 100 100");
+        assert_eq!(a.resolve_line("click 116 84", &no).unwrap().0, "click 116 84", "within 16 px");
         assert!(a.resolve_line("click 117 100", &no).is_err());
         assert!(a.resolve_line("drag 100 100 300 300", &no).is_err(), "both ends of a drag count");
-        assert_eq!(a.resolve_line("type \"x 5 5\"", &no).unwrap(), "type \"x 5 5\"", "not a pointer line");
-        assert_eq!(a.resolve_line("- click @t1", &no).unwrap(), "- click 100 100", "list markers are fine");
+        assert_eq!(a.resolve_line("type \"x 5 5\"", &no).unwrap().0, "type \"x 5 5\"", "not a pointer line");
+        assert_eq!(a.resolve_line("- click @t1", &no).unwrap().0, "- click 100 100", "list markers are fine");
         // Not found with no AX and no grounder: says so.
         assert_eq!(a.resolve_line("click @\"nowhere\"", &no).unwrap_err(), "could not find 'nowhere' on screen");
         assert!(a.resolve_line("hello there", &no).unwrap_err().starts_with("not a command"));
+    }
+
+    /// Push a frame of the same size as the first; `other`: with another picture.
+    fn look_again(a: &LiveAgent, seq: u64, other: bool) {
+        let mut st = a.s.lock();
+        let mut f = st.ring.newest().unwrap().clone();
+        let mut jpeg = f.jpeg.to_vec();
+        jpeg.push(0); // other bytes, the same picture
+        if other {
+            jpeg.truncate(9); // none that can be compared
+        }
+        (f.seq, f.jpeg, f.t) = (seq, Arc::new(jpeg), f.t + 1.0);
+        st.ring.push(f);
+    }
+
+    #[test]
+    fn a_ref_ends_with_the_next_action_or_when_the_screen_changes_there() {
+        let (a, _rx) = agent();
+        let no = AtomicBool::new(false);
+        let click = |r: &str| a.resolve_line(&format!("click @{r}"), &no);
+        let here = |acts| Found { frame: a.newest(), acts, ..found(100, 100) };
+        let r = a.add_ref(here(a.acts()));
+        look_again(&a, 2, false);
+        assert_eq!(click(&r).unwrap().0, "click 100 100", "the same picture");
+        assert_eq!(a.resolve_line("click 101 100", &no).unwrap().1[0].2.x, 100, "the target near it");
+        look_again(&a, 3, true);
+        assert!(click(&r).unwrap_err().ends_with("find it again"));
+        assert!(a.resolve_line("click 101 100", &no).unwrap_err().contains("raw coordinates"));
+        let r = a.add_ref(here(a.acts()));
+        assert!(click(&r).is_ok());
+        a.s.lock().serial += 1; // a line of anybody
+        assert!(click(&r).unwrap_err().ends_with("find it again"));
+        // The oldest go, and say so.
+        for _ in 0..MAX_REFS {
+            a.add_ref(here(a.acts()));
+        }
+        assert_eq!(a.inner().refs.len(), MAX_REFS);
+        assert_eq!(click("t1").unwrap_err(), "@t1 is too old: find it again");
+        assert_eq!(click("t99").unwrap_err(), "unknown ref t99");
+    }
+
+    #[test]
+    fn the_gate_is_told_the_persons_newest_words_and_the_target() {
+        let (a, _rx) = agent();
+        assert_eq!(a.about(&[]).task, "a spoken request, its words not known yet");
+        a.inner().hear("delete the ", false, 1.0);
+        a.inner().said_over = true; // the model answered in the middle of it
+        a.inner().hear("report", false, 2.0);
+        assert_eq!(a.about(&[]).task, "delete the report");
+        a.inner().said_over = true;
+        a.inner().hear("now the next", false, 9.0);
+        let old = Found { frame: a.newest(), asked: "the bin".into(), ..found(1, 2) };
+        look_again(&a, 2, false);
+        let new = Found { frame: a.newest(), ..found(3, 4) };
+        let about = a.about(&[(3, 4, new), (1, 2, old)]);
+        assert_eq!((about.task.as_str(), about.frame.unwrap().seq), ("now the next", 1), "the older picture");
+        assert_eq!((about.aims[1].x, about.aims[1].asked.as_str()), (1, "the bin"));
+        a.inner().hear("typed words", true, 9.1);
+        assert_eq!(a.about(&[]).task, "typed words");
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_picture_after_the_last_action() {
+        let (a, _rx) = agent();
+        let stopped = AtomicBool::new(true);
+        a.inner().last_act_t = Some(a.s.now());
+        assert!(a.after_act(&stopped).is_none());
+        assert!(a.after_act(&AtomicBool::new(false)).is_none(), "none came");
+        a.inner().last_act_t = Some(-10.0);
+        assert_eq!(a.after_act(&AtomicBool::new(false)).unwrap().seq, 1);
     }
 
     #[test]
