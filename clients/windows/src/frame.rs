@@ -437,7 +437,8 @@ mod tests {
     #[test]
     fn a_frame_does_not_outlive_its_mode_monitor_scale_or_region() {
         let was = key(app(7), &[(1, 7, AT, 5)]);
-        let changed: [(&str, fn(&mut Key)); 6] = [
+        type Change = fn(&mut Key);
+        let changed: [(&str, Change); 6] = [
             ("the whole screen", |k| k.owner = None),
             ("the app started again", |k| k.owner = Some(TargetBinding { pid: 7, start_time: 71 })),
             ("another monitor", |k| k.display = 2),
