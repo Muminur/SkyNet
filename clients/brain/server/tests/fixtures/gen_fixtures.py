@@ -1015,6 +1015,15 @@ _LEVELS = {
     "a loud room for less than that": [*[[91, -20], [10, -42]] * 12],
     "a loud room for half of the time": [*[[25, -20], [25, -42]] * 24],
     "a loud room for more than that": [*[[25, -20], [26, -42]] * 24],
+    # Each of these gives another answer when one number of the rule moves.
+    "a quiet level just below -45": [[400, -20], [20, -51.5], [400, -20], [20, -51.5], [400, -20]],
+    "a quiet level just above -45": [[400, -20], [20, -50.5], [400, -20], [20, -50.5], [400, -20]],
+    "a long hold whose noise nears -45": [*[[25, -20], [13, -50], [13, -45.5]] * 24],
+    "two pauses, more than a tenth of the time": [[400, -20], [80, -42], [400, -20], [80, -42], [400, -20]],
+    "a moment at -85": [[5, -20], [12, -85], [5, -20], *_talk(35, room=-50)],
+    "a moment at -92.5": [[5, -20], [12, -92.5], [5, -20], *_talk(35, room=-50)],
+    "the quietest 2.3 % lie lower": [[5, -20], [30, -50], *_talk(35, room=-46.5)],
+    "the quietest 1.5 % lie lower": [[5, -20], [20, -50], *_talk(35, room=-46.5)],
 }
 _rnd = _random.Random(16)
 

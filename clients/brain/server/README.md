@@ -258,16 +258,27 @@ not installed here).
 Whisper hears 30 s at a time, so a longer push to talk is cut into parts and
 the texts are joined (`split_at_quiet`). A cut is made only in the middle of a
 pause: at least 240 ms, no frame of it more than 6 dB above the quietest frame
-of the recording, so that no cough or shout moves it. Only stretches at that
+of the recording, so that no cough or shout moves it. (A frame is 30 ms.
+Digital silence, -90 dBFS or less, and the frames next to it are left out of
+that measure.) Only stretches at that
 level may be left out (a part that holds nothing else, and what follows the
 last word), so a voice within 6 dB of the room can be; everything louder is
 transcribed. Below -55 dBFS all is silence. Where the quietest frames may be a
-soft voice, only that silence counts as a pause: when the room is heard for
-less than 2 % of the recording (the quietest 2 % then lie more than 3 dB
-apart), and, in a room of about -51 dBFS or louder, when it shows in fewer
-than three pauses, for less than a tenth of the time or for more than half of
-it, or lies above -38 dBFS. (A room below -45 dBFS that fails only the number
-of pauses or the half still counts, up to -45 dBFS.) Without a pause to cut in
+soft voice, only that silence counts as a pause: when the quietest 2 % of the
+recording lie more than 3 dB apart (a room heard more seldom, or one frame far
+below the rest), and, in a room of about -51 dBFS or louder, when it shows in
+fewer than three pauses, for less than a tenth of the time or for more than half
+of it, or lies above -38 dBFS. (A room below -45 dBFS that fails only the number
+of pauses or the half still counts, up to -45 dBFS.) Uneven noise therefore
+makes a refusal likely, the more so the longer the recording: in
+simulated talk with pauses over noise that varies by about 3 dB, 45 and 90 s
+long, 68 to 95 % of the recordings were refused in a room at -53 dBFS and 93 to
+100 % from -50 dBFS up, against at most 12 % over even noise and none at -58
+dBFS or below.
+And where no room is heard at all, soft words can be taken for it, and be
+cut or left out: above about -51 dBFS when they come as three stretches or more
+and fill over a tenth of the time, below it already when they fill 2 %.
+Without a pause to cut in
 the whole recording is refused with a message and nothing runs. The same happens
 when a part comes back without words or fails, or when the decoder fills its
 token limit: a part of a request never runs as the whole. All parts are
