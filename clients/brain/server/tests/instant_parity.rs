@@ -40,6 +40,19 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The phrases that act at the pointer do, and a point off the frame is none.
+#[test]
+fn clicks_and_scrolls_land_at_the_pointer() {
+    let lines = |text: &str, at| plan(&match_text(text, None, 0.0, "windows", None).unwrap(), 1280, 800, at);
+    assert_eq!(lines("click", Some((10, 20))).unwrap(), ["click 10 20"]);
+    assert_eq!(lines("double click", Some((10, 20))).unwrap(), ["double 10 20"]);
+    assert!(lines("scroll down", Some((10, 20))).unwrap()[0].starts_with("scroll 10 20 "));
+    assert!(lines("scroll down", None).unwrap()[0].starts_with("scroll 640 400 "));
+    for off in [None, Some((1280, 20)), Some((-1, 20))] {
+        assert!(lines("click", off).is_err_and(|e| e.0.contains("pointer")), "{off:?}");
+    }
+}
+
 #[test]
 fn every_python_test_phrase_matches_and_plans_the_same() {
     let f: Value = serde_json::from_str(include_str!("fixtures/python.json")).unwrap();

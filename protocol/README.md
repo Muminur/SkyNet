@@ -62,7 +62,9 @@ table that lacks it.
 The client and the brain must be the same version: the Rust brain rejects
 fields it does not know, so one from 0.2.0 or before refuses every element
 table that carries the `unread` marker (`bad_event`). A newer brain accepts an
-older client.
+older client. Fields added since then are sent only to a brain that says it
+takes them (`session.created.request_pointer`, below), so an older brain works
+with a newer client as it did before.
 
 ## Rules every client keeps
 
@@ -76,8 +78,10 @@ older client.
   (pid plus start time) and fails closed (no window, no frame; a foreign frame
   or a reused pid stops capture for good).
 - Accessibility reads only the bound target. Secure text fields and everything
-  under them are never read or listed. Another app's name never goes to the
-  brain (`client.state.frontmost_app` is the target's name or null).
+  under them are never read or listed. With a target app, another app's name
+  never goes to the brain (`client.state.frontmost_app` is the target's name or
+  null), nor does another app's focus. Without one (full screen) both are told
+  of an app whose window the captured display shows.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - After a Stop or takeover (`computer.input.nack`) nothing the brain had
@@ -126,6 +130,59 @@ types or presses keys a client's error is shown and kept only if it is such a
 fixed sentence or a known code, else as `bad_command` or `failed`
 (`safe_key_error`). The Windows app and `skynet-windows` implement this; the
 Linux client does not offer `focus.kind`.
+
+## The client's state and the pointer
+
+`client.state` tells the brain what is held, which app is in front and what has
+the keyboard focus (`ax_focus`: role and name, never a value; a password field
+by its role alone). It is what lets the brain press Return without asking, and
+notice that an opened app is not in front. A client that cannot tell what has
+the focus leaves `ax_focus` out, and the brain then asks as for an unknown one;
+the Windows app does so too for a focus in a dialog (its name does not say what
+"OK" does), for a browser's page as a whole and in a window that is kept out of
+screen captures. The Windows app and `skynet-windows` send it with each request,
+0.12 s and 1.35 s after commands (the focus only then: it counts for the brain
+only 1.2 s after a line that may have moved it) and, while the brain plans, when
+a look once a second finds a change. When nothing runs nobody looks, and the
+focus told last is taken back after 2.5 s. After `open` the app in front before
+it is no longer told at once, before the line's result; so is what a failed line
+made the client let go of, which the Rust brain then no longer counts as held.
+The Linux client does not send it.
+
+`pointer` on `input.text.append` and `input.audio.end` is where the pointer was
+when the person asked, in the global coordinates of `session.create.displays`.
+"click", "double click", "right click" and "scroll down" said without a target
+land there, for that request only, through the same gate as any other line.
+The client leaves it out over another display, over another app in Private mode
+and over its own windows; "click" then says that the pointer is not over the
+screen.
+
+What the brain knows of the focus is always a little old, and the app may open a
+dialog of its own meanwhile. So `ax_focus` has an `id`, and a line that nobody was
+asked about because of that focus carries it as `expect_focus`. The client reads
+the focus anew right before it posts (after the password-field check, and again
+before each later part of typed text) and compares window, element, role, name
+and process. When another element has the focus, or it cannot tell within a
+second, it posts nothing more and answers `focus_changed: ...`; the brain then
+asks the user, as for an unknown focus. With a key or button held the line
+fails instead and is not sent again: the client let go of it, and the line
+would be another one. A told focus vouches for one line only, and never for
+text with a Tab or line break in it. In Drive the client also looks while it
+types: before each space and every 250 ms. When the focus moved it stops with
+`focus_moved: ...` (or the password-field refusal), and `observed.typed` says
+how much was typed.
+
+A client with the capability `focus.id` tells every focus with an `id`, or does
+not tell it. The Rust brain then counts on nothing else for what a Return, Space
+or spaced text presses; what it planned itself (a field that was clicked) does
+not count. It waits up to 2.2 s for the report that follows the line before. The
+Windows client reports a text field 0.25 s after a click or text, and any other
+focus 1.35 s after a command.
+
+A brain that reads both says `request_pointer: true` in `session.created`. The
+Rust clients send neither to a brain that does not. One that sends
+`expect_focus` says `expect_focus: true`; the Rust clients tell any other (the
+Python brain) of a focus only when it is a password field.
 
 ## Other optional fields
 

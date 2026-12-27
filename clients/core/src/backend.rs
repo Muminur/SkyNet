@@ -138,6 +138,49 @@ pub trait Accessibility {
     fn watch_stop(&mut self, _stop: StopFlag) {}
 }
 
+/// The app whose window is in front ([`Input::front_app`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrontApp {
+    pub owner: TargetBinding,
+    /// Its name as the person knows it.
+    pub name: Option<String>,
+    /// Its window, `[x, y, w, h]` in global points.
+    pub rect: [f64; 4],
+}
+
+/// What has the keyboard focus ([`Input::focus_read`]). Never holds a value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Focused {
+    /// `role` as in [`crate::privacy::AxNode`], `rect` in global points.
+    /// `id`: what the OS tells this very element and its window from others by.
+    Element { role: String, name: String, owner: TargetBinding, rect: [f64; 4], id: String },
+    Password { owner: TargetBinding },
+    /// Not read in time, or there is nothing to tell by.
+    Unknown,
+}
+
+impl Focused {
+    /// Both are the same known element, wherever it is by now.
+    pub fn same(&self, other: &Focused) -> bool {
+        match (self, other) {
+            (
+                Focused::Element { role, name, owner, id, .. },
+                Focused::Element { role: role2, name: name2, owner: owner2, id: id2, .. },
+            ) => !id.is_empty() && (role, name, owner, id) == (role2, name2, owner2, id2),
+            _ => false,
+        }
+    }
+}
+
+/// Where the pointer was when the person asked for something, in global
+/// points, and the app whose window was under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerAt {
+    pub x: f64,
+    pub y: f64,
+    pub owner: Option<TargetBinding>,
+}
+
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
@@ -165,6 +208,33 @@ pub trait Input {
     /// it cannot be checked. Never reads a value.
     fn focus_kind(&mut self, _mode: Mode, _target: Option<TargetBinding>) -> FocusKind {
         FocusKind::Unknown
+    }
+    /// What must have the focus for the lines posted from now on; None: they
+    /// need not care. Read anew after the password-field check, right before
+    /// the first key, and again before each later part of typed text; another
+    /// focus, or one that is not known in time, refuses the line with
+    /// `protocol::FOCUS_CHANGED`. Only asked of a backend that
+    /// [`Input::tells_state`].
+    fn expect_focus(&mut self, _expected: Option<Focused>) {}
+    /// Whether this backend can tell the app in front and the focus
+    /// ([`Input::front_app`], [`Input::focus_read`]): the session then sends
+    /// `client.state`.
+    fn tells_state(&self) -> bool {
+        false
+    }
+    /// The app in front, never this client itself: with one of its own
+    /// windows in front, the app that gets the front back. Quick.
+    fn front_app(&mut self) -> Option<FrontApp> {
+        None
+    }
+    /// Begins to read what the control keys would reach in `mode`
+    /// (Background: inside `target`). Returns at once: an app that does not
+    /// answer holds nothing up. One begun before is forgotten.
+    fn begin_focus_read(&mut self, _mode: Mode, _target: Option<TargetBinding>) {}
+    /// What [`Input::begin_focus_read`] came to, once. None: still reading.
+    /// It ends within a second or so, as `Unknown` when the app is silent.
+    fn focus_read(&mut self) -> Option<Focused> {
+        Some(Focused::Unknown)
     }
     /// After a post refused by the password-field floor
     /// (`safety::secure_entry`): how many characters of the line's text went

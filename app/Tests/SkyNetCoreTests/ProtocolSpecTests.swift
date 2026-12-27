@@ -86,7 +86,8 @@ import Testing
                                 focusContext: "Delete it?", focusAfterCmd: "c_000000000001")
         let stateProps = defs["ClientState"]?["properties"] as? [String: Any]
         let focusProps = (stateProps?["ax_focus"] as? [String: Any])?["properties"] as? [String: Any]
-        #expect(try keys(state.ax_focus!) == Set(focusProps?.keys ?? [:].keys))
+        // This client has no `id` for the element: its brain never sends `expect_focus`.
+        #expect(try keys(state.ax_focus!) == Set(focusProps?.keys ?? [:].keys).subtracting(["id"]))
         #expect(try keys(state).isSubset(of: known("ClientState")))
         let meta = FrameMeta(seq: 1, width: 2, height: 3, display: 1, scale: 2, changedRect: [], region: [0, 0, 1, 1], windows: 1,
                              captured: 0.5)

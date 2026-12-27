@@ -83,16 +83,7 @@ pub fn bounded<T: Send + 'static>(
     if cancelled() {
         return Err(Unanswered::Cancelled);
     }
-    let count = slots.take(app).ok_or(Unanswered::Failed)?;
-    let (tx, rx) = mpsc::channel();
-    let started = std::thread::Builder::new().name("skynet-uia".into()).spawn(move || {
-        let _count = count;
-        let _ = tx.send(work());
-    });
-    if started.is_err() {
-        return Err(Unanswered::Failed); // `count` went with the closure
-    }
-    let end = Instant::now() + deadline;
+    let Later { rx, end } = later(slots, app, deadline, work);
     loop {
         let left = end.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left.min(CANCEL_POLL)) {
@@ -103,6 +94,42 @@ pub fn bounded<T: Send + 'static>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// The answer of [`later`], on its way.
+pub struct Later<T> {
+    rx: mpsc::Receiver<T>,
+    end: Instant,
+}
+
+impl<T> Later<T> {
+    /// The answer, `Failed` as for [`bounded`], or None: not yet.
+    pub fn answer(&self) -> Option<Result<T, Unanswered>> {
+        match self.rx.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Unanswered::Failed)),
+            Err(mpsc::TryRecvError::Empty) => (Instant::now() >= self.end).then_some(Err(Unanswered::Failed)),
+        }
+    }
+}
+
+/// [`bounded`] for a caller that does not wait but asks now and then. Nobody
+/// has to: dropped, the answer goes nowhere.
+pub fn later<T: Send + 'static>(
+    slots: &'static Slots,
+    app: u32,
+    deadline: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Later<T> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(count) = slots.take(app) {
+        // Not started: `tx` goes with the closure, and that is the answer.
+        let _ = std::thread::Builder::new().name("skynet-uia".into()).spawn(move || {
+            let _count = count;
+            let _ = tx.send(work());
+        });
+    }
+    Later { rx, end: Instant::now() + deadline }
 }
 
 /// Who decides about one action on a bounded thread: the thread, which
@@ -144,6 +171,31 @@ mod tests {
             assert!(Instant::now() < end, "the count never went back");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn an_answer_asked_for_now_and_then_holds_nothing_up() {
+        static SLOTS: Slots = Slots::new(1);
+        let (go, wait) = mpsc::channel::<()>();
+        let start = Instant::now();
+        let slow = later(&SLOTS, APP, Duration::from_secs(10), move || wait.recv().is_ok());
+        assert_eq!(slow.answer(), None);
+        // That app has its one thread; another app's goes on.
+        assert_eq!(later(&SLOTS, APP, Duration::from_secs(10), || 1).answer(), Some(Err(Unanswered::Failed)));
+        let quick = later(&SLOTS, OTHER, Duration::from_secs(10), || 2);
+        go.send(()).unwrap();
+        let until = |l: &dyn Fn() -> bool| while !l() { std::thread::sleep(Duration::from_millis(2)) };
+        until(&|| slow.answer() == Some(Ok(true)));
+        until(&|| quick.answer() == Some(Ok(2)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        wait_for_none(&SLOTS);
+        // Past its deadline it counts as failed, and the thread still as running.
+        let (go, wait) = mpsc::channel::<()>();
+        let late = later(&SLOTS, APP, Duration::ZERO, move || wait.recv().is_ok());
+        assert_eq!(late.answer(), Some(Err(Unanswered::Failed)));
+        assert_eq!(SLOTS.running().len(), 1);
+        drop(go);
+        wait_for_none(&SLOTS);
     }
 
     #[test]
