@@ -382,7 +382,7 @@ const JUST_CLICKED: Duration = Duration::from_secs(2);
 
 /// The pause between two notches of one scroll: what a Stop part way leaves
 /// unsent never reaches the app. (Messages already posted cannot be taken back.)
-pub const WHEEL_GAP_MS: u64 = 5;
+pub const WHEEL_GAP_MS: u64 = 2;
 
 /// What the posted messages have left the target with, from one line to the
 /// next.

@@ -1047,7 +1047,7 @@ fn a_long_scroll_arrives_and_ends_at_a_stop() {
     let raise = {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
             stop.raise();
         })
     };
@@ -1056,7 +1056,7 @@ fn a_long_scroll_arrives_and_ends_at_a_stop() {
     assert_eq!(r, Err(STOPPED_BY_USER.into()));
     fx.drain(500);
     let got = notches(&fx, from);
-    eprintln!("stopped after 100 ms: {got} notches arrived");
+    eprintln!("stopped after 50 ms: {got} notches arrived");
     assert!((1..100).contains(&got), "{got}");
     watch.check(&[&fx], "scroll");
 }

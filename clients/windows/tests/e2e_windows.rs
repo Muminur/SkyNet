@@ -435,7 +435,7 @@ fn a_drive_drag_travels_and_a_drive_scroll_ends_at_a_stop() {
     eprintln!("100 notches in Drive took {:?}", begun.elapsed());
     assert_eq!(seen(500).iter().filter(|l| l.starts_with("wheel ")).count(), 100);
     let raise = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
         stop.raise();
     });
     let r = b.input.post(&events("scroll 150 260 0 12000"), Mode::Drive, None);

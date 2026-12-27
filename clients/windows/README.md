@@ -126,7 +126,7 @@ lines, 3 notches down. As a real wheel does, each wheel message (Background)
 or input (Drive) carries one notch, 120 (`keys::wheel_deltas`). One line sends
 at least one for an amount that is not zero, and at most 100 on each axis; of a
 longer scroll the result tells how much is left (`observed.scroll_left`), and
-the brain tells the model. Between two notches the app gets 5 ms, and Stop or
+the brain tells the model. Between two notches the app gets 2 ms, and Stop or
 Esc twice ends the scroll there. In Background every notch goes to the control
 the first one found; it is not looked for again, only checked (still the
 app's, shown, not behind a dialog). How far a notch goes is up to the app and the
