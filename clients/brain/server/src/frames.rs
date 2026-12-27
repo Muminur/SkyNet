@@ -135,6 +135,13 @@ impl FrameRing {
         self.frames.iter().zip(self.frames.iter().skip(1)).any(|(a, b)| shows_after(b, t, client_t) && a.jpeg != b.jpeg)
     }
 
+    /// When the newest frame whose bytes differ from the frame before came,
+    /// counted as a screen change or not.
+    pub fn last_differing_t(&self) -> Option<f64> {
+        let mut pairs = self.frames.iter().zip(self.frames.iter().skip(1)).rev();
+        pairs.find(|(a, b)| a.jpeg != b.jpeg).map(|(_, b)| b.t)
+    }
+
     /// Whether any frame, changed or not, shows the screen after `t` (the
     /// same cut as `changed_after`): the stream is alive, so a screen that
     /// did not change after a line really did not.
