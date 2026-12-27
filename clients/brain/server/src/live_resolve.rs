@@ -345,6 +345,35 @@ fn inside(a: &Candidate, b: &Candidate) -> bool {
     within && ["layer", "dialog"].iter().all(|k| a.get(*k) == b.get(*k))
 }
 
+/// On a layer that lies over the window. (A dialog can lie behind another.)
+fn open(c: &Candidate) -> bool {
+    c.get("layer").is_some_and(|l| truthy(l) && l != "dialog")
+}
+
+/// What an open menu has over the element `c` at this point (its index). A menu
+/// item counts on every system: Windows and Linux do not tell a `layer`.
+pub fn over(c: &Candidate, cands: &[Candidate], x: i64, y: i64) -> Option<usize> {
+    let (px, py) = (x as f64, y as f64);
+    let covers_it = |o: &Candidate| {
+        let same = kind(o) == kind(c);
+        if std::ptr::eq(o, c) || !usable(o) || kind(o).is_empty() || !covers(o, px, py) {
+            return false;
+        }
+        if kind(o) != "menuitem" && (!open(o) || o.get("layer") == c.get("layer")) {
+            return false;
+        }
+        if same && !covers(c, px, py) {
+            return false; // beside it in the menu
+        }
+        if inside(o, c) && CONTROLS.contains(&kind(c)) {
+            return false; // a part of it, which `Resolver::found` tells
+        }
+        // The same, or the text of the item.
+        !((inside(o, c) || inside(c, o)) && (same || (!names(c).is_empty() && names(o) == names(c))))
+    };
+    (0..cands.len()).filter(|&i| covers_it(&cands[i])).min_by(|&a, &b| inner(&cands[a], &cands[b]))
+}
+
 /// The control before what it sits in, and the smaller before the larger.
 fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let key = |c: &Candidate| {
@@ -357,11 +386,10 @@ fn inner(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 /// The element a click at this point is for: one of an open menu before what it
 /// covers. (A dialog can lie behind another window.)
 fn smallest_at(cands: &[Candidate], x: i64, y: i64) -> Option<&Candidate> {
-    let layer = |c: &Candidate| c.get("layer").is_some_and(|l| truthy(l) && l != "dialog");
     let there: Vec<&Candidate> =
         cands.iter().filter(|c| usable(c) && !kind(c).is_empty() && covers(c, x as f64, y as f64)).collect();
-    let on_top = there.iter().any(|c| layer(c));
-    there.into_iter().filter(|c| !on_top || layer(c)).min_by(|a, b| inner(a, b))
+    let on_top = there.iter().any(|c| open(c));
+    there.into_iter().filter(|c| !on_top || open(c)).min_by(|a, b| inner(a, b))
 }
 
 /// The one control all of these are (a link in a cell of the same name).
@@ -491,7 +519,7 @@ fn rows_only(some: Vec<usize>, cands: &[Candidate]) -> Vec<usize> {
 fn the_list(some: &[usize], cands: &[Candidate]) -> Vec<usize> {
     let items: Vec<Rect> = some.iter().filter(|&&i| kind(&cands[i]) == "menuitem").map(|&i| rect(&cands[i])).collect();
     let below = items.iter().any(|a| items.iter().any(|b| (a.0 - b.0).abs() <= ALIGNED && b.1 - a.1 > ALIGNED));
-    if below || some.iter().any(|&i| cands[i].get("layer").is_some_and(|l| truthy(l) && l != "dialog")) {
+    if below || some.iter().any(|&i| open(&cands[i])) {
         return vec![];
     }
     let rows: Vec<usize> = some.iter().copied().filter(|&i| ROWS.contains(&kind(&cands[i]))).collect();
@@ -703,6 +731,8 @@ pub struct Found {
     pub element: Option<Candidate>,
     /// The description, when `label` is not exactly that.
     pub asked: String,
+    /// What an open menu has over this point: a click is for that.
+    pub over: Option<Box<Found>>,
     /// The agent's count of actions then (`LiveAgent::acts`).
     pub acts: u64,
 }
@@ -840,8 +870,13 @@ impl Resolver {
             frame,
             element: Some(top.unwrap_or(c).clone()),
             asked: if exact { String::new() } else { target.into() },
+            over: Self::above(c, cands, x, y, t0),
             acts: 0,
         }
+    }
+
+    fn above(c: &Candidate, cands: &[Candidate], x: i64, y: i64, t0: Instant) -> Option<Box<Found>> {
+        over(c, cands, x, y).map(|i| Box::new(Self::found(&cands[i], &[], "", "ax", t0, 1.0, None)))
     }
 
     fn count(&self, k: &'static str) {
@@ -1027,10 +1062,13 @@ impl Resolver {
     }
 
     /// What the element tree has at this point.
-    pub fn at(&self, x: i64, y: i64, cancel: Option<&AtomicBool>) -> Option<Found> {
+    /// `near`: the element it was meant for.
+    pub fn at(&self, x: i64, y: i64, near: Option<&Candidate>, cancel: Option<&AtomicBool>) -> Option<Found> {
         let t0 = Instant::now();
         let cands = if self.ax { self.s.ax_query(cancel)? } else { return None };
-        smallest_at(&cands, x, y).map(|c| Found { x, y, ..Self::found(c, &[], "", "ax", t0, 1.0, None) })
+        let c = smallest_at(&cands, x, y)?;
+        let over = Self::above(near.unwrap_or(c), &cands, x, y, t0);
+        Some(Found { x, y, over, ..Self::found(c, &[], "", "ax", t0, 1.0, None) })
     }
 
     fn ground(&self, target: &str, cands: &[Candidate], t0: Instant, frame: &Frame) -> Option<Found> {
@@ -1048,6 +1086,7 @@ impl Resolver {
             frame: Some(frame.clone()),
             element,
             asked: target.into(),
+            over: None,
             acts: 0,
         })
     }
@@ -1211,6 +1250,14 @@ mod tests {
         let link = el(serde_json::json!({"role": "link", "title": "Home", "x": 20, "y": 10, "w": 60, "h": 18}));
         let menu = el(serde_json::json!({"role": "menuitem", "title": "Delete all", "layer": "menu", "x": 10, "y": 10, "w": 200, "h": 30}));
         assert_eq!(smallest_at(&[link, menu.clone()], 40, 20), Some(&menu));
+        // A menu open over it is told, and is no part of it.
+        let report = el(serde_json::json!({"role": "row", "title": "Report", "x": 0, "y": 100, "w": 400, "h": 30}));
+        let item = el(serde_json::json!({"role": "menuitem", "title": "Delete forever", "x": 150, "y": 112, "w": 120, "h": 24}));
+        let cands = [report, item];
+        let f = Resolver::found(&cands[0], &cands, "Report", "ax", Instant::now(), 1.0, None);
+        assert_eq!((f.label.as_str(), f.over.unwrap().label.as_str()), ("row 'Report'", "menuitem 'Delete forever'"));
+        let f = Resolver::found(&cands[1], &cands, "Delete forever", "ax", Instant::now(), 1.0, None);
+        assert!(f.over.is_none());
         // A smaller one behind it is not what the click is for, nor a nameless part of it.
         let save = el(serde_json::json!({"role": "button", "title": "Save", "dialog": "Save it?", "x": 0, "y": 0, "w": 80, "h": 30}));
         let behind = el(serde_json::json!({"role": "button", "title": "Delete", "x": 30, "y": 5, "w": 20, "h": 20}));

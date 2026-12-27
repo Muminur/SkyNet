@@ -448,6 +448,72 @@ def assert_asks(els, line, name):
     live(els, body, approve=False, decider="fake")
 
 
+def with_menu(layer=None, x=150, y=112):
+    """Three rows, and an open menu over (or beside) the first; only macOS tells the layer."""
+    more = {"layer": layer} if layer else {}
+    items = [
+        el("MenuItem", n, x=x, y=y + 24 * i, w=120, h=24, **more) for i, n in enumerate(["Delete forever", "Rename"])
+    ]
+    return column_of("Row", ["Report", "Photos", "Music"], y=100, w=400) + items
+
+
+@pytest.mark.parametrize("layer", [None, "menu"])
+def test_nothing_is_clicked_through_an_open_menu(system, layer):
+    async def body(c, a):
+        ref = (await a.tool_find("Report"))["ref"]
+        for line in (
+            'click @"Report"',
+            'double @"Report"',
+            'right-click @"Report"',
+            'click @"first row"',
+            f"click @{ref}",
+            "click 200 115",
+            "click 204 117",
+            'drag @"Report" @"Music"',
+            'drag @"Music" @"Report"',
+        ):
+            out = await a.tool_act([line])
+            assert not out["ok"] and out["done"] == [], line
+            assert "a menu is open over" in out["error"] and "'Delete forever' (@t" in out["error"], (line, out)
+        assert c.lines == [] and c.asked == []
+        # The item itself is clicked as usual, also by the ref that was offered.
+        offered = out["error"].split("(@")[1].split(")")[0]
+        for line in (f"click @{offered}", 'click @"Delete forever"'):
+            assert not (await a.tool_act([line]))["ok"]
+            assert c.asked.pop() == 'click 210 124 (menuitem "Delete forever")', line
+        assert (await a.tool_act(['click @"Rename"']))["ok"] and c.lines == ["click 210 148"]
+
+    live(with_menu(layer), body, approve=False, decider="fake")
+
+
+@pytest.mark.parametrize("layer", [None, "menu"])
+def test_a_menu_elsewhere_stops_no_click(system, layer):
+    async def body(c, a):
+        assert (await a.tool_act(['click @"Report"', 'click @"Photos"']))["ok"]
+        assert c.lines == ["click 200 115", "click 200 145"]
+
+    live(with_menu(layer, x=500), body, decider="fake")
+
+
+def test_a_menu_inside_a_row_covers_it_and_a_link_in_an_item_is_that_item(system):
+    async def body(c, a):
+        out = await a.tool_act(['click @"Report"'])
+        assert "a menu is open over" in out["error"] and c.lines == []
+
+    # A small menu that no edge of a high row shows, and a link right under a menu item.
+    item = el("MenuItem", "Rename", x=160, y=110, w=80, h=20)
+    live([el("Row", "Report", x=0, y=100, w=400, h=40), item], body)
+    live([el("Link", "Report", x=170, y=113, w=40, h=14), item], body)
+    # Its own text is part of the item, and a field in the same popover covers nothing.
+    label = el("StaticText", "Rename", x=170, y=112, w=50, h=16)
+    assert asyncio.run(resolver([item, label]).find("Rename", wait_s=0)).over is None
+    pop = [
+        el("Button", "Send", x=10, y=10, layer="popover"),
+        el("StaticText", "Hi", x=5, y=5, w=90, h=40, layer="popover"),
+    ]
+    assert asyncio.run(resolver(pop).find("Send", wait_s=0)).over is None
+
+
 def test_the_gate_takes_an_element_only_where_it_is(monkeypatch):
     from skynet.live.resolve import Aim, LiveAct
 

@@ -1631,8 +1631,12 @@ impl LiveAgent {
             json!({"shape": "circle", "params": {"x": f.x - 14, "y": f.y - 14, "w": 28, "h": 28},
                    "color": "#4285ff", "ttl_ms": 900}),
         );
-        let (label, via) = (f.label.clone(), f.via.clone());
-        json!({"ok": true, "found": true, "ref": self.add_ref(f), "label": label, "via": via})
+        let (label, via, over) = (f.label.clone(), f.via.clone(), f.over.as_ref().map(|o| o.label.clone()));
+        let mut found = json!({"ok": true, "found": true, "ref": self.add_ref(f), "label": label, "via": via});
+        if let Some(over) = over {
+            found["covered_by"] = json!(over);
+        }
+        found
     }
 
     /// Replace @"target" / @tN with coordinates, then check the line: a
@@ -1689,12 +1693,17 @@ impl LiveAgent {
                 let there = match near.iter().position(|f| far(f) == 0.0) {
                     Some(i) => Some(near.swap_remove(i)),
                     None if near.is_empty() => None,
-                    None => self.resolver.at(x as i64, y as i64, Some(cancel)).map(|there| {
-                        match near.iter().find(|f| f.element == there.element) {
+                    None => {
+                        let meant = near.iter().min_by(|a, b| {
+                            let far = |f: &Found| (f.x as f64 - x).abs() + (f.y as f64 - y).abs();
+                            far(a).total_cmp(&far(b))
+                        });
+                        let meant = meant.and_then(|f| f.element.as_ref());
+                        self.resolver.at(x as i64, y as i64, meant, Some(cancel)).map(|there| match near.iter().find(|f| f.element == there.element) {
                             Some(same) => Found { asked: same.asked.clone(), frame: same.frame.clone(), ..there },
                             None => there,
-                        }
-                    }),
+                        })
+                    }
                 };
                 let Some(f) = there else {
                     return Err(format!(
@@ -1705,7 +1714,17 @@ impl LiveAgent {
                 used.push((x as i64, y as i64, f));
             }
         }
-        if ["click", "double", "drag"].contains(&verb.as_str())
+        let presses = ["click", "double", "drag"].contains(&verb.as_str());
+        if presses && let Some((f, item)) = used.iter().find_map(|(_, _, f)| Some((f, f.over.as_deref()?))) {
+            let acts = if f.acts == 0 { self.acts() } else { f.acts };
+            let frame = f.frame.clone().or_else(|| self.newest());
+            let key = self.add_ref(Found { acts, frame, ..item.clone() });
+            return Err(format!(
+                "not done: a menu is open over {}: {} (@{key}) covers it. Use that ref if you mean it, or close the menu",
+                f.label, item.label
+            ));
+        }
+        if presses
             && let Some((_, _, off)) = used.iter().find(|(_, _, f)| f.element.as_ref().is_some_and(disabled))
         {
             return Err(format!("not done: {} cannot be used now", off.label));
@@ -2063,7 +2082,7 @@ mod tests {
 
     fn found(x: i64, y: i64) -> Found {
         let (label, asked) = ("AXButton 'OK'".into(), String::new());
-        Found { x, y, label, via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into(), frame: None, element: json!({"role": "AXButton", "title": "OK", "x": x - 20, "y": y - 20, "w": 40, "h": 40}).as_object().cloned(), asked, acts: 0 }
+        Found { x, y, label, via: "ax".into(), ms: 1.0, score: 1.0, role: "AXButton".into(), frame: None, element: json!({"role": "AXButton", "title": "OK", "x": x - 20, "y": y - 20, "w": 40, "h": 40}).as_object().cloned(), asked, over: None, acts: 0 }
     }
 
     #[test]
@@ -2083,6 +2102,14 @@ mod tests {
         a.add_ref(Found { element: off.as_object().cloned(), label, ..found(500, 500) });
         assert_eq!(a.resolve_line("click @t2", &no).unwrap_err(), "not done: button 'Submit' (disabled) cannot be used now");
         assert!(a.resolve_line("move @t2", &no).is_ok());
+        // A menu lies over it: its item is offered, and only a click is refused.
+        let item = found(600, 600);
+        a.add_ref(Found { label: "row 'Report'".into(), over: Some(Box::new(item)), ..found(600, 600) });
+        for line in ["click @t3", "double @t3", "right-click @t3", "drag @t3 @t1", "drag @t1 @t3", "click 600 600"] {
+            let why = a.resolve_line(line, &no).unwrap_err();
+            assert!(why.starts_with("not done: a menu is open over row 'Report': AXButton 'OK' (@t"), "{line}: {why}");
+        }
+        assert!(a.resolve_line("move @t3", &no).is_ok() && a.resolve_line("click @t4", &no).is_ok());
         // A verb with a hyphen is the verb it is short for.
         for (line, verb) in [("double-click @t1", "double"), ("right-click @t1", "click"), ("Right_Click 1 2", "click"), ("type-x", "type")] {
             assert_eq!(verb_of(line), verb, "{line}");

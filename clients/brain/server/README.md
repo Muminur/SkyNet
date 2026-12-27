@@ -445,6 +445,11 @@ with its name and a ref: `find` as `options`, `act` as its error. `act` also
 tells which elements it used (`targets`). A disabled control is named so, and not
 clicked. The roles of all three clients mean the same here (`kind_of`).
 
+An open menu lies over the window: when one of its items, or anything on a `layer`
+other than `dialog`, covers the point of a click, a drag or a double click and is
+not the target, nothing is done. The error names the item and gives its ref; `find`
+tells it as `covered_by`.
+
 A ref (`@t1`) is good until the next action of anybody, or until the pixels round
 it change; then the answer is `find it again`. The newest 64 are kept. A line
 is stamped with the picture its target was found in, so one that has changed there

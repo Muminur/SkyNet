@@ -30238,6 +30238,1262 @@
    ]
   }
  ],
+ "live_over": [
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 112,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 150,
+     "y": 136,
+     "w": 120,
+     "h": 24
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     4
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     124,
+     null
+    ],
+    [
+     4,
+     210,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     3
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 112,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 150,
+     "y": 136,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     4
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     124,
+     null
+    ],
+    [
+     4,
+     210,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     3
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 500,
+     "y": 112,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 500,
+     "y": 136,
+     "w": 120,
+     "h": 24
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     null
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     560,
+     124,
+     null
+    ],
+    [
+     4,
+     560,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 500,
+     "y": 112,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 500,
+     "y": 136,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     null
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     560,
+     124,
+     null
+    ],
+    [
+     4,
+     560,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXRow",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXRow",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 105,
+     "w": 120,
+     "h": 20
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 150,
+     "y": 125,
+     "w": 120,
+     "h": 20
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     115,
+     null
+    ],
+    [
+     4,
+     210,
+     135,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     4
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXMenuItem",
+     "title": "Delete forever",
+     "x": 0,
+     "y": 0,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "AXMenuItem",
+     "title": "Rename",
+     "x": 0,
+     "y": 24,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "AXStaticText",
+     "title": "Rename",
+     "x": 10,
+     "y": 26,
+     "w": 60,
+     "h": 18
+    },
+    {
+     "role": "AXLink",
+     "title": "Home",
+     "x": 30,
+     "y": 4,
+     "w": 40,
+     "h": 14
+    }
+   ],
+   "cases": [
+    [
+     0,
+     60,
+     12,
+     null
+    ],
+    [
+     1,
+     60,
+     36,
+     null
+    ],
+    [
+     2,
+     40,
+     35,
+     null
+    ],
+    [
+     3,
+     50,
+     11,
+     0
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXButton",
+     "title": "Send",
+     "x": 10,
+     "y": 10,
+     "w": 80,
+     "h": 20,
+     "layer": "popover"
+    },
+    {
+     "role": "AXStaticText",
+     "title": "Hi",
+     "x": 5,
+     "y": 5,
+     "w": 90,
+     "h": 40,
+     "layer": "popover"
+    },
+    {
+     "role": "AXButton",
+     "title": "Under",
+     "x": 0,
+     "y": 0,
+     "w": 100,
+     "h": 50
+    }
+   ],
+   "cases": [
+    [
+     0,
+     50,
+     20,
+     null
+    ],
+    [
+     1,
+     50,
+     25,
+     null
+    ],
+    [
+     2,
+     50,
+     25,
+     0
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "AXButton",
+     "title": "Save",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 30,
+     "layer": "dialog"
+    },
+    {
+     "role": "AXButton",
+     "title": "Share",
+     "x": 30,
+     "y": 5,
+     "w": 20,
+     "h": 20
+    }
+   ],
+   "cases": [
+    [
+     0,
+     40,
+     15,
+     null
+    ],
+    [
+     1,
+     40,
+     15,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 112,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 150,
+     "y": 136,
+     "w": 120,
+     "h": 24
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     4
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     124,
+     null
+    ],
+    [
+     4,
+     210,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     3
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 112,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 150,
+     "y": 136,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     4
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     124,
+     null
+    ],
+    [
+     4,
+     210,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     3
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 500,
+     "y": 112,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 500,
+     "y": 136,
+     "w": 120,
+     "h": 24
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     null
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     560,
+     124,
+     null
+    ],
+    [
+     4,
+     560,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 500,
+     "y": 112,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 500,
+     "y": 136,
+     "w": 120,
+     "h": 24,
+     "layer": "menu"
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     null
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     560,
+     124,
+     null
+    ],
+    [
+     4,
+     560,
+     148,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "row",
+     "title": "Report",
+     "x": 0,
+     "y": 100,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Photos",
+     "x": 0,
+     "y": 130,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "row",
+     "title": "Music",
+     "x": 0,
+     "y": 160,
+     "w": 400,
+     "h": 30
+    },
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 150,
+     "y": 105,
+     "w": 120,
+     "h": 20
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 150,
+     "y": 125,
+     "w": 120,
+     "h": 20
+    }
+   ],
+   "cases": [
+    [
+     0,
+     200,
+     115,
+     3
+    ],
+    [
+     1,
+     200,
+     145,
+     null
+    ],
+    [
+     2,
+     200,
+     175,
+     null
+    ],
+    [
+     3,
+     210,
+     115,
+     null
+    ],
+    [
+     4,
+     210,
+     135,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     4
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "menuitem",
+     "title": "Delete forever",
+     "x": 0,
+     "y": 0,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "menuitem",
+     "title": "Rename",
+     "x": 0,
+     "y": 24,
+     "w": 120,
+     "h": 24
+    },
+    {
+     "role": "text",
+     "title": "Rename",
+     "x": 10,
+     "y": 26,
+     "w": 60,
+     "h": 18
+    },
+    {
+     "role": "link",
+     "title": "Home",
+     "x": 30,
+     "y": 4,
+     "w": 40,
+     "h": 14
+    }
+   ],
+   "cases": [
+    [
+     0,
+     60,
+     12,
+     null
+    ],
+    [
+     1,
+     60,
+     36,
+     null
+    ],
+    [
+     2,
+     40,
+     35,
+     null
+    ],
+    [
+     3,
+     50,
+     11,
+     0
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "button",
+     "title": "Send",
+     "x": 10,
+     "y": 10,
+     "w": 80,
+     "h": 20,
+     "layer": "popover"
+    },
+    {
+     "role": "text",
+     "title": "Hi",
+     "x": 5,
+     "y": 5,
+     "w": 90,
+     "h": 40,
+     "layer": "popover"
+    },
+    {
+     "role": "button",
+     "title": "Under",
+     "x": 0,
+     "y": 0,
+     "w": 100,
+     "h": 50
+    }
+   ],
+   "cases": [
+    [
+     0,
+     50,
+     20,
+     null
+    ],
+    [
+     1,
+     50,
+     25,
+     null
+    ],
+    [
+     2,
+     50,
+     25,
+     0
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  },
+  {
+   "candidates": [
+    {
+     "role": "button",
+     "title": "Save",
+     "x": 0,
+     "y": 0,
+     "w": 80,
+     "h": 30,
+     "layer": "dialog"
+    },
+    {
+     "role": "button",
+     "title": "Share",
+     "x": 30,
+     "y": 5,
+     "w": 20,
+     "h": 20
+    }
+   ],
+   "cases": [
+    [
+     0,
+     40,
+     15,
+     null
+    ],
+    [
+     1,
+     40,
+     15,
+     null
+    ],
+    [
+     0,
+     160,
+     128,
+     null
+    ],
+    [
+     0,
+     20,
+     5,
+     null
+    ]
+   ]
+  }
+ ],
  "gemini_live": {
   "setup": {
    "setup": {

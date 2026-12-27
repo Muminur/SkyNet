@@ -765,6 +765,44 @@ out["live_match"] = [
     {"candidates": c, "cases": [_look(t, c) for t in ts], "labels": [LR.describe(x) for x in c]} for c, ts in _all
 ]
 
+# What an open menu has over the middle of each element, and over a point beside
+# the first: with a layer (macOS) and without, straddling the row and inside it.
+_rows3 = _several("AXRow", ["Report", "Photos", "Music"], 0, 100, 0, 30, 400, 30)
+
+
+def _menu_at(x, y, h=24, **more):
+    items = _several("AXMenuItem", ["Delete forever", "Rename"], x, y, 0, h, 120, h)
+    return [{**i, **more} for i in items]
+
+
+_covered = [
+    _rows3 + _menu_at(150, 112),
+    _rows3 + _menu_at(150, 112, layer="menu"),
+    _rows3 + _menu_at(500, 112),
+    _rows3 + _menu_at(500, 112, layer="menu"),
+    _rows3 + _menu_at(150, 105, 20),
+    _menu_at(0, 0) + [{"role": "AXStaticText", "title": "Rename", "x": 10, "y": 26, "w": 60, "h": 18},
+                      {"role": "AXLink", "title": "Home", "x": 30, "y": 4, "w": 40, "h": 14}],
+    [{"role": "AXButton", "title": "Send", "x": 10, "y": 10, "w": 80, "h": 20, "layer": "popover"},
+     {"role": "AXStaticText", "title": "Hi", "x": 5, "y": 5, "w": 90, "h": 40, "layer": "popover"},
+     {"role": "AXButton", "title": "Under", "x": 0, "y": 0, "w": 100, "h": 50}],
+    [{"role": "AXButton", "title": "Save", "x": 0, "y": 0, "w": 80, "h": 30, "layer": "dialog"},
+     {"role": "AXButton", "title": "Share", "x": 30, "y": 5, "w": 20, "h": 20}],
+]
+_covered += [[{**c, "role": OTHER[c["role"]]} for c in s] for s in _covered]
+
+
+def _over(s, i, x, y):
+    o = LR.over(s[i], s, x, y)
+    return [i, x, y, None if o is None else next(n for n, c in enumerate(s) if c is o)]
+
+
+out["live_over"] = [
+    {"candidates": s, "cases": [_over(s, i, int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)) for i, c in enumerate(s)]
+     + [_over(s, 0, 160, 128), _over(s, 0, 20, 5)]}
+    for s in _covered
+]
+
 # Gemini Live: the setup message and socket URL.
 for _name in ("certifi", "websockets", "websockets.asyncio", "websockets.asyncio.client", "websockets.exceptions"):
     _m = types.ModuleType(_name)

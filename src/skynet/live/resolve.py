@@ -223,6 +223,7 @@ class Found:
     frame: Frame | None = None
     element: dict | None = None  # as the client sent it
     asked: str = ""  # the description, when `label` is not exactly that
+    over: "Found | None" = None  # what an open menu has over this point: a click is for that
     acts: int = 0  # the agent's count of actions then (LiveAgent._acts)
 
     def as_dict(self) -> dict[str, Any]:
@@ -336,6 +337,31 @@ def _holding(c: dict) -> str:
     return f" = {str(c['value'])[:40]!r}" if kind(c) in CONTROLS - FIELDS | {"text"} else " (has text)"
 
 
+def _open(c: dict) -> bool:
+    """On a layer that lies over the window. (A dialog can lie behind another.)"""
+    return c.get("layer") not in (None, "", "dialog")
+
+
+def over(c: dict, cands: list[dict], x: float, y: float) -> dict | None:
+    """What an open menu has over the element `c` at this point. A menu item
+    counts on every system: Windows and Linux do not tell a `layer`."""
+    found = []
+    for o in cands:
+        item, same = kind(o) == "menuitem", kind(o) == kind(c)
+        if o is c or not _usable(o) or not kind(o) or not covers(o, x, y):
+            continue
+        if not item and (not _open(o) or o.get("layer") == c.get("layer")):
+            continue
+        if same and not covers(c, x, y):
+            continue  # beside it in the menu
+        if _inside(o, c) and kind(c) in CONTROLS:
+            continue  # a part of it, which `_found` tells
+        if (_inside(o, c) or _inside(c, o)) and (same or _names(c) and _names(o) == _names(c)):
+            continue  # the same, or the text of the item
+        found.append(o)
+    return min(found, key=_inner, default=None)
+
+
 def _bare(name: list[str]) -> list[str]:
     """Without the mark of a required field ("Last name *")."""
     while len(name) > 1 and name[-1] == "*":
@@ -388,7 +414,7 @@ def smallest_at(cands: list[dict], x: float, y: float) -> dict | None:
     """The element a click at this point is for: one of an open menu before what
     it covers. (A dialog can lie behind another window.)"""
     there = [c for c in cands if _usable(c) and kind(c) and covers(c, x, y)]
-    on_top = [c for c in there if c.get("layer") not in (None, "", "dialog")]
+    on_top = [c for c in there if _open(c)]
     return min(on_top or there, key=_inner, default=None)
 
 
@@ -504,7 +530,7 @@ def _the_list(some: list[int], cands: list[dict]) -> list[int]:
     its items are meant (Windows and Linux do not tell a `layer`)."""
     items = [_box(cands[i])[:2] for i in some if kind(cands[i]) == "menuitem"]
     below = any(abs(a[0] - b[0]) <= ALIGNED and b[1] - a[1] > ALIGNED for a in items for b in items)
-    if below or any(cands[i].get("layer") not in (None, "", "dialog") for i in some):
+    if below or any(_open(cands[i]) for i in some):
         return []
     rows = _rows_only([i for i in some if kind(cands[i]) in ROWS], cands)
     links = [i for i in some if kind(cands[i]) == "link" and not any(_holds(cands[r], cands[i]) for r in rows)]
@@ -748,6 +774,7 @@ class Resolver:
         else:
             hit = c
         exact = via == "ax" and score == 1.0 and hit is c
+        above = over(c, cands, x, y)
         return Found(
             x,
             y,
@@ -759,6 +786,7 @@ class Resolver:
             frame=frame,
             element=hit,
             asked="" if exact else target,
+            over=self._found(above, [], "", "ax", t0, 1.0, frame) if above else None,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> tuple[dict | None, bool]:
@@ -881,14 +909,18 @@ class Resolver:
         self.stats["miss"] += 1
         return Unsure([self._found(c, cands or [], target, "ax", t0, 0.5, src) for c in options]) if options else None
 
-    async def at(self, x: int, y: int) -> Found | None:
-        """What the element tree has at this point."""
+    async def at(self, x: int, y: int, near: dict | None = None) -> Found | None:
+        """What the element tree has at this point; `near`: the element it was
+        meant for."""
         t0 = time.perf_counter()
-        cands = await self.ax_query() if self.ax_query is not None else None
-        el = smallest_at(cands or [], x, y)
+        cands = (await self.ax_query() if self.ax_query is not None else None) or []
+        el = smallest_at(cands, x, y)
         if el is None:
             return None
-        return Found(x, y, describe(el), "ax", (time.perf_counter() - t0) * 1000, role=el.get("role", ""), element=el)
+        above = over(near or el, cands, x, y)
+        f = self._found(el, [], "", "ax", t0, 1.0)
+        f.x, f.y, f.over = x, y, self._found(above, [], "", "ax", t0, 1.0) if above else None
+        return f
 
     async def _ground(self, target: str, cands: list[dict], t0: float, frame: Frame) -> Found | None:
         if self.grounder is None:

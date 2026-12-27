@@ -1178,7 +1178,8 @@ class LiveAgent:
             color="#4285ff",
             ttl_ms=900,
         )
-        return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
+        found = {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
+        return {**found, "covered_by": f.over.label} if f.over else found
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None, list[tuple[int, int, Found]]]:
         """Replace @"target" / @tN with coordinates. Returns (line, error, what
@@ -1227,7 +1228,8 @@ class LiveAgent:
                 # Near it is not on it: what the tree has there now, or nothing.
                 there = next((f for f in near if (f.x, f.y) == (x, y)), None)
                 if there is None and near:
-                    there = await self.resolver.at(x, y)
+                    meant = min(near, key=lambda f: abs(f.x - x) + abs(f.y - y))
+                    there = await self.resolver.at(x, y, meant.element)
                     same = next((f for f in near if there and f.element == there.element), None)
                     if there and same:
                         there = replace(there, asked=same.asked, frame=same.frame)
@@ -1235,6 +1237,11 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []
                 used.append((x, y, there))
         if verb in ("click", "double", "drag"):
+            for _, _, f in used:
+                if f.over is not None:
+                    item = replace(f.over, acts=f.acts or self._acts(), frame=f.frame or self.s.ring.newest())
+                    why = f"{item.label} (@{self._ref(item)}) covers it. Use that ref if you mean it, or close the menu"
+                    return None, f"not done: a menu is open over {f.label}: {why}", []
             off = next((f for _, _, f in used if f.element and f.element.get("enabled") is False), None)
             if off is not None:
                 return None, f"not done: {off.label} cannot be used now", []

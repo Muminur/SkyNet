@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 use skynet_brain::live_backends::{GeminiConfig, gemini_setup, gemini_ws_url};
-use skynet_brain::live_resolve::{describe, look};
+use skynet_brain::live_resolve::{describe, look, over};
 
 fn fixtures() -> Value {
     serde_json::from_str(include_str!("fixtures/python.json")).unwrap()
@@ -31,6 +31,25 @@ fn look_picks_what_python_picks() {
             }
         }
     }
+}
+
+#[test]
+fn what_an_open_menu_covers_is_what_python_says() {
+    let f = fixtures();
+    let screens = f["live_over"].as_array().unwrap();
+    assert!(screens.len() >= 16);
+    let mut covered = 0;
+    for screen in screens {
+        let cands: Vec<Map<String, Value>> =
+            screen["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
+        for case in screen["cases"].as_array().unwrap() {
+            let n = |i: usize| case[i].as_i64().unwrap();
+            let got = over(&cands[n(0) as usize], &cands, n(1), n(2));
+            assert_eq!(json!(got), case[3], "{case} in {screen}");
+            covered += usize::from(got.is_some());
+        }
+    }
+    assert!(covered > 10, "{covered}");
 }
 
 #[test]
