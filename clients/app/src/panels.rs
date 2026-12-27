@@ -1,6 +1,6 @@
 //! The History and Memory windows, wired to the journal and to the brain's
 //! notes command. What they show is decided by the pure `history_model` and
-//! `notes_model` below (tested on any OS); the rest only fills the Slint
+//! `notes_model` below; the rest only fills the Slint
 //! windows and runs notes commands off the UI thread. The outside world
 //! (the brain, the running apps, the time zone, the session) comes in as
 //! `Hooks`, so `main.rs` stays a few lines.
