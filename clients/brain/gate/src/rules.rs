@@ -90,11 +90,14 @@ impl Verdict {
     }
 }
 
-// Move to Trash, Empty Trash, delete immediately: deleting files.
+// Move to Trash, Empty Trash, delete immediately: deleting files. Finder's key
+// is backspace (labelled "delete" on a Mac). The name `delete` is forward
+// delete, but a client from before that pressed backspace for it: it asks too.
 const CONFIRM_COMBOS: &[&[&str]] = &[
-    &["cmd", "delete"],
-    &["cmd", "shift", "delete"],
-    &["cmd", "option", "delete"],
+    &["cmd", "backspace"],
+    &["cmd", "shift", "backspace"],
+    &["cmd", "option", "backspace"],
+    &["cmd", "forwarddelete"],
 ];
 // Windows: Shift+Delete deletes files without the Recycle Bin.
 const WINDOWS_CONFIRM_COMBOS: &[&[&str]] = &[&["shift", "forwarddelete"]];
@@ -384,7 +387,7 @@ impl Rules {
     /// `closes`: the close reason when the line, with the keys held now,
     /// quits an app or closes a window or tab, else None. Checked on its
     /// own, not through rule_check: an earlier rule (a delete combo,
-    /// multiline text) names the line first, and cmd+delete+q still quits.
+    /// multiline text) names the line first, and cmd+backspace+q still quits.
     pub fn closes(&self, cmd: &Command, held: &[String]) -> Option<String> {
         let keys = self.keys_down(cmd, held);
         let non_modifier = keys.iter().any(|k| !MODIFIER_KEYS.contains(&k.as_str()));
@@ -484,8 +487,8 @@ mod tests {
     #[test]
     fn combos_on_each_platform() {
         let mac = Rules::new(Platform::Macos);
-        let v = mac.rule_check(&press(&["cmd", "delete"]), &[]).unwrap();
-        assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, "deletes: cmd+delete"));
+        let v = mac.rule_check(&press(&["cmd", "backspace"]), &[]).unwrap();
+        assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, "deletes: backspace+cmd"));
         assert!(mac.rule_check(&press(&["control", "return"]), &[]).is_none());
         let win = Rules::new(Platform::Windows);
         let v = win.rule_check(&press(&["rightcontrol", "return"]), &[]).unwrap();
@@ -535,9 +538,9 @@ mod tests {
             }
         }
         // A delete combo is named first; closes() still finds the quit.
-        let both = press(&["cmd", "delete", "q"]);
-        assert_eq!(mac.rule_check(&both, &[]).unwrap().reason, "deletes: cmd+delete+q");
-        assert_eq!(mac.closes(&both, &[]).as_deref(), Some("quits or closes: cmd+delete+q"));
+        let both = press(&["cmd", "backspace", "q"]);
+        assert_eq!(mac.rule_check(&both, &[]).unwrap().reason, "deletes: backspace+cmd+q");
+        assert_eq!(mac.closes(&both, &[]).as_deref(), Some("quits or closes: backspace+cmd+q"));
     }
 
     #[test]
@@ -598,7 +601,7 @@ mod tests {
             (v.action, v.reason.as_str()),
             (Action::Confirm, "quits or closes: cmd+q")
         );
-        let v = mac.without_confirmations(&press(&["cmd", "delete"]), ask.clone(), &[]);
+        let v = mac.without_confirmations(&press(&["cmd", "backspace"]), ask.clone(), &[]);
         assert_eq!(
             (v.action, v.reason.as_str()),
             (Action::Allow, "risk 0.90 >= 0.5 (confirmations off)")

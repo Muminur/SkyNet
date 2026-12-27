@@ -141,7 +141,7 @@ VK_NAMES.update(
         "return": 0x0D,
         "tab": 0x09,
         "space": 0x20,
-        "delete": 0x08,
+        "backspace": 0x08,
         "escape": 0x1B,
         "forwarddelete": 0x2E,
         "home": 0x24,

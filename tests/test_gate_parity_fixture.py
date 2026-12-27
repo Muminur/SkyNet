@@ -4,8 +4,8 @@ clients/brain/gate/tests/fixtures/gate_cases.json holds the Python gate's
 verdicts for every rule-layer input of the test suite and more; the Rust gate
 (clients/brain/gate/tests/parity.rs) must give the same ones. This test runs
 each case through the Python gate again, so a change to the Python rules
-fails here until the fixture is regenerated (dev repo: `make
-parity-fixtures`). A Python gate fix need not wait for the Rust port: after
+fails here until the fixture is regenerated
+(`scripts/replay_parity.py`). A Python gate fix need not wait for the Rust port: after
 regenerating, `make test-gate-parity` prints each case where Python is now
 stricter; list them in clients/brain/gate/tests/pending_rust.json with the
 PR number, and they leave the list when the Rust gate follows. The code point sweeps depend on
@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "clients/brain/gate/tests/fixtures/gate_cases.json"
 PATTERNS = ROOT / "clients/brain/gate/src/pypatterns.rs"
 REGENERATE = (
-    "regenerate the fixture (dev repo: make parity-fixtures), then make test-gate-parity and list"
+    "regenerate the fixture (scripts/replay_parity.py), then make test-gate-parity and list"
     " the cases where Python is now stricter in clients/brain/gate/tests/pending_rust.json"
 )
 

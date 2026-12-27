@@ -32,7 +32,7 @@ Tools:
     type "text"        press enter         press cmd+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); SkyNet locates it. Use the element's own name when it has one. A ref (@t1) also works, until the next action. Never write pixel coordinates.
   When SkyNet is not sure which element you mean it clicks nothing and lists what it could be, each with a ref: act on the right ref, or ask the user.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit. In Finder, press cmd+backspace moves the selection to the Trash.
 - find(target): check whether an element exists and where; returns a ref like t1, or the elements it could be.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).

@@ -713,10 +713,10 @@ fn a_heartbeat_is_no_screen_change() {
 }
 
 #[test]
-fn a_model_that_writes_only_rejected_lines_is_stopped_after_three() {
+fn a_model_that_writes_only_rejected_lines_is_stopped_after_five() {
     let (m, _b, mut raw) = start(vec![chat("click #99\ntype \"x\"\n")], "background", "windows");
     assert_eq!(ask(&mut raw, "save it")["data"]["state"], "stopped");
-    assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (3, "stuck"));
+    assert_eq!((requests(&m), stop_message(&raw).0.as_str()), (5, "stuck"));
 }
 
 #[test]

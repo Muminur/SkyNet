@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use skynet_client_core::lines::Button;
+use skynet_client_core::lines::{Button, key_name};
 use skynet_client_core::plan::{Held, PlannedEvent, scroll_notches};
 use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
 use skynet_client_core::safety;
@@ -37,15 +37,15 @@ pub const WHEEL_DELTA: i16 = 120;
 /// Ctrl for `hold control`) is told apart from the other side.
 pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
+/// The keys by their one name ([`key_name`]); letters, digits, F1 to F12 and
+/// punctuation are found in [`virtual_key`]. Tested against
+/// `protocol/key-names.v1.json`.
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08),
     ("backspace", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
-    ("enter", 0x0D),
     ("capslock", 0x14),
     ("escape", 0x1B),
-    ("esc", 0x1B),
     ("space", 0x20),
     ("pageup", 0x21),
     ("pagedown", 0x22),
@@ -58,19 +58,17 @@ const NAMED: &[(&str, u16)] = &[
     ("forwarddelete", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
-    ("win", 0x5B),
     ("rightcmd", 0x5C),
     ("shift", 0xA0),
     ("rightshift", 0xA1),
     ("control", 0xA2),
-    ("ctrl", 0xA2),
     ("rightcontrol", 0xA3),
     ("option", 0xA4),
-    ("alt", 0xA4),
     ("rightoption", 0xA5),
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
+    (PLUS_KEY, 0xBB),
 ];
 
 const EXTENDED: &[&str] = &[
@@ -84,7 +82,6 @@ const EXTENDED: &[&str] = &[
     "down",
     "forwarddelete",
     "cmd",
-    "win",
     "rightcmd",
     "rightcontrol",
     "rightoption",
@@ -102,8 +99,13 @@ pub enum Vk {
     NeedsLayout(char),
 }
 
+/// VK_OEM_PLUS, "the '+' key" of any layout (`=` without Shift on a US
+/// keyboard): `+` in a shortcut (`ctrl++`), see [`plus_in_shortcuts`]. A name
+/// that no line has.
+const PLUS_KEY: &str = "oem_plus";
+
 pub fn virtual_key(key: &str) -> Result<Vk, String> {
-    let k = key.to_ascii_lowercase();
+    let k = key_name(key);
     if let Some((_, vk)) = NAMED.iter().find(|(n, _)| *n == k) {
         return Ok(Vk::Code(*vk));
     }
@@ -131,7 +133,39 @@ pub const EXTENDED_VKS: [u16; 16] = [
 ];
 
 pub fn is_extended(key: &str) -> bool {
-    EXTENDED.contains(&key.to_ascii_lowercase().as_str())
+    EXTENDED.contains(&key_name(key).as_str())
+}
+
+/// `+` pressed while Ctrl, Alt or Win is down names the key, not the character:
+/// `ctrl++` is Ctrl and the key with the plus on it, though a US layout needs
+/// Shift for the character. A lone `+` stays the character, which the layout
+/// resolves or refuses.
+fn plus_in_shortcuts(events: &[PlannedEvent], held: &Held) -> Vec<PlannedEvent> {
+    const SHORTCUT: [&str; 6] = ["control", "rightcontrol", "option", "rightoption", "cmd", "rightcmd"];
+    let mut down: Vec<String> = held.keys().iter().map(|k| key_name(k)).collect();
+    let mut plus = down.iter().any(|k| k == PLUS_KEY);
+    events
+        .iter()
+        .map(|e| match e {
+            PlannedEvent::KeyDown { key } if key == "+" && down.iter().any(|k| SHORTCUT.contains(&k.as_str())) => {
+                plus = true;
+                PlannedEvent::KeyDown { key: PLUS_KEY.into() }
+            }
+            PlannedEvent::KeyUp { key } if key == "+" && plus => {
+                plus = false;
+                PlannedEvent::KeyUp { key: PLUS_KEY.into() }
+            }
+            PlannedEvent::KeyDown { key } => {
+                down.push(key_name(key));
+                e.clone()
+            }
+            PlannedEvent::KeyUp { key } => {
+                down.retain(|k| *k != key_name(key));
+                e.clone()
+            }
+            _ => e.clone(),
+        })
+        .collect()
 }
 
 /// A global pixel to SendInput's 0..65535 absolute space over the virtual
@@ -547,7 +581,7 @@ pub fn drive_checked(
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
     check: &mut dyn FnMut(usize, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps, marks) = pace_marked(events);
+    let (paced, gaps, marks) = pace_marked(&plus_in_shortcuts(events, held));
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
@@ -854,6 +888,72 @@ mod tests {
             };
             assert!(EXTENDED_VKS.contains(&vk), "{k} {vk:#x}");
         }
+    }
+
+    /// Every name the brain accepts presses the key of the shared list, or is
+    /// refused because Windows has no such key; no name presses another key.
+    #[test]
+    fn every_key_name_of_the_shared_list_presses_its_key() {
+        let list: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol/key-names.v1.json")).unwrap();
+        let keys = list["keys"].as_object().unwrap();
+        let mut absent = Vec::new();
+        for (key, entry) in keys {
+            let aliases = entry["aliases"].as_array().unwrap().iter().map(|a| a.as_str().unwrap());
+            for name in aliases.chain([key.as_str()]) {
+                let got = virtual_key(name);
+                match &entry["windows"] {
+                    serde_json::Value::Null => {
+                        assert_eq!(got, Err(UNKNOWN_KEY.into()), "{name}");
+                        absent.push(name);
+                    }
+                    code if code == "layout" => {
+                        assert_eq!(got, Ok(Vk::NeedsLayout(key.chars().next().unwrap())), "{name}")
+                    }
+                    code => assert_eq!(got, Ok(Vk::Code(code.as_u64().unwrap() as u16)), "{name}"),
+                }
+                assert_eq!(is_extended(name), is_extended(key), "{name}");
+            }
+        }
+        assert_eq!(absent, ["fn"]);
+        for (name, _) in NAMED {
+            assert!(keys.contains_key(*name) || *name == PLUS_KEY, "{name}: not in the shared list");
+        }
+        // The names that failed or pressed another key before there was a list.
+        for (name, vk) in [("del", 0x2E), ("delete", 0x2E), ("bksp", 0x08), ("pgdn", 0x22), ("page_down", 0x22),
+            ("arrowdown", 0x28), ("spacebar", 0x20), ("super", 0x5B)] {
+            assert_eq!(virtual_key(name), Ok(Vk::Code(vk)), "{name}");
+        }
+        assert!(is_extended("delete") && !is_extended("backspace"));
+    }
+
+    /// `ctrl++` zooms in on every layout; a lone `+` is the character.
+    #[test]
+    fn plus_in_a_shortcut_is_the_plus_key() {
+        use skynet_client_core::plan::{Mapping, plan};
+        let map = Mapping { region: [0.0, 0.0, 1920.0, 1080.0], frame: [1920, 1080] };
+        let us = |c: char| (c == '+').then_some(0x01BBi16);
+        let press = |lines: &[&str]| {
+            let (mut held, mut sent) = (Held::default(), Vec::new());
+            for line in lines {
+                let events = plan(&skynet_client_core::lines::parse(line).unwrap(), &map).unwrap();
+                let mut send = |b: &[Record]| {
+                    sent.extend(b.iter().filter_map(|r| match r {
+                        Record::Key { vk, flags, .. } => Some((*vk, flags & KEYEVENTF_KEYUP != 0)),
+                        _ => None,
+                    }));
+                    b.len()
+                };
+                drive(&events, SCREEN, &us, &mut held, &mut send, &mut |_| {}, &mut |_, _| Ok(()))?;
+            }
+            assert!(held.is_empty());
+            Ok::<_, String>(sent)
+        };
+        let chord = vec![(0xA2, false), (0xBB, false), (0xBB, true), (0xA2, true)];
+        assert_eq!(press(&["press ctrl++"]), Ok(chord.clone()));
+        assert_eq!(press(&["press ctrl+plus"]), Ok(chord.clone()));
+        assert_eq!(press(&["hold ctrl", "press plus", "release ctrl"]), Ok(chord));
+        assert_eq!(press(&["press plus"]), Err(KEY_NEEDS_MODIFIER.into()));
     }
 
     #[test]

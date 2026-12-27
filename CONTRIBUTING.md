@@ -80,6 +80,12 @@ No CI job covers these; run them by hand when you change what they test:
   `test_translated_quick_starts_match_the_product` and the two in
   `test_migrate_monorepo.py`.
 
+The Rust line parser and safety gate are compared with Python on recorded
+inputs (`lines_cases.json`, `gate_cases.json`). After a change to
+`commands.py`, `draw.py`, `act/keys.py` or `safety/gate.py`, run
+`scripts/replay_parity.py` with Python 3.13: it answers every recorded input
+again and writes the two files. New inputs go into its `LINES`.
+
 Workflow policy (checked by `make ci-workflows`): no `pull_request_target`,
 every action pinned by full commit SHA, a read-only token by default, a
 timeout on every job, no `continue-on-error`. A test that cannot pass on

@@ -4,8 +4,8 @@ clients/brain/lines/tests/fixtures/lines_cases.json holds the Python
 parser's results for every line and streamed session of the test suite and
 more; the Rust parser (clients/brain/lines/tests/parity.rs) must give the
 same ones. This test runs each case through Python again, so a change to the
-grammar fails here until the fixture is regenerated (dev repo: `make
-parity-fixtures`) and the Rust parser follows. The code point sweeps depend
+grammar fails here until the fixture is regenerated
+(`scripts/replay_parity.py`) and the Rust parser follows. The code point sweeps depend
 on the Unicode tables, so each code point is checked when this Python gives
 it the category the fixture's Python (3.13, the brain the DMG ships) did.
 """
@@ -77,6 +77,20 @@ def test_every_line_parses_the_same(monkeypatch):
             bad.append(case["l"])
     assert not bad, f"{len(bad)} lines changed; regenerate the fixture: {bad[:5]}"
     assert len(fixture()["lines"]) > 5_000
+
+
+def test_every_shape_of_a_command_is_what_the_table_says(monkeypatch):
+    """line_shapes.json, decided line by line: verb by shape, whether the line is a
+    command, rejected (the lines after it do not run) or prose."""
+    host(monkeypatch, False)
+    shapes = json.loads(FIXTURE.with_name("line_shapes.json").read_text(encoding="utf-8"))
+    wrong = []
+    for line, want in shapes:
+        p = c.parse_line(line, width=1280, height=800)
+        got = "prose" if p is None else "command" if isinstance(p, c.Command) else "rejected"
+        if got != want:
+            wrong.append((line, want, got))
+    assert not wrong and len(shapes) > 400, wrong[:10]
 
 
 def test_every_session_streams_the_same(monkeypatch):

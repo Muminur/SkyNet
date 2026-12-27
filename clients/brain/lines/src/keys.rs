@@ -1,6 +1,7 @@
 //! Key names: the canonical names the brain plans with, their aliases, and
 //! `cmd+shift+t` combos, and the macOS key codes and modifier flags
-//! `act.events` plans with. Port of `skynet/act/keys.py`.
+//! `act.events` plans with. Port of `skynet/act/keys.py`. The names and what
+//! each presses on every system: `protocol/key-names.v1.json` (tested below).
 
 use skynet_pycompat::text::{len, lower, strip};
 
@@ -57,7 +58,7 @@ pub const KEY_NAMES: &[&str] = &[
     "return",
     "tab",
     "space",
-    "delete",
+    "backspace",
     "escape",
     "forwarddelete",
     "home",
@@ -116,8 +117,10 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("ret", "return"),
     ("↩", "return"),
     ("esc", "escape"),
-    ("backspace", "delete"),
-    ("bksp", "delete"),
+    ("bksp", "backspace"),
+    // The name means forward delete everywhere. The key that a Mac labels
+    // "delete" is called backspace here.
+    ("delete", "forwarddelete"),
     ("del", "forwarddelete"),
     ("pgup", "pageup"),
     ("pgdn", "pagedown"),
@@ -198,8 +201,13 @@ pub fn is_modifier(k: &str) -> bool {
     MODIFIERS.contains(&k)
 }
 
-/// The canonical key name, or None. `windows_keys`: the brain reads key
-/// names as on Windows, where the literal Delete key is forward delete.
+/// Keys that Windows does not have (`ABSENT` in keys.py). A brain and its
+/// client run on one computer, so the brain refuses the line before the
+/// client gets it.
+pub const NOT_ON_WINDOWS: &[&str] = &["fn"];
+
+/// The canonical key name, or None if it is unknown or not on this system.
+/// `windows_keys`: the brain runs on Windows.
 pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {
     let k = lower(strip(name));
     if k.is_empty() {
@@ -208,14 +216,11 @@ pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {
     if len(&k) == 1 && is_key(&k) {
         return Some(k);
     }
-    if windows_keys && k == "delete" {
-        return Some("forwarddelete".into());
-    }
     let k = ALIASES
         .iter()
         .find(|(a, _)| *a == k)
         .map_or(k.clone(), |(_, v)| v.to_string());
-    is_key(&k).then_some(k)
+    (is_key(&k) && !(windows_keys && NOT_ON_WINDOWS.contains(&k.as_str()))).then_some(k)
 }
 
 /// "cmd+shift+t" -> ["cmd", "shift", "t"]; None if any key is unknown.
@@ -247,12 +252,43 @@ mod tests {
     #[test]
     fn names_aliases_and_combos() {
         assert_eq!(normalize_key(" Ctrl ", false).as_deref(), Some("control"));
-        assert_eq!(normalize_key("delete", true).as_deref(), Some("forwarddelete"));
-        assert_eq!(normalize_key("delete", false).as_deref(), Some("delete"));
+        for windows in [false, true] {
+            assert_eq!(normalize_key("delete", windows).as_deref(), Some("forwarddelete"));
+            assert_eq!(normalize_key("del", windows).as_deref(), Some("forwarddelete"));
+            assert_eq!(normalize_key("backspace", windows).as_deref(), Some("backspace"));
+        }
+        assert_eq!(normalize_key("fn", false).as_deref(), Some("fn"));
+        assert!(normalize_key("fn", true).is_none() && parse_combo("fn+f5", true).is_none());
         assert_eq!(normalize_key("\u{212a}", false).as_deref(), Some("k"));
         assert_eq!(parse_combo("cmd+shift+t", false).unwrap(), ["cmd", "shift", "t"]);
         assert_eq!(parse_combo("cmd++", false).unwrap(), ["cmd", "+"]);
         assert!(parse_combo("+", false).is_none());
         assert!(parse_combo("cmd+nope", false).is_none());
+    }
+
+    /// The shared list: the same names, aliases, modifiers and macOS key
+    /// codes, no more and no fewer.
+    #[test]
+    fn the_table_is_the_shared_list() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let list: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../protocol/key-names.v1.json")).unwrap();
+        let keys = list["keys"].as_object().unwrap();
+        let want: BTreeMap<&str, u64> = keys.iter().map(|(k, v)| (k.as_str(), v["macos"].as_u64().unwrap())).collect();
+        assert_eq!(KEY_NAMES.iter().map(|k| (*k, key_code(k).unwrap() as u64)).collect::<BTreeMap<_, _>>(), want);
+        assert_eq!(KEY_NAMES.len(), keys.len());
+        let aliases: BTreeMap<&str, &str> = keys
+            .iter()
+            .flat_map(|(k, v)| v["aliases"].as_array().into_iter().flatten().map(|a| (a.as_str().unwrap(), k.as_str())))
+            .collect();
+        assert_eq!(ALIASES.iter().copied().collect::<BTreeMap<_, _>>(), aliases);
+        let modifiers: BTreeSet<&str> = list["modifiers"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+        assert_eq!(MODIFIERS.iter().copied().collect::<BTreeSet<_>>(), modifiers);
+        let absent: Vec<&str> = keys.iter().filter(|(_, v)| v["windows"].is_null()).map(|(k, _)| k.as_str()).collect();
+        assert_eq!(NOT_ON_WINDOWS, absent);
+        for (name, key) in KEY_NAMES.iter().map(|k| (*k, *k)).chain(ALIASES.iter().copied()) {
+            assert_eq!(normalize_key(name, false).as_deref(), Some(key), "{name}");
+            assert_eq!(normalize_key(name, true).as_deref(), (!absent.contains(&key)).then_some(key), "{name}");
+        }
     }
 }

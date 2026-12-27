@@ -525,6 +525,24 @@ def test_a_point_on_a_found_element_keeps_the_words_for_it():
     live([el("Button", "")], body, approve=False, decider="fake")
 
 
+def test_a_verb_with_a_hyphen_is_the_verb_it_is_short_for():
+    async def body(c, a):
+        for verb, does in (
+            ("double-click", "double"),
+            ("right-click", "click"),
+            ("Right_Click", "click"),
+            ("type-x", "type"),
+        ):
+            assert live_agent._verb(f'{verb} @"Save"') == does
+        c.els.append(el("Button", "Send", x=300, enabled=False))
+        assert (await a._resolve_line('right-click @"Save"'))[:2] == ("right-click 50 20", None)
+        await a.tool_find("Send")
+        for line in ('right-click @"Send"', "right-click 340 20"):
+            assert "cannot be used now" in (await a.tool_act([line]))["error"], line
+
+    live([el("Button", "Save")], body)
+
+
 def test_a_disabled_control_is_named_and_not_clicked(system):
     async def body(c, a):
         found = await a.tool_find("Submit")

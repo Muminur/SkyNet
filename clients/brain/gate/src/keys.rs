@@ -12,8 +12,7 @@ use skynet_pycompat::text::{lower, strip};
 /// mouse_left is the mouse; the Windows and Linux clients send ctrl, alt
 /// and win, which are control, option and cmd; a side is dropped
 /// (rightctrl is control). A name normalize_key does not know stays as
-/// sent, stripped and lowercased. `windows_keys`: the brain reads key names
-/// as on Windows, where the literal Delete key is forward delete.
+/// sent, stripped and lowercased. `windows_keys`: the brain runs on Windows.
 pub fn reported_name(name: &str, windows_keys: bool) -> String {
     let k = lower(strip(name));
     if k.starts_with("mouse") {
@@ -44,7 +43,10 @@ mod tests {
         ] {
             assert_eq!(reported_name(sent, false), want, "{sent:?}");
         }
-        assert_eq!(reported_name("delete", true), "forwarddelete");
-        assert_eq!(reported_name("delete", false), "delete");
+        for windows in [false, true] {
+            assert_eq!(reported_name("delete", windows), "forwarddelete");
+            assert_eq!(reported_name("backspace", windows), "backspace");
+            assert_eq!(reported_name("fn", windows), "fn");
+        }
     }
 }

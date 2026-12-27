@@ -229,8 +229,7 @@ async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
 
 
 # A deleting combo the session's own gate confirms: cmd+delete (Move to
-# Trash) under the macOS key names; on a Windows brain `delete` is forward
-# delete, and Shift+Delete (permanent delete) is the one that asks.
+# Trash) asks on every system.
 DELETING_COMBOS = ("press cmd+delete", "press shift+del")
 
 
@@ -309,7 +308,7 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
     } <= kinds
     bad = [(f["type"], errors(f)) for f in frames if errors(f)]
     assert not bad, bad
-    assert used == [{"darwin": "press cmd+delete", "win32": "press shift+del"}[brain_os]], used
+    assert used == ["press cmd+delete"], used
 
 
 # ------------------------------------------------------------------ Swift client (static)

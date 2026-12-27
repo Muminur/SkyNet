@@ -49,7 +49,7 @@ Tools:
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); SkyNet locates it. Use the element's own name when it has one. A ref (@t1) also works, until the next action. Never write pixel coordinates.
   When SkyNet is not sure which element you mean it clicks nothing and lists what it could be, each with a ref: act on the right ref, or ask the user.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.{"" if sys.platform == "win32" else " In Finder, press cmd+backspace moves the selection to the Trash."}
 - find(target): check whether an element exists and where; returns a ref like t1, or the elements it could be.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -113,7 +113,7 @@ TOOLS = [
     ),
 ]
 
-_VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
+_VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+(?:-[A-Za-z]+)*)\b")
 # Keys that type nothing one could read (`press`, `hold`, `release`).
 _KEYS = frozenset(
     "enter return tab backtab escape esc backspace delete del forwarddelete home end up down left right page pageup "
@@ -172,7 +172,10 @@ def _keep(items: list, item: Any) -> None:
 def _verb(line: str) -> str:
     """The command of a line, by its own name."""
     m = _VERB.match(line)
-    return VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) if m else ""
+    if not m:
+        return ""
+    v = m.group(1).lower().replace("-", "_")  # ("right-click", as the parser reads it)
+    return VERB_ALIASES.get(v) or (v.split("_")[0] if "-" in m.group(1) else v)
 
 
 def _types(done: str) -> bool:

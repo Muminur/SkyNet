@@ -110,13 +110,17 @@ pub fn tools() -> Vec<Value> {
 
 fn verb_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b").unwrap())
+    R.get_or_init(|| Regex::new(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+(?:-[A-Za-z]+)*)\b").unwrap())
 }
 
 /// The command of a line, by its own name.
 fn verb_of(line: &str) -> String {
-    let v = verb_re().captures(line).map_or(String::new(), |m| m[1].to_lowercase());
-    VERB_ALIASES.iter().find(|(a, _)| *a == v).map_or(v, |(_, b)| b.to_string())
+    let written = verb_re().captures(line).map_or(String::new(), |m| m[1].to_lowercase());
+    let v = written.replace('-', "_"); // ("right-click", as the parser reads it)
+    match VERB_ALIASES.iter().find(|(a, _)| *a == v) {
+        Some((_, b)) => b.to_string(),
+        None => written.split('-').next().unwrap_or_default().to_string(),
+    }
 }
 
 fn ref_re() -> &'static FancyRegex {
@@ -2079,6 +2083,12 @@ mod tests {
         a.add_ref(Found { element: off.as_object().cloned(), label, ..found(500, 500) });
         assert_eq!(a.resolve_line("click @t2", &no).unwrap_err(), "not done: button 'Submit' (disabled) cannot be used now");
         assert!(a.resolve_line("move @t2", &no).is_ok());
+        // A verb with a hyphen is the verb it is short for.
+        for (line, verb) in [("double-click @t1", "double"), ("right-click @t1", "click"), ("Right_Click 1 2", "click"), ("type-x", "type")] {
+            assert_eq!(verb_of(line), verb, "{line}");
+        }
+        assert_eq!(a.resolve_line("right-click @t1", &no).unwrap().0, "right-click 100 100");
+        assert!(a.resolve_line("right-click 500 500", &no).unwrap_err().contains("cannot be used now"));
         assert!(a.resolve_line("drag 100 100 300 300", &no).is_err(), "both ends of a drag count");
         assert_eq!(a.resolve_line("type \"x 5 5\"", &no).unwrap().0, "type \"x 5 5\"", "not a pointer line");
         assert_eq!(a.resolve_line("- click @t1", &no).unwrap().0, "- click 100 100", "list markers are fine");
