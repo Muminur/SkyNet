@@ -195,8 +195,8 @@ its list is just empty, and only the log says why.
 
 Esc twice stops the session in every mode, and in Background it also releases a key or mouse button the agent holds, where the press went down. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button, in
-Drive also while the brain plans, and not in background or guide mode, as in
-the macOS app: the rest of the batch never runs and held keys are let go.
+Drive also while the brain plans or Live's model decides its next step, and
+not in background or guide mode, as in the macOS app: the rest of the batch never runs and held keys are let go.
 What the brain sent before it learned of a takeover or Stop is refused.
 
 A line can act on a frame or element table sent up to two minutes ago (a

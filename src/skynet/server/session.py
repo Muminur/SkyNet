@@ -1521,6 +1521,8 @@ class Session:
         try:
             await agent.close()
         finally:
+            if notify:
+                await agent.decided()
             # A replacement may have started while the old backend was closing.
             if notify and self.live is None and self.live_starting is None:
                 why = why or ("live session closed" if disconnected else None)
@@ -1792,9 +1794,10 @@ class Session:
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task
-                # keeps its own label.
+                # keeps its own label, and so does Live: in Drive, input
+                # while it says Thinking stops Live.
                 before = self.status
-                thinking = before == "Listening"
+                thinking = before == "Listening" and self.live is None
                 if thinking:
                     await self.label("Thinking")
 
@@ -1817,7 +1820,7 @@ class Session:
                     raise ValueError("interrupted") from None
                 finally:
                     self.asks.discard(asking)
-                    if thinking and self.status == "Thinking":
+                    if thinking and self.status == "Thinking" and self.live is None:
                         await self.label(before)
                 return [asdict(a) for a in answers]
             case _:

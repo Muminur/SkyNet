@@ -19,6 +19,7 @@ from ..commands import (
     MUTATING,
     Command,
     describe_command,
+    question_line,
     element_describe,
     parse_line,
     quote,
@@ -180,7 +181,7 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
-        what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        what = f"{question_line(cmd)} ({target})" if target else describe_command(cmd)
         with s.time_paused():  # the user's time to answer is not the task's
             approved = await s.request(
                 key,

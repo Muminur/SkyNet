@@ -187,11 +187,26 @@ def element_text(cmd: "Command") -> str:
     return element_describe(el) if el else ""
 
 
+def question_line(cmd: "Command") -> str:
+    """The line as a question to the user shows it: without what the model
+    wrote after it (`double 640 315 (button "Cancel")`), which would read as
+    what SkyNet itself found there."""
+    if cmd.verb in {"move", "double", "drag", "scroll", "inspect", "copy"}:
+        return format_command(cmd)
+    if cmd.verb in {"type", "open"}:  # no note: all of it is typed
+        return f"{cmd.verb} {quote(cmd.args['text'])}"
+    # (A `press` with a `+` is all keys, or it is no line.)
+    if cmd.verb in {"hold", "release"} or cmd.verb == "press" and "+" not in cmd.raw:
+        verb, *keys = [t for t in re.split(r"[\s,]+", cmd.raw) if t]
+        return " ".join([verb, *keys[: 2 if keys[:1] and keys[0].lower() == "mouse" else 1]])
+    return cmd.raw
+
+
 def describe_command(cmd: "Command") -> str:
     """The line plus what an element id stands for, for the confirmation pill
     and logs: `press #12 (button "Send")`."""
-    what = element_text(cmd)
-    return f"{cmd.raw} ({what})" if what else cmd.raw
+    what, line = element_text(cmd), question_line(cmd)
+    return f"{line} ({what})" if what else line
 
 
 @dataclass
