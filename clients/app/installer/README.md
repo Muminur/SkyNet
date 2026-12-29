@@ -331,8 +331,10 @@ add a self-signed certificate to a list of trusted ones.
    these files, runs no cargo, holds the right to sign (a protected environment
    that a maintainer approves, with a short-lived login to the provider instead
    of a stored secret), and does the four steps above. `build-msi.ps1` needs a
-   switch for that which packs a staged folder without building. This is not
-   built yet. A new job must also be named in `JOBS` in
+   switch for that which packs a staged folder without building. The macOS app
+   is already made this way ([Signing the macOS app](../../../CONTRIBUTING.md#signing-the-macos-app)):
+   the second job takes the files as data, by their SHA-256, and a third job
+   without rights tries the result. For Windows this is not built yet. A new job must also be named in `JOBS` in
    `scripts/update_key.py`, which checks on whose machines a release was built.
 6. **The update manifest.** `scripts/update_key.py` writes `"publisher": null`
    for the setup, which means unsigned. A signed release names its publisher.

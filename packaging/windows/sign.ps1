@@ -43,9 +43,9 @@ Set-StrictMode -Version 3
 $TestSigner = 'SkyNet CI test certificate'
 
 function Assert-DryRun {
-    # GitHub sets these itself; a workflow cannot give them other values.
+    # GitHub sets these itself. The last one: not somebody's own machine.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
-        "$env:GITHUB_REF" -cnotmatch '^refs/pull/\d+/') {
+        "$env:GITHUB_REF" -cnotmatch '^refs/pull/\d+/' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
         throw 'the test certificate is only for the dry run of a pull request on GitHub Actions'
     }
 }
@@ -95,9 +95,12 @@ function Add-Signature {
                 $null = Set-AuthenticodeSignature -LiteralPath $file -Certificate $certificate -HashAlgorithm SHA256
             }
         } finally {
-            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
-            # Windows keeps a copy among the intermediate authorities.
-            Get-TestCertificate | Remove-Item
+            try {
+                Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+            } finally {
+                # Windows keeps a copy among the intermediate authorities.
+                Get-TestCertificate | Remove-Item
+            }
         }
         if (@(Get-TestCertificate).Count -ne 0) { throw 'the test certificate is still in a store' }
     }

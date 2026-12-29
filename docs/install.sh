@@ -127,6 +127,10 @@ install_macos() {
   ver=$(sw_vers -productVersion 2>/dev/null || echo 0)
   major=${ver%%.*}
   [ "$major" -ge 14 ] 2>/dev/null || fail "SkyNet needs macOS 14 or newer (this Mac has $ver)."
+  # Under Rosetta an Apple silicon Mac says x86_64 too; hw.optional.arm64 does not.
+  arch=${SKYNET_ARCH:-$(uname -m)}
+  [ "$arch" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] \
+    || fail "SkyNet for macOS needs a Mac with Apple silicon (M1 or newer), and this one has an Intel processor; nothing was installed"
   command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found"
   say "SkyNet for macOS is an unsigned preview: built and checked on GitHub's machines, not yet run on a real Mac desktop. Apple has not checked it."
 

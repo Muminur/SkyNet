@@ -625,7 +625,9 @@ def smoke(py: Path) -> None:
 
 
 # ---------------------------------------------------------------- sign
-MACHO_MAGIC = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf"}
+# The first four bytes of a Mach-O or universal file. check_dmg.sh reads the same list.
+MACHO_LIST = Path(__file__).with_name("macho_magic.txt")
+MACHO_MAGIC = {bytes.fromhex(line) for line in MACHO_LIST.read_text(encoding="utf-8").split()}
 
 
 def is_macho(path: Path) -> bool:
