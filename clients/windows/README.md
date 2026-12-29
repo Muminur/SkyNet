@@ -93,7 +93,10 @@ an app, WinForms, Notepad of Windows 11.
   combo box) still go through `SetValue`, and buttons through `Invoke`. Both
   brought the app to the front within 25 ms in `tests/real_apps`, with Edge and
   with a WPF window, on GitHub's Windows Server 2022 runner; the window in front
-  belonged to the test, which also made the calls.
+  belonged to the test, which also made the calls. It was the same with another
+  program's window in front. Locking the foreground around the call, as is done
+  for a click, did not help: Windows granted the lock, and the app came to the
+  front all the same (8 of 8 times, 4 for each app, within 18 ms).
 
 **Password fields and typed keys** (`secure.rs`, `win/input.rs`). In
 Background and Drive, keys and typed text never go to a password field, or

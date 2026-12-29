@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{focus, front, monitor, probe};
 use crate::background::{self, Msg};
-use crate::bounded::{DuringCall, Slots, bounded};
+use crate::bounded::{Slots, bounded};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::secure;
 use crate::uia::control;
@@ -124,7 +124,7 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 /// How often a wait inside a line looks whether the person stopped it.
 const STOP_POLL: Duration = Duration::from_millis(20);
 
-/// The least a click line, or an action by element number, keeps the foreground locked ([`ForegroundLock`]).
+/// The least a click line, or a text typed by number, keeps the foreground locked ([`ForegroundLock`]).
 const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
 
 /// No other process may take the foreground while a Background click is
@@ -138,25 +138,6 @@ const LOCK_AT_LEAST: Duration = Duration::from_millis(50);
 /// and when this process cannot lock it holds nothing. Let go when
 /// dropped; the person's own Alt or click lets go of it too.
 pub(super) struct ForegroundLock(bool);
-
-/// The lock of an action by element number, which runs on a thread of its own
-/// ([`DuringCall`]): the session ends it when it stops waiting for an app that does
-/// not answer. (Alt, or a click on another window, ends it at any time.)
-pub(super) type HeldFront = DuringCall<(ForegroundLock, Instant)>;
-
-/// Right before the action.
-pub(super) fn hold_front(front: &HeldFront) {
-    front.hold(|| (ForegroundLock::take(), Instant::now()));
-}
-
-/// Right after it: the app may handle it a moment later.
-pub(super) fn settle_front(front: &HeldFront) {
-    // (Not slept in `ask`: the session must be able to end it meanwhile.)
-    if let Some((true, since)) = front.ask(|(lock, since)| (lock.0, *since)) {
-        std::thread::sleep(LOCK_AT_LEAST.saturating_sub(since.elapsed()));
-    }
-    front.end();
-}
 
 impl ForegroundLock {
     pub(super) fn take() -> ForegroundLock {

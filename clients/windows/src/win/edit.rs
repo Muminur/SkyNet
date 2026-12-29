@@ -6,6 +6,8 @@
 //! (SendMessageTimeoutW, Remarks). The field's own text is never asked for,
 //! only its length.
 
+use std::time::Instant;
+
 use skynet_client_core::privacy::TargetBinding;
 use skynet_client_core::protocol::SECURE_FIELD_ELEMENT;
 use skynet_client_core::safety::STOPPED_BY_USER;
@@ -19,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::HSTRING;
 
 use super::ax::{MAYBE_ACTED, NOT_ACTED};
-use super::input::{HeldFront, ancestry, hold_front, owned_by, settle_front};
+use super::input::{ForegroundLock, ancestry, owned_by};
 use super::probe;
 use crate::{secure, uia};
 
@@ -124,7 +126,7 @@ fn takes_text(h: HWND, target: TargetBinding, stopped: &dyn Fn() -> bool) -> Res
 /// Adds `text` at the end of the edit control `h`. `password`: the whole
 /// check for a password field, through UI Automation. `begin`: right before
 /// the text goes out; false when it was given up on meanwhile. The text is
-/// sent once at most, with the foreground locked (`front`): a message that was not answered may still be handled.
+/// sent once at most: a message that was not answered may still be handled.
 pub(super) fn insert(
     h: HWND,
     target: TargetBinding,
@@ -132,7 +134,6 @@ pub(super) fn insert(
     stopped: &dyn Fn() -> bool,
     password: &mut dyn FnMut() -> Option<bool>,
     begin: &mut dyn FnMut() -> bool,
-    front: &HeldFront,
 ) -> Result<(), String> {
     takes_text(h, target, stopped)?;
     let style = style(h);
@@ -158,13 +159,14 @@ pub(super) fn insert(
     }
     let wide = HSTRING::from(text.as_str());
     // An app may move its focus when its text changes, which activates its window.
-    hold_front(front);
+    let (lock, since) = (ForegroundLock::take(), Instant::now());
     send(h, EM_REPLACESEL, 1, wide.as_ptr() as isize).map_err(|why| match why {
         Unsent::Refused => REFUSED,
         Unsent::Unanswered => MAYBE_ACTED,
     })?;
     let after = send(h, WM_GETTEXTLENGTH, 0, 0).map_err(|_| NOT_COUNTED)?;
-    settle_front(front);
+    lock.keep(since);
+    drop(lock);
     // SAFETY: a plain query on a window handle.
     let plain = !is_rich(h) && unsafe { IsWindowUnicode(h) }.as_bool();
     uia::all_taken(&text, uia::EditCounts { before, after, limit, plain })

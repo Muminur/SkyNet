@@ -347,68 +347,63 @@ impl Login {
     }
 
     /// Fills the user name and presses "Show or hide" by number while another
-    /// program is in front, twice each: as SkyNet does it, with the foreground
-    /// locked, and by the same UI Automation call without that. Tells how often
-    /// the app came to the front.
-    fn check_front(&self, bg: &mut Bg, helper: &Helper) {
+    /// program is in front: as SkyNet does it, and by the same UI Automation call
+    /// with the foreground locked, as SkyNet has it for a click. Told, not
+    /// required: on GitHub's runner the app came to the front each time, with the
+    /// lock too, which is why SkyNet does not take it here.
+    fn watch_front(&self, bg: &mut Bg, helper: &Helper) {
         let begun = Instant::now();
         let other = Fixture::shown(&[]);
-        let mut came = Vec::new();
-        for round in 1..=2 {
-            for (what, locked) in [("type", false), ("type", true), ("press", false), ("press", true)] {
-                self.behind(helper);
-                // SAFETY: a plain call, from the process that is in front, on its fixture.
-                let _ = unsafe { SetForegroundWindow(other.hwnd) };
-                pump(300);
-                assert_eq!(root(foreground()), other.hwnd, "{}: another program is in front", self.what);
-                // Whether Windows would lock it for this process now. SkyNet asks the same way.
-                // SAFETY: plain calls.
-                let granted = unsafe {
-                    let lock = LockSetForegroundWindow(LSFW_LOCK);
-                    let _ = LockSetForegroundWindow(LSFW_UNLOCK);
-                    lock.map_err(|e| e.code())
-                };
-                let trace;
-                if locked {
-                    let (_, table) = self.read(bg);
-                    let named = |e: &&AxElement| match what {
-                        "type" => e.id.as_deref() == Some(self.user),
-                        _ => e.role == "button" && e.id.as_deref() == Some(self.button),
-                    };
-                    let element = table.iter().find(named).unwrap_or_else(|| panic!("no {what} in {table:?}"));
-                    let action = if what == "type" { AxAction::Insert("+".into()) } else { AxAction::Press };
-                    trace = FrontTrace::start();
-                    let via = bg.b.ax.act(self.target, element, &action);
-                    assert!(via.is_ok(), "{}: {what}: {via:?}", self.what);
-                } else {
-                    let element = self.element(if what == "type" { self.user } else { self.button });
-                    trace = FrontTrace::start();
-                    // SAFETY: pattern calls on an element of the app this test started.
-                    unsafe {
-                        if what == "type" {
-                            let p: IUIAutomationValuePattern = element.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
-                            p.SetValue(&BSTR::from("someone")).unwrap();
-                        } else {
-                            let p: IUIAutomationInvokePattern = element.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
-                            p.Invoke().unwrap();
-                        }
+        for (what, locked) in [("type", false), ("type", true), ("press", false), ("press", true)] {
+            self.behind(helper);
+            // SAFETY: a plain call, from the process that is in front, on its fixture.
+            let _ = unsafe { SetForegroundWindow(other.hwnd) };
+            pump(300);
+            assert_eq!(root(foreground()), other.hwnd, "{}: another program is in front", self.what);
+            let mut granted = None;
+            let trace;
+            if locked {
+                let element = self.element(if what == "type" { self.user } else { self.button });
+                trace = FrontTrace::start();
+                // SAFETY: pattern calls on an element of the app this test
+                // started, and the lock, let go of below.
+                unsafe {
+                    granted = Some(LockSetForegroundWindow(LSFW_LOCK).map_err(|e| e.code()));
+                    if what == "type" {
+                        let p: IUIAutomationValuePattern = element.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
+                        p.SetValue(&BSTR::from("someone")).unwrap();
+                    } else {
+                        let p: IUIAutomationInvokePattern = element.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
+                        p.Invoke().unwrap();
                     }
                 }
-                pump(400);
-                let seen = trace.finish();
-                let first = seen.iter().find(|(_, h)| probe::pid_of(probe::hwnd(*h)) == self.target.pid);
-                eprintln!(
-                    "{}, round {round}: {what} #N, {}; Windows grants the lock: {granted:?}; came to the front: {:?}",
-                    self.what,
-                    if locked { "SkyNet, with the lock" } else { "the bare call, without" },
-                    first.map(|(at, _)| at),
-                );
-                came.push((what, locked, first.is_some()));
+            } else {
+                let (_, table) = self.read(bg);
+                let named = |e: &&AxElement| match what {
+                    "type" => e.id.as_deref() == Some(self.user),
+                    _ => e.role == "button" && e.id.as_deref() == Some(self.button),
+                };
+                let element = table.iter().find(named).unwrap_or_else(|| panic!("no {what} in {table:?}"));
+                let action = if what == "type" { AxAction::Insert("+".into()) } else { AxAction::Press };
+                trace = FrontTrace::start();
+                let via = bg.b.ax.act(self.target, element, &action);
+                assert!(via.is_ok(), "{}: {what}: {via:?}", self.what);
             }
+            pump(400);
+            if locked {
+                // SAFETY: undoes the lock taken above.
+                let _ = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
+            }
+            let seen = trace.finish();
+            let first = seen.iter().find(|(_, h)| probe::pid_of(probe::hwnd(*h)) == self.target.pid);
+            eprintln!(
+                "{}: {what} #N, {}; came to the front: {:?}",
+                self.what,
+                granted.map_or("as SkyNet does it".to_string(), |g| format!("the same call, the lock granted: {g:?}")),
+                first.map(|(at, _)| at),
+            );
         }
         eprintln!("{}: the front was watched in {:?}", self.what, begun.elapsed());
-        let with: Vec<_> = came.iter().filter(|(_, locked, came)| *locked && *came).collect();
-        assert!(with.is_empty(), "{}: it came to the front in spite of the lock: {came:?}", self.what);
         self.behind(helper);
     }
 
@@ -593,7 +588,7 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     assert_eq!(user(&mut bg).value.as_deref(), Some("someone else"), "{}", login.what);
     // That was behind a window of this process, which is also the one that asks
     // UI Automation. For a person it is another program's window.
-    login.check_front(&mut bg, &helper);
+    login.watch_front(&mut bg, &helper);
     assert_eq!(login.length(), length, "the password changed");
 
     // "Show password": text on the screen, so an ordinary field.

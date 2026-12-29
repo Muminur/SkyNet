@@ -45,7 +45,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::BSTR;
 
-use super::input::{self, HeldFront, hold_front, nothing_found, settle_front};
+use super::input::{self, nothing_found};
 use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
@@ -215,13 +215,8 @@ impl Accessibility for WinAx {
         let (element, action) = (element.clone(), action.clone());
         let claim = Claim::default();
         let theirs = claim.clone();
-        let front = HeldFront::default();
-        let held = front.clone();
-        let acted = self.on_thread(reader, target.pid, ACT_DEADLINE, move |r| {
-            r.act(target, &element, &action, &theirs, &held)
-        });
-        front.end(); // also when the app has not answered, or never will
-        acted.unwrap_or_else(|why| Err(not_answered(why, &claim).into()))
+        self.on_thread(reader, target.pid, ACT_DEADLINE, move |r| r.act(target, &element, &action, &theirs))
+            .unwrap_or_else(|why| Err(not_answered(why, &claim).into()))
     }
 
     fn cut(&self) -> bool {
@@ -855,7 +850,6 @@ impl Reader {
         element: &AxElement,
         action: &AxAction,
         claim: &Claim,
-        front: &HeldFront,
     ) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)
@@ -881,7 +875,7 @@ impl Reader {
             if let Some(h) = edit {
                 let act = uia::plan_act(&e, action, None, true)?;
                 if let UiaAct::EditText(text) = &act {
-                    self.type_by_message(&live, h, target, text, claim, front)?;
+                    self.type_by_message(&live, h, target, text, claim)?;
                 }
                 return Ok(act.via());
             }
@@ -927,13 +921,8 @@ impl Reader {
         if !claim.begin() {
             return Err(NOT_ACTED.into());
         }
-        if self.background {
-            // An app may come to the front when its button is pressed or its
-            // field is filled this way.
-            hold_front(front);
-        }
         // SAFETY: pattern calls on a live element of the bound target.
-        let acted = unsafe {
+        unsafe {
             match &act {
                 UiaAct::Invoke => live
                     .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -956,9 +945,8 @@ impl Reader {
                     .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
                 UiaAct::EditText(_) => return Err("bad_command: element takes no text".into()), // done above
             }
-        };
-        settle_front(front);
-        acted.map_err(err("act"))?;
+        }
+        .map_err(err("act"))?;
         Ok(act.via())
     }
 
@@ -970,7 +958,6 @@ impl Reader {
         target: TargetBinding,
         text: &str,
         claim: &Claim,
-        front: &HeldFront,
     ) -> Result<(), String> {
         let stopped = super::stop_watch(self.stop.clone());
         #[cfg(test)]
@@ -990,7 +977,7 @@ impl Reader {
             }
             claim.begin()
         };
-        edit::insert(h, target, text, &stopped, &mut password, &mut begin, front)
+        edit::insert(h, target, text, &stopped, &mut password, &mut begin)
     }
 }
 
@@ -1324,7 +1311,7 @@ pub(super) mod tests {
             let claim = Claim::default();
             claim.give_up();
             reader.asked.clear();
-            reader.act(self.target, element, &AxAction::Insert("x".into()), &claim, &HeldFront::default())
+            reader.act(self.target, element, &AxAction::Insert("x".into()), &claim)
         }
 
         /// The live element of a control, and it as the last read stored it.
@@ -1563,7 +1550,7 @@ pub(super) mod tests {
         let (role, title, label) = (n.role.clone(), n.title.clone(), n.label.clone());
         let element = AxElement { role, title, label, id: n.id.clone(), x, y, w, h, ..Default::default() };
         reader.asked.clear();
-        reader.act(window.target, &element, &AxAction::Insert("x".into()), &Claim::default(), &HeldFront::default())
+        reader.act(window.target, &element, &AxAction::Insert("x".into()), &Claim::default())
     }
 
     /// Moves a control where the window does not show it, its size kept.
@@ -1809,7 +1796,7 @@ pub(super) mod tests {
         let (table, _) = element_table(nodes, window.target, [400, 300]);
         let element = table.iter().find(|e| e.id.as_deref() == Some(&*id.to_string())).expect("it was listed");
         reader.asked.clear();
-        reader.act(window.target, element, &AxAction::Insert(text.into()), &Claim::default(), &HeldFront::default())
+        reader.act(window.target, element, &AxAction::Insert(text.into()), &Claim::default())
     }
 
     fn units(h: HWND) -> usize {
