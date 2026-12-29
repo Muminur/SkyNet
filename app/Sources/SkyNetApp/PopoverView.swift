@@ -358,7 +358,7 @@ struct PopoverView: View {
         }
         .frame(height: 24)
         .accessibilityElement(children: .combine)
-        .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", s.totalMs / 1000)) seconds")
+        .accessibilityValue("\(s.spokenStatus), \(String(format: "%.1f", s.totalMs / 1000)) seconds")
     }
 
     var recent: some View {

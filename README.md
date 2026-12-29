@@ -102,7 +102,7 @@ You need macOS 14 or later on Apple silicon. The app is unsigned and Apple has n
 3. **Allow it.** Open **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about SkyNet. If the button is not there, try to open SkyNet again first.
 4. **Confirm** that you want to open it. macOS may ask for your password. After that it opens like any other app.
 
-Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.** Choose Dry-run in the app if you only want to see a plan.
+Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. Version 0.3.1 and older start in Background mode, which acts: choose Dry-run there if you only want to see a plan. An update does not change the mode you use.
 
 ### 🐧 Download for Linux (preview)
 
@@ -115,7 +115,7 @@ SKYNET_PROVIDER=fake:demo SKYNET_DECIDER=local ./SkyNet-linux-x86_64.AppImage --
 
 This runs the scripted Demo model, which needs no key and clicks nothing. Dry-run is the default. Without FUSE, put `APPIMAGE_EXTRACT_AND_RUN=1` in front of the command. Options and limits: [`clients/README.md`](clients/README.md#linux-client).
 
-On Wayland, your desktop first asks to share the screen. That path has never been run, so it may fail; an X11 session is the one that was tested, on a virtual screen.
+On Wayland, your desktop first asks to share the screen. Sharing the whole screen is tested in Dry-run on a virtual screen of Mutter, GNOME's compositor, on GitHub's machine, with a stand-in for the dialog that asks you. A full GNOME, KDE or wlroots desktop has not been run, nor has `--private` on Wayland. X11 is tested more widely, also on a virtual screen.
 
 The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
 

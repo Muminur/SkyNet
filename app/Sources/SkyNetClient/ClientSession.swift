@@ -36,15 +36,16 @@ public struct SessionConfig {
     /// alongside the action: the action never waits for it to land.
     public var flyToTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
-    /// nil = by mode: on for drive and dry-run, off for background (the user
-    /// keeps working while SkyNet acts inside another app; Esc twice still
-    /// stops everything).
+    /// nil = by mode: on for drive only. In background the user keeps working
+    /// while SkyNet acts inside another app, and a dry run posts nothing to
+    /// take over from; Esc twice still stops everything.
     public var interruptOnUserInput: Bool? = nil
     /// Guide never acts, so the user's own clicks (following the pointer)
     /// never stop it.
-    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background && mode != .guide) }
+    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode == .drive) }
     /// How much pointer motion counts as a takeover (Settings > Safety).
-    /// Applies in Drive and Dry-run; Background keeps Standard.
+    /// Applies in Drive, and in Dry-run when `interruptOnUserInput` is on;
+    /// Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
     /// Live mode: play the agent's voice (brain -> client PCM). Off for skynet-client.
