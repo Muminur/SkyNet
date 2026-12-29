@@ -2046,6 +2046,32 @@ fn unchanged_frames_are_not_sent_again_until_the_heartbeat() {
     assert_eq!(state.borrow().grabbed.len(), 5, "every cycle still looks");
 }
 
+/// The screen is at rest after a command: the brain is told at once, with the
+/// heartbeat it knows, and only when the picture really is the same.
+#[test]
+fn a_screen_at_rest_is_told_with_a_heartbeat() {
+    use skynet_client_core::looks::Look;
+    use skynet_client_core::displays::DisplayRule;
+    use skynet_client_core::frame_gate::{COLS, ROWS};
+
+    let grid = vec![80u8; COLS * ROWS];
+    let state = desk::State { grid: Some(grid.clone()), ..Default::default() };
+    let (mut c, mut brain, state) = desk_session(DisplayRule::Fixed, false, state);
+    assert!(c.capture_once().unwrap());
+    frame_meta(&mut brain);
+    assert!(c.capture_after(true).unwrap());
+    assert_eq!(c.last_look(), Look::Same);
+    let meta = frame_meta(&mut brain);
+    assert_eq!((meta["seq"].clone(), meta["changed_rect"].clone()), (json!(2), json!([])));
+    assert!(!c.capture_once().unwrap() && brain.idle(), "once");
+    let mut drawn = grid;
+    drawn[10 * COLS + 9] = 120;
+    state.borrow_mut().grid = Some(drawn);
+    assert!(c.capture_after(true).unwrap());
+    assert_eq!(c.last_look(), Look::Changed);
+    assert_eq!(frame_meta(&mut brain)["changed_rect"], json!([45, 50, 5, 5]), "a change is one all the same");
+}
+
 #[test]
 fn frames_without_a_grid_are_always_sent() {
     use skynet_client_core::displays::DisplayRule;

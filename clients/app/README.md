@@ -15,7 +15,7 @@ and the theme.
 | Show / hide shortcut | `shortcut.rs` | Ctrl+Alt+S, or another in Settings > General: shows SkyNet from anywhere, or hides it with History and Memory |
 | Changes | `changes.rs` | When a changed setting, key, mode or app reaches the running session: never before the disclosure is accepted, after the running task, or at once when it takes something away from SkyNet |
 | History, Memory, notes | `history.rs`, `memory.rs`, `userfile.rs`, `journal.rs`, `notes.rs`, `panels.rs` | Past tasks and their actions, the local memory sent as `memory.set`, per-app notes through the brain |
-| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due. After a command it looks sooner (50 ms, then every 80 ms until two looks are the same, for 0.6 s at most: `looks.rs` of the core), so the brain sees what it did |
+| Session | `session.rs` | The core `Client` against the brain on its own thread; frames are captured only while a request runs, up to four a second, and an unchanged screen is not sent again (once a second as a heartbeat). It waits for the brain, and stops waiting for a request of yours (Stop included) or when the next frame is due. After a command it looks sooner (50 ms, then every 80 ms until the screen is at rest, for about 0.6 s at most: `looks.rs` of the core), so the brain sees what it did, and tells the brain that the screen is at rest |
 | Monitors | `monitors.rs` | Which monitor is shared: the pointer's on the whole screen, the app's or the one picked in Settings in Background |
 | Confirm pill | `pill.rs` | The question in full (the pill grows with it), Cancel and Allow, and "Cancels in 3 s"; running out of time means no, hovering pauses. Esc twice and Stop say no at once; Allow answers only the question on screen, and only once it has been there for half a second; a no is never taken back; and the window you worked in gets the keyboard back first |
 | Disclosure | `disclosure.rs` | Shown once before anything is shared |
@@ -184,7 +184,10 @@ desktop.
 **Unchanged frames.** While a request runs the screen is looked at four
 times a second; a frame is sent only when something changed (a 256 x 160
 luma grid, as on the Mac, `core/src/frame_gate.rs`) or once a second as a
-heartbeat, and its `changed_rect` says where.
+heartbeat, and its `changed_rect` says where. When a command changed the
+screen and two looks after it, the second at least 160 ms later, find the same
+picture, that heartbeat goes out at once: the brain waits for it. Not while Live
+is on.
 
 **Password fields.** Before a line types or presses a key in Background or
 Drive, the brain asks the client where the keys would go (`focus.kind`:

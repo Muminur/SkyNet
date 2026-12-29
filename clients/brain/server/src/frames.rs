@@ -30,6 +30,53 @@ pub struct Frame {
 /// for: its word (`media.frame.meta`) comes right behind the pixels.
 pub const META_WAIT_S: f64 = 0.25;
 
+/// A part of the picture that moves by itself (a spinner, a ticker, a small
+/// video): so many changes since the model was asked, the last at most a second
+/// ago, all within one area no bigger than this share of the picture. Fewer may
+/// be an app that still draws, and a video that fills the window says nothing
+/// about the rest.
+const MOVING_CHANGES: usize = 3;
+const MOVING_LATELY_S: f64 = 1.0;
+const MOVING_SHARE: f64 = 0.25;
+/// Pixels a change may reach past the area.
+const MOVING_MARGIN: i64 = 8;
+
+/// The area that moves by itself (`FrameRing::moving`), in frame pixels, and
+/// the picture it was seen in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moving {
+    /// Left, top, right, bottom.
+    area: [i64; 4],
+    size: (u32, u32),
+    region: Option<[f64; 4]>,
+    windows: Option<u32>,
+}
+
+impl Moving {
+    /// Everything that changed in `f` lies in the area.
+    fn holds(&self, f: &Frame) -> bool {
+        let m = MOVING_MARGIN;
+        f.changed
+            && self.sees(f)
+            && rect_of(f).is_some_and(|[l, t, r, b]| {
+                l >= self.area[0] - m && t >= self.area[1] - m && r <= self.area[2] + m && b <= self.area[3] + m
+            })
+    }
+
+    /// The same view: no window came or went, nothing was resized.
+    fn sees(&self, f: &Frame) -> bool {
+        (self.size, self.region, self.windows) == ((f.width, f.height), f.region, f.windows)
+    }
+}
+
+/// Where `f` changed: left, top, right, bottom.
+fn rect_of(f: &Frame) -> Option<[i64; 4]> {
+    match f.changed_rect.as_deref() {
+        Some(&[x, y, w, h]) => Some([x, y, x.saturating_add(w), y.saturating_add(h)]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FrameRing {
     frames: VecDeque<Frame>,
@@ -142,6 +189,44 @@ impl FrameRing {
         pairs.find(|(a, b)| a.jpeg != b.jpeg).map(|(_, b)| b.t)
     }
 
+    /// The screen changed after a line (`changed_after`) and has come to rest:
+    /// the newest frame is one of which the client says that it shows the same
+    /// picture (a heartbeat; `Looks::tells_rest`). Its seq, and the seq of the
+    /// frame with the change.
+    pub fn rest_after(&self, t: f64, client_t: Option<f64>) -> Option<(u64, u64)> {
+        let rest = self.newest().filter(|f| f.changed_rect.as_ref().is_some_and(Vec::is_empty))?;
+        let change = self.frames.iter().rev().find(|f| f.changed)?;
+        (self.pending.is_none() && rest.seq > change.seq && shows_after(change, t, client_t)).then_some((rest.seq, change.seq))
+    }
+
+    /// The part of the picture that has been moving by itself since `since`,
+    /// when the model was asked: nobody has done anything since.
+    pub fn moving(&self, since: f64, now: f64) -> Option<Moving> {
+        let last = self.newest()?;
+        let of = |area| Moving { area, size: (last.width, last.height), region: last.region, windows: last.windows };
+        let changes: Vec<&Frame> = self.frames.iter().filter(|f| f.changed && f.t > since).collect();
+        let lately = changes.last().is_some_and(|f| now - f.t <= MOVING_LATELY_S);
+        if changes.len() < MOVING_CHANGES || !lately || !changes.iter().all(|f| of([0; 4]).sees(f)) {
+            return None;
+        }
+        let rects: Vec<[i64; 4]> = changes.iter().map(|f| rect_of(f)).collect::<Option<_>>()?;
+        let all = rects.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+        let share = (all[2] - all[0]) as f64 * (all[3] - all[1]) as f64;
+        (share <= MOVING_SHARE * last.width as f64 * last.height as f64).then(|| of(all))
+    }
+
+    /// `last_differing_t` for what changed outside `moving`, once a line had an
+    /// effect there. None: no such effect was seen (it may lie in that area, or
+    /// still come), so nothing is left out.
+    pub fn last_outside_t(&self, moving: &Moving, t: f64, client_t: Option<f64>) -> Option<f64> {
+        let mut changes = self.frames.iter().filter(|f| f.changed && !moving.holds(f));
+        if !changes.any(|f| shows_after(f, t, client_t)) {
+            return None;
+        }
+        let mut pairs = self.frames.iter().zip(self.frames.iter().skip(1)).rev();
+        pairs.find(|(a, b)| a.jpeg != b.jpeg && !moving.holds(b)).map(|(_, b)| b.t)
+    }
+
     /// Whether any frame, changed or not, shows the screen after `t` (the
     /// same cut as `changed_after`): the stream is alive, so a screen that
     /// did not change after a line really did not.
@@ -226,6 +311,69 @@ pub(crate) mod tests {
         r.overdue(0.7 + META_WAIT_S);
         assert_eq!(r.changes, 5);
         assert_eq!(r.changed_after(0.6, None).map(|f| f.seq), Some(7));
+    }
+
+    /// A ring with frames at these times: their bytes, and what the client said changed.
+    fn told(frames: &[(f64, &str, &[i64])]) -> FrameRing {
+        let mut r = FrameRing::new(16);
+        r.push(frame(1, 0.0, b"first", true));
+        r.told(1, None);
+        for (i, (t, jpeg, rect)) in frames.iter().enumerate() {
+            let seq = i as u64 + 2;
+            let differs = r.newest().unwrap().jpeg.as_slice() != jpeg.as_bytes();
+            r.push(frame(seq, *t, jpeg.as_bytes(), differs));
+            r.get_mut(seq).unwrap().changed_rect = Some(rect.to_vec());
+            r.told(seq, Some(rect));
+        }
+        r
+    }
+
+    #[test]
+    fn the_client_says_that_the_screen_is_at_rest_after_a_line() {
+        let page: &[i64] = &[0, 0, 900, 600];
+        let r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
+        assert_eq!(r.rest_after(0.5, None), Some((3, 2)));
+        assert_eq!(r.rest_after(1.1, None), None, "the change was there before the line");
+        // A caret in it is no change.
+        assert_eq!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None), Some((3, 2)));
+        // Nothing changed yet, or it changed again since.
+        assert_eq!(told(&[(1.0, "caret", &[]), (1.2, "caret", &[])]).rest_after(0.5, None), None);
+        assert_eq!(told(&[(1.0, "a", page), (1.2, "a", &[]), (1.3, "b", page)]).rest_after(0.5, None), None);
+        let mut r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
+        r.push(frame(9, 1.3, b"b", true));
+        assert_eq!(r.rest_after(0.5, None), None, "nobody has said yet what the newest one shows");
+    }
+
+    #[test]
+    fn an_area_that_moves_by_itself_is_known_and_bounded() {
+        let spin: &[i64] = &[100, 100, 48, 48];
+        let turns = [(1.0, "a", spin), (1.25, "b", spin), (1.5, "c", spin)];
+        let r = told(&turns);
+        let m = r.moving(0.5, 1.6).expect("a spinner");
+        assert_eq!(m.area, [100, 100, 148, 148]);
+        assert_eq!(r.moving(1.1, 1.6), None, "two changes may be an app that still draws");
+        assert_eq!(r.moving(0.5, 2.6), None, "it stopped");
+        let video: &[i64] = &[0, 0, 1000, 600];
+        assert_eq!(told(&[(1.0, "a", video), (1.25, "b", video), (1.5, "c", video)]).moving(0.5, 1.6), None);
+        let far: &[i64] = &[1200, 650, 40, 40];
+        assert_eq!(told(&[(1.0, "a", spin), (1.25, "b", far), (1.5, "c", spin)]).moving(0.5, 1.6), None);
+
+        // A line at 1.6. What it did outside the area counts, and what moves in it since does not.
+        let text: &[i64] = &[300, 300, 90, 20];
+        let after = |more: &[(f64, &'static str, &'static [i64])]| {
+            let mut all = turns.to_vec();
+            all.extend(more);
+            told(&all).last_outside_t(&m, 1.6, None)
+        };
+        const SPIN: &[i64] = &[100, 100, 48, 48];
+        assert_eq!(after(&[(1.7, "d", SPIN), (1.8, "e", SPIN)]), None, "nothing seen of it yet");
+        assert_eq!(after(&[(1.7, "d", &[300, 300, 90, 20]), (1.8, "e", SPIN), (1.9, "f", SPIN)]), Some(1.7));
+        // One rect for both: what the line did is in it.
+        assert_eq!(after(&[(1.7, "d", &[100, 100, 290, 220]), (1.8, "e", SPIN)]), Some(1.7));
+        // A window came: it is another picture.
+        let mut r = told(&[turns.as_slice(), &[(1.7, "d", text), (1.8, "e", spin)]].concat());
+        r.get_mut(6).unwrap().windows = Some(2);
+        assert_eq!(r.last_outside_t(&m, 1.6, None), Some(1.8));
     }
 
     #[test]

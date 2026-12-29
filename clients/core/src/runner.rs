@@ -402,7 +402,7 @@ impl Captures {
         began: Duration,
         elapsed: &mut impl FnMut() -> Duration,
     ) -> Result<Option<bool>, String> {
-        let looked = c.capture_once();
+        let looked = c.capture_after(self.looks.tells_rest(began));
         let now = elapsed();
         self.looks.looked(began, now, c.last_look());
         if c.target_gone() {

@@ -158,7 +158,7 @@ SECTIONS = (
 
 # The cases of benchmarks/windows/local-overhead.json, in words.
 WINDOWS_CASES = {
-    "background-type-1turn": "Background, typing, one model call",
+    "background-type-1turn": "Background, typing, the action and `done` in one reply (one model call; two since 0.4.0)",
     "background-type-3turns": "Background, typing, three model calls",
     "background-type-3turns-slowtree": "the same in an app whose elements are slow to read",
     "drive-notepad-3turns": "Drive, Notepad, three model calls",

@@ -7,7 +7,16 @@ from skynet.act.ax import AXElement
 from skynet.act.executor import Executor, ExecResult
 from skynet.act.quartz import DryRunBackend
 from skynet.brain import Brain, BrainConfig, timing_table
-from skynet.brain.loop import DONE_TURNS, LOST_STUCK, LOST_TURNS, QUIET_LEAST_S, TALK_STUCK, TALK_TURNS, UNSEEN_DONE
+from skynet.brain.loop import (
+    DONE_TURNS,
+    LOST_STUCK,
+    LOST_TURNS,
+    QUIET_LEAST_S,
+    TALK_STUCK,
+    TALK_TURNS,
+    UNSEEN_DONE,
+    not_run_again,
+)
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
 from skynet.decide.fake import FakeDecider
@@ -816,6 +825,37 @@ def test_a_done_that_always_comes_with_another_action_ends_unverified():
     assert "without seeing the result of its last action (it said so 4 times in a row)" in result.error
 
 
+def test_the_same_lines_written_with_done_again_run_once():
+    again = 'click 10 10\ndone "saved"\n'
+    brain, provider, backend = _local([again] * 8, max_turns=8)
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "unverified" and len(provider.calls) == DONE_TURNS and len(clicks(backend)) == 1
+    assert UNSEEN_DONE in _context(provider, 1)
+    for i in (2, 3):
+        assert not_run_again(["click 10 10"]) in _context(provider, i)
+
+    # It looks, and says so.
+    brain, provider, backend = _local([again, again, 'done "saved"\n'])
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "done" and len(provider.calls) == 3 and len(clicks(backend)) == 1
+
+    # Once more on purpose: without `done` it runs, also after it was not run with it.
+    for scripts in ([again, "click 10 10\n"], [again, again, "click 10 10\n"]):
+        brain, provider, backend = _local([*scripts, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == 2, scripts
+
+    # Lines that differ run, all of them, in order.
+    for reply, n in (
+        ('click 10 10\nclick 30 30\ndone "saved"\n', 3),
+        ('click 10 11\ndone "saved"\n', 2),
+        ('say "Again."\nclick 10 10\ndone "saved"\n', 1),
+    ):
+        brain, provider, backend = _local([again, reply, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == n, reply
+
+
 def test_a_done_the_check_never_accepts_ends_the_run():
     brain, provider, _, _ = _live('done "booked"\n', max_turns=20)
     result = asyncio.run(brain.run("book it"))
@@ -976,11 +1016,69 @@ def test_the_next_turn_waits_for_new_pixels_to_come_to_rest():
     asyncio.run(go())
 
 
+PAGE, SPIN, TEXT = [0, 0, 1000, 600], [1100, 20, 48, 48], [200, 200, 300, 20]
+
+
+def _quiet_for(before, after):
+    """How long `_quiet` waits (ms) after a line, while the client sends these
+    frames: when (ms after the line), the bytes, and what changed."""
+    brain, _, _, _ = _live("click 10 10\n", decider=LocalDecider())
+    ring = brain.ring
+
+    def show(jpeg, rect):
+        f = Frame(jpeg.encode(), 1280, 831, brain.clock.now(), changed=ring.newest().jpeg != jpeg.encode())
+        ring.push(f)
+        f.meta["changed_rect"] = rect
+        ring.told(f)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        ring.push(Frame(b"first", 1280, 831, brain.clock.now(), changed=True))
+        ring.told(ring.newest())
+        asked = brain.clock.now()
+        await asyncio.sleep(0.03)
+        for jpeg, rect in before:
+            show(jpeg, rect)
+            await asyncio.sleep(0.03)
+        brain._moving = ring.moving(asked, brain.clock.now())
+        brain._last_dispatch_t = brain.clock.now()
+        start = loop.time()
+        await asyncio.sleep(0.02)
+        for at, jpeg, rect in after:
+            loop.call_at(start + at / 1000, show, jpeg, rect)
+        await asyncio.sleep(0.05)
+        await brain._quiet(None)
+        return 1000 * (loop.time() - start)
+
+    return asyncio.run(go())
+
+
+def test_the_next_turn_starts_when_the_client_says_the_screen_is_at_rest():
+    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "page", [])]) < 300
+    # With a caret that blinked meanwhile.
+    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "caret", [])]) < 300
+    # A client that never says so (an older one, or macOS), and a picture that is only the one from before the line.
+    assert 310 < _quiet_for([], [(50, "page", PAGE)]) < 500
+    assert 350 < _quiet_for([], [(50, "caret", []), (100, "caret", [])]) < 500
+
+
+def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
+    spun = [("a", SPIN), ("b", SPIN), ("c", SPIN)]
+    spins = [(at, f"spin {at}", SPIN) for at in range(150, 1300, 100)]
+    beside = [(50, "typed", TEXT), *spins]
+    assert 310 < _quiet_for(spun, beside) < 500
+    assert _quiet_for([], beside) > 950, "it only began with the line"
+    assert _quiet_for(spun, spins) > 950, "what the line did may lie in it, or still come"
+    video = [(jpeg, PAGE) for jpeg, _ in spun]
+    assert _quiet_for(video, [(50, "typed", TEXT), *[(at, j, PAGE) for at, j, _ in spins]]) > 950
+
+
 def test_the_two_brains_tell_the_model_the_same():
     """planner.rs has no Python to share these words with."""
     source = Path(__file__).parents[1] / "clients/brain/server/src/planner.rs"
     rust = re.sub(r"\\\n\s*", "", source.read_text(encoding="utf-8").replace("\r\n", "\n")).replace('\\"', '"')
-    for words in (UNSEEN_DONE, STALE_HINT, *RECOVERY_HINTS.values()):
+    again = not_run_again(["X"]).removeprefix("X")
+    for words in (again, UNSEEN_DONE, STALE_HINT, *RECOVERY_HINTS.values()):
         assert words in rust, words
 
 

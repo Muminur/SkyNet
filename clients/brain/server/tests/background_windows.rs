@@ -944,6 +944,52 @@ fn a_done_that_always_comes_with_another_action_ends_the_task_unverified() {
     assert!(said.contains("without seeing the result of its last action") && said.contains("4 times in a row"), "{said}");
 }
 
+/// A weak model that writes its whole reply again when its `done` was not taken
+/// would click, or type the text, four times.
+#[test]
+fn the_same_lines_written_with_done_again_run_once() {
+    let local = |m: &Mock| brain_with(m, "{}", "local", "0.5");
+    let task = |replies: &[&str]| {
+        let (m, b, mut raw) =
+            start_on(replies.iter().map(|r| chat(r)).collect(), session_data("background", "windows"), local);
+        (raw.clicks_show, raw.presses_blink, raw.after_type) = (true, true, Some(Frame::Other));
+        let state = ask(&mut raw, "greet them")["data"]["state"].as_str().unwrap().to_string();
+        (m, b, raw, state)
+    };
+    let all = "click 200 300\ntype \"hello\"\ndone \"typed\"\n";
+    let (m, _b, raw, state) = task(&[all; 9]);
+    assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("stopped", 4, 2), "{:?}", raw.acted());
+    let (code, said) = stop_message(&raw);
+    assert!(code == "unverified" && said.contains("4 times in a row"), "{said}");
+    assert!(context(&m, 1).contains("You wrote done in the same reply as an action"));
+    for i in [2, 3] {
+        let told = context(&m, i);
+        assert!(told.contains("already ran and was not run again.") && told.contains("write it without done"), "{told}");
+    }
+
+    // It looks, and says so: done.
+    let (m, _b, raw, state) = task(&[all, all, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 3, 2));
+
+    // One more Tab on purpose: written without `done` it runs, also after it was not run with it.
+    let (tab, again) = ("press tab\ndone \"moved\"\n", "press tab\n");
+    let (m, _b, raw, state) = task(&[tab, again, "done \"moved\"\n"]);
+    assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 3, 2));
+    let (m, _b, raw, state) = task(&[tab, tab, again, "done \"moved\"\n"]);
+    assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 4, 2));
+
+    // Lines that differ run, all of them and in order; so do the same ones with more after them.
+    let other = "click 200 300\ntype \"hello, world\"\ndone \"typed\"\n";
+    let (_m, _b, raw, state) = task(&[all, other, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), raw.acted().len()), ("done", 4));
+    assert!(raw.acted()[2].starts_with("click") && raw.acted()[3].contains("world"), "{:?}", raw.acted());
+    let more = "click 200 300\ntype \"hello\"\npress tab\ndone \"typed\"\n";
+    let (_m, _b, raw, state) = task(&[all, more, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), raw.acted().len()), ("done", 5), "{:?}", raw.acted());
+    let (_m, _b, raw, state) = task(&[all, "click 200 300\ndone \"typed\"\n", "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), raw.acted().len()), ("done", 3), "{:?}", raw.acted());
+}
+
 /// Nothing was posted for a refused line, so nothing on screen can answer it:
 /// the next model request does not wait for the screen. A call that may have
 /// acted before it failed still gets the whole wait.

@@ -20,6 +20,17 @@ const UNTIL_STILL_AT_MOST: Duration = Duration::from_millis(600);
 /// A command that has changed nothing for this long is not waited for: the
 /// usual looks will find what it does later.
 const NOTHING_CHANGED: Duration = Duration::from_millis(200);
+/// The change that a usual look finds this long after the command, the first
+/// since, is taken for what it did: close looks follow it too. (The brain
+/// waits 1.5 s for it.)
+const LATE: Duration = Duration::from_millis(1500);
+/// Two looks in a row that find the last change unchanged, the second at least
+/// this long after it, and the screen is at rest. One is not enough: an app that
+/// draws in two parts 150 ms apart would be told to be done after the first.
+const AT_REST: Duration = Duration::from_millis(160);
+/// The brain is told that the screen is at rest (`Looks::tells_rest`) only this
+/// soon after the last change: by then it goes on without being told.
+const WORTH_TELLING: Duration = Duration::from_millis(300);
 
 /// What one look at the screen found (`Client::last_look`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,7 +56,12 @@ struct After {
     /// When the look was due that the command brought forward. The looks every
     /// `FRAME_EVERY` go on from it, so none of them comes later for the extra ones.
     rhythm: Duration,
-    changed: bool,
+    /// Since when the looks follow closely; None: they do not (nothing changed so far).
+    close: Option<Duration>,
+    /// When the look began that found the last change, and whether one since
+    /// then found the same picture.
+    changed: Option<Duration>,
+    same: bool,
 }
 
 impl Default for Looks {
@@ -72,10 +88,20 @@ impl Looks {
         self.after.as_ref().is_some_and(|a| now < a.rhythm)
     }
 
+    /// Whether a look taken at `now` that finds the same picture again shows
+    /// that the screen is at rest after a command, and the brain is to be told
+    /// (`Client::capture_after`): it waits for that. Never without a command
+    /// that changed something.
+    pub fn tells_rest(&self, now: Duration) -> bool {
+        self.after.as_ref().is_some_and(|a| {
+            a.same && a.changed.is_some_and(|c| (AT_REST..WORTH_TELLING).contains(&now.saturating_sub(c)))
+        })
+    }
+
     pub fn command_ran(&mut self, now: Duration) {
         let rhythm = self.after.as_ref().map_or(self.due, |a| a.rhythm);
         self.due = self.due.min(now + AFTER_COMMAND);
-        self.after = Some(After { command: now, rhythm, changed: false });
+        self.after = Some(After { command: now, rhythm, close: Some(now), changed: None, same: false });
     }
 
     /// A look took from `began` to `now`. One that took long (an app slow to
@@ -94,20 +120,39 @@ impl Looks {
             self.due = first.max(now + took);
             return;
         }
-        let since = now.saturating_sub(after.command);
-        after.changed |= found == Look::Changed;
-        let settled = match found {
-            Look::Changed => false,
-            // Nothing new at all may only mean that the app has not drawn yet.
-            Look::Same => after.changed || since >= NOTHING_CHANGED,
+        let mut next = now + UNTIL_STILL.max(took);
+        let goes_on = match found {
+            Look::Changed => {
+                if after.changed.is_none() && after.close.is_none() {
+                    after.close = Some(began); // what the command did, seen late
+                }
+                (after.changed, after.same) = (Some(began), false);
+                after.close.is_some_and(|since| now.saturating_sub(since) < UNTIL_STILL_AT_MOST)
+            }
+            Look::Same => match after.changed {
+                Some(changed) => {
+                    let rests = after.same && began.saturating_sub(changed) >= AT_REST;
+                    after.same = true;
+                    // Not later than the look that can tell (a usual one may have come between).
+                    next = next.min((changed + AT_REST).max(now + took));
+                    !rests && next.saturating_sub(changed) < WORTH_TELLING
+                }
+                None => {
+                    // Nothing new at all may only mean that the app has not drawn yet.
+                    if now.saturating_sub(after.command) >= NOTHING_CHANGED {
+                        after.close = None;
+                    }
+                    now.saturating_sub(after.command) < LATE
+                }
+            },
             // Without a way to compare, every look would be sent.
-            Look::Nothing | Look::Unknown => true,
+            Look::Nothing | Look::Unknown => false,
         };
-        if settled || since >= UNTIL_STILL_AT_MOST {
-            self.due = self.due.min(after.rhythm);
+        self.due = self.due.min(after.rhythm);
+        if !goes_on {
             self.after = None;
-        } else {
-            self.due = (now + UNTIL_STILL.max(took)).min(after.rhythm);
+        } else if after.close.is_some() {
+            self.due = self.due.min(next);
         }
     }
 }
@@ -135,15 +180,80 @@ mod tests {
     }
 
     #[test]
-    fn the_looks_after_a_command_go_on_until_two_are_the_same() {
-        // The app draws at once: seen at 50, still at 130, then every 250 ms.
+    fn the_looks_after_a_command_go_on_until_the_screen_is_at_rest() {
+        // The app draws at once: seen at 50, still at 130 and at 210, then every 250 ms.
         let once = |t: Duration| if t < ms(100) { Look::Changed } else { Look::Same };
-        assert_eq!(looks_after_a_command(ms(0), ms(1100), once), [50, 130, 250, 500, 750, 1000]);
+        assert_eq!(looks_after_a_command(ms(0), ms(1100), once), [50, 130, 210, 250, 500, 750, 1000]);
         // It draws in steps for 200 ms: each step is seen, and the end of it.
         let steps = |t: Duration| if t < ms(250) { Look::Changed } else { Look::Same };
-        assert_eq!(looks_after_a_command(ms(0), ms(700), steps), [50, 130, 210, 250, 500]);
+        assert_eq!(looks_after_a_command(ms(0), ms(700), steps), [50, 130, 210, 250, 330, 370, 500]);
         // Nothing happens: three extra looks, and the usual rhythm.
         assert_eq!(looks_after_a_command(ms(0), ms(700), |_| Look::Same), [50, 130, 210, 250, 500]);
+    }
+
+    /// When the brain is told that the screen is at rest after a command at 0
+    /// that came just after a look: the looks that say so, and when each change
+    /// was seen. `drawn`: when the app draws.
+    fn rest_told(took: Duration, drawn: &[u64], command: bool) -> (Vec<u64>, Vec<u64>) {
+        let mut looks = Looks::default();
+        if command {
+            looks.command_ran(ms(0));
+        }
+        let (mut told, mut seen, mut shown) = (vec![], vec![], 0);
+        while looks.due() < ms(3000) {
+            let began = looks.due();
+            let at = began.as_millis() as u64;
+            let now = drawn.iter().filter(|d| **d <= at).count();
+            let found = if now > shown { Look::Changed } else { Look::Same };
+            if now > shown {
+                (shown, _) = (now, seen.push(at));
+            } else if looks.tells_rest(began) {
+                told.push(at);
+            }
+            looks.looked(began, began + took, found);
+        }
+        (told, seen)
+    }
+
+    #[test]
+    fn the_brain_is_told_once_that_the_screen_is_at_rest() {
+        // Two equal looks after the last change, 80 ms apart.
+        assert_eq!(rest_told(ms(0), &[20], true), (vec![210], vec![50]));
+        assert_eq!(rest_told(ms(0), &[20, 100], true), (vec![290], vec![50, 130]));
+        // In two parts 150 ms apart: not after the first one.
+        for first in 0..500 {
+            let (told, seen) = rest_told(ms(0), &[first, first + 150], true);
+            assert!(told.iter().all(|t| *t > first + 150), "{first}: {told:?} {seen:?}");
+        }
+        // An app that takes its time: seen by a usual look, then as closely.
+        let (told, seen) = rest_told(ms(0), &[400], true);
+        assert_eq!((told, seen), (vec![660], vec![500]));
+        // Slow to look at: the brain does not wait that long, so nothing is told.
+        assert_eq!(rest_told(ms(120), &[20], true).0, [] as [u64; 0]);
+    }
+
+    #[test]
+    fn nothing_is_told_of_a_screen_nobody_changed() {
+        // No command, or none that did anything, or nothing for so long that it was not the command.
+        assert_eq!(rest_told(ms(0), &[300, 900], false).0, [] as [u64; 0]);
+        assert_eq!(rest_told(ms(0), &[], true).0, [] as [u64; 0]);
+        assert_eq!(rest_told(ms(0), &[2300], true).0, [] as [u64; 0]);
+        // A request, whose picture was just taken, starts the usual rhythm.
+        let mut looks = Looks::default();
+        looks.command_ran(ms(0));
+        looks.looked(ms(50), ms(50), Look::Changed);
+        looks.looked(ms(130), ms(130), Look::Same);
+        assert!(looks.tells_rest(ms(210)));
+        looks.start(ms(140));
+        assert!(!looks.tells_rest(ms(210)));
+        // A screen that never rests is never told to.
+        let mut looks = Looks::default();
+        looks.command_ran(ms(0));
+        while looks.due() < ms(3000) {
+            let at = looks.due();
+            assert!(!looks.tells_rest(at));
+            looks.looked(at, at, Look::Changed);
+        }
     }
 
     #[test]

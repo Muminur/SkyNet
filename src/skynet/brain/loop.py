@@ -59,6 +59,7 @@ from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
+from ..capture.ring import Moving
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
@@ -119,10 +120,30 @@ UNSEEN_DONE = (
     "You wrote done in the same reply as an action, so you have not seen its result. Look at the new screenshot: "
     "if the task is complete, reply with done alone; otherwise continue."
 )
+
+
+def not_run_again(lines: list[str]) -> str:
+    """What the model is told when it wrote the same action lines and `done`
+    once more: they are not run a second time."""
+    return (
+        f"{'; '.join(lines)} already ran and was not run again. Look at the new screenshot: if the task is "
+        "complete, reply with done alone. If you want it once more, write it without done."
+    )
+
+
+def acts(cmd: Command) -> bool:
+    """A line that acts on the app. `move` and `release` are part of a drag, and
+    a `move` alone may open a menu."""
+    return cmd.verb in MUTATING or cmd.verb in ("move", "release")
+
+
 # After an action the next turn is planned from a picture at rest (planner.rs
 # QUIET_LEAST, QUIET, QUIET_MOST): no new pixels for QUIET_LEAST_S; while the
 # early step_done question is out, no change for QUIET_S; QUIET_MOST_S at most.
 # Longer than the 250 ms between two pictures of a client that sends four a second.
+# A client that looks more often says itself when the screen is at rest
+# (FrameRing.rest_after), and what keeps moving by itself is not waited for
+# (FrameRing.moving).
 QUIET_LEAST_S = 0.3
 QUIET_S = 0.4
 QUIET_MOST_S = 1.0
@@ -535,6 +556,18 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        # The part of the picture that was moving by itself before this turn's first action.
+        self._moving: Moving | None = None
+        # The client said with this frame (seq) that the screen is at rest
+        # since the frame of the other: that one's elements are read already.
+        self._rest: tuple[int, int] | None = None
+        # This turn's action lines, and whether each ran.
+        self._turn_acts: list[tuple[str, bool]] = []
+        # Those of a turn whose `done` was not taken because nobody had seen
+        # what they did (UNSEEN_DONE), all of them run; and the ones written
+        # again, with `done`, that were not run a second time.
+        self._unseen_acts: list[str] = []
+        self._again: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._repeat_warning: str | None = None  # for the next prompt, unless the screen moves first
@@ -1665,7 +1698,10 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        # A frame that only says that the screen is at rest shows the same
+        # picture: its elements were read for the frame that brought it.
+        seq = self._rest[1] if self._rest and self._rest[0] == frame.seq else frame.seq
+        self.table = await self.elements.wait_for(seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1772,7 +1808,13 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                if acts(cmd) and not self._turn_acts and hasattr(self.ring, "moving"):
+                    self._moving = self.ring.moving(request_t, self.clock.now())
                 await self._dispatch(cmd, timing, frame, assessment, plan)
+                if acts(cmd):
+                    x = timing.extra
+                    ran = x.get("verdict") in ("allow", "confirm") and not x.get("error") and not x.get("skipped")
+                    self._turn_acts.append((cmd.as_written, ran))
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     self._turn_dropped = True
                     continue  # the lines left in the queue are skipped as interrupted
@@ -1796,11 +1838,50 @@ class Brain:
         cut: str | None = None  # why the reply ended too early (StreamTiming.cut)
 
         done_queued = False
+        # The last `done` was not taken: while the lines are the ones before it
+        # again, they wait here, with their clocks, for how the reply goes on.
+        held: list[tuple[Command, float, float | None]] = []
+        differs = not self._unseen_acts
+
+        def run_held() -> None:
+            """The lines held back run after all: the reply goes on differently."""
+            nonlocal differs
+            differs = True
+            lines = held[:]
+            held.clear()
+            for line in lines:
+                run_line(*line)
+
+        def holds_back(p: Command, now: float, ls: float | None) -> bool:
+            """Whether `p` waits. A second click, or a text typed twice, is not
+            wanted when exactly the same lines come with `done` again."""
+            if differs:
+                return False
+            same = sum(acts(c) for c, _, _ in held)
+            if p.verb == "done" and same == len(self._unseen_acts):
+                lines = held[:]
+                held.clear()
+                for line in lines:
+                    c = line[0]
+                    if acts(c):
+                        self.confirmed.append(
+                            f"{c.as_written} (skipped: it already ran, and done was written with it again)"
+                        )
+                        self._again.append(c.as_written)
+                    elif c.verb != "wait":
+                        run_line(*line)
+                return False
+            if acts(p) and same < len(self._unseen_acts) and self._unseen_acts[same] == p.as_written:
+                held.append((p, now, ls))
+                return True
+            if acts(p) or p.verb == "done":
+                run_held()
+                return False
+            if held:
+                held.append((p, now, ls))
+            return bool(held)
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
-            pt = getattr(self.provider, "timing", None)
-            headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
@@ -1808,6 +1889,7 @@ class Brain:
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
                 if isinstance(p, Rejected):
+                    run_held()
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
@@ -1828,28 +1910,35 @@ class Brain:
                     if REST_NOT_RUN not in self.feedback:
                         self.feedback.append(REST_NOT_RUN)
                     continue
-                if p.verb not in ("note", "task"):
-                    self._turn_question = p.verb == "say" and p.args["text"].rstrip().endswith(("?", "？", "؟"))
-                n_cmds += 1
-                self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
-                t = ActionTiming(
-                    turn=turn,
-                    index=n_cmds,
-                    command=p.raw,
-                    frame_t=obs_t,
-                    request_t=request_t,
-                    headers_t=headers_t,
-                    line_start_t=ls if ls is not None else now,
-                    line_done_t=now,
-                )
-                self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = self._gate_context()
-                plan = self._plan(p)
-                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                assessments.append(assessment)
-                queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
-                    done_queued = True
+                if not holds_back(p, now, ls):
+                    run_line(p, now, ls)
+
+        def run_line(p: Command, now: float, ls: float | None) -> None:
+            nonlocal n_cmds, done_queued
+            pt = getattr(self.provider, "timing", None)
+            headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
+            if p.verb not in ("note", "task"):
+                self._turn_question = p.verb == "say" and p.args["text"].rstrip().endswith(("?", "？", "؟"))
+            n_cmds += 1
+            self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+            t = ActionTiming(
+                turn=turn,
+                index=n_cmds,
+                command=p.raw,
+                frame_t=obs_t,
+                request_t=request_t,
+                headers_t=headers_t,
+                line_start_t=ls if ls is not None else now,
+                line_done_t=now,
+            )
+            self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
+            context = self._gate_context()
+            plan = self._plan(p)
+            assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+            assessments.append(assessment)
+            queue.put_nowait((p, t, assessment, plan))
+            if p.verb == "done":
+                done_queued = True
 
         guard = StreamGuard()
         try:
@@ -1911,6 +2000,7 @@ class Brain:
                 else:
                     cut = None  # its last line came whole
                     handle(parser.flush(), self.clock.now(), line_start)
+            run_held()  # the same lines without `done`: the model wants them once more
             model_ms = round(1000 * (self.clock.now() - request_t), 1)
             queue.put_nowait(None)
             await disp_task
@@ -2200,16 +2290,25 @@ class Brain:
     async def _quiet(self, early: asyncio.Task | None) -> None:
         """The model plans from the newest picture: let the app finish drawing
         first (QUIET_LEAST_S and the lines below it). `early`: the step_done
-        question on its way, if one is."""
+        question on its way, if one is. Without it, it ends at once when the
+        client says that the screen is at rest."""
         start = since = time.monotonic()
         changes = getattr(self.ring, "changes", None)
         last_t = getattr(self.ring, "last_differing_t", lambda: None)
+        acted = self.clock.now() if self._last_dispatch_t is None else self._last_dispatch_t
+        client_t = self._last_dispatch_client_t
+        rest_after = getattr(self.ring, "rest_after", lambda *_: None)
         while not self._says_done(early) and not self._stopping():
             now, last = time.monotonic(), last_t()
             if early is not None and not early.done():
                 rests = now - since >= QUIET_S
             else:
-                rests = last is None or self.clock.now() - last >= QUIET_LEAST_S
+                self._rest = rest_after(acted, client_t)
+                # Beside a spinner: what the action did elsewhere, and not
+                # sooner after it than on a still screen.
+                beside = self.ring.last_outside_t(self._moving, acted, client_t) if self._moving else None
+                last = last if beside is None else max(beside, acted)
+                rests = bool(self._rest) or last is None or self.clock.now() - last >= QUIET_LEAST_S
             if rests or now - start >= QUIET_MOST_S:
                 break
             await asyncio.sleep(0.02)
@@ -2455,6 +2554,7 @@ class Brain:
                     turn -= 1
                     continue
             self._turn_mutated = self._turn_posted = False
+            self._moving, self._turn_acts, self._again = None, [], []
             self._inspected = self._showed = self._refused_turn = False
             self._turn_dropped = self._turn_halted = self._turn_question = False
             self._turn_cut = None
@@ -2526,6 +2626,7 @@ class Brain:
             reread = False
             retries = 0
             await self._retry_over()
+            unseen_acts, self._unseen_acts = self._unseen_acts, []
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2598,7 +2699,7 @@ class Brain:
                 if (
                     self.cfg.verify_done
                     and not self.cfg.dry_run
-                    and self._turn_posted
+                    and (self._turn_posted or self._again)
                     and not self._judges_done()
                     and self._app_check() is None
                 ):
@@ -2607,7 +2708,13 @@ class Brain:
                     if await self._after_repeat(result):
                         break
                     if not last_done:
-                        self.feedback.append(UNSEEN_DONE)
+                        if self._again:
+                            self.feedback.append(not_run_again(self._again))
+                            self._unseen_acts = unseen_acts
+                        else:
+                            self.feedback.append(UNSEEN_DONE)
+                            if all(ran for _, ran in self._turn_acts):
+                                self._unseen_acts = [line for line, _ in self._turn_acts]
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary

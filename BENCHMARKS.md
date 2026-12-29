@@ -244,7 +244,7 @@ The time a task spends in the Windows app and the brain, from the request to the
 
 | case | before (ms) | after (ms) | change (ms) |
 |---|---:|---:|---:|
-| `background-type-1turn`: Background, typing, one model call | 315 | 284 | -32 |
+| `background-type-1turn`: Background, typing, the action and `done` in one reply (one model call; two since 0.4.0) | 315 | 284 | -32 |
 | `background-type-3turns`: Background, typing, three model calls | 756 | 517 | -239 |
 | `background-type-3turns-slowtree`: the same in an app whose elements are slow to read | 1355 | 1136 | -220 |
 | `drive-notepad-3turns`: Drive, Notepad, three model calls | 641 | 331 | -310 |

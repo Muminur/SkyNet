@@ -1399,7 +1399,8 @@ fn session<T: Transport>(
         // person have already sent.
         if (busy || live.on()) && now >= looks.due() && !(looks.extra(now) && (told || more)) {
             let from = c.log_mark();
-            let looked = c.capture_once();
+            // (Live sends its model frames at a pace of its own: it is told nothing.)
+            let looked = c.capture_after(busy && !live.on() && looks.tells_rest(now));
             let for_file = |l: &&String| l.starts_with(ELEMENTS_NOT_READ) || l.starts_with(CAPTURE_NOTE);
             for line in c.log_since(from).iter().filter(for_file) {
                 crate::applog::line(line);
