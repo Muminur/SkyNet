@@ -34,7 +34,7 @@ SECRETS = {
     "MACOS_NOTARY_KEY_ID": "MADEUPKEY1",
     "MACOS_NOTARY_ISSUER_ID": "00000000-made-up-issuer",
 }
-LOGIN = "/Users/me/login.keychain-db"
+LOGIN = "/Users/Shared/login.keychain-db"
 READS = "SKYNET_SIGN_ID SKYNET_NOTARY_PROFILE SKYNET_NOTARY_KEY SKYNET_NOTARY_KEY_ID SKYNET_NOTARY_ISSUER".split()
 
 
