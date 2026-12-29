@@ -70,6 +70,18 @@ stop shortcut the compositor did not bind) only dry-run and guide run.
 Portal calls time out (10 s for a call, 120 s for a dialog answer, 10 s for the
 first picture of the shared screen).
 
+A step the brain asks about (sending, deleting, paying) becomes a question in
+the terminal (`linux/src/ask.rs`). Only `yes` or `y` with Enter, typed after the
+question appeared and within 30 s, lets it run. Any other line, keys typed
+ahead, the end of input, Esc twice, the end of the time and a terminal that
+fails are a no. Nothing is asked, and the step is refused, unless standard
+input and the error output are the same terminal and the client is in its
+foreground. The step's words come from the model and the app: they stand on
+lines that begin with `  | `, characters that move the cursor or cannot be seen
+become `?`, and more than 200 characters are cut, with a note. The text a step
+would type is not shown, since it may be a password. A waiting question does not
+use up `--seconds`.
+
 While a task runs the client looks at the screen every 250 ms and right after
 each command: 50 ms after it, then every 80 ms until two looks are the same, for
 0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
@@ -98,6 +110,9 @@ What has run where:
   passes, and `pw.rs` type-checks against libpipewire. Of the Wayland
   portals only the stop shortcut runs there, against a stand-in portal
   (`linux/tests/portal_e2e.rs`); the AppImage script has run there (see the PR).
+- The terminal question: the Linux CI job runs it on a pseudo-terminal, with the
+  real binary and a stand-in brain (`linux/tests/ask_tty.rs`); its words are unit-tested on any OS. Nobody has
+  answered one by hand in a desktop's terminal yet.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 
@@ -108,4 +123,5 @@ the client, the brain or its metadata.
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 6.9.0 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+Rust, all OSes), `rustix` 1.1.6 (terminal calls), `pipewire` 0.9.2 (optional,
+needs libpipewire-0.3 and clang).

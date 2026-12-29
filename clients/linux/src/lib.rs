@@ -23,10 +23,14 @@
 //! `RunHooks.user_events`; acting modes are refused without a working stop
 //! monitor.
 //!
+//! A step that needs a yes is asked about in the terminal the client runs in
+//! ([`ask`]); without one it is refused.
+//!
 //! Everything OS-specific is behind `cfg(target_os = "linux")`; the rules
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
 //! mapping, portal parsing) are pure and tested on any OS.
 
+pub mod ask;
 pub mod atspi;
 pub mod ax;
 pub mod display;
@@ -53,7 +57,7 @@ use skynet_client_core::fakes;
 use skynet_client_core::privacy::TargetBinding;
 use skynet_client_core::protocol::Mode;
 use skynet_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use skynet_client_core::session::UserMonitor;
+use skynet_client_core::session::{Confirmer, UserMonitor};
 
 use crate::monitor::ChannelMonitor;
 
@@ -92,8 +96,9 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
     }
 }
 
-/// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+/// Run against the brain with the real Linux backends. `confirmer` answers
+/// what the brain asks; without one the answer is no.
+pub fn run_real(a: &Args, confirmer: Option<Confirmer>, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor)?;
     let hooks = RunHooks {
@@ -101,7 +106,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
     };
-    runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+    runner::run_asking(CLIENT_NAME, a, real.backends, hooks, confirmer, output)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -122,12 +127,16 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
+    let confirmer = ask::usable().then(ask::confirmer);
+    if a.text.is_some() && confirmer.is_none() {
+        eprintln!("No terminal to ask in: a step that needs your yes is refused.");
+    }
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        runner::run_asking(CLIENT_NAME, &a, backends, RunHooks::fake(), confirmer, print)
     } else {
         eprintln!("{}", disclosure(&a));
-        run_real(&a, print)
+        run_real(&a, confirmer, print)
     };
     runner::exit_code(result)
 }

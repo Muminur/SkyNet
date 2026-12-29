@@ -8,8 +8,11 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A step the brain asks about is refused, unless the binary gives a
+//! confirmer that asks the person ([`run_asking`]).
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -17,7 +20,8 @@ use crate::fakes;
 use crate::looks::Looks;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::safety::ConfirmPolicy;
+use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +176,20 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_asking(client_name, a, backends, hooks, None, output)
+}
+
+/// [`run_with_output`] with someone to ask: `confirmer` answers each step the
+/// brain wants a yes for (None: every one is refused). The time a question
+/// waits is the person's and does not count as the run's.
+pub fn run_asking(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    confirmer: Option<Confirmer>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -180,6 +198,9 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    if confirmer.is_some() {
+        cfg.confirm = ConfirmPolicy::Ask;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -201,9 +222,19 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    let waited = Rc::new(Cell::new(Duration::ZERO));
+    if let Some(mut confirmer) = confirmer {
+        let waited = waited.clone();
+        c.set_confirmer(Box::new(move |request, stop| {
+            let asked = Instant::now();
+            let approved = confirmer(request, stop);
+            waited.set(waited.get() + asked.elapsed());
+            approved
+        }));
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    let outcome = ask(&mut c, a.text.as_deref(), Duration::from_secs(a.seconds))?;
+    let outcome = ask(&mut c, a.text.as_deref(), Duration::from_secs(a.seconds), &waited)?;
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -233,8 +264,14 @@ pub fn run_with_output(
 }
 
 /// Send the request with the first picture, and wait for its task. The outer
-/// error: the request did not go out.
-fn ask<T: Transport>(c: &mut Client<T>, text: Option<&str>, budget: Duration) -> Result<Result<(), String>, String> {
+/// error: the request did not go out. `waited`: how long questions have waited
+/// for the person so far; it does not use up `budget`.
+fn ask<T: Transport>(
+    c: &mut Client<T>,
+    text: Option<&str>,
+    budget: Duration,
+    waited: &Cell<Duration>,
+) -> Result<Result<(), String>, String> {
     let start = Instant::now();
     first_frame(c, || start.elapsed())?;
     // A stop ends the look it falls into, which is no failure of the look.
@@ -244,8 +281,9 @@ fn ask<T: Transport>(c: &mut Client<T>, text: Option<&str>, budget: Duration) ->
         Some(_) if c.stopped() => Ok(Ok(())), // Esc twice before the request went out
         Some(text) => {
             c.send_text(text)?;
-            let start = Instant::now();
-            Ok(wait_for_task(c, budget, || start.elapsed()))
+            let (start, before) = (Instant::now(), waited.get());
+            let ran = || start.elapsed().saturating_sub(waited.get().saturating_sub(before));
+            Ok(wait_for_task(c, budget, ran))
         }
     }
 }
@@ -636,7 +674,7 @@ mod tests {
                 }
             });
             c.set_user_monitor(Box::new(move || std::mem::take(&mut *pressed.borrow_mut())));
-            let outcome = ask(&mut c, Some("open the file"), Duration::from_millis(1)).unwrap();
+            let outcome = ask(&mut c, Some("open the file"), Duration::from_millis(1), &Cell::default()).unwrap();
             assert_eq!(outcome, if stops { Ok(()) } else { Err(TASK_TIMEOUT.into()) });
             assert_eq!(*h.grabs.borrow(), 1, "the stop came with the first look");
             assert_eq!(c.stopped(), stops);
@@ -805,6 +843,55 @@ mod tests {
         assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
         assert_eq!((c.results.len(), c.dropped()), (1000, (1, 0)));
         assert_eq!(*grabs.borrow(), 2, "looked right after it");
+    }
+
+    /// A brain that asks about one step of the first request, and ends the
+    /// task half a second after the answer, which its thread returns.
+    fn asking_brain() -> (String, std::thread::JoinHandle<bool>) {
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}{}", listener.local_addr().unwrap(), crate::protocol::SESSION_PATH);
+        let brain = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let say = |ws: &mut tungstenite::WebSocket<_>, kind: &str, data: &serde_json::Value| {
+                ws.send(Message::text(encode(kind, Some("s_1"), 1.0, 1, data))).unwrap()
+            };
+            say(&mut ws, ev::SESSION_CREATED, &json!({"session": "s_1", "brain": "test"}));
+            loop {
+                let Message::Text(text) = ws.read().unwrap() else { continue };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if v["type"] == ev::INPUT_TEXT_APPEND {
+                    let asked = json!({"confirm_id": "k", "cmd_id": "c_1", "summary": "click 1 1", "countdown_s": 60});
+                    say(&mut ws, ev::CONFIRM_REQUEST, &asked);
+                } else if v["type"] == ev::CONFIRM_REPLY {
+                    std::thread::sleep(Duration::from_millis(500));
+                    say(&mut ws, ev::TASK_UPDATED, &json!({"task_id": 1, "state": "done", "title": "test"}));
+                    while ws.read().is_ok() {} // until the client has gone
+                    return v["data"]["approved"] == true;
+                }
+            }
+        });
+        (url, brain)
+    }
+
+    #[test]
+    fn waiting_for_an_answer_does_not_use_up_the_task_time() {
+        let run = |confirmer: Option<Confirmer>| {
+            let (url, brain) = asking_brain();
+            let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi", "--seconds", "1"])).unwrap();
+            let ran = run_asking("test", &a, fakes::backends(None).0, RunHooks::fake(), confirmer, |_| ());
+            (ran, brain.join().unwrap())
+        };
+        let slow = |answer: bool| -> Option<Confirmer> {
+            Some(Box::new(move |r, _| {
+                assert_eq!(r.summary, "click 1 1");
+                std::thread::sleep(Duration::from_secs(2));
+                answer
+            }))
+        };
+        assert_eq!(run(slow(true)), (Ok(()), true));
+        assert_eq!(run(slow(false)), (Ok(()), false));
+        assert_eq!(run(None), (Ok(()), false), "nobody to ask: refused");
     }
 
     #[test]

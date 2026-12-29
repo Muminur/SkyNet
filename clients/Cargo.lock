@@ -4132,9 +4132,11 @@ dependencies = [
  "futures-core",
  "jpeg-encoder",
  "pipewire",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "skynet-client-core",
+ "tungstenite",
  "x11rb",
  "zbus 6.9.0",
 ]
