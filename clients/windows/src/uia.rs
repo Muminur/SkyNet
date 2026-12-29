@@ -194,9 +194,19 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
     ]
 }
 
+/// The window that what was read from a listed top-level window is in: the
+/// root element's `own` (0 when it is no top-level window), else the `listed`
+/// one. A Store app is read from its CoreWindow, inside the listed frame.
+pub fn read_from(own: isize, listed: isize) -> isize {
+    if own != 0 { own } else { listed }
+}
+
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names. The one at exactly that place, enabled or not as `el` says:
+/// the session has looked at the window that one is in, and another window of
+/// the app can have its like a pixel off, or disabled at the same place. Else
+/// the first within a pixel. None when it is gone.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
@@ -208,6 +218,7 @@ pub fn locate<'a>(
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
+        exact: bool,
     ) -> Option<&'a UiaElement> {
         if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
@@ -219,7 +230,8 @@ pub fn locate<'a>(
             },
             start_time,
         );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
+        let off = if exact { 0 } else { 1 };
+        let close = |a: i64, b: i64| (a - b).abs() <= off;
         if n.role == el.role
             && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
                 == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
@@ -227,12 +239,14 @@ pub fn locate<'a>(
             && close(n.rect[1], el.y)
             && close(n.rect[2], el.w)
             && close(n.rect[3], el.h)
+            && (!exact || n.enabled == (el.enabled != Some(false)))
         {
             return Some(e);
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children.iter().find_map(|c| walk(c, el, start_time, target, exact))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    let first = |exact| roots.iter().find_map(|r| walk(r, el, start_time, target, exact));
+    first(true).or_else(|| first(false))
 }
 
 /// What the backend does through UI Automation for one action.
@@ -548,7 +562,7 @@ mod tests {
     }
 
     use super::*;
-    use skynet_client_core::privacy::element_table;
+    use skynet_client_core::privacy::{self, element_table};
 
     #[test]
     fn a_document_is_not_a_text_field() {
@@ -714,6 +728,80 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
+    }
+
+    /// A window of the app with an "OK" at `y`.
+    fn window_with_ok(window: isize, handle: usize, y: i64) -> UiaElement {
+        let part = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        UiaElement {
+            window,
+            children: vec![UiaElement { handle, ..part(control::BUTTON, "OK", [10, y, 40, 20]) }],
+            ..part(control::WINDOW, "Orders", [0, 0, 400, 300])
+        }
+    }
+
+    const ME: TargetBinding = TargetBinding { pid: 10, start_time: 99 };
+
+    /// The table of these windows as the session has it, and where each is.
+    fn placed(roots: &[UiaElement]) -> Vec<(AxElement, privacy::Place)> {
+        let nodes: Vec<AxNode> = roots.iter().map(|r| to_ax(r, &|_| Some(99))).collect();
+        let (table, places, _) = privacy::placed_table(&nodes, ME, [400, 300]);
+        table.into_iter().zip(places).collect()
+    }
+
+    /// The session has looked which window its element is in: that one is
+    /// acted on, not the one in the window in front, a pixel off.
+    #[test]
+    fn an_element_at_exactly_the_place_is_found_before_one_a_pixel_off() {
+        let start = |_: u32| Some(99);
+        let ok = |y| placed(&[window_with_ok(1, 7, y)])[0].0.clone();
+        for (front, behind) in [(11, 10), (10, 11), (10, 10)] {
+            let windows = [window_with_ok(1, 7, front), window_with_ok(2, 8, behind)];
+            let found = |y| locate(&windows, &ok(y), &start, ME).map(|e| e.handle);
+            assert_eq!(found(front), Some(7), "the first of those at the place");
+            assert_eq!(found(behind), Some(if front == behind { 7 } else { 8 }));
+        }
+        // None is exactly there: the first within a pixel, as an app that moved a little.
+        let windows = [window_with_ok(1, 7, 11), window_with_ok(2, 8, 9)];
+        assert_eq!(locate(&windows, &ok(10), &start, ME).map(|e| e.handle), Some(7));
+        assert!(locate(&windows, &ok(13), &start, ME).is_none());
+        // A password field, or another process, that is exactly there is none.
+        for hide in [|e: &mut UiaElement| e.is_password = true, |e: &mut UiaElement| e.process_id = 11] {
+            let mut windows = [window_with_ok(1, 7, 10), window_with_ok(2, 8, 11)];
+            hide(&mut windows[0].children[0]);
+            assert_eq!(locate(&windows, &ok(10), &start, ME).map(|e| e.handle), Some(8));
+            hide(&mut windows[1].children[0]);
+            assert!(locate(&windows, &ok(10), &start, ME).is_none());
+        }
+    }
+
+    /// The session's table lists what is enabled first.
+    #[test]
+    fn of_two_at_the_same_place_the_one_that_is_enabled_as_in_the_table_is_found() {
+        let mut windows = [window_with_ok(1, 7, 10), window_with_ok(2, 8, 10)];
+        windows[0].children[0].is_enabled = false;
+        let table = placed(&windows);
+        let found = |i: usize| locate(&windows, &table[i].0, &|_| Some(99), ME).map(|e| e.handle);
+        assert_eq!((table[0].0.enabled, found(0)), (None, Some(8)));
+        assert_eq!((table[1].0.enabled, found(1)), (Some(false), Some(7)));
+    }
+
+    #[test]
+    fn a_number_is_good_in_the_window_it_was_read_in_only() {
+        let place = |own, listed| placed(&[window_with_ok(read_from(own, listed), 7, 10)])[0].1.clone();
+        // A Store app: its CoreWindow is no top-level window, the frame is.
+        assert_eq!(place(0, 501), place(0, 501), "the same window, read again");
+        assert!(!place(0, 501).holds(&place(0, 502), "OK"), "its second window, maximized as well");
+        // An ordinary window is the listed one itself.
+        assert_eq!(read_from(501, 501), 501);
+        assert!(place(501, 501).holds(&place(501, 501), "OK") && !place(501, 501).holds(&place(502, 502), "OK"));
     }
 
     #[test]

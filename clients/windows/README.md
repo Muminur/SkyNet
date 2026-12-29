@@ -249,7 +249,9 @@ dialog also with the same title and text around it (only a percentage or a
 countdown may go on, and not one in a question): an "OK" in the next dialog is not the one the safety check
 judged. Any other change of a dialog's text gives `stale_target` too, also a
 harmless one such as the file name in a progress line, except for a "Cancel";
-the line can be written again for the new table. Keys and text need no position, only a frame from the last two
+the line can be written again for the new table. Of several alike, as in two
+maximized windows, the one at exactly that place is acted on (`uia::locate`),
+and the window that was compared is the one it is in. Keys and text need no position, only a frame from the last two
 minutes (or the newest one sent).
 
 Windows takes a low-level hook away when it once answers too late, and tells
