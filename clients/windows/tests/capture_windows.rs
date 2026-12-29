@@ -347,11 +347,13 @@ fn the_badge_and_the_drawings_are_on_screen_but_in_no_frame() {
     let box_at = inside([bx as i32 - 8, by as i32 - 8, bx as i32 + 208, by as i32 + 88]);
     let mut count = |what: &str| {
         pump(300);
-        c.look(1, &plan).unwrap();
+        let began = Instant::now();
+        let old = c.look(1, &plan).unwrap().taken.map(|t| began.saturating_duration_since(t));
         let img = c.pixels().expect("not encoded yet");
         assert!(img.width as f64 == bounds[2], "not scaled down: {}", img.width);
         let n = (others(img, badge_at, COVER), others(img, box_at, COVER));
-        eprintln!("{what}: {} pixels of the badge and {} of the drawing in the frame", n.0, n.1);
+        eprintln!("{what}: {} pixels of the badge and {} of the drawing in the frame; how old it says it is: {old:?}", n.0, n.1);
+        eprintln!("{}", c.times());
         n
     };
     assert_eq!(count("as SkyNet shows them"), (0, 0), "SkyNet is in its own picture");
@@ -359,8 +361,23 @@ fn the_badge_and_the_drawings_are_on_screen_but_in_no_frame() {
     let_be_captured(&badge);
     let_be_captured(&drawings);
     overlay.update(&scene, 0.1, Companion::Error, None); // both are painted again
-    let (b, d) = count("with the affinity taken off");
-    assert!(b > 300 && d > 300, "the test looks at the wrong place: {b}, {d}");
+    // When the overlay paints is its own thread's business, so it is waited
+    // for. What a look finds has to agree with a capture opened just then: if
+    // only that one has the overlay in it, the look gave an old picture.
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (b, d) = count("with the affinity taken off");
+        if b > 300 && d > 300 {
+            break;
+        }
+        let mut fresh = WinCapture::new(None).unwrap();
+        fresh.look(1, &plan).unwrap();
+        let img = fresh.pixels().unwrap();
+        let there = (others(img, badge_at, COVER), others(img, box_at, COVER));
+        eprintln!("a capture opened just now: {there:?}; the affinity: {:?}", (affinity(&badge), affinity(&drawings)));
+        assert!(there.0 <= 300 || there.1 <= 300, "the look gave an old picture: ({b}, {d}), a fresh one {there:?}");
+        assert!(Instant::now() < end, "the overlay is not where the test looks, or never painted: {there:?}");
+    }
 }
 
 #[test]
@@ -550,6 +567,42 @@ fn the_last_picture_of_an_animation_is_not_lost() {
     let now = at(c.pixels().unwrap(), r[0] + 420 - region[0] as i32, r[1] + 180 - region[1] as i32);
     eprintln!("the strip after it settled: {now:?}; {}", c.times());
     assert_eq!(now, [0, 255, 0], "an old picture stands for the screen");
+}
+
+/// How often in 4 rounds a look at the fixture's strip after an animation finds
+/// an old picture that says nothing newer is there (the look after it finds
+/// nothing new either): on the whole screen or in the app's own window.
+fn stale_after_an_animation(whole: bool) -> u32 {
+    let mut stale = 0;
+    for round in 0..4 {
+        let fx = Fixture::start(&["--topmost", "--clock=700"]);
+        let mut c = WinCapture::new((!whole).then_some(fx.target)).unwrap();
+        let bounds = c.display_bounds(1).unwrap();
+        let screen = plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+        let r = fx.window("SkyNetFixture").bounds;
+        let look = |c: &mut WinCapture| {
+            let region = if whole { c.look(1, &screen).map(|_| bounds).unwrap() } else { fx.look(c).1 };
+            at(c.pixels().unwrap(), r[0] + 420 - region[0] as i32, r[1] + 180 - region[1] as i32)
+        };
+        look(&mut c);
+        fx.wait_for("settled");
+        pump(300);
+        let (first, second) = (look(&mut c), look(&mut c));
+        eprintln!("round {round}, whole screen {whole}: the strip after it settled: {first:?}, then {second:?}; {}", c.times());
+        stale += u32::from(second != [0, 255, 0] || first != [0, 255, 0]);
+    }
+    stale
+}
+
+#[test]
+fn what_changed_between_two_looks_is_never_lost() {
+    let Some(_desktop) = enabled() else { return };
+    WinCapture::empty_pools(false);
+    let before = [true, false].map(stale_after_an_animation);
+    WinCapture::empty_pools(true);
+    let now = [true, false].map(stale_after_an_animation);
+    eprintln!("old pictures in 4 rounds [whole screen, one app]: {before:?} when pools are only emptied by a look, {now:?} now");
+    assert_eq!(now, [0, 0], "an old picture stands for the screen");
 }
 
 #[test]

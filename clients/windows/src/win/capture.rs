@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,46 @@ impl Queued {
     }
 }
 
+/// The newest picture Windows sent and nobody looked at yet. Windows drops
+/// pictures while all buffers of a pool are full, and sends nothing more once
+/// the screen stands still: what was read next would be an old picture, for
+/// good. So the pool is emptied whenever something arrives.
+#[derive(Default)]
+struct Inbox {
+    newest: Option<(Queued, SizeInt32)>,
+    count: u32,
+}
+
+/// Buffers of a pool: the picture a look works on, the one in the [`Inbox`],
+/// and one for Windows to draw the next into.
+const BUFFERS: i32 = 3;
+
+/// Off only in a test, which shows what is lost then.
+static EMPTIED: AtomicBool = AtomicBool::new(true);
+
+impl Inbox {
+    /// Keeps the newest picture of the pool. The error of a pool that failed.
+    fn drain(&mut self, pool: &Direct3D11CaptureFramePool) -> Option<windows::core::Error> {
+        loop {
+            match pool.TryGetNextFrame() {
+                Ok(f) => {
+                    self.count += 1;
+                    let queued = Queued(f);
+                    // A minimized or mid-resize window sends an empty frame:
+                    // skip it (Recreate would fail with E_INVALIDARG) and keep
+                    // the last frame, as for an unchanged screen.
+                    if let Ok(size) = queued.0.ContentSize()
+                        && frame::has_pixels(size.Width, size.Height)
+                    {
+                        self.newest = Some((queued, size));
+                    }
+                }
+                Err(e) => return Some(e).filter(|e| frame::failure(e.code().0)),
+            }
+        }
+    }
+}
+
 /// The newest picture of a stream during a look: still in the pool, or read
 /// back already (its pool was made again).
 struct Picture {
@@ -269,6 +309,7 @@ struct Stream {
     _item: GraphicsCaptureItem,
     closed: Arc<AtomicBool>,
     pool: Direct3D11CaptureFramePool,
+    inbox: Arc<Mutex<Inbox>>,
     session: GraphicsCaptureSession,
     size: SizeInt32,
     staging: Option<Staging>,
@@ -296,7 +337,7 @@ impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
         let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
+            Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, BUFFERS, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
@@ -305,11 +346,26 @@ impl Stream {
             Ok(())
         }))
         .map_err(err("closed event"))?;
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let theirs = inbox.clone();
+        pool.FrameArrived(&TypedEventHandler::new(
+            move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _: windows::core::Ref<windows::core::IInspectable>| {
+                if let Some(pool) = pool.as_ref()
+                    && EMPTIED.load(Ordering::SeqCst)
+                {
+                    // A failure is met again by the next look.
+                    theirs.lock().unwrap_or_else(|e| e.into_inner()).drain(pool);
+                }
+                Ok(())
+            },
+        ))
+        .map_err(err("arrived event"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             _item: item,
             closed,
             pool,
+            inbox,
             session,
             size,
             staging: None,
@@ -329,8 +385,7 @@ impl Stream {
         frame::stream_state(d3d.lost(), self.closed.load(Ordering::SeqCst), failed, self.read.elapsed())
     }
 
-    /// The newest frame, into `last`: drain what Windows queued, keep the
-    /// last, and wait a moment for a better one when it is from before the
+    /// The newest frame, into `last`: take it from the [`Inbox`], and wait a moment for a better one when it is from before the
     /// look or not whole ([`frame::enough`]). Waits longer for the first
     /// frame; later, an unchanged screen keeps the previous one at once. A
     /// stream that ended is an error, never "unchanged". `part_will_do`: take
@@ -345,27 +400,21 @@ impl Stream {
         let mut best: Option<Picture> = None;
         let mut found_old = false;
         loop {
-            let failed = loop {
-                match self.pool.TryGetNextFrame() {
-                    Ok(f) => {
-                        let queued = Queued(f);
-                        let size = queued.0.ContentSize().map_err(err("content size"))?;
-                        // A minimized or mid-resize window sends an empty frame:
-                        // skip it (Recreate would fail with E_INVALIDARG) and keep
-                        // the last frame, as for an unchanged screen.
-                        if frame::has_pixels(size.Width, size.Height) {
-                            best = Some(Picture {
-                                taken: queued.taken(),
-                                queued: Some(queued),
-                                read: None,
-                                size,
-                                whole: true, // looked at below, for the newest only
-                            });
-                        }
-                    }
-                    Err(e) => break Some(e).filter(|e| frame::failure(e.code().0)),
-                }
+            let (failed, newest) = {
+                let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                let failed = inbox.drain(&self.pool);
+                times.sent += std::mem::take(&mut inbox.count);
+                (failed, inbox.newest.take())
             };
+            if let Some((queued, size)) = newest {
+                best = Some(Picture {
+                    taken: queued.taken(),
+                    queued: Some(queued),
+                    read: None,
+                    size,
+                    whole: true, // looked at below
+                });
+            }
             if self.state(d3d, failed.is_some()) != frame::Stream::Keep {
                 return Err(Miss::Broken(match failed {
                     Some(e) => err("next frame")(e),
@@ -383,7 +432,7 @@ impl Stream {
                     p.read = Some(Self::read_back(d3d, &mut self.staging, queued, p.size, times)?);
                     p.queued = None;
                     self.pool
-                        .Recreate(&d3d.winrt, FORMAT, 2, p.size)
+                        .Recreate(&d3d.winrt, FORMAT, BUFFERS, p.size)
                         .map_err(err("recreate"))?;
                     self.size = p.size;
                 }
@@ -653,6 +702,12 @@ impl WinCapture {
     #[doc(hidden)]
     pub fn times(&self) -> &Timings {
         &self.times
+    }
+
+    /// For tests: whether pools are emptied between the looks ([`Inbox`]).
+    #[doc(hidden)]
+    pub fn empty_pools(on: bool) {
+        EMPTIED.store(on, Ordering::SeqCst);
     }
 
     /// For tests: the next look puts its frame together again.
