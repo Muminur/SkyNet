@@ -450,14 +450,17 @@ Windows is the main platform. The other two are previews, built and checked on G
   quit: the newest entries of both are kept (200 tasks, 12 remembered requests
   and 12 preferences). So an entry you delete in the file by hand while SkyNet
   runs comes back: quit SkyNet first. A change in the very instant of a save
-  can still be lost.
+  can still be lost. A changed file that SkyNet cannot understand may be half
+  written: it counts as damaged once it has stayed the same for 5 seconds, or
+  when you quit.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
   Settings and **Clear history** in the History window delete the renamed and
   half-written copies too. Clear history asks first and keeps only a task that
   is running. Until you quit, nothing from before the clear is merged back from
-  a file that another program restores. If SkyNet could not read the file and
+  a file that another program restores, and a file that holds nothing newer is
+  deleted when SkyNet next looks at it. If SkyNet could not read the file and
   it is missing when you clear it, it is removed when it comes back while
   SkyNet runs. A file that comes back after you quit is read again at the next
   start: delete it by hand.

@@ -85,16 +85,19 @@ enum TaskBook {
         }
     }
 
+    /// Older records have the brain's task id, which many tasks share.
+    static func key(_ t: TaskRecord) -> String { "\(t.id)|\(t.started.timeIntervalSinceReferenceDate)" }
+
     /// `tasks` with what history.json holds, newest first: the file could not
     /// be read until now, or another program changed it. Of a task in both,
     /// this session's own record stays, else the one that got further.
     static func merged(_ tasks: [TaskRecord], older held: [TaskRecord], session: String?) -> [TaskRecord] {
         let prefix = run(session: session, task: "")
-        let places = Dictionary(tasks.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let places = Dictionary(tasks.enumerated().map { (key($1), $0) }, uniquingKeysWith: { first, _ in first })
         func got(_ t: TaskRecord) -> (Int, Int) { (t.ended == nil ? 0 : 1, t.steps.count) }
         var all = tasks
         for t in held {
-            guard let i = places[t.id] else {
+            guard let i = places[key(t)] else {
                 all.append(t)
                 continue
             }
@@ -676,7 +679,8 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    /// The task that runs here, never one an earlier session or another Mac left open.
+    var current: TaskRecord? { TaskBook.activeIndex(session: brainSession, in: tasks).map { tasks[$0] } }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -1388,8 +1392,9 @@ final class AppState: ObservableObject {
     /// The last chance for what could not be saved in this run. A file with
     /// nothing to add to is not touched: no one would see what came of it.
     func saveBeforeQuit() {
+        history.quitting()
         if history.unsaved || history.changed { saveHistory() }
-        if memory.needsLoadAtQuit { _ = memory.load() }
+        if memory.needsLoadAtQuit { memory.loadAtQuit() }
     }
 
     // MARK: - Task bookkeeping
@@ -1411,7 +1416,7 @@ final class AppState: ObservableObject {
     /// "Clear history", once confirmed: every task goes but the one that runs,
     /// and the file with its renamed and half-written copies.
     func clearHistory() {
-        let running = TaskBook.activeIndex(session: brainSession, in: tasks).map { tasks[$0] }
+        let running = current
         clearedRuns.formUnion(tasks.compactMap { $0.id == running?.id ? nil : $0.run })
         try? history.clear(tasks)  // the notice names what could not be deleted
         tasks = running.map { [$0] } ?? []
@@ -1543,6 +1548,10 @@ final class HistoryStore {
     var url: URL { file.url }
     /// When the person last cleared it: no task from before then is merged back.
     private var cleared: Date?
+    /// What was cleared with a start after that (another Mac's clock is ahead).
+    private var clearedLater = Set<String>()
+    /// SkyNet quits: the next save is the last one.
+    func quitting() { file.quitting = true }
     /// Why the tasks it held are not shown, while that is so.
     var trouble: String? { file.trouble }
     private var on: Bool { !isUsers || Self.enabled }
@@ -1575,7 +1584,9 @@ final class HistoryStore {
     /// Forgets every task there is: the file goes, and any copy of it.
     func clear(_ tasks: [TaskRecord]) throws {
         guard on else { return }
-        cleared = ([Date()] + tasks.map(\.started)).max()
+        let now = Date()
+        cleared = now
+        clearedLater.formUnion(tasks.filter { $0.started > now }.map(TaskBook.key))
         unsaved = false
         try file.remove()
     }
@@ -1589,8 +1600,10 @@ final class HistoryStore {
         unsaved = !tasks.isEmpty
         do {
             if var held = try read() {
-                if let cleared { held.removeAll { $0.started <= cleared } }
+                let some = !held.isEmpty
+                if let cleared { held.removeAll { $0.started <= cleared || clearedLater.contains(TaskBook.key($0)) } }
                 let all = TaskBook.merged(tasks, older: held, session: session)
+                if some, all.isEmpty { file.discard() }  // it came back with only what was cleared
                 (merged, unsaved) = (all, !all.isEmpty)
             }
             // Never an empty file: one that is away for a moment would be
@@ -1612,10 +1625,7 @@ final class HistoryStore {
                 }
             }
             unsaved = false
-        } catch {
-            // The tasks stay in memory, the next save tries again, and `file` has a notice that says so.
-            if (merged ?? tasks).isEmpty { try? file.removeForgotten() }  // also when it came back unreadable
-        }
+        } catch {}  // the tasks stay in memory, the next save tries again, and `file` has a notice that says so
         return merged
     }
 

@@ -529,13 +529,99 @@ import Testing
     @Test @MainActor func aChangedFileThatIsDamagedIsSetAside() throws {
         let dir = scratch(), url = dir.appendingPathComponent("history.json")
         defer { try? fm.removeItem(at: dir) }
-        let state = app(dir)
+        var time: TimeInterval = 100
+        let state = app(dir, now: { time })
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "ours"))
         try Data("{nope".utf8).write(to: url)
         state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "later"))
+        time += UserFile.goneAfter
+        state.retryFiles(ready: [url])
         #expect(HistoryStore(url: url).load().map(\.title) == ["later", "ours"])
         #expect(try copies(dir).map { try Data(contentsOf: $0) } == [Data("{nope".utf8)])
         #expect(state.savedDataNotice?.contains("was kept as history.json.unreadable-") == true)
+    }
+
+    /// The other program writes in place: the first half is no damaged file.
+    @Test @MainActor func aFileThatIsStillBeingWrittenIsWaitedFor() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        var time: TimeInterval = 100
+        let state = app(dir, now: { time })
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "ours"))
+        let all = try JSONEncoder().encode([task("theirs", session: "mac2")])
+        for part in [Data(), all.prefix(10), all.prefix(20)] {
+            try part.write(to: url)
+            time += 4
+            state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "later"))
+            #expect(state.history.unread && state.history.unsaved)
+        }
+        #expect(try copies(dir).isEmpty)
+        try all.write(to: url)
+        state.retryFiles(ready: [url])
+        #expect(HistoryStore(url: url).load().map(\.title) == ["later", "ours", "theirs"])
+        #expect(try copies(dir).isEmpty && state.savedDataNotice == nil)
+    }
+
+    /// Restored with nothing else to save: also gone at the next start.
+    @Test @MainActor func aRestoredHistoryWithOnlyClearedTasksIsDeleted() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        var ahead = task("ahead", session: "mac2")
+        ahead.started = Date(timeIntervalSinceNow: 86_400)
+        _ = HistoryStore(url: url).save([ahead, task("old")], session: "old")
+        let before = try Data(contentsOf: url)
+        let state = app(dir)
+        #expect(state.tasks.count == 2)
+        state.clearHistory()
+        try before.write(to: url)
+        state.historyOpened()
+        #expect(state.tasks.isEmpty && !fm.fileExists(atPath: url.path) && state.savedDataNotice == nil)
+        // That clock does not hide what is new since.
+        var theirs = task("theirs", session: "mac2")
+        theirs.started = Date(timeIntervalSinceNow: 5)
+        try JSONEncoder().encode([ahead, theirs]).write(to: url)
+        state.saveBeforeQuit()
+        #expect(HistoryStore(url: url).load().map(\.title) == ["theirs"])
+    }
+
+    /// Cleared while away, back and still unreadable, with a new task to save.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aClearedHistoryThatComesBackUnreadableIsReplaced() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        try move(files, away: true)
+        state.clearHistory()
+        try move(files, away: false)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        #expect(!state.history.unsaved)
+        #expect(HistoryStore(url: files.history).load().map(\.title) == ["new"])
+    }
+
+    /// Old records share the brain's task ids: a merge never swaps one for another.
+    @Test func tasksThatShareAnOldIDAreAllKept() {
+        func old(_ title: String, at: Double, steps: Int) -> TaskRecord {
+            TaskRecord(id: "1", title: title, state: "done", started: Date(timeIntervalSince1970: at), mode: "guide",
+                       steps: (0..<steps).map { Step(id: "\($0)", line: "x", text: "x", status: .done) })
+        }
+        let a = old("a", at: 1, steps: 2), b = old("b", at: 2, steps: 5), c = old("c", at: 3, steps: 1)
+        #expect(TaskBook.merged([a, b], older: [a, b, c], session: "new") == [c, b, a])
+    }
+
+    /// Another Mac's open task is not shown as the one that runs here.
+    @Test @MainActor func onlyThisSessionsTaskIsCurrent() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "here"))
+        var theirs = task("there", session: "mac2", state: "active")
+        theirs.started = Date(timeIntervalSinceNow: 5)
+        try JSONEncoder().encode([theirs]).write(to: url, options: .atomic)
+        state.historyOpened()
+        #expect(state.tasks.map(\.title) == ["there", "here"] && state.current?.title == "here")
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "here"))
+        #expect(state.current == nil)
     }
 
     /// The person sees it in the popover's card for it, and the old tasks come

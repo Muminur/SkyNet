@@ -14,6 +14,11 @@ public final class MemoryStore {
             self.text = text
             self.at = at
         }
+
+        /// The same entry, one of them read from the file: it keeps whole seconds.
+        func isCopy(_ e: Entry) -> Bool {
+            text == e.text && at.timeIntervalSince1970.rounded(.down) == e.at.timeIntervalSince1970.rounded(.down)
+        }
     }
 
     public struct Contents: Codable, Equatable, Sendable {
@@ -38,6 +43,8 @@ public final class MemoryStore {
     public private(set) var unsaved = false
     /// When the person last cleared it: nothing from before then is merged back.
     private var cleared: Date?
+    /// What was cleared with a date after that (another Mac's clock is ahead).
+    private var clearedLater: [Entry] = []
 
     public static var defaultDirectory: URL {
         (TestRun.folder ?? FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(".skynet")
@@ -62,13 +69,21 @@ public final class MemoryStore {
             }
         }
         if !unsaved, !file.forgotten { try? readFile(late: true) }
+        // Set aside just now, or deleted by another program: written anew.
+        if !contents.isEmpty, !file.known, !file.unread { unsaved = true }
         if unsaved || file.forgotten { try? save() }  // forgotten: what came back may be in the file's place
         return contents
     }
 
     /// Quitting has something to do: save, merge what another program wrote,
     /// or remove a cleared file that came back.
-    public var needsLoadAtQuit: Bool { unsaved || file.forgotten || file.changed }
+    public var needsLoadAtQuit: Bool { unsaved || file.forgotten || file.changed || file.unread && !contents.isEmpty }
+
+    /// `load` for the last time, before SkyNet quits.
+    public func loadAtQuit() {
+        file.quitting = true
+        _ = load()
+    }
 
     /// Unless it is known: what the file holds joins what this run remembered,
     /// but for what was cleared. `late`: not at start, so the entries pass
@@ -81,10 +96,11 @@ public final class MemoryStore {
         guard let held = read else { return }
         func wanted(_ entries: [Entry]) -> [Entry] {
             guard let cleared else { return entries }
-            return entries.filter { $0.at > cleared }
+            return entries.filter { e in e.at > cleared && !clearedLater.contains { $0.isCopy(e) } }
         }
         contents.tasks = Self.merged(contents.tasks, with: wanted(held.tasks), late: late, cap: Self.maxTasks)
         contents.preferences = Self.merged(contents.preferences, with: wanted(held.preferences), late: late, cap: Self.maxPreferences)
+        if cleared != nil, contents.isEmpty, !held.isEmpty { file.discard() }  // only what was cleared
         // The file lacks something, or holds what it should not.
         if late, !contents.isEmpty, contents.tasks.map(\.text) != held.tasks.map(\.text)
             || contents.preferences.map(\.text) != held.preferences.map(\.text) { unsaved = true }
@@ -140,7 +156,9 @@ public final class MemoryStore {
 
     /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
-        cleared = ([Date()] + (contents.tasks + contents.preferences).map(\.at)).max()
+        let now = Date()
+        cleared = now
+        clearedLater += (contents.tasks + contents.preferences).filter { $0.at > now }
         contents = Contents()
         unsaved = false
         try file.remove()

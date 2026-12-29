@@ -272,6 +272,44 @@ import Testing
         #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("secret plan"))
     }
 
+    /// Damaged, or from a newer SkyNet: what is remembered is written anew.
+    @Test func aMemoryReplacedByADamagedOneIsNotLost() throws {
+        for quits in [false, true] {
+            let dir = try scratch()
+            defer { try? fm.removeItem(at: dir) }
+            var time: TimeInterval = 100
+            let m = MemoryStore(directory: dir, now: { time })
+            m.record(task: "ours")
+            try Data(#"{"version": 2, "tasks": []}"#.utf8).write(to: m.url)
+            if quits {
+                #expect(m.needsLoadAtQuit)
+                m.loadAtQuit()
+            } else {
+                #expect(m.load().tasks.map(\.text) == ["ours"] && m.unread)  // it may be half written
+                #expect(try copies(dir).isEmpty)
+                time += UserFile.goneAfter
+                _ = m.load()
+            }
+            #expect(try copies(dir).count == 1)
+            #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["ours"])
+        }
+    }
+
+    /// Nothing else to save: what was cleared is gone at the next start too.
+    @Test func aRestoredMemoryWithOnlyClearedEntriesIsDeleted() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), ahead = Date(timeIntervalSinceNow: 86_400)
+        m.record(task: "from a clock that is ahead", at: ahead)
+        try m.clear()
+        try replace(m.url, tasks: [("from a clock that is ahead", ahead), ("old", Date(timeIntervalSinceNow: -1000))])
+        #expect(m.load().isEmpty)
+        #expect(!fm.fileExists(atPath: m.url.path) && m.notice == nil)
+        // That clock does not hide what is new since.
+        try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5))])
+        #expect(m.load().tasks.map(\.text) == ["theirs"])
+    }
+
     // MARK: The file itself
 
     @Test func aChangeByAnotherProgramIsSeenAndOurOwnSaveIsNot() throws {

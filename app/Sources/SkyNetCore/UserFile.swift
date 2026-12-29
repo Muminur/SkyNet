@@ -64,6 +64,12 @@ public final class UserFile {
     public private(set) var forgotten = false
     /// The file as this run last read, wrote or removed it (nil: no file).
     private var seen: Stamp?
+    /// Another program changed it, and it was not understood since: maybe only
+    /// half written. What it was then, and when that was first seen.
+    private var half: (stamp: Stamp?, since: TimeInterval)?
+    private var rewritten = false
+    /// SkyNet quits: there is no time to wait for the other half.
+    public var quitting = false
     private let now: () -> TimeInterval
 
     /// Which file it is and when it changed; never what it holds.
@@ -113,7 +119,7 @@ public final class UserFile {
     public func read<T>(_ decode: (Data) throws -> T) throws -> T? {
         if changed {
             NSLog("SkyNet: another program changed %@", shownPath)
-            known = false
+            (known, rewritten) = (false, true)
         }
         guard !known else { return nil }
         let data: Data
@@ -133,17 +139,27 @@ public final class UserFile {
                 }
                 return nil
             }
-            unread = true
-            missingSince = nil
-            trouble = tell(.read, "cannot read \(shownPath): \(error.localizedDescription)",
-                           notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
-                               + "it is. SkyNet keeps trying while it runs.")
-            throw UserFileError.unreadable
+            if forgotten {  // back, and cleared before: not wanted, readable or not
+                discard()
+                return nil
+            }
+            try cannotRead(error.localizedDescription)
         }
         let value: T
         do {
             value = try decode(data)
         } catch {
+            if forgotten {
+                discard()
+                return nil
+            }
+            // Another program may still be writing it: only one that stays
+            // the same for a while is damaged.
+            if rewritten, !quitting {
+                let since = half.flatMap { $0.stamp == there ? $0.since : nil } ?? now()
+                half = (there, since)
+                if now() - since < Self.goneAfter { try cannotRead("another program changed it, and it is not complete") }
+            }
             // Never the error's own text: it can quote the file.
             try setAside(error as? UserFileError == .newer ? "a newer SkyNet wrote it" : "it is not what SkyNet writes")
             return nil
@@ -151,8 +167,37 @@ public final class UserFile {
         if unread { NSLog("SkyNet: %@ can be read again", shownPath) }
         (known, seen) = (true, there)
         (unread, trouble) = (false, nil)
+        (rewritten, half) = (false, nil)
         over(.read)
+        if forgotten {  // back: the caller drops what was cleared
+            forgotten = false
+            over(.delete)
+        }
         return value
+    }
+
+    /// The file is there: it is left alone and tried again.
+    private func cannotRead(_ why: String) throws -> Never {
+        unread = true
+        missingSince = nil
+        trouble = tell(.read, "cannot read \(shownPath): \(why)",
+                       notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
+                           + "it is. SkyNet keeps trying while it runs.")
+        throw UserFileError.unreadable
+    }
+
+    /// Deletes the file, which came back with nothing but what was cleared.
+    /// The copies stay: they may be from after that.
+    public func discard() {
+        try? FileManager.default.removeItem(at: url)
+        (known, seen) = (true, Stamp(url))  // one that cannot be deleted is replaced by the next save
+        (unread, trouble, missingSince, forgotten) = (false, nil, nil, false)
+        (rewritten, half) = (false, nil)
+        over(.read, .save, .delete)
+        guard Self.isThere(url) else { return }
+        logged = []
+        _ = tell(.delete, "cannot delete \(shownPath)",
+                 notice: "SkyNet could not delete \(shownPath). It is still on disk: delete it by hand.")
     }
 
     /// Runs `replace`, which writes the file, after `read`: refused while the
@@ -177,6 +222,7 @@ public final class UserFile {
         }
         (known, seen) = (true, Stamp(url))
         missingSince = nil
+        (rewritten, half) = (false, nil)
         logged = []
         over(.read, .save)
         for u in leftovers { try? FileManager.default.removeItem(at: u) }  // from a run that ended while it wrote
@@ -230,6 +276,7 @@ public final class UserFile {
             if Self.isThere(u) { left.append(u) }
         }
         seen = Stamp(url)  // one that could not be deleted is not wanted either
+        (rewritten, half) = (false, nil)
         if away {
             logged = []
             _ = tell(.delete, "\(shownPath) is missing, so it was not deleted",
@@ -334,6 +381,7 @@ public final class UserFile {
             throw UserFileError.notSetAside
         }
         unread = false
+        (rewritten, half) = (false, nil)
         over(.read)
         trouble = tell(.setAside, "\(shownPath) renamed to \(copy.lastPathComponent): \(why)",
                        notice: "SkyNet could not understand \(shownPath), so it starts a new one. The old file was kept as "
