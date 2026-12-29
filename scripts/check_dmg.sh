@@ -70,6 +70,16 @@ else
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
 fi
 printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
+# Programs inside an archive are not looked at below, so say which there are.
+find "$APP" -type f \( -name '*.a' -o -name '*.whl' -o -name '*.egg' -o -name '*.zip' -o -name '*.jar' -o -name '*.tar' \
+  -o -name '*.tgz' -o -name '*.gz' -o -name '*.bz2' -o -name '*.xz' -o -name '*.zst' -o -name '*.7z' -o -name '*.dmg' -o -name '*.pkg' \) \
+  | sort > "$OUT/archives"
+if [ -s "$OUT/archives" ]; then
+  echo "   NOT CHECKED: $(grep -c . "$OUT/archives") archives in the app; nobody looked inside for programs:"
+  while IFS= read -r f; do echo "      ${f#"$APP"/}"; done < "$OUT/archives"
+else
+  echo "   no archives in the app"
+fi
 if [ "$EXPECT" = developer-id ]; then
   has() { printf '%s\n' "$1" | grep -q -E "$2"; }
   # Gatekeeper's answer for the app or the DMG. Its status is documented; when it
@@ -106,11 +116,9 @@ if [ "$EXPECT" = developer-id ]; then
   COUNT=0
   while IFS= read -r f; do
     [ -r "$f" ] || fail "cannot read ${f#"$APP"/}"
-    # By its first bytes: Mach-O, 32 and 64 bit, and universal, either way round.
-    case "$(od -An -tx1 -N4 "$f" | tr -d ' ')" in
-      cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|cafebabf|bebafeca|bfbafeca) ;;
-      *) continue ;;
-    esac
+    # By its first bytes, with the list that the build signs by.
+    MAGIC="$(od -An -tx1 -N4 "$f" | tr -d ' ')"
+    [ -n "$MAGIC" ] && tr -d '\r' < "$ROOT/scripts/macho_magic.txt" | grep -q -x -F -e "$MAGIC" || continue
     COUNT=$((COUNT + 1))
     signed_by_us "${f#"$APP"/}" "$f"
     # What is not surely a library counts as a program.

@@ -59,6 +59,7 @@ on:
       - "scripts/ci/versions.py"
       - "scripts/dmg_brain.py"
       - "scripts/hdiutil.sh"
+      - "scripts/macho_magic.txt"
       - "scripts/update_key.py"
       - "src/skynet/update.py"
       - "src/skynet/update_keys.json"
@@ -275,7 +276,7 @@ jobs:
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.13"
+          python-version: "3.13.17" # exact, as on GitHub's image: this job may hold the certificate
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -389,6 +390,9 @@ jobs:
     needs: [plan, setup, macos, macos-check, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      sums_sha256: ${{ steps.gather.outputs.sums_sha256 }}
+      manifest_sha256: ${{ steps.gather.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -412,6 +416,7 @@ jobs:
 
       # The time of the commit, not of the run: a second run writes the same.
       - name: Check each file, write the one SHA256SUMS.txt and the update manifest
+        id: gather
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           TEAM_ID: ${{ needs.macos.outputs.team_id }} # empty: not signed
@@ -460,6 +465,17 @@ jobs:
           name: release
           path: dist
 
+      # First of all, by what the gather job said: any job of the run could have
+      # replaced the artifact, with checksums and a manifest that fit it.
+      - name: Check that these are the files that were gathered and nothing else
+        env:
+          SUMS_SHA256: ${{ needs.gather.outputs.sums_sha256 }}
+          MANIFEST_SHA256: ${{ needs.gather.outputs.manifest_sha256 }}
+        run: |
+          python3 scripts/ci/release_files.py check dist --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
+          cd dist
+          sha256sum --check --strict SHA256SUMS.txt
+
       - name: Check that the tag still names the commit that was built
         env:
           BUILT: ${{ needs.plan.outputs.commit }}
@@ -468,12 +484,6 @@ jobs:
             echo "::error::$TAG moved after the builds started: they are from $BUILT. Nothing was published."
             exit 1
           fi
-
-      - name: Check that these are the release's files and nothing else
-        run: |
-          python3 scripts/ci/release_files.py check dist
-          cd dist
-          sha256sum --check --strict SHA256SUMS.txt
 
       # Before the attestation: none for files that will not be published.
       - name: Check that the release can take them

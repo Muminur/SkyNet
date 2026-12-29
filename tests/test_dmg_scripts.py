@@ -7,6 +7,7 @@ real one, prints nothing with -quiet. No Mac, no network, nothing outside tmp_pa
 import os
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -376,6 +377,37 @@ def test_every_verification_asks_for_apples_word_on_the_team(signed):
     assert len(checks) == 4 and all(rule in c for c in checks)  # the app, its two files, the DMG
     done = signed.run("check_dmg.sh", **DEVELOPER_ID | {"SKYNET_EXPECT_TEAM": 'X" or true'})
     assert done.returncode == 1 and "not a team id" in done.stderr
+
+
+def test_the_build_and_the_check_know_the_same_kinds_of_programs(tmp_path):
+    """One list: what the build does not see it does not sign."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import dmg_brain
+    finally:
+        sys.path.pop(0)
+    lines = (ROOT / "scripts/macho_magic.txt").read_text(encoding="utf-8").split()
+    assert len(set(lines)) == 8 and all(len(bytes.fromhex(line)) == 4 for line in lines)
+    file = tmp_path / "x"
+    for line in lines:
+        file.write_bytes(bytes.fromhex(line) + b"...")
+        assert dmg_brain.is_macho(file), line
+    for data in (b"", b"\xcf\xfa", b"#!/bin/sh"):
+        file.write_bytes(data)
+        assert not dmg_brain.is_macho(file)
+    check = (ROOT / "scripts/check_dmg.sh").read_text(encoding="utf-8")
+    assert '"$ROOT/scripts/macho_magic.txt"' in check and "cffaedfe" not in check
+
+
+@pytest.mark.parametrize("env", [{}, {"SKYNET_EXPECT_SIGNATURE": "developer-id", "SKYNET_EXPECT_TEAM": "TESTTEAM01"}])
+def test_archives_in_the_app_are_named_because_nobody_looks_inside(signed, env):
+    lib = "build/dmg/mnt/SkyNet.app/Contents/Resources/brain/python/lib"
+    for name in ("libx.a", "w.whl", "base_library.zip"):
+        signed.write(f"{lib}/{name}", "x\n")
+    done = signed.run("check_dmg.sh", **env)
+    assert "NOT CHECKED: 3 archives in the app" in done.stdout and NEXT in done.stdout, done.stderr
+    for name in ("libx.a", "w.whl", "base_library.zip"):
+        assert f"      Contents/Resources/brain/python/lib/{name}\n" in done.stdout
 
 
 def test_a_program_is_known_by_its_bytes_not_by_what_it_is_called(signed):

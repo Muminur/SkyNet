@@ -172,15 +172,19 @@ The owner sets it up once, in this order:
 1. Join the Apple Developer Program. Make a "Developer ID Application"
    certificate and export it with its key as a `.p12`, with a password of
    letters and digits. Make an App Store Connect API key (`.p8`).
-2. **Before any secret is there:** Settings > Environments > `release` (make it,
+2. The repository must stay public: on GitHub's free plans a private one has no
+   required reviewers. **Before any secret is there:** Settings > Environments > `release` (make it,
    or open it if a release has made it already):
    - Required reviewers: the owner. "Prevent self-review" off, or nobody can
      approve.
    - "Allow administrators to bypass configured protection rules" off.
    - Deployment branches and tags: "Selected", with one **tag** rule `v*` and no
      branch.
-3. Settings > Rules > Rulesets: a tag ruleset for `v*` that restricts creations,
-   with only the owner on its bypass list.
+3. Settings > Rules > Rulesets. The repository has the ruleset "release tags: no
+   delete, no move" for `v*`: it restricts updates and deletions, with nobody on
+   its bypass list. Leave it like that. Add a second one for `v*` that restricts
+   **creations**, with only the owner on its bypass list. (Not in the first one:
+   whoever may bypass a ruleset may bypass all of it.)
 4. Add these six as secrets **of that environment** only. Never as repository
    secrets: every workflow on every branch could read those.
 
@@ -197,9 +201,11 @@ The owner sets it up once, in this order:
    names the texts for users that still say "unsigned"; `docs/install.sh` must
    also stop removing the quarantine flag.
 
-**At each release** GitHub asks the owner to approve job 2. Look first at the
-tag, at the commit it names, and at what changed under `.github` and `scripts`
-since the last release. Approve only what you released yourself.
+**At each release** GitHub asks the owner to approve job 2. The request comes
+only after job 1 has built the app, so some time after the tag. Look first at the
+tag, at the commit it names, and at what changed under `.github`, `scripts`,
+`app/Resources` (what the app may do) and `packaging/macos` since the last
+release. Approve only what you released yourself.
 
 All six secrets: signed and notarized, and the check fails unless every program
 and library in the app is signed by that team. None: unsigned. Some: the job
@@ -218,7 +224,10 @@ the issuer id as arguments. They only name the key and are of no use without it.
 the app is good: code that went bad in this repository or in one of the brain's
 packages is signed like the rest. Whoever can change the scripts of job 2 in a
 commit that the owner then tags and approves gets the certificate; so can one of
-the GitHub actions that job uses, which are pinned by commit, and GitHub itself.
+the GitHub actions that job uses, which are pinned by commit, the Python it
+runs (Python 3.13.17 from GitHub's builds, by its exact version but without a
+checksum), and GitHub itself. The check does not look for programs inside
+archives; it lists the archives that the app has.
 If the account is taken over, or the certificate may have been taken: revoke the
 certificate and the notary key at Apple, not only on GitHub.
 

@@ -52,10 +52,16 @@ def make_part(part: Path, name: str) -> None:
 RELEASE = ["SkyNet-Setup.exe", "SkyNet-macOS.dmg", "SkyNet-linux-x86_64.AppImage"]
 
 
+def pins(dist: Path) -> list[str]:
+    """What the gather job tells the release job."""
+    of = {n: hashlib.sha256((dist / n).read_bytes()).hexdigest() for n in ("SHA256SUMS.txt", MANIFEST)}
+    return ["--sums-sha256", of["SHA256SUMS.txt"], "--manifest-sha256", of[MANIFEST]]
+
+
 def test_the_expected_release_passes(tmp_path, capsys):
     dist = make(tmp_path / "dist", RELEASE)
     assert release_files.problems(dist) == []
-    assert release_files.main(["check", str(dist)]) == 0
+    assert release_files.main(["check", str(dist), *pins(dist)]) == 0
     assert "release files: ok" in capsys.readouterr().out
 
 
@@ -73,7 +79,55 @@ def test_the_expected_release_passes(tmp_path, capsys):
 def test_any_other_file_fails(tmp_path, extra):
     dist = make(tmp_path / "dist", RELEASE + [extra])
     assert f"not a release file: {extra}" in release_files.problems(dist)
-    assert release_files.main(["check", str(dist)]) == 1
+    assert release_files.main(["check", str(dist), *pins(dist)]) == 1
+
+
+def test_a_release_that_somebody_swapped_whole_is_refused(tmp_path, capsys):
+    """Right in itself, but not what the gather job made: any job of the run could
+    write the artifact. The checksums and the manifest inside it prove nothing."""
+    ours, theirs = make(tmp_path / "ours", RELEASE), make(tmp_path / "theirs", RELEASE)
+    (theirs / "SkyNet-macOS.dmg").write_bytes(b"another, unsigned")
+    sums = "".join(f"{hashlib.sha256((theirs / n).read_bytes()).hexdigest()}  {n}\n" for n in RELEASE)
+    (theirs / "SHA256SUMS.txt").write_text(sums, newline="\n")
+    (theirs / MANIFEST).write_bytes(release_files.update_key.manifest(TAG, PUBLISHED, theirs))
+    assert release_files.problems(theirs) == []
+    assert release_files.main(["check", str(theirs), *pins(ours)]) == 1
+    said = capsys.readouterr().out
+    assert "SHA256SUMS.txt is not the one that the gather job made" in said
+    assert f"{MANIFEST} is not the one that the gather job made" in said
+
+
+@pytest.mark.parametrize("name", [*RELEASE, "SHA256SUMS.txt", MANIFEST])
+def test_every_file_of_a_release_is_tied_to_the_gather_job(tmp_path, name):
+    dist = make(tmp_path / "dist", RELEASE)
+    told = pins(dist)
+    with (dist / name).open("ab") as f:
+        f.write(b" ")
+    assert release_files.main(["check", str(dist), *told]) == 1
+    (dist / name).unlink()
+    assert release_files.main(["check", str(dist), *told]) == 1
+
+
+@pytest.mark.parametrize("told", ["", "0" * 63, "x" * 64])
+@pytest.mark.parametrize("which", [1, 3])
+def test_a_checksum_that_the_gather_job_did_not_tell_is_refused(tmp_path, capsys, told, which):
+    """An output that is not set is an empty text."""
+    dist = make(tmp_path / "dist", RELEASE)
+    args = pins(dist)
+    args[which] = told
+    assert release_files.main(["check", str(dist), *args]) == 1
+    assert "the gather job did not say" in capsys.readouterr().out
+    del args[which - 1 : which + 1]
+    with pytest.raises(SystemExit):
+        release_files.main(["check", str(dist), *args])
+
+
+def test_gather_tells_what_it_made(tmp_path, parts, monkeypatch):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    dist = tmp_path / "dist"
+    assert gather(parts, dist) == 0
+    _, sums, _, manifest = pins(dist)
+    assert (tmp_path / "output").read_text() == f"sums_sha256={sums}\nmanifest_sha256={manifest}\n"
 
 
 def test_a_subfolder_fails(tmp_path):
@@ -218,18 +272,27 @@ def test_the_downloads_have_the_names_the_installer_asks_for():
 def test_release_yml_releases_dist_only_after_the_check():
     job = JOBS["release"]
     assert "          name: release\n          path: dist\n" in job
-    # The tag is still the commit that was built; the files are the release's;
+    # The files are the gather job's; the tag is still the commit that was built;
     # GitHub can take them; only then an attestation, and only then publishing.
     steps = (
-        '!= "$BUILT"',
-        "python3 scripts/ci/release_files.py check dist",
+        "python3 scripts/ci/release_files.py check dist --sums-sha256",
         "sha256sum --check --strict SHA256SUMS.txt",
+        '!= "$BUILT"',
         "python3 scripts/ci/release.py ready dist",
         "subject-path: dist/*",
         "python3 scripts/ci/release.py publish dist",
     )
     places = [job.index(step) for step in steps]
     assert places == sorted(places)
+    # The check comes right after the download, and by what the gather job said.
+    checkout, download, check, *_ = steps_of("release")
+    assert "actions/checkout@" in checkout and "actions/download-artifact@" in download
+    for output, option in (("sums_sha256", "--sums-sha256"), ("manifest_sha256", "--manifest-sha256")):
+        name = output.upper()
+        assert f"          {name}: ${{{{ needs.gather.outputs.{output} }}}}\n" in check
+        assert f'{option} "${name}"' in check
+        assert f"      {output}: ${{{{ steps.gather.outputs.{output} }}}}\n" in JOBS["gather"]
+    assert "\n        id: gather\n" in JOBS["gather"]
 
 
 def test_release_yml_runs_from_the_commit_of_the_run():
@@ -283,6 +346,9 @@ macos_signing = importlib.util.module_from_spec(SIGNING)
 SIGNING.loader.exec_module(macos_signing)
 
 
+PYTHON = "3.13.17"
+
+
 def steps_of(job: str) -> list[str]:
     return re.split(r"\n(?=      - )", JOBS[job].split("    steps:\n", 1)[1])
 
@@ -315,6 +381,9 @@ def test_the_job_that_signs_builds_nothing_and_starts_nothing_of_the_app():
         "python3 scripts/ci/macos_signing.py cleanup",
         "|",
     ]
+    # The exact Python: another build of it would be downloaded code beside the certificate.
+    assert re.findall(r'python-version: "(.+)"', sign) == [PYTHON]
+    assert f"Python {PYTHON}" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "check_dmg" not in sign and "make " not in sign and "pip" not in sign and "./.github/actions" not in sign
     used = re.findall(r"uses: ([\w/-]+)@", sign)
     assert used == ["actions/checkout", "actions/setup-python", "actions/download-artifact", "actions/upload-artifact"]
@@ -379,7 +448,7 @@ def test_the_manifest_names_the_team_that_signed_the_mac_app(tmp_path, parts):
         dist = tmp_path / f"dist{team}"
         assert release_files.main([*args[:2], str(dist), *args[2:], "--team-id", team]) == 0
         assert update.parse_manifest((dist / MANIFEST).read_bytes()).assets["macos-arm64"].team_id == want
-        assert release_files.main(["check", str(dist)]) == 0
+        assert release_files.main(["check", str(dist), *pins(dist)]) == 0
     assert "TEAM_ID: ${{ needs.macos.outputs.team_id }}" in JOBS["gather"] and '--team-id "$TEAM_ID"' in JOBS["gather"]
     assert "      team_id: ${{ steps.sign.outputs.team_id }}\n" in JOBS["macos"]
 
