@@ -71,6 +71,28 @@ stop shortcut the compositor did not bind) only dry-run and guide run.
 Portal calls time out (10 s for a call, 120 s for a dialog answer, 10 s for the
 first picture of the shared screen).
 
+A step the brain asks about (sending, deleting, paying) becomes a question in
+the terminal (`linux/src/ask.rs`). Only `yes` or `y` with Enter, typed after the
+question appeared and within 30 s, lets it run. Any other line, keys typed
+ahead, the end of input, Esc twice, the end of the time and a terminal that
+fails are a no. Nothing is asked, and the step is refused, unless standard
+input and the error output are the same terminal and the client is in its
+foreground. The step's words come from the model and the app: they stand on
+lines that begin with `  | `, characters that move the cursor or cannot be seen
+become `?`, and more than 600 characters are cut, with a note. The text of a
+`type #N` is shown, since it is often the danger itself. It is not when the
+field's name or the brain's reason speaks of a password, a code, a card, a key
+or another credential: then the question says so, with the length of the text
+and whether a line break is in it. (The Rust brain sends dots instead of the
+text; the Python brain in the AppImage sends the text.)
+
+A step that Background mode on Linux cannot run anyway (a click at a position,
+`press` with keys, `type` without an element, `open`, anything that takes the
+focus) is refused at once, with the reason and without a question. After two
+questions in a row without an answer every further one is refused, too. A
+waiting question does not use up `--seconds`. On a terminal the run's own output
+(`say:` lines and results) is cleaned the same way; a pipe gets it as it is.
+
 While a task runs the client looks at the screen every 250 ms and right after
 each command: 50 ms after it, then every 80 ms until two looks are the same, for
 0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only
@@ -108,6 +130,10 @@ What has run where:
   says yes (`linux/fixtures/portal_backend.py`). Not run at all: GNOME's own
   dialog, KDE, wlroots desktops, Private mode on Wayland, a stop shortcut
   bound by a real desktop, and Drive's RemoteDesktop input.
+- The terminal question: the Linux CI job runs it on a pseudo-terminal, with the
+  real binary and a stand-in brain (`linux/tests/ask_tty.rs`); its words are
+  unit-tested on any OS. Nobody has answered one by hand in a desktop's
+  terminal yet.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 
@@ -118,4 +144,5 @@ the client, the brain or its metadata.
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 6.9.0 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+Rust, all OSes), `rustix` 1.1.6 (terminal calls), `pipewire` 0.9.2 (optional,
+needs libpipewire-0.3 and clang).
