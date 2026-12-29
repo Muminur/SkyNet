@@ -6,6 +6,11 @@
 name: Build and check the Linux AppImage
 description: SkyNet-linux-x86_64.AppImage, built, run and uploaded as the artifact "linux"
 
+outputs:
+  sha256:
+    description: "Of the AppImage. release.yml releases only the file with it."
+    value: ${{ steps.name.outputs.sha256 }}
+
 runs:
   using: composite
   steps:
@@ -34,12 +39,14 @@ runs:
 
     # The name docs/install.sh downloads.
     - name: Give it its release name and checksum
+      id: name
       shell: bash
       run: |
         mkdir -p dist/linux
         cp .scratch/appimage/SkyNet-x86_64.AppImage dist/linux/SkyNet-linux-x86_64.AppImage
         cd dist/linux
         sha256sum SkyNet-linux-x86_64.AppImage | tee SHA256SUMS.txt
+        echo "sha256=$(cut -d ' ' -f 1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
         ls -l
 
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

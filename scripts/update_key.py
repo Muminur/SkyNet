@@ -50,7 +50,9 @@ WORKFLOW = ".github/workflows/release.yml"
 JOBS = {
     "Check the tag, the versions and the notes",
     "Build and try the setup",
-    "Build and check the macOS DMG",
+    "Build the macOS app",
+    "Sign and pack the macOS DMG",
+    "Check the macOS DMG",
     "Build and check the Linux AppImage",
     "Gather all three files and their checksums",
     "Publish the release",
@@ -305,19 +307,25 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
             os.close(fd)
         public = public_key(key)
         sign(b"SkyNet", key)  # it works before anybody relies on it
-        entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}
         now = read_list(keys_file)  # again: another `new` may have added its key
         if key_id in [k.get("id") for k in now["keys"]]:
             raise Refused(f"{keys_file} has a key {key_id} already: choose another with --id")
+        entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}  # from here on it may be listed
         replace(keys_file, now | {"keys": [*now["keys"], entry]})
     except BaseException:
-        # In this order: never a listed key whose private half is gone.
-        try:
-            now = read_list(keys_file)
-            if entry in now["keys"]:
-                replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
-        finally:
-            key.unlink()
+        # Never a listed key whose private half is gone: the file goes only once
+        # the list is known not to have it.
+        if entry:
+            try:
+                now = read_list(keys_file)
+                if entry in now["keys"]:
+                    replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
+            except BaseException as why:
+                raise Refused(
+                    f"stopped, and {keys_file} may have the new key ({why!r}). So {key} is kept. Look for "
+                    f"{key_id} in the list: keep both, or remove it there first and then delete the file."
+                ) from why
+        key.unlink()
         raise
     return key
 
@@ -336,7 +344,7 @@ def notes_url(tag: str) -> str:
     return f"https://github.com/{update.FEED_REPO}/releases/tag/{tag}"
 
 
-def manifest(tag: str, published: str, dist: Path) -> bytes:
+def manifest(tag: str, published: str, dist: Path, team_id: str | None = None) -> bytes:
     """skynet-update.json for the files in `dist`: the same bytes for the same input."""
     if not PUBLISHED.fullmatch(published):
         raise Refused(f"{published!r} is not a time like 2026-12-20T10:00:00Z")
@@ -348,9 +356,9 @@ def manifest(tag: str, published: str, dist: Path) -> bytes:
         if sums.get(name) != digest:
             raise Refused(f"{SUMS} has another SHA-256 for {name}")
         assets[platform] = {"name": name, "sha256": digest, "size": (dist / name).stat().st_size}
-    # Neither is code-signed yet. The app reads null as "unsigned".
+    # null is "unsigned". A signed Mac app installs only an update of its own team.
     assets["windows-x64"]["publisher"] = None
-    assets["macos-arm64"]["team_id"] = None
+    assets["macos-arm64"]["team_id"] = team_id or None
     data = {
         "schema": 1,
         "version": tag.removeprefix("v"),
@@ -464,6 +472,9 @@ def sign_release(tag: str, key: Path, keys_file: Path) -> str:
                 f"{tag} is immutable: GitHub takes no more files. Turn off immutable releases for the next one."
             )
         print(f"version:   {said.version}")
+        print(
+            f"Mac app:   {'signed by the Apple team ' + team if (team := said.assets['macos-arm64'].team_id) else 'not signed'}"
+        )
         for a in said.assets.values():
             print(f"{a.sha256}  {a.name}")
         try:
@@ -490,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--tag", required=True)
     m.add_argument("--dist", type=Path, required=True)
     m.add_argument("--published", required=True, help="like 2026-12-20T10:00:00Z")
+    m.add_argument("--team-id", help="the Apple team that signed the DMG; leave out if none did")
     s = sub.add_parser("sign", help="write FILE.sig")
     s.add_argument("file", type=Path)
     v = sub.add_parser("verify", help="check a signature as the app does")
@@ -509,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  Copy it to an offline place now. Never send it to anybody, never put it on GitHub.")
             print(f"public key:  {base64.b64encode(public_key(key)).decode()} (added to {args.keys})")
         elif args.cmd == "manifest":
-            (args.dist / MANIFEST).write_bytes(manifest(args.tag, args.published, args.dist))
+            (args.dist / MANIFEST).write_bytes(manifest(args.tag, args.published, args.dist, args.team_id))
             print(f"wrote {args.dist / MANIFEST}")
         elif args.cmd == "sign":
             out = args.file.with_name(args.file.name + ".sig")

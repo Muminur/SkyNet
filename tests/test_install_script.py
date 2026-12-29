@@ -87,6 +87,7 @@ while [ "$1" != -mountpoint ]; do shift; done
     texts = {
         "hdiutil": hdiutil + ('mkdir "$2/SkyNet.app"; echo new > "$2/SkyNet.app/app"' if app else ":"),
         "sw_vers": "echo 15.0",
+        "sysctl": '[ "$*" = "-n hw.optional.arm64" ] && [ ! -f "$(dirname "$0")/intel" ] && echo 1',
         "ditto": 'cp -R "$1" "$2"',
         "xattr": ":",
         "pgrep": "exit 1",
@@ -289,6 +290,23 @@ def test_macos_install_is_quiet_while_hdiutil_works(tmp_path, fake_mac_release):
     assert (dest / "SkyNet.app" / "app").exists() and "Installed" in r.stdout
     assert r.stderr == "" and "chatter" not in r.stdout and "hdiutil" not in r.stdout
     assert hdiutil_calls(tools) == ["attach", "detach"] and not leftovers(tmp_path)
+
+
+def test_an_intel_mac_is_told_why(tmp_path, fake_mac_release):
+    tools = mac_system(tmp_path)
+    (tools / "intel").write_text("")
+    r = run(tmp_path, fake_mac_release, tmp_path / "Apps", SKYNET_OS="Darwin", SKYNET_ARCH="x86_64")
+    assert r.returncode == 1
+    assert "needs a Mac with Apple silicon (M1 or newer), and this one has an Intel processor" in r.stderr
+    assert "nothing was installed" in r.stderr and "Downloading" not in r.stdout
+    assert not (tmp_path / "Apps").exists() and not (tools / "calls").exists()
+
+
+def test_apple_silicon_under_rosetta_is_no_intel_mac(tmp_path, fake_mac_release):
+    mac_system(tmp_path)
+    r = run(tmp_path, fake_mac_release, tmp_path / "Apps", SKYNET_OS="Darwin", SKYNET_ARCH="x86_64")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "Apps" / "SkyNet.app").exists()
 
 
 def test_macos_install_says_why_the_image_did_not_open(tmp_path, fake_mac_release):

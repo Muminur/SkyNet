@@ -6,7 +6,8 @@
     python3 scripts/ci/release.py publish <dist>   upload the checked files and make the release public
 
 Settings come from the environment GitHub gives every step, plus PUBLISH
-("true" for a release, anything else for a dry run), and GH_TOKEN for `gh`.
+("true" for a release, anything else for a dry run), GH_TOKEN for `gh`, and for
+ready and publish SUMS_SHA256 and MANIFEST_SHA256 from the gather job.
 
 A published file is never replaced: people have checked its SHA-256. The files
 go up one by one, so the release is a hidden draft until all of them are there.
@@ -27,6 +28,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import macos_signing
 import release_files
 import versions
 
@@ -231,11 +233,24 @@ def complete(release: dict, dist: Path) -> bool:
     return not release["draft"] and len(up) == len(assets) and up == mine
 
 
+def check_team(dist: Path) -> None:
+    """The Mac app is signed by the team in packaging/macos/team-id, or that
+    file names none: no release goes back to unsigned without anybody saying so."""
+    want = macos_signing.expected_team(ROOT)
+    said = release_files.update_key.update.parse_manifest((dist / release_files.MANIFEST).read_bytes())
+    if (got := said.assets["macos-arm64"].team_id or "") != want:
+        raise Refused(
+            f"the macOS app is signed by {got or 'nobody'}, and {macos_signing.TEAM_FILE} says {want or 'nobody'}"
+        )
+
+
 def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
     """The tag's release if there is one, or Refused when it can neither take
     the files in dist nor has them already. `plan` has no files yet."""
     if dist and TEST_SIGNER in (dist / SETUP).read_bytes():
         raise Refused(f"{SETUP} is signed with the certificate of a dry run: it may never be published")
+    if dist:
+        check_team(dist)
     found = [r for r in releases(repo) if r["tag_name"] == tag]
     if len(found) > 1:
         raise Refused(f"{tag} has {len(found)} releases or drafts: delete the wrong ones by hand first")
@@ -322,6 +337,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     ref, tag, repo = (os.environ[k] for k in ("GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY"))
     try:
+        if args.cmd in ("ready", "publish"):
+            # Also right before publishing: the attestation's own code ran since the first look.
+            told = {release_files.SUMS: "SUMS_SHA256", release_files.MANIFEST: "MANIFEST_SHA256"}
+            if bad := [
+                p for f, env in told.items() for p in release_files.pinned(args.dist, f, os.environ.get(env, ""))
+            ]:
+                raise Refused("\n".join(bad))
         if args.cmd == "plan":
             publishing = os.environ.get("PUBLISH") == "true"
             out = plan(ROOT, ref, tag, repo, publishing)
