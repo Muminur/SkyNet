@@ -11,7 +11,8 @@
 //! everything under them are never listed. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
-use crate::protocol::{AxElement, DisplayInfo};
+use crate::backend::{Focused, FrontApp};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,6 +228,11 @@ const CONTROLS: [&str; 13] = [
 ];
 const CONTENT: [&str; 2] = ["text", "image"];
 
+/// Whether the element table lists elements of this role.
+pub fn listed_role(role: &str) -> bool {
+    CONTROLS.contains(&role) || CONTENT.contains(&role)
+}
+
 /// Build the numbered element table of the bound target: enabled controls,
 /// then disabled ones, then text and images, each in reading order; at most
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
@@ -281,11 +287,53 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (table, truncated)
 }
 
-/// `client.state.frontmost_app`: the target's name when it is frontmost, else
-/// None. Another app's name never leaves the client.
-pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {
+/// The most characters of a name in `client.state`.
+const MAX_STATE_NAME: usize = 200;
+
+fn state_name(name: &str) -> String {
+    name.trim().chars().take(MAX_STATE_NAME).collect()
+}
+
+/// `client.state.frontmost_app`. Private mode: the target's name when it is in
+/// front, else None: another app's name never leaves the client. Full screen:
+/// the app in front, when the display that is captured (`display`, global
+/// points) shows its window: no more than the frames tell.
+pub fn frontmost_for_wire(front: Option<&FrontApp>, scope: &CaptureScope, display: Option<[f64; 4]>) -> Option<String> {
+    let front = front?;
     match scope {
-        CaptureScope::Private { binding, name, .. } if frontmost == Some(*binding) => Some(name.clone()),
+        CaptureScope::Private { binding, name, .. } => (front.owner == *binding).then(|| name.clone()),
+        CaptureScope::FullScreen { .. } => {
+            intersect(front.rect, display?)?;
+            front.name.as_deref().map(state_name).filter(|n| !n.is_empty())
+        }
+    }
+}
+
+/// `client.state.ax_focus`: what the element table would tell of the focused
+/// element, without its text. None (the brain then holds the focus for
+/// unknown): it could not be read, another app than the target has it, the
+/// table would not list it, or it is outside `region`, the area the newest
+/// frame shows. Also a button or the like without a name: what Enter does
+/// there is not known by "button".
+pub fn focus_for_wire(focused: &Focused, scope: &CaptureScope, region: Option<[f64; 4]>, after: Option<String>) -> Option<AxFocus> {
+    let ours = |owner: &TargetBinding| scope.binding().is_none_or(|b| b == *owner);
+    match focused {
+        Focused::Password { owner } if ours(owner) => {
+            Some(AxFocus { role: AxFocus::PASSWORD.into(), title: String::new(), after_cmd: after, id: None })
+        }
+        // (A name too long to be told in full may end in what the gate looks for.)
+        Focused::Element { role, name, owner, rect, .. }
+            if ours(owner) && listed_role(role) && name.trim().chars().count() <= MAX_STATE_NAME =>
+        {
+            let ([x, y, w, h], r) = (region?, rect);
+            let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            let shown = x <= cx && cx < x + w && y <= cy && cy < y + h;
+            let title = state_name(name);
+            let text = matches!(role.as_str(), "field" | "combobox" | "document" | "terminal");
+            // (A glyph is no name either: the brain leaves it out.)
+            let named = title.chars().any(char::is_alphanumeric);
+            (shown && (text || named)).then(|| AxFocus { role: role.clone(), title, after_cmd: after, id: None })
+        }
         _ => None,
     }
 }
@@ -451,11 +499,52 @@ mod tests {
 
     #[test]
     fn other_apps_names_never_reach_the_wire() {
-        assert_eq!(frontmost_for_wire(Some(APP), &private()), Some("FixtureApp".into()));
-        assert_eq!(frontmost_for_wire(Some(OTHER), &private()), None);
-        assert_eq!(
-            frontmost_for_wire(Some(OTHER), &CaptureScope::FullScreen { display: 1 }),
-            None
-        );
+        let display = Some([0.0, 0.0, 1920.0, 1080.0]);
+        let front = |owner| FrontApp { owner, name: Some(" Diary ".into()), rect: [100.0, 100.0, 300.0, 200.0] };
+        let private = private();
+        assert_eq!(frontmost_for_wire(Some(&front(APP)), &private, display), Some("FixtureApp".into()));
+        assert_eq!(frontmost_for_wire(Some(&front(OTHER)), &private, display), None);
+        assert_eq!(frontmost_for_wire(Some(&front(REUSED)), &private, display), None);
+        // Full screen: its window is in the frames, so its name may be told;
+        // on a display that is not captured it is not.
+        let full = CaptureScope::FullScreen { display: 1 };
+        assert_eq!(frontmost_for_wire(Some(&front(OTHER)), &full, display), Some("Diary".into()));
+        assert_eq!(frontmost_for_wire(Some(&front(OTHER)), &full, Some([-1920.0, 0.0, 1920.0, 1080.0])), None);
+        assert_eq!(frontmost_for_wire(Some(&front(OTHER)), &full, None), None);
+        assert_eq!(frontmost_for_wire(None, &full, display), None);
+    }
+
+    #[test]
+    fn the_focus_tells_no_more_than_the_element_table() {
+        let region = Some([-100.0, 0.0, 400.0, 300.0]);
+        let el = |role: &str, name: &str, owner, x: f64| Focused::Element {
+            role: role.into(),
+            name: name.into(),
+            owner,
+            rect: [x, 10.0, 80.0, 20.0],
+            id: "1".into(),
+        };
+        let told = |f: Focused, scope: &CaptureScope| {
+            focus_for_wire(&f, scope, region, Some("c_1".into())).map(|f| (f.role, f.title))
+        };
+        let some = |role: &str, title: &str| Some((role.to_string(), title.to_string()));
+        let (private, full) = (private(), CaptureScope::FullScreen { display: 1 });
+        assert_eq!(told(el("button", "Save", APP, -90.0), &private), some("button", "Save"));
+        assert_eq!(told(el("field", "", APP, 0.0), &private), some("field", ""), "a field is known by its role");
+        for unnamed in [" ", "\u{e74d}"] {
+            assert_eq!(told(el("button", unnamed, APP, 0.0), &private), None, "a button is not");
+        }
+        assert_eq!(told(el("group", "Pane", APP, 0.0), &private), None);
+        assert_eq!(told(el("button", "Save", APP, 290.0), &private), None, "not in the frame");
+        assert_eq!(told(Focused::Password { owner: APP }, &private), some("password", ""));
+        assert_eq!(told(Focused::Unknown, &private), None);
+        for other in [OTHER, REUSED] {
+            assert_eq!(told(el("field", "Dear diary", other, 0.0), &private), None);
+            assert_eq!(told(Focused::Password { owner: other }, &private), None);
+        }
+        assert_eq!(told(el("field", "Dear diary", OTHER, 0.0), &full), some("field", "Dear diary"));
+        assert_eq!(focus_for_wire(&el("field", "x", APP, 0.0), &full, None, None), None, "no frame yet");
+        let named = |n: usize| told(el("row", &"x".repeat(n), APP, 0.0), &private);
+        assert!(named(MAX_STATE_NAME).is_some() && named(MAX_STATE_NAME + 1).is_none(), "told whole or not at all");
     }
 }

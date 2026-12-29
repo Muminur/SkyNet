@@ -272,14 +272,34 @@ pub struct Point {
     pub y: f64,
 }
 
+/// The element the control keys would reach: its role and name, never a value.
+/// A password field is [`AxFocus::PASSWORD`] with an empty title.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxFocus {
+    pub role: String,
+    pub title: String,
+    /// The last command run when the focus was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_cmd: Option<String>,
+    /// The client's own word for this very element (`WireCommand::expect_focus`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl AxFocus {
+    pub const PASSWORD: &str = "password";
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
-    pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// None: the focus is unknown, or in another app than the target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -344,6 +364,14 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain reads the pointer of a request and takes a `client.state`
+    /// without one. An older brain refuses what it does not know, so it gets neither.
+    #[serde(default)]
+    pub request_pointer: bool,
+    /// The brain sends `WireCommand::expect_focus`. Only such a brain is told
+    /// of an ordinary focus: another would press Return on an old report.
+    #[serde(default)]
+    pub expect_focus: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -392,6 +420,19 @@ pub const SECURE_FIELD_ELEMENT: &str = "bad_command: secure text fields are neve
 /// password field. Nothing was posted for the part it refused.
 pub const NOT_SECURE_FIELD: &str =
     "bad_command: not a password field: the line was confirmed for a password field and the focus is not one now";
+
+/// The refusal of a line whose `WireCommand::expect_focus` has the focus no
+/// more, or is not known to. Nothing was posted from there on; the brain asks
+/// the user, as for an unknown focus.
+pub const FOCUS_CHANGED: &str = "focus_changed: the keyboard focus is not known to be where it was, so nothing was sent";
+
+/// The focus moved, or is no longer known, while text was typed: the rest was
+/// not. `CommandResult.observed.typed` counts what was.
+pub const FOCUS_MOVED: &str = "focus_moved: the keyboard focus moved while the text was typed, so only a part of it was typed";
+
+/// Capability of a client that tells the focus with an `AxFocus::id`, or not at
+/// all: the brain then counts on nothing else for what a Return presses.
+pub const CAP_FOCUS_ID: &str = "focus.id";
 
 /// Keyboard-layout refusals of a key: fixed sentences, the key is never echoed.
 pub const KEY_NOT_ON_LAYOUT: &str =
@@ -467,7 +508,9 @@ pub fn password_refusal(error: &str) -> bool {
 
 /// Fixed `bad_command` sentences of the Rust clients (core and windows) that
 /// carry no part of the line: safe to show or keep as they are.
-pub const SAFE_BAD_COMMANDS: [&str; 28] = [
+pub const SAFE_BAD_COMMANDS: [&str; 30] = [
+    FOCUS_CHANGED,
+    FOCUS_MOVED,
     SECURE_FIELD_KEYS,
     SECURE_FIELD_UNCHECKED,
     SECURE_FIELD_ELEMENT,
@@ -548,6 +591,11 @@ pub struct WireCommand {
     /// a password field: it refuses the line with [`SECURE_FIELD_KEYS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secure_ok: Option<bool>,
+    /// `AxFocus::id`: nobody was asked about this line because that element
+    /// had the focus. The client looks again right before it posts, and
+    /// refuses with [`FOCUS_CHANGED`] when another has it or it cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_focus: Option<String>,
     /// Only with `copy X Y W H`: that region of the frame, cut by the brain,
     /// for the clipboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]

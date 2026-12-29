@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use skynet_client_core::backend::PointerAt;
+
 use crate::session::{Cmd, Event};
 
 /// Shorter than this, Ctrl+Space was a tap: nothing is sent.
@@ -76,7 +78,8 @@ impl Chunks for Receiver<Vec<u8>> {
 /// `Cmd::Audio`) on a thread of its own, until `finish` or `cancel`. The source is dropped (the
 /// microphone closed) when the thread ends.
 pub struct Listening {
-    end: Sender<bool>,
+    /// Whether what was heard goes out, and where the pointer was then.
+    end: Sender<(bool, Option<PointerAt>)>,
     close: Option<Box<dyn Fn() + Send>>,
     thread: Option<JoinHandle<bool>>,
 }
@@ -94,7 +97,7 @@ impl Listening {
         }
         // However this ends, also when the thread does not start.
         let over = Over { out: out.clone(), id: talk.then_some(id) };
-        let (end, ended) = channel::<bool>();
+        let (end, ended) = channel();
         let close = source.closer();
         // What a source that was closed still says, and then that it is over.
         let last = if close.is_some() { LAST_WORDS } else { Duration::ZERO };
@@ -110,10 +113,10 @@ impl Listening {
                 let pass = |gate: &mut Gate, pcm: Vec<u8>| {
                     if talk { send(gate.chunk(start.elapsed(), pcm)) } else { send(vec![pcm]) }
                 };
-                let keep = loop {
+                let (keep, pointer) = loop {
                     match ended.try_recv() {
-                        Ok(keep) => break keep,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
+                        Ok(end) => break end,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break (false, None),
                         Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     }
                     match source.recv(Duration::from_millis(20)) {
@@ -124,7 +127,7 @@ impl Listening {
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         // The microphone went away mid-sentence: what was said still counts.
-                        Err(RecvTimeoutError::Disconnected) => break ended.recv().unwrap_or(false),
+                        Err(RecvTimeoutError::Disconnected) => break ended.recv().unwrap_or((false, None)),
                     }
                 };
                 if !keep {
@@ -141,7 +144,7 @@ impl Listening {
                 }
                 // The microphone closes after the end is on its way, not before.
                 match gate.end(start.elapsed()) {
-                    Some(rest) => send(rest) && over.asked(),
+                    Some(rest) => send(rest) && over.asked(pointer),
                     None => false,
                 }
             })
@@ -151,8 +154,13 @@ impl Listening {
 
     /// The keys came up (or Live went off): what was heard goes out, then
     /// the end. False when nothing went to the brain (a tap, no session).
-    pub fn finish(mut self) -> bool {
-        let _ = self.end.send(true);
+    pub fn finish(self) -> bool {
+        self.finish_at(None)
+    }
+
+    /// [`Listening::finish`], with where the pointer was when the keys came up.
+    pub fn finish_at(mut self, pointer: Option<PointerAt>) -> bool {
+        let _ = self.end.send((true, pointer));
         if let Some(close) = &self.close {
             close();
         }
@@ -162,7 +170,7 @@ impl Listening {
     /// Stop, or the talk was cut off (`hotkey::Talk::Cancel`): the microphone
     /// closes, nothing more is sent, and what was is no request.
     pub fn cancel(self) {
-        let _ = self.end.send(false);
+        let _ = self.end.send((false, None));
     }
 }
 
@@ -173,8 +181,8 @@ struct Over {
 }
 
 impl Over {
-    fn asked(mut self) -> bool {
-        self.id.take().is_none_or(|id| self.out.send(Cmd::AudioEnd(id)).is_ok())
+    fn asked(mut self, pointer: Option<PointerAt>) -> bool {
+        self.id.take().is_none_or(|id| self.out.send(crate::session::pointing(pointer, Cmd::AudioEnd(id))).is_ok())
     }
 }
 
@@ -195,7 +203,7 @@ pub fn end_talk(talking: &std::cell::RefCell<Option<Listening>>) -> bool {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let _ = self.end.send(false);
+        let _ = self.end.send((false, None));
     }
 }
 
@@ -527,6 +535,20 @@ mod tests {
             });
         }
         seen
+    }
+
+    /// The pointer goes with the end of the talk it was sampled for.
+    #[test]
+    fn a_talk_ends_with_where_the_pointer_was() {
+        let at = PointerAt { x: -5.0, y: 7.0, owner: None };
+        let (mic, chunks) = channel();
+        let (out, cmds) = channel();
+        let l = Listening::start(chunks, out, true).unwrap();
+        mic.send(vec![1, 0]).unwrap();
+        std::thread::sleep(HOLD);
+        assert!(l.finish_at(Some(at)));
+        let last = cmds.try_iter().last().unwrap();
+        assert!(matches!(last, Cmd::Pointing(p, c) if p == at && matches!(*c, Cmd::AudioEnd(_))));
     }
 
     #[test]

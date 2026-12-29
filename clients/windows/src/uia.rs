@@ -19,12 +19,14 @@ pub mod control {
     pub const IMAGE: i32 = 50006;
     pub const LIST_ITEM: i32 = 50007;
     pub const LIST: i32 = 50008;
+    pub const MENU: i32 = 50009;
     pub const MENU_ITEM: i32 = 50011;
     pub const RADIO_BUTTON: i32 = 50013;
     pub const SLIDER: i32 = 50015;
     pub const SPINNER: i32 = 50016;
     pub const TAB_ITEM: i32 = 50019;
     pub const TEXT: i32 = 50020;
+    pub const TREE: i32 = 50023;
     pub const TREE_ITEM: i32 = 50024;
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;

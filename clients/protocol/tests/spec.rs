@@ -164,6 +164,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<SessionCreate>(&s, "SessionCreate");
     check::<Display>(&s, "Display");
     check::<InputTextAppend>(&s, "InputTextAppend");
+    check::<InputAudioEnd>(&s, "InputAudioEnd");
     check::<Empty>(&s, "Empty");
     check::<CommandResults>(&s, "CommandResults");
     check::<CommandResult>(&s, "CommandResult");
@@ -212,6 +213,21 @@ fn unknown_fields_and_wrong_directions_are_refused() {
             task_id: TaskId::Str("7".into())
         })
     );
+}
+
+/// What an older client sends decodes (no pointer anywhere), and a request
+/// pointer is checked like any other field.
+#[test]
+fn the_pointer_of_a_request_is_optional() {
+    let end = |data| ClientEvent::decode("input.audio.end", data);
+    assert_eq!(end(json!({})).unwrap(), ClientEvent::InputAudioEnd(InputAudioEnd { pointer: None }));
+    let at = |p| ClientEvent::InputAudioEnd(InputAudioEnd { pointer: Some(p) });
+    assert_eq!(end(json!({"pointer": {"x": -3, "y": 2.5}})).unwrap(), at(Point { x: -3.0, y: 2.5 }));
+    for bad in [json!({"pointer": {"x": 1}}), json!({"pointer": {"x": 1, "y": 2, "z": 3}}), json!({"p": 1})] {
+        assert!(end(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(ClientEvent::decode("client.state", json!({"held": []})).is_ok());
+    assert!(ClientEvent::decode("client.state", json!({"held": [], "pointer": {"x": 1, "y": 2}})).is_ok());
 }
 
 #[test]

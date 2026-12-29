@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use skynet_client_core::backend::Backends;
+use skynet_client_core::backend::{Backends, PointerAt};
 use skynet_client_core::displays::DisplayRule;
 use skynet_client_core::privacy::{CaptureScope, TargetBinding};
 use skynet_client_core::lines::Line;
@@ -102,8 +102,28 @@ pub enum Cmd {
     /// connected, and again at the start of every later session.
     Memory(String),
     Quit,
+    /// `Ask` or `AudioEnd`, with where the pointer was when it was asked
+    /// ([`pointing`]).
+    Pointing(PointerAt, Box<Cmd>),
     /// One of the above, with the count of Esc twice when it was asked (`asked_now`).
     At(u64, Box<Cmd>),
+}
+
+/// The request `cmd` with where the pointer was at that moment, if anywhere a
+/// click could go: a spoken "click" is meant for that place.
+pub fn pointing(at: Option<PointerAt>, cmd: Cmd) -> Cmd {
+    match at {
+        Some(at) => Cmd::Pointing(at, Box::new(cmd)),
+        None => cmd,
+    }
+}
+
+/// [`pointing`] undone.
+fn pointed(cmd: Cmd) -> (Option<PointerAt>, Cmd) {
+    match cmd {
+        Cmd::Pointing(at, cmd) => (Some(at), *cmd),
+        cmd => (None, cmd),
+    }
 }
 
 /// `cmd` as the person asks for it now. The session's thread may take it much
@@ -444,7 +464,16 @@ fn is_request(c: &Cmd) -> bool {
         | Cmd::Audio(_)
         | Cmd::Live { on: true, .. } => true,
         Cmd::Prepare(_) | Cmd::Connect(_) | Cmd::Stop | Cmd::Live { on: false, .. } | Cmd::Memory(_) | Cmd::Quit => false,
-        Cmd::At(_, c) => is_request(c),
+        Cmd::At(_, c) | Cmd::Pointing(_, c) => is_request(c),
+    }
+}
+
+/// Whether this is what sends a request off: the person is told when a stop
+/// drops it.
+fn sends_request(c: &Cmd) -> bool {
+    match c {
+        Cmd::At(_, c) | Cmd::Pointing(_, c) => sends_request(c),
+        c => matches!(c, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd(_)),
     }
 }
 
@@ -496,8 +525,7 @@ impl Queue {
     /// The requests with a count under `before`.
     fn drop_requests(&mut self, before: u64) {
         let old = |(at, c): &(u64, Cmd)| *at < before && is_request(c);
-        self.dropped |=
-            self.waiting.iter().any(|w| old(w) && matches!(w.1, Cmd::Ask(_) | Cmd::Replay(_) | Cmd::AudioEnd(_)));
+        self.dropped |= self.waiting.iter().any(|w| old(w) && sends_request(&w.1));
         self.waiting.retain(|w| !old(w));
     }
 
@@ -794,10 +822,11 @@ fn session<T: Transport>(
         }
         // The UI's requests first; wait a little when there is no session.
         let wait = if client.is_some() { Duration::ZERO } else { Duration::from_millis(200) };
-        let mut asked_at = 0;
+        let (mut asked_at, mut pointer) = (0, None);
         let cmd = match cmds.next(wait) {
             Ok((at, c)) => {
-                asked_at = at;
+                let (p, c) = pointed(c);
+                (asked_at, pointer) = (at, p);
                 Some(c)
             }
             Err(RecvTimeoutError::Timeout) => None,
@@ -865,7 +894,7 @@ fn session<T: Transport>(
         // first, which knows whether this was asked for before it.
         let cmd = match cmd {
             Some(c) if (late || escapes(Duration::ZERO) != st.escapes) && is_request(&c) => {
-                cmds.waiting.push_front((asked_at, c));
+                cmds.waiting.push_front((asked_at, pointing(pointer, c)));
                 continue;
             }
             c => c,
@@ -878,7 +907,7 @@ fn session<T: Transport>(
         // A capture found Background's app closed under this session.
         let mut gone = false;
         match cmd {
-            Some(Cmd::Prepare(_) | Cmd::At(..)) => unreachable!("resolved before dispatch"),
+            Some(Cmd::Prepare(_) | Cmd::At(..) | Cmd::Pointing(..)) => unreachable!("resolved before dispatch"),
             Some(Cmd::Quit) => {
                 if live.end()
                     && let Some(c) = client.as_mut()
@@ -947,6 +976,7 @@ fn session<T: Transport>(
                 Some(c) => {
                     // The monitor the user works on now (or the app's).
                     let from = c.log_mark();
+                    c.set_request_pointer(pointer);
                     let frame = c.capture_for_request();
                     crate::applog::line(&format!("asked: frame {frame:?}, client log {:?}", c.log_since(from)));
                     // The app is gone: a request would run blind.
@@ -1039,6 +1069,7 @@ fn session<T: Transport>(
                     // The monitor the user works on now (or the app's), then
                     // the frame the brain plans on, before the words.
                     let from = c.log_mark();
+                    c.set_request_pointer(pointer);
                     let frame = c.capture_for_request();
                     crate::applog::line(&format!("talk ended: frame {frame:?}, client log {:?}", c.log_since(from)));
                     gone = c.target_gone();
@@ -1855,7 +1886,7 @@ const TYPED_AFTER: [char; 3] = ['\r', '\n', '\t'];
 /// quotes and backslashes (`userfile::in_line`: `type "hun\"ter"`), line
 /// breaks and tabs, and perhaps the other quote. Also without the Enter or Tab
 /// typed after it. None under `MIN_SECRET_CHARS`.
-fn spellings(secret: &str) -> Vec<String> {
+pub(crate) fn spellings(secret: &str) -> Vec<String> {
     let mut out = vec![];
     for s in [secret, secret.trim_end_matches(TYPED_AFTER)] {
         if s.chars().count() < MIN_SECRET_CHARS {
@@ -5146,6 +5177,15 @@ mod tests {
                 Cmd::AudioEnd(1),
             ]
         };
+        // A request with where the pointer was is one as well.
+        let (tx, rx) = channel();
+        let mut q = Queue::new(rx);
+        let at = Some(PointerAt { x: 1.0, y: 2.0, owner: None });
+        for c in [pointing(at, Cmd::Ask("click".into())), pointing(at, Cmd::AudioEnd(1)), Cmd::Stop] {
+            tx.send((0, c)).unwrap();
+        }
+        assert_eq!(names(&mut q), ["stop"]);
+        assert!(q.told_dropped());
         // Stop: nothing before it is begun, what comes after it is.
         let (tx, rx) = channel();
         let mut q = Queue::new(rx);
@@ -5772,6 +5812,38 @@ mod tests {
             assert!(out.contains(PASSWORD_MASK) && !out.contains("it"), "{line}: {out}");
         }
         assert_eq!(s.scrub_line("type \"it is me\""), "type \"it is me\"");
+    }
+
+    /// The pointer goes to the brain with the request it was sampled for, and
+    /// with no other.
+    #[test]
+    fn a_request_goes_with_where_the_pointer_was_when_it_was_asked() {
+        let (mut transports, mut brains) = (vec![], vec![]);
+        let (transport, mut brain) = mem_pair();
+        let created = json!({"session": "s_1", "brain": "b", "request_pointer": true});
+        brain.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
+        transports.push(transport);
+        brains.push(brain);
+        let (_seen, notify) = seeing();
+        let (tx, rx) = channel();
+        let session = std::thread::spawn(move || {
+            run(rx, notify, Pill::default(), move |_t| {
+                let transport = transports.pop().ok_or("one connection in this test")?;
+                Ok(Parts { transport, backends: fakes::backends(None).0, monitor: None, binding: None, overlay: None, clipboard: None })
+            })
+        });
+        let at = PointerAt { x: 30.0, y: 40.0, owner: None };
+        tx.send(Cmd::Connect(target())).unwrap();
+        tx.send(asked_now(pointing(Some(at), Cmd::Ask("click".into())))).unwrap();
+        assert_eq!(recv(&mut brains[0], ev::INPUT_TEXT_APPEND)["data"]["pointer"], json!({"x": 30.0, "y": 40.0}));
+        tx.send(Cmd::Ask("go back".into())).unwrap();
+        assert_eq!(recv(&mut brains[0], ev::INPUT_TEXT_APPEND)["data"], json!({"text": "go back"}));
+        tx.send(Cmd::Talk(1)).unwrap();
+        tx.send(Cmd::Said(1, vec![1, 0])).unwrap();
+        tx.send(pointing(Some(at), Cmd::AudioEnd(1))).unwrap();
+        assert_eq!(recv(&mut brains[0], ev::INPUT_AUDIO_END)["data"], json!({"pointer": {"x": 30.0, "y": 40.0}}));
+        tx.send(Cmd::Quit).unwrap();
+        session.join().unwrap();
     }
 
     /// Esc twice while the mode changes, and then a new request, all before the

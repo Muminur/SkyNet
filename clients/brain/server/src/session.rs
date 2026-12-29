@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use skynet_lines::elements::ElementStore;
-use skynet_protocol::brain::{ClientEvent, Incoming, encode_brain};
+use skynet_protocol::brain::{ClientEvent, Incoming, Point, encode_brain};
 use skynet_protocol::{FocusKind, ev};
 use serde_json::{Map, Value, json};
 
@@ -725,6 +725,8 @@ impl Session {
             "provider": self.cfg.provider,
             "decider": self.cfg.decider,
             "voice_local": crate::stt::voice_stays_local(&self.cfg),
+            "request_pointer": true,
+            "expect_focus": true,
         });
         if routines {
             created["routines"] = json!(true);
@@ -855,7 +857,7 @@ impl Session {
                 drop(st);
                 self.notify();
             }
-            ClientEvent::InputAudioEnd => self.audio_end(),
+            ClientEvent::InputAudioEnd(e) => self.audio_end(e.pointer),
             ClientEvent::InputTextAppend(t) => {
                 // The explicit Run button names a routine, never a new prompt.
                 if t.routine_only == Some(true)
@@ -865,7 +867,7 @@ impl Session {
                 }
                 let user = t.replay != Some(true);
                 if !(user && t.routine_only != Some(true) && self.typed_to_live(&t.text)) {
-                    self.start(&t.text, user)?;
+                    self.start_at(&t.text, user, t.pointer.filter(|_| user))?;
                 }
             }
             ClientEvent::ClientState(_) => {
@@ -1033,6 +1035,13 @@ impl Session {
 
     /// A request the user typed (`user`) or a History replay.
     pub fn start(self: &Arc<Self>, text: &str, user: bool) -> Result<(), EventError> {
+        self.start_at(text, user, None)
+    }
+
+    /// [`Session::start`], with where the pointer was when the person asked
+    /// (global desktop coordinates): an instant click or scroll of this
+    /// request, and of no other, lands there.
+    fn start_at(self: &Arc<Self>, text: &str, user: bool, pointer: Option<Point>) -> Result<(), EventError> {
         {
             let st = self.lock();
             self.idle(&st)?;
@@ -1061,7 +1070,7 @@ impl Session {
         self.demo_acts(None)?;
         // Instant commands ("scroll down", "next tab", ...) run without a model.
         if let Some(intent) = self.instant_for(text) {
-            return self.start_instant(text, intent, user, None);
+            return self.start_instant(text, intent, user, None, pointer);
         }
         self.start_task(text, None, user)
     }
@@ -1125,7 +1134,7 @@ impl Session {
             if provider.is_none()
                 && let Some(intent) = self.instant_for(text)
             {
-                return self.start_instant(text, intent, false, decider);
+                return self.start_instant(text, intent, false, decider, None);
             }
             self.start_task_with(text, None, false, None, provider, decider)
         })();
@@ -1345,6 +1354,7 @@ impl Session {
         intent: instant::Intent,
         user: bool,
         decider: Option<&str>,
+        pointer: Option<Point>,
     ) -> Result<(), EventError> {
         let mut st = self.lock();
         self.idle(&st)?; // again, under the lock the task starts under
@@ -1365,7 +1375,7 @@ impl Session {
             .name("skynet-instant".into())
             .spawn(move || {
                 let _scope = crate::cancel::scope(c.clone());
-                planner::run_instant(me, t.id, title, intent, decider, c)
+                planner::run_instant(me, t.id, title, intent, pointer, decider, c)
             })
             .map_err(|e| e.to_string())?;
         st.job = Some(Job { handle, cancel });
@@ -1449,8 +1459,9 @@ impl Session {
         Ok(())
     }
 
-    /// `input.audio.end`: transcribe the recording on a thread, then start it.
-    fn audio_end(self: &Arc<Self>) {
+    /// `input.audio.end`: transcribe the recording on a thread, then start it
+    /// (`pointer`: where a spoken "click" lands).
+    fn audio_end(self: &Arc<Self>, pointer: Option<Point>) {
         let mut st = self.lock();
         if st.audio_overflow {
             st.audio_overflow = false;
@@ -1484,13 +1495,19 @@ impl Session {
         let me = self.clone();
         st.transcription = std::thread::Builder::new()
             .name("skynet-listen".into())
-            .spawn(move || me.listen(pcm, early, c))
+            .spawn(move || me.listen(pcm, early, c, pointer))
             .ok()
             .map(|handle| Job { handle, cancel });
     }
 
     /// Transcribe and act on one recording (`Session.listen`).
-    fn listen(self: &Arc<Self>, pcm: Vec<u8>, early: Option<crate::audio::EarlyTranscriber>, cancel: Arc<AtomicBool>) {
+    fn listen(
+        self: &Arc<Self>,
+        pcm: Vec<u8>,
+        early: Option<crate::audio::EarlyTranscriber>,
+        cancel: Arc<AtomicBool>,
+        pointer: Option<Point>,
+    ) {
         use crate::stt::SttError;
         let spec = self.cfg.stt.clone();
         let scope = crate::cancel::scope(cancel.clone());
@@ -1546,7 +1563,7 @@ impl Session {
             }
             return;
         }
-        match self.start(&text, true) {
+        match self.start_at(&text, true, pointer) {
             Ok(()) => {}
             Err(EventError::MissingKey(m)) => self.error("missing_key", &m),
             Err(EventError::DemoOnly) => self.demo_only(),
@@ -2236,7 +2253,7 @@ mod tests {
         let (s, _rx) = session("fake:x", None, false);
         let intent = s.instant_for("scroll down").unwrap();
         s.lock().stopping = true;
-        assert!(s.start_instant("scroll down", intent, true, None).is_err());
+        assert!(s.start_instant("scroll down", intent, true, None, None).is_err());
         let st = s.lock();
         assert!(st.tasks.list().is_empty() && st.job.is_none());
     }
