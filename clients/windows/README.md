@@ -23,7 +23,7 @@ capture border around it while the run lasts. Esc twice stops everything.
 Command results and replies go to stdout as they come. Without `--seconds` a
 run lasts until the task ends, and the brain's own limits are wide (400 turns
 and 400 hours): give a script `--seconds N`. Esc twice or Ctrl+C in the
-terminal stops a run. `--mode background` needs `--private`. The exit status
+terminal stops a run: what is held is let go of, and the brain is told. `--mode background` needs `--private`. The exit status
 tells how the run ended (0 only when the task is done; Esc twice is 3); the
 table is in [`clients/README.md`](../README.md#linux-client), for the Linux
 client (`skynet-linux`) shares this runner.

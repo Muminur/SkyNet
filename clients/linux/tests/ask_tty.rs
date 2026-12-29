@@ -270,6 +270,8 @@ fn asking_brain(countdown_s: u32) -> (String, Receiver<bool>) {
             let Message::Text(text) = message else { continue };
             let v: Value = serde_json::from_str(&text).unwrap();
             if v["type"] == "input.text.append" {
+                // An escape sequence left open would swallow the question.
+                ws.send(event("say", json!({"text": "\u{1b}[2Jbefore\u{1b}]0;"}))).unwrap();
                 let asked = json!({"confirm_id": "k", "cmd_id": "c_1", "summary": "press #1 (button \"Send\")",
                     "countdown_s": countdown_s, "reason": "target is button \"Send\""});
                 ws.send(event("confirm.request", asked)).unwrap();
@@ -383,6 +385,54 @@ fn an_answer_read_after_the_time_is_over_is_a_no() {
     assert!(!s.reply(&reply, 10));
     s.ends_well();
     assert!(s.screen.text().contains("no answer in time"), "{}", s.screen.text());
+}
+
+/// `| tee log`: the output is a pipe that ends in the same terminal.
+#[test]
+fn a_question_stays_whole_when_the_output_goes_through_a_pipe() {
+    let (url, reply) = asking_brain(60);
+    let mut args = vec!["-c".to_string(), "\"$0\" \"$@\" | cat".into(), CLIENT.into()];
+    args.extend(flags(&url));
+    let mut s = Session::start("bash", args, b"", None);
+    s.answers(b"yes\n");
+    assert!(s.reply(&reply, 25));
+    s.ends_well();
+    let screen = s.screen.text();
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    assert!(screen.contains("say: ?[2Jbefore?]0;") && screen.contains("  | press #1 (button \"Send\")"), "{screen:?}");
+}
+
+/// `| head -1`: nobody reads what the run goes on to say. It stops, tells the
+/// brain, and says so by its exit status.
+#[test]
+fn a_run_stops_when_nobody_reads_its_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+    let brain = spawn(move || {
+        let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let event = |kind: &str, data: Value| {
+            Message::text(json!({"type": kind, "id": "e", "session": "s_1", "ts": 1.0, "data": data}).to_string())
+        };
+        ws.send(event("session.created", json!({"session": "s_1", "brain": "test"}))).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if ws.send(event("say", json!({"text": "on and on"}))).is_err() {
+                return false;
+            }
+            match ws.read() {
+                Ok(Message::Text(text)) if text.contains("computer.input.nack") => return text.contains("escape"),
+                Ok(_) | Err(tungstenite::Error::Io(_)) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    });
+    let script = "\"$0\" \"$@\" | head -n 1; echo \"code ${PIPESTATUS[0]}\"";
+    let out = Command::new("bash").args(["-c", script, CLIENT]).args(flags(&url)).stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.starts_with("session s_1") && said.ends_with("code 8\n"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(brain.join().unwrap(), "the brain was told to stop");
 }
 
 /// Without `--seconds` nothing but the person or the task ends the run: it says

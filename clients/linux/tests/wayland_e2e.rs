@@ -71,7 +71,8 @@ fn dry_run(real: Real, brain: &Brain, output: impl FnMut(String)) -> Result<(), 
     };
     let hooks = RunHooks {
         target: FAKE_TARGET,
-        user_events: user_monitor(require_monitor(Mode::DryRun, real.monitor)?),
+        user_events: user_monitor(require_monitor(Mode::DryRun, real.monitor)?, Default::default()),
+        stop: Default::default(),
     };
     runner::run_with_output(CLIENT_NAME, &args, real.backends, hooks, output).map(|_| ()).map_err(|failure| failure.why)
 }

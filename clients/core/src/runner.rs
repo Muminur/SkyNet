@@ -12,6 +12,7 @@
 //! confirmer that asks the person ([`run_asking`]).
 
 use std::cell::Cell;
+use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use crate::fakes;
 use crate::looks::Looks;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
-use crate::safety::ConfirmPolicy;
+use crate::safety::{ConfirmPolicy, StopFlag, UserEvent, UserEventKind};
 use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::{NO_ANSWER, Pings, Transport, WsTransport};
 
@@ -106,7 +107,7 @@ const TASK_TIMEOUT: &str = "timed out before the task ended";
 pub enum Ended {
     /// The task is done, or there was none (a connection check).
     Done,
-    /// The person stopped it (Esc twice, the stop shortcut).
+    /// The person stopped it (Esc twice, the stop shortcut), or `RunHooks::stop`.
     ByPerson,
 }
 
@@ -156,16 +157,20 @@ impl From<&str> for Failure {
 
 pub type Outcome = Result<Ended, Failure>;
 
+/// The exit code of a run that stopped since nobody read its output any more.
+pub const NOT_READ: i32 = 8;
+
 /// The binaries' exit code for a run, with the reason of a failure on stderr.
 /// 2 is for bad arguments (the binaries' own). A documented contract
 /// (`clients/README.md`): scripts tell the ends apart by it.
+/// [`NOT_READ`] is the binaries' own, too.
 pub fn exit_code(outcome: Outcome) -> i32 {
     let failure = match outcome {
         Ok(Ended::Done) => return 0,
         Ok(Ended::ByPerson) => return 3,
         Err(failure) => failure,
     };
-    eprintln!("error: {}", failure.why);
+    let _ = writeln!(std::io::stderr(), "error: {}", failure.why);
     match failure.kind {
         Kind::Error => 1,
         Kind::Refused => 4,
@@ -209,6 +214,9 @@ pub struct RunHooks {
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
     pub user_events: UserMonitor,
+    /// Raised from any thread, it stops the run as Esc twice does, and the line
+    /// under way: Ctrl+C, output that nobody reads any more ([`to_stdout`]).
+    pub stop: StopFlag,
 }
 
 impl RunHooks {
@@ -217,8 +225,38 @@ impl RunHooks {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
+            stop: StopFlag::default(),
         }
     }
+}
+
+/// Lines to standard output. When nobody reads them any more (`| head -1`)
+/// `closed` and `stop` are raised, where `println!` would panic.
+pub fn to_stdout(closed: StopFlag, stop: StopFlag) -> impl FnMut(String) {
+    let mut broken = false;
+    move |line| {
+        if !broken && writeln!(std::io::stdout(), "{line}").is_err() {
+            broken = true;
+            // After Ctrl+C the reader may just have ended first.
+            if !stop.raised() {
+                closed.raise();
+                stop.raise();
+            }
+        }
+    }
+}
+
+/// `monitor`, and a raised `stop` as Esc twice, once.
+fn or_stop(mut monitor: UserMonitor, stop: StopFlag) -> UserMonitor {
+    let mut told = false;
+    Box::new(move || {
+        let mut events = monitor();
+        if stop.raised() && !told {
+            told = true;
+            events.extend([UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t: 0.0 }; 2]);
+        }
+        events
+    })
 }
 
 /// Connect, send one request, answer the brain until the task ends or time is up.
@@ -298,7 +336,8 @@ fn run_watched(
     }
     let t = WsTransport::connect_watched(&a.brain, Duration::from_secs(5), Some(pings))?;
     let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
+    c.set_stop_flag(hooks.stop.clone());
+    c.set_user_monitor(or_stop(hooks.user_events, hooks.stop));
     let asked = Rc::new(Asked::default());
     let tally = asked.clone();
     c.set_confirmer(Box::new(move |request, stop| {
@@ -318,7 +357,7 @@ fn run_watched(
     let released = c.release_input();
     lines.new_ones(&c).into_iter().for_each(&mut output);
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        output("stopped by you".into());
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -376,7 +415,7 @@ fn ask<T: Transport>(
     // A stop ends the look it falls into, which is no failure of the look.
     c.poll_user()?;
     match text {
-        Some(_) if c.stopped() => Ok(Ended::ByPerson), // Esc twice before the request went out
+        _ if c.stopped() => Ok(Ended::ByPerson), // before the request went out
         None => Ok(Ended::Done), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -387,8 +426,11 @@ fn ask<T: Transport>(
     }
 }
 
-/// Answer the brain until the task ends. `Ok` when it is done or the user
-/// pressed Esc twice. A failure when the brain stopped the task or did not
+/// Answer the brain until the task ends: the one of the request, which is the
+/// first the brain tells of. The model may add tasks of its own and finish
+/// them, and may call the request's task done and go on: it is over once the
+/// label also says that the brain works no more ([`OVER`]). `Ok` when it is done or the
+/// user pressed Esc twice. A failure when the brain stopped the task or did not
 /// take the request (an error and no word of a task), when it hangs
 /// ([`SILENT`]), or when `budget` ran out. Polls take the remaining budget,
 /// so a huge `--seconds` never overflows an `Instant`. When the app of Private
@@ -404,8 +446,11 @@ fn wait_for_task<T: Transport>(
     let mut captures = Captures::default();
     // When the app was found to have exited.
     let mut closed: Option<Duration> = None;
-    // It took the request: an error then comes with the end of the task.
-    let mut taken = false;
+    // The request's task. An error then comes with the end of it.
+    let mut task: Option<serde_json::Value> = None;
+    let mut task_done = false;
+    // Since when that task is done and the brain does not work.
+    let mut over: Option<Duration> = None;
     // When its first error came.
     let mut failed_at: Option<Duration> = None;
     let mut last_error: Option<String> = None;
@@ -421,26 +466,25 @@ fn wait_for_task<T: Transport>(
             return Ok(Ended::ByPerson);
         }
         let done = c.results_mark();
-        let wait = if closed.is_some() { PUMP.min(budget - now) } else { captures.wait(now, budget) };
+        let wait = if closed.is_some() || over.is_some() { PUMP.min(budget - now) } else { captures.wait(now, budget) };
         let event = c.pump(wait)?;
         tell(c);
         if c.stopped() {
             return Ok(Ended::ByPerson); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => {
-                taken = true;
+            Some(BrainEvent::TaskUpdated(t)) if *task.get_or_insert_with(|| t.task_id.clone()) == t.task_id => {
                 match t.state.as_str() {
-                    "done" => return Ok(Ended::Done),
+                    "done" => task_done = true,
                     "stopped" => {
                         let refused = refused_at == Some(c.results_mark());
                         let mut why = String::from(if refused { "task stopped: a step got no yes" } else { "task stopped" });
-                        if let Some(e) = last_error.filter(|_| !refused) {
+                        if let Some(e) = last_error {
                             why = format!("{why}: {}", e.strip_prefix("Task stopped: ").unwrap_or(&e));
                         }
                         return Err(Failure::new(if refused { Kind::Refused } else { Kind::Stopped }, why));
                     }
-                    _ => {}
+                    _ => task_done = false, // activated again
                 }
             }
             Some(BrainEvent::Error(e)) => {
@@ -450,8 +494,14 @@ fn wait_for_task<T: Transport>(
             Some(BrainEvent::ConfirmRequest(_)) => refused_at = asked.refused.get().then(|| c.results_mark()),
             _ => {}
         }
+        let works = c.labels.last().is_some_and(|l| matches!(l.as_str(), "Thinking" | "Working" | "Waiting for you"));
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
+        if !task_done || works {
+            over = None;
+        } else if now.saturating_sub(*over.get_or_insert(now)) >= OVER {
+            return Ok(Ended::Done);
+        }
         if now >= budget {
             break;
         }
@@ -461,7 +511,10 @@ fn wait_for_task<T: Transport>(
             }
             continue;
         }
-        if !taken
+        if over.is_some() {
+            continue; // nothing is looked at any more
+        }
+        if task.is_none()
             && let (Some(at), Some(why)) = (failed_at, &last_error)
             && now.saturating_sub(at) >= TASK_FOLLOWS
         {
@@ -478,6 +531,10 @@ fn wait_for_task<T: Transport>(
                 }
             }
         }
+    }
+    // A task that was to close the app may be done while the model still talks.
+    if over.is_some() || (closed.is_some() && task_done) {
+        return Ok(Ended::Done);
     }
     Err(if closed.is_some() { TARGET_CLOSED.into() } else { Failure::new(Kind::TimeOver, TASK_TIMEOUT) })
 }
@@ -509,6 +566,9 @@ const PUMP: Duration = Duration::from_millis(100);
 /// An error may come just before the word that its task began or stopped. With
 /// no such word after this long there is no task (a missing key, for one).
 const TASK_FOLLOWS: Duration = Duration::from_secs(2);
+/// A stop that comes when the request's task is called done already is told by
+/// the label first and the task after it: so long is waited for that word.
+const OVER: Duration = Duration::from_millis(300);
 /// A brain that answers no ping for this long will not end the task any more.
 /// One that answers them is waited for: a slow model on this computer may think
 /// longer than this without a word. Time in which the PC slept hardly counts.
@@ -1139,6 +1199,112 @@ mod tests {
         }
     }
 
+    fn task_of(brain: &mut MemTransport, id: u32, state: &str) {
+        event(brain, ev::TASK_UPDATED, json!({"task_id": id, "state": state, "title": "test"}));
+    }
+
+    #[test]
+    fn only_the_requests_own_task_ends_the_run() {
+        // The model adds a task and finishes it; the request's own goes on.
+        for (sub, end, outcome) in [
+            ("done", "done", Ok(Ended::Done)),
+            ("stopped", "done", Ok(Ended::Done)),
+            ("done", "stopped", Err(Failure::new(Kind::Stopped, "task stopped"))),
+        ] {
+            let (mut c, mut brain, _) = flaky(&[]);
+            task_of(&mut brain, 7, "active");
+            task_of(&mut brain, 8, "queued");
+            task_of(&mut brain, 8, sub);
+            event(&mut brain, ev::SAY, json!({"text": "still at it"}));
+            task_of(&mut brain, 7, end);
+            assert_eq!(until_the_end(&mut c, &Asked::default(), 100), outcome, "{sub} {end}");
+            assert_eq!(c.said, ["still at it"]);
+        }
+        // The request's own is done first: what the model left open does not matter.
+        let (mut c, mut brain, _) = flaky(&[]);
+        for (id, state) in [(7, "active"), (8, "queued"), (7, "done"), (8, "stopped")] {
+            task_of(&mut brain, id, state);
+        }
+        assert_eq!(until_the_end(&mut c, &Asked::default(), 100), Ok(Ended::Done));
+    }
+
+    /// The model may call the request's task done and go on working.
+    #[test]
+    fn a_task_called_done_while_the_brain_works_does_not_end_the_run() {
+        let (mut c, mut brain, _) = flaky(&[]);
+        let label = |brain: &mut MemTransport, l: &str| event(brain, ev::LABEL_UPDATED, json!({"label": l}));
+        task_of(&mut brain, 7, "active");
+        label(&mut brain, "Thinking");
+        task_of(&mut brain, 7, "done");
+        label(&mut brain, "Working");
+        event(&mut brain, ev::SAY, json!({"text": "still at it"}));
+        label(&mut brain, "Listening");
+        assert_eq!(until_the_end(&mut c, &Asked::default(), 100), Ok(Ended::Done));
+        assert_eq!(c.said, ["still at it"]);
+        // A stop then: the label comes first, the word about the task after it.
+        for idle in ["Paused", "Listening"] {
+            let (mut c, mut brain, _) = flaky(&[]);
+            task_of(&mut brain, 7, "active");
+            label(&mut brain, "Working");
+            task_of(&mut brain, 7, "done");
+            label(&mut brain, idle);
+            task_of(&mut brain, 7, "stopped");
+            assert_eq!(failure(until_the_end(&mut c, &Asked::default(), 20)).0, Kind::Stopped, "{idle}");
+        }
+    }
+
+    /// The task was to close the app. The brain calls it done, but its model
+    /// takes longer for its last words than the run waits after the app.
+    #[test]
+    fn a_done_task_that_closed_the_app_is_done() {
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut c = Client::new(private_scope(), transport, backends);
+        c.capture_once().unwrap();
+        task_of(&mut brain, 7, "active");
+        event(&mut brain, ev::LABEL_UPDATED, json!({"label": "Working"}));
+        task_of(&mut brain, 7, "done");
+        h.alive.borrow_mut().clear();
+        assert_eq!(until_the_end(&mut c, &Asked::default(), 1000), Ok(Ended::Done));
+    }
+
+    fn private_scope() -> ClientConfig {
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private { display: 1, binding: FAKE_TARGET, name: "Fixture".into() };
+        cfg
+    }
+
+    #[test]
+    fn a_stopped_connection_check_did_not_pass() {
+        let (url, _brain) = asking_brain();
+        let a = parse_args(&s(&["--fake", "--brain", &url])).unwrap();
+        let hooks = RunHooks::fake();
+        hooks.stop.raise();
+        assert_eq!(run_asking("test", &a, fakes::backends(None).0, hooks, None, |_| ()), Ok(Ended::ByPerson));
+    }
+
+    /// Ctrl+C, or output that nobody reads: the brain is told, and nothing stays held.
+    #[test]
+    fn a_raised_stop_ends_the_run_like_esc_twice() {
+        let (url, brain) = asking_brain();
+        let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi"])).unwrap();
+        let hooks = RunHooks::fake();
+        let (stop, mut out) = (hooks.stop.clone(), Vec::new());
+        let confirmer: Confirmer = Box::new(|_, stopped| {
+            assert!(stopped(), "a question sees it at once");
+            true
+        });
+        let ran = run_asking("test", &a, fakes::backends(None).0, hooks, Some(confirmer), |l| {
+            if l == "say: before" {
+                stop.raise();
+            }
+            out.push(l);
+        });
+        assert_eq!(ran, Ok(Ended::ByPerson));
+        assert_eq!(out.last().unwrap(), "stopped by you");
+        drop(brain); // it may have had no answer
+    }
+
     #[test]
     fn a_task_that_ends_at_a_refused_step_says_so() {
         for (answer, more, kind) in [(false, false, Kind::Refused), (true, false, Kind::Stopped), (false, true, Kind::Stopped)] {
@@ -1156,8 +1322,8 @@ mod tests {
             task(&mut brain, "stopped");
             let (ended, why) = failure(until_the_end(&mut c, &asked, 1));
             assert_eq!(ended, kind, "{why}");
-            let says = if kind == Kind::Refused { "a step got no yes" } else { "task stopped: command failed or denied" };
-            assert!(why.ends_with(says), "{why}");
+            let says = if kind == Kind::Refused { "task stopped: a step got no yes: " } else { "task stopped: " };
+            assert_eq!(why, format!("{says}command failed or denied"));
         }
     }
 

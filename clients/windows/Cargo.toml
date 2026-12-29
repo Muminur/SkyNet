@@ -24,6 +24,8 @@ skynet-client-core.workspace = true
 # The key table is checked against protocol/key-names.v1.json, and what the
 # client sends the brain in tests/e2e_background.rs.
 serde_json.workspace = true
+# tests/ctrl_c.rs: a stand-in for the brain.
+tungstenite.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -60,6 +62,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

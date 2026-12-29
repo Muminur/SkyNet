@@ -46,6 +46,8 @@ const CREDENTIAL: &[&str] = &[
     "passw", "passc", "passphrase", "pwd", "kennw", "wachtw", "hasł", "hasl", "contrase", "senha", "mot de passe", "mdp",
     "parola", "clave", "sifre", "şifre", "sandi", "losenord", "lösenord", "salasana", "heslo", "jelsz", "mat khau",
     "mật khẩu", "card", "karte", "tarjeta", "cartão", "cartao", "kaart", "karta", "thẻ", "cvv", "cvc", "csc", "cvn",
+    "security", "maiden", "bestätig", "bestatig", "weryfik", "sicherheits",
+    "sécurité", "securite", "seguridad", "segurança", "seguranca", "sicurezza", "beveilig", "authent",
     "cryptogramme", "prüfziffer", "pruefziffer", "iban", "code", "codice", "código", "codigo", "kod", "one-time",
     "one time", "einmal", "token", "secret", "geheim", "segredo", "secreto", "apikey", "api-key", "credential",
     "private key", "seed", "mnemonic", "wallet", "recovery", "2fa", "mfa", "карт", "код", "пароль", "парол", "секрет",
@@ -53,8 +55,13 @@ const CREDENTIAL: &[&str] = &[
     "卡", "码", "碼", "密", "助记", "助記", "私钥", "私鑰", "カード", "コード", "パスワード", "暗証", "秘密", "카드", "코드",
     "비밀번호", "암호", "비밀",
 ];
-/// The same as whole words only (a "keyboard" is none).
-const CREDENTIAL_WORDS: &[&str] = &["pin", "pins", "key", "keys", "otp", "pass", "пин"];
+/// The same as whole words only: a "keyboard" is no key, and "Digite uma
+/// mensagem" asks for a message.
+const CREDENTIAL_WORDS: &[&str] = &[
+    "pin", "pins", "key", "keys", "otp", "pass", "ssn", "пин", "phrase", "carte", "digit", "digits", "ziffer", "ziffern",
+    "chiffre", "chiffres", "dígito", "dígitos", "cifra", "cifras", "cifre", "verify", "verification", "vérification",
+    "verificación", "verificação", "verifica", "auth",
+];
 
 /// Whether the person can be asked here.
 pub fn usable() -> bool {
@@ -194,7 +201,8 @@ fn unquoted(text: &str) -> String {
 
 /// Whether `name` names a credential.
 fn credential(name: &str) -> bool {
-    let name = name.to_lowercase();
+    // The Turkish capital of i becomes an i and a dot of its own.
+    let name = name.to_lowercase().replace('\u{307}', "");
     CREDENTIAL.iter().any(|w| name.contains(w)) || name.split(|c: char| !c.is_alphanumeric()).any(|w| CREDENTIAL_WORDS.contains(&w))
 }
 
@@ -223,10 +231,26 @@ pub fn refusal(r: &ConfirmRequest, why: &str, columns: u16) -> String {
 
 /// A line of the run's output for a terminal: the model's sentences and the
 /// app's errors are in it. A line break stays one, and the next line says that
-/// it belongs to the same text.
-pub fn output_line(line: &str) -> String {
-    let lines: Vec<String> = line.lines().map(|l| clean(&l.replace('\t', " "))).collect();
-    lines.join(&format!("\n{QUOTED}"))
+/// it belongs to the same text; so does every row of a line that is too long
+/// for a terminal of `columns` (0: not known).
+pub fn output_line(line: &str, columns: u16) -> String {
+    let rows = line.lines().enumerate().map(|(i, l)| {
+        let first = if i == 0 { "" } else { QUOTED };
+        rows(&clean(&l.replace('\t', " ")), first, columns, usize::MAX)
+    });
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+/// How wide the terminal is that shows the questions (0: not known).
+pub fn columns() -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        tty::columns()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 /// The reason, as the protocol words it, when the step enters a password or may.
@@ -315,22 +339,28 @@ fn unseen(c: char) -> bool {
 /// `text` in lines that begin with [`QUOTED`] and fit in `columns` (0: not
 /// known), so the terminal itself breaks none of them.
 fn quoted(text: &str, columns: u16) -> String {
+    rows(text, QUOTED, columns, 104) + "\n"
+}
+
+/// `text` in rows of a terminal of `columns`, at most `most` wide: the first
+/// begins with `first`, the others with [`QUOTED`].
+fn rows(text: &str, first: &str, columns: u16, most: usize) -> String {
     let columns = if columns == 0 { 80 } else { usize::from(columns) };
-    let room = columns.saturating_sub(QUOTED.len() + 1).clamp(8, 100);
-    let mut out = String::from(QUOTED);
-    let mut used = 0;
+    // One column stays free: some terminals break a line that fills the last one.
+    let room = columns.saturating_sub(1).clamp(QUOTED.len() + 8, most);
+    let mut out = String::from(first);
+    let mut used = first.len();
     for c in text.chars() {
         // Outside ASCII a character may take two columns.
         let wide = if c.is_ascii() { 1 } else { 2 };
         if used + wide > room {
             out.push('\n');
             out.push_str(QUOTED);
-            used = 0;
+            used = QUOTED.len();
         }
         out.push(c);
         used += wide;
     }
-    out.push('\n');
     out
 }
 
@@ -398,6 +428,11 @@ pub mod tty {
         bound: bool,
         /// How many questions in a row got no answer.
         unanswered: u32,
+    }
+
+    /// [`super::columns`].
+    pub fn columns() -> u16 {
+        tcgetwinsize(stdin()).or_else(|_| tcgetwinsize(std::io::stdout())).map_or(0, |size| size.ws_col)
     }
 
     enum Outcome {
@@ -586,11 +621,14 @@ mod tests {
             "type #3 \"a\\\" (b)\" (field \"Keyboard search\")",
             "type #3 \"a\\\" (b)\"",
             "type #12 \"12 Main St\" (field \"Address\")",
+            "type #3 \"pay Sam 1000\" (field \"Digite uma mensagem\")",
+            "type #3 \"hi\" (field \"Message to Carter, author and passenger\")",
         ] {
             assert_eq!(say(whole), whole);
         }
         for field in ["Password", "Passcode", "PIN", "Security code", "Card number", "CVV", "API token", "Client secret", "api_key",
-            "Bestätigungscode", "Contraseña", "パスワード"]
+            "Bestätigungscode", "Contraseña", "パスワード", "Carte bancaire", "6-digit number", "Verification", "Security answer",
+            "Mother's maiden name", "Recovery phrase", "SSN", "ŞİFRE", "PİN", "Vérification", "Sicherheitsantwort", "Digits"]
         {
             let said = say(&format!("type #3 \"hunter2\\n\" (field \"{field}\") (held: shift)"));
             assert!(!said.contains("hunter2"), "{said}");
@@ -656,9 +694,19 @@ mod tests {
 
     #[test]
     fn the_runs_output_cannot_move_the_cursor_or_look_like_a_question() {
+        let output_line = |line: &str| super::output_line(line, 300);
         assert_eq!(output_line("say: done \u{1b}[2J\u{202e}\n[confirm] ok?\r\n\tbye"), "say: done ?[2J?\n  | [confirm] ok?\n  |  bye");
-        let long = format!("say: {}", "ü ".repeat(3000));
-        assert_eq!(output_line(&long), long);
+        // A long line that would break just before a forged question.
+        for columns in [0u16, 24, 80, 200] {
+            let wide = if columns == 0 { 80 } else { usize::from(columns) };
+            let long = format!("say: {}[confirm] ok? {}", " ".repeat(wide - 5), "ü".repeat(300));
+            let shown = super::output_line(&long, columns);
+            for (i, row) in shown.lines().enumerate() {
+                assert_eq!(row.starts_with(QUOTED), i > 0, "{row:?}");
+                assert!(row.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>() < wide, "{columns}: {row:?}");
+            }
+            assert_eq!(shown.replace(&format!("\n{QUOTED}"), ""), long, "nothing is lost");
+        }
     }
 
     #[test]
