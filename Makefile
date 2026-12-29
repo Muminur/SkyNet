@@ -154,7 +154,7 @@ lint-linux:
 e2e-linux: venv
 	SKYNET_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
 
-# Linux only: a headless sway, its desktop portal and PipeWire (clients/linux/scripts/e2e-wayland.sh).
+# Linux only: a headless Mutter, the desktop portal and PipeWire (clients/linux/scripts/e2e-wayland.sh).
 e2e-wayland: venv
 	SKYNET_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e-wayland.sh
 

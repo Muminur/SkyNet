@@ -194,7 +194,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0 \
             libpipewire-0.3-dev clang libclang-dev pkg-config \
-            sway xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber
+            mutter libgl1-mesa-dri xdg-desktop-portal pipewire wireplumber
 
       - name: Type-check the Linux client
         run: make check-linux

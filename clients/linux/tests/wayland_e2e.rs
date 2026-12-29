@@ -1,5 +1,5 @@
-//! The shared screen on Wayland, for real: a headless sway, its desktop portal
-//! and PipeWire. Run by `clients/linux/scripts/e2e-wayland.sh`, which starts
+//! The shared screen on Wayland: a headless Mutter (GNOME's compositor), the
+//! desktop portal and PipeWire, with a stand-in for GNOME's dialog. Run by `clients/linux/scripts/e2e-wayland.sh`, which starts
 //! all of that and builds with the `pipewire` feature; skipped unless
 //! SKYNET_WAYLAND_E2E=1, and compiled only on Linux.
 //!
@@ -84,7 +84,7 @@ fn a_shared_screen_is_seen_and_its_end_ends_the_run() {
         return;
     }
 
-    // 1. The picture: the whole virtual screen, with the red window on it.
+    // 1. The picture: the whole virtual screen, with the white window on it.
     let mut real = real_backends(Mode::DryRun, None).unwrap();
     let displays = real.backends.capture.displays();
     assert_eq!(displays.len(), 1, "{displays:?}");
@@ -93,19 +93,23 @@ fn a_shared_screen_is_seen_and_its_end_ends_the_run() {
     let bounds = real.backends.capture.display_bounds(1).unwrap();
     let plan = plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
     let began = Instant::now();
-    let brightest = loop {
+    // The first frame may be older than the window.
+    let (white, cells) = loop {
         let frame = real.backends.capture.grab(1, &plan).unwrap();
         assert_eq!((frame.width, frame.height, frame.owner), (1280, 800, None));
         assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8], "a JPEG");
-        let brightest = frame.grid.unwrap().into_iter().max().unwrap();
-        // The first frame may be older than the window.
-        if brightest > 40 || began.elapsed() > Duration::from_secs(5) {
-            break brightest;
+        let grid = frame.grid.unwrap();
+        let white = grid.iter().filter(|cell| **cell > 235).count();
+        if white > 1000 || began.elapsed() > Duration::from_secs(5) {
+            break (white, grid.len());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(brightest > 40, "the picture is black");
-    eprintln!("wayland: a picture of 1280 x 800, its brightest cell {brightest}");
+    assert!(
+        white > 1000 && white < cells / 2,
+        "the white window on a darker screen: {white} of {cells} cells are white"
+    );
+    eprintln!("wayland: a picture of 1280 x 800, {white} of {cells} cells are the white window");
     eprintln!("wayland: a stop shortcut was bound: {}", real.monitor.is_some());
 
     // 2. A whole run, on the same sharing.

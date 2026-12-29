@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Linux end-to-end test of the shared screen on Wayland: a headless sway
-# (wlroots) with one virtual output, PipeWire, xdg-desktop-portal with its
-# wlroots backend, and one GTK window, on a session bus of their own. Runs on
-# Linux only (CI: ubuntu-24.04). No real screen, session or setting of the
-# user is touched: every folder these programs write to is a temporary one.
+# Linux end-to-end test of the shared screen on Wayland: a headless Mutter
+# (GNOME's compositor) with one virtual monitor, PipeWire, xdg-desktop-portal
+# and one GTK window, on a session bus of their own. Only GNOME's "share your
+# screen" dialog is a stand-in, which always says yes
+# (clients/linux/fixtures/portal_backend.py). Runs on Linux only (CI:
+# ubuntu-24.04). No real screen, session or setting of the user is touched:
+# every folder these programs write to is a temporary one.
+#
+# Not sway: xdg-desktop-portal-wlr 0.7.1 (Ubuntu 24.04) shares a screen only
+# with a GPU device (DMA-BUF), which GitHub's machine does not have.
 #
 #   clients/linux/scripts/e2e-wayland.sh           the test (needs SKYNET_PYTHON)
 #   clients/linux/scripts/e2e-wayland.sh --check   only start the desktop, and
 #                                                  say what its portal answers
 #
 # Ubuntu packages:
-#   sudo apt-get install -y sway xdg-desktop-portal xdg-desktop-portal-wlr \
+#   sudo apt-get install -y mutter libgl1-mesa-dri xdg-desktop-portal \
 #     pipewire wireplumber dbus python3-gi gir1.2-gtk-3.0 \
 #     libpipewire-0.3-dev clang libclang-dev pkg-config
 #
@@ -53,13 +58,14 @@ if [ -z "${SKYNET_WAYLAND_INNER:-}" ]; then
   }
   trap remove_folders EXIT
   mkdir -m 700 "$RUN/run"
-  mkdir "$RUN/config" "$RUN/data" "$RUN/state" "$RUN/cache" "$RUN/log"
+  mkdir "$RUN/config" "$RUN/data" "$RUN/state" "$RUN/cache" "$RUN/log" "$RUN/portals"
   # `timeout` ends its whole process group: nothing outlives the limit.
-  env -u DISPLAY -u WAYLAND_DISPLAY -u SWAYSOCK -u DBUS_SESSION_BUS_ADDRESS \
+  env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     SKYNET_WAYLAND_INNER="$RUN" \
     XDG_RUNTIME_DIR="$RUN/run" XDG_CONFIG_HOME="$RUN/config" XDG_DATA_HOME="$RUN/data" \
     XDG_STATE_HOME="$RUN/state" XDG_CACHE_HOME="$RUN/cache" \
-    XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland \
+    XDG_CURRENT_DESKTOP=skynet-test XDG_SESSION_TYPE=wayland \
+    GSETTINGS_BACKEND=memory XDG_DESKTOP_PORTAL_DIR="$RUN/portals" \
     timeout --kill-after=20 "$LIMIT_S" dbus-run-session -- "$0" "$@"
   exit
 fi
@@ -124,7 +130,6 @@ property() { # interface name
     /org/freedesktop/portal/desktop org.freedesktop.DBus.Properties.Get "string:$1" "string:$2"
 }
 screencast_answers() { property org.freedesktop.portal.ScreenCast AvailableSourceTypes >"$LOG/found" 2>"$LOG/portal-call.log"; }
-window_shown() { swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "skynet-fixture"'; }
 
 libexec() { # name
   local d
@@ -135,39 +140,32 @@ libexec() { # name
   return 1
 }
 PORTAL=$(libexec xdg-desktop-portal)
-PORTAL_WLR=$(libexec xdg-desktop-portal-wlr)
 
-mkdir "$XDG_CONFIG_HOME/xdg-desktop-portal"
-printf '[preferred]\ndefault=wlr\n' >"$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
-# No question which output to share: there is nobody to answer.
-printf '[screencast]\nchooser_type=none\noutput_name=HEADLESS-1\n' >"$RUN/config/wlr"
-printf 'xwayland disable\noutput HEADLESS-1 resolution 1280x800 position 0 0\ndefault_border none\n' >"$RUN/config/sway"
-
-start sway env WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-  sway --config "$RUN/config/sway"
-wait_for "sway's Wayland socket" socket 'wayland-[0-9]'
-WAYLAND_DISPLAY=$(basename "$(head -n 1 "$LOG/found")")
-wait_for "sway's control socket" socket 'sway-ipc.*.sock'
-SWAYSOCK=$(head -n 1 "$LOG/found")
-export WAYLAND_DISPLAY SWAYSOCK
+BACKEND=org.freedesktop.impl.portal.desktop.skynet_test
+printf '[portal]\nDBusName=%s\nInterfaces=org.freedesktop.impl.portal.ScreenCast\nUseIn=skynet-test\n' "$BACKEND" \
+  >"$XDG_DESKTOP_PORTAL_DIR/skynet.portal"
+printf '[preferred]\ndefault=skynet\n' >"$XDG_DESKTOP_PORTAL_DIR/portals.conf"
 
 start pipewire pipewire
 wait_for "PipeWire's socket" socket pipewire-0
 start wireplumber wireplumber
-start portal-wlr "$PORTAL_WLR" --loglevel=INFO --config="$RUN/config/wlr"
-wait_for "the wlroots portal backend" on_the_bus org.freedesktop.impl.portal.desktop.wlr
+export WAYLAND_DISPLAY=wayland-skynet
+start mutter env LIBGL_ALWAYS_SOFTWARE=1 mutter --headless --wayland --no-x11 \
+  --virtual-monitor 1280x800 --wayland-display "$WAYLAND_DISPLAY"
+wait_for "Mutter's Wayland socket" socket "$WAYLAND_DISPLAY"
+wait_for "Mutter's screen recorder" on_the_bus org.gnome.Mutter.ScreenCast
+start portal-backend "$FIXTURE_PYTHON" -u "$ROOT/clients/linux/fixtures/portal_backend.py"
+wait_for "the stand-in for the dialog" on_the_bus "$BACKEND"
 start portal "$PORTAL" --verbose
 export SKYNET_PORTAL_PID=$STARTED
 wait_for "the desktop portal" on_the_bus org.freedesktop.portal.Desktop
 wait_for "its ScreenCast interface" screencast_answers
 
 start fixture env GDK_BACKEND=wayland NO_AT_BRIDGE=1 "$FIXTURE_PYTHON" "$ROOT/clients/linux/fixtures/gtk_fixture.py" \
-  "$RUN/fixture.json" --name skynet-fixture --color '#e02020'
-wait_for "the test window on the virtual screen" window_shown
+  "$RUN/fixture.json" --name skynet-fixture --color '#ffffff'
+wait_for "the test window" test -s "$RUN/fixture.json"
 
-echo "outputs: $(swaymsg -t get_outputs --raw | tr -d ' \n' | head -c 400)"
 echo "ScreenCast: version $(property org.freedesktop.portal.ScreenCast version), source types $(cat "$LOG/found")"
-echo "GlobalShortcuts: $(property org.freedesktop.portal.GlobalShortcuts version 2>&1 | head -n 1)"
 
 if [ "${1:-}" = "--check" ]; then
   # Every program is still there a moment later.
