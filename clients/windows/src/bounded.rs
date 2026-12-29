@@ -154,9 +154,104 @@ impl Claim {
     }
 }
 
+/// Something an action on a bounded thread holds while it runs, and its caller
+/// ends when it stops waiting: the call the thread is in may take long to
+/// return, or never. Dropped once, by whoever is first; after the end nothing
+/// is taken any more.
+pub struct DuringCall<T>(Arc<Mutex<Holding<T>>>);
+
+enum Holding<T> {
+    NotYet,
+    Now(T),
+    Over,
+}
+
+impl<T> Default for DuringCall<T> {
+    fn default() -> Self {
+        DuringCall(Arc::new(Mutex::new(Holding::NotYet)))
+    }
+}
+
+impl<T> Clone for DuringCall<T> {
+    fn clone(&self) -> Self {
+        DuringCall(self.0.clone())
+    }
+}
+
+impl<T> DuringCall<T> {
+    fn state(&self) -> MutexGuard<'_, Holding<T>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The thread, right before the action.
+    pub fn hold(&self, take: impl FnOnce() -> T) {
+        let mut state = self.state();
+        if matches!(*state, Holding::NotYet) {
+            *state = Holding::Now(take());
+        }
+    }
+    /// What `ask` says of it, while it is held.
+    pub fn ask<A>(&self, ask: impl FnOnce(&T) -> A) -> Option<A> {
+        match &*self.state() {
+            Holding::Now(held) => Some(ask(held)),
+            _ => None,
+        }
+    }
+    pub fn end(&self) {
+        *self.state() = Holding::Over;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts how often it was let go of.
+    struct Lock(Arc<AtomicU8>);
+
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn what_a_call_that_never_returns_holds_ends_with_the_wait_for_it() {
+        static SLOTS: Slots = Slots::new(2);
+        let gone = Arc::new(AtomicU8::new(0));
+        let count = || gone.load(Ordering::SeqCst);
+        let (release, wait) = mpsc::channel::<()>();
+        let (held, lock) = (DuringCall::default(), gone.clone());
+        let theirs = held.clone();
+        let out = bounded(&SLOTS, APP, Duration::from_millis(200), &never, move || {
+            theirs.hold(|| Lock(lock));
+            let _ = wait.recv(); // the app does not answer
+            theirs.end();
+        });
+        assert_eq!((out, count()), (Err(Unanswered::Failed), 0), "held while it is waited for");
+        held.end();
+        assert_eq!(count(), 1, "the call has not returned");
+        release.send(()).unwrap();
+        wait_for_none(&SLOTS);
+        assert_eq!(count(), 1, "let go of once");
+    }
+
+    #[test]
+    fn what_a_call_holds_ends_when_it_panics_and_is_not_taken_after_the_end() {
+        static SLOTS: Slots = Slots::new(2);
+        let gone = Arc::new(AtomicU8::new(0));
+        let (held, lock) = (DuringCall::default(), gone.clone());
+        let theirs = held.clone();
+        let out = bounded::<()>(&SLOTS, OTHER, Duration::from_secs(10), &never, move || {
+            theirs.hold(|| Lock(lock));
+            panic!("expected by this test");
+        });
+        assert_eq!(out, Err(Unanswered::Failed));
+        held.end();
+        assert_eq!(gone.load(Ordering::SeqCst), 1);
+        // Given up on before it began: it takes nothing any more.
+        held.hold(|| panic!("taken after the end"));
+        assert_eq!(held.ask(|_| ()), None);
+    }
     use std::sync::atomic::AtomicBool;
 
     const APP: u32 = 1;

@@ -25,10 +25,13 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_TextControlTypeId, UIA_ValueValuePropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_InvokePatternId, UIA_TextControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SW_SHOWNOACTIVATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowTextW, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_SHOWNOACTIVATE,
+};
 use windows::core::BSTR;
 
 /// How long an app may take until its window, and then its page, is there.
@@ -136,6 +139,9 @@ struct Login {
     secret: &'static str,
     /// The text field that shows it after "show password", by its id.
     shown: &'static str,
+    /// The ids of the user name and of "Show or hide".
+    user: &'static str,
+    button: &'static str,
     /// What has the secret while nobody can see it, as [`Login::asked_directly`]
     /// names it.
     copies: &'static [&'static str],
@@ -148,6 +154,7 @@ impl Login {
         what: &'static str,
         secret: &'static str,
         shown: &'static str,
+        [user, button]: [&'static str; 2],
         copies: &'static [&'static str],
         mut command: Command,
         folder: Option<Folder>,
@@ -174,7 +181,7 @@ impl Login {
         };
         let target = TargetBinding { pid, start_time: probe::start_time(pid).expect("it runs") };
         eprintln!("{what}: its window {} is there after {:?}", describe(hwnd), begun.elapsed());
-        Login { job, _proc: proc, _folder: folder, what, secret, shown, copies, hwnd, target }
+        Login { job, _proc: proc, _folder: folder, what, secret, shown, user, button, copies, hwnd, target }
     }
 
     /// Waits for the title to say `state`.
@@ -337,6 +344,83 @@ impl Login {
         assert_eq!(via, Ok("ax-press"), "{}", self.what);
         self.wait(state);
         pump(200); // the accessibility tree follows the page
+    }
+
+    /// Fills the user name and presses "Show or hide" by number while another
+    /// program is in front, twice each: as SkyNet does it, with the foreground
+    /// locked, and by the same UI Automation call without that. Tells how often
+    /// the app came to the front.
+    fn check_front(&self, bg: &mut Bg, helper: &Helper) {
+        let begun = Instant::now();
+        let other = Fixture::shown(&[]);
+        let mut came = Vec::new();
+        for round in 1..=2 {
+            for (what, locked) in [("type", false), ("type", true), ("press", false), ("press", true)] {
+                self.behind(helper);
+                // SAFETY: a plain call, from the process that is in front, on its fixture.
+                let _ = unsafe { SetForegroundWindow(other.hwnd) };
+                pump(300);
+                assert_eq!(root(foreground()), other.hwnd, "{}: another program is in front", self.what);
+                // Whether Windows would lock it for this process now. SkyNet asks the same way.
+                // SAFETY: plain calls.
+                let granted = unsafe {
+                    let lock = LockSetForegroundWindow(LSFW_LOCK);
+                    let _ = LockSetForegroundWindow(LSFW_UNLOCK);
+                    lock.map_err(|e| e.code())
+                };
+                let trace;
+                if locked {
+                    let (_, table) = self.read(bg);
+                    let named = |e: &&AxElement| match what {
+                        "type" => e.id.as_deref() == Some(self.user),
+                        _ => e.role == "button" && e.id.as_deref() == Some(self.button),
+                    };
+                    let element = table.iter().find(named).unwrap_or_else(|| panic!("no {what} in {table:?}"));
+                    let action = if what == "type" { AxAction::Insert("+".into()) } else { AxAction::Press };
+                    trace = FrontTrace::start();
+                    let via = bg.b.ax.act(self.target, element, &action);
+                    assert!(via.is_ok(), "{}: {what}: {via:?}", self.what);
+                } else {
+                    let element = self.element(if what == "type" { self.user } else { self.button });
+                    trace = FrontTrace::start();
+                    // SAFETY: pattern calls on an element of the app this test started.
+                    unsafe {
+                        if what == "type" {
+                            let p: IUIAutomationValuePattern = element.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
+                            p.SetValue(&BSTR::from("someone")).unwrap();
+                        } else {
+                            let p: IUIAutomationInvokePattern = element.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
+                            p.Invoke().unwrap();
+                        }
+                    }
+                }
+                pump(400);
+                let seen = trace.finish();
+                let first = seen.iter().find(|(_, h)| probe::pid_of(probe::hwnd(*h)) == self.target.pid);
+                eprintln!(
+                    "{}, round {round}: {what} #N, {}; Windows grants the lock: {granted:?}; came to the front: {:?}",
+                    self.what,
+                    if locked { "SkyNet, with the lock" } else { "the bare call, without" },
+                    first.map(|(at, _)| at),
+                );
+                came.push((what, locked, first.is_some()));
+            }
+        }
+        eprintln!("{}: the front was watched in {:?}", self.what, begun.elapsed());
+        let with: Vec<_> = came.iter().filter(|(_, locked, came)| *locked && *came).collect();
+        assert!(with.is_empty(), "{}: it came to the front in spite of the lock: {came:?}", self.what);
+        self.behind(helper);
+    }
+
+    /// The element with this automation id, asked of the app directly.
+    fn element(&self, id: &str) -> IUIAutomationElement {
+        // SAFETY: a client of UI Automation of this thread, and one search.
+        unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let named = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from(id))).unwrap();
+            let window = uia.ElementFromHandle(self.hwnd).unwrap();
+            window.FindFirst(TreeScope_Descendants, &named).unwrap_or_else(|e| panic!("{}: no {id}: {e}", self.what))
+        }
     }
 
     /// What a session of `mode` with this app sends to the brain with a
@@ -508,25 +592,9 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     assert_eq!(typed, Ok("ax-value"), "{}", login.what);
     assert_eq!(user(&mut bg).value.as_deref(), Some("someone else"), "{}", login.what);
     // That was behind a window of this process, which is also the one that asks
-    // UI Automation, and may give the front away. For a person it is another
-    // program's window: once more so, for the record.
-    login.behind(&helper);
-    let other = Fixture::shown(&[]);
-    pump(300);
-    eprintln!("{}: another program is in front: {}", login.what, root(foreground()) == other.hwnd);
-    let covered = user(&mut bg);
-    let trace = FrontTrace::start();
-    let typed = bg.b.ax.act(login.target, &covered, &AxAction::Insert(" too".into()));
-    pump(300);
-    let front: Vec<String> =
-        trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
-    eprintln!("{}: type #N behind another program: {typed:?}; in front meanwhile: {front:?}", login.what);
-    assert_eq!(typed, Ok("ax-value"), "{}", login.what);
-    login.behind(&helper);
-    // SAFETY: a plain call, from the process that is in front, on its fixture.
-    let _ = unsafe { SetForegroundWindow(other.hwnd) };
-    pump(300);
-    eprintln!("{}: another program is in front: {}", login.what, root(foreground()) == other.hwnd);
+    // UI Automation. For a person it is another program's window.
+    login.check_front(&mut bg, &helper);
+    assert_eq!(login.length(), length, "the password changed");
 
     // "Show password": text on the screen, so an ordinary field.
     login.show_or_hide(&mut bg, "text ");
@@ -597,7 +665,7 @@ fn a_password_input_in_edge_is_never_read_and_keys_ask_first() {
         .args(["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=127.0.0.1:9"])
         .args(["--disable-background-networking", "--disable-component-update"])
         .args(["--window-position=60,60", "--window-size=520,420"]);
-    let login = Login::start("Edge", "s3cret-edge", "secret", &["outside", "text"], command, Some(profile));
+    let login = Login::start("Edge", "s3cret-edge", "secret", ["user", "show"], &["outside", "text"], command, Some(profile));
     a_password_is_never_read_and_keys_ask_first(&login);
 }
 
@@ -609,6 +677,6 @@ fn a_password_box_in_a_wpf_window_is_never_read_and_keys_ask_first() {
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
         .arg(page("wpf-login.ps1"));
-    let login = Login::start("the WPF window", "s3cret-wpf", "Shown", &["Shown", "Kept", "text"], command, None);
+    let login = Login::start("the WPF window", "s3cret-wpf", "Shown", ["User", "Show"], &["Shown", "Kept", "text"], command, None);
     a_password_is_never_read_and_keys_ask_first(&login);
 }
