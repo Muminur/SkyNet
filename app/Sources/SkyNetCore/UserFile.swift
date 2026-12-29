@@ -57,9 +57,17 @@ public final class UserFile {
     public private(set) var known = false
     /// It is there (or was, a moment ago), and what it holds could not be read so far.
     public private(set) var unread = false
-    /// This run met a file here that it never read, also one that is gone or
-    /// was set aside since: nobody knows what it holds, should it come back.
-    public private(set) var missed = false
+    /// This run met a file here that it never read, and that is gone or was
+    /// set aside since: nobody knows what it holds, should it come back.
+    /// Reading the file that is here now does not change that; a clear, which
+    /// then goes by the dates, does.
+    private var missed = false
+    /// Such a file went missing: it may come back.
+    private var lost = false
+    /// A clear cannot know all that it clears.
+    public var unsure: Bool { unread || missed }
+    /// The person cleared it in this run.
+    private var wasCleared = false
     /// When a try first found it missing after it was unread, until it is seen again.
     private var missingSince: TimeInterval?
     /// `remove` was asked for while the file was away: what comes back in
@@ -105,9 +113,18 @@ public final class UserFile {
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
     /// `own`: the file itself could not be deleted. `delete`: something else could not.
-    private enum Topic { case read, save, own, delete, setAside, cameBack }
+    /// `old`: one that was missing at the clear may still come back.
+    private enum Topic { case read, save, own, delete, setAside, cameBack, old }
     /// What the person should be told, until it is taken or no longer true.
-    private var notices: [(topic: Topic, text: String)] = []
+    private var notices: [(topic: Topic, text: String, later: Lasting?)] = []
+
+    /// A notice in words that are true at the next start too, while one of
+    /// the `paths` is there (or it names none).
+    public struct Lasting: Codable, Equatable {
+        public let text: String
+        let paths: [String]
+        public var holds: Bool { paths.isEmpty || paths.contains { UserFile.isThere(URL(fileURLWithPath: $0)) } }
+    }
     /// What was logged since the last save that worked: each cause once.
     private(set) var logged: [String] = []
     /// Other files with the same text, such as one half written: `remove` deletes them too.
@@ -145,6 +162,7 @@ public final class UserFile {
                     if now() - since < Self.goneAfter { throw UserFileError.unreadable }
                     NSLog("SkyNet: %@ is gone", shownPath)
                     (unread, trouble, logged) = (false, nil, [])  // said again if it comes back unreadable
+                    (missed, lost) = (true, true)
                     over(.read)
                 }
                 return nil
@@ -175,7 +193,8 @@ public final class UserFile {
             return nil
         }
         if unread { NSLog("SkyNet: %@ can be read again", shownPath) }
-        (known, seen, missed) = (true, there, false)
+        (known, seen) = (true, there)
+        if !rewritten { lost = false }  // it is back; else this is our own file, changed
         (unread, trouble) = (false, nil)
         (rewritten, half) = (false, nil)
         over(.read)
@@ -188,7 +207,7 @@ public final class UserFile {
 
     /// The file is there: it is left alone and tried again.
     private func cannotRead(_ why: String) throws -> Never {
-        (unread, missed) = (true, true)
+        unread = true
         missingSince = nil
         trouble = tell(.read, "cannot read \(shownPath): \(why)",
                        notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
@@ -215,7 +234,7 @@ public final class UserFile {
         (known, seen) = (true, Stamp(url))  // one that cannot be deleted is replaced by the next save
         (unread, trouble, missingSince, forgotten) = (false, nil, nil, false)
         (rewritten, half) = (false, nil)
-        over(.read, .save, .own, .cameBack)
+        over(.read, .save, .own, .cameBack, .old)
         logged = []
         guard Self.isThere(url) else {
             let what = switch held {
@@ -223,13 +242,13 @@ public final class UserFile {
             case .nothingNewer: "It held nothing newer than the clear"
             case .unreadable: "SkyNet could not read it"
             }
-            _ = tell(.cameBack, "\(shownPath) came back after it was cleared, and was deleted",
-                     notice: "\(shownPath) came back after you cleared it. \(what), so SkyNet deleted it. To restore a backup, put it "
-                         + "back while SkyNet is closed.")
+            let text = "\(shownPath) came back after you cleared it. \(what), so SkyNet deleted it. To restore a backup, put it "
+                + "back while SkyNet is closed."
+            _ = tell(.cameBack, "\(shownPath) came back after it was cleared, and was deleted", notice: text, later: Lasting(text: text, paths: []))
             return
         }
         _ = tell(.own, "cannot delete \(shownPath)",
-                 notice: "SkyNet could not delete \(shownPath). It is still on disk: delete it by hand.")
+                 notice: "SkyNet could not delete \(shownPath). It is still on disk: delete it by hand.", later: notDeleted)
     }
 
     /// Runs `replace`, which writes the file, after `read`: refused while the
@@ -255,10 +274,28 @@ public final class UserFile {
         (known, seen) = (true, Stamp(url))
         missingSince = nil
         (rewritten, half) = (false, nil)
+        let wasMissing = forgotten
         forgotten = false  // from now on what is in its place may be new: it is read, not deleted
         logged = []
         over(.read, .save, .own)
+        if wasMissing { tellOld() }
         for u in leftovers { try? FileManager.default.removeItem(at: u) }  // from a run that ended while it wrote
+    }
+
+    /// The file was missing at the clear, and there is a new one now.
+    private func tellOld() {
+        over(.old)
+        _ = tell(.old, "the old \(shownPath) was missing when it was cleared",
+                 notice: "The old \(shownPath) was missing when you cleared it. If it comes back after you quit, delete it by hand.",
+                 later: wasMissingAtClear)
+    }
+
+    /// By the next start such a file holds what is new too: not one to delete by hand.
+    private var notDeleted: Lasting {
+        Lasting(text: "SkyNet could not delete \(shownPath) when you cleared it. If you see old entries, clear it again.", paths: [url.path])
+    }
+    private var wasMissingAtClear: Lasting {
+        Lasting(text: "\(shownPath) was missing when you cleared it. If you see old entries, clear it again.", paths: [url.path])
     }
 
     /// Moves the finished `half` to the file's place. A file that was not read
@@ -292,10 +329,12 @@ public final class UserFile {
     /// One that is away for a moment is `forgotten`, and the notice says so.
     public func remove() throws {
         let away = (unread || missingSince != nil) && !Self.isThere(url)
+        let wasLost = lost && !away
+        (wasCleared, missed, lost) = (true, false, false)
         if away { forgotten = true }
         known = true  // what it held is not wanted back, even when it cannot be removed now
         (unread, trouble, missingSince) = (false, nil, nil)
-        over(.read, .save, .own, .delete)
+        over(.read, .save, .own, .delete, .cameBack, .old)
         let folder = url.deletingLastPathComponent()
         var all = [url] + leftovers
         var left: [URL] = []
@@ -314,7 +353,10 @@ public final class UserFile {
             logged = []
             _ = tell(.own, "\(shownPath) is missing, so it was not deleted",
                      notice: "SkyNet cannot find \(shownPath) right now, so there was nothing to delete. SkyNet removes it if it "
-                         + "comes back before you quit. If it comes back later, delete it by hand.")
+                         + "comes back before you quit. If it comes back later, delete it by hand.", later: wasMissingAtClear)
+        } else if wasLost {
+            logged = []
+            tellOld()
         }
         guard !left.isEmpty else {
             over(.setAside)  // the copies it names are gone too
@@ -324,7 +366,9 @@ public final class UserFile {
         // Two notices: a later save replaces the file, but not what else is left.
         for (topic, urls) in [(Topic.own, left.filter { $0 == url }), (Topic.delete, left.filter { $0 != url })] where !urls.isEmpty {
             let names = urls.map(Self.shown).joined(separator: ", ")
-            _ = tell(topic, "cannot delete \(names)", notice: "SkyNet could not delete \(names). It is still on disk: delete it by hand.")
+            let text = "SkyNet could not delete \(names). It is still on disk: delete it by hand."
+            _ = tell(topic, "cannot delete \(names)", notice: text,
+                     later: topic == .own ? notDeleted : Lasting(text: text, paths: urls.map(\.path)))
         }
         throw UserFileError.notRemoved
     }
@@ -344,8 +388,15 @@ public final class UserFile {
     /// read or saved goes away once that works; the rest stays until taken.
     public var notice: String? { notices.isEmpty ? nil : notices.map { $0.text }.joined(separator: "\n") }
 
-    /// What of `notice` is still true once SkyNet has quit.
-    public var lastingNotices: [String] { notices.filter { $0.topic != .read && $0.topic != .save }.map { $0.text } }
+    /// What to say of it at the next start, when SkyNet quits now.
+    public var lasting: [Lasting] {
+        var all = notices.compactMap { $0.later }
+        if unread, wasCleared {
+            all.append(Lasting(text: "SkyNet could not read \(shownPath) before it quit. It may hold what you cleared: if you see old "
+                + "entries, clear it again.", paths: [url.path]))
+        }
+        return all
+    }
 
     /// `notice`, which is then not given again.
     public func takeNotice() -> String? {
@@ -382,10 +433,10 @@ public final class UserFile {
     private var shownPath: String { Self.shown(url) }
 
     /// Logs `why` and keeps `text` for the person, once per cause. Returns `text`.
-    private func tell(_ topic: Topic, _ why: String, notice text: String) -> String {
+    private func tell(_ topic: Topic, _ why: String, notice text: String, later: Lasting? = nil) -> String {
         if !logged.contains(why) {
             logged.append(why)
-            notices.append((topic, text))
+            notices.append((topic, text, later))
             NSLog("SkyNet: %@", why)
         }
         return text
@@ -422,9 +473,10 @@ public final class UserFile {
         (unread, missed) = (false, true)
         (rewritten, half) = (false, nil)
         over(.read)
-        trouble = tell(.setAside, "\(shownPath) renamed to \(copy.lastPathComponent): \(why)",
-                       notice: "SkyNet could not understand \(shownPath), so it starts a new one. The old file was kept as "
-                           + "\(copy.lastPathComponent).")
+        let text = "SkyNet could not understand \(shownPath), so it starts a new one. The old file was kept as "
+            + "\(copy.lastPathComponent)." + (wasCleared ? " It may hold what you cleared: clear again to delete it." : "")
+        trouble = tell(.setAside, "\(shownPath) renamed to \(copy.lastPathComponent): \(why)", notice: text,
+                       later: Lasting(text: text, paths: [copy.path]))
         for old in older.dropFirst().dropLast(Self.keepAside - 2) { try? FileManager.default.removeItem(at: old.url) }
     }
 }

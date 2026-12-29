@@ -338,6 +338,22 @@ import Testing
         #expect(saved.tasks.allSatisfy { $0.at > old + 500 })
     }
 
+    /// Our own new file, only touched, is no old one that came back; also
+    /// when its entry is from the second of the clear.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aNewFileThatIsOnlyTouchedAfterAClearStays() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try chmod(0, try write(tasks: ["old"], in: dir))
+        let m = MemoryStore(directory: dir)
+        try m.clear()
+        m.record(task: "I use Arc")
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: m.url.path)
+        #expect(m.changed)
+        #expect(m.load().tasks.map(\.text) == ["I use Arc"] && m.notice == nil)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["I use Arc"])
+    }
+
     // MARK: The file itself
 
     @Test func aChangeByAnotherProgramIsSeenAndOurOwnSaveIsNot() throws {

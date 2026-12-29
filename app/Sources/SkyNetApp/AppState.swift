@@ -1324,7 +1324,10 @@ final class AppState: ObservableObject {
     lazy var deliverMemory: (String) -> Void = { [unowned self] in self.session?.setMemory($0) }
 
     func clearMemory() {
-        try? memory.clear()  // the notice names what could not be deleted
+        do {
+            try memory.clear()
+            earlierNotices[Self.memoryPart] = nil
+        } catch {}  // the notice names what could not be deleted
         sendMemory()
         tellAboutFiles()
         objectWillChange.send()
@@ -1346,8 +1349,8 @@ final class AppState: ObservableObject {
     /// (The log has it too.)
     func tellAboutFiles() {
         let now = [settingsNotice, history.notice, memory.notice].compactMap { $0 }
-        let earlier = (defaults.stringArray(forKey: Self.earlierKey) ?? []).filter { line in !now.contains { $0.contains(line) } }
-        let all = earlier + now
+        let earlier = earlierNotices.sorted { $0.key < $1.key }.flatMap { $0.value }.filter { $0.holds }.map { $0.text }
+        let all = earlier.filter { line in !now.contains { $0.contains(line) } } + now
         let text = all.isEmpty ? nil : all.joined(separator: "\n")
         if text != savedDataNotice { savedDataNotice = text }
         planFileRetry()
@@ -1356,6 +1359,16 @@ final class AppState: ObservableObject {
     /// What happened to a file while SkyNet quit, or was still on the card
     /// then: said at the next start, until dismissed.
     private static let earlierKey = "savedDataUnseen"
+    /// By file, `historyPart` or `memoryPart`: clearing one drops its lines.
+    private var earlierNotices: [String: [UserFile.Lasting]] {
+        get { defaults.data(forKey: Self.earlierKey).flatMap { try? JSONDecoder().decode([String: [UserFile.Lasting]].self, from: $0) } ?? [:] }
+        set {
+            if newValue.values.allSatisfy(\.isEmpty) { defaults.removeObject(forKey: Self.earlierKey) } else {
+                defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.earlierKey)
+            }
+        }
+    }
+    private static let historyPart = "history", memoryPart = "memory"
 
     /// Seconds between two tries at a file there is trouble with.
     static let fileRetryEvery: TimeInterval = 5
@@ -1397,7 +1410,7 @@ final class AppState: ObservableObject {
             defaults.removeObject(forKey: "unknownSettingsUnseen")
         }
         settingsNotice = nil
-        defaults.removeObject(forKey: Self.earlierKey)
+        earlierNotices = [:]
         _ = history.takeNotice()
         _ = memory.takeNotice()
         tellAboutFiles()
@@ -1409,9 +1422,11 @@ final class AppState: ObservableObject {
         history.quitting()
         if history.unsaved || history.changed || history.forgotten || history.unreadSinceChange { saveHistory() }
         if memory.needsLoadAtQuit { memory.loadAtQuit() }
-        var lines = defaults.stringArray(forKey: Self.earlierKey) ?? []
-        for line in history.lastingNotices + memory.lastingNotices where !lines.contains(line) { lines.append(line) }
-        if !lines.isEmpty { defaults.set(lines, forKey: Self.earlierKey) }
+        var all = earlierNotices.mapValues { $0.filter { $0.holds } }
+        for (part, lines) in [(Self.historyPart, history.lasting), (Self.memoryPart, memory.lasting)] {
+            for line in lines where !(all[part] ?? []).contains(line) { all[part, default: []].append(line) }
+        }
+        earlierNotices = all
     }
 
     // MARK: - Task bookkeeping
@@ -1435,7 +1450,10 @@ final class AppState: ObservableObject {
     func clearHistory() {
         let running = current
         clearedRuns.formUnion(tasks.compactMap { $0.id == running?.id ? nil : $0.run })
-        try? history.clear(tasks, keeping: running)  // the notice names what could not be deleted
+        do {
+            try history.clear(tasks, keeping: running)
+            earlierNotices[Self.historyPart] = nil
+        } catch {}  // the notice names what could not be deleted
         tasks = running.map { [$0] } ?? []
         saveHistory()
     }
@@ -1606,7 +1624,7 @@ final class HistoryStore {
         guard on else { return }
         // Another program may have added something: that goes too.
         if let held = try? read() { cleared.formUnion(held.map(TaskBook.key)) }
-        if file.missed { clearedUnread = Date() }
+        if file.unsure { clearedUnread = Date() }
         cleared.formUnion(tasks.map(TaskBook.key))
         if let running { cleared.remove(TaskBook.key(running)) }
         unsaved = false
@@ -1622,7 +1640,10 @@ final class HistoryStore {
         unsaved = !tasks.isEmpty
         do {
             if let held = try read() {
+                // What is listed now is no cleared task: the file may be our own, only touched.
+                let ours = Set(tasks.map(TaskBook.key))
                 let wanted = held.filter { t in
+                    if ours.contains(TaskBook.key(t)) { return true }
                     if let clearedUnread, t.started <= clearedUnread { return false }
                     return !cleared.contains(TaskBook.key(t))
                 }
@@ -1656,7 +1677,7 @@ final class HistoryStore {
     /// What the person should be told about the file, once.
     func takeNotice() -> String? { file.takeNotice() }
     var notice: String? { file.notice }
-    var lastingNotices: [String] { file.lastingNotices }
+    var lasting: [UserFile.Lasting] { file.lasting }
 }
 
 /// Permission checks; none of these prompt.

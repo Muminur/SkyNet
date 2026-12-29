@@ -95,8 +95,10 @@ public final class MemoryStore {
     private func readFile(late: Bool) throws {
         guard let held = try readHeld() else { return }
         var wanted = held
-        wanted.tasks.removeAll(where: isCleared)
-        wanted.preferences.removeAll(where: isCleared)
+        // What is remembered now is no cleared entry: the file may be our own, only touched.
+        func gone(_ e: Entry, _ ours: [Entry]) -> Bool { isCleared(e) && !ours.contains { $0.text == e.text && $0.hasDate(of: e) } }
+        wanted.tasks.removeAll { gone($0, contents.tasks) }
+        wanted.preferences.removeAll { gone($0, contents.preferences) }
         let discarded = wanted.isEmpty && !held.isEmpty
         if discarded { file.discard(clearedUnread == nil ? .onlyCleared : .nothingNewer) }
         contents.tasks = Self.merged(contents.tasks, with: wanted.tasks, late: late, cap: Self.maxTasks)
@@ -145,7 +147,7 @@ public final class MemoryStore {
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? { file.takeNotice() }
     public var notice: String? { file.notice }
-    public var lastingNotices: [String] { file.lastingNotices }
+    public var lasting: [UserFile.Lasting] { file.lasting }
 
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }
@@ -180,7 +182,7 @@ public final class MemoryStore {
         // Another program may have added something: that goes too.
         if let held = try? readHeld() { cleared += held.tasks + held.preferences }
         clearedAt = Date()
-        if file.missed { clearedUnread = clearedAt }
+        if file.unsure { clearedUnread = clearedAt }
         cleared += contents.tasks + contents.preferences
         contents = Contents()
         unsaved = false

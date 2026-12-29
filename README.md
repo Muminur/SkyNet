@@ -468,7 +468,8 @@ Windows is the main platform. The other two are previews, built and checked on G
   been able to read the file before you cleared it, only the dates tell: everything up to the clear
   counts as cleared, and if the file was missing then and cannot be read when it
   comes back, it is deleted unread, unless SkyNet has saved something new in
-  its place since.
+  its place since. If the file is a link, clearing removes the link only: the
+  file it points to keeps what it holds.
   All this was tested on GitHub's Macs with changes made by the tests, never
   with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
