@@ -5,7 +5,7 @@
 #            published for it yet
 #   builds   SkyNet-Setup.exe (installed, used, removed and installed over
 #            the previous release on a clean Windows runner),
-#            SkyNet-macOS.dmg (unsigned) and
+#            SkyNet-macOS.dmg (unsigned, until the owner adds a certificate) and
 #            SkyNet-linux-x86_64.AppImage, each checked where it was built
 #   gather   all three files, one SHA256SUMS.txt and the update manifest
 #            (skynet-update.json), or nothing
@@ -49,6 +49,7 @@ on:
       - "scripts/build_dmg.sh"
       - "scripts/check_dmg.sh"
       - "scripts/ci/install-wix.ps1"
+      - "scripts/ci/macos_signing.py"
       - "scripts/ci/msi.ps1"
       - "scripts/ci/release.py"
       - "scripts/ci/release_files.py"
@@ -196,12 +197,20 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  # Unsigned: an ad-hoc signature, no notarization (the action says and checks it).
+  # Unsigned, an ad-hoc signature, unless the owner put the six Apple secrets
+  # into the protected environment "release" (CONTRIBUTING.md). Only a run that
+  # publishes a tag enters that environment, so a pull request and a dry run can
+  # not read them, and `env.SIGN` keeps any other secret of these names out too.
   macos:
     name: Build and check the macOS DMG
     needs: plan
     runs-on: macos-26 # Apple silicon
-    timeout-minutes: 60
+    timeout-minutes: 120 # Apple's notary may take 30 minutes, twice
+    environment: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || '' }}
+    outputs:
+      team_id: ${{ steps.dmg.outputs.team_id }}
+    env:
+      SIGN: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,6 +218,14 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/macos-dmg # zizmor: ignore[self-repository]
+        id: dmg
+        with:
+          cert_p12_base64: ${{ env.SIGN == 'true' && secrets.MACOS_CERT_P12_BASE64 || '' }}
+          cert_password: ${{ env.SIGN == 'true' && secrets.MACOS_CERT_PASSWORD || '' }}
+          sign_id: ${{ env.SIGN == 'true' && secrets.MACOS_SIGN_ID || '' }}
+          notary_key_p8_base64: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_KEY_P8_BASE64 || '' }}
+          notary_key_id: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          notary_issuer_id: ${{ env.SIGN == 'true' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
 
   linux:
     name: Build and check the Linux AppImage
@@ -256,9 +273,10 @@ jobs:
       - name: Check each file, write the one SHA256SUMS.txt and the update manifest
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          TEAM_ID: ${{ needs.macos.outputs.team_id }} # empty: not signed
         run: |
           published=$(TZ=UTC git show --no-patch --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
-          python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published"
+          python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published" --team-id "$TEAM_ID"
           cat dist/SHA256SUMS.txt dist/skynet-update.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -96,8 +96,13 @@ its reason and issue, never the whole job.
 A release: write `docs/release-notes/vX.Y.Z.md`, set the version in every file
 that `python3 scripts/ci/versions.py` lists (it fails while one is behind;
 `cargo update --workspace --offline --manifest-path clients/Cargo.toml`
-updates the lock), merge, wait until CI is green on `main`, and push the tag
-`vX.Y.Z`. The tag must name a commit of `main` itself (a merge commit, not a
+updates the lock), merge, wait until CI is green on `main`, try the release
+once by hand, and push the tag `vX.Y.Z`. To try it: Actions > release > Run
+workflow, branch `main`, "dry run" on (the default). It publishes nothing. Do
+not leave this out: a pull request tries the Windows build only with the test
+certificate (`-Signing test`), and a release is built without one. If only its
+macOS job was cancelled before its first step, because no Mac was free, run the
+failed jobs again. The tag must name a commit of `main` itself (a merge commit, not a
 commit of the merged branch) whose own CI run succeeded:
 while one of its jobs still runs, or if one failed or was cancelled, the
 release stops before it builds anything. Once CI is green, run the failed job
@@ -110,8 +115,9 @@ again.
   WiX comes from packages with a pinned SHA-256
   (`scripts/ci/install-wix.ps1`);
 - `SkyNet-macOS.dmg` for Apple silicon, mounted and its app's self-test run.
-  It is unsigned: an ad-hoc signature, no Apple developer identity, not
-  notarized. macOS blocks a copy downloaded with a browser until the user
+  It is unsigned while the owner has no Apple certificate
+  ([below](#signing-the-macos-app)): an ad-hoc signature, no Apple developer
+  identity, not notarized. macOS blocks a copy downloaded with a browser until the user
   allows it. `docs/install.sh` says that the app is unsigned and removes the
   quarantine flag itself, after the checksum matched, so its copy opens;
 - `SkyNet-linux-x86_64.AppImage`, started and used for two dry runs, one of
@@ -143,6 +149,51 @@ The owner signs it afterwards, on their own PC, with
 ([the update key](clients/app/installer/README.md#the-update-key)). That one
 later file, `skynet-update.json.sig`, does not stop a second run of the
 workflow; any other file that the workflow did not upload does.
+
+### Signing the macOS app
+
+This is ready but has never run with a real certificate, because there is none
+yet: the first signed release is its first real test. With the certificate of a
+Developer ID, `release.yml` signs `SkyNet-macOS.dmg` and has Apple notarize it.
+The owner does this once:
+
+1. Join the Apple Developer Program. Make a "Developer ID Application"
+   certificate and export it with its key as a `.p12`, with a password of
+   letters and digits. Make an App Store Connect API key (`.p8`).
+2. In Settings > Environments make the environment **`release`**, or open it if
+   a release has made it already. Add these rules **before** any secret: yourself
+   as a required reviewer, and only tags `v*` under "Deployment branches and tags".
+3. Add these six as secrets **of that environment**. Never as repository
+   secrets: every workflow on every branch could read those.
+
+| Secret | What it is |
+|---|---|
+| `MACOS_CERT_P12_BASE64` | the `.p12`: `base64 -i certificate.p12` |
+| `MACOS_CERT_PASSWORD` | its password |
+| `MACOS_SIGN_ID` | `Developer ID Application: Name (TEAMID1234)`, as `security find-identity` shows it |
+| `MACOS_NOTARY_KEY_P8_BASE64` | the `.p8`: `base64 -i AuthKey_XXXX.p8` |
+| `MACOS_NOTARY_KEY_ID` | its key id |
+| `MACOS_NOTARY_ISSUER_ID` | its issuer id |
+
+All six: signed and notarized, and the check fails unless both are really so.
+None: unsigned, as before. Some of them: the build fails and names the missing
+ones. Only a run that publishes a tag enters the environment. A pull request
+and a dry run cannot read the secrets, so they always build an unsigned app.
+
+`scripts/ci/macos_signing.py` puts the certificate into a keychain that exists
+only while the DMG is built, and deletes it before anything that was built is
+checked. The secrets are never printed and never on a command line, with one
+exception: Apple's `notarytool` takes the key id and the issuer id as arguments.
+They only name the key and are of no use without it. What this does not
+prevent: the job that signs is also the job that builds, so code that runs
+during the build could use the certificate meanwhile. That is this repository's
+own Swift code (it has no outside Swift packages) and the brain's Python
+packages, which are pinned by hash and are started once before signing.
+
+Once a signed app is out, do not go back to an unsigned one: it accepts only
+updates that the same team signed, and the manifest names that team. The first
+signed release also has to change the words "unsigned" in the README and
+`docs/install.sh`, and the installer must stop removing the quarantine flag.
 
 ## Rules
 

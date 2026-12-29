@@ -105,9 +105,10 @@ class Tree:
     def fail(self, verb: str, call: int, status: int, says: str) -> None:
         self.write(f"log/{verb}.{call}", f"{status}\n{says}\n")
 
-    def run(self, script: str, temp: str = "temp") -> subprocess.CompletedProcess:
+    def run(self, script: str, temp: str = "temp", **more: str) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SKYNET_")}
         env["PYTHON"] = "tools/python3.13"  # for e2e_update.sh
+        env |= more
         script = script if "/" in script else f"scripts/{script}"
         command = [SH, "-c", START, "sh", str(self.root), script, temp]
         return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
@@ -238,6 +239,90 @@ def test_the_check_unmounts_without_a_temporary_file(tree):
     assert done.returncode == 1 and "FAIL: no bundled brain" in done.stderr
     assert "hdiutil detach was not run: no temporary file in " in done.stderr
     assert [" -force " in c for c in tree.calls("detach")] == [True]
+
+
+@pytest.fixture
+def signed(tree) -> Tree:
+    """A mounted image whose app a Developer ID signed and Apple notarized, as
+    Apple's tools describe it. Each answer is a file that a test can change."""
+    app = "build/dmg/mnt/SkyNet.app"
+    tree.write("dist/SkyNet.dmg", "image\n")
+    tree.write(f"{app}/Contents/Resources/brain/python/bin/python3", "#!/bin/sh\necho skynet 1.2.3\n")
+    accepted = "accepted\nsource=Notarized Developer ID"
+    answers = {
+        "app": "CodeDirectory v=20500 flags=0x10000(runtime) hashes=9\n"
+        "Authority=Developer ID Application: Somebody (TESTTEAM01)\nAuthority=Apple Root CA\n"
+        "Timestamp=1 Jan 2027 at 10:00:00\nTeamIdentifier=TESTTEAM01",
+        "dmg": "Authority=Developer ID Application: Somebody (TESTTEAM01)\nTeamIdentifier=TESTTEAM01",
+        "spctl-app": f"/x/SkyNet.app: {accepted}",
+        "spctl-dmg": f"/x/SkyNet.dmg: {accepted}",
+    }
+    for name, text in answers.items():
+        tree.write(f"log/{name}", text + "\n")
+    which = 'case "$*" in *.dmg) what=dmg ;; *) what=app ;; esac\n'
+    tree.write(
+        "tools/codesign",
+        f'#!/bin/sh\n{which}case "$1" in -d*) cat "$LOG/$what" >&2 ;; esac\n[ ! -f "$LOG/broken-$what" ]\n',
+    )
+    tree.write(
+        "tools/spctl", f'#!/bin/sh\n{which}cat "$LOG/spctl-$what" >&2\ngrep -q ": accepted" "$LOG/spctl-$what"\n'
+    )
+    tree.write("tools/xcrun", f'#!/bin/sh\n{which}echo "$*" >> "$LOG/xcrun"\n[ ! -f "$LOG/no-ticket-$what" ]\n')
+    tree.write("tools/plutil", "#!/bin/sh\necho 1.2.3\n")
+    tree.write("tools/lipo", "#!/bin/sh\necho arm64\n")
+    return tree
+
+
+DEVELOPER_ID = {"SKYNET_EXPECT_SIGNATURE": "developer-id", "SKYNET_EXPECT_TEAM": "TESTTEAM01"}
+NEXT = "== no build paths inside the app"  # what the check does after the signature
+
+
+def test_the_check_accepts_a_signed_and_notarized_app(signed):
+    done = signed.run("check_dmg.sh", **DEVELOPER_ID)
+    assert "notarized: the app and the DMG" in done.stdout and NEXT in done.stdout, done.stderr
+    assert [line.split()[:2] for line in signed.lines("xcrun")] == [["stapler", "validate"]] * 2
+
+
+@pytest.mark.parametrize(
+    "file, old, new, why",
+    [
+        ("spctl-app", "accepted\nsource=Notarized", "rejected\nsource=Unnotarized", "the app as notarized"),
+        # Signed only, or a machine whose checks are off: accepted, but not as notarized.
+        ("spctl-app", "source=Notarized Developer ID", "source=Developer ID", "the app as notarized"),
+        ("spctl-app", "source=Notarized Developer ID", "override=security disabled", "the app as notarized"),
+        ("spctl-dmg", "source=Notarized Developer ID", "source=Developer ID", "the DMG as notarized"),
+        ("no-ticket-app", "", "", "the app has no notarization ticket"),
+        ("no-ticket-dmg", "", "", "the DMG has no notarization ticket"),
+        ("broken-dmg", "", "", "the DMG's signature does not verify"),
+        ("app", "(runtime)", "(none)", "without the hardened runtime"),
+        ("app", "Timestamp=", "Signed Time=", "no secure timestamp"),
+        ("app", "TeamIdentifier=TESTTEAM01", "TeamIdentifier=OTHERTEAM1", "the app's team is not"),
+        ("dmg", "TeamIdentifier=TESTTEAM01", "TeamIdentifier=not set", "the DMG's team is not"),
+        ("app", "Somebody (TESTTEAM01)", "Somebody (OTHERTEAM1)", "not signed with a Developer ID of TESTTEAM01"),
+        ("app", "Developer ID Application", "Apple Development", "not signed with a Developer ID"),
+        ("app", "Authority=Developer", "Signature=adhoc\nAuthority=Developer", "not signed with a Developer ID"),
+    ],
+)
+def test_the_check_refuses_an_unnotarized_signed_app(signed, file, old, new, why):
+    path = signed.log / file
+    before = path.read_text(encoding="utf-8") if path.exists() else ""
+    assert old in before
+    signed.write(f"log/{file}", before.replace(old, new) if old else "yes\n")
+    done = signed.run("check_dmg.sh", **DEVELOPER_ID)
+    assert done.returncode == 1 and "FAIL: " in done.stderr and why in done.stderr, done.stdout + done.stderr
+    assert NEXT not in done.stdout
+
+
+def test_the_check_wants_a_signature_it_knows(signed):
+    for env, why in (
+        ({"SKYNET_EXPECT_SIGNATURE": ""}, "SKYNET_EXPECT_SIGNATURE is ''"),  # a step's output that was not set
+        ({"SKYNET_EXPECT_SIGNATURE": "developer id"}, "not adhoc or developer-id"),
+        ({"SKYNET_EXPECT_SIGNATURE": "developer-id"}, "SKYNET_EXPECT_TEAM is not set"),
+        ({"SKYNET_EXPECT_SIGNATURE": "adhoc"}, "expected an ad-hoc signature, found: Authority=Developer ID"),
+    ):
+        done = signed.run("check_dmg.sh", **env)
+        assert done.returncode == 1 and why in done.stderr, done.stderr
+    assert NEXT in signed.run("check_dmg.sh").stdout, "without the variable it only describes"
 
 
 @pytest.fixture

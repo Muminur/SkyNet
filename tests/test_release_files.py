@@ -272,7 +272,58 @@ def test_release_yml_uploads_only_what_the_smoke_test_ran():
     for name, job in JOBS.items():
         assert (": write" in job) == (name == "release"), name
     assert not re.search(r"cargo|make |\./\.github/actions", JOBS["release"])
-    assert "secrets." not in WORKFLOW
+
+
+SIGNING = importlib.util.spec_from_file_location("macos_signing", ROOT / "scripts" / "ci" / "macos_signing.py")
+macos_signing = importlib.util.module_from_spec(SIGNING)
+SIGNING.loader.exec_module(macos_signing)
+
+
+def test_only_a_published_tag_gets_the_signing_secrets():
+    """They are the environment's, and only a run that publishes enters it."""
+    job = JOBS["macos"]
+    assert f"\n    environment: ${{{{ ({PUBLISHES}) && 'release' || '' }}}}\n" in job
+    assert f"\n      SIGN: ${{{{ {PUBLISHES} }}}}\n" in job
+    named = re.findall(r"^          (\w+): \$\{\{ env\.SIGN == 'true' && secrets\.(\w+) \|\| '' \}\}$", job, re.M)
+    assert sorted(secret for _, secret in named) == sorted(macos_signing.NAMES)
+    assert all(secret == f"MACOS_{name.upper()}" for name, secret in named)
+    # Nowhere else in the workflows, and no way to hand all of them on.
+    texts = {p: p.read_text(encoding="utf-8") for p in (ROOT / ".github").rglob("*.yml")}
+    assert sum(len(re.findall(r"\bsecrets\b\s*[.\[]", t)) for t in texts.values()) == len(named) == 6
+    assert "toJSON(secrets" not in str(texts) and "secrets: inherit" not in str(texts)
+    assert WORKFLOW.count("environment:") == 1
+    # A pull request reaches none of it, and a tag's plan comes first.
+    assert "pull_request_target" not in WORKFLOW and "    needs: plan\n" in job
+
+
+def test_signing_is_all_or_nothing():
+    """The build says what it made, and the check wants exactly that."""
+    steps = (ROOT / ".github/actions/macos-dmg/action.yml").read_text(encoding="utf-8").split("\n    - ")
+    build, clean, check = (
+        next(s for s in steps if t in s) for t in ("make dmg\n", "signing.py cleanup", "make dmg-check")
+    )
+    assert "run: python3 scripts/ci/macos_signing.py run -- make dmg\n" in build
+    for name in macos_signing.NAMES:
+        assert f"{name}: ${{{{ inputs.{name.removeprefix('MACOS_').lower()} }}}}\n" in build, name
+        assert f"  {name.removeprefix('MACOS_').lower()}: {{" in steps[0], name
+        assert not [s for s in steps if name in s and s is not build], "only the build gets it"
+    # The keychain is gone before anything that was built runs, whatever happened.
+    assert steps.index(build) + 1 == steps.index(clean) < steps.index(check)
+    assert "\n      if: always()\n" in clean
+    assert "SKYNET_EXPECT_SIGNATURE: ${{ steps.build.outputs.signature }}\n" in check
+    assert "SKYNET_EXPECT_TEAM: ${{ steps.build.outputs.team_id }}\n" in check and "\n      if:" not in check
+
+
+def test_the_manifest_names_the_team_that_signed_the_mac_app(tmp_path, parts):
+    """A signed Mac app installs no update that names another team, or none."""
+    args = ["gather", str(parts), "--tag", TAG, "--published", PUBLISHED]
+    for team, want in (("TESTTEAM01", "TESTTEAM01"), ("", None)):
+        dist = tmp_path / f"dist{team}"
+        assert release_files.main([*args[:2], str(dist), *args[2:], "--team-id", team]) == 0
+        assert update.parse_manifest((dist / MANIFEST).read_bytes()).assets["macos-arm64"].team_id == want
+        assert release_files.main(["check", str(dist)]) == 0
+    assert "TEAM_ID: ${{ needs.macos.outputs.team_id }}" in JOBS["gather"] and '--team-id "$TEAM_ID"' in JOBS["gather"]
+    assert "      team_id: ${{ steps.dmg.outputs.team_id }}\n" in JOBS["macos"] and "        id: dmg\n" in JOBS["macos"]
 
 
 # ---------------------------------------------------------------- code signing on Windows
@@ -466,22 +517,21 @@ def test_run_scripts_take_no_text_from_expressions():
 
 def test_both_actions_build_check_then_upload():
     for name, build, check, upload in (
-        ("macos-dmg", "run: make dmg\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
+        ("macos-dmg", " run -- make dmg\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
         ("linux-appimage", "run: make appimage-linux\n", "check-appimage.sh\n", "SkyNet-linux-x86_64.AppImage"),
     ):
         text = (ROOT / ".github" / "actions" / name / "action.yml").read_text(encoding="utf-8")
         assert text.index(build) < text.index(check) < text.rindex("actions/upload-artifact@"), name
         assert f"/{upload}\n" in text[text.rindex("actions/upload-artifact@") :], name
-        assert "secrets" not in text and "|| true" not in text, name
+        assert "secrets." not in text and "|| true" not in text, name
 
 
-def test_the_macos_build_says_it_is_unsigned():
-    action = (ROOT / ".github" / "actions" / "macos-dmg" / "action.yml").read_text(encoding="utf-8")
-    assert 'SKYNET_SIGN_ID: ""' in action
-    # The step that runs the check asks for it, and the release uses that step.
-    (step,) = [s for s in action.split("\n    - ") if "make dmg-check" in s]
-    assert "\n        SKYNET_EXPECT_SIGNATURE: adhoc\n" in step and "\n      if:" not in step
+def test_a_macos_build_without_secrets_says_it_is_unsigned():
     assert "      - uses: ./.github/actions/macos-dmg" in JOBS["macos"]
+    # ci.yml gives it nothing at all.
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    after = ci.split("uses: ./.github/actions/macos-dmg", 1)[1].split("\n", 2)[1]
+    assert not after.strip(), "no `with:`"
     check = (ROOT / "scripts" / "check_dmg.sh").read_text(encoding="utf-8")
     assert "UNSIGNED BUILD" in check and "SKYNET_EXPECT_SIGNATURE" in check
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -489,9 +539,6 @@ def test_the_macos_build_says_it_is_unsigned():
         import dmg_brain
     finally:
         sys.path.pop(0)
-    empty = dict.fromkeys(re.findall(r'^        (SKYNET_\w+): ""$', action, re.M), "")
-    assert len(empty) == 5
-    for env in ({}, empty):
-        plan = dmg_brain.plan(env)
-        assert (plan["mode"], plan["identity"], plan["notary"]) == ("adhoc", "", [])
-        assert "ad-hoc" in plan["why"] and "notarization skipped" in plan["why"]
+    plan = dmg_brain.plan({})
+    assert (plan["mode"], plan["identity"], plan["notary"]) == ("adhoc", "", [])
+    assert "ad-hoc" in plan["why"] and "notarization skipped" in plan["why"]

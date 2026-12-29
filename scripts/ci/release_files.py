@@ -60,7 +60,7 @@ def problems(dist: Path) -> list[str]:
     raw = (dist / MANIFEST).read_bytes()
     try:
         said = update_key.update.parse_manifest(raw)
-        same = raw == update_key.manifest(said.tag, said.published, dist)
+        same = raw == update_key.manifest(said.tag, said.published, dist, said.assets["macos-arm64"].team_id)
     except (update_key.Refused, update_key.update.UpdateError) as why:
         return [f"{MANIFEST}: {why}"]
     return [] if same else [f"{MANIFEST} does not say the same as the files"]
@@ -88,7 +88,7 @@ def unlisted(dist: Path, installers: Collection[str], others: Collection[str] = 
     return out
 
 
-def gather(parts: Path, dist: Path, tag: str, published: str) -> list[str]:
+def gather(parts: Path, dist: Path, tag: str, published: str, team_id: str | None = None) -> list[str]:
     out = [f"{build}: {p}" for build, name in BUILDS.items() for p in unlisted(parts / build, (name,))]
     if out:
         return out
@@ -97,7 +97,7 @@ def gather(parts: Path, dist: Path, tag: str, published: str) -> list[str]:
         shutil.copyfile(parts / build / name, dist / name)
     lines = [f"{sha256(dist / name)}  {name}\n" for name in INSTALLERS]
     (dist / SUMS).write_text("".join(lines), encoding="utf-8", newline="\n")
-    (dist / MANIFEST).write_bytes(update_key.manifest(tag, published, dist))
+    (dist / MANIFEST).write_bytes(update_key.manifest(tag, published, dist, team_id))
     return problems(dist)
 
 
@@ -109,11 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("dist", type=Path)
     g.add_argument("--tag", required=True)
     g.add_argument("--published", required=True, help="the time of the tag's commit, like 2026-12-20T10:00:00Z")
+    g.add_argument("--team-id", help="the Apple team that signed the DMG; empty if none did")
     c = sub.add_parser("check")
     c.add_argument("dist", type=Path)
     args = ap.parse_args(argv)
     if args.cmd == "gather":
-        found = gather(args.parts, args.dist, args.tag, args.published)
+        found = gather(args.parts, args.dist, args.tag, args.published, args.team_id)
     else:
         found = problems(args.dist)
     for p in found:

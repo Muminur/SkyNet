@@ -15,6 +15,9 @@
 # Set by CI, so a wrong build fails instead of only being described:
 #   SKYNET_EXPECT_VERSION=X.Y.Z           the app and its brain are this version
 #   SKYNET_EXPECT_SIGNATURE=adhoc         no developer identity signed it
+#   SKYNET_EXPECT_SIGNATURE=developer-id  SKYNET_EXPECT_TEAM=TEAMID1234 signed it, with
+#                                         the hardened runtime, and Apple notarized the
+#                                         app and the DMG (needs xcrun stapler)
 set -eu
 # Resolved (pwd -P), as dmg_brain.py resolves the paths it builds from, so a
 # checkout reached through a symlink is still found by the leak check below.
@@ -26,6 +29,13 @@ CLEAN_PATH=/bin:/sbin
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 . "$ROOT/scripts/hdiutil.sh"
+# Unset: only described. Set to anything else, also to nothing: a mistake.
+EXPECT="${SKYNET_EXPECT_SIGNATURE-any}"
+case "$EXPECT" in
+  any|adhoc) ;;
+  developer-id) [ -n "${SKYNET_EXPECT_TEAM:-}" ] || fail "SKYNET_EXPECT_TEAM is not set" ;;
+  *) fail "SKYNET_EXPECT_SIGNATURE is '$EXPECT', not adhoc or developer-id" ;;
+esac
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
 mkdir -p "$OUTPUT_ROOT" "$MNT"
 OUT="$(mktemp -d "$OUTPUT_ROOT/run.XXXXXX")"
@@ -45,7 +55,7 @@ if [ "$SIGNATURE" = "Signature=adhoc" ]; then
   echo "   UNSIGNED BUILD: ad-hoc signature only, no Apple developer identity, not notarized."
   echo "   Another Mac blocks a downloaded copy until its user allows it."
 fi
-if [ "${SKYNET_EXPECT_SIGNATURE:-}" = adhoc ] && [ "$SIGNATURE" != "Signature=adhoc" ]; then
+if [ "$EXPECT" = adhoc ] && [ "$SIGNATURE" != "Signature=adhoc" ]; then
   fail "expected an ad-hoc signature, found: $SIGNATURE"
 fi
 echo "   runtime flags: $(codesign -dv "$APP" 2>&1 | grep -o 'flags=[^ ]*' | head -1)"
@@ -59,6 +69,24 @@ else
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
 fi
 printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
+if [ "$EXPECT" = developer-id ]; then
+  # Each on its own: "accepted" alone may only mean that this machine's checks are off.
+  DETAILS="$(codesign -dvv "$APP" 2>&1)"
+  has() { printf '%s\n' "$1" | grep -q -E "$2"; }
+  has "$SIGNATURE" "^Authority=Developer ID Application: .* \($SKYNET_EXPECT_TEAM\)\$" || fail "the app is not signed with a Developer ID of $SKYNET_EXPECT_TEAM"
+  has "$DETAILS" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the app's team is not $SKYNET_EXPECT_TEAM"
+  has "$DETAILS" 'flags=[^ ]*[(,]runtime[,)]' || fail "the app is signed without the hardened runtime"
+  has "$DETAILS" '^Timestamp=' || fail "the app's signature has no secure timestamp"
+  has "$VERDICT" ': accepted$' && has "$VERDICT" '^source=Notarized Developer ID$' || fail "Gatekeeper does not accept the app as notarized"
+  xcrun stapler validate "$APP" || fail "the app has no notarization ticket"
+  codesign --verify --strict "$DMG" || fail "the DMG's signature does not verify"
+  has "$(codesign -dvv "$DMG" 2>&1)" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the DMG's team is not $SKYNET_EXPECT_TEAM"
+  VERDICT="$(spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG" 2>&1 || true)"
+  printf '%s\n' "$VERDICT" | sed 's/^/   spctl: /'
+  has "$VERDICT" ': accepted$' && has "$VERDICT" '^source=Notarized Developer ID$' || fail "Gatekeeper does not accept the DMG as notarized"
+  xcrun stapler validate "$DMG" || fail "the DMG has no notarization ticket"
+  echo "   Developer ID of $SKYNET_EXPECT_TEAM, hardened runtime, notarized: the app and the DMG"
+fi
 VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
 BRAIN_VERSION="$(env -i HOME="$HOME" PATH="$CLEAN_PATH" "$PY" -I -B -m skynet.cli --version)" || fail "the bundled brain does not start"
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/SkyNet")"

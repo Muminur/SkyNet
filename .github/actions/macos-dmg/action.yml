@@ -1,10 +1,25 @@
 # The macOS download, for ci.yml and release.yml: the same build and the same
 # check in both. Needs a checkout and an Apple silicon runner with Xcode.
-# UNSIGNED: an ad-hoc signature only. There is no developer identity, no
-# notarization and no secret here, and the check fails if that ever differs.
-# It runs on GitHub's machine only; it says nothing about a real desktop.
+# UNSIGNED unless all six inputs are given: an ad-hoc signature, no developer
+# identity, no notarization. Only release.yml gives them, for a published tag;
+# with some of them missing the build fails. The check wants what the build says
+# it made. It runs on GitHub's machine only; it says nothing about a real desktop.
 name: Build and check the macOS DMG
 description: SkyNet-macOS.dmg, built, mounted, checked and uploaded as the artifact "macos"
+
+# scripts/ci/macos_signing.py says what each one is. The owner's secrets, or nothing.
+inputs:
+  cert_p12_base64: { description: "Developer ID certificate with its key, .p12, base64", default: "" }
+  cert_password: { description: "The password of that .p12", default: "" }
+  sign_id: { description: "Developer ID Application: Name (TEAMID1234)", default: "" }
+  notary_key_p8_base64: { description: "App Store Connect API key, .p8, base64", default: "" }
+  notary_key_id: { description: "Its key id", default: "" }
+  notary_issuer_id: { description: "Its issuer id", default: "" }
+
+outputs:
+  team_id:
+    description: "The Apple team that signed it; empty for an ad-hoc signature"
+    value: ${{ steps.build.outputs.team_id }}
 
 runs:
   using: composite
@@ -21,23 +36,31 @@ runs:
         xcrun --show-sdk-version
         swift --version
 
-    # Empty on purpose: build_dmg.sh then takes its ad-hoc path.
-    - name: Build the DMG, unsigned
+    - name: Build the DMG, signed if there are secrets
+      id: build
       shell: bash
       env:
-        SKYNET_SIGN_ID: ""
-        SKYNET_NOTARY_PROFILE: ""
-        SKYNET_NOTARY_KEY: ""
-        SKYNET_NOTARY_KEY_ID: ""
-        SKYNET_NOTARY_ISSUER: ""
-      run: make dmg
+        MACOS_CERT_P12_BASE64: ${{ inputs.cert_p12_base64 }}
+        MACOS_CERT_PASSWORD: ${{ inputs.cert_password }}
+        MACOS_SIGN_ID: ${{ inputs.sign_id }}
+        MACOS_NOTARY_KEY_P8_BASE64: ${{ inputs.notary_key_p8_base64 }}
+        MACOS_NOTARY_KEY_ID: ${{ inputs.notary_key_id }}
+        MACOS_NOTARY_ISSUER_ID: ${{ inputs.notary_issuer_id }}
+      run: python3 scripts/ci/macos_signing.py run -- make dmg
+
+    # The build deletes it itself. Here once more, if it was killed.
+    - name: Delete the signing keychain
+      if: always()
+      shell: bash
+      run: python3 scripts/ci/macos_signing.py cleanup
 
     # Mounts it, checks the signature and the versions, and runs the app's own
     # self-test: its bundled brain, the Demo model, one dry run, no permission.
     - name: Mount it and run what is inside
       shell: bash
       env:
-        SKYNET_EXPECT_SIGNATURE: adhoc
+        SKYNET_EXPECT_SIGNATURE: ${{ steps.build.outputs.signature }}
+        SKYNET_EXPECT_TEAM: ${{ steps.build.outputs.team_id }}
       run: |
         SKYNET_EXPECT_VERSION=$(python3 scripts/ci/versions.py --print)
         export SKYNET_EXPECT_VERSION
