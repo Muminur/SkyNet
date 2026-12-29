@@ -1,10 +1,11 @@
-"""scripts/ci/release_files.py: exactly the three downloads and SHA256SUMS.txt
-reach a release, and release.yml publishes only what it gathered and checked."""
+"""scripts/ci/release_files.py: exactly the three downloads, SHA256SUMS.txt and
+the update manifest reach a release, and release.yml publishes only what it gathered and checked."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import re
 import shutil
 import sys
@@ -16,16 +17,34 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_files", ROOT / "scripts" / "ci" / "release_files.py")
 release_files = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release_files)
+sys.path.insert(0, str(Path(__file__).parent))
+import fake_github  # noqa: E402
+
+from skynet import update  # noqa: E402
+
+
+TAG, PUBLISHED = "v1.2.3", "2026-12-20T10:00:00Z"
+MANIFEST = "skynet-update.json"
 
 
 def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Path:
+    """A folder with these files and their checksums; the update manifest too,
+    if it can be written for them."""
     dist.mkdir(parents=True)
     for name in names:
         (dist / name).write_bytes(name.encode())
     if sums is None:
         sums = {n: hashlib.sha256(n.encode()).hexdigest() for n in names}
     (dist / "SHA256SUMS.txt").write_text("".join(f"{d}  {n}\n" for n, d in sums.items()), newline="\n")
+    try:
+        (dist / MANIFEST).write_bytes(release_files.update_key.manifest(TAG, PUBLISHED, dist))
+    except (OSError, release_files.update_key.Refused):
+        (dist / MANIFEST).write_bytes(b"{}")
     return dist
+
+
+def make_part(part: Path, name: str) -> None:
+    (make(part, [name]) / MANIFEST).unlink()  # a build writes none
 
 
 RELEASE = ["SkyNet-Setup.exe", "SkyNet-macOS.dmg", "SkyNet-linux-x86_64.AppImage"]
@@ -93,16 +112,68 @@ def test_binary_mode_lines_are_read(tmp_path):
 @pytest.fixture
 def parts(tmp_path):
     for build, name in release_files.BUILDS.items():
-        make(tmp_path / "parts" / build, [name])
+        make_part(tmp_path / "parts" / build, name)
     return tmp_path / "parts"
+
+
+def gather(parts: Path, dist: Path) -> int:
+    return release_files.main(["gather", str(parts), str(dist), "--tag", TAG, "--published", PUBLISHED])
 
 
 def test_gather_writes_one_checksum_file_for_all_three(tmp_path, parts):
     dist = tmp_path / "dist"
-    assert release_files.main(["gather", str(parts), str(dist)]) == 0
+    assert gather(parts, dist) == 0
     assert {p.name for p in dist.iterdir()} == release_files.ALLOWED
     lines = (dist / "SHA256SUMS.txt").read_bytes().decode().split("\n")
     assert lines == [f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in RELEASE] + [""]
+
+
+def test_gather_writes_a_manifest_whose_hashes_equal_dist(tmp_path, parts):
+    dist = tmp_path / "dist"
+    assert gather(parts, dist) == 0
+    raw = (dist / MANIFEST).read_bytes()
+    said = update.parse_manifest(raw)  # as the brain and the app read it
+    assert (said.version, said.tag, said.published) == ("1.2.3", TAG, PUBLISHED)
+    assert said.notes_url == "https://github.com/Muminur/SkyNet/releases/tag/v1.2.3"
+    got = {a.name: (a.sha256, a.size) for a in said.assets.values()}
+    assert got == {n: (hashlib.sha256((dist / n).read_bytes()).hexdigest(), len(n)) for n in RELEASE}
+    assert {p: a.name for p, a in said.assets.items()} == fake_github.NAMES
+    # Exactly the fields of the reference that the app's tests use.
+    want = fake_github.manifest_for("1.2.3", {p: n.encode() for p, n in fake_github.NAMES.items()})
+    assert json.loads(raw) == want | {"published": PUBLISHED}
+
+
+def test_two_gathers_of_one_tag_give_the_same_manifest(tmp_path, parts):
+    assert gather(parts, tmp_path / "a") == gather(parts, tmp_path / "b") == 0
+    assert (tmp_path / "a" / MANIFEST).read_bytes() == (tmp_path / "b" / MANIFEST).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "old, new, why",
+    [
+        ('"size": 16', '"size": 17', "does not say the same as the files"),
+        ('"publisher": null', '"publisher": "Somebody"', "does not say the same as the files"),
+        ("releases/tag/v1.2.3", "releases/tag/v1.2.4", "does not say the same as the files"),
+        ('"schema": 1', '"schema": 2', "schema 2"),
+    ],
+)
+def test_a_manifest_that_does_not_fit_the_files_fails(tmp_path, old, new, why):
+    dist = make(tmp_path / "dist", RELEASE)
+    text = (dist / MANIFEST).read_text()
+    assert old in text
+    (dist / MANIFEST).write_text(text.replace(old, new, 1), newline="\n")
+    (problem,) = release_files.problems(dist)
+    assert MANIFEST in problem and why in problem
+
+
+def test_a_release_without_its_manifest_or_with_a_signature_fails(tmp_path):
+    """No signature comes from GitHub Actions: there is no key there."""
+    dist = make(tmp_path / "dist", RELEASE)
+    (dist / f"{MANIFEST}.sig").write_text("x")
+    assert f"not a release file: {MANIFEST}.sig" in release_files.problems(dist)
+    (dist / f"{MANIFEST}.sig").unlink()
+    (dist / MANIFEST).unlink()
+    assert release_files.problems(dist) == [f"{MANIFEST} is missing"]
 
 
 @pytest.mark.parametrize("build", list(release_files.BUILDS))
@@ -111,12 +182,14 @@ def test_gather_is_all_or_nothing(tmp_path, parts, build):
     leaves no release folder at all."""
     name, dist = release_files.BUILDS[build], tmp_path / "dist"
     (parts / build / name).write_bytes(b"changed after its checksum")
-    assert release_files.gather(parts, dist) == [f"{build}: SHA256SUMS.txt has the wrong SHA-256 for {name}"]
+    assert release_files.gather(parts, dist, TAG, PUBLISHED) == [
+        f"{build}: SHA256SUMS.txt has the wrong SHA-256 for {name}"
+    ]
     (parts / build / name).write_bytes(name.encode())
     (parts / build / "extra.txt").write_text("x")
-    assert f"{build}: not a release file: extra.txt" in release_files.gather(parts, dist)
+    assert f"{build}: not a release file: extra.txt" in release_files.gather(parts, dist, TAG, PUBLISHED)
     shutil.rmtree(parts / build)
-    assert release_files.main(["gather", str(parts), str(dist)]) == 1
+    assert gather(parts, dist) == 1
     assert not dist.exists()
 
 
@@ -133,7 +206,7 @@ def test_release_yml_has_the_jobs_these_tests_read():
 
 def test_the_downloads_have_the_names_the_installer_asks_for():
     script = (ROOT / "docs" / "install.sh").read_text(encoding="utf-8")
-    for name in release_files.ALLOWED:
+    for name in release_files.ALLOWED - {MANIFEST}:
         assert re.search(rf"^[A-Z]+_NAME={re.escape(name)}$", script, re.M), name
 
 
@@ -169,7 +242,7 @@ def test_release_yml_publishes_all_builds_or_nothing():
         assert "ref: ${{ needs.plan.outputs.commit }}" in JOBS[build], build
         assert f"          name: {build}\n          path: parts/{build}\n" in JOBS["gather"], build
     assert "    needs: [plan, setup, macos, linux]\n" in JOBS["gather"]
-    assert "python3 scripts/ci/release_files.py gather parts dist" in JOBS["gather"]
+    assert 'python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION"' in JOBS["gather"]
     assert "    needs: [plan, gather]\n" in JOBS["release"]
     # A status function would run a job although one it needs failed.
     for name in ("gather", "release"):
