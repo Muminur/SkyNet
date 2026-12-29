@@ -13,13 +13,17 @@ public struct ElementSnapshot: Equatable, Sendable {
     public var frame: [Double]
     public var enabled: Bool
     public var pid: Int32
+    /// The title and text of the dialog around it (`AXElementInfo.dialog`):
+    /// an app can use one dialog again for another question.
+    public var dialog: String
 
-    public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32) {
+    public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32, dialog: String = "") {
         self.role = role
         self.name = name
         self.frame = frame
         self.enabled = enabled
         self.pid = pid
+        self.dialog = dialog
     }
 
     public var center: (x: Double, y: Double)? {
@@ -39,6 +43,10 @@ public enum ElementCheck {
         if now.pid != then.pid { return "element in another process" }
         if now.role != then.role { return "role changed" }
         if now.name != then.name { return "label changed" }
+        // (The title comes first in `name`.)
+        let title = then.name.split(separator: "\u{1F}", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let cancels = ElementContext.cancels(title) && !then.dialog.isEmpty && !now.dialog.isEmpty
+        if !cancels && !ElementContext.sameDialog(then.dialog, now.dialog) { return "dialog changed" }
         guard now.frame.count == 4, then.frame.count == 4 else { return "frame unknown" }
         for i in 0..<4 where abs(now.frame[i] - then.frame[i]) > tolerance { return "frame changed" }
         return nil

@@ -136,8 +136,8 @@ pub fn tools() -> Vec<Value> {
             "skynet_wait",
             "Wait until the task is no longer active, its label is \"Waiting for you\", or `seconds` (1 to 50) \
              have passed; returns state and label. \"Waiting for you\" means that SkyNet asks the person \
-             something in its window, and only they can answer: tell them. On stdio your other calls wait behind \
-             this one, except skynet_stop.",
+             something in its window, and only they can answer: tell them. Your other calls, except skynet_stop, \
+             may have to wait until this one ends.",
             schema(
                 json!({"task": {"type": "integer"},
                        "seconds": {"type": "integer", "minimum": 1, "maximum": WAIT_MOST_S, "default": WAIT_MOST_S}}),

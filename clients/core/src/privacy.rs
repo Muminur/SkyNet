@@ -218,7 +218,115 @@ pub struct AxNode {
     pub secure: bool,
     pub owner: Option<TargetBinding>,
     pub rect: [i64; 4],
+    /// A window of its own: which one, as the system tells windows apart.
+    pub window: Option<u64>,
+    /// A dialog, sheet or alert: its title and text say what a button in it does.
+    pub dialog: bool,
     pub children: Vec<AxNode>,
+}
+
+/// The window or dialog an element is in, for "is it still the same one?".
+/// Never sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    window: Option<u64>,
+    /// What the nearest dialog says ([`wording`]).
+    dialog: Option<std::sync::Arc<str>>,
+}
+
+impl Place {
+    /// The place of what is in `n`, itself in `self`.
+    fn within(&self, n: &AxNode) -> Place {
+        let dialog = if n.dialog {
+            Some(wording(n).into())
+        } else if n.window.is_some() {
+            None // another window, over the dialog or beside it
+        } else {
+            self.dialog.clone()
+        };
+        Place { window: n.window.or(self.window), dialog }
+    }
+
+    /// Whether what a button `name` does here is what it did in `self`. A
+    /// "Cancel" does nothing whatever its dialog says: that of a copy names
+    /// another file each second.
+    pub fn holds(&self, now: &Place, name: &str) -> bool {
+        let asks = |p: &Place| p.dialog.is_some();
+        self == now || (self.window == now.window && asks(self) && asks(now) && CANCEL.contains(&name.trim().to_lowercase().as_str()))
+    }
+}
+
+/// (Not "No" or "Close": those can lose what was not saved.)
+const CANCEL: [&str; 12] = [
+    "cancel", "cancelar", "annuler", "abbrechen", "отмена", "отменить", "إلغاء", "الغاء", "रद्द करें", "取消", "キャンセル", "취소",
+];
+
+/// The title and the texts of a dialog and what its lists name, without its
+/// other controls and other windows in it, and with its countdowns and
+/// percentages stopped.
+fn wording(dialog: &AxNode) -> String {
+    fn add(n: &AxNode, out: &mut Vec<String>) {
+        for c in n.children.iter().filter(|c| !c.secure && c.window.is_none()) {
+            let list = matches!(c.role.as_str(), "row" | "cell");
+            if list || c.role == "text" {
+                out.extend(c.title.as_deref().map(steady));
+            }
+            if list || !CONTROLS.contains(&c.role.as_str()) || matches!(c.role.as_str(), "document" | "link") {
+                add(c, out);
+            }
+        }
+    }
+    let mut out: Vec<String> = dialog.title.as_deref().map(steady).into_iter().collect();
+    add(dialog, &mut out);
+    out.join("\n")
+}
+
+/// What a countdown counts, in the languages of the most common dialogs.
+const TIME: [&str; 29] = [
+    "s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "sek", "sekunde",
+    "sekunden", "minuten", "stunde", "stunden", "seconde", "secondes", "heure", "heures", "segundo", "segundos", "minuto", "minutos", "秒",
+];
+
+/// `text` with each percentage and span of time ("45 %", "9 seconds") written
+/// as 0. Any other number can be what the dialog is about ("Report 12"), and
+/// so can one in a question ("Refund 5 %?").
+fn steady(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let asked = |from: usize| {
+        let ends = |i: usize| matches!(c[i], '.' | '!') && c.get(i + 1).is_none_or(|n| n.is_whitespace());
+        (from..c.len()).find(|i| matches!(c[*i], '?' | '？' | '؟') || ends(*i)).is_some_and(|i| !matches!(c[i], '.' | '!'))
+    };
+    let run = |from: usize, of: &dyn Fn(char) -> bool| c[from..].iter().take_while(|c| of(**c)).count();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        if !c[i].is_numeric() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let mut end = i + run(i, &char::is_numeric);
+        while end + 1 < c.len() && matches!(c[end], '.' | ',') && c[end + 1].is_numeric() {
+            end += 1 + run(end + 1, &char::is_numeric);
+        }
+        let unit = end + run(end, &char::is_whitespace);
+        let after = unit + run(unit, &char::is_alphabetic);
+        let word: String = c[unit..after].iter().flat_map(|c| c.to_lowercase()).collect();
+        if asked(end) {
+            out.extend(&c[i..end]);
+            i = end;
+        } else if c.get(unit) == Some(&'%') {
+            out.push('0');
+            i = unit + 1;
+        } else if TIME.contains(&word.as_str()) {
+            out.push('0');
+            i = after;
+        } else {
+            out.extend(&c[i..end]);
+            i = end;
+        }
+    }
+    out
 }
 
 pub const MAX_ELEMENTS: usize = 150;
@@ -238,8 +346,20 @@ pub fn listed_role(role: &str) -> bool {
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    let mut found: Vec<(u8, &AxNode)> = Vec::new();
-    fn walk<'a>(n: &'a AxNode, binding: TargetBinding, frame: [u32; 2], out: &mut Vec<(u8, &'a AxNode)>) {
+    let (table, _, truncated) = placed_table(roots, binding, frame);
+    (table, truncated)
+}
+
+/// [`element_table`], and the place of each element in it.
+pub fn placed_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, Vec<Place>, bool) {
+    let mut found: Vec<(u8, &AxNode, Place)> = Vec::new();
+    fn walk<'a>(
+        n: &'a AxNode,
+        around: &Place,
+        binding: TargetBinding,
+        frame: [u32; 2],
+        out: &mut Vec<(u8, &'a AxNode, Place)>,
+    ) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
@@ -253,22 +373,24 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n));
+            out.push((g, n, around.clone()));
         }
+        let own = (n.dialog || n.window.is_some()).then(|| around.within(n));
         for c in &n.children {
-            walk(c, binding, frame, out);
+            walk(c, own.as_ref().unwrap_or(around), binding, frame, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, &mut found);
+        walk(r, &Place::default(), binding, frame, &mut found);
     }
-    found.sort_by_key(|(g, n)| (*g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
+    let places = found.iter().take(MAX_ELEMENTS).map(|(_, _, p)| p.clone()).collect();
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n))| AxElement {
+        .map(|(i, (_, n, _))| AxElement {
             n: Some(i as u32 + 1),
             role: n.role.clone(),
             title: n.title.clone(),
@@ -284,7 +406,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             h: n.rect[3],
         })
         .collect();
-    (table, truncated)
+    (table, places, truncated)
 }
 
 /// The most characters of a name in `client.state`.
@@ -447,6 +569,59 @@ mod tests {
         assert!(!g.allow(None, &alive), "unknown owner");
         let mut g = FrameGuard::new(&CaptureScope::FullScreen { display: 1 });
         assert!(g.allow(None, &Probe(None)));
+    }
+
+    #[test]
+    fn a_place_is_the_window_and_what_its_dialog_says() {
+        let text = |t: &str| node("text", t, APP, [10, 10, 80, 20]);
+        let place = |title: &str, said: &[&str], window| {
+            let mut d = node("window", title, APP, [0, 0, 300, 200]);
+            (d.dialog, d.window) = (true, window);
+            let mut row = node("row", "", APP, [0, 0, 80, 20]);
+            row.children.push(text(&format!("a file of {title:?} {window:?}")));
+            let mut inside = node("group", "", APP, [0, 0, 300, 100]);
+            inside.children = said.iter().map(|t| text(t)).chain([row]).collect();
+            d.children = vec![inside, node("button", "OK", APP, [20, 150, 80, 24])];
+            let (table, places, _) = placed_table(&[d], APP, [300, 200]);
+            places[table.iter().position(|e| e.role == "button").unwrap()].clone()
+        };
+        let asked = place("Confirm", &["Delete the file?", "Closes in 9 s"], Some(1));
+        assert_eq!(asked, place("Confirm", &["Delete the file?", "Closes in 1 second"], Some(1)), "it ticks");
+        assert_ne!(asked, place("Confirm", &["Delete the disk?", "Closes in 9 s"], Some(1)));
+        assert_ne!(place("Delete Report 12?", &[], Some(1)), place("Delete Report 13?", &[], Some(1)));
+        let list = |item: &str| {
+            let mut d = node("window", "Delete these items?", APP, [0, 0, 300, 200]);
+            d.dialog = true;
+            d.children = vec![node("row", item, APP, [0, 0, 80, 20]), node("button", "OK", APP, [20, 150, 80, 24])];
+            placed_table(&[d], APP, [300, 200]).1[1].clone()
+        };
+        assert_ne!(list("a.tmp"), list("thesis.docx"));
+        let copy = |file| place("Copying", &[file], Some(1));
+        assert!(copy("a.txt").holds(&copy("b.txt"), "Cancel") && !copy("a.txt").holds(&copy("b.txt"), "OK"));
+        assert!(!copy("a.txt").holds(&place("Copying", &["b.txt"], Some(2)), "Cancel"));
+        assert!(!copy("a.txt").holds(&Place { window: Some(1), dialog: None }, "Cancel"));
+        assert_ne!(asked, place("Warning", &["Delete the file?", "Closes in 9 s"], Some(1)));
+        assert_ne!(asked, place("Confirm", &["Delete the file?", "Closes in 9 s"], Some(2)), "another window");
+        // An ordinary window: what it says changes all the time.
+        let page = |said: &str| {
+            let mut w = node("window", said, APP, [0, 0, 300, 200]);
+            w.window = Some(1);
+            w.children = vec![text(said), node("button", "OK", APP, [20, 150, 80, 24])];
+            placed_table(&[w], APP, [300, 200]).1
+        };
+        assert_eq!(page("one"), page("two"));
+        for (text, same) in [
+            ("12,5 % of 20, 1 second left", "0 of 20, 0 left"),
+            ("9 Sekunden", "0"),
+            ("Refund 5 % of 1.5 l?", "Refund 5 % of 1.5 l?"),
+            ("Older than 24 hours? Closes in 9 s. Why?", "Older than 24 hours? Closes in 0. Why?"),
+            ("Pay 5,000.50", "Pay 5,000.50"),
+            ("9 sections v2.", "9 sections v2."),
+            ("9", "9"),
+            ("", ""),
+        ] {
+            assert_eq!(steady(text), same);
+        }
     }
 
     fn node(role: &str, title: &str, owner: TargetBinding, rect: [i64; 4]) -> AxNode {

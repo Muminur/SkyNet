@@ -140,6 +140,10 @@ pub struct UiaElement {
     /// ([`crate::secure::edit_class`]). Known only while an action on it is
     /// planned, never in a read.
     pub classic_edit: bool,
+    /// It is this top-level window itself; 0: it is not one.
+    pub window: isize,
+    /// A dialog, also one inside a web page.
+    pub dialog: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -166,6 +170,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
+        window: (e.window != 0).then_some(e.window as u64),
+        dialog: e.dialog,
         children: if e.is_password {
             Vec::new()
         } else {

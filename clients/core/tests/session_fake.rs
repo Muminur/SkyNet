@@ -3015,6 +3015,63 @@ fn element_numbers_outlive_a_ticking_value() {
     assert_eq!(h.acted.borrow().len(), 1);
 }
 
+/// A line opened another dialog with the same "OK" in the same place: the
+/// gate judged the number by what the first one said.
+#[test]
+fn a_number_in_a_dialog_is_not_the_next_dialogs() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let dialog = |window: Option<u64>, said: &str| AxNode {
+        role: "window".into(),
+        title: Some("Confirm".into()),
+        owner: Some(APP),
+        rect: [0, 0, 300, 200],
+        window,
+        dialog: true,
+        children: vec![
+            AxNode { role: "text".into(), title: Some(said.into()), owner: Some(APP), rect: [10, 40, 200, 20], ..Default::default() },
+            button("OK", [10, 150, 80, 24], true),
+            AxNode { role: "field".into(), ..button("Name", [10, 100, 80, 24], true) },
+        ],
+        ..Default::default()
+    };
+    let lines = ["press #2", "type #1 \"x\"", "focus #1"];
+    let line = |line: &str, table: &str| {
+        let n = if line == lines[0] { 2 } else { 1 };
+        json!([{"cmd_id": "a", "line": line, "frame_seq": 1, "mode": "background", "element": {"table": table, "n": n}}])
+    };
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 9 s left")];
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    for other in [
+        vec![dialog(Some(2), "Erase the disk?")],
+        vec![dialog(Some(1), "Erase the disk?")], // the same window, used again
+        vec![dialog(Some(2), "Save the copy? 9 s left")], // it asks once more
+        vec![dialog(Some(2), "Erase the disk?"), dialog(Some(1), "Save the copy? 9 s left")], // over the first one
+        vec![dialog(Some(1), "Erase the disk?"), dialog(Some(1), "Save the copy? 9 s left")], // in one page
+    ] {
+        *h.tree.borrow_mut() = other;
+        for l in lines {
+            assert_eq!(command(&mut brain, &mut c, line(l, "t1"))[0]["error"], json!("stale_target"), "{l}");
+        }
+    }
+    assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    // It only counts down. (And its owner lists it once more, a text less.)
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 8 s left"), dialog(Some(1), "")];
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t1"))[0]["ok"], json!(true));
+    assert_eq!(h.acted.borrow().len(), 1);
+    // The same button of another window of the app, behind it.
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Save the copy? 8 s left"), dialog(Some(3), "Erase the disk?")];
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t1"))[0]["ok"], json!(true));
+    // The next dialog looks the same: its numbers are new ones, and good.
+    *h.tree.borrow_mut() = vec![dialog(Some(1), "Again?")];
+    c.capture_once().unwrap();
+    *h.tree.borrow_mut() = vec![dialog(Some(2), "Again?")];
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t2"))[0]["error"], json!("stale_target"));
+    assert_eq!(command(&mut brain, &mut c, line(lines[0], "t3"))[0]["ok"], json!(true));
+}
+
 /// Each row of a list has a "Delete": after a while the number of one may
 /// stand for another row that moved to its place, so it is refused.
 #[test]
