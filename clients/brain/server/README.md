@@ -1016,8 +1016,9 @@ All offline; every URL is http://127.0.0.1.
   gets one more turn to look at the result. If that turn's reply has exactly
   the same action lines and `done` again, they are not run a second time, and
   the model is told so; without `done` they run (one more Tab on purpose), as
-  do lines that differ. For that the lines wait until the reply differs or
-  ends. A `done` that is not accepted
+  do lines that differ, or whose `#N` is another element now. For that the
+  lines wait until the reply differs or ends; in one that is cut off they do
+  not run. A `done` that is not accepted
   four times in a row ends the task as unverified, three replies in a row
   without a command end it as stuck (there Python's message does not quote
   the model), and Python does not count turns that change nothing on screen: its

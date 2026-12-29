@@ -545,7 +545,7 @@ pub struct Brain {
     /// This turn's action lines, and whether each ran.
     turn_acts: Vec<(String, bool)>,
     /// Those of a turn whose `done` was not taken because nobody had seen what
-    /// they did (`UNSEEN_DONE`), all of them run.
+    /// they did (`UNSEEN_DONE`), all of them run, until another one runs.
     unseen_acts: Vec<String>,
     /// While this turn's lines are those again, they wait here, with their
     /// clocks, for how it goes on (`handle`).
@@ -2608,8 +2608,15 @@ impl Brain {
                 }
                 elsewhere += self.s.now() - now;
             }
-            // The same lines without `done`: the model wants them once more.
-            self.run_held(&frame, &mut n, &mut done_queued)?;
+            if !stopped && self.turn_cut.is_none() {
+                // The same lines without `done`: the model wants them once more.
+                self.run_held(&frame, &mut n, &mut done_queued)?;
+            } else if !self.held_back.is_empty() {
+                // Nobody knows whether `done` was to follow.
+                let held: Vec<String> = self.held_back.iter().filter(|(c, _)| acts(c)).map(|(c, _)| self.shown(c)).collect();
+                self.held_back.clear();
+                self.feedback.push(not_run_again(&held));
+            }
             Ok(())
         })();
         let model_ms = ms(self.s.now() - self.request_t - elsewhere);
@@ -2654,7 +2661,6 @@ impl Brain {
         }
         match p {
             Parsed::Rejected(r) => {
-                self.run_held(frame, n, done_queued)?;
                 let raw = skynet_pycompat::text::repr(&r.raw);
                 self.feedback.push(format!("rejected {raw}: {}", r.reason));
                 if let Some(verb) = lost_verb(&r.raw) {
@@ -2664,6 +2670,7 @@ impl Brain {
                         // The lines after it were written for a screen it was to change
                         // (`click #99`, then `type "x"`): they do not run (Guide never acts).
                         // Nor is the task done yet, whatever ran before it.
+                        self.run_held(frame, n, done_queued)?;
                         (self.turn_halted, self.refused_turn) = (true, true);
                     }
                 }
@@ -2698,7 +2705,7 @@ impl Brain {
                     self.line_marks = marks;
                     return self.run_line(cmd, frame, n, done_queued);
                 }
-                let again = acts(&cmd) && self.unseen_acts.get(same).is_some_and(|l| l == cmd.as_written());
+                let again = acts(&cmd) && self.unseen_acts.get(same).is_some_and(|l| *l == act_key(&cmd));
                 if again || (!acts(&cmd) && cmd.verb != "done" && !self.held_back.is_empty()) {
                     self.held_back.push((cmd, self.line_marks));
                     return Ok(());
@@ -2733,7 +2740,7 @@ impl Brain {
         if cmd.verb == "done" {
             *done_queued = true;
         }
-        let act = acts(&cmd).then(|| cmd.as_written().to_string());
+        let act = acts(&cmd).then(|| act_key(&cmd));
         if act.is_some() && self.turn_acts.is_empty() {
             self.moving = self.s.lock().ring.moving(self.request_t, self.s.now());
         }
@@ -2983,13 +2990,13 @@ impl Brain {
 
     /// The decider's step_done probability on the newest frame, or None.
     /// Element names and values for a step_done question, from a table read
-    /// for this frame or later (never waited for) (`_app_state`).
+    /// for this picture or later (never waited for) (`_app_state`).
     fn app_state(&self, frame: &Frame) -> String {
         let st = self.s.lock();
         let state = st
             .elements
             .for_frame(frame.width as i64, frame.height as i64)
-            .filter(|t| t.frame_seq >= frame.seq as i64)
+            .filter(|t| t.frame_seq >= st.ring.picture_seq(frame.seq) as i64)
             .map(|t| t.state_text(40))
             .unwrap_or_default();
         if state.is_empty() {
@@ -3304,7 +3311,9 @@ impl Brain {
             reread = false;
             retries = 0;
             self.retry_over();
-            let unseen_acts = std::mem::take(&mut self.unseen_acts);
+            if !self.turn_acts.is_empty() {
+                self.unseen_acts.clear(); // something else was done since
+            }
             result.commands += n;
             if let Some(why) = &self.killswitch {
                 result.status = "stopped".into();
@@ -3373,7 +3382,6 @@ impl Brain {
                             }
                         } else {
                             self.feedback.push(not_run_again(&self.not_run));
-                            self.unseen_acts = unseen_acts;
                         }
                         self.done_summary = None;
                         continue;
@@ -3634,6 +3642,14 @@ pub fn same_app(opened: &str, front: &str) -> bool {
 /// a drag, and a `move` alone may open a menu.
 fn acts(cmd: &Command) -> bool {
     is(&cmd.verb, MUTATING) || matches!(cmd.verb.as_str(), "move" | "release")
+}
+
+/// What tells an action line from another (`loop.act_key`): as written, and with
+/// `#N` which element that is, since each turn numbers them anew.
+fn act_key(cmd: &Command) -> String {
+    let Some(el) = command_element(cmd) else { return cmd.as_written().to_string() };
+    let part = |k: &str| el.get(k).and_then(Value::as_str).unwrap_or_default();
+    [cmd.as_written(), &element_describe(el), part("id"), part("dialog")].join("\n")
 }
 
 /// What the needs_replan watch and the planner share.
@@ -5035,6 +5051,21 @@ mod tests {
         let took = start.elapsed().as_millis();
         app.join().unwrap();
         took
+    }
+
+    /// `#3` of another table may be another element.
+    #[test]
+    fn a_number_names_another_element_in_another_table() {
+        let press = |name: &str, x: i64| {
+            let el = json!({"role": "button", "title": name, "frame": [x, 10, 80, 20]});
+            let elements = Elements { table: json!("t"), items: [(3, el)].into_iter().collect() };
+            match skynet_lines::parse_line("press #3", Some(1280), Some(800), 0, Some(&elements), true) {
+                Some(Parsed::Command(c)) => act_key(&c),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(press("Open", 10), press("Open", 90));
+        assert_ne!(press("Open", 10), press("Save", 10));
     }
 
     const PAGE: &[i64] = &[0, 0, 1000, 600];

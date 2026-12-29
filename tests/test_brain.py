@@ -15,10 +15,12 @@ from skynet.brain.loop import (
     TALK_STUCK,
     TALK_TURNS,
     UNSEEN_DONE,
+    act_key,
     not_run_again,
 )
 from skynet.capture.ring import FrameRing
 from skynet.clock import SessionClock
+from skynet.commands import parse_line
 from skynet.decide.fake import FakeDecider
 from skynet.decide.local import LocalDecider
 from skynet.providers.fake import FakeProvider
@@ -845,6 +847,12 @@ def test_the_same_lines_written_with_done_again_run_once():
         result = asyncio.run(brain.run("save it"))
         assert result.status == "done" and len(clicks(backend)) == 2, scripts
 
+    # Not when a reply between them has no command, nor beside a line that cannot be read.
+    for scripts in ([again, "Hm.\n", again], ['click 10 10\nClick on the button to finish.\ndone "saved"\n'] * 2):
+        brain, provider, backend = _local([*scripts, 'done "saved"\n'])
+        result = asyncio.run(brain.run("save it"))
+        assert result.status == "done" and len(clicks(backend)) == 1, scripts
+
     # Lines that differ run, all of them, in order.
     for reply, n in (
         ('click 10 10\nclick 30 30\ndone "saved"\n', 3),
@@ -854,6 +862,30 @@ def test_the_same_lines_written_with_done_again_run_once():
         brain, provider, backend = _local([again, reply, 'done "saved"\n'])
         result = asyncio.run(brain.run("save it"))
         assert result.status == "done" and len(clicks(backend)) == n, reply
+
+
+def test_the_same_lines_in_a_reply_that_was_cut_off_do_not_run_again():
+    """Nobody knows whether `done` was to follow."""
+    brain, provider, backend = _local(['click 10 10\ndone "saved"\n', 'click 10 10\ndone "sa', 'done "saved"\n'])
+    stream = provider.stream
+
+    async def cut_the_second(*a, **k):
+        async for chunk in stream(*a, **k):
+            yield chunk
+        provider.timing.cut = "length" if len(provider.calls) == 2 else None
+
+    provider.stream = cut_the_second
+    result = asyncio.run(brain.run("save it"))
+    assert result.status == "done" and len(clicks(backend)) == 1
+    assert not_run_again(["click 10 10"]) in _context(provider, 2)
+
+
+def test_a_number_names_another_element_in_another_table():
+    def press(name, x=10):
+        table = {3: {"role": "AXButton", "title": name, "frame": [x, 10, 80, 20]}}
+        return act_key(parse_line("press #3", elements=table))
+
+    assert press("Open") == press("Open", x=90) != press("Save")
 
 
 def test_a_done_the_check_never_accepts_ends_the_run():

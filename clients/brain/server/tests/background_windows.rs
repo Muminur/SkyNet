@@ -949,9 +949,13 @@ fn a_done_that_always_comes_with_another_action_ends_the_task_unverified() {
 #[test]
 fn the_same_lines_written_with_done_again_run_once() {
     let local = |m: &Mock| brain_with(m, "{}", "local", "0.5");
+    let cut_off = |r: &str| {
+        sse(&[json!({"choices": [{"delta": {"content": r}}]}), json!({"choices": [{"delta": {}, "finish_reason": "length"}]})], true)
+    };
     let task = |replies: &[&str]| {
-        let (m, b, mut raw) =
-            start_on(replies.iter().map(|r| chat(r)).collect(), session_data("background", "windows"), local);
+        // One that does not end with a line break broke off there.
+        let replies = replies.iter().map(|r| if r.ends_with('\n') { chat(r) } else { cut_off(r) }).collect();
+        let (m, b, mut raw) = start_on(replies, session_data("background", "windows"), local);
         (raw.clicks_show, raw.presses_blink, raw.after_type) = (true, true, Some(Frame::Other));
         let state = ask(&mut raw, "greet them")["data"]["state"].as_str().unwrap().to_string();
         (m, b, raw, state)
@@ -977,6 +981,17 @@ fn the_same_lines_written_with_done_again_run_once() {
     assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 3, 2));
     let (m, _b, raw, state) = task(&[tab, tab, again, "done \"moved\"\n"]);
     assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 4, 2));
+
+    // Not after a reply without a command, nor beside a line that cannot be read and stops nothing,
+    // nor when the reply is cut off: nobody knows whether `done` was to follow.
+    let (_m, _b, raw, state) = task(&[all, "Hm.\n", all, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), raw.acted().len()), ("done", 2), "{:?}", raw.acted());
+    let prose = "click 200 300\nClick on the button to finish.\ndone \"typed\"\n";
+    let (_m, _b, raw, state) = task(&[prose, prose, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), raw.acted().len()), ("done", 1), "{:?}", raw.acted());
+    let (m, _b, raw, state) = task(&[all, "click 200 300\ntype \"hello\"\ndone \"ty", all, "done \"typed\"\n"]);
+    assert_eq!((state.as_str(), requests(&m), raw.acted().len()), ("done", 4, 2), "{:?}", raw.acted());
+    assert!(context(&m, 2).contains("already ran and was not run again."), "{}", context(&m, 2));
 
     // Lines that differ run, all of them and in order; so do the same ones with more after them.
     let other = "click 200 300\ntype \"hello, world\"\ndone \"typed\"\n";

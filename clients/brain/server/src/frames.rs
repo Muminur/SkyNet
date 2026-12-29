@@ -199,6 +199,13 @@ impl FrameRing {
         (self.pending.is_none() && rest.seq > change.seq && shows_after(change, t, client_t)).then_some((rest.seq, change.seq))
     }
 
+    /// The seq of the frame that brought the picture of frame `seq`: an earlier
+    /// one when the client said that this one shows the same (a heartbeat).
+    pub fn picture_seq(&self, seq: u64) -> u64 {
+        let mut frames = self.frames.iter().rev().skip_while(|f| f.seq > seq);
+        frames.find(|f| f.changed_rect.as_ref().is_none_or(|r| !r.is_empty())).map_or(seq, |f| f.seq)
+    }
+
     /// The part of the picture that has been moving by itself since `since`,
     /// when the model was asked: nobody has done anything since.
     pub fn moving(&self, since: f64, now: f64) -> Option<Moving> {
@@ -334,6 +341,7 @@ pub(crate) mod tests {
         let r = told(&[(1.0, "a", page), (1.2, "a", &[])]);
         assert_eq!(r.rest_after(0.5, None), Some((3, 2)));
         assert_eq!(r.rest_after(1.1, None), None, "the change was there before the line");
+        assert_eq!((r.picture_seq(3), r.picture_seq(2)), (2, 2));
         // A caret in it is no change.
         assert_eq!(told(&[(1.0, "a", page), (1.2, "caret", &[])]).rest_after(0.5, None), Some((3, 2)));
         // Nothing changed yet, or it changed again since.

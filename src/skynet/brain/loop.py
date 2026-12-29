@@ -35,6 +35,7 @@ from ..commands import (
     Command,
     LineParser,
     Rejected,
+    command_element,
     coordinate_space,
     element_name,
     element_describe,
@@ -135,6 +136,15 @@ def acts(cmd: Command) -> bool:
     """A line that acts on the app. `move` and `release` are part of a drag, and
     a `move` alone may open a menu."""
     return cmd.verb in MUTATING or cmd.verb in ("move", "release")
+
+
+def act_key(cmd: Command) -> str:
+    """What tells an action line from another: as written, and with `#N` which
+    element that is, since each turn numbers them anew."""
+    el = command_element(cmd)
+    if el is None:
+        return cmd.as_written
+    return "\n".join([cmd.as_written, element_describe(el), str(el.get("id") or ""), str(el.get("dialog") or "")])
 
 
 # After an action the next turn is planned from a picture at rest (planner.rs
@@ -564,8 +574,8 @@ class Brain:
         # This turn's action lines, and whether each ran.
         self._turn_acts: list[tuple[str, bool]] = []
         # Those of a turn whose `done` was not taken because nobody had seen
-        # what they did (UNSEEN_DONE), all of them run; and the ones written
-        # again, with `done`, that were not run a second time.
+        # what they did (UNSEEN_DONE), all of them run, until another one runs;
+        # and the ones written again, with `done`, that were not run a second time.
         self._unseen_acts: list[str] = []
         self._again: list[str] = []
         self._prev_actions: list[str] = []
@@ -1814,7 +1824,7 @@ class Brain:
                 if acts(cmd):
                     x = timing.extra
                     ran = x.get("verdict") in ("allow", "confirm") and not x.get("error") and not x.get("skipped")
-                    self._turn_acts.append((cmd.as_written, ran))
+                    self._turn_acts.append((act_key(cmd), ran))
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     self._turn_dropped = True
                     continue  # the lines left in the queue are skipped as interrupted
@@ -1871,7 +1881,7 @@ class Brain:
                     elif c.verb != "wait":
                         run_line(*line)
                 return False
-            if acts(p) and same < len(self._unseen_acts) and self._unseen_acts[same] == p.as_written:
+            if acts(p) and same < len(self._unseen_acts) and self._unseen_acts[same] == act_key(p):
                 held.append((p, now, ls))
                 return True
             if acts(p) or p.verb == "done":
@@ -1889,7 +1899,6 @@ class Brain:
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
                 if isinstance(p, Rejected):
-                    run_held()
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
@@ -1900,6 +1909,7 @@ class Brain:
                     if verb is not None and verb not in HARMLESS_VERBS and not self.cfg.guide:  # Guide never acts
                         # The lines after it were written for a screen it was to
                         # change (`click #99`, then `type "x"`): they do not run.
+                        run_held()
                         self._turn_halted = True
                     continue
                 if self._turn_halted and not self._lets_go(p):
@@ -2000,7 +2010,11 @@ class Brain:
                 else:
                     cut = None  # its last line came whole
                     handle(parser.flush(), self.clock.now(), line_start)
-            run_held()  # the same lines without `done`: the model wants them once more
+            if not stopped and not cut:
+                run_held()  # the same lines without `done`: the model wants them once more
+            elif held:
+                # Nobody knows whether `done` was to follow.
+                self.feedback.append(not_run_again([c.as_written for c, _, _ in held if acts(c)]))
             model_ms = round(1000 * (self.clock.now() - request_t), 1)
             queue.put_nowait(None)
             await disp_task
@@ -2349,7 +2363,9 @@ class Brain:
         # Never wait here (a decision is on the critical path) and never use a
         # table read before this frame: its values could contradict the image.
         table = self.elements.for_frame(frame.width, frame.height)
-        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
+        # (A heartbeat shows the picture of the frame before it.)
+        seq = getattr(self.ring, "picture_seq", int)(frame.seq)
+        state = table.state_text() if table and table.frame_seq >= seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
@@ -2626,7 +2642,8 @@ class Brain:
             reread = False
             retries = 0
             await self._retry_over()
-            unseen_acts, self._unseen_acts = self._unseen_acts, []
+            if self._turn_acts:
+                self._unseen_acts = []  # something else was done since
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2710,7 +2727,6 @@ class Brain:
                     if not last_done:
                         if self._again:
                             self.feedback.append(not_run_again(self._again))
-                            self._unseen_acts = unseen_acts
                         else:
                             self.feedback.append(UNSEEN_DONE)
                             if all(ran for _, ran in self._turn_acts):

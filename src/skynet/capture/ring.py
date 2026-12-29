@@ -177,6 +177,14 @@ class FrameRing:
             rest = self._frames[-1]
             return (rest.seq, change.seq) if rest.seq > change.seq and shows_after(change, t, client_t) else None
 
+    def picture_seq(self, seq: int) -> int:
+        """The seq of the frame that brought the picture of frame `seq`: an
+        earlier one when the client said that this one shows the same (a
+        heartbeat)."""
+        with self._lock:
+            frames = [f for f in self._frames if f.seq <= seq and f.meta.get("changed_rect") != []]
+        return frames[-1].seq if frames else seq
+
     def moving(self, since: float, now: float) -> Moving | None:
         """The part of the picture that has been moving by itself since
         `since`, when the model was asked: nobody has done anything since."""
