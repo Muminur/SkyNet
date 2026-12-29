@@ -53,6 +53,9 @@ use windows::core::w;
 #[path = "../../core/tests/gated/mod.rs"]
 mod gated;
 
+/// Password fields in Microsoft Edge and in a WPF window.
+mod real_apps;
+
 const SECRET: &str = "fixture-secret-7f3a";
 const NAME_ID: i32 = 1;
 const PASSWORD_ID: i32 = 2;
