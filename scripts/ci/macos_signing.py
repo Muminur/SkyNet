@@ -1,7 +1,7 @@
 """Run the build of SkyNet-macOS.dmg with the owner's Apple certificate, if
 release.yml was given one. Stdlib and macOS's own `security` only.
 
-    python3 scripts/ci/macos_signing.py run -- make dmg
+    python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish
     python3 scripts/ci/macos_signing.py cleanup           again, whatever happened
 
 The six secrets of the GitHub environment "release" come in as environment
@@ -16,6 +16,10 @@ machine can read it: `security` gets its commands on its input. The certificate
 and the notary key are files in a folder only this user can open. The folder and
 the keychain are deleted when the command ends, also when it fails or is
 stopped; the `cleanup` step does it once more in case this program was killed.
+
+Other programs of the same user could read this one's environment while it runs.
+So the command must start nothing that was just built or downloaded: that ran in
+a step before, which has no secrets.
 """
 
 from __future__ import annotations

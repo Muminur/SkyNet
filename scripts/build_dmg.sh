@@ -4,6 +4,11 @@
 #
 #   scripts/build_dmg.sh             build, sign, and notarize when credentials are set
 #   scripts/build_dmg.sh --check     then run scripts/check_dmg.sh on the result
+#   scripts/build_dmg.sh --stage     only build the app with its brain, unsigned
+#   scripts/build_dmg.sh --finish    only sign, notarize and pack what --stage left
+#
+# In two parts for CI: compilers and the brain's packages run in the first one,
+# which has no credentials; the second one has them and starts nothing it built.
 #
 # The build machine needs what `make app` needs (Command Line Tools with
 # Swift 6, Python 3.11+ to run the helper) plus network for the pinned runtime
@@ -24,10 +29,13 @@ WORK="${SKYNET_DMG_WORK:-$ROOT/build/dmg}"
 DIST="${SKYNET_DMG_DIST:-$ROOT/dist}"
 DMG="$DIST/SkyNet.dmg"
 CHECK=0
+PART=all
 for arg in "$@"; do
   case "$arg" in
     --check) CHECK=1 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --stage) PART=stage ;;
+    --finish) PART=finish ;;
+    -h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "unknown option: $arg (see --help)"; exit 2 ;;
   esac
 done
@@ -60,15 +68,16 @@ WHY="$("$HOST_PY" "$HELPER" plan --field why)"
 step "Release plan: $MODE ($WHY)"
 [ "$MODE" != error ] || fail "$WHY"
 
+mkdir -p "$WORK" "$DIST"
+STAGE="$WORK/stage"
+APP="$STAGE/SkyNet.app"
+if [ "$PART" != finish ]; then
 # ---------------------------------------------------------------- app
 step "SkyNet.app (release build)"
 SKYNET_CONFIG=release "$ROOT/app/scripts/bundle.sh"
-mkdir -p "$WORK" "$DIST"
-STAGE="$WORK/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-ditto "$ROOT/app/build/SkyNet.app" "$STAGE/SkyNet.app"
-APP="$STAGE/SkyNet.app"
+ditto "$ROOT/app/build/SkyNet.app" "$APP"
 # Debug symbols carry this machine's build paths (object files, home folder):
 # strip them before signing. check_dmg.sh greps the result for the build root.
 strip -S "$APP/Contents/MacOS/SkyNet"
@@ -76,6 +85,12 @@ strip -S "$APP/Contents/MacOS/SkyNet"
 # ---------------------------------------------------------------- brain
 step "Bundled brain (pinned runtime and dependencies)"
 "$HOST_PY" "$HELPER" stage --app "$APP" --cache "$WORK/cache"
+fi
+if [ "$PART" = stage ]; then
+  step "Staged $APP. Next: scripts/build_dmg.sh --finish"
+  exit 0
+fi
+[ -d "$APP" ] || fail "no $APP: run scripts/build_dmg.sh --stage first"
 
 step "Signature"
 "$HOST_PY" "$HELPER" sign --app "$APP" --identity "$IDENTITY" --work "$WORK"

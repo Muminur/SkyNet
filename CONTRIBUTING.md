@@ -184,11 +184,14 @@ and a dry run cannot read the secrets, so they always build an unsigned app.
 only while the DMG is built, and deletes it before anything that was built is
 checked. The secrets are never printed and never on a command line, with one
 exception: Apple's `notarytool` takes the key id and the issuer id as arguments.
-They only name the key and are of no use without it. What this does not
-prevent: the job that signs is also the job that builds, so code that runs
-during the build could use the certificate meanwhile. That is this repository's
-own Swift code (it has no outside Swift packages) and the brain's Python
-packages, which are pinned by hash and are started once before signing.
+They only name the key and are of no use without it. The app is built in a step
+before, without the secrets, and the step that has them starts nothing that was
+built. What this does not prevent: both steps run on the same machine. Code
+that went bad (this repository's own Swift code, or one of the brain's Python
+packages, which are pinned by hash and started once in the first step) could
+stay behind there, wait, and take the certificate. Only a job of its own for the
+signing would prevent that. It is not built; consider it before you add the
+secrets. If a certificate may have been taken, revoke it at Apple.
 
 Once a signed app is out, do not go back to an unsigned one: it accepts only
 updates that the same team signed, and the manifest names that team. The first

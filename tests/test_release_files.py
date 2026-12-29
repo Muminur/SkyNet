@@ -300,9 +300,12 @@ def test_signing_is_all_or_nothing():
     """The build says what it made, and the check wants exactly that."""
     steps = (ROOT / ".github/actions/macos-dmg/action.yml").read_text(encoding="utf-8").split("\n    - ")
     build, clean, check = (
-        next(s for s in steps if t in s) for t in ("make dmg\n", "signing.py cleanup", "make dmg-check")
+        next(s for s in steps if t in s) for t in ("--finish\n", "signing.py cleanup", "make dmg-check")
     )
-    assert "run: python3 scripts/ci/macos_signing.py run -- make dmg\n" in build
+    assert "run: python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish\n" in build
+    # Compilers and downloaded packages run before the secrets are there.
+    before = steps[steps.index(build) - 1]
+    assert "\n      run: scripts/build_dmg.sh --stage\n" in before and "inputs." not in before
     for name in macos_signing.NAMES:
         assert f"{name}: ${{{{ inputs.{name.removeprefix('MACOS_').lower()} }}}}\n" in build, name
         assert f"  {name.removeprefix('MACOS_').lower()}: {{" in steps[0], name
@@ -517,7 +520,7 @@ def test_run_scripts_take_no_text_from_expressions():
 
 def test_both_actions_build_check_then_upload():
     for name, build, check, upload in (
-        ("macos-dmg", " run -- make dmg\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
+        ("macos-dmg", " run -- scripts/build_dmg.sh --finish\n", "make dmg-check\n", "SkyNet-macOS.dmg"),
         ("linux-appimage", "run: make appimage-linux\n", "check-appimage.sh\n", "SkyNet-linux-x86_64.AppImage"),
     ):
         text = (ROOT / ".github" / "actions" / name / "action.yml").read_text(encoding="utf-8")

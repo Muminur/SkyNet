@@ -36,7 +36,8 @@ START = """
 cd "$1"
 PATH="$(pwd)/tools:$PATH"; LOG="$(pwd)/log"; TMPDIR="$(pwd)/$3"
 export PATH LOG TMPDIR
-exec sh "$2"
+script="$2"; shift 3
+exec sh "$script" "$@"
 """
 
 TOOLS = {
@@ -105,12 +106,12 @@ class Tree:
     def fail(self, verb: str, call: int, status: int, says: str) -> None:
         self.write(f"log/{verb}.{call}", f"{status}\n{says}\n")
 
-    def run(self, script: str, temp: str = "temp", **more: str) -> subprocess.CompletedProcess:
+    def run(self, script: str, temp: str = "temp", args: str = "", **more: str) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SKYNET_")}
         env["PYTHON"] = "tools/python3.13"  # for e2e_update.sh
         env |= more
         script = script if "/" in script else f"scripts/{script}"
-        command = [SH, "-c", START, "sh", str(self.root), script, temp]
+        command = [SH, "-c", START, "sh", str(self.root), script, temp, *args.split()]
         return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
 
     def lines(self, name: str) -> list[str]:
@@ -136,6 +137,31 @@ def test_a_build_that_works_calls_create_once_and_stays_quiet(tree):
     assert "==> Built " in done.stdout
     assert "chatter" not in done.stdout + done.stderr and "hdiutil" not in done.stdout + done.stderr
     assert tree.lines("sleeps") == [] and list(tree.temp.iterdir()) == []
+
+
+def test_the_part_with_the_credentials_starts_nothing_it_built(tree):
+    """--stage compiles and stages; --finish signs, packs, and does neither."""
+    helper = (tree.root / "tools/python3.13").read_text(encoding="utf-8")
+    tree.write("tools/python3.13", helper.replace("#!/bin/sh\n", '#!/bin/sh\necho "$2" >> "$LOG/helper-calls"\n'))
+    bundle = (tree.root / "app/scripts/bundle.sh").read_text(encoding="utf-8")
+    tree.write("app/scripts/bundle.sh", bundle + 'echo built >> "$LOG/bundled"\n')
+
+    def helped() -> list[str]:
+        calls = tree.lines("helper-calls")
+        (tree.log / "helper-calls").unlink()
+        return [c for c in calls if c in ("stage", "sign", "leaks")]
+
+    done = tree.run("build_dmg.sh", args="--finish")
+    assert done.returncode == 1 and "run scripts/build_dmg.sh --stage first" in done.stderr
+    assert helped() == []
+    done = tree.run("build_dmg.sh", args="--stage")
+    assert done.returncode == 0 and helped() == ["stage"], done.stderr
+    assert not tree.image.exists() and tree.lines("bundled") == ["built"]
+    done = tree.run("build_dmg.sh", args="--finish")
+    assert done.returncode == 0 and helped() == ["sign", "leaks"], done.stderr
+    assert tree.image.exists() and tree.lines("bundled") == ["built"]
+    done = tree.run("build_dmg.sh")
+    assert done.returncode == 0 and helped() == ["stage", "sign", "leaks"], done.stderr
 
 
 def test_create_is_tried_again_while_the_disk_is_busy(tree):

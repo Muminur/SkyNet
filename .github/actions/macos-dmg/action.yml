@@ -36,7 +36,13 @@ runs:
         xcrun --show-sdk-version
         swift --version
 
-    - name: Build the DMG, signed if there are secrets
+    # Compilers and the brain's packages run here, before any secret is there.
+    - name: Build the app with its brain
+      shell: bash
+      run: scripts/build_dmg.sh --stage
+
+    # Starts nothing that was built.
+    - name: Pack the DMG, signed if there are secrets
       id: build
       shell: bash
       env:
@@ -46,7 +52,7 @@ runs:
         MACOS_NOTARY_KEY_P8_BASE64: ${{ inputs.notary_key_p8_base64 }}
         MACOS_NOTARY_KEY_ID: ${{ inputs.notary_key_id }}
         MACOS_NOTARY_ISSUER_ID: ${{ inputs.notary_issuer_id }}
-      run: python3 scripts/ci/macos_signing.py run -- make dmg
+      run: python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish
 
     # The build deletes it itself. Here once more, if it was killed.
     - name: Delete the signing keychain
