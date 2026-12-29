@@ -1526,6 +1526,10 @@ class Session:
             # A replacement may have started while the old backend was closing.
             if notify and self.live is None and self.live_starting is None:
                 why = why or ("live session closed" if disconnected else None)
+                if why:
+                    # It ended by itself: what the client's microphone sent
+                    # meanwhile was for Live, and is no push to talk.
+                    self.drop_audio()
                 detail = {"error": why} if why else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
