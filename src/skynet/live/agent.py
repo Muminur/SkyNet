@@ -917,12 +917,12 @@ class LiveAgent:
         if self.closed or not self.waiting:
             return False
         self.typed_texts = [*self.typed_texts[-15:], text]
+        self._used()  # before they go out, or Live could turn off meanwhile and lose them
         try:
             await self.backend.send_text(text)
         except Exception as exc:
             _keep(self.metrics.errors, f"typed: {exc}"[:200])
             return stops != self.stops
-        self._used()
         if not getattr(self.backend, "response_ids", False):  # else they tell which calls are the reply's
             self.inbox.put_nowait((stops, LiveEvent("typed")))
         self._hear(text, True)

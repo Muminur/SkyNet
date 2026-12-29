@@ -125,16 +125,37 @@ async def test_typed_words_start_the_wait_again(st):
 
 
 @staged
-async def test_typed_words_that_did_not_get_there_do_not_count(st):
+async def test_live_does_not_turn_off_while_typed_words_are_on_their_way(st):
+    """They would be lost: neither Live nor a task would do them."""
+    sent = asyncio.Event()
+
     async def send_text(text):
-        raise OSError("gone")
+        await sent.wait()
 
     st.agent.backend.takes_text, st.agent.backend.send_text = True, send_text
     await st.s.stop()
     st.after(LIMIT - 1)
-    assert not await st.agent.typed("click send", st.agent.stops)
+    typing = asyncio.create_task(st.agent.typed("click send", st.agent.stops))
+    assert await st.is_on()
+    st.after(LIMIT + 1)
+    assert await st.is_on()
+    sent.set()
+    assert await typing
+
+
+@staged
+async def test_the_room_is_not_in_the_next_push_to_talk(st):
+    """The client streams its microphone until it hears that Live is off."""
+    close = st.agent.backend.close
+
+    async def slow():
+        st.hear(tone(0.04))
+        await close()
+
+    st.agent.backend.close = slow
     st.after(LIMIT)
     assert not await st.is_on()
+    assert st.states and st.s.audio == b"" and st.s.early is None
 
 
 @staged
