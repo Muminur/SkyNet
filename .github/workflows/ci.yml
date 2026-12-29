@@ -186,14 +186,19 @@ jobs:
         with:
           python-version: "3.13"
 
-      # What clients/linux/scripts/e2e.sh asks for, and what the Wayland
-      # capture (the pipewire feature) builds with.
+      # What clients/linux/scripts/e2e.sh and e2e-wayland.sh ask for, and what
+      # the Wayland capture (the pipewire feature) builds with.
       - name: Install the virtual screen and the test windows' packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0 \
-            libpipewire-0.3-dev clang libclang-dev pkg-config
+            libpipewire-0.3-dev clang libclang-dev pkg-config \
+            sway xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber
+
+      # Throwaway: fails early, before any build.
+      - name: The virtual Wayland desktop starts
+        run: clients/linux/scripts/e2e-wayland.sh --check
 
       - name: Type-check the Linux client
         run: make check-linux
@@ -206,6 +211,9 @@ jobs:
 
       - name: End to end on a virtual screen
         run: make e2e-linux
+
+      - name: The shared screen on a virtual Wayland desktop
+        run: make e2e-wayland
 
       - name: Build and check the AppImage
         uses: ./.github/actions/linux-appimage # zizmor: ignore[self-repository]
