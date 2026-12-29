@@ -45,6 +45,78 @@ public enum ElementContext {
         return String(unique.joined(separator: " ").prefix(limit))
     }
 
+    /// Whether two texts of `dialogText` are of the same question, but for a
+    /// countdown or a percentage. A text cut at `dialogLimit` ends where it was
+    /// cut: of two such texts only what both have counts.
+    public static func sameDialog(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let x = steady(a), y = steady(b)
+        guard min(a.count, b.count) >= dialogLimit - 1 else { return x == y }  // (a cut can end in a space less)
+        let n = min(x.count, y.count)
+        return x.prefix(n) == y.prefix(n)
+    }
+
+    /// A button that does nothing whatever its dialog says: the dialog of a copy
+    /// names another file each second. (Not "No" or "Close": those can lose what
+    /// was not saved.)
+    public static func cancels(_ title: String) -> Bool {
+        ["cancel", "cancelar", "annuler", "abbrechen", "отмена", "отменить", "إلغاء", "الغاء", "रद्द करें", "取消", "キャンセル", "취소"]
+            .contains(title.trimmingCharacters(in: .whitespaces).lowercased())
+    }
+
+    /// What a countdown counts, in the languages of the most common dialogs.
+    static let time: Set<String> = [
+        "s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "sek", "sekunde",
+        "sekunden", "minuten", "stunde", "stunden", "seconde", "secondes", "heure", "heures", "segundo", "segundos", "minuto", "minutos", "秒",
+    ]
+
+    /// `text` with each percentage and span of time ("45 %", "9 seconds")
+    /// written as 0. Any other number can be what the dialog is about ("Report
+    /// 12"), and so can one in a question ("Refund 5 %?"). The unit in small
+    /// letters only: the next text can begin with "Minutes".
+    static func steady(_ text: String) -> String {
+        let c = Array(text)
+        func end(_ from: Int, _ of: (Character) -> Bool) -> Int {
+            var i = from
+            while i < c.count, of(c[i]) { i += 1 }
+            return i
+        }
+        func asked(_ from: Int) -> Bool {
+            for i in from..<c.count {
+                if c[i] == "?" || c[i] == "\u{FF1F}" || c[i] == "\u{061F}" { return true }
+                if c[i] == "." || c[i] == "!", i + 1 == c.count || c[i + 1].isWhitespace { return false }
+            }
+            return false
+        }
+        var out = ""
+        var i = 0
+        while i < c.count {
+            guard c[i].isNumber else {
+                out.append(c[i])
+                i += 1
+                continue
+            }
+            var stop = end(i) { $0.isNumber }
+            while stop + 1 < c.count, c[stop] == "." || c[stop] == ",", c[stop + 1].isNumber { stop = end(stop + 1) { $0.isNumber } }
+            let unit = end(stop) { $0.isWhitespace }
+            let after = end(unit) { $0.isLetter }
+            if asked(stop) {
+                out.append(contentsOf: String(c[i..<stop]))
+                i = stop
+            } else if unit < c.count, c[unit] == "%" {
+                out.append("0")
+                i = unit + 1
+            } else if time.contains(String(c[unit..<after])) {
+                out.append("0")
+                i = after
+            } else {
+                out.append(contentsOf: String(c[i..<stop]))
+                i = stop
+            }
+        }
+        return out
+    }
+
     /// The name an element is reported by: title, description, placeholder,
     /// then help (tooltip). Empty when it has none of them.
     public static func name(title: String, label: String, placeholder: String, help: String) -> String {
@@ -94,7 +166,7 @@ public enum ElementContext {
     /// dialog ancestor, up to and including its window. A popover in a
     /// "Delete account? This cannot be undone." dialog keeps that text for
     /// the gate. "" when no ancestor up to the window is a dialog.
-    public static func inheritedDialogText<N: ContextNode>(_ n: N, maxDepth: Int = 32) -> String {
+    public static func inheritedDialogText<N: ContextNode>(_ n: N, maxDepth: Int = 500) -> String {
         var p = n.parent
         var depth = 0
         while let a = p, depth < maxDepth {

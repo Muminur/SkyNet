@@ -158,6 +158,8 @@ struct SentFrame {
 struct SentTable {
     id: String,
     elements: Vec<AxElement>,
+    /// The window or dialog each of them was in.
+    places: Vec<privacy::Place>,
     /// When it last was the app's (session clock).
     at: f64,
 }
@@ -1023,15 +1025,16 @@ impl<T: Transport> Client<T> {
             }
         };
         let cut = read.is_some() && self.b.ax.cut();
-        let (elements, truncated) = match &read {
-            Some(tree) => privacy::element_table(tree, target, size),
-            None => (Vec::new(), true),
+        let (elements, places, truncated) = match &read {
+            Some(tree) => privacy::placed_table(tree, target, size),
+            None => (Vec::new(), Vec::new(), true),
         };
         let truncated = truncated || cut;
         let now = self.now();
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && self.last_truncated == truncated
             && let Some(last) = self.tables.back_mut()
+            && last.places == places // (else another dialog, that looks the same)
         {
             last.at = now;
             let table = last.id.clone();
@@ -1056,7 +1059,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back(SentTable { id: table.clone(), elements: elements.clone(), at: now });
+        self.tables.push_back(SentTable { id: table.clone(), elements: elements.clone(), places, at: now });
         let mut held: usize = self.tables.iter().map(|t| t.elements.len()).sum();
         while self.tables.len() > 1 && (held > KEEP_ELEMENTS || now - self.tables[0].at > KEEP_TABLES_S) {
             held -= self.tables.pop_front().map_or(0, |t| t.elements.len());
@@ -1869,7 +1872,8 @@ impl<T: Transport> Client<T> {
         }
         let back = self.tables.iter().rev().position(|t| t.id == r.table).ok_or("stale_target")?;
         let table = &self.tables[self.tables.len() - 1 - back];
-        let el = table.elements.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let i = table.elements.iter().position(|e| e.n == Some(n)).ok_or("stale_target")?;
+        let (el, place) = (table.elements[i].clone(), table.places[i].clone());
         let named = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -1886,7 +1890,9 @@ impl<T: Transport> Client<T> {
         };
         let several = |list: &[AxElement]| list.iter().filter(|e| named(e)).count() > 1;
         let repeated = several(&table.elements);
-        // Re-read: the element must still be there with the same role, name and frame.
+        // Re-read: the element must still be there with the same role, name and
+        // frame, in the same window or dialog: the brain's gate judged an "OK"
+        // by what its dialog said.
         let m = self.newest_mapping().ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame).map_err(|why| {
             if why == safety::STOPPED_BY_USER {
@@ -1897,7 +1903,7 @@ impl<T: Transport> Client<T> {
             self.note(format!("{ELEMENTS_NOT_READ}: {why}"));
             "stale_target".into()
         })?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, places, _) = privacy::placed_table(&tree, target, m.frame);
         if back >= ONE_OF_ITS_NAME_AFTER && (repeated || several(&now)) {
             return Err("stale_target".into());
         }
@@ -1908,7 +1914,14 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let name = el.title.as_deref().unwrap_or("");
+        // Of several, as in two maximized windows, the backend takes the first
+        // too (that of the window in front), so that is the one to look at.
+        let (current, here) = now.iter().zip(&places).find(|(e, _)| same(e)).ok_or("stale_target")?;
+        if !place.holds(here, name) {
+            return Err("stale_target".into());
+        }
+        let current = current.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,

@@ -892,7 +892,8 @@ public final class Executor {
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         if axTrusted(), !appAnswers(AXNode.application(pid: pid)) { return fail("stale_target", "the app does not answer") }
         if cancelled() { return Self.stoppedOutcome }
-        let now = ElementReader.snapshot(node)
+        var now = ElementReader.snapshot(node)
+        now?.dialog = ElementContext.inheritedDialogText(node)
         if let why = elementRefusal(expected, now) { return fail(why.error, why.detail) }
         guard let now else { return fail("stale_target", "element gone") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }

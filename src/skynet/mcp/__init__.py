@@ -7,18 +7,22 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, WithJsonSchema
 
 from ..config import load_config
 from ..server import Session, socket_path
 from ..server.session import WAIT_MOST_S
 
+# As they came: pydantic would take "2", true and 2.0 for a whole number. The
+# session refuses them, in the same words as the Rust brain.
+WaitTask = Annotated[Any, WithJsonSchema({"type": "integer"})]
+WaitSeconds = Annotated[Any, WithJsonSchema({"type": "integer", "minimum": 1, "maximum": WAIT_MOST_S})]
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
 
@@ -179,11 +183,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("elements")
 
     @m.tool()
-    async def skynet_wait(task: int, seconds: Annotated[int, Field(ge=1, le=WAIT_MOST_S)] = WAIT_MOST_S) -> dict:
+    async def skynet_wait(task: WaitTask, seconds: WaitSeconds = WAIT_MOST_S) -> dict:
         """Wait until the task is no longer active, its label is "Waiting for you", or `seconds` (1 to 50) have
         passed; returns state and label. "Waiting for you" means that SkyNet asks the person something in
-        its window, and only they can answer: tell them. On stdio your other calls wait behind this one,
-        except skynet_stop."""
+        its window, and only they can answer: tell them. Your other calls, except skynet_stop, may
+        have to wait until this one ends."""
         return await bridge.call("wait", task=task, seconds=seconds)
 
     @m.tool()
