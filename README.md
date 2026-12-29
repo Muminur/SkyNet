@@ -350,11 +350,11 @@ Confirmations and **Esc twice** work the same in every mode.
 
 And the rest:
 
-- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it and nothing runs. The macOS preview has the ten-minute rule too. It is also made to end Live, and to drop a push to talk that is still open, when the Mac is locked, goes to sleep, turns its screens off or switches to another user, but that was tested only with simulated notifications, never on a real Mac, and Apple does not document the lock notification: turn Live off yourself before you leave. On both, Live stays off until you turn it on again. A lost connection is tried again for a minute; what you say meanwhile is not heard.
+- **Voice.** The microphone opens only while you hold <kbd>Ctrl</kbd>+<kbd>Space</kbd>, or while Live is on. With on-device speech (Parakeet) your voice is turned into text on this PC. Live streams voice and screen to the Live model (Gemini Live: Google; OpenAI Realtime: OpenAI) while it is on, and SkyNet asks once per company before the first use. Live turns itself off when the PC is locked or goes to sleep, and after ten minutes in which nobody talks to it and nothing runs. The macOS preview has the ten-minute rule too. It is also made to end Live, and to drop a push to talk that is still open (which also stops a running task), when the Mac is locked, goes to sleep, turns its screens off or switches to another user, but that was tested only with simulated notifications, never on a real Mac, and Apple does not document the lock notification: turn Live off yourself before you leave. On both, Live stays off until you turn it on again. A lost connection is tried again for a minute; what you say meanwhile is not heard.
 - **Passwords stay out.** SkyNet never asks Windows for the text of a field that Windows reports as a password field. It checks that again right before it reads a field's text, also for a password field inside that field (an editable combo box holds one), and a check that fails counts as a password field. Such a field is never typed into by element number either. Typing into one always asks first, even with confirmations turned off, and what was typed is shown as dots in the pill, in History and in the logs, unless SkyNet has checked that the keys go into an ordinary field (a Dry-run checks no field, so there the lines that type text or press character keys are stored as dots, and your own request and the model's sentences as written). SkyNet can only see what an app reports to UI Automation, so an app with no accessibility tree (a remote desktop or virtual machine window, a terminal asking for a password, a custom-drawn or Java window) can hide a password field from it. More gaps remain: a field that turns into a password field in the instant between the check and the read can still be read, and so can a secret that an app puts in the name or help text of a control. A password field inside another field can be missed when it does not answer Windows, which may then skip it without saying so. The list of a combo box with many choices is not searched again right before the read, so a password field inside that list can be missed when it appeared or was masked after SkyNet listed the window's controls, when Windows does not count it as a control, or when Windows left it out of the controls of a window made of more than some 500 child windows. Any other field that holds too much to check quickly, and most fields that hold something once a window has taken four seconds to read, is shown to the model as "text not read".
 - **The confirm pill.** Sending, deleting, paying and entering credentials ask first. Hovering pauses it, Esc is Cancel, no key ever confirms, and running out of time means no.
 - **Esc twice, or Stop.** Ends everything in every mode, and lets go of any key or button the agent holds. Measured on a real PC with an earlier build: about 0.6 s. On the macOS preview, stopping the screen sharing does the same: the running task and Live end, and SkyNet acts again only after you choose "Share again" in its menu and ask for something.
-- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the first second after your request only a click or a key does, so your hand can leave the mouse). Whatever the model had already sent is refused. One exception: with Live on, your input between two of Live's steps, while the Live model decides what to do next, does not take over yet; it does while a step runs, and Esc twice and Stop always work. If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
+- **Your input wins in Drive.** Moving the mouse, a click or a key press takes over, also between two steps and while the model thinks (in the Windows and Linux app, in the first second after your request only a click or a key does, so your hand can leave the mouse; the macOS preview has no such pause). Whatever the model had already sent is refused. With Live on it is the same between two of Live's steps, once it has clicked, typed or done anything else for your request (not when it only drew: you can click what it shows you), until its model ends its turn, you say something new, or ten seconds pass without a sign of it (a move of the mouse then stops nothing, because nothing runs). If Live is on it stays on, but it should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet). What you type after a stop goes to the Live model (Gemini, OpenAI), which may act to answer it; at any other time typing starts a normal task.
 - **No telemetry.** SkyNet has no analytics and no phone-home. It connects only to the model provider you pick, to Hugging Face when it downloads a speech model, and to GitHub when you check for updates (off by default, and updates must be signed). A version without an update key, like this one, never contacts GitHub: it could not verify an update. History, memory and run logs stay on your PC. A local model keeps everything on your machine.
 - **Loopback only.** The brain listens on 127.0.0.1. Its MCP HTTP server needs a bearer token.
 
@@ -436,24 +436,42 @@ Windows is the main platform. The other two are previews, built and checked on G
 - **macOS:** the original menu-bar app in Swift ([`app/`](app)), for macOS 14 or later on Apple silicon. [Download the DMG](#-download-for-macos-preview), or build the app with `make app` and the DMG with `make dmg`.
   History is `~/Library/Application Support/SkyNet/history.json` and Memory is
   `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
-  to read: every save, also the one at quit for what is not saved yet, reads
-  the file again first and adds the new entries to it. If it stays unreadable
-  until you quit, the file is untouched and what you did in that run is lost.
+  to read. It tries again every 5 seconds (a file over 8 MB only when there is
+  something to save or you open History or Settings), at each save and at quit,
+  and then adds the new entries to it. If it stays unreadable until you quit,
+  the file is untouched and what you did in that run is lost.
   The same goes for an unreadable file that goes missing: it has 5 seconds to
   come back, from the first try that finds it missing, and quitting before that
   loses what is new. One that is away for longer, or was already away when
   SkyNet started, counts as gone: a new file is started, and if the old one
-  comes back later, the next save replaces it.
-  Once SkyNet has read the file, each save replaces it, also when another
-  program changed it since.
+  comes back while SkyNet runs, it is merged like any other change.
+  When another program changed the file since SkyNet read or wrote it, SkyNet
+  merges it before the next save, when you open History or Settings, and at
+  quit: the newest entries of both are kept (200 tasks, 12 remembered requests
+  and 12 preferences). "Newest" goes by the clock of the Mac that wrote the
+  entry, so a wrong clock can push out or keep the wrong ones. An entry you delete in the file by hand while SkyNet
+  runs comes back: quit SkyNet first. A change in the very instant of a save
+  can still be lost. A changed file that SkyNet cannot understand may be half
+  written: it counts as damaged once it has stayed the same for 5 seconds, or
+  when you quit.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
-  Settings deletes Memory's renamed copies too; delete History's by hand.
-  If SkyNet could not read the Memory file in this run and the file is
-  missing when you clear Memory, it is removed if it is back when you open
-  Settings or quit. If it comes back later, or SkyNet crashes before you
-  quit, delete it by hand.
+  Settings and **Clear history** in the History window delete the renamed and
+  half-written copies too. Both ask first; Clear history keeps only a task that
+  is running. A copy of the file that is put back while SkyNet is running is
+  deleted as well, if it holds only what you cleared, and the popover says so.
+  To restore a backup, put it back while SkyNet is closed: it is read normally
+  at the next start. If the copy also holds something else, older or newer,
+  that is merged, and what you cleared stays gone. Clearing on one of two Macs
+  that sync the file does not clear the other: do it on both. If SkyNet had not
+  been able to read the file before you cleared it, only the dates tell: everything up to the clear
+  counts as cleared, and if the file was missing then and cannot be read when it
+  comes back, it is deleted unread, unless SkyNet has saved something new in
+  its place since. If the file is a link, clearing removes the link only: the
+  file it points to keeps what it holds.
+  All this was tested on GitHub's Macs with changes made by the tests, never
+  with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
 Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.

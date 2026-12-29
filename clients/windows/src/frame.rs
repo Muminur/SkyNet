@@ -1,7 +1,13 @@
 //! Captured pixels to the frame that is sent, pure: D3D11 readback rows to a
 //! packed BGRA image, the full-screen crop, the Private-mode composite (only
 //! the target's own window captures on black, nothing else), downscaling,
-//! and the 24-bit BGR rows the JPEG encoder takes.
+//! and the 24-bit BGR rows the JPEG encoder takes. Also which picture of a
+//! stream is the one to use ([`enough`]) and when a finished frame may be
+//! used again ([`Key`]).
+
+use std::time::Duration;
+
+use skynet_client_core::privacy::TargetBinding;
 
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,124 @@ pub fn stream_state(device_lost: bool, closed: bool, failed: bool, unread: std::
     } else {
         Stream::Keep
     }
+}
+
+/// How long a stream that was just opened may take for its first picture.
+pub const FIRST_WAIT: Duration = Duration::from_secs(2);
+/// The same for a window that gave none when it was waited for before.
+pub const AGAIN_WAIT: Duration = Duration::from_millis(100);
+/// How long a look waits for a picture made after it began, when the newest
+/// one queued is older.
+pub const FRESH_WAIT: Duration = Duration::from_millis(50);
+/// How long it does so for all windows of an app together.
+pub const FRESH_WAIT_ALL: Duration = Duration::from_millis(200);
+/// How long it waits for a whole picture of a window that changed size.
+pub const WHOLE_WAIT: Duration = Duration::from_millis(200);
+/// A window that changed size and drew nothing since is, for this long, shown
+/// as it was before that, and the frame says so. Then it is taken as it is.
+pub const REDRAWS: Duration = Duration::from_secs(1);
+
+/// The newest picture a look has from a stream so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Newest {
+    /// It was taken before the look began, maybe before a click since the
+    /// last look: what the click did may come any moment.
+    pub older: bool,
+    /// All of it fits the stream's buffer (not so right after a window grew).
+    pub whole: bool,
+    /// The window has another size than at the last look, and this picture
+    /// still has the old one.
+    pub old_size: bool,
+}
+
+/// How long a look has waited for one stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waited {
+    /// Since it asked the stream.
+    pub here: Duration,
+    /// How long it may wait there for a picture made after it began: at most
+    /// [`FRESH_WAIT`], less when it waited for other windows before.
+    pub fresh: Duration,
+    /// Since the stream was opened.
+    pub open: Duration,
+}
+
+/// Whether a look takes what it has of a stream (`newest`; None: nothing
+/// new), or waits for a better picture. `seen`: there is a picture from a
+/// look before; `resized`: the window has another size than then; `patient`:
+/// the stream's first picture is worth waiting for (a window that gave none
+/// before is not waited for again). Nothing new from a stream that has shown
+/// something is an unchanged screen, which costs no wait.
+pub fn enough(newest: Option<Newest>, seen: bool, resized: bool, patient: bool, waited: Waited) -> bool {
+    match newest {
+        Some(n) if !n.whole || n.old_size => waited.here >= WHOLE_WAIT,
+        Some(n) if n.older => waited.here >= waited.fresh.min(FRESH_WAIT),
+        Some(_) => true,
+        None if !seen => waited.open >= if patient { FIRST_WAIT } else { AGAIN_WAIT },
+        None if resized => waited.here >= WHOLE_WAIT,
+        None => true,
+    }
+}
+
+/// One picture in a frame: a window's (or the monitor's), where it is and
+/// what of it is kept (global pixels).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub hwnd: isize,
+    pub rect: [f64; 4],
+    pub keep: [f64; 4],
+    /// Which picture: no two of the process have the same number. 0: the
+    /// window could not be captured and is black.
+    pub serial: u64,
+}
+
+/// Everything that decides the pixels of a frame. Two frames with equal keys
+/// are the same frame, and only then is a finished one used again. The
+/// checks of who owns each window come before this and run on every look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Key {
+    /// Private mode's app instance; None: the whole screen.
+    pub owner: Option<TargetBinding>,
+    /// The monitor: its id, where it is, its DPI.
+    pub display: u32,
+    pub monitor: [i32; 4],
+    pub dpi: u32,
+    pub region: [f64; 4],
+    /// Bottom first, as they are painted.
+    pub parts: Vec<Part>,
+}
+
+/// Where the frame of `now` is black in place of a window that was there at
+/// the look before (`before`) and cannot be captured: no change of the screen.
+/// Not where another window of the app is painted over it, and not a window
+/// that is new: that one is a change, captured or not.
+pub fn blind(before: &[Part], now: &[Part]) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    for (i, p) in now.iter().enumerate().filter(|(_, p)| p.serial == 0) {
+        if before.iter().any(|b| b.hwnd == p.hwnd) {
+            let mut left = vec![p.keep];
+            for above in now[i + 1..].iter().filter(|a| a.hwnd != p.hwnd) {
+                left = left.into_iter().flat_map(|r| without(r, above.keep)).collect();
+            }
+            out.extend(left);
+        }
+    }
+    out
+}
+
+/// The parts of `r` outside `cut`, both `[x, y, w, h]`.
+fn without(r: [f64; 4], cut: [f64; 4]) -> Vec<[f64; 4]> {
+    let [l, t, rr, b] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    let (cl, ct) = (cut[0].max(l), cut[1].max(t));
+    let (cr, cb) = ((cut[0] + cut[2]).min(rr), (cut[1] + cut[3]).min(b));
+    if cl >= cr || ct >= cb {
+        return vec![r];
+    }
+    [[l, t, rr, ct], [l, cb, rr, b], [l, ct, cl, cb], [cr, ct, rr, cb]]
+        .into_iter()
+        .filter(|p| p[0] < p[2] && p[1] < p[3])
+        .map(|p| [p[0], p[1], p[2] - p[0], p[3] - p[1]])
+        .collect()
 }
 
 /// Whether an answer of TryGetNextFrame is a failure: no frame queued is
@@ -230,6 +354,155 @@ mod tests {
         assert!(!has_pixels(1280, 0));
         assert!(!has_pixels(-1, -1));
         assert!(has_pixels(1280, 720));
+    }
+
+    fn waited(look_ms: u64) -> Waited {
+        Waited {
+            here: Duration::from_millis(look_ms),
+            fresh: FRESH_WAIT,
+            open: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn a_picture_from_before_the_look_waits_for_a_newer_one() {
+        let older = Newest { older: true, whole: true, old_size: false };
+        assert!(!enough(Some(older), true, false, true, waited(0)));
+        assert!(!enough(Some(older), true, false, true, waited(49)));
+        assert!(enough(Some(older), true, false, true, waited(50)), "nothing newer came: the screen is still");
+        let fresh = Newest { older: false, ..older };
+        assert!(enough(Some(fresh), true, false, true, waited(0)));
+        assert!(enough(None, true, false, true, waited(0)), "an unchanged screen costs no wait");
+        let spent = Waited { fresh: Duration::ZERO, ..waited(0) };
+        assert!(enough(Some(older), true, false, true, spent), "it waited for enough other windows");
+    }
+
+    #[test]
+    fn a_window_that_grew_is_waited_for_until_it_is_whole() {
+        let cut = Newest { older: false, whole: false, old_size: false };
+        assert!(!enough(Some(cut), true, true, true, waited(199)));
+        assert!(enough(Some(cut), true, true, true, waited(200)));
+        let whole = Newest { whole: true, ..cut };
+        assert!(enough(Some(whole), true, true, true, waited(0)));
+        let before_it_grew = Newest { old_size: true, ..whole };
+        assert!(!enough(Some(before_it_grew), true, true, true, waited(199)));
+        assert!(!enough(None, true, true, true, waited(199)), "nothing drawn at the new size yet");
+        assert!(enough(None, true, true, true, waited(200)));
+    }
+
+    #[test]
+    fn only_the_first_picture_of_a_window_is_waited_for_and_only_once() {
+        let at = |open_ms| Waited { here: Duration::from_secs(9), fresh: FRESH_WAIT, open: Duration::from_millis(open_ms) };
+        assert!(!enough(None, false, false, true, at(1999)));
+        assert!(enough(None, false, false, true, at(2000)));
+        assert!(!enough(None, false, false, false, at(99)), "its stream was just opened again");
+        assert!(enough(None, false, false, false, at(100)), "it gave none before");
+    }
+
+    fn app(pid: u32) -> TargetBinding {
+        TargetBinding { pid, start_time: pid as u64 * 10 }
+    }
+
+    /// The frame of `target` on a desktop of (hwnd, pid, rect, serial),
+    /// topmost first, as `win::capture` puts it together.
+    fn key(target: TargetBinding, desk: &[(isize, u32, [f64; 4], u64)]) -> Key {
+        use skynet_client_core::privacy::{CaptureScope, WindowInfo, plan_capture};
+        let windows: Vec<(isize, WindowInfo)> = desk
+            .iter()
+            .map(|(h, pid, rect, _)| (*h, WindowInfo { owner: app(*pid), rect: *rect, on_screen: true }))
+            .collect();
+        let infos: Vec<WindowInfo> = windows.iter().map(|(_, w)| w.clone()).collect();
+        let scope = CaptureScope::Private { display: 1, binding: target, name: "app".into() };
+        let plan = plan_capture(&scope, [0.0, 0.0, 1920.0, 1080.0], &infos).unwrap();
+        let parts = crate::winlist::paint_order(&windows, target)
+            .into_iter()
+            .map(|(hwnd, rect)| Part {
+                hwnd,
+                rect,
+                keep: rect,
+                serial: desk.iter().find(|w| w.0 == hwnd).unwrap().3,
+            })
+            .collect();
+        Key {
+            owner: Some(target),
+            display: 1,
+            monitor: [0, 0, 1920, 1080],
+            dpi: 96,
+            region: plan.region,
+            parts,
+        }
+    }
+
+    const AT: [f64; 4] = [100.0, 100.0, 400.0, 300.0];
+
+    #[test]
+    fn a_frame_is_used_again_only_while_everything_in_it_is_the_same() {
+        let was = key(app(7), &[(1, 7, AT, 5)]);
+        assert_eq!(was, key(app(7), &[(1, 7, AT, 5)]));
+        let over = [120.0, 120.0, 200.0, 200.0];
+        // Another app's window moves over the target: it is in no part of the
+        // frame, which holds the target's own windows only.
+        let covered = key(app(7), &[(9, 8, over, 77), (1, 7, AT, 5)]);
+        assert_eq!(was, covered);
+        assert!(covered.parts.iter().all(|p| p.hwnd == 1));
+        for (what, now) in [
+            ("a new picture", key(app(7), &[(1, 7, AT, 6)])),
+            ("it moves", key(app(7), &[(1, 7, [101.0, 100.0, 400.0, 300.0], 5)])),
+            ("it grows", key(app(7), &[(1, 7, [100.0, 100.0, 400.0, 301.0], 5)])),
+            ("a second window opens", key(app(7), &[(2, 7, over, 6), (1, 7, AT, 5)])),
+            ("it cannot be captured", key(app(7), &[(1, 7, AT, 0)])),
+        ] {
+            assert_ne!(was, now, "{what}");
+        }
+        let two = key(app(7), &[(2, 7, over, 6), (1, 7, AT, 5)]);
+        assert_ne!(two, key(app(7), &[(1, 7, AT, 5), (2, 7, over, 6)]), "the other one comes to the top");
+    }
+
+    #[test]
+    fn a_window_handle_used_again_by_another_process_never_gets_the_old_frame() {
+        let was = key(app(7), &[(1, 7, AT, 5)]);
+        // Window 1 is another app's now, and this session's app has window 3.
+        let now = key(app(7), &[(1, 8, AT, 5), (3, 7, AT, 9)]);
+        assert_ne!(was, now);
+        assert!(now.parts.iter().all(|p| p.hwnd == 3));
+        // Bound to the new process, the same handle and place: still another frame.
+        assert_ne!(was, key(app(8), &[(1, 8, AT, 5)]));
+    }
+
+    #[test]
+    fn a_frame_does_not_outlive_its_mode_monitor_scale_or_region() {
+        let was = key(app(7), &[(1, 7, AT, 5)]);
+        type Change = fn(&mut Key);
+        let changed: [(&str, Change); 6] = [
+            ("the whole screen", |k| k.owner = None),
+            ("the app started again", |k| k.owner = Some(TargetBinding { pid: 7, start_time: 71 })),
+            ("another monitor", |k| k.display = 2),
+            ("the monitor moved", |k| k.monitor = [1920, 0, 3840, 1080]),
+            ("another scale", |k| k.dpi = 144),
+            ("another region", |k| k.region[2] += 1.0),
+        ];
+        for (what, change) in changed {
+            let mut now = was.clone();
+            change(&mut now);
+            assert_ne!(was, now, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_window_going_black_is_no_change_of_the_screen_but_a_new_one_is() {
+        let part = |hwnd, serial| Part { hwnd, rect: AT, keep: AT, serial };
+        assert!(blind(&[part(1, 5)], &[part(1, 6)]).is_empty(), "a new picture is a change");
+        assert_eq!(blind(&[part(1, 5)], &[part(1, 0)]), [AT], "lost");
+        assert_eq!(blind(&[part(1, 0)], &[part(1, 0)]), [AT], "still");
+        assert!(blind(&[part(1, 0)], &[part(1, 6)]).is_empty(), "seen again: compared with what it was");
+        assert!(blind(&[part(1, 5)], &[part(1, 5), part(2, 0)]).is_empty(), "a window opened");
+        // A dialog opens over the window in the same look: it is a change.
+        let over = [200.0, 150.0, 100.0, 100.0];
+        let dialog = Part { hwnd: 2, rect: over, keep: over, serial: 9 };
+        let around = blind(&[part(1, 5)], &[part(1, 0), dialog]);
+        let area = |r: &[f64; 4]| r[2] * r[3];
+        assert_eq!(around.iter().map(area).sum::<f64>(), area(&AT) - area(&over));
+        assert!(around.iter().all(|r| without(*r, over) == [*r]), "{around:?}");
     }
 
     #[test]

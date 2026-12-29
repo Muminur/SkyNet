@@ -1,4 +1,5 @@
 import SkyNetClient
+import SkyNetCore
 import SwiftUI
 
 /// History: tasks by day, each action with its six clocks
@@ -7,6 +8,7 @@ struct HistoryView: View {
     @ObservedObject var state: AppState
     @ViewState var selection: String?
     @ViewState var query = ""
+    @ViewState var askClear = false
 
     var filtered: [TaskRecord] {
         Self.filter(state.tasks, matching: query)
@@ -25,6 +27,11 @@ struct HistoryView: View {
     static func emptyText(query: String, trouble: String?) -> String {
         searchTerm(query).isEmpty ? trouble ?? "No tasks yet" : "No tasks match your search"
     }
+
+    /// What "Clear history" is about to delete.
+    static let clearQuestion = "Every task SkyNet kept is deleted from this Mac, with its steps, and so are the copies of the history "
+        + "file that were set aside as damaged or left half written. Only a task that is running now stays. Memory is not "
+        + "changed. This cannot be undone.\n\n" + UserFile.clearedCopies
 
     var groups: [(String, [TaskRecord])] {
         let cal = Calendar.current
@@ -53,6 +60,11 @@ struct HistoryView: View {
                 }
             }
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
+            .safeAreaInset(edge: .bottom) {
+                Button("Clear history…") { askClear = true }.buttonStyle(SecondaryButton())
+                    .disabled(state.tasks.isEmpty && !state.history.leftOnDisk)
+                    .padding(10)
+            }
             .navigationSplitViewColumnWidth(230)
         } detail: {
             if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
@@ -64,6 +76,12 @@ struct HistoryView: View {
         }
         .tint(P.canopy)
         .frame(width: 780, height: 520)
+        .confirmationDialog("Clear history?", isPresented: $askClear, titleVisibility: .visible) {
+            Button("Clear history", role: .destructive) { state.clearHistory() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Self.clearQuestion)
+        }
         .onAppear {
             state.historyOpened()
             if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }
@@ -72,7 +90,7 @@ struct HistoryView: View {
 
     func row(_ t: TaskRecord) -> some View {
         HStack(spacing: 8) {
-            StepGlyph(status: t.state == "active" ? .active : t.landed ? .done : .failed)
+            StepGlyph(status: t.id == state.current?.id ? .active : t.landed ? .done : .failed)
             VStack(alignment: .leading, spacing: 1) {
                 Text(t.title).font(T.body).lineLimit(1)
                 Text(t.started.formatted(date: .omitted, time: .shortened)).font(T.caption).foregroundStyle(P.ink3)

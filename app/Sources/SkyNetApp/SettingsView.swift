@@ -451,6 +451,12 @@ struct SettingsView: View {
 
     @ViewState var memoryContents = MemoryStore.Contents()
     @ViewState var memoryOnDisk = false
+    @ViewState var askClearMemory = false
+
+    /// What "Clear memory" is about to delete.
+    static let clearMemoryQuestion = "Every task and preference SkyNet remembers is deleted from this Mac, and so are the copies of the "
+        + "memory file that were set aside as damaged or left half written. History is not changed. This cannot be undone.\n\n"
+        + UserFile.clearedCopies
 
     func refreshMemory() {
         memoryContents = state.rememberedNow()
@@ -476,13 +482,24 @@ struct SettingsView: View {
                     LabeledContent("Task") { Text(e.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
                 }
             }
-            Button("Clear memory") {
-                state.clearMemory()
-                refreshMemory()
-            }
-            .disabled(memoryContents.isEmpty && !memoryOnDisk)
+            Button("Clear memory…") { askClearMemory = true }
+                .disabled(memoryContents.isEmpty && !memoryOnDisk)
+                .confirmationDialog("Clear memory?", isPresented: $askClearMemory, titleVisibility: .visible) {
+                    Button("Clear memory", role: .destructive) {
+                        state.clearMemory()
+                        refreshMemory()
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(Self.clearMemoryQuestion)
+                }
         }
         .onAppear { refreshMemory() }
+        // Something was remembered, or merged from the file, while this is open.
+        .onReceive(state.$memoryChanges) { _ in
+            memoryContents = state.memory.contents
+            memoryOnDisk = state.memory.leftOnDisk
+        }
     }
 
     /// Per-app notes (#143): the brain keeps them and sends an app's notes

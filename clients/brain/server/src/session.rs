@@ -519,7 +519,12 @@ impl Session {
 
     /// The menu-bar label. Paused and Listening let go of every held key.
     pub fn label(&self, value: &str) {
-        let mut st = self.lock();
+        self.label_in(&mut self.lock(), value);
+    }
+
+    /// `label`, for one who holds the lock: no stop comes between a look at
+    /// the label and this.
+    pub fn label_in(&self, st: &mut State, value: &str) {
         if value == "Paused" || value == "Listening" {
             st.gate_held.clear();
         }
@@ -1723,9 +1728,13 @@ impl Session {
                     .map(|f| crate::provider::Image { jpeg: f.jpeg.clone(), width: f.width, height: f.height })
                     .collect();
                 // The newest frame goes to the decider's model: Thinking
-                // meanwhile, not idle. A running task keeps its own label.
-                let before = self.lock().status.clone();
-                let thinking = before == "Listening";
+                // meanwhile, not idle. A running task keeps its own label, and
+                // so does Live: in Drive, input while it says Thinking stops Live.
+                let (before, live) = {
+                    let st = self.lock();
+                    (st.status.clone(), st.live.is_some())
+                };
+                let thinking = before == "Listening" && !live;
                 if thinking {
                     self.label("Thinking");
                 }
@@ -1741,8 +1750,11 @@ impl Session {
                 };
                 self.asks.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| !Arc::ptr_eq(a, &stop));
                 let answers = if stop.load(Ordering::SeqCst) { Err("interrupted".to_string()) } else { answers };
-                if thinking && self.lock().status == "Thinking" {
-                    self.label(&before);
+                if thinking {
+                    let mut st = self.lock();
+                    if st.status == "Thinking" && st.live.is_none() {
+                        self.label_in(&mut st, &before);
+                    }
                 }
                 Ok(Value::Array(answers?.iter().zip(&questions).map(|(a, q)| a.to_json(q.kind)).collect()))
             }
@@ -2031,6 +2043,9 @@ impl Session {
 
     fn live_close(&self, agent: &Arc<crate::live::LiveAgent>, notify: bool, why: Option<&str>) {
         agent.close();
+        if notify {
+            agent.decided();
+        }
         // A replacement may have started while the old backend was closing.
         let st = self.lock();
         if notify && st.live.is_none() && st.live_starting.is_none() {
@@ -2256,6 +2271,38 @@ mod tests {
         assert!(s.start_instant("scroll down", intent, true, None, None).is_err());
         let st = s.lock();
         assert!(st.tasks.list().is_empty() && st.job.is_none());
+    }
+
+    /// While Live is on, its own label says when input is a takeover: typing
+    /// during another program's question is none.
+    #[test]
+    fn an_mcp_decide_says_thinking_only_while_live_is_off() {
+        for on in [false, true] {
+            let cfg = Config { decider: "fake".into(), ..Default::default() };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = Session::new(cfg, Arc::new(Hub::default()), tx);
+            s.create(json!({"client": "t/0", "modes": ["dry-run"], "mode": "dry-run"})).unwrap();
+            if on {
+                let backend = Arc::new(Eager { events: Mutex::default(), drained: AtomicBool::new(false), broken: AtomicBool::new(false) });
+                s.lock().live_starting = Some(backend.clone());
+                s.live_connect(backend, false).unwrap();
+            }
+            let _ = rx.try_iter().count();
+            let q = json!({"questions": [{"name": "q", "kind": "predicate", "instructions": "Is a dialog open?"}]});
+            s.call("decide", q.as_object().unwrap()).unwrap();
+            let labels: Vec<Value> = rx
+                .try_iter()
+                .filter_map(|o| match o {
+                    Out::Text(t) => serde_json::from_str::<Value>(&t).ok(),
+                    _ => None,
+                })
+                .filter(|m| m["type"] == ev::LABEL_UPDATED)
+                .map(|m| m["data"]["label"].clone())
+                .collect();
+            let told = if on { vec![] } else { vec!["Thinking", "Listening"] };
+            assert_eq!(labels, told, "Live on: {on}");
+            s.live_stop(false);
+        }
     }
 
     /// `skynet_decide` with a model server that never answers.

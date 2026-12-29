@@ -87,13 +87,15 @@ public struct CompanionNotice: Equatable, Sendable {
         return CompanionNotice(short: full, full: full)
     }
 
-    /// Nobody is at the Mac: Live ended, or else a push to talk was cut off.
+    /// Nobody may be at the Mac: Live ended, or else a push to talk was cut
+    /// off. That stops a running task too: the brain can only drop both.
     public static func away(live: Bool) -> CompanionNotice {
         let why = "because this Mac was locked, went to sleep, turned its screens off or switched to another user."
         return live
-            ? CompanionNotice(short: "Live is off: nobody was here", full: "Live was turned off " + why)
-            : CompanionNotice(short: "Talk cut off: nobody was here",
-                              full: "Your push to talk was cut off " + why + " Hold the talk keys and say it again.")
+            ? CompanionNotice(short: "Live is off: screen off or locked", full: "Live was turned off " + why)
+            : CompanionNotice(short: "Talk cut off: screen off or locked",
+                              full: "Your push to talk was cut off, and a task that was running was stopped, " + why
+                                  + " Hold the talk keys and say it again.")
     }
 
     // MARK: - The connection to the brain
