@@ -97,7 +97,7 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// The planning providers a key can be given for, in the order the Demo
 /// refusal names them.
-const PLAN_KEY_VENDORS: &[&str] = &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "vercel"];
+const PLAN_KEY_VENDORS: &[&str] = &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "mistral", "vercel"];
 
 /// The Demo refusal's detail: the providers this brain has a key for
 /// ("openai,gemini"), their names only. None: no key at all.

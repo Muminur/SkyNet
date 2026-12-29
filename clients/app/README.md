@@ -125,7 +125,9 @@ brain's scripted model (`fake:demo`), no key and no network. The Demo only
 shows a plan: outside Dry-run the brain refuses with `dry_run_only` ("The
 Demo model only shows a plan. Pick a model in Settings to act."), and when a
 key is saved the app words it as "You have an OpenAI key saved. Choose
-OpenAI in Settings > Models." Continue on this step needs a pasted key or
+OpenAI in Settings > Models." (for a service the model list does not offer,
+Mistral or Vercel: "Choose Custom in Settings > Models and type
+mistral:<model>."). Continue on this step needs a pasted key or
 one already saved (else "Paste your ... key, or skip and add it later in
 Settings.").
 

@@ -3,7 +3,7 @@
 //! environment variables, errors scrubbed of keys (`redact.rs`).
 //!
 //! Ported: OpenAI Responses (`openai:`), Anthropic Messages (`anthropic:`,
-//! `claude:`), Gemini (`gemini:`, `google:`), OpenRouter, DeepSeek and
+//! `claude:`), Gemini (`gemini:`, `google:`), OpenRouter, DeepSeek, Groq, Mistral and
 //! OpenAI-compatible Chat Completions (`openai-compatible:`, `ollama:`,
 //! `lmstudio:`, `vllm:`), Vercel AI Gateway (`vercel:`), the ChatGPT plan
 //! through the user's Codex CLI (`chatgpt:`, `codex:`, in `chatgpt.rs`) and
@@ -129,7 +129,7 @@ pub enum Cut {
 /// whole (`_http.cut_of`).
 fn cut_of(reason: &str) -> Option<Cut> {
     match reason.to_ascii_lowercase().as_str() {
-        "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => Some(Cut::Length),
+        "length" | "max_tokens" | "max_output_tokens" | "model_length" | "model_context_window_exceeded" => Some(Cut::Length),
         "content_filter" | "refusal" | "safety" | "recitation" | "blocklist" | "prohibited_content" | "spii" | "language" => {
             Some(Cut::Blocked)
         }
@@ -141,18 +141,21 @@ fn cut_of(reason: &str) -> Option<Cut> {
 /// The HTTP status an error object inside a stream stands for: its own
 /// number, else what its name means (`_http.status_of`).
 fn status_of(err: &Value) -> Option<u16> {
-    let number = match err.get("code") {
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.parse().ok(),
-        _ => None,
-    };
-    if let Some(n) = number.filter(|n| (400..600).contains(n)) {
-        return u16::try_from(n).ok();
+    // The second is Mistral's: its `code` is a number of its own ("1300").
+    for key in ["code", "raw_status_code"] {
+        let number = match err.get(key) {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => s.parse().ok(),
+            _ => None,
+        };
+        if let Some(n) = number.filter(|n| (400..600).contains(n)) {
+            return u16::try_from(n).ok();
+        }
     }
     ["code", "status", "type"].iter().find_map(|k| match err.get(k)?.as_str()?.to_ascii_lowercase().as_str() {
-        "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" => Some(429),
+        "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" | "rate_limited" | "backend_out_of_capacity" => Some(429),
         "api_error" | "server_error" | "internal_error" | "internal_server_error" | "internal" => Some(500),
-        "unavailable" | "service_unavailable" => Some(503),
+        "unavailable" | "service_unavailable" | "unreachable_backend" => Some(503),
         "timeout_error" | "deadline_exceeded" => Some(504),
         "overloaded_error" | "overloaded" => Some(529),
         _ => None,
@@ -481,6 +484,37 @@ pub fn groq_payload(model: &str, messages: &[Message], images: &[Image], max_tok
     p
 }
 
+/// The Mistral planner `doctor --ping` tries (docs.mistral.ai, read 2026-12-29):
+/// it reads images and can answer without reasoning first.
+pub const MISTRAL_DEFAULT_MODEL: &str = "mistral-small-latest";
+
+/// The least reasoning a Mistral model takes (docs.mistral.ai, "Reasoning",
+/// read 2026-12-29): it would delay the first command and use up max_tokens.
+/// None: the page does not say that the model takes an effort.
+pub fn mistral_effort(model: &str) -> Option<&'static str> {
+    let model = model.trim().to_lowercase();
+    let is = |names: &[&str]| names.iter().any(|n| model.starts_with(n));
+    if is(&["mistral-small-latest", "mistral-small-2603", "mistral-small-4", "mistral-medium-latest", "mistral-medium-3-5"]) {
+        return Some("none");
+    }
+    // Always reasons, at high effort unless told.
+    (model == "mistral-large" || is(&["mistral-large-latest", "mistral-large-4"])).then_some("low")
+}
+
+/// `chat_payload` for Mistral, which refuses a request with a field it does
+/// not know ("Extra inputs are not permitted"): no `stream_options` (the last
+/// event has the token counts without it).
+pub fn mistral_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32, effort: Option<&str>) -> Value {
+    let mut p = chat_payload(model, messages, images, max_tokens);
+    if let Value::Object(o) = &mut p {
+        o.remove("stream_options");
+    }
+    if let Some(e) = effort {
+        p["reasoning_effort"] = json!(e);
+    }
+    p
+}
+
 /// `build_payload` of the Chat Completions adapters.
 pub fn chat_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32) -> Value {
     let mut out: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
@@ -528,6 +562,8 @@ pub enum Flavor {
     DeepSeek,
     /// Groq (`groq:<model>`): OpenAI-compatible chat completions.
     Groq,
+    /// Mistral (`mistral:<model>`): its own chat completions, close to OpenAI's.
+    Mistral,
     /// Vercel AI Gateway (`providers/vercel.py`): one key, many labs' models;
     /// a streamed tool call comes back as one command line.
     Vercel,
@@ -545,6 +581,8 @@ pub struct ChatCompletions {
     space: &'static str,
     /// OpenRouter: the providers to try first (`Config::openrouter_providers`).
     order: Vec<String>,
+    /// Mistral: how little the model is asked to reason; None: not said.
+    effort: Option<&'static str>,
     /// Its name as it came; `served()` scrubs it.
     served: Served,
     cut: Option<Cut>,
@@ -556,6 +594,7 @@ impl ChatCompletions {
             Flavor::OpenRouter => Some("no OpenRouter API key (set OPENROUTER_API_KEY)"),
             Flavor::DeepSeek => Some("no DeepSeek API key (set DEEPSEEK_API_KEY)"),
             Flavor::Groq => Some("no Groq API key (set GROQ_API_KEY)"),
+            Flavor::Mistral => Some("no Mistral API key (set MISTRAL_API_KEY)"),
             Flavor::Vercel => Some("no Vercel AI Gateway key (set AI_GATEWAY_API_KEY)"),
             Flavor::Compatible => None,
         };
@@ -578,6 +617,9 @@ impl ChatCompletions {
         if self.flavor == Flavor::Groq {
             return groq_payload(&self.model, &req.messages, &req.images, req.max_tokens);
         }
+        if self.flavor == Flavor::Mistral {
+            return mistral_payload(&self.model, &req.messages, &req.images, req.max_tokens, self.effort);
+        }
         let mut p = chat_payload(&self.model, &req.messages, &req.images, req.max_tokens);
         if self.flavor == Flavor::Compatible {
             if self.think_off {
@@ -596,9 +638,21 @@ impl ChatCompletions {
                 }
             }
             Flavor::DeepSeek => p["thinking"] = json!({"type": "disabled"}),
-            Flavor::Compatible | Flavor::Vercel | Flavor::Groq => {}
+            Flavor::Compatible | Flavor::Vercel | Flavor::Groq | Flavor::Mistral => {}
         }
         p
+    }
+}
+
+/// The answer in a delta's `content`: a string, or a list of chunks while a
+/// Mistral model reasons, of which only the text ones are the answer.
+fn delta_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(chunks) => {
+            chunks.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect()
+        }
+        _ => String::new(),
     }
 }
 
@@ -656,7 +710,9 @@ impl Iterator for ChatStream<'_> {
                 Some(Ok(ev)) => ev,
             };
             self.served.note(&ev, self.names_backend);
-            if let Some(err) = ev.get("error").filter(|e| !e.is_null()) {
+            // Mistral's own error object is the event itself.
+            let whole = (ev["object"] == "error").then_some(&ev);
+            if let Some(err) = ev.get("error").filter(|e| !e.is_null()).or(whole) {
                 self.done = true;
                 let msg = match err {
                     Value::Object(m) => m.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -671,14 +727,13 @@ impl Iterator for ChatStream<'_> {
                     self.finished = true;
                     *self.cut = cut_of(reason);
                 }
-                if let Some(t) = choice.get("delta").and_then(|d| d.get("content")).and_then(Value::as_str)
-                    && !t.is_empty()
-                {
-                    self.tail.push_str(t);
+                let t = choice.get("delta").and_then(|d| d.get("content")).map(delta_text).unwrap_or_default();
+                if !t.is_empty() {
+                    self.tail.push_str(&t);
                     if let Some(i) = self.tail.rfind('\n') {
                         self.tail.drain(..=i);
                     }
-                    self.queue.push_back(t.to_string());
+                    self.queue.push_back(t);
                 }
                 let Some(calls) = self.calls.as_mut() else { continue };
                 let deltas = choice.get("delta").and_then(|d| d.get("tool_calls")).and_then(Value::as_array);
@@ -809,8 +864,17 @@ impl Provider for ChatCompletions {
         }
         let headers = self.headers()?;
         let headers: Vec<(&str, String)> = headers.into_iter().collect();
-        let sse = http::sse_json(&format!("{}/chat/completions", self.base_url), &headers, &self.payload(req), req.timeout)
-            .map_err(perr)?;
+        let url = format!("{}/chat/completions", self.base_url);
+        let sse = match http::sse_json(&url, &headers, &self.payload(req), req.timeout) {
+            // A "-latest" name moves to newer models, which may refuse the
+            // effort: ask once more without it, and leave it out if that works.
+            Err(e) if matches!(e.status, Some(400 | 422)) && self.effort.is_some() => {
+                let effort = self.effort.take();
+                http::sse_json(&url, &headers, &self.payload(req), req.timeout).inspect_err(|_| self.effort = effort)
+            }
+            r => r,
+        }
+        .map_err(perr)?;
         Ok(plain(ChatStream {
             sse,
             vendor: self.vendor.clone(),
@@ -1202,12 +1266,13 @@ impl OpenAIResponses {
 }
 
 impl ChatCompletions {
-    /// `vendor`: openai-compatible, ollama, lmstudio, vllm, openrouter, deepseek, groq or vercel.
+    /// `vendor`: openai-compatible, ollama, lmstudio, vllm, openrouter, deepseek, groq, mistral or vercel.
     pub fn new(vendor: &str, model: &str, key: Option<String>, base_url: &str, think_off: bool, reasoning_effort: &str) -> ChatCompletions {
         let flavor = match vendor {
             "openrouter" => Flavor::OpenRouter,
             "deepseek" => Flavor::DeepSeek,
             "groq" => Flavor::Groq,
+            "mistral" => Flavor::Mistral,
             "vercel" => Flavor::Vercel,
             _ => Flavor::Compatible,
         };
@@ -1222,6 +1287,7 @@ impl ChatCompletions {
             reasoning_effort: if flavor == Flavor::Compatible { reasoning_effort.trim().into() } else { String::new() },
             space: if flavor == Flavor::DeepSeek { NORM1000 } else { model_space(model) },
             order: vec![],
+            effort: if flavor == Flavor::Mistral { mistral_effort(model) } else { None },
             served: Served::default(),
             cut: None,
         }
@@ -1260,7 +1326,7 @@ impl Gemini {
 /// Vendor aliases the Rust brain has adapters for.
 pub const VENDORS: &[&str] = &[
     "openai", "openai-responses", "anthropic", "claude", "gemini", "google", "openrouter", "deepseek", "groq",
-    "openai-compatible", "ollama", "lmstudio", "vllm", "vercel", "chatgpt", "codex", "fake",
+    "mistral", "openai-compatible", "ollama", "lmstudio", "vllm", "vercel", "chatgpt", "codex", "fake",
 ];
 
 /// Python vendors that are not ported yet.
@@ -1343,6 +1409,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 think_off: false,
                 reasoning_effort: String::new(),
                 order: if flavor == Flavor::OpenRouter { cfg.openrouter_providers.clone() } else { vec![] },
+                effort: None,
                 served: Served::default(),
                 cut: None,
             })
@@ -1361,9 +1428,11 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             think_off: false,
             reasoning_effort: String::new(),
             order: vec![],
+            effort: None,
             served: Served::default(),
             cut: None,
         }),
+        "mistral" => Box::new(ChatCompletions::new("mistral", &model, cfg.api_key("mistral"), &cfg.base_url("mistral")?, false, "")),
         "vercel" => Box::new(ChatCompletions {
             flavor: Flavor::Vercel,
             name: format!("vercel:{model}"),
@@ -1378,6 +1447,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
             think_off: false,
             reasoning_effort: String::new(),
             order: vec![],
+            effort: None,
             served: Served::default(),
             cut: None,
         }),
@@ -1397,6 +1467,7 @@ pub fn get_provider(spec: &str, cfg: &Config) -> Result<Box<dyn Provider>, Strin
                 think_off,
                 reasoning_effort: cfg.reasoning_effort.trim().to_string(),
                 order: vec![],
+                effort: None,
                 served: Served::default(),
                 cut: None,
             })
@@ -1482,6 +1553,20 @@ mod tests {
         assert_eq!(get_provider("deepseek:deepseek-flash", &cfg).unwrap().coordinate_space(), NORM1000);
         assert_eq!(get_provider("openai:gpt-x", &cfg).unwrap().coordinate_space(), PIXELS);
         assert!(unreadable_reply("ollama error: XML syntax error on line 3"));
+    }
+
+    #[test]
+    fn mistral_is_a_planner_with_its_own_key_and_endpoint() {
+        let mut cfg = Config::default();
+        assert!(get_provider("mistral", &cfg).err().unwrap().contains("needs a model"));
+        cfg.key_envs.insert("mistral".into(), vec!["SKYNET_TEST_NO_SUCH_MISTRAL_KEY".into()]);
+        let mut p = get_provider(&format!("mistral:{MISTRAL_DEFAULT_MODEL}"), &cfg).unwrap();
+        assert_eq!((p.name(), p.coordinate_space()), ("mistral:mistral-small-latest", PIXELS));
+        let req = Request { messages: vec![], images: vec![], max_tokens: 10, timeout: None };
+        assert_eq!(p.stream(&req).err().unwrap().text, "no Mistral API key (set MISTRAL_API_KEY)");
+        assert_eq!(Config::default().base_url("mistral").unwrap(), "https://api.mistral.ai/v1");
+        assert_eq!(Config::default().key_env_name("mistral"), "MISTRAL_API_KEY");
+        assert_eq!(crate::config::vendor_name("mistral"), "Mistral");
     }
 
     #[test]

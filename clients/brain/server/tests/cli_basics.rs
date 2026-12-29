@@ -29,7 +29,7 @@ const NOT_FROM_THE_ENVIRONMENT: &[&str] = &[
     "SKYNET_MCP_TOKEN", "SKYNET_ALLOW_CLEARTEXT_BASE_URL", "SKYNET_OLLAMA_BASE_URL", "SKYNET_LMSTUDIO_BASE_URL",
     "SKYNET_VLLM_BASE_URL", "SKYNET_OPENAI_COMPATIBLE_BASE_URL", "SKYNET_OPENROUTER_BASE_URL",
     "SKYNET_VERCEL_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
-    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "AI_GATEWAY_API_KEY",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "AI_GATEWAY_API_KEY",
     "OPENAI_COMPATIBLE_API_KEY", "DEEPGRAM_API_KEY", "TYPESAFE_API_KEY", "DASHSCOPE_API_KEY", "SKYNET_DEXTER_KEY",
 ];
 
@@ -113,6 +113,19 @@ fn doctor(home: &Path) -> String {
 
 fn line_starting<'a>(text: &'a str, start: &str) -> &'a str {
     text.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no line starts with {start:?}: {text}"))
+}
+
+/// The key is named by its variable, whether it is there or not, and never shown.
+#[test]
+fn doctor_names_a_mistral_key_and_never_shows_it() {
+    let home = home();
+    assert!(line_starting(&doctor(&home), "  mistral ").ends_with("missing (MISTRAL_API_KEY)"));
+    let key = "k3yF".repeat(8);
+    let out = brain(&home).args(["doctor", "--provider", "mistral:mistral-small-latest"]).env("MISTRAL_API_KEY", &key).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(line_starting(&text, "  mistral ").ends_with("found in $MISTRAL_API_KEY"), "{text}");
+    assert!(!text.contains(&key), "{text}");
+    let _ = std::fs::remove_dir_all(home);
 }
 
 #[test]

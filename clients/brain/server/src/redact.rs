@@ -340,6 +340,20 @@ pub fn redact_provider_text(text: &str) -> String {
     scrub_long_tokens(&redact(text, &[]))
 }
 
+/// One item of a FastAPI validation error, as `body.store: Extra inputs are not permitted`.
+fn field_error(item: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let part = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) if !n.is_f64() => Some(n.to_string()),
+        _ => None,
+    };
+    let loc: Vec<String> = item["loc"].as_array().into_iter().flatten().filter_map(part).collect();
+    let said: Vec<String> =
+        [loc.join("."), item["msg"].as_str().unwrap_or_default().to_string()].into_iter().filter(|t| !t.is_empty()).collect();
+    if said.is_empty() { "invalid request".into() } else { said.join(": ") }
+}
+
 /// The error message of a provider's error body, scrubbed and cut
 /// (`providers/_http._safe_error_text`).
 pub fn safe_error_text(body: &[u8], limit: usize) -> String {
@@ -360,11 +374,26 @@ pub fn safe_error_text(body: &[u8], limit: usize) -> String {
             Value::String(s) => s.clone(),
             other => crate::pyjson::dumps(&crate::pyjson::PyValue::from_json(other)),
         };
-        if let Value::Object(e) = &err {
+        let said = |v: &&Value| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some("");
+        // Under `message` too: some servers put the whole object there.
+        let detail = match err.get("message").filter(said) {
+            None => err.get("detail"),
+            Some(m) => m.get("detail"),
+        };
+        if let Some(Value::String(d)) = detail
+            && !d.is_empty()
+        {
+            text = d.clone(); // Mistral's 401, and any FastAPI server
+        } else if let Some(Value::Array(items)) = detail
+            && !items.is_empty()
+        {
+            // Its 422: which field, and why; never `input`, which is the request's own.
+            text = items.iter().map(field_error).collect::<Vec<_>>().join("; ");
+        } else if let Value::Object(e) = &err {
             let pick = ["message", "type", "status"]
                 .iter()
                 .filter_map(|k| e.get(*k))
-                .find(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""));
+                .find(said);
             text = pick.map(py_str).unwrap_or_else(|| py_str(&err));
             let code = e
                 .get("code")

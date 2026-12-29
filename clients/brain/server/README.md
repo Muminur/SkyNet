@@ -88,7 +88,7 @@ brain also reads `live_idle_s` from the config file),
 `SKYNET_POINTER_GUARD_BOX` (the pointer lane).
 Keys come from the vendors' usual variables: `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`/`CLAUDE_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `AI_GATEWAY_API_KEY` (Vercel),
 `OPENAI_COMPATIBLE_API_KEY`,
 `DASHSCOPE_API_KEY` (Qwen Live), `TYPESAFE_API_KEY` (Jev). A Gemini key may
 start with `AIza` or with the newer `AQ.`; both shapes are scrubbed from
@@ -99,7 +99,11 @@ a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `groq:` (Groq's OpenAI-compatible endpoint; the
 apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, which takes at most
-3 images a request), `openai-compatible:`, `ollama:`, `lmstudio:`,
+3 images a request), `mistral:` (tested with stand-ins only, for example
+`mistral:mistral-small-latest`; Mistral Small 4 and Medium 3.5 are asked not
+to reason first and Large 4 to reason little, and an effort a model refuses is
+left out; what any other model reasons counts toward `SKYNET_MAX_TOKENS`;
+Mistral states no limit on images a request), `openai-compatible:`, `ollama:`, `lmstudio:`,
 `vllm:`, `vercel:` (AI Gateway; a streamed tool call becomes one command
 line), `chatgpt:`/`codex:`, `fake:`. Deciders: `local` (offline), `structured:<provider spec>`,
 `openai` (the Decisions API), `jev[:<model>]` and `jev:openrouter:<model>`
@@ -703,7 +707,7 @@ desktop is on record (see `docs/windows-verification.md`).
 | `session.rs` | `server/session.py` (events, tasks, stop, labels, hints) |
 | `planner.rs` | `brain/loop.py` and `server/dispatch.py` (turns, dispatch, WireSink) |
 | `prompt.rs`, `prompt_text.rs` | `brain/prompt.py` (texts generated from it) |
-| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, vercel, anthropic, gemini); `groq:` has no Python adapter |
+| `provider.rs` | `providers/` (fake, openai_responses, openai_compatible, openrouter, deepseek, groq, mistral, vercel, anthropic, gemini) |
 | `chatgpt.rs` | `providers/chatgpt.py` (the ChatGPT plan through the user's Codex CLI) |
 | `codex_trust.rs` | none (the Windows trust rule for the Codex CLI; Python trusts no Codex on Windows) |
 | `http.rs` | `providers/_http.py` (SSE parsing, error text) |
@@ -938,7 +942,7 @@ All offline; every URL is http://127.0.0.1.
   `clock.report` carries the same clocks as Python's: one report when the
   line ran, one more when the app's answer was seen. `input_tokens` and `output_tokens` are what a chat-completions
   server reports at the end of its stream (`openrouter:`, `deepseek:`,
-  `vercel:`, local servers), and null for the other providers, for a server
+  `mistral:`, `vercel:`, local servers), and null for the other providers, for a server
   that reports none and for a turn that ended early. `cached_tokens` (how
   many of the input tokens came from the provider's cache) and `served_by`
   (`openrouter:` only) are there only when they were reported.

@@ -68,6 +68,8 @@ fn adapters(base: &str) -> Vec<(&'static str, Box<dyn Provider>)> {
         ("responses", Box::new(OpenAIResponses::new("m", key(), base))),
         ("anthropic", Box::new(Anthropic::new("m", key(), base))),
         ("gemini", Box::new(Gemini::new("m", key(), base))),
+        ("groq", Box::new(ChatCompletions::new("groq", "m", key(), base, false, ""))),
+        ("mistral", Box::new(ChatCompletions::new("mistral", "m", key(), base, false, ""))),
     ]
 }
 
@@ -98,9 +100,10 @@ fn every_adapter_says_when_its_reply_was_cut_off() {
         "responses" => ("completed", "max_output_tokens", "content_filter"),
         "anthropic" => ("end_turn", "max_tokens", "refusal"),
         "gemini" => ("STOP", "MAX_TOKENS", "SAFETY"),
+        "mistral" => ("stop", "model_length", "content_filter"),
         _ => ("stop", "length", "content_filter"),
     };
-    for i in 0..5 {
+    for i in 0..adapters("").len() {
         let api = adapters("")[i].0;
         let (whole, length, blocked) = words(api);
         let half = "wait 1\nclick 640 35";
@@ -127,7 +130,7 @@ fn every_adapter_says_when_its_reply_was_cut_off() {
 
 #[test]
 fn every_adapter_says_whether_a_failed_call_can_be_made_again() {
-    for i in 0..5 {
+    for i in 0..adapters("").len() {
         let api = adapters("")[i].0;
         let body = r#"{"error": {"message": "no"}}"#;
         let m = serve_full(vec![
@@ -179,6 +182,12 @@ fn an_error_event_says_whether_the_call_can_be_made_again() {
         (0, json!({"error": {"code": null, "type": "api_error", "message": "runner stopped"}}), Some(500)),
         (0, json!({"error": {"code": 400, "type": "api_error", "message": "bad"}}), Some(400)),
         (0, json!({"error": "just words"}), None),
+        // Mistral's own error object is the event itself.
+        (6, json!({"object": "error", "message": "x", "type": "rate_limited", "code": "1300"}), Some(429)),
+        (6, json!({"object": "error", "error": {"message": "x", "code": 429}}), Some(429)),
+        (6, json!({"object": "error", "message": "x", "type": "backend_out_of_capacity", "code": "3505"}), Some(429)),
+        (6, json!({"object": "error", "message": "x", "type": "unreachable_backend", "code": "1100"}), Some(503)),
+        (6, json!({"object": "error", "message": "x", "type": "y", "code": "1000", "raw_status_code": 503}), Some(503)),
         (2, json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "x"}}}), Some(500)),
         (2, json!({"type": "error", "code": "rate_limit_exceeded", "message": "x"}), Some(429)),
         (3, json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}), Some(529)),
@@ -547,6 +556,88 @@ fn vercel_gateway_tool_calls_and_payloads_match_python() {
     }
 }
 
+/// What `payload` builds for the fixtures' messages and images (`_bodies` in gen_fixtures.py).
+fn bodies(p: &ChatCompletions) -> Vec<Value> {
+    let five: Vec<Image> =
+        (0..5).map(|i| Image { jpeg: Arc::new(i.to_string().into_bytes()), width: 1280, height: 720 }).collect();
+    let mut out = vec![];
+    for messages in [request().messages, vec![Message::new("system", "SYS")]] {
+        for images in [vec![], vec![image()], five.clone()] {
+            out.push(p.payload(&Request { messages: messages.clone(), images, max_tokens: 600, timeout: None }));
+        }
+    }
+    out
+}
+
+#[test]
+fn groq_payloads_match_python() {
+    let p = ChatCompletions::new("groq", "qwen/qwen3.8-27b", Some(KEY.into()), "http://127.0.0.1:9/v1", true, "high");
+    assert_eq!(json!(bodies(&p)), fixtures()["groq"]);
+}
+
+#[test]
+fn mistral_payloads_match_python() {
+    let f = &fixtures()["mistral"];
+    for (model, want) in f["payload"].as_object().unwrap() {
+        let p = ChatCompletions::new("mistral", model, Some(KEY.into()), "http://127.0.0.1:9/v1", true, "high");
+        assert_eq!(json!(bodies(&p)), *want, "{model}");
+    }
+    assert_eq!(f["payload"].as_object().unwrap().len(), 3);
+    for c in f["effort"].as_array().unwrap() {
+        let model = c[0].as_str().unwrap();
+        let p = ChatCompletions::new("mistral", model, None, "http://127.0.0.1:9/v1", false, "");
+        assert_eq!(p.payload(&request()).get("reasoning_effort").cloned().unwrap_or_default(), c[1], "{model}");
+    }
+}
+
+/// Mistral's stream: chunks while the model reasons, then plain text; the
+/// counts on the last event, though none were asked for.
+#[test]
+fn mistral_streams_its_answer_and_never_its_reasoning() {
+    let think = json!({"type": "thinking", "thinking": [{"type": "text", "text": "click 9 9\n"}]});
+    let delta = |content: Value| json!({"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}], "usage": null});
+    let m = serve(vec![sse(
+        &[
+            delta(json!("")),
+            delta(json!([think])),
+            delta(json!([think, {"type": "text", "text": "click 1 "}])),
+            json!({"choices": [{"index": 0, "delta": {"content": "2\n"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 19, "completion_tokens": 7, "total_tokens": 26}}),
+        ],
+        true,
+    )]);
+    let mut p = ChatCompletions::new("mistral", "mistral-large-4-0", Some(KEY.into()), &format!("{}/v1", m.base), false, "");
+    assert_eq!(run(&mut p).unwrap(), "click 1 2\n");
+    let served = p.served();
+    assert_eq!((p.cut(), served.input_tokens, served.output_tokens), (None, Some(19), Some(7)));
+    let r = m.requests.lock().unwrap()[0].clone();
+    assert_eq!((r.path.as_str(), r.header("authorization")), ("/v1/chat/completions", Some(format!("Bearer {KEY}").as_str())));
+    // Mistral refuses a request with a field it does not know.
+    let body = r.json();
+    let fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(fields, ["max_tokens", "messages", "model", "reasoning_effort", "stream", "temperature"]);
+}
+
+/// A "-latest" name moves to newer models, which may refuse the effort.
+#[test]
+fn mistral_is_asked_again_without_an_effort_the_model_refuses() {
+    let refused = || error(400, r#"{"object": "error", "message": "reasoning_effort none is not supported", "code": "3051"}"#);
+    let done = || sse(&[json!({"choices": [{"delta": {"content": "done\n"}, "finish_reason": "stop"}]})], true);
+    // Refused both times: not the effort's fault, so the next turn tries it again.
+    // Nor when the second try fails for a moment: nobody knows whose fault it was.
+    let busy = error(429, r#"{"object": "error", "message": "Rate limit exceeded", "type": "rate_limited", "code": "1300"}"#);
+    let field = error(422, r#"{"detail": [{"loc": ["body", "reasoning_effort"], "msg": "Input should be 'low'"}]}"#);
+    let m = serve(vec![refused(), refused(), refused(), busy, field, done(), done()]);
+    let mut p = ChatCompletions::new("mistral", "mistral-small-latest", Some(KEY.into()), &m.base, false, "");
+    let e = call(&mut p).unwrap_err();
+    assert!(e.text.contains("3051") && !e.transient(), "{e:?}");
+    assert!(call(&mut p).unwrap_err().transient());
+    assert_eq!((run(&mut p).unwrap(), run(&mut p).unwrap()), ("done\n".into(), "done\n".into()));
+    let sent: Vec<Value> = m.requests.lock().unwrap().iter().map(|r| r.json()["reasoning_effort"].clone()).collect();
+    let none = json!("none");
+    assert_eq!(sent, [none.clone(), Value::Null, none.clone(), Value::Null, none, Value::Null, Value::Null]);
+}
+
 #[test]
 fn vercel_gateway_streams_text_then_tool_call_lines() {
     let args = r#"{"x": 120, "y": 340}"#;
@@ -701,6 +792,7 @@ fn a_provider_order_is_never_sent_to_another_service() {
     let order = ["google-ai-studio", "google-vertex/global"];
     let plain = "\"stream_options\":{\"include_usage\":true},\"temperature\":0.2";
     assert_eq!(sent_body("groq:m1", &order), default_body("m1", "max_completion_tokens", "", "\"temperature\":0.2"));
+    assert_eq!(sent_body("mistral:m1", &order), default_body("m1", "max_tokens", "", "\"temperature\":0.2"));
     assert_eq!(
         sent_body("ollama:m1", &order),
         default_body("m1", "max_tokens", "", plain).replace("\"stream\":true", "\"reasoning_effort\":\"none\",\"stream\":true")

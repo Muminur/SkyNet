@@ -26,10 +26,11 @@ pub const DEFAULT_PING_MODELS: &[(&str, &str)] = &[
     ("openrouter", "openrouter:google/gemini-3.1-flash-lite"),
     ("deepseek", "deepseek:deepseek-flash"),
     ("groq", "groq:qwen/qwen3.8-27b"),
+    ("mistral", "mistral:mistral-small-latest"),
 ];
 
 const KEY_VENDORS: &[&str] =
-    &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "vercel", "openai-compatible", "typesafe", "deepgram"];
+    &["openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "mistral", "vercel", "openai-compatible", "typesafe", "deepgram"];
 const LOCAL_SERVERS: &[(&str, &str, &str)] = &[
     ("ollama", "Ollama", "ollama serve"),
     ("lmstudio", "LM Studio", "start the server in LM Studio"),
