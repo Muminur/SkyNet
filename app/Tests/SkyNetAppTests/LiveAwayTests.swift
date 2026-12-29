@@ -63,7 +63,7 @@ struct LiveAwayTests {
         #expect(!desk.state.live && !desk.state.menuBarActivity.microphoneOpen)
         #expect(sent.count(EventType.liveStop) == 1)
         #expect(desk.state.answerIsProblem && desk.state.answer == CompanionNotice.away(live: true).full)
-        #expect(desk.state.overlay.model.labelText == "Live is off: nobody was here")
+        #expect(desk.state.overlay.model.labelText == "Live is off: screen off or locked")
     }
 
     /// The lock notification is not documented, so each of the others is enough.
@@ -93,6 +93,35 @@ struct LiveAwayTests {
         // The brain is told to forget the words, never that they are a request.
         #expect(sent.count(EventType.inputNack) == 1 && sent.count(EventType.inputAudioEnd) == 0)
         #expect(desk.state.answerIsProblem && desk.state.answer == CompanionNotice.away(live: false).full)
+    }
+
+    /// Dropping the words stops a running task too, and the card says so.
+    @Test func pushToTalkCutOffDuringATaskSaysThatTheTaskStopped() {
+        let desk = Desk(), (s, sent) = desk.session()
+        defer { s.close() }
+        desk.state.brainSession = "s1"
+        s.events.task(TaskUpdated(taskID: "1", state: "active", title: "sort the inbox"))
+        desk.state.startListening()
+        desk.lock()
+        #expect(sent.count(EventType.inputNack) == 1 && s.stopped)
+        #expect(desk.state.answer?.contains("a task that was running was stopped") == true)
+        s.events.task(TaskUpdated(taskID: "1", state: "stopped", title: "sort the inbox"))
+        #expect(desk.state.current == nil)
+        #expect(desk.state.answer?.contains("a task that was running was stopped") == true)
+    }
+
+    /// The brain confirms the stop with a plain "off": the label with the
+    /// reason stays, and goes by itself.
+    @Test func theBrainsAnswerDoesNotWipeTheReason() throws {
+        let desk = Desk(), (s, _) = desk.session()
+        defer { s.close() }
+        let model = desk.state.overlay.model
+        desk.state.setLive(true)
+        desk.lock()
+        try brainSays(s, on: false)
+        #expect(model.state == .error && model.labelText == "Live is off: screen off or locked")
+        model.advance(pointer: .zero, now: BuddyModel.now + 5)
+        #expect(model.state == .idle)
     }
 
     @Test func unlockingDoesNotTurnLiveOn() {

@@ -77,10 +77,8 @@ pub const REDRAWS: Duration = Duration::from_secs(1);
 /// The newest picture a look has from a stream so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Newest {
-    /// It was taken before the look began: Windows queues two pictures and
-    /// drops what comes after them until they are read, so while something
-    /// moves they are from right after the last look, and may show the
-    /// screen from before a click since then.
+    /// It was taken before the look began, maybe before a click since the
+    /// last look: what the click did may come any moment.
     pub older: bool,
     /// All of it fits the stream's buffer (not so right after a window grew).
     pub whole: bool,
