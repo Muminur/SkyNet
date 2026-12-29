@@ -111,6 +111,7 @@ SKIPS: dict[str, dict[str, list[str]]] = {
             "test_release_files.py::test_signing_on_and_an_unsigned_file_fails",
             "test_release_files.py::test_the_test_certificate_is_refused_outside_a_pull_request",
         ],
+        "Windows PowerShell parses the script": ["test_readme_claims.py::test_the_desktop_script_parses"],
         "the script builds Windows paths": [
             "test_msi_toolchain.py::test_the_speech_brain_build_gets_separate_arguments"
         ],

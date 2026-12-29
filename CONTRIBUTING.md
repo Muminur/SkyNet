@@ -67,6 +67,10 @@ in `WINDOWS_KNOWN_FAILURES` there may have one. On Windows,
 `SKYNET_REQUIRE_E2E=1` makes a gated Rust test fail instead of skipping, and
 `scripts/ci/rust_skips.py` lists every `#[ignore]`d test the same way.
 
+`clients/scripts/desktop-checks.ps1` runs the gated Rust tests on your own
+Windows desktop. It moves the real mouse and presses real keys, and asks before
+it starts; CI only checks that it parses.
+
 No CI job covers these; run them by hand when you change what they test:
 
 - the Swift tests behind `SKYNET_KEYCHAIN_TESTS=1` (the login Keychain),
@@ -230,6 +234,25 @@ checksum), and GitHub itself. The check does not look for programs inside
 archives; it lists the archives that the app has.
 If the account is taken over, or the certificate may have been taken: revoke the
 certificate and the notary key at Apple, not only on GitHub.
+
+## What only the owner can set up
+
+Three things need the owner's own accounts and keys. No key, certificate or
+password goes into the repository, an issue or a chat.
+
+- **The update key,** so that SkyNet can install updates by itself: `python
+  scripts/update_key.py new`, a copy of the key file in an offline place, and a
+  pull request with the public key. Then one command after each release. Every
+  step: [the update key](clients/app/installer/README.md#the-update-key).
+- **A certificate for the Windows files.** The build has the places where it
+  signs, tried with a test certificate. What a real one needs, and the job that
+  has to be split off first: [code signing](clients/app/installer/README.md#code-signing).
+- **An Apple certificate and its secrets** for the macOS app. Prepared, never
+  run with a real certificate. The order matters, the protection first and the
+  secrets last: [signing the macOS app](#signing-the-macos-app).
+
+Checks that need a person, but none of these keys, are in
+[`docs/owner-checks.md`](docs/owner-checks.md).
 
 ## Rules
 

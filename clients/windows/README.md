@@ -378,6 +378,11 @@ The real backends under `src/win/` run for real in the installed SkyNet app
 and in the gated tests against the fixture app. `docs/windows-verification.md`
 has the dates, builds and results; in short:
 
+- On GitHub's Windows Server 2022 runner, which has a real, unlocked desktop
+  with one monitor: every gated test (`e2e_background`, `e2e_windows`,
+  `capture_windows`, `brain_platform`), for every pull request. A test that
+  would skip fails there. The targets are the fixture, a page of the tests' own
+  in Edge and a WPF window of their own, never another program of a person.
 - On a Windows 10 PC, with the installed app (earlier builds): capture of the
   full screen and of one app's windows (Private mode, with Windows' yellow
   border), JPEG frames, UI Automation reads, Background messages posted into
@@ -389,11 +394,9 @@ has the dates, builds and results; in short:
   blocked by a locked desktop (twice on the evening of 2026-12-19 and once on
   2026-12-20, on slightly older code, and nine times on 2026-12-20, on the
   final code): each had 22 stop at the "desktop is locked" check and 1, which
-  does not need the desktop, pass. So no run of the final tests on a real
-  desktop is on record: the two new ones in no form, the other 20 only at that
-  earlier stage, before the changes to the focus check since (the wait after
-  element actions, the longer budget for long texts, at most 20 s) and to
-  some of those tests.
+  does not need the desktop, pass. So no run of the later tests on a person's
+  PC is on record. `clients/scripts/desktop-checks.ps1` runs them there: it
+  moves the real mouse and presses real keys, and asks before it starts.
 - On a Windows 11 PC the 0.2.0 setup was installed, started and looked
   through (by 2026-12-21), and a newer build installed (2026-12-22).
 - SkyNet's author has run version 0.2.0 on a real Windows 11 desktop with
@@ -404,13 +407,13 @@ has the dates, builds and results; in short:
 - The code that is new in 0.3.0 and 0.3.1 has not been run on a real desktop
   with real apps, a real microphone or real providers.
 
-Not confirmed on a real PC: Drive beyond its consent dialog (SendInput, takeover by
+Not confirmed on a person's PC: Drive beyond its consent dialog (SendInput, takeover by
 mouse moves, letting go on Quit, drags on mixed-DPI monitors, several
-monitors), password fields in real browsers and other real apps, Esc twice and
+monitors), password fields in other people's pages and apps, Esc twice and
 Ctrl+Space with the current build, Live against a real Gemini or OpenAI
-account, and `tests/e2e_windows.rs`, of which `docs/windows-verification.md`
-records no run. The OS-neutral modules listed above are tested with fakes on
-any OS.
+account, and `tests/e2e_windows.rs`. What a person can check, step by step:
+`docs/owner-checks.md`. The OS-neutral modules listed above are tested with
+fakes on any OS.
 
 ## Packaging
 

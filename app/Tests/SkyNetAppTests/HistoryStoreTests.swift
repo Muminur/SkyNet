@@ -645,7 +645,8 @@ import Testing
             state.clearHistory()
             state.clearMemory()
             // Missing at the clear, and the person hears that.
-            #expect(state.savedDataNotice?.components(separatedBy: "delete it by hand").count == 3, "\(startsNew)")
+            let said = startsNew ? "was missing when you cleared it. If you see old entries, clear it again." : "delete it by hand"
+            #expect(state.savedDataNotice?.components(separatedBy: said).count == 3, "\(startsNew)")
             try move(files, away: false)
             try chmod(0o600, files.history)
             try chmod(0o600, files.memory)
@@ -684,7 +685,9 @@ import Testing
         #expect(state.savedDataNotice?.contains("removes it if it comes back before you quit") == true)
         state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
         #expect(!state.history.forgotten && state.savedDataNotice?.contains("before you quit") != true)
-        #expect(state.savedDataNotice?.contains("If it comes back after you quit, delete it by hand.") == true)
+        // There is a new file in its place now: never one to delete by hand.
+        #expect(state.savedDataNotice?.contains("If you see old entries, clear it again.") == true)
+        #expect(state.savedDataNotice?.contains("by hand") == false)
 
         var theirs = task("theirs", session: "mac2")
         theirs.started = Date(timeIntervalSinceNow: 5)
