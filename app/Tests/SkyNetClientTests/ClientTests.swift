@@ -240,9 +240,9 @@ import Testing
         #expect(ClientSession(config: screenWithTarget).executor.restrictClicksToTarget == false)
         var drive = c
         drive.mode = .drive
-        #expect(drive.interruptsOnInput)  // Drive and Dry-run still stop when you touch the mouse
+        #expect(drive.interruptsOnInput)  // Drive stops when you touch the mouse
         drive.mode = .dryRun
-        #expect(drive.interruptsOnInput)
+        #expect(!drive.interruptsOnInput)  // Dry-run moves nothing: there is nothing to take over
     }
 
     /// Screen mode: drive clicks are not limited to the target's windows

@@ -594,6 +594,7 @@ def test_a_request_held_back_for_speech_nobody_answers_still_goes_out(monkeypatc
 
         async def send(payload):
             sent.append(payload["type"])
+            return True
 
         async def recv():
             return json.dumps(await says.get())

@@ -16,6 +16,8 @@ struct Step: Identifiable, Codable, Equatable {
     var via = ""
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
+    /// The status in words for VoiceOver: a dry run's action was planned, not done.
+    var spokenStatus: String { status == .done && via == "dry-run" ? "planned" : status.rawValue }
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
 }
 
@@ -151,6 +153,8 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                // The setup's dry run went with it: from now on the picked mode applies.
+                if demo == .running { failPending("Stopped: you picked another mode.") }
                 // Live sends no request that would reconnect: without a new
                 // session its open mic would stream to nothing.
                 if live { connect() }
@@ -160,7 +164,7 @@ final class AppState: ObservableObject {
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
-    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
+    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .dryRun } } }
     /// Ask before sending, deleting, paying or entering credentials (default
     /// on). Off: SkyNet never asks. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
@@ -235,7 +239,7 @@ final class AppState: ObservableObject {
     @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
-    /// How much pointer motion counts as "you took control" in Drive and Dry-run.
+    /// How much pointer motion counts as "you took control" in Drive.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
             defaults.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
@@ -425,7 +429,18 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = AppState.saved("mode", in: d, absent: .background, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
+        // A new install starts in Dry-run and stays there until the person picks
+        // another mode. Older builds started in Background and saved the mode
+        // only on a change: whoever used one without a change (finished setup, or
+        // accepted what is shared and closed setup) keeps Background. Written
+        // now: later a new install would look like an old one.
+        if d.object(forKey: "mode") == nil {
+            let used = d.bool(forKey: "onboarded") || d.object(forKey: "disclosureRecipients") != nil
+                || d.bool(forKey: "disclosureAccepted")
+            let first: InputMode = used ? .background : .dryRun
+            d.set(first.rawValue, forKey: "mode")
+        }
+        mode = AppState.saved("mode", in: d, absent: .dryRun, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
         brainURL = d.string(forKey: "brainURL") ?? SkyNet.defaultBrainURL
         provider = d.string(forKey: "provider") ?? "OpenAI"
         model = d.string(forKey: "model") ?? "gpt-6-luna"
@@ -1311,7 +1326,7 @@ final class AppState: ObservableObject {
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line, planned: c.mode == InputMode.dryRun.rawValue), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
     }
@@ -1330,8 +1345,10 @@ final class AppState: ObservableObject {
 
 extension Step {
     /// Plain words for a command line ("click 712 116" -> "Clicked").
-    static func words(for line: String) -> String {
+    /// `planned`: a dry run did none of it ("Would click"), as on Windows.
+    static func words(for line: String, planned: Bool = false) -> String {
         guard let c = CommandParser.parse(line)?.command else { return line }
+        if planned, let would = plannedWords(c) { return would }
         switch c {
         case .type(let t): return "Typed \"\(t)\""
         case .click: return "Clicked"
@@ -1352,6 +1369,25 @@ extension Step {
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return "Cleared the drawings"
         default: return line
+        }
+    }
+
+    /// Nil for what happens in a dry run too: speech, a closer look, drawings.
+    private static func plannedWords(_ c: Command) -> String? {
+        switch c {
+        case .type(let t), .typeElement(_, let t): return "Would type \"\(t)\""
+        case .click: return "Would click"
+        case .double: return "Would double-click"
+        case .press(let k): return "Would press \(k.joined(separator: "+"))"
+        case .scroll: return "Would scroll"
+        case .drag: return "Would drag"
+        case .move: return "Would move"
+        case .wait(let ms): return "Wait \(ms) ms"  // a dry run really waits
+        case .done(let t): return t.isEmpty ? "Planned" : "Planned: \(t)"
+        case .pressElement: return "Would press"
+        case .focusElement: return "Would focus"
+        case .open(let name): return "Would open \(name)"
+        default: return nil
         }
     }
 }

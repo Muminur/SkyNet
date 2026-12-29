@@ -2137,9 +2137,10 @@ slint::slint! {
                                             }
                                             if root.update-can-install: VerticalLayout {
                                                 alignment: center;
-                                                Button { text: "Install and restart"; primary: true; clicked => { root.install-update(); } }
+                                                Button { text: "Install update"; primary: true; clicked => { root.install-update(); } }
                                             }
                                         }
+                                        if root.update-can-install: Hint { text: "SkyNet closes while the setup runs. Open it again afterwards."; }
                                         if root.update-status != "": Hint { text: root.update-status; }
                                         Toggle {
                                             text: "Check for updates once a day";

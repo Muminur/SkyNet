@@ -30,8 +30,9 @@ on Linux. On Windows it runs clippy and the tests of the Windows app, client
 and Rust brain, with the end-to-end tests on the runner's desktop, and the
 Python tests again. The macOS job runs the Swift lint and tests and three
 Python test files, then builds and checks the DMG; the Linux job runs `make check-linux`,
-`make lint-linux` (clippy, with the Wayland capture), `make test-linux` and
-`make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
+`make lint-linux` (clippy, with the Wayland capture), `make test-linux`,
+`make e2e-linux` (on a virtual X11 screen) and `make e2e-wayland` (on a virtual
+Wayland desktop), then builds and checks the AppImage.
 `cargo fmt --check` runs only in `make ci` on your machine. It stops at the
 first problem:
 
@@ -119,7 +120,7 @@ again.
 
 The macOS and Linux files are previews, checked on GitHub's machines only and
 not on a real desktop. The three are published together with one
-`SHA256SUMS.txt` and a build provenance attestation, or not at all: a failed
+`SHA256SUMS.txt`, the update manifest `skynet-update.json` and a build provenance attestation, or not at all: a failed
 build or check of any of them stops the release. If the last job fails, run
 the failed jobs again, not all of them: the release stays a hidden draft until
 every file is up. That run replaces the files of the failed one. It refuses,
@@ -135,6 +136,13 @@ A run by hand publishes only when the tag itself is chosen under "Use workflow
 from" and "dry run" is off. To try it all before there is a tag, run the
 workflow by hand from the Actions tab with "dry run" on (the default): it
 publishes nothing and leaves the files on the run as the artifact `release`.
+
+The manifest is published unsigned: the key that signs it is not on GitHub.
+The owner signs it afterwards, on their own PC, with
+`scripts/update_key.py sign-release vX.Y.Z --key <file>`
+([the update key](clients/app/installer/README.md#the-update-key)). That one
+later file, `skynet-update.json.sig`, does not stop a second run of the
+workflow; any other file that the workflow did not upload does.
 
 ## Rules
 
