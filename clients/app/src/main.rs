@@ -2950,7 +2950,7 @@ mod app {
             });
         }
 
-        // Settings > Updates: "Check now", the daily check, "Install and restart".
+        // Settings > Updates: "Check now", the daily check, "Install update".
         let busy: Rc<dyn Fn() -> bool> = {
             let pw = popover.as_weak();
             Rc::new(move || {

@@ -325,6 +325,9 @@ the one in Git for Windows), and `gh`, signed in, to sign a release.
    `%USERPROFILE%\.skynet-release\update-key-<year-month>.pem`, in a folder
    that only your Windows account can open, and adds the public key to
    `src/skynet/update_keys.json`. It prints the path and the public key only.
+   If it is stopped half way it takes both back; if it was killed, the next run
+   says what to do. On Windows it uses the OpenSSL of Git for Windows first and
+   shows which one it took.
 3. Copy the `.pem` file to an offline place, such as a USB stick in a drawer.
    The file has no password: whoever has it can sign updates. Never commit it,
    send it or put it in a GitHub secret.
@@ -343,12 +346,30 @@ the tag: it shows the commit the tag names there, and signs only what was built
 from that commit, so a tag that somebody moved on GitHub does not pass. It
 downloads the manifest and `SHA256SUMS.txt`, checks with `gh attestation
 verify` that this repository's release workflow built the manifest for that tag
-and commit, and compares the manifest
+and commit, checks that every job of that workflow run used a machine of
+GitHub's, and compares the manifest
 with `SHA256SUMS.txt` and with the hashes GitHub shows for the three
-downloads. Only then does it sign, check the signature against
+downloads. Then it shows the tag, the commit, its date, the version and the
+three hashes, and asks you to type the version. Only then does it sign, check the signature against
 `update_keys.json`, and upload `skynet-update.json.sig`. If anything differs
 it says what, and uploads nothing. Until the signature is there, SkyNet names
 the new release with its link and does not offer to install it.
+
+**What this protects against, and what not.** Somebody who takes over the
+GitHub account cannot get a signature for files they upload, for a tag they
+move, or for files built on a computer of their own that they registered as a
+runner. For the last one the script reads every job of the run, in every
+attempt, and goes by the number GitHub gives the runner's group: 0 is GitHub's
+own machines. A runner's name and labels are chosen by its owner and prove
+nothing. GitHub's documentation lists that number but does not explain it; 0
+for its own machines and 1 or more for all others is what its API returned for
+real runs, and anything else, or nothing, is refused. It does not protect
+against bad code in the commit you tagged or in something the build downloads,
+against a stolen key or a broken-into PC, or against GitHub itself.
+
+The signature proves who made an update, not that it is the newest one. A
+taken-over account can hide newer releases and so hold updates back, but it
+cannot make an app install something unsigned or older than what it has.
 
 **A new key:** run `new` again (`--id 2027-01-2` for a second one in a month).
 A build trusts every key in the list, so ship the new public key in a release

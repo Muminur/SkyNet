@@ -422,7 +422,7 @@ The real microphone is checked by an ignored test:
 
 **Updates.** Settings > General > Updates shows this version, when GitHub last
 answered a check and what was found (an automatic check that failed is tried
-again after an hour), with "Check now", "Install and restart" and a
+again after an hour), with "Check now", "Install update" and a
 daily check toggle (off by default). Same scheme as the Mac app and
 `src/skynet/update.py`: the GitHub releases of `Muminur/SkyNet` (drafts
 never, pre-releases only with `"update_prereleases": true` in
@@ -432,7 +432,7 @@ signed with Ed25519 by a key in `src/skynet/update_keys.json`, and its
 manifest is named with its link, never offered. Every request and redirect is HTTPS to a GitHub host
 (WinHTTP, Windows' certificates and proxy), with only `Accept` and
 `User-Agent: SkyNet-update-check`. Nothing installs on its own: "Install
-and restart" downloads the setup into a new folder of its own in
+update" downloads the setup into a new folder of its own in
 `%LOCALAPPDATA%\SkyNet\Updates`, keeps it only if its size and SHA-256 match
 the signed manifest, checks the hash again while no other program can change
 the file, runs `SkyNet-Setup.exe /passive /norestart InstallSpeechModel=1` (`0`
