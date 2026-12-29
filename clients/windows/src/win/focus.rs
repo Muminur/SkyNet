@@ -10,7 +10,7 @@
 //! dialog: "OK" may delete), is `Unknown`, for which the brain asks.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use skynet_client_core::backend::{Focused, FrontApp, PointerAt};
@@ -19,7 +19,8 @@ use skynet_client_core::protocol::{FOCUS_MOVED, Mode};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element, UIA_AriaRolePropertyId,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTextPattern2, IUIAutomationValuePattern,
+    TreeScope_Element, UIA_AriaRolePropertyId, UIA_TextPattern2Id, UIA_ValuePatternId,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_FrameworkIdPropertyId,
     UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
@@ -29,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowDisplayAffinity,
     GetWindowLongPtrW, IsWindowVisible, WS_EX_DLGMODALFRAME,
 };
-use windows::core::BSTR;
+use windows::core::{AgileReference, BSTR};
 
 use super::{desktop, front, input, probe};
 use crate::bounded::{Later, Slots, bounded, later};
@@ -160,6 +161,8 @@ pub struct Typing {
     expected: Option<Focused>,
     /// What had the focus when this part of the text began.
     start: Focused,
+    /// That element, to ask it again ([`keeps_keys`]).
+    field: Option<Field>,
     looked: Instant,
     /// Time the looks took that the pauses have not made up for yet.
     owed: Duration,
@@ -176,6 +179,7 @@ impl Typing {
             secure_ok,
             expected,
             start: Focused::Unknown,
+            field: None,
             looked: Instant::now(),
             owed: Duration::ZERO,
         }
@@ -187,9 +191,10 @@ impl Typing {
         if !self.needed {
             return Ok(());
         }
-        self.start = match &self.expected {
-            Some(e) => e.clone(),
-            None => now(None, stopped),
+        let (focus, field) = in_front_app(stopped, system_focus_kept).unwrap_or((Focused::Unknown, None));
+        (self.start, self.field) = match &self.expected {
+            Some(e) => (e.clone(), field.filter(|_| focus.same(e))),
+            None => (focus, field),
         };
         self.looked = Instant::now();
         if stopped() {
@@ -212,11 +217,16 @@ impl Typing {
         if focus == Focused::Unknown && self.start != Focused::Unknown && !stopped() {
             focus = now(None, stopped);
         }
+        let kept = is_suggestion(&self.start, &focus)
+            && self.field.clone().is_some_and(|f| in_front_app(stopped, move || keeps_keys(&f)) == Some(true));
         if stopped() {
             return Err(safety::STOPPED_BY_USER.into());
         }
         self.looked = Instant::now();
         self.owed += begun.elapsed();
+        if kept {
+            return Ok(());
+        }
         goes_on(&self.start, &focus, self.expected.is_some(), self.secure_ok)
     }
 
@@ -226,6 +236,132 @@ impl Typing {
         let pause = planned.saturating_sub(self.owed).max(planned / 3);
         self.owed = self.owed.saturating_sub(planned - pause);
         pause
+    }
+}
+
+/// Asks the app in front something, as [`now`] does.
+fn in_front_app<T: Send + 'static>(stopped: &dyn Fn() -> bool, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    // SAFETY: a plain read.
+    let app = probe::pid_of(unsafe { GetForegroundWindow() });
+    bounded(&CHECKS, app, READ_DEADLINE, stopped, work).ok()
+}
+
+/// The text field typing began in, to be asked from any thread.
+type Field = Arc<AgileReference<IUIAutomationElement>>;
+
+/// `focus` is an item of a list, tree or menu in the window of the text field
+/// `start`, of the same app: perhaps the suggestion that is highlighted while
+/// the keys still go to the field (ARIA's `aria-activedescendant`), perhaps
+/// where the focus really went. The field has to say which ([`keeps_keys`]).
+fn is_suggestion(start: &Focused, focus: &Focused) -> bool {
+    let window = |id: &str| id.split(' ').next().map(str::to_string);
+    match (start, focus) {
+        (Focused::Element { id, owner, role, .. }, Focused::Element { id: id2, owner: owner2, role: role2, .. }) => {
+            owner == owner2
+                && window(id) == window(id2)
+                && matches!(role.as_str(), "field" | "combobox" | "document" | "terminal")
+                && matches!(role2.as_str(), "row" | "menuitem")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the field still has the keys as far as it says itself: its
+/// HasKeyboardFocus, that its caret is the active one
+/// (`IUIAutomationTextPattern2::GetCaretRange`), or that the suggestion is in
+/// a list of its own ([`on_its_list`]). No when it cannot be asked.
+///
+/// Chromium has only the last: its HasKeyboardFocus is `GetFocus() == this`,
+/// which is the highlighted suggestion, and it has no TextPattern2
+/// (ax_platform_node_win.cc). A list the field controls (`aria-controls`) does
+/// not prove that the field has the keys. The risk taken: if the focus really
+/// went into that list, the rest of the text selects one of the field's own
+/// suggestions. This is for text that is under way only: it never lets a line
+/// begin, and never vouches for a Return or a Space of its own.
+fn keeps_keys(field: &Field) -> bool {
+    let _ = super::init(); // this thread's COM apartment
+    let Ok(e) = field.resolve() else { return false };
+    if asked_field_has_keys(&e) {
+        return true;
+    }
+    // SAFETY: reads of one element, on a thread of its own with a deadline.
+    let (editable, password) = unsafe {
+        (
+            e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|v| v.CurrentIsReadOnly())
+                .is_ok_and(|read_only| !read_only.as_bool()),
+            e.CurrentIsPassword().map_or(true, |p| p.as_bool()),
+        )
+    };
+    around_focus(&e).is_some_and(|chain| on_its_list(editable, password, chain))
+}
+
+/// One step from the focused item up to the list it is in.
+#[derive(Debug, Clone, Copy)]
+struct Around {
+    control_type: i32,
+    /// One of what the field says it controls.
+    controlled: bool,
+}
+
+/// `chain` goes from the focused element outwards (None: it could not be read):
+/// a list, tree or menu item in a list, tree or menu that the field controls,
+/// with no window between them. And that field takes text and no password.
+fn on_its_list(editable: bool, password: bool, chain: impl IntoIterator<Item = Option<Around>>) -> bool {
+    use control::*;
+    let mut chain = chain.into_iter().take(12);
+    if !editable || password || !matches!(chain.next(), Some(Some(Around { control_type: LIST_ITEM | TREE_ITEM | MENU_ITEM, .. }))) {
+        return false;
+    }
+    for step in chain {
+        match step {
+            None | Some(Around { control_type: WINDOW, .. }) => return false,
+            Some(Around { control_type: LIST | TREE | MENU, controlled: true }) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// The chain for [`on_its_list`] of what has the focus now, in the app of
+/// `field`; None: it controls nothing, or the focus is in another app.
+fn around_focus(field: &IUIAutomationElement) -> Option<impl Iterator<Item = Option<Around>>> {
+    let uia = input::uia_client()?;
+    // SAFETY: questions to this client's and the field's elements.
+    let (controlled, item, walker) = unsafe {
+        let lists = field.CurrentControllerFor().ok()?;
+        let n = lists.Length().ok()?.min(8);
+        let lists: Vec<IUIAutomationElement> = (0..n).filter_map(|i| lists.GetElement(i).ok()).collect();
+        let item = uia.GetFocusedElement().ok()?;
+        if lists.is_empty() || item.CurrentProcessId().ok()? != field.CurrentProcessId().ok()? {
+            return None;
+        }
+        (lists, item, uia.ControlViewWalker().ok()?)
+    };
+    let mut next = Some(item);
+    Some(std::iter::from_fn(move || {
+        let e = next.take();
+        // SAFETY: as above, and one step up.
+        Some(e.and_then(|e| unsafe {
+            let same = |l: &IUIAutomationElement| uia.CompareElements(l, &e).is_ok_and(|same| same.as_bool());
+            let around = Around { control_type: e.CurrentControlType().ok()?.0, controlled: controlled.iter().any(same) };
+            next = walker.GetParentElement(&e).ok();
+            Some(around)
+        }))
+    }))
+}
+
+fn asked_field_has_keys(e: &IUIAutomationElement) -> bool {
+    // SAFETY: questions to one element, on a thread of its own with a deadline.
+    unsafe {
+        if e.CurrentHasKeyboardFocus().is_ok_and(|has| has.as_bool()) {
+            return true;
+        }
+        let mut active = Default::default();
+        e.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            .and_then(|p| p.GetCaretRange(&mut active))
+            .is_ok()
+            && active.as_bool()
     }
 }
 
@@ -256,6 +392,18 @@ fn goes_on(start: &Focused, focus: &Focused, strict: bool, secure_ok: bool) -> R
 /// Drive: the element that has the system's focus, while the same window is
 /// in front before and after.
 fn system_focus() -> Focused {
+    system_focus_kept().0
+}
+
+/// [`system_focus`], and that element itself, to be asked again.
+fn system_focus_kept() -> (Focused, Option<Field>) {
+    let mut found = None;
+    let focused = find_system_focus(&mut found);
+    let field = found.and_then(|e| AgileReference::new(&e).ok()).map(Arc::new);
+    (focused, field)
+}
+
+fn find_system_focus(found: &mut Option<IUIAutomationElement>) -> Focused {
     let _ = super::init(); // this thread's COM apartment
     // SAFETY: a plain read.
     let in_front = || unsafe { GetForegroundWindow() };
@@ -267,7 +415,8 @@ fn system_focus() -> Focused {
         Some(owner) => Focused::Password { owner },
         None => read(front, false, |uia, cache| {
             // SAFETY: asks UI Automation for one element, with its properties.
-            unsafe { uia.GetFocusedElementBuildCache(cache) }.ok()
+            *found = unsafe { uia.GetFocusedElementBuildCache(cache) }.ok();
+            found.clone()
         }),
     };
     if in_front() == front { focused } else { Focused::Unknown }
@@ -507,6 +656,56 @@ mod tests {
         assert_eq!(t.pause(ms(15)), ms(15));
         t.owed = ms(24);
         assert_eq!([t.pause(ms(15)), t.pause(ms(15)), t.pause(ms(15)), t.pause(ms(15))], [ms(5), ms(5), ms(11), ms(15)], "never none");
+    }
+
+    /// Only an item of a list, tree or menu in the field's own window leads to
+    /// the question whether the field still has the keys; without that, it
+    /// stops the text like anything else.
+    #[test]
+    fn only_a_suggestion_in_the_same_window_is_asked_about() {
+        let owner = TargetBinding { pid: 1, start_time: 1 };
+        let el = |role: &str, id: &str| Focused::Element { role: role.into(), name: "x".into(), owner, rect: [0.0; 4], id: id.into() };
+        let field = el("field", "a1 [42, 1]");
+        for role in ["row", "menuitem"] {
+            assert!(is_suggestion(&field, &el(role, "a1 [42, 2]")), "{role}");
+            assert!(!is_suggestion(&field, &el(role, "b2 [42, 2]")), "{role}: another window");
+            assert!(!is_suggestion(&el("button", "a1 [42, 1]"), &el(role, "a1 [42, 2]")), "{role}: not from a text field");
+            assert!(goes_on(&field, &el(role, "a1 [42, 2]"), false, false).is_err(), "{role}: unless the field says so");
+        }
+        for role in ["button", "link", "cell", "checkbox", "field"] {
+            assert!(!is_suggestion(&field, &el(role, "a1 [42, 2]")), "{role}");
+        }
+        for focus in [Focused::Unknown, Focused::Password { owner }] {
+            assert!(!is_suggestion(&field, &focus), "{focus:?}");
+        }
+        let other = Focused::Element { role: "row".into(), name: "x".into(), owner: TargetBinding { pid: 2, start_time: 1 }, rect: [0.0; 4], id: "a1 [42, 2]".into() };
+        assert!(!is_suggestion(&field, &other), "another app");
+    }
+
+    /// A page's `aria-controls`: the highlighted item counts only in a list the
+    /// field controls.
+    #[test]
+    fn a_suggestion_counts_only_in_a_list_the_field_controls() {
+        use control::*;
+        let own = |control_type| Some(Around { control_type, controlled: true });
+        let step = |control_type| Some(Around { control_type, controlled: false });
+        for (item, list) in [(LIST_ITEM, LIST), (TREE_ITEM, TREE), (MENU_ITEM, MENU)] {
+            assert!(on_its_list(true, false, [step(item), own(list)]), "{item}");
+            assert!(on_its_list(true, false, [step(item), step(PANE), step(list), own(list), None]), "{item}: in a group of its list");
+            assert!(!on_its_list(true, false, [step(item), step(list), step(PANE), step(WINDOW)]), "{item}: the page does not say so");
+            assert!(!on_its_list(true, false, [step(item), None, own(list)]), "{item}: a step could not be read");
+            assert!(!on_its_list(true, false, [step(item), step(WINDOW), own(list)]), "{item}: another window");
+        }
+        let good = || [step(LIST_ITEM), own(LIST)];
+        assert!(!on_its_list(false, false, good()), "a field that takes no text");
+        assert!(!on_its_list(true, true, good()), "a password field");
+        // Nothing but an item, and nothing but a list around it.
+        for other in [BUTTON, EDIT, LIST, DATA_ITEM, HYPERLINK] {
+            assert!(!on_its_list(true, false, [step(other), own(LIST)]), "{other}");
+        }
+        assert!(!on_its_list(true, false, [own(LIST_ITEM), own(PANE)]), "it controls a part of the page");
+        assert!(!on_its_list(true, false, []) && !on_its_list(true, false, [None, own(LIST)]) && !on_its_list(true, false, [step(LIST_ITEM)]));
+        assert!(!on_its_list(true, false, [step(LIST_ITEM)].into_iter().chain([step(PANE); 20]).chain([own(LIST)])), "too deep to tell");
     }
 
     #[test]

@@ -37,6 +37,7 @@
 //!   Automation can tell. Nothing else of it is changed.
 //! - `--focus=ID`: the control with this id takes the keyboard focus of the
 //!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
+//! - `--list`: a list box with two items (id 7), the first one selected.
 //! - WM_APP posted to it opens one more window with an OK button that takes the
 //!   focus, as an app does by itself (wParam 1: a dialog, 2: a window the main
 //!   one owns, 3: a top-level window of its own, 4: as 2, with a text field
@@ -75,7 +76,7 @@ mod app {
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+        TranslateMessage, WINDOW_EX_STYLE, WM_APP, LB_ADDSTRING, LB_SETCURSEL, SendMessageW,
         WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
         WM_MOUSEWHEEL,
         WM_TIMER,
@@ -90,6 +91,7 @@ mod app {
     pub const GROUP_ID: i32 = 4;
     pub const RADIO_A_ID: i32 = 5;
     pub const RADIO_B_ID: i32 = 6;
+    pub const LIST_ID: i32 = 7;
     /// EN_CHANGE (CommCtrl.h): an edit control's text changed.
     const EN_CHANGE: u32 = 0x0300;
     const MK_LBUTTON: usize = 0x0001;
@@ -344,6 +346,13 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
+            if flag("--list") {
+                let list = child(hwnd, w!("LISTBOX"), w!(""), (WS_BORDER | WS_TABSTOP).0, LIST_ID, [252, 92, 180, 100])?;
+                for item in [w!("hello world"), w!("hello there")] {
+                    SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(item.as_ptr() as isize)));
+                }
+                SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+            }
             if flag("--group") {
                 // Created first, so it sits above the radio buttons in the
                 // z-order, as a dialog that lists it first has it.

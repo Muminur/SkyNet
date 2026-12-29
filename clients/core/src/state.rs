@@ -13,8 +13,7 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::Focused;
-use crate::lines;
-use crate::lines::key_name;
+use crate::lines::{self, key_name};
 use crate::privacy::TargetBinding;
 use crate::protocol::{AxFocus, ClientState};
 
