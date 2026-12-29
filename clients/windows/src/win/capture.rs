@@ -3,7 +3,9 @@
 //! the bound app instance, composited on black; no window means no frame. A
 //! window that closed meanwhile is left out, one that cannot be captured is
 //! left black (never a fallback to the monitor), and with no window captured
-//! at all there is no frame. D3D11 staging readback, then JPEG through WIC,
+//! at all there is no frame. A window Windows.Graphics.Capture does not take
+//! (Windows 10 and Server 2022 refuse dialogs: windows with an owner) is
+//! printed ([`print`]): also its own pixels alone. D3D11 staging readback, then JPEG through WIC,
 //! only for a frame that is sent (`Capture::look`, `Capture::encode`). While
 //! nothing that decides its pixels changed ([`frame::Key`]), the finished
 //! frame is used again; who owns each window is checked on every look.
@@ -43,16 +45,24 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GdiFlush, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow,
+    MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, WS_EX_LAYERED,
+};
 use windows::core::{BOOL, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
+use crate::bounded::{Slots, bounded};
 use crate::frame::{self, Bgra, Key, Layer, Newest, Part, Waited};
 use crate::monitors::{self as layout, PathName, RawMonitor};
 use crate::timings::Timings;
@@ -576,6 +586,8 @@ pub struct WinCapture {
     times: Timings,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
+    /// Windows that have to be printed: their last picture and its number.
+    printed: HashMap<isize, (Bgra, u64)>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
     /// Windows with a stream that were not the target's, or not on screen,
@@ -610,6 +622,7 @@ impl WinCapture {
             notes: Vec::new(),
             times: Timings::default(),
             streams: HashMap::new(),
+            printed: HashMap::new(),
             target,
             astray: Default::default(),
         })
@@ -718,10 +731,12 @@ impl WinCapture {
 
     /// The last picture of a stream, whose number is `serial`.
     fn picture(&self, key: isize, serial: u64) -> Result<&Bgra, String> {
+        let printed = self.printed.get(&key).filter(|(_, n)| *n == serial).map(|(img, _)| img);
         self.streams
             .get(&key)
             .filter(|s| s.serial == serial)
             .and_then(|s| s.last.as_ref())
+            .or(printed)
             // Its device was replaced while the other windows were read.
             .ok_or_else(|| "capture: a picture is gone".into())
     }
@@ -809,6 +824,7 @@ impl WinCapture {
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         self.unseen.keep(&live);
+        self.printed.retain(|h, _| live.contains(h));
         let item = |hwnd: isize| {
             move || {
                 // SAFETY: a top-level window of the bound target, checked just above.
@@ -818,7 +834,7 @@ impl WinCapture {
         // All are opened before the first is waited for, so one that shows
         // nothing takes no time from the others.
         for hwnd in &live {
-            if self.unseen.may_open(*hwnd, began) || self.streams.contains_key(hwnd) {
+            if !self.printed.contains_key(hwnd) && (self.unseen.may_open(*hwnd, began) || self.streams.contains_key(hwnd)) {
                 let _ = self.open_stream(*hwnd, item(*hwnd)); // told below, when it is read
             }
         }
@@ -826,7 +842,11 @@ impl WinCapture {
         let mut fresh = frame::FRESH_WAIT_ALL;
         for (hwnd, rect, kept) in wanted {
             let asked = Instant::now();
-            let read = if self.streams.contains_key(&hwnd) || self.unseen.may_open(hwnd, began) {
+            let mut own = None;
+            let read = if self.printed.contains_key(&hwnd) {
+                own = Some(self.print_again(hwnd, target.pid, rect));
+                Ok(())
+            } else if self.streams.contains_key(&hwnd) || self.unseen.may_open(hwnd, began) {
                 let resized = |p: &Part| p.hwnd == hwnd && p.rect[2..] != rect[2..];
                 let ask = Ask {
                     began,
@@ -838,13 +858,21 @@ impl WinCapture {
             } else {
                 Err("tried a moment ago".into())
             };
+            let serial = match (own, read) {
+                (Some(serial), _) => serial,
+                // Not taken by Windows.Graphics.Capture at all, which says so at once.
+                (None, Err(e)) if !self.streams.contains_key(&hwnd) && !self.d3d.lost() => {
+                    self.print_again(hwnd, target.pid, rect).map_err(|p| format!("{e}; {p}"))
+                }
+                (None, read) => read.map(|()| self.streams.get(&hwnd).map_or(0, |s| s.serial)),
+            };
             fresh = fresh.saturating_sub(asked.elapsed().min(frame::FRESH_WAIT));
-            let serial = match read {
-                Ok(()) => {
+            let serial = match serial {
+                Ok(serial) => {
                     if self.unseen.captured(hwnd) {
                         self.notes.push("a window that could not be captured is captured now".into());
                     }
-                    self.streams.get(&hwnd).map_or(0, |s| s.serial)
+                    serial
                 }
                 // It closed meanwhile (a menu, a tooltip): the frame shows what
                 // is left of the app.
@@ -885,6 +913,7 @@ impl WinCapture {
             // are dropped, never composited.
             if !owned(hwnd) {
                 self.streams.remove(&hwnd);
+                self.printed.remove(&hwnd);
                 continue;
             }
             if let Some(s) = self.streams.get_mut(&hwnd) {
@@ -906,6 +935,30 @@ impl WinCapture {
             region: plan.region,
             parts,
         })
+    }
+
+    /// Prints a window of the app `pid`: the number of its picture, which is
+    /// the last one's when it looks the same. One that does not answer now
+    /// has no picture any more, and starts over.
+    fn print_again(&mut self, hwnd: isize, pid: u32, rect: [f64; 4]) -> Result<u64, String> {
+        let img = match bounded(&PRINTS, pid, PRINT_DEADLINE, &|| false, move || print(hwnd, rect)) {
+            Ok(Ok(img)) => img,
+            failed => {
+                self.printed.remove(&hwnd);
+                return Err(match failed {
+                    Ok(Err(why)) => why,
+                    _ => "print: the app did not answer in time".into(),
+                });
+            }
+        };
+        if let Some((last, serial)) = self.printed.get(&hwnd)
+            && *last == img
+        {
+            return Ok(*serial);
+        }
+        let serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
+        self.printed.insert(hwnd, (img, serial));
+        Ok(serial)
     }
 
     /// The frame `key` stands for, not encoded yet.
@@ -974,9 +1027,74 @@ fn still_there(hwnd: isize) -> bool {
     winlist::still_there(&probe::raw_windows(), hwnd)
 }
 
+/// An app that hangs keeps one thread that prints it, not the session.
+static PRINTS: Slots = Slots::new(1);
+const PRINT_DEADLINE: Duration = Duration::from_millis(300);
+
+/// The window as it is now, drawn by itself and Windows (PrintWindow), cut to
+/// `rect`, its place without the invisible borders. Never a pixel of what is
+/// over it or below it. Waits for the window's app.
+fn print(hwnd: isize, rect: [f64; 4]) -> Result<Bgra, String> {
+    let h = probe::hwnd(hwnd);
+    // SAFETY: plain queries, then drawing into a bitmap of this call's own,
+    // which is read while it exists and released with its DC.
+    unsafe {
+        // Without attributes such a window is not on screen yet, or gives its
+        // picture to Windows itself, which printing does not show.
+        if see_through(hwnd) && GetLayeredWindowAttributes(h, None, None, None).is_err() {
+            return Err("print: it is see-through".into());
+        }
+        if IsHungAppWindow(h).as_bool() {
+            return Err("print: the app hangs".into());
+        }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).map_err(|e| format!("print: {e}"))?;
+        let (w, height) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || height <= 0 {
+            return Err("print: it has no size".into());
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let made = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let img = match made {
+            Ok(bitmap) => {
+                let old = SelectObject(dc, bitmap.into());
+                let printed = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+                let _ = GdiFlush();
+                let row = w as usize * 4;
+                let img = if printed && !bits.is_null() {
+                    let bytes = std::slice::from_raw_parts(bits as *const u8, row * height as usize);
+                    Bgra::from_rows(w as u32, height as u32, row, bytes)
+                } else {
+                    Err("print: PrintWindow failed".into())
+                };
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap.into());
+                img
+            }
+            Err(e) => Err(format!("print: {e}")),
+        };
+        let _ = DeleteDC(dc);
+        frame::crop(&img?, [r.left as f64, r.top as f64], rect)
+    }
+}
+
 /// WS_EX_LAYERED.
 fn see_through(hwnd: isize) -> bool {
-    probe::raw_windows().iter().any(|w| w.hwnd == hwnd && w.layered)
+    // SAFETY: a plain query; a stale handle has no style.
+    unsafe { GetWindowLongPtrW(probe::hwnd(hwnd), GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 }
 }
 
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {

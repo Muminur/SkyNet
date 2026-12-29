@@ -483,11 +483,23 @@ fn a_window_the_app_opens_over_its_own_is_in_the_next_frame() {
     unsafe { PostMessageW(Some(fx.hwnd), WM_APP, WPARAM(2), LPARAM(0)) }.unwrap();
     fx.wait_for("opened");
     pump(200);
+    let _cover = Cover::new([190, 150, 280, 140]); // all of it is behind another app's window
     let begun = Instant::now();
     let (look, region) = fx.look(&mut c);
-    eprintln!("the look at two windows took {:?}; notes {:?}", begun.elapsed(), c.notes());
-    assert_ne!(pixel(&c, region), [255, 255, 255], "the window it opened is not in the frame");
-    assert!(look.blind.is_empty());
+    let (took, notes, seen) = (begun.elapsed(), c.notes(), pixel(&c, region));
+    eprintln!("the look at two windows took {took:?}; notes {notes:?}; its button is {seen:?}");
+    assert!(notes.is_empty() && look.blind.is_empty(), "it was not captured: {notes:?}");
+    // The gray of a button, neither the window below nor black.
+    assert!(seen.iter().all(|v| (180..255).contains(v)), "the window it opened is not in the frame: {seen:?}");
+    let img = c.pixels().unwrap();
+    assert_eq!(img.data.chunks_exact(4).filter(|p| p[..3] == COVER).count(), 0, "pixels of the window over it");
+    // Nothing changes: the finished frame is used again.
+    let reused = c.times().reused;
+    for _ in 0..3 {
+        fx.look(&mut c);
+    }
+    eprintln!("{}", c.times());
+    assert!(c.times().reused > reused, "a dialog that stands still is put together each time");
 }
 
 /// The time in the fixture's clock strip, as ms before `now`: negative when
