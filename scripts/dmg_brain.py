@@ -626,7 +626,8 @@ def smoke(py: Path) -> None:
 
 # ---------------------------------------------------------------- sign
 # The first four bytes of a Mach-O or universal file. check_dmg.sh reads the same list.
-MACHO_MAGIC = {bytes.fromhex(line) for line in Path(__file__).with_name("macho_magic.txt").read_text().split()}
+MACHO_LIST = Path(__file__).with_name("macho_magic.txt")
+MACHO_MAGIC = {bytes.fromhex(line) for line in MACHO_LIST.read_text(encoding="utf-8").split()}
 
 
 def is_macho(path: Path) -> bool:
