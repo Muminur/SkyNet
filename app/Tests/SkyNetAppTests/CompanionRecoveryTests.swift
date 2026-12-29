@@ -125,8 +125,9 @@ struct CompanionRecoveryTests {
 
     /// A connected app whose user has just stopped the sharing. No microphone
     /// opens and nothing is recorded; `Sent` holds the types of what went out.
-    func stoppedApp() throws -> (AppState, ClientSession, Sent) {
+    func stoppedApp(mode: InputMode = .dryRun) throws -> (AppState, ClientSession, Sent) {
         let (state, _, _) = app()
+        state.mode = mode  // before the session: a change closes it
         state.startMicrophone = {}
         let s = session(state), sent = Sent()
         s.launchCapture = { _ in }
@@ -163,7 +164,7 @@ struct CompanionRecoveryTests {
     }
 
     @Test func aRequestWhileTheSharingIsOffIsAnsweredNotSent() throws {
-        let (state, s, sent) = try stoppedApp()
+        let (state, s, sent) = try stoppedApp(mode: .background)
         defer { s.close() }
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         func said() -> Bool {

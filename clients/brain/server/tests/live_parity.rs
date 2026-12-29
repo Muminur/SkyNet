@@ -2,27 +2,54 @@
 //! Live setup message and socket URLs, the prompt and tool table
 //! (tests/fixtures/python.json, from gen_fixtures.py).
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use skynet_brain::live_backends::{GeminiConfig, gemini_setup, gemini_ws_url};
-use skynet_brain::live_resolve::match_ax;
+use skynet_brain::live_resolve::{describe, look, over};
 
 fn fixtures() -> Value {
     serde_json::from_str(include_str!("fixtures/python.json")).unwrap()
 }
 
 #[test]
-fn match_ax_picks_what_python_picks() {
+fn look_picks_what_python_picks() {
     let f = fixtures();
-    let cands: Vec<Map<String, Value>> =
-        f["live_match"]["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
-    let cases = f["live_match"]["cases"].as_array().unwrap();
-    assert!(cases.len() >= 10);
-    for case in cases {
-        let target = case[0].as_str().unwrap();
-        let got = match_ax(target, &cands).map(|(i, s)| (i as u64, (s * 1e9).round() / 1e9));
-        let want = case[1].as_array().map(|w| (w[0].as_u64().unwrap(), (w[1].as_f64().unwrap() * 1e9).round() / 1e9));
-        assert_eq!(got, want, "{target}");
+    let screens = f["live_match"].as_array().unwrap();
+    assert!(screens.len() >= 38, "each with the roles of macOS, and of Windows and Linux");
+    for (n, screen) in screens.iter().enumerate() {
+        let cands: Vec<Map<String, Value>> =
+            screen["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
+        assert_eq!(json!(cands.iter().map(describe).collect::<Vec<_>>()), screen["labels"]);
+        let cases = screen["cases"].as_array().unwrap();
+        assert!(!cases.is_empty() && (n > 1 || cases.len() >= 40));
+        for case in cases {
+            let target = case["target"].as_str().unwrap();
+            let got = look(target, &cands);
+            let got = json!({"target": target, "found": got.found, "score": got.score, "options": got.options, "tie": got.tie});
+            assert_eq!(got["score"].as_f64(), case["score"].as_f64(), "{target}");
+            for k in ["found", "options", "tie"] {
+                assert_eq!(got[k], case[k], "{target}: {k}");
+            }
+        }
     }
+}
+
+#[test]
+fn what_an_open_menu_covers_is_what_python_says() {
+    let f = fixtures();
+    let screens = f["live_over"].as_array().unwrap();
+    assert!(screens.len() >= 16);
+    let mut covered = 0;
+    for screen in screens {
+        let cands: Vec<Map<String, Value>> =
+            screen["candidates"].as_array().unwrap().iter().map(|c| c.as_object().unwrap().clone()).collect();
+        for case in screen["cases"].as_array().unwrap() {
+            let n = |i: usize| case[i].as_i64().unwrap();
+            let got = over(&cands[n(0) as usize], &cands, n(1), n(2));
+            assert_eq!(json!(got), case[3], "{case} in {screen}");
+            covered += usize::from(got.is_some());
+        }
+    }
+    assert!(covered > 10, "{covered}");
 }
 
 #[test]
