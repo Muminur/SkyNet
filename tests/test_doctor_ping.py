@@ -51,6 +51,13 @@ def test_ping_uses_configured_model_even_with_alias(doctor, provider):
     assert "All good" in output
 
 
+def test_a_ping_leaves_a_model_that_thinks_room_to_answer(doctor, monkeypatch):
+    build, limits = gemini.build_payload, []
+    monkeypatch.setattr(gemini, "build_payload", lambda m, i, n, t: limits.append(n) or build(m, i, n, t))
+    doctor("--ping")
+    assert limits == [1000]
+
+
 @pytest.mark.parametrize("parts", [[], [{"text": "  "}], [{"thought": True, "text": "internal"}]])
 def test_empty_or_thought_only_reply_is_not_a_success(doctor, parts):
     _, output = doctor("--ping", parts=parts)

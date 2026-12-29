@@ -371,7 +371,8 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
-| `groq:<model>` | Groq's OpenAI-compatible endpoint |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only). Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
+| `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest` (after version 0.3.1). Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |
 | `chatgpt:` | your ChatGPT plan, no API key, through the Codex CLI you signed in with; locked down to one tool that returns command lines. Codex starts when SkyNet opens a session (also for `structured:chatgpt:` as the decision model), and a later `codex login` counts from the next task on |
@@ -425,7 +426,7 @@ skynet-brain bench --provider anthropic:<model>             # time a provider
 
 `models ollama` (and `lmstudio`, `vllm`, `openai-compatible`) asks the server at its configured address which models it serves, and says so when nothing answers there; plain `http://` is accepted only for this computer. `skynet-brain run --text "..."` is a developer command: it needs the developer client `skynet-windows.exe` (built from `clients/windows`; the installer does not include it), so to give SkyNet a task use the SkyNet app.
 
-Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...). Every option: [`clients/brain/server/README.md`](clients/brain/server/README.md).
+Keys come from the usual environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, ...). Every option: [`clients/brain/server/README.md`](clients/brain/server/README.md).
 
 </details>
 
@@ -532,7 +533,8 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [ ] Drive mode and several monitors checked on a real desk (tested with fakes today)
 - [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click
-- [ ] More providers, decision models and MCP tools
+- [ ] `mistral:` tried with a real Mistral account, then offered in setup
+- [ ] More MCP tools
 
 ## 🤝 Contributing
 

@@ -5,17 +5,25 @@ import Foundation
 /// menu bar.
 public enum Disclosure {
     /// The company that receives data for a brain vendor prefix; nil when
-    /// nothing leaves the Mac (a local model, the scripted Demo).
+    /// nothing leaves the Mac (a local model, the scripted Demo). A vendor
+    /// this list does not know is named as it is written: it must never read
+    /// as "stays on this Mac".
     public static func company(vendor: String) -> String? {
+        let vendor = vendor.trimmingCharacters(in: .whitespaces)
         switch vendor.lowercased() {
         case "openrouter": return "OpenRouter"
-        case "openai", "openai-realtime", "realtime": return "OpenAI"
+        case "openai", "openai-responses", "openai-realtime", "realtime": return "OpenAI"
         case "chatgpt", "codex": return "OpenAI"  // ChatGPT plan: screenshots go to OpenAI through the Codex CLI
-        case "anthropic": return "Anthropic"
-        case "gemini", "gemini-live", "gemini-computer-use": return "Google"
+        case "anthropic", "claude": return "Anthropic"
+        case "gemini", "google", "gemini-live", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
+        case "groq": return "Groq"
+        case "mistral": return "Mistral"
+        case "vercel": return "Vercel AI Gateway"
         case "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
-        default: return nil
+        // On this Mac. A server at another address is named by `localServer`.
+        case "", "fake", "ollama", "lmstudio", "vllm", "openai-compatible": return nil
+        default: return vendor
         }
     }
 

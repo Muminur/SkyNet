@@ -3,7 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Sequence
+from typing import AsyncGenerator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
@@ -40,6 +40,24 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     }
 
 
+def event_error(ev: dict) -> object:
+    """What a stream event says went wrong, None for nothing: its `error`
+    (some servers send null in every event), or the event itself (Mistral's
+    own error object)."""
+    if ev.get("error") is not None:
+        return ev["error"]
+    return ev if ev.get("object") == "error" else None
+
+
+def delta_text(content: object) -> str:
+    """The answer in a delta's `content`: a string, or a list of chunks while
+    a Mistral model reasons, of which only the text ones are the answer."""
+    if isinstance(content, list):
+        texts = (c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text")
+        return "".join(t for t in texts if isinstance(t, str))
+    return content if isinstance(content, str) else ""
+
+
 class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
@@ -60,7 +78,8 @@ class OpenAICompatibleProvider:
         # command line; off unless config keeps it on (is_ollama, create).
         self.think_off = think_off
         # Config reasoning_effort, only from create() below: the OpenRouter,
-        # DeepSeek and Vercel subclasses build their own and never send it.
+        # DeepSeek, Groq, Mistral and Vercel subclasses build their own and
+        # never send it.
         self.reasoning_effort = reasoning_effort.strip()
         self.model = model
         self.name = f"{self.vendor}:{model}"
@@ -90,7 +109,7 @@ class OpenAICompatibleProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
@@ -101,14 +120,13 @@ class OpenAICompatibleProvider:
             timing=self.timing,
             base_url=self.base_url,
         ):
-            if ev.get("error") is not None:  # some servers send null in every event
-                err = ev["error"]
+            if (err := event_error(ev)) is not None:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}", status=status_of(err))
             for choice in ev.get("choices") or []:
                 if choice.get("finish_reason"):
                     self.timing.finish(choice["finish_reason"])
-                text = (choice.get("delta") or {}).get("content")
+                text = delta_text((choice.get("delta") or {}).get("content"))
                 if text:
                     self.timing.mark_token()
                     yield text

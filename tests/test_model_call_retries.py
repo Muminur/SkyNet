@@ -27,6 +27,8 @@ from skynet.providers.base import Message, ProviderError, StreamTiming, status_o
 from skynet.providers.fake import FakeProvider
 from skynet.providers.gemini import GeminiProvider
 from skynet.providers.gemini_computer_use import GeminiComputerUseProvider
+from skynet.providers.groq import GroqProvider
+from skynet.providers.mistral import MistralProvider
 from skynet.providers.openai_compatible import OpenAICompatibleProvider
 from skynet.providers.openai_responses import OpenAIResponses
 from skynet.providers.vercel import VercelProvider
@@ -387,6 +389,8 @@ def adapter(api, url):
     return {
         "chat": lambda: OpenAICompatibleProvider(vendor="ollama", model="m", api_key=None, base_url=url),
         "vercel": lambda: VercelProvider(model="m", api_key=key, base_url=url),
+        "groq": lambda: GroqProvider(model="m", api_key=key, base_url=url),
+        "mistral": lambda: MistralProvider(model="m", api_key=key, base_url=url),
         "responses": lambda: OpenAIResponses(model="m", api_key=key, base_url=url),
         "anthropic": lambda: AnthropicProvider(model="m", api_key=key, base_url=url),
         "gemini": lambda: GeminiProvider(model="m", api_key=key, base_url=url),
@@ -425,6 +429,8 @@ async def read(provider):
 WORDS = {
     "chat": ("stop", "length", "content_filter"),
     "vercel": ("stop", "length", "content_filter"),
+    "groq": ("stop", "length", "content_filter"),
+    "mistral": ("stop", "model_length", "content_filter"),
     "responses": ("completed", "max_output_tokens", "content_filter"),
     "anthropic": ("end_turn", "max_tokens", "refusal"),
     "gemini": ("STOP", "MAX_TOKENS", "SAFETY"),
@@ -556,12 +562,34 @@ def test_a_responses_stream_that_closes_inside_an_event_broke_off():
         ({"type": "overloaded_error"}, 529),
         ({"code": 503, "status": "UNAVAILABLE"}, 503),
         ({"status": "RESOURCE_EXHAUSTED"}, 429),
+        ({"object": "error", "type": "rate_limited", "code": "1300"}, 429),
+        ({"object": "error", "type": "backend_out_of_capacity", "code": "3505"}, 429),
+        ({"object": "error", "type": "unreachable_backend", "code": "1100"}, 503),
+        ({"object": "error", "type": "x", "code": "1000", "raw_status_code": 503}, 503),
         ({"status": "INVALID_ARGUMENT"}, None),
         ("just words", None),
     ],
 )
 def test_an_error_event_stands_for_a_status(err, status):
     assert status_of(err) == status
+
+
+@pytest.mark.parametrize("api", ["mistral", "vercel"])
+def test_an_error_that_is_the_whole_event_fails_the_call(api):
+    """Mistral's own error object is the event itself, not under `error`."""
+    error = {"object": "error", "message": "Rate limit exceeded", "type": "rate_limited", "code": "1300"}
+    for event in (error, {"object": "error", "error": error}):
+        with Server((200, {}, f"data: {json.dumps(event)}\n\n".encode(), False)) as s:
+            with pytest.raises(ProviderError, match="Rate limit exceeded") as e:
+                asyncio.run(read(adapter(api, s.url)))
+        assert (e.value.status, transient_error(e.value)) == (429, True)
+
+
+def test_the_gateway_reads_an_answer_in_chunks():
+    content = [{"type": "thinking", "text": "click 9 9\n"}, {"type": "text", "text": "wait 5\n"}]
+    event = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+    with Server((200, {}, f"data: {json.dumps(event)}\n\n".encode(), False)) as s:
+        assert asyncio.run(read(adapter("vercel", s.url))) == "wait 5\n"
 
 
 def test_a_task_goes_through_a_rate_limit_and_a_cut_reply_over_http():
