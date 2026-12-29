@@ -94,7 +94,9 @@ with a newer client as it did before.
   before the stop also after Listening or a new request, until Paused or for 10
   seconds.
 - Drawings never post input and are never drawn over a password field.
-- A client without UI denies every `confirm.request`.
+- A client without UI denies every `confirm.request`. The Linux client asks in
+  the terminal it was started in, and denies when there is none, when no `yes`
+  is typed within 30 seconds, and when it could not run the line anyway.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
 ## Password fields
