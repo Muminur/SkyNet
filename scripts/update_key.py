@@ -134,7 +134,9 @@ def tagged(tag: str) -> tuple[str, str]:
             f"this clone has no tag {tag}. Run `git fetch origin tag {tag}`, look at the commit "
             f"(`git show {tag}`), and sign only if it is the one you released."
         )
-    commit, date, subject = done.stdout.rstrip("\n").split("\n", 2)
+    commit, date, subject = [*done.stdout.split("\n", 2), "", ""][:3]
+    # Anybody can write a subject: no control codes, which could repaint these lines.
+    subject = "".join(c if c.isprintable() else "?" for c in subject.strip()) or "(no subject)"
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise Refused(f"cannot read the commit of {tag}")
     kind = "not annotated and not signed"
@@ -250,11 +252,15 @@ def check_signature(data: bytes, signature: bytes, keys_file: Path) -> None:
         raise Refused(f"not signed by a key in {keys_file}")
 
 
-def replace(path: Path, data: bytes) -> None:
+def read_list(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def replace(path: Path, data: dict) -> None:
     """All of it or nothing, also when this is interrupted."""
     part = path.with_name(path.name + ".new")
     try:
-        part.write_bytes(data)
+        part.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         os.replace(part, path)
     finally:
         part.unlink(missing_ok=True)
@@ -268,9 +274,7 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
     check_folder(folder)
     key = folder / f"update-key-{key_id}.pem"
     update.load_keys(keys_file)  # refuses a damaged file
-    before = keys_file.read_bytes()
-    shipped = json.loads(before)
-    listed = key_id in [k.get("id") for k in shipped["keys"]]
+    listed = key_id in [k.get("id") for k in read_list(keys_file)["keys"]]
     if key.exists():
         todo = (
             f"To sign, use it as it is. For another key choose another --id, like {key_id[:7]}-2."
@@ -287,6 +291,7 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
         limit(folder)
     if not only_mine(folder):
         raise Refused(f"other users can open or own {folder}: choose a new folder on a drive with access limits (NTFS)")
+    entry = None
     fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
         try:
@@ -297,12 +302,14 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
             os.close(fd)
         public = public_key(key)
         sign(b"SkyNet", key)  # it works before anybody relies on it
-        shipped["keys"].append({"id": key_id, "ed25519": base64.b64encode(public).decode()})
-        replace(keys_file, (json.dumps(shipped, indent=2) + "\n").encode())
+        entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}
+        now = read_list(keys_file)  # again: another `new` may have added its key
+        replace(keys_file, now | {"keys": [*now["keys"], entry]})
     except BaseException:
         # In this order: never a listed key whose private half is gone.
-        if keys_file.read_bytes() != before:
-            replace(keys_file, before)
+        now = read_list(keys_file)
+        if entry in now["keys"]:
+            replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
         key.unlink()
         raise
     return key
