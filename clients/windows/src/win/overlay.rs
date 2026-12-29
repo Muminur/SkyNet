@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG,
+    CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG,
     PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
@@ -195,6 +195,17 @@ fn target_for(factory: &ID2D1Factory, dc: HDC, w: i32, h: i32) -> WinResult<ID2D
     }
 }
 
+/// Not in any picture of the screen: the model must see the app under the
+/// badge, and the badge's own way across the screen is no change of it. For a
+/// window that is not layered yet: Windows 10 and Server 2022 refuse it (error
+/// 8) for one that gets its pixels from UpdateLayeredWindow, and keep what was
+/// set before that. Windows before 10 2004 refuses it for any: the layer is
+/// then in the pictures, as it always was.
+fn keep_out_of_pictures(hwnd: HWND) {
+    // SAFETY: our own window.
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+}
+
 /// A layered window with its own bitmap and Direct2D target.
 struct Layer {
     /// Dropped before the canvas it draws into.
@@ -206,22 +217,9 @@ struct Layer {
     x: i32,
     y: i32,
     shown: bool,
-    /// Windows keeps it out of every picture of the screen.
-    unseen: bool,
 }
 
 impl Layer {
-    /// Not in any picture of the screen: the model must see the app under the
-    /// badge, and the badge's own way across the screen is no change of it.
-    /// Asked again until Windows takes it. Windows before 10 2004 never does:
-    /// the layer is then in the pictures, as it always was.
-    fn keep_out_of_pictures(&mut self) {
-        if !self.unseen {
-            // SAFETY: our own window.
-            self.unseen = unsafe { SetWindowDisplayAffinity(self.canvas.hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok();
-        }
-    }
-
     fn new(factory: &ID2D1Factory, x: i32, y: i32, w: i32, h: i32) -> WinResult<Layer> {
         // SAFETY: creating our own window, DC and bitmap; all released when
         // the canvas is dropped, on an error here too.
@@ -231,7 +229,7 @@ impl Layer {
             let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
             RegisterClassW(&wc); // a second registration fails harmlessly
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
                 w!("SkyNet overlay"),
                 WS_POPUP,
@@ -245,6 +243,9 @@ impl Layer {
                 None,
             )?;
             let mut canvas = Canvas { hwnd, ..Default::default() };
+            keep_out_of_pictures(hwnd);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
             let screen = GetDC(None);
             canvas.dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
@@ -264,9 +265,7 @@ impl Layer {
             canvas.bitmap = CreateDIBSection(Some(canvas.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             canvas.old = SelectObject(canvas.dc, canvas.bitmap.into());
             let rt = target_for(factory, canvas.dc, w, h)?;
-            let mut layer = Layer { rt, canvas, factory: factory.clone(), w, h, x, y, shown: false, unseen: false };
-            layer.keep_out_of_pictures();
-            Ok(layer)
+            Ok(Layer { rt, canvas, factory: factory.clone(), w, h, x, y, shown: false })
         }
     }
 
@@ -318,11 +317,9 @@ impl Layer {
             if put.is_err() {
                 return false;
             }
-            self.keep_out_of_pictures(); // before it is on screen, if Windows lets us
             if !self.shown {
                 let _ = ShowWindow(self.canvas.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
-                self.keep_out_of_pictures();
             }
             self.x = x;
             self.y = y;
@@ -829,10 +826,23 @@ mod tests {
         println!("DIAG layered, attributes, shown: exclude {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE));
         let mut p = Painter::new().unwrap();
         let h = p.buddy.canvas.hwnd;
-        println!("DIAG badge, made: {} {:?}", affinity(h), set(h, WDA_EXCLUDEFROMCAPTURE));
+        let toggled = make(WS_EX_LAYERED);
+        unsafe {
+            let _ = SetLayeredWindowAttributes(toggled, COLORREF(0), 255, LWA_ALPHA);
+            println!("DIAG toggled, attributes: {:?}", set(toggled, WDA_EXCLUDEFROMCAPTURE));
+            let ex = GetWindowLongPtrW(toggled, GWL_EXSTYLE);
+            SetWindowLongPtrW(toggled, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            println!("DIAG toggled, not layered: {}", affinity(toggled));
+            SetWindowLongPtrW(toggled, GWL_EXSTYLE, ex);
+            println!("DIAG toggled, layered again: {}", affinity(toggled));
+            let _ = DestroyWindow(toggled);
+        }
+        println!("DIAG badge, made: {}", affinity(h));
         println!("DIAG badge, painted {}", p.buddy.paint(10, 10, |_| {}));
+        println!("DIAG badge, after the paint: {}", affinity(h));
         println!("DIAG badge, shown: {} exclude {:?} monitor {:?}", affinity(h), set(h, WDA_EXCLUDEFROMCAPTURE), set(h, WDA_MONITOR));
         std::thread::sleep(Duration::from_millis(500));
+        println!("DIAG badge, later {}", affinity(h));
         println!("DIAG badge, later: exclude {:?}", set(h, WDA_EXCLUDEFROMCAPTURE));
         unsafe {
             let _ = DestroyWindow(plain);

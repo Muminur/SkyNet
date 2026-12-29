@@ -408,8 +408,14 @@ impl Stream {
         if !ask.resized || had != Some((p.size.Width, p.size.Height)) {
             self.resized = None;
         }
-        self.last = Some(img);
         self.taken = p.taken;
+        // Some Windows versions send pictures of a window that stands still:
+        // the same pixels are the same picture.
+        if self.last.as_ref() == Some(&img) {
+            times.same += 1;
+            return Ok(());
+        }
+        self.last = Some(img);
         self.serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

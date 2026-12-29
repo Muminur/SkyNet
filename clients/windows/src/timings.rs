@@ -37,8 +37,10 @@ pub struct Timings {
     /// picture had changed, so the finished one was used again.
     pub looks: u32,
     pub reused: u32,
-    /// Pixels fetched from the graphics card.
+    /// Pixels fetched from the graphics card, and how often they were the ones
+    /// that were there: some Windows versions send pictures of a still window.
     pub read: Span,
+    pub same: u32,
     /// Put together, scaled down and sampled for the change gate.
     pub compose: Span,
     pub encode: Span,
@@ -68,9 +70,9 @@ impl std::fmt::Display for Timings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} looks, {} unchanged; read back {}, composed {}, encoded {}; queued pictures older than the look {}, {} \
+            "{} looks, {} unchanged; read back {}, {} of them the same as before; composed {}, encoded {}; queued pictures older than the look {}, {} \
              replaced",
-            self.looks, self.reused, self.read, self.compose, self.encode, self.queued, self.replaced
+            self.looks, self.reused, self.read, self.same, self.compose, self.encode, self.queued, self.replaced
         )
     }
 }
