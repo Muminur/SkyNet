@@ -158,7 +158,7 @@ impl Drop for ForegroundLock {
 }
 
 /// The window is the bound instance's (same pid, same start time).
-fn owned_by(h: HWND, target: TargetBinding) -> bool {
+pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
@@ -679,7 +679,7 @@ const FOREIGN: &str = "input: post: that part of the app is drawn by another pro
                        elements instead";
 
 /// The window and its parents up to its top-level window, top-level first.
-fn ancestry(h: HWND) -> Vec<isize> {
+pub(super) fn ancestry(h: HWND) -> Vec<isize> {
     let mut chain = vec![h.0 as isize];
     let mut here = h;
     while chain.len() < winlist::MAX_DEPTH {

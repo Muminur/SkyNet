@@ -9,7 +9,8 @@
 //! frame host that draws every Store app.
 //!
 //! Acting never touches the pointer: InvokePattern, TogglePattern,
-//! SelectionItemPattern, ExpandCollapsePattern, ValuePattern.SetValue and
+//! SelectionItemPattern, ExpandCollapsePattern, ValuePattern.SetValue (in
+//! Background window messages for a classic edit, [`super::edit`]) and
 //! SetFocus on the element the session picked from the table, and as the last
 //! press choice LegacyIAccessible DoDefaultAction (classic Win32 controls with
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
@@ -26,7 +27,7 @@ use skynet_client_core::backend::{Accessibility, AxAction};
 use skynet_client_core::privacy::{AxNode, TargetBinding};
 use skynet_client_core::protocol::AxElement;
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 #[cfg(test)]
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -45,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::BSTR;
 
 use super::input::nothing_found;
-use super::probe;
+use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
@@ -89,8 +90,8 @@ static CALLS: Slots = Slots::new(3);
 
 const NO_TREE: &str = "uia: the app did not answer in time, so its elements could not be read";
 /// "uia: act:" is what the brain knows as an action that may have happened.
-const NOT_ACTED: &str = "uia: act: the app did not answer in time, so nothing was done";
-const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
+pub(super) const NOT_ACTED: &str = "uia: act: the app did not answer in time, so nothing was done";
+pub(super) const MAYBE_ACTED: &str = "uia: act: the app did not answer in time; the action may or may not have taken effect";
 
 const MAYBE_STOPPED: &str =
     "uia: act: stopped by the user before the app answered; the action may or may not have taken effect";
@@ -204,7 +205,8 @@ impl Accessibility for WinAx {
         if super::stop_watch(self.stop.clone())() {
             return Err(STOPPED_BY_USER.into());
         }
-        let reader = self.reader.take().ok_or("stale_target")?;
+        let mut reader = self.reader.take().ok_or("stale_target")?;
+        reader.stop = self.stop.clone();
         let (element, action) = (element.clone(), action.clone());
         let claim = Claim::default();
         let theirs = claim.clone();
@@ -229,6 +231,8 @@ impl Accessibility for WinAx {
 struct Reader {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
+    /// The person's Stop, for the action in progress.
+    stop: StopFlag,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     /// IsPassword is set.
@@ -278,6 +282,12 @@ struct Reader {
     /// Runs once, in `type #N`, right after the field's text was read.
     #[cfg(test)]
     after_value: Option<Box<dyn FnOnce()>>,
+    /// Run once, in `type #N` by messages: after the password check, and
+    /// right before the text goes out.
+    #[cfg(test)]
+    after_check: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    before_write: Option<Box<dyn FnOnce()>>,
     /// How often an element was asked for its own IsPassword.
     #[cfg(test)]
     own_asked: std::cell::Cell<usize>,
@@ -539,6 +549,7 @@ impl Reader {
             let any = uia.RawViewWalker().map_err(err("raw view"))?;
             Ok(Reader {
                 background,
+                stop: StopFlag::default(),
                 uia,
                 cache,
                 password,
@@ -570,6 +581,10 @@ impl Reader {
                 before_value: None,
                 #[cfg(test)]
                 after_value: None,
+                #[cfg(test)]
+                after_check: None,
+                #[cfg(test)]
+                before_write: None,
                 #[cfg(test)]
                 own_asked: Default::default(),
                 #[cfg(test)]
@@ -796,6 +811,20 @@ impl Reader {
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
+        if self.background && matches!(action, AxAction::Insert(_)) {
+            // SAFETY: a property read on a live element of the target.
+            let edit = unsafe { live.CurrentNativeWindowHandle() }
+                .ok()
+                .filter(|h| edit::is_classic(*h, target));
+            e.classic_edit = edit.is_some();
+            if let Some(h) = edit {
+                let act = uia::plan_act(&e, action, None, true)?;
+                if let UiaAct::EditText(text) = &act {
+                    self.type_by_message(&live, h, target, text, claim)?;
+                }
+                return Ok(act.via());
+            }
+        }
         e.patterns = Self::patterns(&live);
         // The current text, to append to. The password check comes last, right
         // before the value: anything asked in between is time for the field to
@@ -859,10 +888,41 @@ impl Reader {
                 UiaAct::SetValue(v) => live
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                UiaAct::EditText(_) => return Err("bad_command: element takes no text".into()), // done above
             }
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+
+    /// `text` at the end of the classic edit `h`, which is `live`.
+    fn type_by_message(
+        &mut self,
+        live: &IUIAutomationElement,
+        h: HWND,
+        target: TargetBinding,
+        text: &str,
+        claim: &Claim,
+    ) -> Result<(), String> {
+        let stopped = super::stop_watch(self.stop.clone());
+        #[cfg(test)]
+        let (mut after_check, mut before_write) = (self.after_check.take(), self.before_write.take());
+        let mut password = || {
+            let answer = self.live_password(live);
+            #[cfg(test)]
+            if let Some(f) = after_check.take() {
+                f();
+            }
+            answer
+        };
+        let mut begin = || {
+            #[cfg(test)]
+            if let Some(f) = before_write.take() {
+                f();
+            }
+            claim.begin()
+        };
+        edit::insert(h, target, text, &stopped, &mut password, &mut begin)
     }
 }
 
@@ -875,12 +935,13 @@ pub(super) mod tests {
     use std::process::{Child, ChildStdout, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, MutexGuard};
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
-        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
+        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetForegroundWindow, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
-        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_CHILD, WS_EX_NOACTIVATE,
+        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETTEXTLENGTH, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, w};
@@ -1307,7 +1368,7 @@ pub(super) mod tests {
     #[test]
     fn typing_by_element_asks_no_value_of_a_field_with_a_password_field_inside() {
         let window = TestWindow::open();
-        let mut reader = Reader::new(true).unwrap();
+        let mut reader = Reader::new(false).unwrap();
         let nodes = window.read(&mut reader);
         for id in [COMBO_ID, OUTER_ID] {
             let handle = window.stored(&reader, id).1.handle;
@@ -1326,7 +1387,7 @@ pub(super) mod tests {
     #[test]
     fn typing_by_element_asks_no_value_of_a_field_that_turned_into_a_password_field() {
         let window = TestWindow::open();
-        let mut reader = Reader::new(true).unwrap();
+        let mut reader = Reader::new(false).unwrap();
         let nodes = window.read(&mut reader);
         mask(window.control(TURNS_ID));
         assert_eq!(
@@ -1363,7 +1424,7 @@ pub(super) mod tests {
     #[test]
     fn typing_by_element_makes_the_password_check_last_before_the_value() {
         let window = TestWindow::open();
-        let mut reader = Reader::new(true).unwrap();
+        let mut reader = Reader::new(false).unwrap();
         let nodes = window.read(&mut reader);
         let field = window.control(TURNS_ID).0 as isize;
         reader.before_value = Some(Box::new(move || mask(probe::hwnd(field))));
@@ -1459,10 +1520,142 @@ pub(super) mod tests {
         }
     }
 
+    /// `type #N`, for a control a read lists now.
+    fn type_into(window: &TestWindow, reader: &mut Reader, id: i32, text: &str) -> Result<&'static str, String> {
+        let nodes = window.read(reader);
+        type_listed(window, reader, &nodes, id, text)
+    }
+
+    /// The same for one that the last read listed (`nodes`), whatever it is now.
+    fn type_listed(
+        window: &TestWindow,
+        reader: &mut Reader,
+        nodes: &[AxNode],
+        id: i32,
+        text: &str,
+    ) -> Result<&'static str, String> {
+        let (table, _) = element_table(nodes, window.target, [400, 300]);
+        let element = table.iter().find(|e| e.id.as_deref() == Some(&*id.to_string())).expect("it was listed");
+        reader.asked.clear();
+        reader.act(window.target, element, &AxAction::Insert(text.into()), &Claim::default())
+    }
+
+    fn units(h: HWND) -> usize {
+        // SAFETY: a message without pointers to the test's own window.
+        unsafe { SendMessageW(h, WM_GETTEXTLENGTH, None, None) }.0 as usize
+    }
+
+    #[test]
+    fn background_adds_text_to_a_classic_edit_by_message_without_reading_it() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        assert_eq!(type_into(&window, &mut reader, PLAIN_ID, " more \u{1F600}"), Ok("edit-message"));
+        assert!(reader.asked.is_empty(), "its text was requested");
+        // SAFETY: a plain query.
+        assert_ne!(probe::pid_of(unsafe { GetForegroundWindow() }), window.target.pid, "it came to the front");
+        window.read(&mut reader);
+        let now = window.stored(&reader, PLAIN_ID).1.value.clone();
+        assert_eq!(now, Some(format!("{PLAIN} more \u{1F600}")));
+        // Another kind of control goes through UI Automation as before.
+        assert_eq!(type_into(&window, &mut reader, COMBO_ID, "!"), Ok("ax-value"));
+    }
+
+    #[test]
+    fn a_classic_edit_that_takes_no_text_gets_none() {
+        const EM_SETREADONLY: u32 = 0x00CF;
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let edit = window.control(PLAIN_ID);
+        let before = units(edit);
+        let nodes = window.read(&mut reader);
+        let refused =
+            |reader: &mut Reader, text: &str| type_listed(&window, reader, &nodes, PLAIN_ID, text).unwrap_err();
+        assert!(refused(&mut reader, "one\ntwo").starts_with("bad_command: element takes no text"));
+        send(edit, EM_SETREADONLY, 1);
+        assert_eq!(refused(&mut reader, "x"), "bad_command: the field is read-only");
+        send(edit, EM_SETREADONLY, 0);
+        let stop = StopFlag::default();
+        reader.stop = stop.clone();
+        reader.after_check = Some(Box::new(move || stop.raise()));
+        assert_eq!(refused(&mut reader, "x"), STOPPED_BY_USER);
+        reader.stop = StopFlag::default();
+        // Masked, disabled and closed after the whole check: the last look sees it.
+        let turns = window.control(TURNS_ID);
+        let (length, masked) = (units(turns), turns.0 as isize);
+        reader.after_check = Some(Box::new(move || mask(probe::hwnd(masked))));
+        let typed = type_listed(&window, &mut reader, &nodes, TURNS_ID, "x");
+        assert_eq!(typed, Err(SECURE_FIELD_ELEMENT.into()));
+        assert_eq!(units(turns), length, "something was typed");
+        let raw = edit.0 as isize;
+        let top = window.top;
+        // SAFETY: the test's own window.
+        reader.after_check = Some(Box::new(move || unsafe {
+            let _ = EnableWindow(probe::hwnd(top), false);
+        }));
+        assert_eq!(refused(&mut reader, "x"), "element_disabled", "the window around it is");
+        // SAFETY: as above.
+        let _ = unsafe { EnableWindow(probe::hwnd(top), true) };
+        assert_eq!(units(edit), before, "something was typed");
+        reader.after_check = Some(Box::new(move || send(probe::hwnd(raw), WM_CLOSE, 0)));
+        let gone = refused(&mut reader, "x");
+        assert!([NOT_ACTED, "stale_target"].contains(&&*gone), "{gone}");
+    }
+
+    #[test]
+    fn a_classic_edit_with_a_password_field_inside_gets_no_text() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let outer = window.control(OUTER_ID);
+        let nodes = window.read(&mut reader);
+        mask(edit_inside(outer));
+        let typed = type_listed(&window, &mut reader, &nodes, OUTER_ID, "x");
+        assert_eq!(typed, Err(SECURE_FIELD_ELEMENT.into()));
+        assert_eq!(units(outer), 5);
+    }
+
+    #[test]
+    fn a_full_field_says_how_much_it_took() {
+        const EM_LIMITTEXT: u32 = 0x00C5;
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let edit = window.control(PLAIN_ID);
+        let before = units(edit);
+        send(edit, EM_LIMITTEXT, before + 5);
+        let e = type_into(&window, &mut reader, PLAIN_ID, "abcdefgh").unwrap_err();
+        assert_eq!(e, "uia: act: the field took only 5 of 8 characters: it is full");
+        assert_eq!(units(edit), before + 5);
+    }
+
+    /// The message is not answered in time: never "nothing was done", since
+    /// Windows does not say whether the app still gets it, and not sent twice.
+    #[test]
+    fn text_sent_to_an_app_that_hangs_may_have_been_typed() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let edit = window.control(PLAIN_ID);
+        let before = units(edit);
+        let hang = |ms: usize| -> Option<Box<dyn FnOnce()>> {
+            let top = window.top;
+            Some(Box::new(move || {
+                // SAFETY: a posted message without pointers to the test's own window.
+                unsafe { PostMessageW(Some(probe::hwnd(top)), HANG, WPARAM(ms), LPARAM(0)) }.unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }))
+        };
+        reader.before_write = hang(3_000);
+        assert_eq!(type_into(&window, &mut reader, PLAIN_ID, "late"), Err(MAYBE_ACTED.into()));
+        let late = units(edit); // answered once the app goes on
+        assert!([before, before + 4].contains(&late), "{late} after {before}: typed once at most");
+        // It hangs before the text goes out: nothing is sent.
+        reader.after_check = hang(3_000);
+        assert_eq!(type_into(&window, &mut reader, PLAIN_ID, "never"), Err(NOT_ACTED.into()));
+        assert_eq!(units(edit), late);
+    }
+
     #[test]
     fn typing_by_element_refuses_a_field_masked_after_its_text_was_read() {
         let window = TestWindow::open();
-        let mut reader = Reader::new(true).unwrap();
+        let mut reader = Reader::new(false).unwrap();
         let nodes = window.read(&mut reader);
         for (id, edit) in [
             (TURNS_ID, window.control(TURNS_ID)),
@@ -1850,7 +2043,7 @@ pub(super) mod tests {
     fn a_stop_ends_a_read_and_an_action_at_once_and_other_apps_are_read() {
         use std::sync::mpsc::{Receiver, channel};
         let window = TestWindow::open();
-        let mut ax = WinAx::new(true).unwrap();
+        let mut ax = WinAx::new(false).unwrap();
         let nodes = window.tree(&mut ax).unwrap();
         assert!(!ax.cut(), "all of it was read");
         let (table, _) = element_table(&nodes, window.target, [400, 300]);

@@ -16,6 +16,8 @@
 //! - `--close-on-tab`: a Tab that its own window gets closes it.
 //! - `--multiline`: the Name field is a multi-line edit (Return and Tab type
 //!   a line break and a tab).
+//! - `--read-only`: the Name field is read-only.
+//! - `--limit=N`: the Name field holds at most N characters.
 //! - `--group`: a group box with two radio buttons inside it, the group box
 //!   above them in the z-order (as a dialog lists it first).
 //! - `--maximized`: shown maximized (so minimizing it later keeps
@@ -84,7 +86,7 @@ mod app {
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
+        DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         GetClientRect, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
@@ -106,6 +108,7 @@ mod app {
     pub const LIST_ID: i32 = 7;
     /// EN_CHANGE (CommCtrl.h): an edit control's text changed.
     const EN_CHANGE: u32 = 0x0300;
+    const EM_LIMITTEXT: u32 = 0x00C5;
     const MK_LBUTTON: usize = 0x0001;
     /// `--report`: say what changed and which mouse messages arrived.
     static REPORT: AtomicBool = AtomicBool::new(false);
@@ -351,6 +354,7 @@ mod app {
         } else {
             0
         };
+        let read_only = if flag("--read-only") { ES_READONLY as u32 } else { 0 };
         let inactive = flag("--inactive");
         let maximized = if flag("--maximized") { WS_MAXIMIZE } else { WINDOW_STYLE(0) };
         // SAFETY: a plain Win32 window on this thread with its message loop.
@@ -386,7 +390,7 @@ mod app {
                 hwnd,
                 w!("EDIT"),
                 w!(""),
-                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32 | multiline,
+                (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32 | multiline | read_only,
                 NAME_ID,
                 [100, 12, 300, 26],
             )?;
@@ -441,6 +445,9 @@ mod app {
             let number = |flag: &str| -> Option<i32> {
                 std::env::args().skip(1).find_map(|a| a.strip_prefix(flag).and_then(|n| n.parse().ok()))
             };
+            if let Some(most) = number("--limit=") {
+                SendMessageW(GetDlgItem(Some(hwnd), NAME_ID)?, EM_LIMITTEXT, Some(WPARAM(most as usize)), None);
+            }
             for i in 0..number("--controls=").unwrap_or(0).clamp(0, 5000) {
                 child(hwnd, w!("STATIC"), w!("x"), 0, 1000 + i, [0, 400, 10, 10])?;
             }

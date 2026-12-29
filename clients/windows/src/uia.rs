@@ -129,6 +129,10 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// The live element is a classic edit control of the target
+    /// ([`crate::secure::edit_class`]). Known only while an action on it is
+    /// planned, never in a read.
+    pub classic_edit: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -230,6 +234,8 @@ pub enum UiaAct {
     Focus,
     /// ValuePattern.SetValue with the whole new value.
     SetValue(String),
+    /// Window messages that add the text at the end of a classic edit.
+    EditText(String),
 }
 
 impl UiaAct {
@@ -239,6 +245,7 @@ impl UiaAct {
             UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
             UiaAct::Focus => "ax-focus",
             UiaAct::SetValue(_) => "ax-value",
+            UiaAct::EditText(_) => "edit-message",
         }
     }
 }
@@ -387,11 +394,11 @@ pub fn kept_value(read: (bool, Option<String>), after: impl FnOnce() -> Option<b
 /// actions whose whole point is focusing are refused with a recoverable
 /// `background_focus` error the planner can work around (invoke by
 /// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely. A known limit:
-/// UI Automation's SetValue (`type #N`) on a classic edit brings the
-/// target window to the foreground (seen in every run of the real-desktop
-/// test, e2e_background.rs), so in Background a `type #N` may take the
-/// front from the person's window.
+/// them would break background element work entirely. But SetValue on a
+/// classic edit brings the target window to the foreground (seen in every
+/// run of the real-desktop test), so in Background such a field gets its
+/// text by window messages instead ([`UiaAct::EditText`]); its own text is
+/// not read for that.
 /// A password field is never acted on by element, confirmed or not
 /// ([`SECURE_FIELD_ELEMENT`]).
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
@@ -422,12 +429,55 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
+        AxAction::Insert(text) if background && e.classic_edit => UiaAct::EditText(text.clone()),
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
             UiaAct::SetValue(format!("{current}{text}"))
         }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
     })
+}
+
+/// `text` as a classic edit takes it in a message: a line break is CR LF
+/// there. A one-line field has none, and a zero would end the text early.
+/// (The start of the error is one the brain has a hint for: click the field
+/// and type there.)
+pub fn edit_text(text: &str, multiline: bool) -> Result<String, String> {
+    if text.contains('\0') || (!multiline && text.contains(['\r', '\n'])) {
+        return Err("bad_command: element takes no text with a line break or a zero character".into());
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"))
+}
+
+/// A classic edit around a text it was sent, by its own counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditCounts {
+    pub before: usize,
+    pub after: usize,
+    /// EM_GETLIMITTEXT.
+    pub limit: usize,
+    /// It counts UTF-16 units, and CR LF as two: user32's own edit, in a
+    /// Unicode window. A rich edit may count CR LF as one, an ANSI one bytes.
+    pub plain: bool,
+}
+
+/// Whether the field took all of `text` ([`edit_text`]). The app may change
+/// what its field gets (upper case, a mask), so how much was taken is told
+/// only where nothing else explains the counts: it is full to its limit.
+pub fn all_taken(text: &str, counts: EditCounts) -> Result<(), String> {
+    let EditCounts { before, after, limit, plain } = counts;
+    let units = text.encode_utf16().count();
+    let breaks = if plain { 0 } else { text.matches("\r\n").count() };
+    let grown = after.saturating_sub(before);
+    if grown >= units - breaks {
+        return Ok(());
+    }
+    // Characters and units are the same number only without these.
+    let countable = plain && units == text.chars().count() && !text.contains('\r');
+    if countable && limit > 0 && before + units > limit && after == before.max(limit) {
+        return Err(format!("uia: act: the field took only {grown} of {units} characters: it is full"));
+    }
+    Err("uia: act: the field did not take all of the text, or the app changed it".into())
 }
 
 /// The windows a list was made of, after a read that got `read` and no answer
@@ -845,6 +895,76 @@ mod tests {
             !property::CACHED.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+
+    fn edit(classic_edit: bool) -> UiaElement {
+        UiaElement {
+            control_type: control::EDIT,
+            patterns: Patterns { value: true, ..Default::default() },
+            classic_edit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn background_types_into_a_classic_edit_by_message() {
+        let insert = AxAction::Insert("lo".into());
+        let act = plan_act(&edit(true), &insert, None, true).unwrap();
+        assert_eq!((act.via(), act), ("edit-message", UiaAct::EditText("lo".into())), "without its text");
+    }
+
+    #[test]
+    fn drive_and_other_controls_still_set_the_value() {
+        let insert = AxAction::Insert("lo".into());
+        for (classic, background) in [(true, false), (false, true), (false, false)] {
+            let act = plan_act(&edit(classic), &insert, Some("hel"), background).unwrap();
+            assert_eq!(act, UiaAct::SetValue("hello".into()));
+        }
+    }
+
+    #[test]
+    fn a_password_field_is_refused_before_any_message() {
+        let field = UiaElement { is_password: true, ..edit(true) };
+        assert_eq!(plan_act(&field, &AxAction::Insert("x".into()), None, true), Err(SECURE_FIELD_ELEMENT.into()));
+    }
+
+    #[test]
+    fn a_classic_edit_gets_its_line_breaks_as_it_keeps_them() {
+        assert_eq!(edit_text("a\nb\r\nc\rd", true).unwrap(), "a\r\nb\r\nc\r\nd");
+        assert_eq!(edit_text("a\tb", false).unwrap(), "a\tb");
+        for (text, multiline) in [("a\n", false), ("a\rb", false), ("a\0b", true)] {
+            let e = edit_text(text, multiline).unwrap_err();
+            assert!(e.starts_with("bad_command: element takes no text"), "the brain knows this start: {e}");
+        }
+    }
+
+    #[test]
+    fn how_much_a_field_took_is_told_only_when_it_is_certain() {
+        let counts = |before, after, limit| EditCounts { before, after, limit, plain: true };
+        let unsure = Err("uia: act: the field did not take all of the text, or the app changed it".to_string());
+        let only = |n, of| Err(format!("uia: act: the field took only {n} of {of} characters: it is full"));
+        assert_eq!(all_taken("abcdefgh", counts(0, 8, 30_000)), Ok(()));
+        assert_eq!(all_taken("abcdefgh", counts(0, 10, 30_000)), Ok(()), "a mask added two");
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 5)), only(5, 8));
+        assert_eq!(all_taken("abcdefgh", counts(3, 5, 5)), only(2, 8));
+        assert_eq!(all_taken("abcdefgh", counts(5, 5, 5)), only(0, 8));
+        assert_eq!(all_taken("abcdefgh", counts(9, 9, 5)), only(0, 8), "longer than its limit already");
+        // Shorter for another reason: the app changed it.
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 30_000)), unsure);
+        assert_eq!(all_taken("abcdefgh", counts(0, 4, 5)), unsure);
+        assert_eq!(all_taken("abcdefgh", counts(6, 0, 30_000)), unsure, "it was emptied");
+        assert_eq!(all_taken("abcdefgh", counts(0, 5, 0)), unsure);
+        // UTF-16: two units for one character; a line break is two.
+        let face = "a\u{1F600}b";
+        assert_eq!(all_taken(face, counts(0, 4, 30_000)), Ok(()));
+        assert_eq!(all_taken(face, counts(0, 3, 3)), unsure);
+        assert_eq!(all_taken("a\r\nb", counts(0, 4, 30_000)), Ok(()));
+        assert_eq!(all_taken("a\r\nb", counts(0, 3, 3)), unsure);
+        // A rich edit may count a line break as one, and its limit otherwise.
+        let rich = |after, limit| EditCounts { before: 0, after, limit, plain: false };
+        assert_eq!(all_taken("a\r\nb", rich(3, 30_000)), Ok(()));
+        assert_eq!(all_taken("a\r\nb", rich(2, 30_000)), unsure);
+        assert_eq!(all_taken("abcdefgh", rich(5, 5)), unsure);
     }
 
     #[test]
