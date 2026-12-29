@@ -171,6 +171,11 @@ const RECOVERY_MESSAGES: &[(&str, &str)] = &[
          the user for the number if you do not have it.",
     ),
     (
+        "bad_command: the field is not on the screen",
+        "that field cannot be seen in the app's window, so nothing was typed. Use the field the screenshot shows, or \
+         scroll to it first.",
+    ),
+    (
         "uia: act:",
         "the app reported an error for that element action, but the action may already have taken effect (its \
          dialog may have closed, or the call timed out). Look at the new screenshot first. Only if it shows the \
@@ -4340,6 +4345,7 @@ mod tests {
             NO_MODIFIERS,
             "bad_command: element takes no text",
             "bad_command: the field takes digits only",
+            "bad_command: the field is not on the screen",
             "no_target_app",
             "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed",
             "off_target_app: Background acts only in Notepad.",

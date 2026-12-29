@@ -508,7 +508,7 @@ pub fn password_refusal(error: &str) -> bool {
 
 /// Fixed `bad_command` sentences of the Rust clients (core and windows) that
 /// carry no part of the line: safe to show or keep as they are.
-pub const SAFE_BAD_COMMANDS: [&str; 31] = [
+pub const SAFE_BAD_COMMANDS: [&str; 32] = [
     FOCUS_CHANGED,
     FOCUS_MOVED,
     SECURE_FIELD_KEYS,
@@ -526,6 +526,7 @@ pub const SAFE_BAD_COMMANDS: [&str; 31] = [
     "bad_command: element has no press action",
     "bad_command: the field is read-only",
     "bad_command: the field takes digits only",
+    "bad_command: the field is not on the screen",
     "bad_command: no point for the click",
     "bad_command: no point for the scroll",
     "bad_command: point outside the frame",
