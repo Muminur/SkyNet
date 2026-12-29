@@ -6,7 +6,8 @@
     python3 scripts/ci/release.py publish <dist>   upload the checked files and make the release public
 
 Settings come from the environment GitHub gives every step, plus PUBLISH
-("true" for a release, anything else for a dry run), and GH_TOKEN for `gh`.
+("true" for a release, anything else for a dry run), GH_TOKEN for `gh`, and for
+ready and publish SUMS_SHA256 and MANIFEST_SHA256 from the gather job.
 
 A published file is never replaced: people have checked its SHA-256. The files
 go up one by one, so the release is a hidden draft until all of them are there.
@@ -336,6 +337,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     ref, tag, repo = (os.environ[k] for k in ("GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY"))
     try:
+        if args.cmd in ("ready", "publish"):
+            # Also right before publishing: the attestation's own code ran since the first look.
+            told = {release_files.SUMS: "SUMS_SHA256", release_files.MANIFEST: "MANIFEST_SHA256"}
+            if bad := [
+                p for f, env in told.items() for p in release_files.pinned(args.dist, f, os.environ.get(env, ""))
+            ]:
+                raise Refused("\n".join(bad))
         if args.cmd == "plan":
             publishing = os.environ.get("PUBLISH") == "true"
             out = plan(ROOT, ref, tag, repo, publishing)

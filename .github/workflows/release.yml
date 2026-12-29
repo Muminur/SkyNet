@@ -274,9 +274,20 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
+      # This job may hold the certificate, so it should take the Python that is on
+      # GitHub's image already. If it is not there any more, it is downloaded.
+      - name: Warn if the image has another Python by now
+        env:
+          VERSION: "3.13.17"
+        run: |
+          if [ ! -d "$RUNNER_TOOL_CACHE/Python/$VERSION" ]; then
+            echo "::warning::Python $VERSION is not on the image any more. Change it here, in the tests and in CONTRIBUTING.md to one that is:"
+            ls "$RUNNER_TOOL_CACHE/Python"
+          fi
+
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.13.17" # exact, as on GitHub's image: this job may hold the certificate
+          python-version: "3.13.17"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -454,27 +465,14 @@ jobs:
       contents: write # the release and its files
       id-token: write # signs the attestation
       attestations: write # stores it
+    env:
+      SUMS_SHA256: ${{ needs.gather.outputs.sums_sha256 }}
+      MANIFEST_SHA256: ${{ needs.gather.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-          path: dist
-
-      # First of all, by what the gather job said: any job of the run could have
-      # replaced the artifact, with checksums and a manifest that fit it.
-      - name: Check that these are the files that were gathered and nothing else
-        env:
-          SUMS_SHA256: ${{ needs.gather.outputs.sums_sha256 }}
-          MANIFEST_SHA256: ${{ needs.gather.outputs.manifest_sha256 }}
-        run: |
-          python3 scripts/ci/release_files.py check dist --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
-          cd dist
-          sha256sum --check --strict SHA256SUMS.txt
 
       - name: Check that the tag still names the commit that was built
         env:
@@ -484,6 +482,19 @@ jobs:
             echo "::error::$TAG moved after the builds started: they are from $BUILT. Nothing was published."
             exit 1
           fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # By what the gather job said: any job of the run could have
+      # replaced the artifact, with checksums and a manifest that fit it.
+      - name: Check that these are the files that were gathered and nothing else
+        run: |
+          python3 scripts/ci/release_files.py check dist --sums-sha256 "$SUMS_SHA256" --manifest-sha256 "$MANIFEST_SHA256"
+          cd dist
+          sha256sum --check --strict SHA256SUMS.txt
 
       # Before the attestation: none for files that will not be published.
       - name: Check that the release can take them

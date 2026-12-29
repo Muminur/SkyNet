@@ -272,24 +272,27 @@ def test_the_downloads_have_the_names_the_installer_asks_for():
 def test_release_yml_releases_dist_only_after_the_check():
     job = JOBS["release"]
     assert "          name: release\n          path: dist\n" in job
-    # The files are the gather job's; the tag is still the commit that was built;
+    # The tag is still the commit that was built; the files are the gather job's;
     # GitHub can take them; only then an attestation, and only then publishing.
     steps = (
+        '!= "$BUILT"',
         "python3 scripts/ci/release_files.py check dist --sums-sha256",
         "sha256sum --check --strict SHA256SUMS.txt",
-        '!= "$BUILT"',
         "python3 scripts/ci/release.py ready dist",
         "subject-path: dist/*",
         "python3 scripts/ci/release.py publish dist",
     )
     places = [job.index(step) for step in steps]
     assert places == sorted(places)
-    # The check comes right after the download, and by what the gather job said.
-    checkout, download, check, *_ = steps_of("release")
+    # No script of the tag's commit runs before that commit is known to be the
+    # built one. The files are checked right after the download, by what gather said.
+    checkout, tag, download, check, *_ = steps_of("release")
     assert "actions/checkout@" in checkout and "actions/download-artifact@" in download
+    assert "git rev-parse HEAD" in tag and "scripts/" not in tag
     for output, option in (("sums_sha256", "--sums-sha256"), ("manifest_sha256", "--manifest-sha256")):
         name = output.upper()
-        assert f"          {name}: ${{{{ needs.gather.outputs.{output} }}}}\n" in check
+        # For the whole job: release.py looks again before it publishes.
+        assert f"\n      {name}: ${{{{ needs.gather.outputs.{output} }}}}\n" in JOBS["release"].split("    steps:")[0]
         assert f'{option} "${name}"' in check
         assert f"      {output}: ${{{{ steps.gather.outputs.{output} }}}}\n" in JOBS["gather"]
     assert "\n        id: gather\n" in JOBS["gather"]
@@ -376,6 +379,7 @@ def test_the_job_that_signs_builds_nothing_and_starts_nothing_of_the_app():
         assert "actions/cache" not in job
     runs = re.findall(r"^        run: (.*(?:\n          .*)*)", sign, re.M)
     assert [run.splitlines()[0] for run in runs] == [
+        "|",
         'python3 scripts/ci/macos_app.py unpack app-from-build/SkyNet.app.tar build/dmg/stage --sha256 "$SHA256"',
         "python3 scripts/ci/macos_signing.py run -- scripts/build_dmg.sh --finish",
         "python3 scripts/ci/macos_signing.py cleanup",
@@ -387,6 +391,8 @@ def test_the_job_that_signs_builds_nothing_and_starts_nothing_of_the_app():
     assert "check_dmg" not in sign and "make " not in sign and "pip" not in sign and "./.github/actions" not in sign
     used = re.findall(r"uses: ([\w/-]+)@", sign)
     assert used == ["actions/checkout", "actions/setup-python", "actions/download-artifact", "actions/upload-artifact"]
+    # Said while there is time to change the version: on a dry run too.
+    assert '"$RUNNER_TOOL_CACHE/Python/$VERSION"' in sign and f'VERSION: "{PYTHON}"' in sign and "::warning::" in sign
     # Before the secrets come: the app the build job made, by its checksum.
     assert "SHA256: ${{ needs.macos-app.outputs.sha256 }}" in sign
     assert "sha256: ${{ steps.pack.outputs.sha256 }}" in build

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -377,7 +378,9 @@ def hub(monkeypatch):
 
 
 @pytest.fixture
-def dist(tmp_path):
+def dist(tmp_path, monkeypatch):
+    for name in ("SUMS_SHA256", "MANIFEST_SHA256"):
+        monkeypatch.setenv(name, "")  # so that it is put back after the test
     folder = tmp_path / "dist"
     folder.mkdir()
     for name in files.INSTALLERS:
@@ -390,6 +393,13 @@ def dist(tmp_path):
 
 def remanifest(folder: Path) -> None:
     (folder / files.MANIFEST).write_bytes(files.update_key.manifest(TAG, "2026-12-20T10:00:00Z", folder))
+    gathered(folder)
+
+
+def gathered(folder: Path) -> None:
+    """The gather job made this folder, and told these two checksums."""
+    os.environ["SUMS_SHA256"] = files.sha256(folder / files.SUMS)
+    os.environ["MANIFEST_SHA256"] = files.sha256(folder / files.MANIFEST)
 
 
 @pytest.fixture
@@ -672,6 +682,7 @@ def test_a_release_whose_mac_app_another_team_signed_is_never_published(hub, run
     (release.ROOT / release.macos_signing.TEAM_FILE).write_text(file)
     raw = files.update_key.manifest(TAG, "2026-12-20T10:00:00Z", dist, signed)
     (dist / files.MANIFEST).write_bytes(raw)
+    gathered(dist)
     for command in (lambda: release.main(["ready", str(dist)]), run):
         assert command() == 1
         said = capsys.readouterr().out
@@ -679,6 +690,25 @@ def test_a_release_whose_mac_app_another_team_signed_is_never_published(hub, run
     assert hub.releases == []
     (release.ROOT / release.macos_signing.TEAM_FILE).write_text(signed or "")
     assert run() == 0
+
+
+@pytest.mark.parametrize("how", ["swapped", "not told"])
+def test_only_what_the_gather_job_made_is_published(hub, run, dist, capsys, how, monkeypatch):
+    """Files that fit each other are not enough: something may have written them since."""
+    if how == "swapped":
+        told = dict(os.environ)
+        (dist / "SkyNet-macOS.dmg").write_bytes(b"another, unsigned")
+        sums = "".join(f"{files.sha256(dist / n)}  {n}\n" for n in files.INSTALLERS)
+        (dist / files.SUMS).write_text(sums, newline="\n")
+        remanifest(dist)
+        assert files.problems(dist) == []
+        os.environ.update({k: told[k] for k in ("SUMS_SHA256", "MANIFEST_SHA256")})
+    else:
+        monkeypatch.delenv("MANIFEST_SHA256")
+    for command in (lambda: release.main(["ready", str(dist)]), run):
+        assert command() == 1
+        assert "gather job" in capsys.readouterr().out
+    assert hub.releases == []
 
 
 def test_two_releases_for_one_tag_are_refused(hub, run):
