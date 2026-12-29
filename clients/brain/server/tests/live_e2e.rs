@@ -472,7 +472,7 @@ fn a_refused_realtime_session_says_why() {
 /// stays in use.
 #[test]
 fn a_failed_move_keeps_the_old_gemini_socket() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (listener, _ours) = listener_to_drop();
     let port = listener.local_addr().unwrap().port();
     let mock = std::thread::spawn(move || {
         let (mut ws, _, _) = accept(&listener);
@@ -963,6 +963,20 @@ fn a_frame_taken_after_an_action_goes_before_its_result() {
     mock.join().unwrap();
 }
 
+/// A listener whose port stays closed once it is dropped: it is below those
+/// the systems hand out (from 32768 on), and another run of these tests leaves
+/// it alone while the second listener, 6000 above it, is there.
+fn listener_to_drop() -> (TcpListener, TcpListener) {
+    let first = std::process::id() % 6000;
+    (0..6000)
+        .find_map(|n| {
+            let port = 20000 + ((first + n) % 6000) as u16;
+            let ours = TcpListener::bind(("127.0.0.1", port + 6000)).ok()?;
+            Some((TcpListener::bind(("127.0.0.1", port)).ok()?, ours))
+        })
+        .expect("a free port from 20000 to 25999")
+}
+
 /// The network is gone for `wait`, the socket with it, and then there again.
 fn away(listener: TcpListener, ws: WebSocket<TcpStream>, wait: Duration) -> TcpListener {
     let at = listener.local_addr().unwrap();
@@ -977,7 +991,7 @@ fn away(listener: TcpListener, ws: WebSocket<TcpStream>, wait: Duration) -> TcpL
 /// any sound from before.
 #[test]
 fn gemini_live_outlasts_ten_seconds_without_a_network() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (listener, _ours) = listener_to_drop();
     let port = listener.local_addr().unwrap().port();
     let mock = std::thread::spawn(move || {
         let (mut ws, _, _) = accept(&listener);
@@ -1205,10 +1219,9 @@ const GEMINI_NEEDS_CONSENT: &str =
 /// A loopback address nothing listens on: a Live start that gets past the
 /// checks fails there, and never reaches a real provider.
 fn closed_url() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    format!("http://127.0.0.1:{port}/v1")
+    // Not one that was free a moment ago, which another test may have by now:
+    // no system hands out one this low.
+    "http://127.0.0.1:1/v1".into()
 }
 
 /// Both keys, push to talk on this computer (the onboarding default), and
