@@ -30,6 +30,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "groq": ["GROQ_API_KEY"],
+    "mistral": ["MISTRAL_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
@@ -46,6 +47,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
     "groq": "https://api.groq.com/openai/v1",
+    "mistral": "https://api.mistral.ai/v1",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
@@ -201,7 +203,7 @@ class Config:
     # file, SKYNET_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int = 4000  # room to think and still answer
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
@@ -280,7 +282,7 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenRouter, DeepSeek, Groq, Mistral and Vercel never send it.
     reasoning_effort: str = ""
 
     # storage

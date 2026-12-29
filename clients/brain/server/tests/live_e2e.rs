@@ -90,7 +90,7 @@ impl Raw {
         ws.get_ref().set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let mut r = Raw { ws, seq: 0, seen: vec![], binary: 0, voice: vec![], tree: ax_tree() };
         r.send("session.create", json!({"client": "test/0.1", "modes": ["dry-run", mode], "mode": mode,
-            "capabilities": capabilities,
+            "capabilities": capabilities, "drive_consent": mode == "drive",
             "displays": [{"id": 1, "width_pt": 1280.0, "height_pt": 800.0, "scale": 1.0, "origin": [0.0, 0.0]}]}));
         r.until(|m| m["type"] == "session.created").unwrap();
         r
@@ -1159,6 +1159,9 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
         gemini_call(&mut ws, "c2a", "find", json!({"target": "Next"}));
         let r = gemini_call(&mut ws, "c2b", "act", json!({"lines": ["click 50 125"]}));
         assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
+        // What the model writes after a line is not what SkyNet found there.
+        let r = gemini_call(&mut ws, "c2f", "act", json!({"lines": ["double @\"Delete\" (button \"Cancel\")"]}));
+        assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
         // Nor is anything clicked through a menu: not its target, nor a point near it.
         let r = gemini_call(&mut ws, "c2c", "find", json!({"target": "Report"}));
         assert_eq!(r["covered_by"], "menuitem 'Rename'", "{r}");
@@ -1202,9 +1205,50 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
     let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
     assert_eq!(ask["data"]["summary"], "click 50 125 (button \"Delete all files\")", "{ask}");
     r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
+    let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
+    assert_eq!(ask["data"]["summary"], "double 50 100 (button \"Delete\")", "{ask}");
+    r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
     let lines = r.wait_lines(2);
     assert_eq!(lines, ["scroll 50 140 0 300", "click 50 140"]);
     mock.join().unwrap();
+}
+
+/// In Drive the person takes the mouse while the model decides its next step:
+/// the client is told to look out for that ("Thinking"), and the next call
+/// does nothing.
+#[test]
+fn a_takeover_between_two_live_steps_refuses_the_next_call() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stopped, on_stop) = std::sync::mpsc::channel::<()>();
+    let mock = std::thread::spawn(move || {
+        let (mut ws, _, _) = accept(&listener);
+        read_json(&mut ws);
+        send(&mut ws, json!({"setupComplete": {}}));
+        read_until(&mut ws, &mut vec![], |v| v["realtimeInput"].get("video").is_some());
+        send(&mut ws, json!({"serverContent": {"inputTranscription": {"text": "go to the end"}}}));
+        let r = gemini_call(&mut ws, "c1", "act", json!({"lines": ["scroll @\"Result one\" 0 300"]}));
+        assert_eq!(r["ok"], true, "{r}");
+        on_stop.recv_timeout(Duration::from_secs(30)).unwrap();
+        let r = gemini_call(&mut ws, "c2", "act", json!({"lines": ["scroll @\"Result one\" 0 300"]}));
+        assert!(r["error"].as_str().unwrap().starts_with("stopped by the user"), "{r}");
+    });
+    let b = brain(&[
+        ("GEMINI_API_KEY", "gm-test-key-0123456789".into()),
+        ("SKYNET_GEMINI_BASE_URL", format!("http://127.0.0.1:{port}/v1beta")),
+        ("SKYNET_DECIDER", "fake".into()),
+        ("SKYNET_DRIVE_ALLOWED", "1".into()),
+    ]);
+    let mut r = Raw::connect_in(&b, json!(["ax.query"]), "drive");
+    r.send("live.start", json!({}));
+    r.until(|m| m["type"] == "live.state").unwrap();
+    r.frame();
+    r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Thinking").unwrap();
+    r.send("computer.input.nack", json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    r.until(|m| m["type"] == "computer.label.updated" && m["data"]["label"] == "Paused").unwrap();
+    stopped.send(()).unwrap();
+    mock.join().unwrap();
+    assert_eq!(r.lines().len(), 1, "{:?}", r.lines());
 }
 
 // ---------------------------------------------------------------- Live with speech on this computer

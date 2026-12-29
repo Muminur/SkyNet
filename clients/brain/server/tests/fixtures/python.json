@@ -1686,6 +1686,11 @@
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx"
+  ],
+  [
+   "bad key gsk_abcdefghijklmnopqrstuvwx. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
+   "bad key [redacted]. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
+   "bad key [redacted]. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting"
   ]
  ],
  "local": [
@@ -1802,6 +1807,30 @@
   [
    "{\"type\": \"overloaded_error\"}",
    "overloaded_error"
+  ],
+  [
+   "{\"object\": \"error\", \"message\": \"Rate limit exceeded\", \"type\": \"rate_limited\", \"code\": \"1300\"}",
+   "Rate limit exceeded (1300)"
+  ],
+  [
+   "{\"detail\": \"Invalid API Key\"}",
+   "Invalid API Key"
+  ],
+  [
+   "{\"detail\": [{\"type\": \"extra_forbidden\", \"loc\": [\"body\", \"store\"], \"msg\": \"Extra inputs are not permitted\", \"input\": \"text of the screen\"}, {\"loc\": [\"body\", \"messages\", 0, \"content\"], \"msg\": \"Field required\"}, {\"msg\": \"x\"}, {\"input\": \"text of the screen\"}]}",
+   "body.store: Extra inputs are not permitted; body.messages.0.content: Field required; x; invalid request"
+  ],
+  [
+   "{\"object\": \"error\", \"message\": {\"detail\": [{\"loc\": [\"body\", \"messages\", 0], \"msg\": \"Extra inputs are not permitted\", \"input\": \"text of the screen\"}]}, \"type\": \"invalid_request_error\"}",
+   "body.messages.0: Extra inputs are not permitted"
+  ],
+  [
+   "{\"detail\": [\"text of the screen\", {\"msg\": \"x\"}]}",
+   "invalid request; x"
+  ],
+  [
+   "{\"message\": \"both\", \"detail\": \"not this\"}",
+   "both"
   ]
  ],
  "jpeg_b64": "/9hmYWtlLWpwZWf/2Q==",
@@ -32363,6 +32392,982 @@
      "include_usage": true
     }
    }
+  ]
+ },
+ "groq": {
+  "qwen/qwen3.8-27b": [
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": "do it"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   }
+  ],
+  "openai/gpt-oss-20b": [
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": "do it"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       }
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   }
+  ]
+ },
+ "mistral": {
+  "payload": {
+   "mistral-small-latest": [
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": "do it"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    },
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    },
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    },
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    },
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    },
+    {
+     "model": "mistral-small-latest",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "none"
+    }
+   ],
+   "mistral-large-4-0": [
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": "do it"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    },
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    },
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    },
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    },
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    },
+    {
+     "model": "mistral-large-4-0",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2,
+     "reasoning_effort": "low"
+    }
+   ],
+   "mistral-5-flash": [
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": "do it"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    },
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    },
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        },
+        {
+         "type": "text",
+         "text": "do it"
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    },
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    },
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    },
+    {
+     "model": "mistral-5-flash",
+     "messages": [
+      {
+       "role": "system",
+       "content": "SYS"
+      },
+      {
+       "role": "user",
+       "content": [
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MA=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,MQ=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mg=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,Mw=="
+         }
+        },
+        {
+         "type": "image_url",
+         "image_url": {
+          "url": "data:image/jpeg;base64,NA=="
+         }
+        }
+       ]
+      }
+     ],
+     "stream": true,
+     "max_tokens": 600,
+     "temperature": 0.2
+    }
+   ]
+  },
+  "effort": [
+   [
+    "mistral-small-latest",
+    "none"
+   ],
+   [
+    "mistral-small-2603",
+    "none"
+   ],
+   [
+    "mistral-small-4-0-26-03",
+    "none"
+   ],
+   [
+    "Mistral-Medium-3-5",
+    "none"
+   ],
+   [
+    "mistral-medium-latest",
+    "none"
+   ],
+   [
+    "mistral-medium-2508",
+    null
+   ],
+   [
+    "mistral-large",
+    "low"
+   ],
+   [
+    "mistral-large-latest",
+    "low"
+   ],
+   [
+    "mistral-large-4",
+    "low"
+   ],
+   [
+    "mistral-large-4-0",
+    "low"
+   ],
+   [
+    "mistral-large-2512",
+    null
+   ],
+   [
+    "ministral-14b-latest",
+    null
+   ],
+   [
+    "mistral-5-flash",
+    null
+   ],
+   [
+    "zai-glm-5-3",
+    null
+   ],
+   [
+    "m",
+    null
+   ]
   ]
  },
  "systemone": {

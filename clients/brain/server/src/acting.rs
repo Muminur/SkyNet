@@ -54,7 +54,18 @@ pub fn lock_path() -> PathBuf {
     crate::config::home().join(".skynet").join(FILE_NAME)
 }
 
+/// In this crate's own tests, which post nothing: never the lock of the
+/// person's SkyNet, and one for each test (as in `tests/conftest.py`).
+#[cfg(test)]
+pub fn acquire() -> Result<ActingLock, AgentActing> {
+    let dir = std::env::temp_dir().join(format!("skynet-acting-{}", crate::ids::hex128()));
+    let lock = acquire_at(&dir.join(FILE_NAME));
+    let _ = std::fs::remove_dir_all(dir);
+    lock
+}
+
 /// Take the acting lock, or say at once why not.
+#[cfg(not(test))]
 pub fn acquire() -> Result<ActingLock, AgentActing> {
     acquire_at(&lock_path())
 }

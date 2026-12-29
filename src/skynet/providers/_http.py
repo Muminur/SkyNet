@@ -62,6 +62,15 @@ async def aclose_all() -> None:
         await _clients.pop(key)[1].aclose()
 
 
+def _field_error(item: object) -> str:
+    if not isinstance(item, dict):
+        return "invalid request"
+    loc = item.get("loc")
+    parts = [str(p) for p in loc if type(p) in (str, int)] if isinstance(loc, list) else []
+    msg = item.get("msg")
+    return ": ".join(t for t in (".".join(parts), msg if isinstance(msg, str) else "") if t) or "invalid request"
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
@@ -71,7 +80,16 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
         err = data.get("error", data) if isinstance(data, dict) else data
         if isinstance(err, list) and err and isinstance(err[0], dict):
             err = err[0].get("error", err[0])
-        if isinstance(err, dict):
+        said = err.get("message") if isinstance(err, dict) else None
+        # Under `message` too: some servers put the whole object there.
+        holder = said if isinstance(said, dict) else err if isinstance(err, dict) and not said else {}
+        detail = holder.get("detail")
+        if isinstance(detail, str) and detail:
+            text = detail  # Mistral's 401, and any FastAPI server
+        elif isinstance(detail, list) and detail:
+            # Its 422: which field, and why; never `input`, which is the request's own.
+            text = "; ".join(_field_error(d) for d in detail)
+        elif isinstance(err, dict):
             text = str(err.get("message") or err.get("type") or err.get("status") or err)
             code = err.get("code") or err.get("status")
             if isinstance(code, (str, int)) and str(code) not in text:
