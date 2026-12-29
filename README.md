@@ -102,7 +102,7 @@ You need macOS 14 or later on Apple silicon. The app is unsigned and Apple has n
 3. **Allow it.** Open **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about SkyNet. If the button is not there, try to open SkyNet again first.
 4. **Confirm** that you want to open it. macOS may ask for your password. After that it opens like any other app.
 
-Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet starts in Background mode, not in Dry-run, and shares the whole screen by default while it runs.** Choose Dry-run in the app if you only want to see a plan.
+Setup then asks for the macOS permissions SkyNet needs and lets you pick a model. **On a Mac, SkyNet shares the whole screen by default while it runs.** A new install starts in Dry-run: it plans, and clicks nothing until you pick another mode. Version 0.3.1 and older start in Background mode, which acts: choose Dry-run there if you only want to see a plan. An update does not change the mode you use.
 
 ### 🐧 Download for Linux (preview)
 
