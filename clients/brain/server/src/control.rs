@@ -864,14 +864,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, v: Value| std::fs::write(dir.join(name), v.to_string()).unwrap();
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = |l: &TcpListener| l.local_addr().unwrap().port();
-        write("control-1.json", json!({"port": port(&closed), "token": "t"}));
-        write("control-2.json", json!({"port": port(&live), "token": "t"})); // an older brain that runs
+        let port = live.local_addr().unwrap().port();
+        let closed = 1; // too low to be handed to another test
+        write("control-1.json", json!({"port": closed, "token": "t"}));
+        write("control-2.json", json!({"port": port, "token": "t"})); // an older brain that runs
         // A pid, but no start time that could be read: `sweep` keeps it, and so does this.
-        write("control-3.json", json!({"port": port(&closed), "token": "t", "pid": 1, "started": null}));
-        write("other.json", json!({"port": port(&closed), "token": "t"}));
-        drop(closed);
+        write("control-3.json", json!({"port": closed, "token": "t", "pid": 1, "started": null}));
+        write("other.json", json!({"port": closed, "token": "t"}));
         assert_eq!(sweep_without_pid(&dir), [dir.join("control-1.json")]);
         for n in ["control-2.json", "control-3.json", "other.json"] {
             assert!(dir.join(n).exists(), "{n} kept");
@@ -1047,10 +1046,7 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_no_brain() {
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let ep = endpoint_at(port);
+        let ep = endpoint_at(1); // too low to be handed to another test
         assert_eq!(within(10, move || request_to(&ep, "observe", &Map::new())), None);
     }
 
