@@ -806,50 +806,6 @@ mod tests {
         now
     }
 
-    /// TEMPORARY: what this Windows says, step by step.
-    #[test]
-    fn diagnose_the_affinity() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            LWA_ALPHA, SetLayeredWindowAttributes, WDA_MONITOR, WINDOW_EX_STYLE,
-        };
-        let set = |h, a| unsafe { SetWindowDisplayAffinity(h, a) }.map_err(|e| e.to_string());
-        let make = |ex| unsafe {
-            CreateWindowExW(ex, w!("STATIC"), w!("x"), WS_POPUP, 0, 0, 50, 50, None, None, None, None).unwrap()
-        };
-        let plain = make(WINDOW_EX_STYLE(0));
-        println!("DIAG plain hidden: exclude {:?} monitor {:?}", set(plain, WDA_EXCLUDEFROMCAPTURE), set(plain, WDA_MONITOR));
-        let layered = make(WS_EX_LAYERED);
-        println!("DIAG layered, no look: exclude {:?} monitor {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE), set(layered, WDA_MONITOR));
-        let _ = unsafe { SetLayeredWindowAttributes(layered, COLORREF(0), 255, LWA_ALPHA) };
-        println!("DIAG layered, attributes: exclude {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE));
-        let _ = unsafe { ShowWindow(layered, SW_SHOWNOACTIVATE) };
-        println!("DIAG layered, attributes, shown: exclude {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE));
-        let mut p = Painter::new().unwrap();
-        let h = p.buddy.canvas.hwnd;
-        let toggled = make(WS_EX_LAYERED);
-        unsafe {
-            let _ = SetLayeredWindowAttributes(toggled, COLORREF(0), 255, LWA_ALPHA);
-            println!("DIAG toggled, attributes: {:?}", set(toggled, WDA_EXCLUDEFROMCAPTURE));
-            let ex = GetWindowLongPtrW(toggled, GWL_EXSTYLE);
-            SetWindowLongPtrW(toggled, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
-            println!("DIAG toggled, not layered: {}", affinity(toggled));
-            SetWindowLongPtrW(toggled, GWL_EXSTYLE, ex);
-            println!("DIAG toggled, layered again: {}", affinity(toggled));
-            let _ = DestroyWindow(toggled);
-        }
-        println!("DIAG badge, made: {}", affinity(h));
-        println!("DIAG badge, painted {}", p.buddy.paint(10, 10, |_| {}));
-        println!("DIAG badge, after the paint: {}", affinity(h));
-        println!("DIAG badge, shown: {} exclude {:?} monitor {:?}", affinity(h), set(h, WDA_EXCLUDEFROMCAPTURE), set(h, WDA_MONITOR));
-        std::thread::sleep(Duration::from_millis(500));
-        println!("DIAG badge, later {}", affinity(h));
-        println!("DIAG badge, later: exclude {:?}", set(h, WDA_EXCLUDEFROMCAPTURE));
-        unsafe {
-            let _ = DestroyWindow(plain);
-            let _ = DestroyWindow(layered);
-        }
-    }
-
     #[test]
     fn neither_layer_is_in_pictures_of_the_screen() {
         let mut p = Painter::new().unwrap();

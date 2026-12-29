@@ -74,7 +74,7 @@ mod app {
 
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        COLOR_WINDOW, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, HBRUSH, ReleaseDC,
+        COLOR_WINDOW, CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, HBRUSH, InvalidateRect, ReleaseDC,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -242,6 +242,7 @@ mod app {
                         SHOW => {
                             let _ = KillTimer(Some(hwnd), SHOW);
                             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                            let _ = InvalidateRect(Some(hwnd), None, true);
                             say("painted");
                         }
                         _ => {

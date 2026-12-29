@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowDisplayAffinity,
     MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowPos,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WNDCLASSW, WS_EX_NOACTIVATE,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_EX_LAYERED, GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, PostMessageW, WM_APP, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
@@ -284,9 +284,19 @@ fn affinity(w: &RawWindow) -> u32 {
     now
 }
 
-fn set_affinity(w: &RawWindow, to: WINDOW_DISPLAY_AFFINITY) {
+/// Lets Windows capture one of the overlay's layers again. Windows 10 and
+/// Server 2022 take that only while the window is not layered, which also
+/// takes its picture away: it has to be painted again after this.
+fn let_be_captured(w: &RawWindow) {
+    let h = probe::hwnd(w.hwnd);
     // SAFETY: this process's own window.
-    unsafe { SetWindowDisplayAffinity(probe::hwnd(w.hwnd), to) }.expect("SetWindowDisplayAffinity");
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+        SetWindowDisplayAffinity(h, WDA_NONE).expect("SetWindowDisplayAffinity");
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
+    }
+    assert_eq!(affinity(w), WDA_NONE.0);
 }
 
 #[test]
@@ -346,8 +356,9 @@ fn the_badge_and_the_drawings_are_on_screen_but_in_no_frame() {
     };
     assert_eq!(count("as SkyNet shows them"), (0, 0), "SkyNet is in its own picture");
     // The same places, once Windows may capture the layers: they are there.
-    set_affinity(&badge, WDA_NONE);
-    set_affinity(&drawings, WDA_NONE);
+    let_be_captured(&badge);
+    let_be_captured(&drawings);
+    overlay.update(&scene, 0.1, Companion::Error, None); // both are painted again
     let (b, d) = count("with the affinity taken off");
     assert!(b > 300 && d > 300, "the test looks at the wrong place: {b}, {d}");
 }
@@ -444,15 +455,39 @@ fn a_window_that_never_painted_covers_nothing_and_holds_nothing_up() {
     // It paints at last: it is in the next frame.
     fx.wait_for("painted");
     let end = Instant::now() + Duration::from_secs(8);
+    let mut notes = Vec::new();
     loop {
         pump(100);
         let (_, region) = fx.look(&mut c);
+        notes.extend(c.notes());
         if pixel(&c, region, alone) == [255, 255, 255] {
             break;
         }
-        assert!(Instant::now() < end, "its first picture never came");
+        assert!(Instant::now() < end, "its first picture never came: {notes:?}, {:?}", pixel(&c, region, alone));
     }
-    assert!(c.notes().iter().any(|n| n.contains("is captured now")));
+    assert!(notes.iter().any(|n| n.contains("is captured now")), "{notes:?}");
+}
+
+#[test]
+fn a_window_the_app_opens_over_its_own_is_in_the_next_frame() {
+    let Some(_desktop) = enabled() else { return };
+    let fx = Fixture::start(&[]);
+    let mut c = WinCapture::new(Some(fx.target)).unwrap();
+    // On the button of the window that opens, and on the bare main window before that.
+    let pixel = |c: &WinCapture, region: [f64; 4]| {
+        at(c.pixels().expect("not encoded yet"), 230 - region[0] as i32, 204 - region[1] as i32)
+    };
+    let (_, region) = fx.look(&mut c);
+    assert_eq!(pixel(&c, region), [255, 255, 255]);
+    // SAFETY: a message for the fixture this test started (its module doc says what it does).
+    unsafe { PostMessageW(Some(fx.hwnd), WM_APP, WPARAM(2), LPARAM(0)) }.unwrap();
+    fx.wait_for("opened");
+    pump(200);
+    let begun = Instant::now();
+    let (look, region) = fx.look(&mut c);
+    eprintln!("the look at two windows took {:?}; notes {:?}", begun.elapsed(), c.notes());
+    assert_ne!(pixel(&c, region), [255, 255, 255], "the window it opened is not in the frame");
+    assert!(look.blind.is_empty());
 }
 
 /// The time in the fixture's clock strip, as ms before `now`: negative when
