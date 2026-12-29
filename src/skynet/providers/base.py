@@ -226,6 +226,8 @@ class Provider(Protocol):
     name: str  # "openai:gpt-6.1-terra"
     supports_images: bool
     supports_audio_in: bool
+    # Optional: `max_images`, the most images one request may carry. The
+    # planner reads it and says in its text what it left out.
 
     def stream(
         self,

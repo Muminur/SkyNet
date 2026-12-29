@@ -103,6 +103,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(_START + r"sk-[A-Za-z0-9_\-]{8,}"), MARK),
     # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
     (re.compile(_START + r"xox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
+    # Groq keys
+    (re.compile(_START + r"gsk_[A-Za-z0-9]{20,}"), MARK),
     # Vercel AI Gateway keys
     (re.compile(_START + r"vck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys

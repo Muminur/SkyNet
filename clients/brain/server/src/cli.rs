@@ -116,6 +116,9 @@ pub fn models_local(cfg: &Config, vendor: &str, json_out: bool, out: &mut dyn Wr
     }
 }
 
+/// A model that thinks first still gets to its one word.
+const PING_TOKENS: u32 = 1000;
+
 /// A tiny text request through a provider: (ok, the line doctor prints).
 pub fn ping(spec: &str, cfg: &Config) -> (bool, String) {
     let run = || -> Result<(String, f64, f64), String> {
@@ -123,7 +126,7 @@ pub fn ping(spec: &str, cfg: &Config) -> (bool, String) {
         let req = crate::provider::Request {
             messages: vec![crate::provider::Message::new("user", "Reply with the single word: ok")],
             images: vec![],
-            max_tokens: 20,
+            max_tokens: PING_TOKENS,
             timeout: None,
         };
         let t0 = Instant::now();
@@ -135,7 +138,7 @@ pub fn ping(spec: &str, cfg: &Config) -> (bool, String) {
         Ok((text, first.unwrap_or(0.0), t0.elapsed().as_secs_f64() * 1000.0))
     };
     match run() {
-        Ok((text, _, _)) if text.trim().is_empty() => (false, "FAIL no text returned within the 20-token ping limit".into()),
+        Ok((text, _, _)) if text.trim().is_empty() => (false, format!("FAIL no text returned within the {PING_TOKENS}-token ping limit")),
         Ok((text, first, total)) => {
             let reply: String = text.trim().chars().take(20).collect();
             (true, format!("ok  first token {first:.0} ms, total {total:.0} ms, reply {}", skynet_pycompat::text::repr(&reply)))

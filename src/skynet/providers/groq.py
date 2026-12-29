@@ -1,6 +1,7 @@
 """Groq Chat Completions (OpenAI format), streamed.
 
-`groq:qwen/qwen3.8-27b` is Groq's vision model (console.groq.com/docs/vision)."""
+`groq:qwen/qwen3.8-27b` is Groq's vision model (console.groq.com/docs/vision),
+a preview there: it may change or go at short notice."""
 
 from __future__ import annotations
 
@@ -9,12 +10,12 @@ from typing import Sequence
 from .base import Frame, Message, ProviderError
 from .openai_compatible import OpenAICompatibleProvider
 
-# Groq's vision model takes at most 3 images per request (the same page).
-MAX_IMAGES = 3
+VISION_MODEL = "qwen/qwen3.8-27b"
 
 
 class GroqProvider(OpenAICompatibleProvider):
     vendor = "groq"
+    max_images = 3  # per request, Groq's vision model (the same page)
 
     def headers(self) -> dict[str, str]:
         if not self._key:
@@ -22,9 +23,13 @@ class GroqProvider(OpenAICompatibleProvider):
         return super().headers()
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = super().payload(messages, images[-MAX_IMAGES:], max_tokens)  # the newest
+        p = super().payload(messages, images, max_tokens)
         del p["stream_options"]
         p["max_completion_tokens"] = p.pop("max_tokens")  # Groq deprecated max_tokens
+        if self.model == VISION_MODEL:
+            # Groq's pages disagree on whether it thinks unless told. It would
+            # delay the first command and use up the reply.
+            p["reasoning_effort"] = "none"
         return p
 
 

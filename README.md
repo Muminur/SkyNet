@@ -371,7 +371,7 @@ The model step in setup offers **OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek
 | `gemini:<model>` | Google Gemini, streamed |
 | `openrouter:<model id>` | any model on OpenRouter |
 | `deepseek:<model>` | DeepSeek, streamed |
-| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only) |
+| `groq:<model>` | Groq's OpenAI-compatible endpoint (up to version 0.3.1 on Windows only). Its one vision model open to everyone, `qwen/qwen3.8-27b`, is a preview at Groq: it may change or go at short notice |
 | `mistral:<model>` | Mistral, for example `mistral:mistral-small-latest` (after version 0.3.1). Tested with stand-ins only, not yet with a Mistral account, so setup and the model list do not offer it: choose Custom in Settings > Models and type it |
 | `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:` | local or self-hosted servers, no key needed. At an `http://` address, a model gets up to 5 minutes to load before its first word |
 | `vercel:<model>` | Vercel AI Gateway |

@@ -536,6 +536,27 @@ fn structured_decisions_from_any_provider() {
 }
 
 #[test]
+fn groq_and_mistral_answer_decisions() {
+    let answer = r#"{"answers": [{"name": "step_done", "type": "predicate", "probability": 0.8}]}"#;
+    for (vendor, model, limit) in
+        [("groq", "qwen/qwen3.8-27b", "max_completion_tokens"), ("mistral", "mistral-small-latest", "max_tokens")]
+    {
+        let m = serve(vec![sse(&[json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]})], true)]);
+        let cfg = skynet_brain::Config {
+            base_urls: [(vendor.to_string(), format!("{}/v1", m.base))].into_iter().collect(),
+            // Cargo sets this for every test run; the mock server ignores the key.
+            key_envs: [(vendor.to_string(), vec!["CARGO_PKG_NAME".to_string()])].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut d = skynet_brain::decider::get_decider(&format!("structured:{vendor}:{model}"), &cfg).unwrap();
+        assert_eq!(d.decide(&[step_done()], "t", &[image()], None).unwrap()[0].probability, Some(0.8));
+        let body = m.requests.lock().unwrap()[0].json();
+        assert_eq!((body[limit].clone(), body["reasoning_effort"].clone()), (json!(4000), json!("none")), "{vendor}");
+        assert!(body.get("stream_options").is_none());
+    }
+}
+
+#[test]
 fn vercel_gateway_tool_calls_and_payloads_match_python() {
     let f = fixtures();
     let click: &[&str] = &["x", "y"];
@@ -571,8 +592,14 @@ fn bodies(p: &ChatCompletions) -> Vec<Value> {
 
 #[test]
 fn groq_payloads_match_python() {
-    let p = ChatCompletions::new("groq", "qwen/qwen3.8-27b", Some(KEY.into()), "http://127.0.0.1:9/v1", true, "high");
-    assert_eq!(json!(bodies(&p)), fixtures()["groq"]);
+    let f = fixtures()["groq"].clone();
+    assert_eq!(f.as_object().unwrap().len(), 2);
+    for (model, want) in f.as_object().unwrap() {
+        let p = ChatCompletions::new("groq", model, Some(KEY.into()), "http://127.0.0.1:9/v1", true, "high");
+        assert_eq!(json!(bodies(&p)), *want, "{model}");
+        // Which images to leave out is the planner's to say, in its text.
+        assert_eq!(p.max_images(), Some(3));
+    }
 }
 
 #[test]
@@ -600,7 +627,7 @@ fn mistral_streams_its_answer_and_never_its_reasoning() {
         &[
             delta(json!("")),
             delta(json!([think])),
-            delta(json!([think, {"type": "text", "text": "click 1 "}])),
+            delta(json!([think, {"type": "reference", "text": "click 8 8\n"}, {"type": "text", "text": "click 1 "}])),
             json!({"choices": [{"index": 0, "delta": {"content": "2\n"}, "finish_reason": "stop"}],
                    "usage": {"prompt_tokens": 19, "completion_tokens": 7, "total_tokens": 26}}),
         ],

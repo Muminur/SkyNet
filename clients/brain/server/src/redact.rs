@@ -149,6 +149,7 @@ fn patterns() -> &'static Patterns {
                 ),
                 (re(&format!(r"({START})sk-[A-Za-z0-9_\-]{{8,}}")), ""),
                 (re(&format!(r"({START})xox[abposr]-[A-Za-z0-9\-]{{8,}}")), ""),
+                (re(&format!(r"({START})gsk_[A-Za-z0-9]{{20,}}")), ""),
                 (re(&format!(r"({START})vck_[A-Za-z0-9_\-]{{16,}}")), ""),
                 (re(&format!(r"({START})AIza[0-9A-Za-z_\-]{{30,}}")), ""),
                 // Gemini auth keys (AI Studio's keys since May 2026): "AQ." and a

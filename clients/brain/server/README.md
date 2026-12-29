@@ -98,8 +98,10 @@ a line `---`), `SKYNET_FAKE_ANSWERS` the `fake` decider.
 
 Providers: `openai:`, `anthropic:`/`claude:`, `gemini:`/`google:`,
 `openrouter:`, `deepseek:`, `groq:` (Groq's OpenAI-compatible endpoint; the
-apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, which takes at most
-3 images a request), `mistral:` (tested with stand-ins only, for example
+apps offer `groq:qwen/qwen3.8-27b`, Groq's vision model, a preview there
+that may change or go at short notice; it takes at most 3 images a request, so
+the screenshot always goes, surplus `inspect` zooms do not, and the model is
+told which), `mistral:` (tested with stand-ins only, for example
 `mistral:mistral-small-latest`; Mistral Small 4 and Medium 3.5 are asked not
 to reason first and Large 4 to reason little, and an effort a model refuses is
 left out; what any other model reasons counts toward `SKYNET_MAX_TOKENS`;
@@ -942,7 +944,7 @@ All offline; every URL is http://127.0.0.1.
   `clock.report` carries the same clocks as Python's: one report when the
   line ran, one more when the app's answer was seen. `input_tokens` and `output_tokens` are what a chat-completions
   server reports at the end of its stream (`openrouter:`, `deepseek:`,
-  `mistral:`, `vercel:`, local servers), and null for the other providers, for a server
+  `vercel:`, local servers; for `mistral:` untested, its pages disagree), and null for the other providers, for a server
   that reports none and for a turn that ended early. `cached_tokens` (how
   many of the input tokens came from the provider's cache) and `served_by`
   (`openrouter:` only) are there only when they were reported.

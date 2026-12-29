@@ -1686,6 +1686,11 @@
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
    "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx"
+  ],
+  [
+   "bad key gsk_abcdefghijklmnopqrstuvwx. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
+   "bad key [redacted]. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
+   "bad key [redacted]. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting"
   ]
  ],
  "local": [
@@ -32389,160 +32394,370 @@
    }
   ]
  },
- "groq": [
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    },
-    {
-     "role": "user",
-     "content": "do it"
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  },
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    },
-    {
-     "role": "user",
-     "content": [
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+ "groq": {
+  "qwen/qwen3.8-27b": [
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": "do it"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
        }
-      },
-      {
-       "type": "text",
-       "text": "do it"
-      }
-     ]
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  },
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    },
-    {
-     "role": "user",
-     "content": [
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,Mg=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
        }
-      },
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,Mw=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
        }
-      },
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,NA=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   },
+   {
+    "model": "qwen/qwen3.8-27b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
        }
-      },
-      {
-       "type": "text",
-       "text": "do it"
-      }
-     ]
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  },
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  },
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    },
-    {
-     "role": "user",
-     "content": [
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600,
+    "reasoning_effort": "none"
+   }
+  ],
+  "openai/gpt-oss-20b": [
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": "do it"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
        }
-      }
-     ]
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  },
-  {
-   "model": "qwen/qwen3.8-27b",
-   "messages": [
-    {
-     "role": "system",
-     "content": "SYS"
-    },
-    {
-     "role": "user",
-     "content": [
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,Mg=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "do it"
        }
-      },
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,Mw=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,/9hmYWtlLWpwZWf/2Q=="
+        }
        }
-      },
-      {
-       "type": "image_url",
-       "image_url": {
-        "url": "data:image/jpeg;base64,NA=="
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   },
+   {
+    "model": "openai/gpt-oss-20b",
+    "messages": [
+     {
+      "role": "system",
+      "content": "SYS"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,MQ=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,Mw=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/jpeg;base64,NA=="
+        }
        }
-      }
-     ]
-    }
-   ],
-   "stream": true,
-   "temperature": 0.2,
-   "max_completion_tokens": 600
-  }
- ],
+      ]
+     }
+    ],
+    "stream": true,
+    "temperature": 0.2,
+    "max_completion_tokens": 600
+   }
+  ]
+ },
  "mistral": {
   "payload": {
    "mistral-small-latest": [

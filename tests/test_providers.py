@@ -4,10 +4,14 @@ import json
 import httpx
 import pytest
 
+from skynet.brain.loop import BrainConfig
+from skynet.cli import DEFAULT_PING_MODELS
 from skynet.config import Config, load_config, split_spec
 from skynet.decide import get_decider
+from skynet.decide.base import step_done
 from skynet.providers import _http, get_provider
 from skynet.providers.base import Message, ProviderError, transient_error
+from skynet.providers.openai_compatible import delta_text
 from skynet.types import Frame
 
 FRAME = Frame(b"jpg", 4, 2, 0.0)
@@ -157,7 +161,7 @@ def test_groq_stream(mock, monkeypatch):
     )
     p = get_provider("groq:qwen/qwen3.8-27b", cfg_with(monkeypatch, GROQ_API_KEY="q"))
     assert p.name == "groq:qwen/qwen3.8-27b"
-    assert "".join(collect(p, images=[Frame(b"%d" % i, 4, 2, 0.0) for i in range(5)])) == "click 1 2\n"
+    assert "".join(collect(p)) == "click 1 2\n"
     assert p.timing.cut is None
     assert str(seen[0].url) == "https://api.groq.com/openai/v1/chat/completions"
     assert seen[0].headers["authorization"] == "Bearer q"
@@ -165,8 +169,11 @@ def test_groq_stream(mock, monkeypatch):
     assert body["max_completion_tokens"] == 50
     assert "max_tokens" not in body and "stream_options" not in body
     parts = body["messages"][-1]["content"]
-    shown = [x["image_url"]["url"] for x in parts if x["type"] == "image_url"]
-    assert shown == [Frame(b"%d" % i, 4, 2, 0.0).data_url() for i in (2, 3, 4)]  # at most 3: the newest
+    assert parts[0]["image_url"]["url"] == FRAME.data_url()
+    # Which images to leave out is the planner's to say, in its text.
+    assert p.max_images == 3 and len(p.payload(MSGS, [FRAME] * 5, 9)["messages"][-1]["content"]) == 6
+    assert body["reasoning_effort"] == "none"  # thinking would use up the reply
+    assert "reasoning_effort" not in get_provider("groq:openai/gpt-oss-20b", Config()).payload(MSGS, [], 9)
     assert parts[-1] == {"type": "text", "text": "do it"}
 
 
@@ -208,6 +215,30 @@ def test_mistral_stream(mock, monkeypatch):
     assert set(body) == {"model", "messages", "stream", "max_tokens", "temperature", "reasoning_effort"}
     assert body["reasoning_effort"] == "none" and body["max_tokens"] == 50
     assert body["messages"][-1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+@pytest.mark.parametrize("vendor", ["groq", "mistral"])
+def test_groq_and_mistral_answer_decisions(mock, monkeypatch, vendor):
+    reply = '{"answers": [{"name": "step_done", "type": "predicate", "probability": 0.8}]}'
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}]))
+    cfg = cfg_with(monkeypatch, **{f"{vendor.upper()}_API_KEY": "k"})
+    decider = get_decider(f"structured:{DEFAULT_PING_MODELS[vendor]}", cfg)
+    answers = asyncio.run(decider.decide([step_done()], text="t", images=[FRAME]))
+    assert answers[0].probability == 0.8
+    body = json.loads(seen[0].content)
+    assert body["reasoning_effort"] == "none" and "stream_options" not in body
+    # Room to think and still answer, as in the Rust brain.
+    assert body["max_completion_tokens" if vendor == "groq" else "max_tokens"] == 4000
+
+
+def test_a_model_that_reasons_has_room_to_answer():
+    assert Config().max_tokens == BrainConfig().max_tokens == 4000
+
+
+def test_only_text_chunks_are_the_answer():
+    chunks = [{"type": "thinking", "text": "click 9 9\n"}, {"type": "text", "text": "click 1 2\n"}, {"text": "x"}, 7]
+    assert delta_text(chunks) == "click 1 2\n"
+    assert delta_text(None) == delta_text(7) == ""
 
 
 def test_mistral_asks_again_without_an_effort_the_model_refuses(mock, monkeypatch):

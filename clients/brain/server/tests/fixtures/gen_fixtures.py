@@ -197,6 +197,7 @@ for text in [
     "\u5bc6AQ.Ab3dEf6hIj9kLm2nOp5qRs8t\u5bc6AIzaSyA1234567890123456789012345678901\u5bc6",
     "\u5bc6Signature=abcdef123456\u5bc6eyJhbGciOiJI.eyJzdWIi.abcdEFGH\u5bc6vck_abcdefghijklmnopqrst",
     "task-abcdefghijkl FAQ.abcdefghijklmnopqrstuvwx",
+    "bad key gsk_abcdefghijklmnopqrstuvwx. Try gsk_short, msgsk_abcdefghijklmnopqrstuvwx or gsk_name_of_a_long_setting",
 ]:
     out["redact"].append([text, redact.redact(text), redact.redact_provider_text(text)])
 for body in [b'{"error": {"message": "Invalid key sk-abcdefghijklmnopqrst", "code": "invalid_api_key"}}',
@@ -934,7 +935,8 @@ def _bodies(provider):
             for m in (msgs, [Message("system", "SYS")]) for images in ([], [img], _five)]
 
 
-out["groq"] = _bodies(GQ.GroqProvider("qwen/qwen3.8-27b", "k", "http://127.0.0.1:9/v1"))
+out["groq"] = {m: _bodies(GQ.GroqProvider(m, "k", "http://127.0.0.1:9/v1"))
+               for m in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")}
 out["mistral"] = {
     "payload": {m: _bodies(MI.MistralProvider(m, "k", "http://127.0.0.1:9/v1"))
                 for m in ("mistral-small-latest", "mistral-large-4-0", "mistral-5-flash")},

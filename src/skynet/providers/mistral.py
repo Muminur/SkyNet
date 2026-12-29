@@ -3,7 +3,8 @@
 `mistral:mistral-small-latest` reads images and can answer without reasoning
 first. Mistral refuses a request with a field it does not know ("Extra inputs
 are not permitted"), so nothing but what its API reference lists is sent: no
-`stream_options` (the last event has the token counts without it)."""
+`stream_options`. Whether the token counts come without it is untested: the
+chat completion page shows them, the known limitations page says they do not."""
 
 from __future__ import annotations
 

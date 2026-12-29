@@ -174,6 +174,11 @@ pub trait Provider: Send {
     fn coordinate_space(&self) -> &str {
         PIXELS
     }
+    /// The most images one request may carry; None: not known to be limited.
+    /// The planner reads it and says in its text what it left out.
+    fn max_images(&self) -> Option<usize> {
+        None
+    }
     /// The reply as text deltas, in order. An Err ends the reply.
     fn stream(&mut self, req: &Request) -> Result<Stream<'_>, CallError>;
     /// Who answered the last `stream`, and its token counts, where the
@@ -471,15 +476,18 @@ pub const GROQ_DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
 pub const GROQ_MAX_IMAGES: usize = 3;
 
 /// `chat_payload` for Groq: `max_completion_tokens` (Groq deprecated
-/// `max_tokens`), no `stream_options`, and the newest [`GROQ_MAX_IMAGES`]
-/// frames as OpenAI-style `image_url` parts.
+/// `max_tokens`) and no `stream_options`. Its vision model is told not to
+/// think: Groq's pages disagree on whether it does unless told, and it would
+/// delay the first command and use up the reply.
 pub fn groq_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32) -> Value {
-    let images = &images[images.len().saturating_sub(GROQ_MAX_IMAGES)..];
     let mut p = chat_payload(model, messages, images, max_tokens);
     if let Value::Object(o) = &mut p {
         o.remove("max_tokens");
         o.remove("stream_options");
         o.insert("max_completion_tokens".into(), json!(max_tokens));
+        if model == GROQ_DEFAULT_MODEL {
+            o.insert("reasoning_effort".into(), json!("none"));
+        }
     }
     p
 }
@@ -502,8 +510,9 @@ pub fn mistral_effort(model: &str) -> Option<&'static str> {
 }
 
 /// `chat_payload` for Mistral, which refuses a request with a field it does
-/// not know ("Extra inputs are not permitted"): no `stream_options` (the last
-/// event has the token counts without it).
+/// not know ("Extra inputs are not permitted"): no `stream_options`. Whether
+/// the token counts come without it is untested: the chat completion page
+/// shows them, the known limitations page says they do not.
 pub fn mistral_payload(model: &str, messages: &[Message], images: &[Image], max_tokens: u32, effort: Option<&str>) -> Value {
     let mut p = chat_payload(model, messages, images, max_tokens);
     if let Value::Object(o) = &mut p {
@@ -844,6 +853,10 @@ impl Provider for ChatCompletions {
 
     fn coordinate_space(&self) -> &str {
         self.space
+    }
+
+    fn max_images(&self) -> Option<usize> {
+        (self.flavor == Flavor::Groq).then_some(GROQ_MAX_IMAGES)
     }
 
     fn cut(&self) -> Option<Cut> {
@@ -1581,14 +1594,10 @@ mod tests {
         assert_eq!(Config::default().base_url("groq").unwrap(), GROQ_BASE_URL);
         assert_eq!(Config::default().key_env_name("groq"), "GROQ_API_KEY");
 
-        let img = |w| Image { jpeg: Arc::new(vec![]), width: w, height: 1 };
-        let images: Vec<Image> = (1..=5).map(img).collect();
-        let p = groq_payload("m", &[Message::new("user", "go")], &images, 600);
+        let p = groq_payload("m", &[Message::new("user", "go")], &[Image { jpeg: Arc::new(vec![]), width: 1, height: 1 }], 600);
         assert_eq!(p["max_completion_tokens"], 600);
         assert!(p.get("max_tokens").is_none() && p.get("stream_options").is_none());
         let parts = p["messages"][0]["content"].as_array().unwrap();
-        let shown = parts.iter().filter(|x| x["type"] == "image_url").count();
-        assert_eq!(shown, GROQ_MAX_IMAGES, "Groq takes at most 3 images: the newest");
         assert_eq!(parts.last().unwrap()["text"], "go");
     }
 }

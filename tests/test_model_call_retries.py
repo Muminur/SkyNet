@@ -585,6 +585,13 @@ def test_an_error_that_is_the_whole_event_fails_the_call(api):
         assert (e.value.status, transient_error(e.value)) == (429, True)
 
 
+def test_the_gateway_reads_an_answer_in_chunks():
+    content = [{"type": "thinking", "text": "click 9 9\n"}, {"type": "text", "text": "wait 5\n"}]
+    event = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+    with Server((200, {}, f"data: {json.dumps(event)}\n\n".encode(), False)) as s:
+        assert asyncio.run(read(adapter("vercel", s.url))) == "wait 5\n"
+
+
 def test_a_task_goes_through_a_rate_limit_and_a_cut_reply_over_http():
     limited = (429, {"content-type": "application/json", "retry-after": "0"}, b'{"error": "slow"}', False)
     with Server(
