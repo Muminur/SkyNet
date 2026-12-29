@@ -4,6 +4,7 @@
 //! (redrawn on a change and while something fades or inks); a small one
 //! carries the companion beside the pointer. A thread of its own owns them.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -203,7 +204,17 @@ fn target_for(factory: &ID2D1Factory, dc: HDC, w: i32, h: i32) -> WinResult<ID2D
 /// then in the pictures, as it always was.
 fn keep_out_of_pictures(hwnd: HWND) {
     // SAFETY: our own window.
-    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+        let _ = REFUSED.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// Whether Windows refused that: 0 no, 1 yes, 2 yes and it is in the log.
+static REFUSED: AtomicU8 = AtomicU8::new(0);
+
+/// True once, when it did: for the log of the capture.
+pub fn told_refused() -> bool {
+    REFUSED.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 }
 
 /// A layered window with its own bitmap and Direct2D target.

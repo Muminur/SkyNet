@@ -47,16 +47,17 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GdiFlush, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, SelectObject,
+    EnumDisplayMonitors, GdiFlush, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+    MonitorFromWindow, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow,
-    MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, WS_EX_LAYERED,
+    GWL_EXSTYLE, GetCursorPos, GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, WS_EX_LAYERED,
 };
 use windows::core::{BOOL, Interface};
 
@@ -274,6 +275,9 @@ struct Stream {
     last: Option<Bgra>,
     /// When that was taken.
     taken: Instant,
+    /// Its newest picture was from before the last look began. Also when it
+    /// has the pixels that were there: something newer may be on its way.
+    old: bool,
     /// The window changed size then, and has drawn nothing at the new one.
     resized: Option<Instant>,
     /// Private mode: when the window was last known to be the target's.
@@ -311,6 +315,7 @@ impl Stream {
             staging: None,
             last: None,
             taken: Instant::now(),
+            old: false,
             resized: None,
             owned: Instant::now(),
             serial: 0,
@@ -332,6 +337,7 @@ impl Stream {
     /// a part of a window that keeps growing rather than nothing.
     fn latest(&mut self, d3d: &D3d, ask: Ask, part_will_do: bool, times: &mut Timings) -> Result<(), Miss> {
         self.read = Instant::now();
+        self.old = false;
         if ask.resized {
             self.resized = Some(ask.began);
         }
@@ -419,6 +425,7 @@ impl Stream {
             self.resized = None;
         }
         self.taken = p.taken;
+        self.old = p.taken < ask.began;
         // Some Windows versions send pictures of a window that stands still:
         // the same pixels are the same picture.
         if self.last.as_ref() == Some(&img) {
@@ -587,13 +594,21 @@ pub struct WinCapture {
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Windows that have to be printed: their last picture and its number.
-    printed: HashMap<isize, (Bgra, u64)>,
+    printed: HashMap<isize, Printed>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
     /// Windows with a stream that were not the target's, or not on screen,
     /// when the session listed the windows: what their streams hold may be
     /// another app's (a Store frame can change hands), so they are closed.
     astray: RefCell<Vec<isize>>,
+}
+
+/// The last picture of a window that is printed, its number, and when its
+/// capture was last tried the usual way.
+struct Printed {
+    img: Bgra,
+    serial: u64,
+    tried: Instant,
 }
 
 /// A window's stream that was not looked at for this long is opened again:
@@ -731,7 +746,7 @@ impl WinCapture {
 
     /// The last picture of a stream, whose number is `serial`.
     fn picture(&self, key: isize, serial: u64) -> Result<&Bgra, String> {
-        let printed = self.printed.get(&key).filter(|(_, n)| *n == serial).map(|(img, _)| img);
+        let printed = self.printed.get(&key).filter(|p| p.serial == serial).map(|p| &p.img);
         self.streams
             .get(&key)
             .filter(|s| s.serial == serial)
@@ -818,6 +833,7 @@ impl WinCapture {
         }
         if wanted.is_empty() {
             self.streams.retain(|k, _| *k < 0);
+            self.printed.clear();
             return Err(NONE.into());
         }
         // Close streams of windows that are gone; the monitor streams stay.
@@ -833,38 +849,50 @@ impl WinCapture {
         };
         // All are opened before the first is waited for, so one that shows
         // nothing takes no time from the others.
+        let print_only = |p: &Printed| p.tried.elapsed() < PRINT_FOR;
+        let printing: Vec<isize> = self.printed.iter().filter(|(_, p)| print_only(p)).map(|(h, _)| *h).collect();
         for hwnd in &live {
-            if !self.printed.contains_key(hwnd) && (self.unseen.may_open(*hwnd, began) || self.streams.contains_key(hwnd)) {
+            if !printing.contains(hwnd) && (self.unseen.may_open(*hwnd, began) || self.streams.contains_key(hwnd)) {
                 let _ = self.open_stream(*hwnd, item(*hwnd)); // told below, when it is read
             }
         }
         let mut parts: Vec<Part> = Vec::new();
         let mut fresh = frame::FRESH_WAIT_ALL;
+        let mut print_time = PRINT_ALL;
         for (hwnd, rect, kept) in wanted {
             let asked = Instant::now();
-            let mut own = None;
-            let read = if self.printed.contains_key(&hwnd) {
-                own = Some(self.print_again(hwnd, target.pid, rect));
-                Ok(())
-            } else if self.streams.contains_key(&hwnd) || self.unseen.may_open(hwnd, began) {
+            let printed = self.printed.contains_key(&hwnd);
+            let may_open = self.unseen.may_open(hwnd, began);
+            let read = if printing.contains(&hwnd) {
+                Err("printed".into())
+            } else if self.streams.contains_key(&hwnd) || may_open {
                 let resized = |p: &Part| p.hwnd == hwnd && p.rect[2..] != rect[2..];
                 let ask = Ask {
                     began,
                     resized: self.shown.iter().any(resized),
-                    patient: !self.unseen.has(hwnd),
+                    patient: !printed && !self.unseen.has(hwnd),
                     fresh,
                 };
                 self.read_stream(hwnd, item(hwnd), ask)
             } else {
                 Err("tried a moment ago".into())
             };
-            let serial = match (own, read) {
-                (Some(serial), _) => serial,
-                // Not taken by Windows.Graphics.Capture at all, which says so at once.
-                (None, Err(e)) if !self.streams.contains_key(&hwnd) && !self.d3d.lost() => {
-                    self.print_again(hwnd, target.pid, rect).map_err(|p| format!("{e}; {p}"))
+            let serial = match read {
+                Ok(()) => {
+                    self.printed.remove(&hwnd);
+                    Ok(self.streams.get(&hwnd).map_or(0, |s| s.serial))
                 }
-                (None, read) => read.map(|()| self.streams.get(&hwnd).map_or(0, |s| s.serial)),
+                // Not taken by Windows.Graphics.Capture at all, which says so
+                // at once. One that could not be printed either is left alone
+                // for a while, as one that cannot be captured ([`winlist::Unseen`]).
+                Err(e) if !self.d3d.lost() && may_open && (printed || !self.streams.contains_key(&hwnd)) => {
+                    let begun = Instant::now();
+                    let again = printing.contains(&hwnd);
+                    let made = self.print_again(hwnd, target.pid, rect, print_time.min(PRINT_DEADLINE), again);
+                    print_time = print_time.saturating_sub(begun.elapsed());
+                    made.map_err(|p| format!("{e}; {p}"))
+                }
+                Err(e) => Err(e),
             };
             fresh = fresh.saturating_sub(asked.elapsed().min(frame::FRESH_WAIT));
             let serial = match serial {
@@ -939,25 +967,17 @@ impl WinCapture {
 
     /// Prints a window of the app `pid`: the number of its picture, which is
     /// the last one's when it looks the same. One that does not answer now
-    /// has no picture any more, and starts over.
-    fn print_again(&mut self, hwnd: isize, pid: u32, rect: [f64; 4]) -> Result<u64, String> {
-        let img = match bounded(&PRINTS, pid, PRINT_DEADLINE, &|| false, move || print(hwnd, rect)) {
-            Ok(Ok(img)) => img,
-            failed => {
-                self.printed.remove(&hwnd);
-                return Err(match failed {
-                    Ok(Err(why)) => why,
-                    _ => "print: the app did not answer in time".into(),
-                });
-            }
+    /// has no picture any more, and starts over. `again`: the usual way was
+    /// not tried this time.
+    fn print_again(&mut self, hwnd: isize, pid: u32, rect: [f64; 4], wait: Duration, again: bool) -> Result<u64, String> {
+        let last = self.printed.remove(&hwnd);
+        let img = print_within(hwnd, pid, rect, wait)?;
+        let tried = last.as_ref().filter(|_| again).map_or_else(Instant::now, |p| p.tried);
+        let serial = match last {
+            Some(p) if p.img == img => p.serial,
+            _ => NEXT_FRAME.fetch_add(1, Ordering::SeqCst),
         };
-        if let Some((last, serial)) = self.printed.get(&hwnd)
-            && *last == img
-        {
-            return Ok(*serial);
-        }
-        let serial = NEXT_FRAME.fetch_add(1, Ordering::SeqCst);
-        self.printed.insert(hwnd, (img, serial));
+        self.printed.insert(hwnd, Printed { img, serial, tried });
         Ok(serial)
     }
 
@@ -1014,7 +1034,7 @@ impl WinCapture {
             .filter_map(|p| self.streams.get(&p.hwnd))
             .filter(|s| {
                 let waits = s.resized.is_some_and(|t| began.saturating_duration_since(t) < frame::REDRAWS);
-                waits || !self.shown.iter().any(|p| p.serial == s.serial)
+                waits || s.old || !self.shown.iter().any(|p| p.serial == s.serial)
             })
             .map(|s| s.taken)
             .filter(|t| *t < began)
@@ -1030,6 +1050,22 @@ fn still_there(hwnd: isize) -> bool {
 /// An app that hangs keeps one thread that prints it, not the session.
 static PRINTS: Slots = Slots::new(1);
 const PRINT_DEADLINE: Duration = Duration::from_millis(300);
+/// How long one look may take to print, all windows together.
+const PRINT_ALL: Duration = Duration::from_millis(600);
+/// A window that is printed is tried the usual way again after this.
+const PRINT_FOR: Duration = Duration::from_secs(10);
+/// PW_RENDERFULLCONTENT and nothing else. Never 0: with that Windows also
+/// prints what a window protected from capture shows, in full.
+const PRINT_FLAG: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT);
+
+/// [`print`] on a thread of its own, waited for at most `wait`.
+fn print_within(hwnd: isize, pid: u32, rect: [f64; 4], wait: Duration) -> Result<Bgra, String> {
+    if wait.is_zero() {
+        return Err("print: other windows took all the time".into());
+    }
+    bounded(&PRINTS, pid, wait, &|| false, move || print(hwnd, rect))
+        .unwrap_or_else(|_| Err("print: the app did not answer in time".into()))
+}
 
 /// The window as it is now, drawn by itself and Windows (PrintWindow), cut to
 /// `rect`, its place without the invisible borders. Never a pixel of what is
@@ -1039,10 +1075,26 @@ fn print(hwnd: isize, rect: [f64; 4]) -> Result<Bgra, String> {
     // SAFETY: plain queries, then drawing into a bitmap of this call's own,
     // which is read while it exists and released with its DC.
     unsafe {
+        let mut affinity = 0;
+        if GetWindowDisplayAffinity(h, &mut affinity).is_ok() && affinity != 0 {
+            return Err("print: it asks to be left out of pictures".into());
+        }
         // Without attributes such a window is not on screen yet, or gives its
-        // picture to Windows itself, which printing does not show.
-        if see_through(hwnd) && GetLayeredWindowAttributes(h, None, None, None).is_err() {
-            return Err("print: it is see-through".into());
+        // picture to Windows itself, which printing does not show. A print is
+        // solid: a window one looks through would hide what the person sees.
+        if see_through(hwnd) {
+            let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+            let known = GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok();
+            let faint = flags.contains(LWA_ALPHA) && alpha < 128;
+            if !known || faint || flags.contains(LWA_COLORKEY) {
+                return Err("print: it is see-through".into());
+            }
+        }
+        // Windows enlarges it on the screen, but not in a print.
+        let (mut dpi, mut dy) = (0u32, 0u32);
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy).is_ok() && GetDpiForWindow(h) != dpi {
+            return Err("print: it is drawn at another scale than its monitor's".into());
         }
         if IsHungAppWindow(h).as_bool() {
             return Err("print: the app hangs".into());
@@ -1071,12 +1123,17 @@ fn print(hwnd: isize, rect: [f64; 4]) -> Result<Bgra, String> {
         let img = match made {
             Ok(bitmap) => {
                 let old = SelectObject(dc, bitmap.into());
-                let printed = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+                let printed = PrintWindow(h, dc, PRINT_FLAG).as_bool();
                 let _ = GdiFlush();
                 let row = w as usize * 4;
                 let img = if printed && !bits.is_null() {
                     let bytes = std::slice::from_raw_parts(bits as *const u8, row * height as usize);
-                    Bgra::from_rows(w as u32, height as u32, row, bytes)
+                    // A window that has not painted yet is printed as black, and called a success.
+                    if bytes.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]) {
+                        Err("print: it is all black".into())
+                    } else {
+                        Bgra::from_rows(w as u32, height as u32, row, bytes)
+                    }
                 } else {
                     Err("print: PrintWindow failed".into())
                 };
@@ -1205,7 +1262,115 @@ impl Capture for WinCapture {
 
     fn notes(&mut self) -> Vec<String> {
         let mut notes = std::mem::take(&mut self.notes);
+        if super::overlay::told_refused() {
+            notes.push("this Windows does not keep SkyNet's badge and drawings out of its pictures".into());
+        }
         notes.extend(self.times.line(Instant::now()));
         notes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel};
+    use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SetWindowDisplayAffinity, WDA_MONITOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{PCWSTR, w};
+
+    const AT: [f64; 4] = [20.0, 20.0, 80.0, 60.0];
+
+    extern "system" fn plain(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: default handling for this test's own window.
+        unsafe { DefWindowProcW(h, msg, wp, lp) }
+    }
+
+    /// A window with a thread that answers for it, until told to sleep (ms).
+    struct Win(isize, Sender<u64>);
+
+    impl Win {
+        fn new(class: PCWSTR, color: Option<u32>, protect: bool) -> Win {
+            let (tx, rx) = channel::<u64>();
+            let (ready, made) = channel();
+            let class = class.0 as usize;
+            std::thread::spawn(move || {
+                // SAFETY: a plain window of this thread; its messages; `class` is a constant string.
+                unsafe {
+                    let class = PCWSTR(class as *const u16);
+                    let instance = GetModuleHandleW(None).unwrap();
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(plain),
+                        hInstance: instance.into(),
+                        lpszClassName: class,
+                        hbrBackground: color.map_or(HBRUSH::default(), |c| CreateSolidBrush(COLORREF(c))),
+                        ..Default::default()
+                    });
+                    let [x, y, w, h] = AT.map(|v| v as i32);
+                    let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                    let hwnd = CreateWindowExW(
+                        ex, class, w!("SkyNet print test"), WS_POPUP | WS_VISIBLE, x, y, w, h, None, None,
+                        Some(instance.into()), None,
+                    )
+                    .unwrap();
+                    if protect {
+                        SetWindowDisplayAffinity(hwnd, WDA_MONITOR).unwrap();
+                    }
+                    ready.send(hwnd.0 as isize).unwrap();
+                    loop {
+                        let mut m = MSG::default();
+                        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&m);
+                        }
+                        match rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
+            });
+            let hwnd = made.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(150)); // it paints
+            Win(hwnd, tx)
+        }
+
+        fn print(&self, wait: u64) -> Result<Bgra, String> {
+            print_within(self.0, std::process::id(), AT, Duration::from_millis(wait))
+        }
+    }
+
+    /// One test, since a process has one thread at a time to print it ([`PRINTS`]).
+    #[test]
+    fn a_print_is_the_window_itself_or_a_failure_and_never_holds_the_session_up() {
+        let _ = super::super::init();
+        assert_eq!(PRINT_FLAG.0, 2, "0 prints what a protected window shows");
+        let red = Win::new(w!("SkyNetPrintRed"), Some(0x0000FF), false);
+        let img = red.print(3000).unwrap();
+        assert_eq!((img.width, img.height), (80, 60));
+        assert!(img.data.chunks_exact(4).all(|p| p[..3] == [0, 0, 255]), "{:?}", &img.data[..4]);
+
+        let protected = Win::new(w!("SkyNetPrintProtected"), Some(0x0000FF), true);
+        assert!(protected.print(3000).unwrap_err().contains("left out of pictures"));
+        let bare = Win::new(w!("SkyNetPrintBare"), None, false);
+        assert!(bare.print(3000).unwrap_err().contains("all black"));
+
+        // Its thread is busy: given up in time, and at once while the first try still waits.
+        red.1.send(1500).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let begun = Instant::now();
+        assert!(red.print(200).unwrap_err().contains("did not answer"));
+        assert!(begun.elapsed() < Duration::from_millis(900), "{:?}", begun.elapsed());
+        let begun = Instant::now();
+        assert!(red.print(1000).is_err());
+        assert!(begun.elapsed() < Duration::from_millis(500), "a second thread waits too: {:?}", begun.elapsed());
+        std::thread::sleep(Duration::from_millis(1800));
+        assert!(red.print(3000).is_ok(), "it answers again");
+        assert!(red.print(0).is_err(), "no time left in this look");
     }
 }

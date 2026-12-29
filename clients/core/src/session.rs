@@ -876,6 +876,10 @@ impl<T: Transport> Client<T> {
                     self.gate_view = Some(view);
                 }
                 let blind = FrameGate::cells_in(plan.region, &seen.blind);
+                if !blind.is_empty() {
+                    // No change is told, but nobody can say it is the same.
+                    self.same.clear();
+                }
                 match self.gate.feed_at(grid, frame.width, frame.height, called, &blind) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.

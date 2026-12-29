@@ -61,6 +61,8 @@ pub fn stream_state(device_lost: bool, closed: bool, failed: bool, unread: std::
 
 /// How long a stream that was just opened may take for its first picture.
 pub const FIRST_WAIT: Duration = Duration::from_secs(2);
+/// The same for a window that gave none when it was waited for before.
+pub const AGAIN_WAIT: Duration = Duration::from_millis(100);
 /// How long a look waits for a picture made after it began, when the newest
 /// one queued is older.
 pub const FRESH_WAIT: Duration = Duration::from_millis(50);
@@ -110,7 +112,7 @@ pub fn enough(newest: Option<Newest>, seen: bool, resized: bool, patient: bool, 
         Some(n) if !n.whole || n.old_size => waited.here >= WHOLE_WAIT,
         Some(n) if n.older => waited.here >= waited.fresh.min(FRESH_WAIT),
         Some(_) => true,
-        None if !seen => !patient || waited.open >= FIRST_WAIT,
+        None if !seen => waited.open >= if patient { FIRST_WAIT } else { AGAIN_WAIT },
         None if resized => waited.here >= WHOLE_WAIT,
         None => true,
     }
@@ -395,7 +397,8 @@ mod tests {
         let at = |open_ms| Waited { here: Duration::from_secs(9), fresh: FRESH_WAIT, open: Duration::from_millis(open_ms) };
         assert!(!enough(None, false, false, true, at(1999)));
         assert!(enough(None, false, false, true, at(2000)));
-        assert!(enough(None, false, false, false, at(0)), "it gave none before");
+        assert!(!enough(None, false, false, false, at(99)), "its stream was just opened again");
+        assert!(enough(None, false, false, false, at(100)), "it gave none before");
     }
 
     fn app(pid: u32) -> TargetBinding {

@@ -418,8 +418,26 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
+/// The windows a list was made of, after a read that got `read` and no answer
+/// from `silent`, and whether the new list lacks one of them. Such a window
+/// is remembered until it answers.
+pub fn listed_windows(before: &[isize], read: Vec<isize>, silent: &[isize]) -> (Vec<isize>, bool) {
+    let lost: Vec<isize> = silent.iter().copied().filter(|h| before.contains(h)).collect();
+    let lacks = !lost.is_empty();
+    (read.into_iter().chain(lost).collect(), lacks)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_that_was_listed_is_missed() {
+        assert_eq!(super::listed_windows(&[], vec![1, 2], &[]), (vec![1, 2], false));
+        assert_eq!(super::listed_windows(&[1], vec![1], &[3]), (vec![1], false), "never read: nothing is lost");
+        assert_eq!(super::listed_windows(&[1, 2], vec![1], &[2]), (vec![1, 2], true));
+        assert_eq!(super::listed_windows(&[1, 2], vec![1, 2], &[]), (vec![1, 2], false), "it answers again");
+        assert_eq!(super::listed_windows(&[1, 2], vec![1], &[]), (vec![1], false), "closed");
+    }
+
     use super::*;
     use skynet_client_core::privacy::element_table;
 
