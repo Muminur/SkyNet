@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_next_address_is_tried() {
-        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
+        let gone = SocketAddr::from(([127, 0, 0, 1], 1)); // too low to be handed to another test
         let up = TcpListener::bind("127.0.0.1:0").unwrap();
         let there = up.local_addr().unwrap();
         assert_eq!(connect_any(&[gone, there], &None).unwrap().peer_addr().unwrap(), there);

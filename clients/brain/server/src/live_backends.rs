@@ -2568,11 +2568,8 @@ mod tests {
     /// reason; Live turned off ends the tries at once.
     #[test]
     fn the_tries_end() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}/x", l.local_addr().unwrap());
-        drop(l);
         let mut p = resumed(&[]);
-        p.open.url = url;
+        p.open.url = "ws://127.0.0.1:1/x".into(); // closed, and too low to be handed to another test
         let told = std::cell::Cell::new(0);
         let tell = || told.set(told.get() + 1);
         let stop = Arc::new(AtomicBool::new(false));
