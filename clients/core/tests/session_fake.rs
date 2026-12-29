@@ -2747,6 +2747,56 @@ fn the_mouse_coming_to_rest_after_the_request_is_no_takeover() {
     assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["c1"]), "a line was about to run");
 }
 
+/// Between two of Live's steps in Drive the brain says Thinking: the mouse is
+/// the person's as during a task.
+#[test]
+fn in_drive_a_move_between_two_live_steps_takes_over() {
+    let (mut c, mut brain, _) = drive_session();
+    let user = person(&mut c);
+    for said in ["Working", "Listening", "Thinking"] {
+        label(&mut brain, &mut c, said);
+    }
+    user.borrow_mut().extend(moves_at(1.0));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert_eq!(brain.expect(ev::INPUT_NACK), json!({"scope": "user-input", "cmd_ids": [], "released": []}));
+    assert!(brain.idle(), "told once");
+}
+
+fn moves_at(t: f64) -> impl Iterator<Item = UserEvent> {
+    (0..5).map(move |i| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t: t + 0.01 * f64::from(i) })
+}
+
+/// Words said to Live are a request too: the hand may leave the mouse, and a
+/// click or key still counts at once. Not words that come while SkyNet works
+/// (those of the request, late, or its own voice): they excuse no motion.
+#[test]
+fn the_mouse_coming_to_rest_after_words_to_live_is_no_takeover() {
+    let speech = ("live.activity", json!({"who": "user", "active": false}));
+    let words = ("live.transcript", json!({"role": "user", "text": "open the menu", "final": true}));
+    let its_own = ("live.transcript", json!({"role": "agent", "text": "Sure", "final": true}));
+    for ((kind, data), early, rests) in
+        [(&speech, true, true), (&words, true, true), (&its_own, true, false), (&words, false, false), (&speech, false, false)]
+    {
+        let (mut c, mut brain, _) = drive_session();
+        let user = person(&mut c);
+        if !early {
+            label(&mut brain, &mut c, "Working");
+        }
+        brain.say(kind, data.clone());
+        c.pump(T).unwrap();
+        if early {
+            label(&mut brain, &mut c, "Working");
+        }
+        user.borrow_mut().extend(moves_at(1.0));
+        let moved = c.poll_user().unwrap();
+        assert_eq!(moved, if rests { Decision::Ignore } else { Decision::Interrupt }, "{kind} {data} early {early}");
+        if rests {
+            user.borrow_mut().push(CLICK);
+            assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "a click counts at once");
+        }
+    }
+}
+
 /// A key and a button the agent holds between two lines, while the model
 /// thinks, come up on the takeover, and the nack names them.
 #[test]

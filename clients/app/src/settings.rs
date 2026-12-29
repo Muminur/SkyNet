@@ -865,9 +865,10 @@ mod tests {
             assert!(s.key_saved(env, DEMO, false), "{env}");
             assert_eq!(s.provider, planner);
         }
-        // A key that plans nothing (speech, the safety checker) changes nothing.
+        // A key that plans nothing (speech, the safety checker), or whose model
+        // the picker does not offer (Mistral), changes nothing.
         let mut s = Settings::default();
-        for env in ["DEEPGRAM_API_KEY", "TYPESAFE_API_KEY", "DASHSCOPE_API_KEY", "NOPE"] {
+        for env in ["MISTRAL_API_KEY", "DEEPGRAM_API_KEY", "TYPESAFE_API_KEY", "DASHSCOPE_API_KEY", "NOPE"] {
             assert!(!s.key_saved(env, DEMO, false), "{env}");
             assert_eq!(s.provider, DEMO);
         }

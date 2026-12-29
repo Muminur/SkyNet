@@ -69,11 +69,12 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    question_line,
     quote,
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risk_level, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -948,7 +949,8 @@ class SafetyGate:
         # line, marked untrusted, like the app state in step_done questions.
         what = self._describe(cmd, under, targets)
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
+        # Without what the model wrote after the line: "harmless" is no finding.
+        action = f"Proposed action: {question_line(cmd)}{target}"
         text = f"{action}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
@@ -1032,6 +1034,9 @@ class SafetyGate:
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
+            if score is not None and cmd.verb not in TEXT_VERBS | {"open"} and question_line(cmd) != cmd.raw:
+                # What the model wrote after the line can raise the score, never lower it.
+                score = max(score, risk_level(cmd.raw, self.levels) / (self.levels - 1))
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"

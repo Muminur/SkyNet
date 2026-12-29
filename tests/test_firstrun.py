@@ -12,6 +12,8 @@ import pytest
 from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
 
 from skynet.cli import (
+    DEFAULT_PING_MODELS,
+    _ping_specs,
     app_selection,
     build_parser,
     doctor_fixes,
@@ -25,8 +27,9 @@ from skynet.commands import Command, parse_all, parse_line
 from skynet.config import Config
 from skynet.providers import get_provider
 from skynet.providers.fake import DEMO_SCRIPT
+from skynet.redact import redact
 from skynet.server import Hub
-from skynet.server.dispatch import DryRunOnly, WireSink
+from skynet.server.dispatch import DryRunOnly, MissingKey, WireSink
 from skynet.server.session import HEADER, Session
 
 FAKE_OR_KEY = "sk-or-v1-" + "x" * 24  # synthetic, built at runtime
@@ -48,9 +51,27 @@ def _clear_keys(monkeypatch):
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
         "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
         "TYPESAFE_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("vendor, name", [("groq", "Groq"), ("mistral", "Mistral")])
+def test_a_missing_groq_or_mistral_key_is_named(monkeypatch, vendor, name):
+    _clear_keys(monkeypatch)
+    env = f"{vendor.upper()}_API_KEY"
+    spec = DEFAULT_PING_MODELS[vendor]
+    assert _ping_specs(Config()) == []
+    assert any(
+        f"needs {env}, which is not set" in f for f in doctor_fixes(ALL_OK, {"openai"}, set(), Config(provider=spec))
+    )
+    assert any(f"needs {env}" in n for n in serve_notes(Config(provider=spec, decider="local")))
+    assert str(MissingKey(vendor, env)) == f"No key for {name}. Add it in Settings > Models, or set {env}."
+    monkeypatch.setenv(env, "key-for-a-test")
+    assert _ping_specs(Config()) == [spec]
+    assert "key-for-a-test" not in redact("said key-for-a-test")
 
 
 def test_doctor_all_good(monkeypatch):
