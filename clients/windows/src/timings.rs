@@ -48,6 +48,8 @@ pub struct Timings {
     pub queued: Span,
     /// Of those, how many a newer picture then replaced.
     pub replaced: u32,
+    /// Pictures Windows sent, those that came between two looks included.
+    pub sent: u32,
 }
 
 impl Timings {
@@ -71,8 +73,8 @@ impl std::fmt::Display for Timings {
         write!(
             f,
             "{} looks, {} unchanged; read back {}, {} of them the same as before; composed {}, encoded {}; queued pictures older than the look {}, {} \
-             replaced",
-            self.looks, self.reused, self.read, self.same, self.compose, self.encode, self.queued, self.replaced
+             replaced; Windows sent {} pictures",
+            self.looks, self.reused, self.read, self.same, self.compose, self.encode, self.queued, self.replaced, self.sent
         )
     }
 }
