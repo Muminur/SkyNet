@@ -943,12 +943,12 @@ All offline; every URL is http://127.0.0.1.
   answers per frame size) drop the frame and, once tripped, stop Live and
   the task. Like Python, only a bench installs one; the client's own window
   mask is what keeps Private mode private.
-- Live turning itself off (`SKYNET_LIVE_IDLE_S`): in both brains speech the
-  provider reports, words it hears, what the user types to wake Live, a call
-  that starts and a running task begin the wait again; a loud microphone and
-  refused calls do not. What the model itself says begins it again here unless
-  Live is stopped, and never in Python. A provider that takes noise for speech
-  keeps Live on in both.
+- Live turning itself off (`SKYNET_LIVE_IDLE_S`) is the same in both: speech
+  the provider reports, words it hears, an interruption (unless Live is
+  stopped) and what the user types to wake Live begin the wait again, and so
+  does the end of a call or a task that ran. A loud microphone, refused or
+  repeated calls and what the model itself says do not. A provider that takes
+  noise for speech keeps Live on.
 - Live: frames go whole (no changed-region crops for OpenAI Realtime) and
   the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check on every build, and transcribe in a build with
