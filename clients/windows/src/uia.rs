@@ -69,8 +69,9 @@ pub mod property {
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const IS_OFFSCREEN: i32 = 30022;
 
-    pub const CACHED: [i32; 8] = [
+    pub const CACHED: [i32; 9] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -79,6 +80,7 @@ pub mod property {
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
+        IS_OFFSCREEN,
     ];
 }
 
@@ -121,7 +123,7 @@ pub struct UiaElement {
     pub help_text: String,
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
-    /// The value was held back ([`Look::Withhold`]).
+    /// The value was held back ([`Look::Withhold`], [`can_be_seen`]).
     pub unread: bool,
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
@@ -129,6 +131,9 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// The rectangle on the screen of the window it is in, when that holds a
+    /// password field ([`can_be_seen`]).
+    pub login: Option<[i64; 4]>,
     /// The live element is a classic edit control of the target
     /// ([`crate::secure::edit_class`]). Known only while an action on it is
     /// planned, never in a read.
@@ -355,6 +360,22 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
         (Time::Search, _) if combo_box => Look::AroundLists,
         (Time::Search, _) => Look::Withhold,
     }
+}
+
+/// Whether a text field can be seen, as far as UI Automation tells; one that
+/// cannot is neither read nor typed into. It may hold what the screen does
+/// not show: a login window's second text box, for "show password", has the
+/// password in it while it is hidden.
+///
+/// A field without a size is nowhere. With a size it can be hidden too
+/// (`offscreen`: UI Automation's IsOffscreen), or lie outside its window,
+/// which a classic control does not call off-screen. Both are also true of
+/// fields that are only scrolled away, so they count in a window that holds
+/// a password field only (`login`: that window's rectangle). Not known here:
+/// a field that is transparent, or behind something.
+pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> bool {
+    let apart = |w: [i64; 4]| (0..2).any(|i| rect[i] >= w[i] + w[i + 2] || rect[i] + rect[i + 2] <= w[i]);
+    rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))
 }
 
 /// Whether the element picked from the table is a password field now: it was
@@ -830,6 +851,24 @@ mod tests {
         assert_eq!(checked_value(false, Some(false), || None), (false, None), "no value pattern");
         let (_, long) = checked_value(false, Some(false), || Some("x".repeat(500)));
         assert_eq!(long.unwrap().len(), MAX_VALUE_CHARS);
+    }
+
+    #[test]
+    fn a_field_that_cannot_be_seen_is_known_by_its_size_and_beside_a_password_field_by_its_place() {
+        let window = [100, 100, 400, 300];
+        let (inside, partly) = ([110, 110, 50, 20], [480, 390, 50, 20]);
+        for rect in [[0, 0, 0, 0], [110, 110, 0, 20], [110, 110, 20, 0], [110, 110, -5, 20]] {
+            assert!(!can_be_seen(rect, false, None) && !can_be_seen(rect, false, Some(window)));
+        }
+        for rect in [inside, partly] {
+            assert!(can_be_seen(rect, false, Some(window)));
+            assert!(!can_be_seen(rect, true, Some(window)), "hidden, and keeps its size");
+            assert!(can_be_seen(rect, true, None), "scrolled away in a window without a password field");
+        }
+        for rect in [[-9999, 110, 50, 20], [500, 110, 50, 20], [110, 80, 50, 20], [110, 400, 50, 20]] {
+            assert!(!can_be_seen(rect, false, Some(window)), "outside: {rect:?}");
+            assert!(can_be_seen(rect, false, None));
+        }
     }
 
     #[test]

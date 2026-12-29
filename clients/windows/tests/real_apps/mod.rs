@@ -18,7 +18,14 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_ValueValuePropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SW_SHOWNOACTIVATE};
+use windows::core::BSTR;
 
 /// How long an app may take until its window, and then its page, is there.
 const START: Duration = Duration::from_secs(30);
@@ -103,12 +110,20 @@ struct Login {
     _folder: Option<Folder>,
     what: &'static str,
     secret: &'static str,
+    /// The text field that shows it after "show password", by its id.
+    shown: &'static str,
     hwnd: HWND,
     target: TargetBinding,
 }
 
 impl Login {
-    fn start(what: &'static str, secret: &'static str, mut command: Command, folder: Option<Folder>) -> Login {
+    fn start(
+        what: &'static str,
+        secret: &'static str,
+        shown: &'static str,
+        mut command: Command,
+        folder: Option<Folder>,
+    ) -> Login {
         let begun = Instant::now();
         let child = command
             .stdin(Stdio::null())
@@ -129,7 +144,7 @@ impl Login {
         };
         let target = TargetBinding { pid, start_time: probe::start_time(pid).expect("it runs") };
         eprintln!("{what}: its window {} is there after {:?}", describe(hwnd), begun.elapsed());
-        Login { job, _proc: proc, _folder: folder, what, secret, hwnd, target }
+        Login { job, _proc: proc, _folder: folder, what, secret, shown, hwnd, target }
     }
 
     /// Waits for the title to say `state`.
@@ -189,18 +204,82 @@ impl Login {
     }
 
     /// While the secret is masked: in no element, and its field has no number.
-    fn check_masked(&self, bg: &mut Bg) -> Vec<AxElement> {
+    /// The place of that field.
+    fn check_masked(&self, bg: &mut Bg) -> [i64; 4] {
         let (tree, table) = self.read_whole(bg);
         let mut all = Vec::new();
         walk(&tree, &mut all);
         let secure: Vec<&&AxNode> = all.iter().filter(|n| n.secure).collect();
         assert!(!secure.is_empty(), "{}: no password field was seen: {tree:#?}", self.what);
-        for n in secure {
+        for n in &secure {
             assert!(n.value.is_none() && n.children.is_empty(), "{n:?}");
             assert!(!table.iter().any(|e| [e.x, e.y, e.w, e.h] == n.rect), "it has a number: {table:?}");
         }
-        assert!(!table.iter().any(is_secret_field), "the password field is listed: {table:?}");
-        table
+        // Its second text boxes, which nobody sees, may be listed: without
+        // their text, and nothing is typed into them.
+        for e in table.iter().filter(|e| is_secret_field(e)) {
+            assert!(e.value.is_none() && e.unread == Some(true), "it is listed with its text: {e:?}");
+            let typed = bg.b.ax.act(self.target, e, &AxAction::Insert("x".into()));
+            eprintln!("{}: {:?} is listed at {:?} without its text; type #N: {typed:?}", self.what, e.id, [e.x, e.y, e.w, e.h]);
+            assert_eq!(typed, Err("bad_command: the field is not on the screen".to_string()));
+        }
+        secure[0].rect
+    }
+
+    /// What the app itself answers about its fields, asked the way SkyNet
+    /// asked every plain one until this check was made: id, value, place and
+    /// whether it is called off-screen.
+    fn asked_directly(&self) -> Vec<(String, String, [i32; 4], bool)> {
+        // SAFETY: a client of UI Automation of this thread, and property reads.
+        unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let edit = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).unwrap();
+            let fields = uia.ElementFromHandle(self.hwnd).unwrap().FindAll(TreeScope_Descendants, &edit).unwrap();
+            let fields = (0..fields.Length().unwrap()).map(|i| fields.GetElement(i).unwrap());
+            fields
+                .filter(|e| !e.CurrentIsPassword().map_or(true, |b| b.as_bool()))
+                .map(|e| {
+                    let value = e.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok();
+                    let value = value.and_then(|v| BSTR::try_from(&v).ok()).unwrap_or_default().to_string();
+                    let r = e.CurrentBoundingRectangle().unwrap_or_default();
+                    let id = e.CurrentAutomationId().unwrap_or_default().to_string();
+                    let place = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+                    (id, value, place, e.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()))
+                })
+                .collect()
+        }
+    }
+
+    /// Puts another window in front: the helper, of this test's process.
+    fn behind(&self, helper: &Helper) {
+        // Minimized, the next window comes to the front; shown again without
+        // being activated, the app stays behind it. (This process may not take
+        // the front from an app the person is in, and should not.)
+        // SAFETY: the window of an app this test started.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+            pump(300);
+            helper.front();
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump(300);
+        assert_ne!(root(foreground()), self.hwnd, "{} is still in front", self.what);
+        eprintln!("{}: behind {}", self.what, describe(foreground()));
+    }
+
+    /// A line that types, with nobody's yes. Taken only where the keys go to
+    /// something else (a button that was just pressed): the secret stays.
+    fn check_unconfirmed(&self, bg: &mut Bg, when: &str) {
+        let before = self.length();
+        for line in ["type \"x\"", "press a"] {
+            let kind = bg.b.input.focus_kind(Mode::Background, Some(self.target));
+            let r = bg.run(line);
+            eprintln!("{}, {when}: {line} at {kind:?}: {r:?}", self.what);
+            assert!(r.is_ok() || r == secure_refusal() || r == unchecked(), "{r:?}");
+            assert_eq!(r.is_ok(), kind == FocusKind::Plain, "{}, {when}", self.what);
+        }
+        pump(300);
+        assert_eq!(self.length(), before, "{}, {when}: it reached the password field", self.what);
     }
 
     /// Presses "Show or hide" by its number and waits for `state`.
@@ -219,7 +298,8 @@ impl Login {
     /// What a session of `mode` with this app sends to the brain with a
     /// request and for lines that type, and its log: nothing has the secret.
     /// The `client.state` told.
-    fn check_session(&self, mode: Mode) -> Value {
+    /// `refused`: the password field has the focus, so the line is refused.
+    fn check_session(&self, mode: Mode, refused: bool) -> Value {
         let (client_end, mut brain) = mem_pair();
         let created = json!({"session": "s_1", "brain": "test", "request_pointer": true, "expect_focus": true});
         brain.send_text(protocol::encode(protocol::ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)).unwrap();
@@ -271,7 +351,8 @@ impl Login {
         eprintln!("{}, {mode:?}: {sent} messages and {frames} frames to the brain; state {state}; {results}", self.what);
         assert!(sent > 0 && frames > 0, "nothing was sent to the brain");
         if mode == Mode::Background {
-            assert_eq!(results[0]["ok"], false, "the line was not refused: {results}");
+            assert!(results[0]["ok"].is_boolean(), "the line has no result: {results}");
+            assert!(!refused || results[0]["ok"] == false, "the line was not refused: {results}");
         }
         state
     }
@@ -309,6 +390,19 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     assert_ne!(kinds.last(), Some(&FocusKind::Plain), "{}", login.what);
     let secret = login.secret.len();
     assert_eq!(login.length(), secret);
+    // Nobody can see them, and the app hands their text to whoever asks.
+    // (A browser builds its page's tree only once it is asked.)
+    let asked = Instant::now();
+    let fields = loop {
+        let fields = login.asked_directly();
+        if fields.iter().any(|(_, value, ..)| value.contains(login.secret)) {
+            break fields;
+        }
+        let late = asked.elapsed() > Duration::from_secs(10);
+        assert!(!late, "{}: no other field has the password, so this proves nothing: {fields:?}", login.what);
+        pump(100);
+    };
+    eprintln!("{}: its fields that are no password fields, as it reports them: {fields:?}", login.what);
     login.check_masked(&mut bg);
 
     // In front, the password field has the keyboard focus.
@@ -320,66 +414,70 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     for line in ["type \"x\"", "press a"] {
         assert_eq!(bg.run(line), secure_refusal(), "{}: {line}", login.what);
     }
-    let state = login.check_session(Mode::Drive);
+    let state = login.check_session(Mode::Drive, true);
     assert_eq!(state["ax_focus"], json!({"role": "password", "title": ""}), "{}", login.what);
-    login.check_session(Mode::Background);
+    login.check_session(Mode::Background, true);
     assert_eq!(login.length(), secret, "something was typed");
-
-    // Behind another window: its focus may not be known, and that asks too.
-    let helper = Helper::new([600, 420, 220, 120]);
-    helper.front();
-    pump(200);
-    for line in ["type \"x\"", "press a"] {
-        let r = bg.run(line);
-        assert!(r == secure_refusal() || r == unchecked(), "{}, behind: {line}: {r:?}", login.what);
-    }
-    login.check_session(Mode::Background);
-    assert_eq!(login.length(), secret, "something was typed");
-
-    // "Show password": text on the screen, so an ordinary field.
-    login.show_or_hide(&mut bg, "text ");
-    let (_, table) = login.read(&mut bg);
-    let shown = table.iter().find(|e| is_secret_field(e)).cloned();
-    eprintln!("{}: the secret shown is listed as {shown:?}", login.what);
-    if let Some(shown) = &shown {
-        let trace = FrontTrace::start();
-        let typed = bg.b.ax.act(login.target, shown, &AxAction::Insert("+1".into()));
-        pump(300);
-        // Told, not required: no classic edit, so UI Automation's SetValue.
-        let front: Vec<String> = trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
-        eprintln!("{}: type #N into it: {typed:?}; in front meanwhile: {front:?}", login.what);
-        assert_eq!(typed, Ok("ax-value"), "{}", login.what);
-        login.wait(&format!("text {}", secret + 2));
-    }
-    helper.front();
-
-    // And masked again: gone from everything, and its old number is no way in.
-    login.show_or_hide(&mut bg, "password ");
-    let length = login.length();
-    if let Some(shown) = &shown {
-        // The element of the last read, taken while it was shown.
-        for text in ["x", "a longer text"] {
-            let typed = bg.b.ax.act(login.target, shown, &AxAction::Insert(text.into()));
-            let refused = [Err(SECURE_FIELD_ELEMENT.to_string()), Err("stale_target".to_string())];
-            eprintln!("{}: type #N once masked again: {typed:?}", login.what);
-            assert!(refused.contains(&typed), "{}: {typed:?}", login.what);
-        }
-    }
-    login.check_masked(&mut bg);
-    login.check_session(Mode::Background);
-    pump(200);
-    assert_eq!(login.length(), length, "something was typed");
 
     // The person's yes, for one line.
-    login.front();
-    assert_eq!(bg.run("type \"y\""), secure_refusal(), "{}", login.what);
     bg.b.input.confirm_secure_entry(true);
     let typed = bg.run("type \"y\"");
     bg.b.input.confirm_secure_entry(false);
     assert_eq!(typed, Ok("pid-events"), "{}", login.what);
     pump(500);
-    eprintln!("{}: the confirmed line made its {length} characters {}", login.what, login.length());
+    let length = login.length();
+    eprintln!("{}: the confirmed line made its {secret} characters {length}", login.what);
     assert_eq!(bg.run("type \"y\""), secure_refusal(), "{}: that yes was for one line", login.what);
+
+    // Behind another window: its focus may not be known, and that asks too.
+    let helper = Helper::new([600, 420, 220, 120]);
+    login.behind(&helper);
+    login.check_masked(&mut bg);
+    for line in ["type \"x\"", "press a"] {
+        let r = bg.run(line);
+        eprintln!("{}, behind: {line}: {r:?}", login.what);
+        assert!(r == secure_refusal() || r == unchecked(), "{}, behind: {line}: {r:?}", login.what);
+    }
+    login.check_session(Mode::Background, true);
+    assert_eq!(login.length(), length, "something was typed");
+
+    // "Show password": text on the screen, so an ordinary field.
+    login.show_or_hide(&mut bg, "text ");
+    let (_, table) = login.read(&mut bg);
+    let shown = table.iter().find(|e| e.id.as_deref() == Some(login.shown)).cloned();
+    eprintln!("{}: the secret shown is listed as {shown:?}", login.what);
+    let shown = shown.expect("what the screen shows is listed");
+    assert!(shown.value.is_some(), "{}: it is on the screen now", login.what);
+    let trace = FrontTrace::start();
+    let typed = bg.b.ax.act(login.target, &shown, &AxAction::Insert("+1".into()));
+    pump(300);
+    // Told, not required: no classic edit, so UI Automation's SetValue.
+    let front: Vec<String> =
+        trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
+    eprintln!("{}: type #N into it: {typed:?}; in front meanwhile: {front:?}", login.what);
+    assert_eq!(typed, Ok("ax-value"), "{}", login.what);
+    login.wait(&format!("text {}", length + 2));
+
+    // And masked again: gone from everything, and its old number is no way in.
+    login.show_or_hide(&mut bg, "password ");
+    let length = login.length();
+    // The element of the last read, taken while it was shown.
+    let typed = bg.b.ax.act(login.target, &shown, &AxAction::Insert("x".into()));
+    eprintln!("{}: type #N once masked again: {typed:?}", login.what);
+    let refused = [Err(SECURE_FIELD_ELEMENT.to_string()), Err("stale_target".to_string())];
+    assert!(refused.contains(&typed), "{}: {typed:?}", login.what);
+    let place = login.check_masked(&mut bg);
+    // The button that was pressed may have the focus, not the password field.
+    login.check_unconfirmed(&mut bg, "masked again");
+    login.check_session(Mode::Background, false);
+    // Clicked by its position, as the model would to type into it.
+    let clicked = bg.run(&format!("click {} {}", place[0] + place[2] / 2, place[1] + place[3] / 2));
+    eprintln!("{}: a click on it: {clicked:?}", login.what);
+    pump(300);
+    login.check_unconfirmed(&mut bg, "clicked");
+    login.check_session(Mode::Background, false);
+    login.check_masked(&mut bg);
+    assert_eq!(login.length(), length, "something was typed");
     assert!(login.job.running() > 0);
     eprintln!("{}: checked in {:?}", login.what, begun.elapsed());
 }
@@ -411,7 +509,7 @@ fn a_password_input_in_edge_is_never_read_and_keys_ask_first() {
         .args(["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=127.0.0.1:9"])
         .args(["--disable-background-networking", "--disable-component-update"])
         .args(["--window-position=60,60", "--window-size=520,420"]);
-    let login = Login::start("Edge", "s3cret-edge", command, Some(profile));
+    let login = Login::start("Edge", "s3cret-edge", "secret", command, Some(profile));
     a_password_is_never_read_and_keys_ask_first(&login);
 }
 
@@ -424,6 +522,6 @@ fn a_password_box_in_a_wpf_window_is_never_read_and_keys_ask_first() {
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
         .arg(page("wpf-login.ps1"))
         .creation_flags(CREATE_NO_WINDOW);
-    let login = Login::start("the WPF window", "s3cret-wpf", command, None);
+    let login = Login::start("the WPF window", "s3cret-wpf", "Shown", command, None);
     a_password_is_never_read_and_keys_ask_first(&login);
 }

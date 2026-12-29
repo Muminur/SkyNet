@@ -419,9 +419,13 @@ Where a test or an earlier build covers part of an item, that is said.
   against Google's servers is on record.
 - **Esc twice and the Ctrl+Space hotkey on the current build.** Both were
   checked on an earlier build (Esc twice stopped a task in 0.65 s).
-- **Password fields in real apps:** real browsers, Microsoft Store (UWP)
-  apps and WPF apps. Only a classic edit control with the password style and
-  a UI Automation search over the fixture are on record.
+- **Password fields in real apps, on a real PC.** On GitHub's Windows Server
+  2022 runner the tests in `clients/windows/tests/real_apps` check a page of
+  the test's own in Microsoft Edge and a WPF window of the test's own: the
+  password is in no element, message to the brain, frame data, log or error,
+  keys into the field are refused without a yes, in front and behind another
+  window, and so is `type #N` once a shown password is masked again. Not
+  checked: Microsoft Store (UWP) apps, other browsers, other people's apps.
 - **Drive beyond its consent dialog.**
 - **How far a scroll goes in real apps.** On 2026-12-26 Background `scroll`
   lines were posted to a classic multi-line edit control in a window of the

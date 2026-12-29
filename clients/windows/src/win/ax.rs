@@ -38,7 +38,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
     UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
@@ -61,6 +61,7 @@ const _: () = {
     assert!(UIA_AutomationIdPropertyId.0 == property::AUTOMATION_ID);
     assert!(UIA_HelpTextPropertyId.0 == property::HELP_TEXT);
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
+    assert!(UIA_IsOffscreenPropertyId.0 == property::IS_OFFSCREEN);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session. What is past
@@ -87,6 +88,9 @@ const STEP_UNTIL: Duration = Duration::from_secs(TREE_DEADLINE.as_secs() * 3 / 4
 /// any more included (they end when the app answers): past it, the next in
 /// that app fail at once.
 static CALLS: Slots = Slots::new(3);
+
+/// `type #N` into a field that [`uia::can_be_seen`] says no to.
+const NOT_SEEN: &str = "bad_command: the field is not on the screen";
 
 const NO_TREE: &str = "uia: the app did not answer in time, so its elements could not be read";
 /// "uia: act:" is what the brain knows as an action that may have happened.
@@ -258,6 +262,8 @@ struct Reader {
     /// When the read in progress began, and [`uia::look`]'s `left` for it.
     began: Instant,
     left: usize,
+    /// The rectangle of the window being read, when it holds a password field.
+    login: Option<[i64; 4]>,
     /// Handles of the fields searched for a password field inside.
     #[cfg(test)]
     searches: Vec<usize>,
@@ -565,6 +571,7 @@ impl Reader {
                 now: Box::new(Instant::now),
                 began: Instant::now(),
                 left: 0,
+                login: None,
                 #[cfg(test)]
                 searches: Vec::new(),
                 #[cfg(test)]
@@ -623,6 +630,7 @@ impl Reader {
                     (r.right - r.left) as i64,
                     (r.bottom - r.top) as i64,
                 ],
+                login: self.login,
                 ..Default::default()
             };
             self.store.push(e.clone());
@@ -634,7 +642,12 @@ impl Reader {
                 };
                 let time = Time::after((self.now)() - self.began, SEARCH_UNTIL, STEP_UNTIL);
                 let combo_box = control_type == control::COMBO_BOX;
-                let look = uia::look(self.limits.small, &mut self.left, above, combo_box, inside, time);
+                let offscreen = e.CachedIsOffscreen().map_or(true, |b| b.as_bool());
+                let look = if uia::can_be_seen(out.rect, offscreen, self.login) {
+                    uia::look(self.limits.small, &mut self.left, above, combo_box, inside, time)
+                } else {
+                    Look::Withhold
+                };
                 #[cfg(test)]
                 if look == Look::Search {
                     self.searches.push(out.handle);
@@ -780,6 +793,15 @@ impl Reader {
                 f();
             }
             self.left += self.count_inside(&root, MAX_NODES) * self.limits.percent / 100;
+            // Before any field: the password field may come after the one that
+            // has its text.
+            // SAFETY: cached reads on an element of this reader's client.
+            self.login = unsafe {
+                let password = root.CachedIsPassword().map_or(true, |b| b.as_bool());
+                let r = root.CachedBoundingRectangle().unwrap_or_default();
+                (password || self.cached_password_inside(&root))
+                    .then(|| [r.left, r.top, r.right - r.left, r.bottom - r.top].map(i64::from))
+            };
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
@@ -811,6 +833,15 @@ impl Reader {
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
+        if matches!(action, AxAction::Insert(_)) {
+            // SAFETY: property reads on a live element of the target.
+            let (rect, offscreen) = unsafe { (live.CurrentBoundingRectangle(), live.CurrentIsOffscreen()) };
+            let r = rect.unwrap_or_default();
+            let rect = [r.left, r.top, r.right - r.left, r.bottom - r.top].map(i64::from);
+            if !uia::can_be_seen(rect, offscreen.map_or(true, |b| b.as_bool()), e.login) {
+                return Err(NOT_SEEN.into());
+            }
+        }
         if self.background && matches!(action, AxAction::Insert(_)) {
             // SAFETY: a property read on a live element of the target.
             let edit = unsafe { live.CurrentNativeWindowHandle() }
@@ -976,6 +1007,8 @@ pub(super) mod tests {
     /// Tells `window_process` that `TestWindow::open` started it.
     /// Its value: how many more plain edit controls the window has.
     const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
+    /// Set: none of its fields is a password field.
+    const PLAIN_ENV: &str = "SKYNET_TEST_AX_PLAIN";
 
     /// No test of its own: the test window's process, since UI Automation
     /// reads the apps SkyNet works in from another process too. The window
@@ -987,6 +1020,7 @@ pub(super) mod tests {
             return;
         };
         let more: i32 = more.parse().unwrap();
+        let masked = std::env::var_os(PLAIN_ENV).is_none();
         std::thread::spawn(|| {
             let _ = std::io::stdin().read(&mut [0u8]);
             std::process::exit(0); // the test ended
@@ -1010,7 +1044,7 @@ pub(super) mod tests {
             .unwrap();
             for (id, class, text, style) in [
                 (PLAIN_ID, w!("EDIT"), PLAIN, 0),
-                (PASSWORD_ID, w!("EDIT"), SECRET, ES_PASSWORD),
+                (PASSWORD_ID, w!("EDIT"), SECRET, if masked { ES_PASSWORD } else { 0 }),
                 (TURNS_ID, w!("EDIT"), SECRET, 0),
                 (BUTTON_ID, w!("BUTTON"), "Button", 0),
                 (MASKED_COMBO_ID, w!("COMBOBOX"), "", CBS_DROPDOWN),
@@ -1071,7 +1105,7 @@ pub(super) mod tests {
             for (id, text) in [(MASKED_COMBO_ID, SECRET), (COMBO_ID, PLAIN), (LONG_COMBO_ID, PLAIN)] {
                 let edit = edit_inside(GetDlgItem(Some(top), id).unwrap());
                 SetWindowTextW(edit, &HSTRING::from(text)).unwrap();
-                if id == MASKED_COMBO_ID {
+                if id == MASKED_COMBO_ID && masked {
                     mask(edit);
                 }
             }
@@ -1137,6 +1171,10 @@ pub(super) mod tests {
             Self::start(Some(turn()), 0)
         }
 
+        fn without_passwords() -> TestWindow {
+            Self::launch(Some(turn()), 0, true)
+        }
+
         /// A second app, while this one (and its turn) is there.
         fn open_another(&self) -> TestWindow {
             Self::start(None, 0)
@@ -1144,8 +1182,13 @@ pub(super) mod tests {
 
         /// `more`: plain edit controls besides the usual controls.
         fn start(turn: Option<MutexGuard<'static, ()>>, more: usize) -> TestWindow {
+            Self::launch(turn, more, false)
+        }
+
+        fn launch(turn: Option<MutexGuard<'static, ()>>, more: usize, plain: bool) -> TestWindow {
             crate::win::init().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
+                .envs(plain.then_some((PLAIN_ENV, "1")))
                 .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
                 .env(WINDOW_ENV, more.to_string())
                 .stdin(Stdio::piped())
@@ -1437,6 +1480,73 @@ pub(super) mod tests {
         );
         assert!(reader.before_value.is_none(), "it ran");
         assert!(reader.asked.is_empty(), "its value was requested");
+    }
+
+    /// `type #N` for a control that got no number, since it is not in the frame.
+    fn type_unlisted(window: &TestWindow, reader: &mut Reader, nodes: &[AxNode], id: i32) -> Result<&'static str, String> {
+        let n = node(nodes, &id.to_string()).expect("it was read");
+        let [x, y, w, h] = n.rect;
+        let (role, title, label) = (n.role.clone(), n.title.clone(), n.label.clone());
+        let element = AxElement { role, title, label, id: n.id.clone(), x, y, w, h, ..Default::default() };
+        reader.asked.clear();
+        reader.act(window.target, &element, &AxAction::Insert("x".into()), &Claim::default())
+    }
+
+    /// Moves a control where the window does not show it, its size kept.
+    fn move_away(h: HWND) {
+        // SAFETY: a window of the test's own process.
+        unsafe { SetWindowPos(h, Some(HWND_BOTTOM), 2000, 2000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+    }
+
+    /// The field comes before the password field, or after it.
+    #[test]
+    fn beside_a_password_field_a_field_that_cannot_be_seen_is_neither_read_nor_typed_into() {
+        for background in [true, false] {
+            let window = TestWindow::open();
+            let mut reader = Reader::new(background).unwrap();
+            window.read(&mut reader);
+            assert_eq!(window.stored(&reader, TURNS_ID).1.value.as_deref(), Some(SECRET), "it is read until then");
+            for id in [TURNS_ID, PLAIN_ID] {
+                let edit = window.control(id);
+                let before = units(edit);
+                move_away(edit);
+                let nodes = window.read(&mut reader);
+                let field = window.stored(&reader, id).1;
+                assert!(!reader.asked.contains(&field.handle), "the value of {id} was requested");
+                assert!(field.value.is_none() && field.unread && !field.is_password);
+                assert!(!format!("{nodes:?} {:?}", reader.last).contains(SECRET));
+                assert_eq!(window.stored(&reader, INNER_ID).1.value.as_deref(), Some("inner"), "the others are read");
+                assert_eq!(type_unlisted(&window, &mut reader, &nodes, id), Err(NOT_SEEN.into()));
+                assert!(reader.asked.is_empty(), "its value was requested");
+                assert_eq!(units(edit), before, "something was typed");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_password_field_a_field_that_is_scrolled_away_keeps_its_text() {
+        let window = TestWindow::without_passwords();
+        let mut reader = Reader::new(true).unwrap();
+        move_away(window.control(PLAIN_ID));
+        let nodes = window.read(&mut reader);
+        let field = window.stored(&reader, PLAIN_ID).1;
+        assert_eq!((field.value.as_deref(), field.unread), (Some(PLAIN), false));
+        assert_eq!(type_unlisted(&window, &mut reader, &nodes, PLAIN_ID), Ok("edit-message"));
+    }
+
+    /// (A classic control without a size is not in the tree at all; a WPF one
+    /// is: tests/real_apps.)
+    #[test]
+    fn a_field_that_lost_its_size_since_the_read_is_not_typed_into() {
+        let window = TestWindow::without_passwords();
+        let mut reader = Reader::new(true).unwrap();
+        let nodes = window.read(&mut reader);
+        let edit = window.control(PLAIN_ID);
+        let before = units(edit);
+        // SAFETY: a window of the test's own process.
+        unsafe { SetWindowPos(edit, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOACTIVATE) }.unwrap();
+        assert_eq!(type_listed(&window, &mut reader, &nodes, PLAIN_ID, "x"), Err(NOT_SEEN.into()));
+        assert_eq!(units(edit), before);
     }
 
     /// The check says no, then the field is masked: before its text is asked
@@ -1842,8 +1952,8 @@ pub(super) mod tests {
         // SAFETY: both are windows of the test's own process.
         unsafe {
             SetParent(combo, Some(window.control(OUTER_ID))).unwrap();
-            // Read after the edit beside it.
-            SetWindowPos(combo, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            // Read after the edit beside it, and still inside the window.
+            SetWindowPos(combo, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
         }
         window.read(&mut reader);
         assert_eq!(
