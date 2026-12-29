@@ -180,6 +180,30 @@ def test_two_runs_at_once_do_not_drop_a_key(outside, keys, monkeypatch, fails):
     assert listed[0] == other and [k["id"] for k in listed[1:]] == ([] if fails else ["2026-12"])
 
 
+@pytest.mark.parametrize(
+    "meanwhile, why",
+    [
+        ("<<<<<<< HEAD", "is not readable"),
+        (
+            json.dumps({"schema": 1, "keys": [{"id": "2026-12", "ed25519": "A" * 43 + "="}]}),
+            "has a key 2026-12 already",
+        ),
+    ],
+)
+def test_a_list_that_changed_meanwhile_leaves_no_key(outside, keys, monkeypatch, capsys, meanwhile, why):
+    sign = tool.sign
+
+    def slow(data, key):
+        keys.write_text(meanwhile)
+        return sign(data, key)
+
+    monkeypatch.setattr(tool, "sign", slow)
+    assert new(outside / "keys", keys) == 1
+    assert why in capsys.readouterr().err
+    assert keys.read_text() == meanwhile
+    assert list((outside / "keys").iterdir()) == []
+
+
 def test_a_key_that_is_not_listed_says_what_to_do(key, keys, capsys):
     """Left by a `new` that was killed."""
     keys.write_text('{"schema": 1, "keys": []}')

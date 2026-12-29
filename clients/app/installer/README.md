@@ -288,7 +288,9 @@ them again with what it installed and what Windows kept. The modes:
 `test` is for the workflow's dry run on a pull request. A published release
 cannot be built with it: the workflow asks for it on pull requests only,
 `sign.ps1` refuses it in every other run and on every PC, and
-`scripts/ci/release.py` refuses to publish a setup with that signature. Never
+`scripts/ci/release.py` refuses to publish a setup with that signature. (The
+last one sees the setup's own signature only. The files inside it are checked
+by the build and by the trial.) Never
 add a self-signed certificate to a list of trusted ones.
 
 **What a real signature needs:**

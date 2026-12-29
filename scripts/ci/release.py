@@ -36,7 +36,8 @@ MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Publ
 UPLOADER = "github-actions[bot]"
 CI = ".github/workflows/ci.yml"
 SETUP = "SkyNet-Setup.exe"
-# In every file that packaging/windows/sign.ps1 signed for a dry run.
+# In a setup that packaging/windows/sign.ps1 signed for a dry run. (Not to be
+# seen here for the files packed inside it: the Windows job checks those.)
 TEST_SIGNER = b"SkyNet CI test certificate"
 SIGNATURE = release_files.MANIFEST + ".sig"
 

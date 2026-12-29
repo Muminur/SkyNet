@@ -253,7 +253,10 @@ def check_signature(data: bytes, signature: bytes, keys_file: Path) -> None:
 
 
 def read_list(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise Refused(f"{path} is not readable: is it being changed right now?") from None
 
 
 def replace(path: Path, data: dict) -> None:
@@ -304,13 +307,17 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
         sign(b"SkyNet", key)  # it works before anybody relies on it
         entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}
         now = read_list(keys_file)  # again: another `new` may have added its key
+        if key_id in [k.get("id") for k in now["keys"]]:
+            raise Refused(f"{keys_file} has a key {key_id} already: choose another with --id")
         replace(keys_file, now | {"keys": [*now["keys"], entry]})
     except BaseException:
         # In this order: never a listed key whose private half is gone.
-        now = read_list(keys_file)
-        if entry in now["keys"]:
-            replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
-        key.unlink()
+        try:
+            now = read_list(keys_file)
+            if entry in now["keys"]:
+                replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
+        finally:
+            key.unlink()
         raise
     return key
 
