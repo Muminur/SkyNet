@@ -3,6 +3,7 @@
 //! subtree), then `uia::to_ax`. Field values are read afterwards for plain
 //! text fields only, each asked right before whether it is a password field
 //! now or holds one; such a field, and anything under it, is never read.
+//! Asked again right after: the text of a field that has become one is dropped.
 //!
 //! A Store app is read from its CoreWindow (winlist::owner), never from the
 //! frame host that draws every Store app.
@@ -263,13 +264,22 @@ struct Reader {
     after_request: Option<Box<dyn FnOnce()>>,
     /// Runs once, right after the field with this automation id was searched.
     #[cfg(test)]
-    after_search: Option<AfterSearch>,
+    after_search: Option<ForField>,
+    /// The same, right after its value was asked for (or was not).
+    #[cfg(test)]
+    after_read: Option<ForField>,
     /// The calls that fail, whatever the app answers.
     #[cfg(test)]
     failing: Option<Failing>,
     /// Runs once, in `type #N`, once the field's other properties were asked.
     #[cfg(test)]
     before_value: Option<Box<dyn FnOnce()>>,
+    /// Runs once, in `type #N`, right after the field's text was read.
+    #[cfg(test)]
+    after_value: Option<Box<dyn FnOnce()>>,
+    /// How often an element was asked for its own IsPassword.
+    #[cfg(test)]
+    own_asked: std::cell::Cell<usize>,
     /// Handles of the elements whose value was requested.
     #[cfg(test)]
     asked: Vec<usize>,
@@ -287,14 +297,8 @@ fn value_of(e: &IUIAutomationElement) -> Option<String> {
     BSTR::try_from(&v).ok().map(|v| v.to_string())
 }
 
-/// The element's own IsPassword, asked of the app now; None when it cannot be.
-fn own_password(e: &IUIAutomationElement) -> Option<bool> {
-    // SAFETY: a property read on an element of this reader's client.
-    uia::live_answer(unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()))
-}
-
 #[cfg(test)]
-type AfterSearch = (&'static str, Box<dyn FnOnce()>);
+type ForField = (&'static str, Box<dyn FnOnce()>);
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +328,14 @@ fn is_list(control_type: i32) -> bool {
 }
 
 impl Reader {
+    /// The element's own IsPassword, asked of the app now; None when it cannot be.
+    fn own_password(&self, e: &IUIAutomationElement) -> Option<bool> {
+        #[cfg(test)]
+        self.own_asked.set(self.own_asked.get() + 1);
+        // SAFETY: a property read on an element of this reader's client.
+        uia::live_answer(unsafe { e.CurrentIsPassword() }.map(|b| b.as_bool()))
+    }
+
     /// The elements right under `e` in the cached tree, no more than `most`; None
     /// when they cannot be read. No call to the app.
     fn cached_children(&self, e: &IUIAutomationElement, most: usize) -> Option<Vec<IUIAutomationElement>> {
@@ -390,7 +402,7 @@ impl Reader {
     /// Whether the field is a password field, or holds one, asked of the app
     /// now and not taken from the tree read before (a field can turn into a
     /// password field since); None when it cannot be asked. For
-    /// [`uia::password_now`], before any value is asked for.
+    /// [`uia::password_now`], before any value is asked for, and again after.
     ///
     /// What is inside counts because a field can answer with the text of one
     /// in it: an editable combo box gives the text of its edit, masked or
@@ -404,7 +416,16 @@ impl Reader {
         let search = unsafe { e.FindFirstBuildCache(TreeScope_Descendants, &self.password, &self.raw) };
         #[cfg(test)]
         let search = self.or_fail(Failing::Searches, search);
-        uia::field_answer(found(search), || own_password(e))
+        uia::field_answer(found(search), || self.own_password(e))
+    }
+
+    #[cfg(test)]
+    fn run_for(hook: &mut Option<ForField>, id: &str) {
+        if hook.as_ref().is_some_and(|(field, _)| *field == id)
+            && let Some((_, f)) = hook.take()
+        {
+            f();
+        }
     }
 
     #[cfg(test)]
@@ -449,7 +470,7 @@ impl Reader {
             for _ in 0..=self.limits.small {
                 let child = match next {
                     Ok(Some(child)) => child,
-                    Ok(None) => return checked(own_password(e)),
+                    Ok(None) => return checked(self.own_password(e)),
                     Err(_) => return checked(None),
                 };
                 // SAFETY: a property read on an element of this reader's client.
@@ -457,7 +478,7 @@ impl Reader {
                 #[cfg(test)]
                 let control_type = self.or_fail(Failing::ControlTypes, control_type);
                 let password = match control_type {
-                    Ok(t) if is_list(t.0) => own_password(&child),
+                    Ok(t) if is_list(t.0) => self.own_password(&child),
                     Ok(_) => self.live_password(&child),
                     Err(_) => None,
                 };
@@ -467,7 +488,35 @@ impl Reader {
                 next = self.next_to(&child);
             }
         }
-        (Look::Withhold, own_password(e))
+        (Look::Withhold, self.own_password(e))
+    }
+
+    /// The check of a text field that `look` stands for: what it came to
+    /// (`Look::Withhold` when it shows that the value must not be asked for),
+    /// and whether the field counts as a password field now.
+    fn check(&self, e: &IUIAutomationElement, look: Look) -> (Look, Option<bool>) {
+        match look {
+            Look::Search => (look, self.live_password(e)),
+            Look::AroundLists => self.password_around_lists(e),
+            Look::Alone => match self.first_inside(e) {
+                Ok(Some(_)) => (Look::Withhold, self.own_password(e)),
+                none => (look, uia::field_answer(none, || self.own_password(e))),
+            },
+            Look::Withhold => (look, self.own_password(e)),
+        }
+    }
+
+    /// The check that let a value be read (`look`), once more after the read.
+    /// An edit with nothing inside (`bare`) answers for itself, in one call.
+    /// Any other field can have given the text of one inside it, so all of the
+    /// check is made again; when it is too late for that, the value is held back.
+    fn check_again(&self, e: &IUIAutomationElement, look: Look, bare: bool) -> (Look, Option<bool>) {
+        if bare {
+            return (look, self.own_password(e));
+        }
+        let until = if look == Look::Alone { STEP_UNTIL } else { SEARCH_UNTIL };
+        let late = (self.now)() - self.began >= until;
+        self.check(e, if late { Look::Withhold } else { look })
     }
 
     fn new(background: bool) -> Result<Reader, String> {
@@ -516,9 +565,15 @@ impl Reader {
                 #[cfg(test)]
                 after_search: None,
                 #[cfg(test)]
+                after_read: None,
+                #[cfg(test)]
                 failing: None,
                 #[cfg(test)]
                 before_value: None,
+                #[cfg(test)]
+                after_value: None,
+                #[cfg(test)]
+                own_asked: Default::default(),
                 #[cfg(test)]
                 asked: Vec::new(),
             })
@@ -567,33 +622,14 @@ impl Reader {
                 let time = Time::after((self.now)() - self.began, SEARCH_UNTIL, STEP_UNTIL);
                 let combo_box = control_type == control::COMBO_BOX;
                 let look = uia::look(self.limits.small, &mut self.left, above, combo_box, inside, time);
-                let (look, live) = match look {
-                    Look::Search => {
-                        #[cfg(test)]
-                        self.searches.push(out.handle);
-                        (look, self.live_password(e))
-                    }
-                    Look::AroundLists => self.password_around_lists(e),
-                    Look::Alone => match self.first_inside(e) {
-                        Ok(Some(_)) => (Look::Withhold, own_password(e)),
-                        none => (look, uia::field_answer(none, || own_password(e))),
-                    },
-                    Look::Withhold => (look, own_password(e)),
-                };
                 #[cfg(test)]
-                if self
-                    .after_search
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == out.automation_id)
-                    && let Some((_, f)) = self.after_search.take()
-                {
-                    f();
+                if look == Look::Search {
+                    self.searches.push(out.handle);
                 }
-                above = match look {
-                    Look::Search | Look::AroundLists => Above::Searched,
-                    Look::Alone | Look::Withhold => Above::Withheld,
-                };
-                (out.is_password, out.value) = uia::checked_value(is_password, live, || {
+                let (mut look, live) = self.check(e, look);
+                #[cfg(test)]
+                Self::run_for(&mut self.after_search, &out.automation_id);
+                let mut read = uia::checked_value(is_password, live, || {
                     if look == Look::Withhold {
                         return None;
                     }
@@ -601,6 +637,23 @@ impl Reader {
                     self.asked.push(out.handle);
                     value_of(e)
                 });
+                #[cfg(test)]
+                Self::run_for(&mut self.after_read, &out.automation_id);
+                if look != Look::Withhold {
+                    read = uia::kept_value(read, || {
+                        let (now, live) = self.check_again(e, look, inside == 0 && !combo_box);
+                        look = now;
+                        live
+                    });
+                    if look == Look::Withhold {
+                        read.1 = None; // read, and held back after all
+                    }
+                }
+                (out.is_password, out.value) = read;
+                above = match look {
+                    Look::Search | Look::AroundLists => Above::Searched,
+                    Look::Alone | Look::Withhold => Above::Withheld,
+                };
                 out.unread = look == Look::Withhold && !out.is_password;
             }
             match found(e.GetCachedChildren()) {
@@ -680,6 +733,8 @@ impl Reader {
         self.searched.borrow_mut().clear();
         #[cfg(test)]
         self.asked.clear();
+        #[cfg(test)]
+        self.own_asked.set(0);
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -746,8 +801,9 @@ impl Reader {
         e.patterns = Self::patterns(&live);
         // The current text, to append to. The password check comes last, right
         // before the value: anything asked in between is time for the field to
-        // turn into a password field. One that is gets no further than
-        // plan_act, which refuses it before anything is written.
+        // turn into a password field. It is made again right after, and the
+        // text of a field that became one is dropped. One that is gets no
+        // further than plan_act, which refuses it before anything is written.
         let mut current = None;
         if matches!(action, AxAction::Insert(_)) {
             // SAFETY: ValuePattern on a live element of the target; its value
@@ -770,7 +826,12 @@ impl Reader {
                     }
                     #[cfg(test)]
                     self.asked.push(e.handle);
-                    current = p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string());
+                    let text = p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string());
+                    #[cfg(test)]
+                    if let Some(f) = self.after_value.take() {
+                        f();
+                    }
+                    (e.is_password, current) = uia::kept_value((false, text), || self.live_password(&live));
                 }
             }
         }
@@ -852,6 +913,7 @@ pub(super) mod tests {
     /// To the test window (WM_APP): handles nothing for that many ms.
     const HANG: u32 = 0x8000;
     /// Tells `window_process` that `TestWindow::open` started it.
+    /// Its value: how many more plain edit controls the window has.
     const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
 
     /// No test of its own: the test window's process, since UI Automation
@@ -860,9 +922,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "the process of the other tests' window"]
     fn window_process() {
-        if std::env::var_os(WINDOW_ENV).is_none() {
+        let Ok(more) = std::env::var(WINDOW_ENV) else {
             return;
-        }
+        };
+        let more: i32 = more.parse().unwrap();
         std::thread::spawn(|| {
             let _ = std::io::stdin().read(&mut [0u8]);
             std::process::exit(0); // the test ended
@@ -913,6 +976,23 @@ pub(super) mod tests {
                     24,
                     Some(parent),
                     Some(HMENU(id as isize as *mut _)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            for i in 0..more {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!("more"),
+                    WS_CHILD | WS_VISIBLE,
+                    220,
+                    40 + 5 * i,
+                    100,
+                    5,
+                    Some(top),
+                    Some(HMENU((100 + i) as isize as *mut _)),
                     None,
                     None,
                 )
@@ -992,19 +1072,20 @@ pub(super) mod tests {
 
     impl TestWindow {
         pub(in crate::win) fn open() -> TestWindow {
-            Self::start(Some(turn()))
+            Self::start(Some(turn()), 0)
         }
 
         /// A second app, while this one (and its turn) is there.
         fn open_another(&self) -> TestWindow {
-            Self::start(None)
+            Self::start(None, 0)
         }
 
-        fn start(turn: Option<MutexGuard<'static, ()>>) -> TestWindow {
+        /// `more`: plain edit controls besides the usual controls.
+        fn start(turn: Option<MutexGuard<'static, ()>>, more: usize) -> TestWindow {
             crate::win::init().unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", "win::ax::tests::window_process"])
-                .env(WINDOW_ENV, "1")
+                .env(WINDOW_ENV, more.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -1296,6 +1377,108 @@ pub(super) mod tests {
         assert!(reader.asked.is_empty(), "its value was requested");
     }
 
+    /// The check says no, then the field is masked: before its text is asked
+    /// for (Windows may refuse the text of a classic edit then), or once the
+    /// text is there.
+    #[test]
+    fn a_field_masked_between_the_check_and_the_read_gives_no_text() {
+        for read_first in [false, true] {
+            let window = TestWindow::open();
+            let mut reader = Reader::new(true).unwrap();
+            for (id, name) in [(TURNS_ID, "3"), (OUTER_ID, "7")] {
+                let edit = window.control(id).0 as isize;
+                let hook: Option<ForField> = Some((name, Box::new(move || mask(probe::hwnd(edit)))));
+                if read_first {
+                    reader.after_read = hook;
+                } else {
+                    reader.after_search = hook;
+                }
+                let nodes = window.read(&mut reader);
+                assert!(reader.after_search.is_none() && reader.after_read.is_none(), "it ran");
+                let stored = window.stored(&reader, id).1;
+                assert!(reader.asked.contains(&stored.handle), "it was masked after the check");
+                assert!(stored.is_password && stored.value.is_none(), "{id} counts as one");
+                let listed = node(&nodes, name).unwrap();
+                assert!(listed.secure && listed.value.is_none() && !listed.unread);
+                assert!(!format!("{nodes:?} {:?}", reader.last).contains(SECRET));
+                assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
+            }
+        }
+    }
+
+    /// The same for what is inside the field: it says of itself that it is no
+    /// password field all the time.
+    #[test]
+    fn a_combo_box_whose_edit_is_masked_between_the_check_and_the_read_gives_no_text() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        for (id, name) in [(COMBO_ID, "6"), (LONG_COMBO_ID, "10"), (OUTER_ID, "7")] {
+            let edit = edit_inside(window.control(id)).0 as isize;
+            reader.after_search = Some((name, Box::new(move || mask(probe::hwnd(edit)))));
+            let nodes = window.read(&mut reader);
+            assert!(reader.after_search.is_none(), "it ran");
+            let field = window.stored(&reader, id).1;
+            assert!(reader.asked.contains(&field.handle), "it was masked after the check");
+            assert!(field.is_password && field.value.is_none(), "{id} counts as one");
+            assert!(node(&nodes, name).unwrap().secure);
+        }
+    }
+
+    /// Too late for a second search: the value goes, and the field does not look empty.
+    #[test]
+    fn a_combo_box_read_too_late_for_a_second_check_keeps_its_value_back() {
+        let window = TestWindow::open();
+        for (id, name) in [(COMBO_ID, "6"), (LONG_COMBO_ID, "10")] {
+            let mut reader = Reader::new(true).unwrap();
+            let ms = Arc::new(AtomicU64::new(0));
+            let clock = ms.clone();
+            let start = Instant::now();
+            reader.now = Box::new(move || start + Duration::from_millis(clock.load(Relaxed)));
+            reader.after_search = Some((name, Box::new(move || ms.store(4_000, Relaxed))));
+            let nodes = window.read(&mut reader);
+            assert!(reader.after_search.is_none(), "it ran");
+            let combo = window.stored(&reader, id).1;
+            assert!(reader.asked.contains(&combo.handle), "it was read");
+            assert!(combo.value.is_none() && combo.unread && !combo.is_password);
+            let listed = node(&nodes, name).unwrap();
+            assert!(listed.unread && listed.value.is_none() && !listed.secure);
+        }
+    }
+
+    #[test]
+    fn typing_by_element_refuses_a_field_masked_after_its_text_was_read() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let nodes = window.read(&mut reader);
+        for (id, edit) in [
+            (TURNS_ID, window.control(TURNS_ID)),
+            (COMBO_ID, edit_inside(window.control(COMBO_ID))),
+        ] {
+            let handle = window.stored(&reader, id).1.handle;
+            let edit = edit.0 as isize;
+            reader.after_value = Some(Box::new(move || mask(probe::hwnd(edit))));
+            assert_eq!(window.insert(&mut reader, &nodes, id), Err(SECURE_FIELD_ELEMENT.into()));
+            assert!(reader.after_value.is_none(), "it ran");
+            assert_eq!(reader.asked, [handle], "its text was read before that");
+        }
+    }
+
+    #[test]
+    fn the_second_check_costs_one_question_for_each_value_read() {
+        const MORE: usize = 40;
+        let window = TestWindow::open();
+        let larger = TestWindow::start(None, MORE);
+        let mut reader = Reader::new(true).unwrap();
+        let mut cost = |window: &TestWindow| {
+            window.read(&mut reader);
+            (reader.asked.len(), reader.searched.borrow().len(), reader.own_asked.get())
+        };
+        let (few, many) = (cost(&window), cost(&larger));
+        assert_eq!(many.0 - few.0, MORE, "each value is read once");
+        assert_eq!(many.1 - few.1, MORE, "each field is searched once");
+        assert_eq!(many.2 - few.2, 2 * MORE, "asked for itself before and after");
+    }
+
     /// A field over the limit is listed without its text. One plain field
     /// after it keeps its own, and `type #N`, which searches this one field
     /// whatever it holds, still works.
@@ -1403,15 +1586,20 @@ pub(super) mod tests {
         assert!(combo.is_password);
     }
 
-    /// The outer field is searched while the combo box in it holds no password
-    /// field; its edit turns into one before the combo box's own turn.
+    /// The outer field is searched, before and after its value is read, while
+    /// the combo box in it holds no password field; its edit turns into one
+    /// before the combo box's own turn.
     #[test]
     fn a_combo_box_in_a_searched_field_is_searched_again() {
         let window = TestWindow::open();
         let mut reader = Reader::new(true).unwrap();
         let combo = window.control(COMBO_ID);
         // SAFETY: both are windows of the test's own process.
-        unsafe { SetParent(combo, Some(window.control(OUTER_ID))) }.unwrap();
+        unsafe {
+            SetParent(combo, Some(window.control(OUTER_ID))).unwrap();
+            // Read after the edit beside it.
+            SetWindowPos(combo, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+        }
         window.read(&mut reader);
         assert_eq!(
             window.stored(&reader, COMBO_ID).1.value.as_deref(),
@@ -1419,9 +1607,11 @@ pub(super) mod tests {
             "it is read until then"
         );
         let edit = edit_inside(combo).0 as isize;
-        reader.after_search = Some(("7", Box::new(move || mask(probe::hwnd(edit)))));
+        reader.after_search = Some(("8", Box::new(move || mask(probe::hwnd(edit)))));
         window.read(&mut reader);
         assert!(reader.after_search.is_none(), "it ran");
+        let inner = window.stored(&reader, INNER_ID).1;
+        assert!(inner.handle < window.stored(&reader, COMBO_ID).1.handle, "it comes before the combo box");
         let (outer, combo) = (window.stored(&reader, OUTER_ID).1, window.stored(&reader, COMBO_ID).1);
         assert!(reader.searches.contains(&outer.handle) && !outer.is_password);
         assert!(!reader.asked.contains(&combo.handle), "its value was requested");

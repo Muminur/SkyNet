@@ -368,6 +368,18 @@ pub fn checked_value(cached: bool, live: Option<bool>, value: impl FnOnce() -> O
     (false, value().map(|v| clip_value(&v)))
 }
 
+/// What is kept of a value that was just asked for, as [`checked_value`] gave
+/// it: nothing once the field is a password field `after` the read, or cannot
+/// say. UI Automation has no call that checks and reads at once, so a field
+/// can turn into one between the two. Asked without an answer too: a field
+/// that became one may refuse its value, and must not look like an empty one.
+pub fn kept_value(read: (bool, Option<String>), after: impl FnOnce() -> Option<bool>) -> (bool, Option<String>) {
+    if !read.0 && password_now(false, after()) {
+        return (true, None);
+    }
+    read
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -762,6 +774,25 @@ mod tests {
         assert_eq!(checked_value(false, Some(false), || None), (false, None), "no value pattern");
         let (_, long) = checked_value(false, Some(false), || Some("x".repeat(500)));
         assert_eq!(long.unwrap().len(), MAX_VALUE_CHARS);
+    }
+
+    #[test]
+    fn a_value_read_from_a_field_that_is_a_password_field_afterwards_is_dropped() {
+        let read = || (false, Some("text".to_string()));
+        assert_eq!(kept_value(read(), || Some(true)), (true, None));
+        assert_eq!(kept_value(read(), || Some(false)), read());
+    }
+
+    #[test]
+    fn a_second_check_that_fails_drops_the_value() {
+        assert_eq!(kept_value((false, Some("text".into())), || None), (true, None));
+    }
+
+    #[test]
+    fn a_field_that_refused_its_value_is_checked_again_and_a_password_field_is_not() {
+        assert_eq!(kept_value((false, None), || Some(true)), (true, None));
+        assert_eq!(kept_value((false, None), || Some(false)), (false, None), "no value pattern");
+        assert_eq!(kept_value((true, None), || panic!("asked again")), (true, None));
     }
 
     #[test]
