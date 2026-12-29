@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use skynet_gate::Action;
 use skynet_gate::rules::{FOCUS_KEYS, MODIFIER_KEYS};
-use skynet_lines::commands::{Elements, LineParser};
+use skynet_lines::commands::{Elements, LineParser, quote};
 use skynet_lines::draw::{DrawBudget, feedback_line, is_any_draw_verb, is_legacy};
 use skynet_lines::elements::{ElementTable, clean_text};
 use skynet_lines::{Command, Parsed, parse_line};
@@ -36,6 +36,7 @@ use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
 use crate::http::CallError;
+use crate::live_resolve::{Aim, LiveAct};
 use crate::provider::{Cut, Image, Message, Provider, Request, unreadable_reply};
 use crate::session::{Cancelled, Session, State};
 
@@ -413,6 +414,8 @@ pub struct Plan {
 
 pub struct Brain {
     s: Arc<Session>,
+    /// Of a Live call: what its lines do not say.
+    about: Option<LiveAct>,
     cancel: Arc<AtomicBool>,
     provider: Option<Box<dyn Provider>>,
     decider: Box<dyn Decider>,
@@ -687,6 +690,7 @@ impl Brain {
             max_seconds,
             scripted,
             demo,
+            about: None,
             replaying: false,
             elements_on,
             confirmed: vec![],
@@ -988,8 +992,19 @@ impl Brain {
 
     // ---------------------------------------------------------------- focus
 
-    /// The smallest element of this turn's table under a point.
+    /// The smallest element of this turn's table under a point; without one,
+    /// the element Live found there.
     fn hit(&self, x: i64, y: i64) -> Option<Map<String, Value>> {
+        let found = || self.aim(x, y)?.element.clone().filter(|e| crate::live_resolve::covers(e, x as f64, y as f64));
+        self.in_table(x, y).or_else(found)
+    }
+
+    /// What Live said it means by this point of its line.
+    fn aim(&self, x: i64, y: i64) -> Option<&Aim> {
+        self.about.as_ref()?.aims.iter().find(|a| (a.x, a.y) == (x, y))
+    }
+
+    fn in_table(&self, x: i64, y: i64) -> Option<Map<String, Value>> {
         let t = self.table.as_ref()?;
         let n = |el: &Map<String, Value>, k: &str| el.get(k).and_then(Value::as_i64).unwrap_or(0);
         t.elements
@@ -999,11 +1014,43 @@ impl Brain {
             .map(|(_, el)| el.clone())
     }
 
+    /// What a click lands on, for the gate's name rule: with Live, also how its
+    /// model named that.
     fn under(&self, cmd: &Command) -> String {
-        if !matches!(cmd.verb.as_str(), "click" | "double") || !cmd.args.contains_key("x") {
-            return String::new();
+        let click = matches!(cmd.verb.as_str(), "click" | "double") && cmd.args.contains_key("x");
+        let (x, y) = match cmd.verb.as_str() {
+            "drag" if self.about.is_some() => (cmd.int("x2"), cmd.int("y2")),
+            _ if click => (cmd.int("x"), cmd.int("y")),
+            _ => return String::new(),
+        };
+        let mut text = if click { self.hit(x, y).map(|el| element_describe(&el)).unwrap_or_default() } else { String::new() };
+        let Some(aim) = self.aim(x, y) else { return text };
+        let found = aim.element.as_ref().map(element_describe).unwrap_or_default();
+        if !found.is_empty() && found != text {
+            text = if text.is_empty() { found } else { format!("{text} (found as {found})") };
         }
-        self.hit(cmd.int("x"), cmd.int("y")).map(|el| element_describe(&el)).unwrap_or_default()
+        if aim.asked.is_empty() {
+            return text;
+        }
+        let asked = quote(&one_line(&aim.asked));
+        if !text.is_empty() {
+            return format!("{text} (asked for as {asked})");
+        }
+        // No element: its words count when they ask for care. Else the gate is
+        // to know that it does not know the target (`gate_context` tells it).
+        if crate::risky::risky(&aim.asked) { format!("{asked} (as the Live model named it)") } else { String::new() }
+    }
+
+    /// What the risk check is told about the job around a line.
+    fn gate_context(&self) -> String {
+        let Some(about) = &self.about else {
+            return format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
+        };
+        let recent: Vec<String> = about.recent.iter().chain(&self.confirmed).map(|l| crate::live::without_text(l)).collect();
+        let named: Vec<String> =
+            about.aims.iter().filter(|a| a.element.is_none() && !a.asked.is_empty()).map(|a| quote(&one_line(&a.asked))).collect();
+        let target = if named.is_empty() { String::new() } else { format!("\nThe Live model names the target: {}", named.join(", ")) };
+        format!("Task: {}{target}\nRecent: {}", one_line(&about.task), last(&recent, 4).join("; "))
     }
 
     /// The focused element of the target as the client last reported it,
@@ -1494,7 +1541,7 @@ impl Brain {
 
         // The gate: rules and risk score, then the checks in command order.
         let under = self.under(cmd);
-        let context = format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
+        let context = self.gate_context();
         let (platform, live, confirmations, held, reported, line) = {
             let st = s.lock();
             let reported: Option<Vec<String>> = match st.client_state.get("held") {
@@ -2232,26 +2279,10 @@ impl Brain {
         if latest.seq == frame.seq || self.s.now() - frame.t <= 1.5 {
             return false;
         }
-        if (frame.width, frame.height, frame.display) != (latest.width, latest.height, latest.display) {
-            return true;
-        }
-        if frame.jpeg == latest.jpeg {
-            return false;
-        }
         let at = |v: &Value| v.as_i64().unwrap_or(0);
         let (x, y) = (at(&point["x"]), at(&point["y"]));
         let (u, v) = (cmd.args.get("x2").map_or(x, at), cmd.args.get("y2").map_or(y, at));
-        let pixels = |f: &Frame| {
-            let px = |v: i64| v.max(0) as u32;
-            crate::image::decode(&f.jpeg).map(|img| {
-                let (left, top) = (px(x.min(u) - 8).min(img.width), px(y.min(v) - 8).min(img.height));
-                img.crop(left, top, px(x.max(u) + 9), px(y.max(v) + 9))
-            })
-        };
-        match (pixels(frame), pixels(&latest)) {
-            (Ok(was), Ok(is)) => (was.width, was.height) != (is.width, is.height) || was.data != is.data,
-            _ => true,
-        }
+        changed_there(frame, &latest, (x, y), (u, v))
     }
 
     // ---------------------------------------------------------------- turns
@@ -3270,11 +3301,23 @@ impl Brain {
     /// Direct lines (instant commands, Insert): each through the gate and the
     /// client, stopping at the first refusal.
     pub fn raw(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
-        self.raw_on(lines, None)
+        self.raw_with(lines, None, None)
     }
 
     /// `raw` for lines planned on `seen` (their points are its pixels); None: the newest frame.
     pub fn raw_on(&mut self, lines: &[String], seen: Option<Frame>) -> Result<Vec<String>, String> {
+        self.raw_with(lines, seen, None)
+    }
+
+    /// `raw` for Live's lines: `about` is what the gate is to know of them, and
+    /// the frame their points are from.
+    pub fn raw_about(&mut self, lines: &[String], about: Option<LiveAct>) -> Result<Vec<String>, String> {
+        let seen = about.as_ref().and_then(|a| a.frame.clone());
+        self.raw_with(lines, seen, about)
+    }
+
+    fn raw_with(&mut self, lines: &[String], seen: Option<Frame>, about: Option<LiveAct>) -> Result<Vec<String>, String> {
+        self.about = about;
         let frame = seen.or_else(|| self.s.lock().ring.newest().cloned()).ok_or("need a frame and at least one command")?;
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
@@ -3291,7 +3334,7 @@ impl Brain {
                 _ => return Err("invalid command batch".into()),
             }
         }
-        self.task = "Direct commands".into();
+        self.task = self.about.as_ref().map_or("Direct commands".into(), |a| a.task.clone());
         self.direct = true;
         self.table = table;
         for cmd in cmds {
@@ -3620,6 +3663,43 @@ impl IfEmpty for String {
     fn if_empty(self, other: &str) -> String {
         if self.is_empty() { other.into() } else { self }
     }
+}
+
+/// Whether two frames differ round the points `a` and `b`. Pictures that
+/// cannot be compared count as different.
+pub(crate) fn changed_there(was: &Frame, is: &Frame, (x, y): (i64, i64), (u, v): (i64, i64)) -> bool {
+    if (was.width, was.height, was.display) != (is.width, is.height, is.display) {
+        return true;
+    }
+    if was.jpeg == is.jpeg {
+        return false;
+    }
+    let pixels = |f: &Frame| {
+        let px = |v: i64| v.max(0) as u32;
+        crate::image::decode(&f.jpeg).map(|img| {
+            let (left, top) = (px(x.min(u) - 8).min(img.width), px(y.min(v) - 8).min(img.height));
+            img.crop(left, top, px(x.max(u) + 9), px(y.max(v) + 9))
+        })
+    };
+    match (pixels(was), pixels(is)) {
+        (Ok(was), Ok(is)) => (was.width, was.height) != (is.width, is.height) || was.data != is.data,
+        _ => true,
+    }
+}
+
+/// Words from outside, as one line of the gate's context.
+/// The head and the tail of a long text ("... but do not send it"), and that
+/// there was more.
+pub(crate) fn one_line(text: &str) -> String {
+    const KEEP: usize = 300;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = text.chars().count();
+    if n <= 2 * KEEP {
+        return text;
+    }
+    let head: String = text.chars().take(KEEP).collect();
+    let tail: String = text.chars().skip(n - KEEP).collect();
+    format!("{head} [...] {tail}")
 }
 
 /// Seconds as milliseconds, one decimal.
@@ -4120,6 +4200,40 @@ mod tests {
     use skynet_protocol::OFF_TARGET_UNSENT;
 
     const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
+
+    /// What the gate is told of a Live click with no element table: the element,
+    /// where it is, and the model's words; not what was typed before.
+    #[test]
+    fn the_gate_hears_what_a_live_line_means() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(crate::Config::default(), Arc::new(crate::session::Hub::default()), tx);
+        let decider = crate::decider::get_decider("fake", &crate::Config::default()).unwrap();
+        let mut b = Brain::new(s, None, decider, Arc::default());
+        let element = json!({"role": "button", "title": "Back", "x": 0, "y": 0, "w": 90, "h": 20}).as_object().cloned();
+        let aim = |x, y, element: &Option<Map<String, Value>>, asked: &str| Aim { x, y, element: element.clone(), asked: asked.into() };
+        b.about = Some(LiveAct {
+            task: "go back".into(),
+            aims: vec![
+                aim(45, 10, &element, "second button"),
+                aim(45, 25, &element, ""),
+                aim(300, 300, &None, "the delete icon"),
+                aim(400, 400, &None, "the blue arrow"),
+            ],
+            recent: vec!["type \"hunter2\" (ok)".into()],
+            ..LiveAct::default()
+        });
+        let click = |line: &str| match parse_line(line, None, None, 0, None, cfg!(windows)) {
+            Some(Parsed::Command(c)) => c,
+            _ => panic!("{line}"),
+        };
+        assert_eq!(b.under(&click("click 45 10")), "button \"Back\" (asked for as \"second button\")");
+        assert!(b.hit(45, 10).is_some() && b.hit(45, 25).is_none(), "only where it is");
+        assert_eq!(b.under(&click("click 300 300")), "\"the delete icon\" (as the Live model named it)");
+        assert_eq!(b.under(&click("click 400 400")), "", "the task decides");
+        let told = b.gate_context();
+        assert!(told.starts_with("Task: go back\nThe Live model names the target: ") && told.contains("the blue arrow"), "{told}");
+        assert!(told.ends_with("Recent: type [text not shown] (ok)"), "{told}");
+    }
 
     #[test]
     fn windows_background_refusals_get_a_hint_to_work_around_them() {
