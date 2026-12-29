@@ -7,11 +7,16 @@
 #            the previous release on a clean Windows runner),
 #            SkyNet-macOS.dmg (unsigned) and
 #            SkyNet-linux-x86_64.AppImage, each checked where it was built
-#   gather   all three files and one SHA256SUMS.txt, or nothing
+#   gather   all three files, one SHA256SUMS.txt and the update manifest
+#            (skynet-update.json), or nothing
 #   release  attests and publishes them, with docs/release-notes/<tag>.md
 # One failed build or check stops everything: there is no release with a
 # platform missing. Only the last job can write, and it builds nothing. If it
 # fails, run it again: scripts/ci/release.py takes up where it stopped.
+#
+# The manifest is not signed here, and no key for it is on GitHub: the owner
+# signs it on their own PC after the release (scripts/update_key.py). Until
+# then no SkyNet offers the release as an update.
 #
 # A dry run (by hand, the default) and a pull request that touches a download
 # do all of it except the last step: the files are left on the run as the
@@ -51,6 +56,9 @@ on:
       - "scripts/ci/versions.py"
       - "scripts/dmg_brain.py"
       - "scripts/hdiutil.sh"
+      - "scripts/update_key.py"
+      - "src/skynet/update.py"
+      - "src/skynet/update_keys.json"
 
 permissions:
   contents: read
@@ -234,10 +242,14 @@ jobs:
           name: linux
           path: parts/linux
 
-      - name: Check each file and write the one SHA256SUMS.txt
+      # The time of the commit, not of the run: a second run writes the same.
+      - name: Check each file, write the one SHA256SUMS.txt and the update manifest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          python3 scripts/ci/release_files.py gather parts dist
-          cat dist/SHA256SUMS.txt
+          published=$(TZ=UTC git show --no-patch --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
+          python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published"
+          cat dist/SHA256SUMS.txt dist/skynet-update.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
