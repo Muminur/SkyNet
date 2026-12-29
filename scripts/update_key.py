@@ -128,13 +128,15 @@ def git(*args: str) -> subprocess.CompletedProcess:
 def tagged(tag: str) -> tuple[str, str]:
     """The commit that `tag` names in this clone, and what to show of it. Not
     asked of GitHub: whoever took over the account could have moved the tag there."""
-    done = git("show", "--no-patch", "--format=%H%n%cI%n%s", f"refs/tags/{tag}^{{commit}}")
+    done = git("show", "--no-patch", "--no-show-signature", "--format=%H%n%cI%n%s", f"refs/tags/{tag}^{{commit}}")
     if done.returncode != 0:
         raise Refused(
             f"this clone has no tag {tag}. Run `git fetch origin tag {tag}`, look at the commit "
             f"(`git show {tag}`), and sign only if it is the one you released."
         )
     commit, date, subject = done.stdout.rstrip("\n").split("\n", 2)
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise Refused(f"cannot read the commit of {tag}")
     kind = "not annotated and not signed"
     if git("cat-file", "-t", f"refs/tags/{tag}").stdout.strip() == "tag":
         has = re.search(r"^-----BEGIN .*SIGN", git("cat-file", "tag", f"refs/tags/{tag}").stdout, re.M)
@@ -378,7 +380,7 @@ def check_jobs(run: str, jobs: list[dict]) -> None:
         if j["status"] != "completed":
             raise Refused(f"{what} is not finished")
         runner = (j["runner_id"], j["runner_name"], j["steps"])
-        if j["conclusion"] in ("skipped", "cancelled") and not any(runner):
+        if j["conclusion"] in ("skipped", "cancelled", "failure") and not any(runner):
             continue  # it never got a machine
         # A self-hosted runner's owner chooses its name and its labels, and an
         # organization the name of its group. The number of the group is

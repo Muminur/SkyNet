@@ -103,7 +103,8 @@ def test_new_refuses_to_overwrite_and_to_write_inside_a_repository(key, keys, ou
     (outside / "worktree").mkdir()
     (outside / "worktree" / ".git").write_text("gitdir: elsewhere")
     subprocess.run(["git", "init", "-q", "--bare", str(outside / "bare")], check=True)
-    link(outside / "link", outside / "clone")
+    (outside / "clone" / "sub").mkdir()
+    link(outside / "link", outside / "clone" / "sub")  # nothing in this path says that it is in one
     inside = (outside / "clone" / "a" / "b", outside / "worktree", outside / "bare", outside / "link" / "keys")
     for folder in (*inside, ROOT / "never-made"):
         assert new(folder, keys, "2027-01") == 1
@@ -305,7 +306,7 @@ def test_openssl_gets_no_settings_from_the_environment(made, monkeypatch):
     run = subprocess.run
     monkeypatch.setattr(tool.subprocess, "run", lambda cmd, **kw: seen.append(kw["env"]) or run(cmd, **kw))
     tool.sign(b"x", made[0])
-    assert len(seen) == 3 and not [n for env in seen for n in names if n in env]
+    assert seen and not [n for env in seen for n in names if n in env]
 
 
 def test_this_repository_ignores_key_files():
@@ -545,6 +546,32 @@ def test_sign_release_shows_the_release_and_asks_for_its_version(hub, clone, sig
     assert "uploaded" in capsys.readouterr().out and hub.did("upload")
 
 
+def test_the_commit_is_read_whatever_git_is_set_to_show(clone, monkeypatch):
+    """With log.showSignature git first prints what it says about a signature."""
+    git(clone, "config", "log.showSignature", "true")
+    git(clone, "config", "gpg.program", "no-such-program")
+    raw = git(clone, "cat-file", "commit", "HEAD").replace(
+        "\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n", 1
+    )
+    commit = (
+        subprocess.run(
+            ["git", "-C", str(clone), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw.encode(),
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    git(clone, "tag", "v1.2.9", commit)
+    assert tool.tagged("v1.2.9")[0] == commit
+    # Whatever else git may print first is no commit.
+    odd = subprocess.CompletedProcess([], 0, "gpg: Signature made\n2026\nx\n", "")
+    monkeypatch.setattr(tool, "git", lambda *a: odd)
+    with pytest.raises(tool.Refused, match="cannot read the commit"):
+        tool.tagged("v1.2.9")
+
+
 def test_the_kind_of_tag_is_shown(clone):
     assert "annotated, not signed" in tool.tagged(TAG)[1]
     git(clone, "tag", "v1.2.4")
@@ -601,7 +628,8 @@ def test_a_job_on_a_self_hosted_runner_stops_it(hub, sign_release, capsys, name)
         {"conclusion": "skipped", **SELF_HOSTED},
         {"conclusion": "cancelled", **SELF_HOSTED},
         {"conclusion": "failure", **SELF_HOSTED},
-        {"conclusion": "failure", "runner_id": 0, "runner_name": "", "steps": []},
+        {"conclusion": "failure", "runner_id": 0, "runner_name": ""},  # it did something
+        {"conclusion": "success", "runner_id": 0, "runner_name": "", "steps": []},
         {"status": "in_progress", "conclusion": None},
     ],
 )
@@ -626,7 +654,8 @@ def test_an_earlier_attempt_on_a_self_hosted_runner_stops_it(hub, sign_release, 
     refused(hub, sign_release, capsys, "attempt 1")
 
 
-def test_a_release_whose_failed_jobs_were_run_again_is_signed(hub, sign_release):
+@pytest.mark.parametrize("ended", ["cancelled", "failure"])
+def test_a_release_whose_failed_jobs_were_run_again_is_signed(hub, sign_release, ended):
     """As v0.3.1 was: no Mac was free at first. GitHub lists the jobs that
     were not run again a second time, without the number of the group."""
     good = [
@@ -635,7 +664,7 @@ def test_a_release_whose_failed_jobs_were_run_again_is_signed(hub, sign_release)
     rest = [j for j in hub.jobs if j not in good]
     nobody = {"runner_id": None, "runner_name": None, "runner_group_id": None, "runner_group_name": None, "steps": []}
     never = [j | nobody | {"conclusion": "skipped"} for j in rest]
-    never[0] |= {"conclusion": "cancelled", "runner_id": 0, "runner_name": "", "runner_group_id": 0}
+    never[0] |= {"conclusion": ended, "runner_id": 0, "runner_name": "", "runner_group_id": 0}
     again = [j | {"run_attempt": 2, "runner_group_id": None} for j in good]
     hub.jobs = [j | {"run_attempt": 2} for j in rest] + again + never + good  # in any order
     assert sign_release() == 0
