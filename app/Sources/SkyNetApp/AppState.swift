@@ -901,11 +901,7 @@ final class AppState: ObservableObject {
             // The session told the brain to stop, which ends Live and drops
             // what the user was saying. The microphone closes at once.
             self.endLive(notify: false)
-            if self.listening {
-                self.listening = false
-                self.mic.stop()
-                self.sendHeard()  // dropped
-            }
+            self.dropTalk()
             self.insertFinished(ok: false, dryRun: false)
         }
         s.events.capturing = { [weak self, weak s] on in
@@ -914,8 +910,14 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            if l.on {
+                // On at the brain, but turned off here meanwhile: off there too.
+                guard self.live else { s.stopLive(); return }
+                self.liveDetail = l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
+            } else if self.live {
+                self.endLive(notify: false)
+                if let why = l.error, !why.isEmpty { self.turnedOff(.liveOff(reason: why)) }
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1070,6 +1072,7 @@ final class AppState: ObservableObject {
             return
         }
         live = true
+        turnedOffWhy = nil
         liveDetail = "Starting"
         if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
@@ -1081,9 +1084,43 @@ final class AppState: ObservableObject {
         liveDetail = nil
         mic.stop()
         sendHeard()  // Live is off: dropped
-        if notify { session?.stopLive() }
+        // Not before the brain has the session: Live starts only then, and a
+        // session's first message must be the one that creates it.
+        if notify, status == .connected { session?.stopLive() }
         overlay.model.setMicLevel(0)
         overlay.model.set(state: .idle)
+    }
+
+    /// Nobody is at this Mac now (`AwayWatch`): Live ends, an open push to
+    /// talk is dropped, and nothing turns them on again but the person.
+    /// Called again while away, it finds nothing on and says nothing.
+    func wentAway() {
+        wantsLive = false  // also not by accepting the sharing page later
+        let wasLive = live, talking = listening
+        endLive(notify: true)
+        if talking {
+            dropTalk()
+            // The brain forgets the words it has, and stops what runs.
+            if status == .connected { session?.userStop() }
+        }
+        if wasLive || talking { turnedOff(.away(live: wasLive)) }
+    }
+
+    /// Closes push to talk without sending what was said as a request.
+    private func dropTalk() {
+        guard listening else { return }
+        listening = false
+        mic.stop()
+        sendHeard()  // dropped
+        overlay.model.setMicLevel(0)
+    }
+
+    /// Why Live or the microphone was last turned off by itself.
+    private var turnedOffWhy: String?
+
+    private func turnedOff(_ n: CompanionNotice) {
+        turnedOffWhy = n.full
+        notify(n, state: .error)
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -1168,7 +1205,13 @@ final class AppState: ObservableObject {
     func notify(_ n: CompanionNotice, state: BuddyState) {
         overlay.model.set(state: state, text: n.short)
         overlay.model.say(n.full)
-        showProblem(n.full)
+        // A connection lost during sleep is told after the reason Live ended,
+        // while the card still shows that, not instead of it.
+        if let why = turnedOffWhy, why != n.full, answer?.hasPrefix(why) == true {
+            showProblem(why + "\n" + n.full)
+        } else {
+            showProblem(n.full)
+        }
     }
 
     /// The connection dropped: say so, and try again by itself on the
