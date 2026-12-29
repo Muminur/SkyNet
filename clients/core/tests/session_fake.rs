@@ -2410,9 +2410,37 @@ fn the_brain_keeps_a_good_list_until_the_third_failed_read_in_a_row() {
     assert_eq!(ax.reads.get(), before, "the back-off began");
 }
 
+#[test]
+fn a_table_without_a_window_that_did_not_answer_waits_until_the_third_time() {
+    let ax = Unreadable::default();
+    let theirs = ax.clone();
+    let (mut c, mut brain, _) = session_on(Mode::Background, true, |b| b.ax = Box::new(theirs));
+    c.capture_for_request().unwrap();
+    frame_table(&mut brain);
+    ax.missed.set(true);
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        frame_meta(&mut brain);
+        assert!(brain.idle(), "the brain keeps the list with that window");
+    }
+    c.capture_once().unwrap();
+    assert_eq!(frame_table(&mut brain)["unchanged"], json!(true));
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    // It answers again: from then on a new silence counts from the start.
+    ax.missed.set(false);
+    c.capture_once().unwrap();
+    frame_table(&mut brain);
+    ax.missed.set(true);
+    c.capture_once().unwrap();
+    frame_meta(&mut brain);
+    assert!(brain.idle());
+}
+
 /// Counts the reads of its elements; each fails with `fails` while that is set.
 #[derive(Clone, Default)]
 struct Unreadable {
+    missed: std::rc::Rc<std::cell::Cell<bool>>,
     reads: std::rc::Rc<std::cell::Cell<u32>>,
     fails: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
 }
@@ -2424,6 +2452,9 @@ impl Accessibility for Unreadable {
             Some(why) => Err(why.into()),
             None => Ok(vec![button("OK", [10, 10, 80, 24], true)]),
         }
+    }
+    fn missed_window(&self) -> bool {
+        self.missed.get()
     }
     fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
         panic!("nothing is pressed that could not be read again");

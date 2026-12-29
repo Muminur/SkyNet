@@ -36,6 +36,7 @@ pub mod monitors;
 pub mod overlay_geom;
 pub mod playout;
 pub mod secure;
+pub mod timings;
 pub mod uia;
 pub mod winlist;
 

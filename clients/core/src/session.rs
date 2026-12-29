@@ -117,6 +117,9 @@ const SKIP_READS_MOST: u32 = 8;
 pub const NOT_CREATED: &str = "no session.created from the brain";
 /// How the session's log says that a read failed (the reason follows).
 pub const ELEMENTS_NOT_READ: &str = "the app's elements were not read";
+/// How a line of the session's log about the capture itself begins: how long
+/// it takes, a window that cannot be captured (`Capture::notes`).
+pub const CAPTURE_NOTE: &str = "capture: ";
 /// How long an element table can be acted on (s), and how many elements all
 /// kept tables hold at most (the newest table stays in any case).
 const KEEP_TABLES_S: f64 = 120.0;
@@ -194,6 +197,9 @@ pub struct Client<T: Transport> {
     /// without another try (`send_table`).
     failed_reads: u32,
     skip_reads: u32,
+    /// Reads of the elements since the last line about the capture's times:
+    /// how many, how long together, and the longest.
+    read_times: (u32, Duration, Duration),
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -318,6 +324,7 @@ impl<T: Transport> Client<T> {
             last_truncated: false,
             failed_reads: 0,
             skip_reads: 0,
+            read_times: Default::default(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -844,9 +851,17 @@ impl<T: Transport> Client<T> {
         self.no_frame = None;
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let called = self.now();
+        let looked = self.b.capture.look(display, &plan);
+        self.note_capture();
+        let seen = looked?;
         self.capture_failed = false;
+        // Never later than the pixels: a picture the OS made before the last
+        // command must not count as what came of it.
+        let captured = seen
+            .taken
+            .map_or(called, |t| called.min(t.saturating_duration_since(self.started).as_secs_f64()));
+        let frame = seen.frame;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.note(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -860,7 +875,12 @@ impl<T: Transport> Client<T> {
                     self.gate.reset();
                     self.gate_view = Some(view);
                 }
-                match self.gate.feed(grid, frame.width, frame.height) {
+                let blind = FrameGate::cells_in(plan.region, &seen.blind);
+                if !blind.is_empty() {
+                    // No change is told, but nobody can say it is the same.
+                    self.same.clear();
+                }
+                match self.gate.feed_at(grid, frame.width, frame.height, called, &blind) {
                     Some(rect) => Some(rect.to_vec()),
                     // A heartbeat: the same picture, nothing to check again.
                     None if self.last_sent.is_none_or(|t| captured - t >= self.cfg.heartbeat_s) => Some(Vec::new()),
@@ -869,6 +889,17 @@ impl<T: Transport> Client<T> {
                         return Ok(false);
                     }
                 }
+            }
+        };
+        // Only a frame that goes out is encoded.
+        let frame = match self.b.capture.encode(frame) {
+            Ok(f) => f,
+            Err(why) => {
+                if changed_rect.as_ref().is_none_or(|r| !r.is_empty()) {
+                    self.gate_view = None; // the change is still to be sent
+                }
+                self.capture_failed = true;
+                return Err(why);
             }
         };
         self.look = match &changed_rect {
@@ -915,6 +946,26 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    /// What the capture has to say, and with its times those of the reads of
+    /// the elements, in the local log.
+    fn note_capture(&mut self) {
+        let notes = self.b.capture.notes();
+        if notes.is_empty() {
+            return;
+        }
+        for n in notes {
+            self.note(format!("{CAPTURE_NOTE}{n}"));
+        }
+        let (reads, all, longest) = std::mem::take(&mut self.read_times);
+        if reads > 0 {
+            self.note(format!(
+                "{CAPTURE_NOTE}elements read {reads} times, {} ms each, {} ms at most",
+                all.as_millis() / reads as u128,
+                longest.as_millis()
+            ));
+        }
+    }
+
     /// The element table of the frame `seq`. When the app's elements cannot be
     /// read the session goes on from the picture. The brain asks before a
     /// click on a "Delete" by the name in its last table, so one that lists
@@ -930,7 +981,24 @@ impl<T: Transport> Client<T> {
             self.skip_reads -= 1;
             None
         } else {
-            match self.b.ax.tree(target, region, size) {
+            let began = Instant::now();
+            let read = self.b.ax.tree(target, region, size);
+            let took = began.elapsed();
+            let (reads, all, longest) = self.read_times;
+            self.read_times = (reads + 1, all + took, longest.max(took));
+            match read {
+                // As a failed read, but the third time the windows that do
+                // answer are listed.
+                Ok(tree) if self.b.ax.missed_window() => {
+                    if self.failed_reads + 1 < FAILED_READS_EMPTY
+                        && self.last_table.as_ref().is_some_and(|(listed, _)| !listed.is_empty())
+                    {
+                        self.failed_reads += 1;
+                        self.note(format!("{ELEMENTS_NOT_READ}: a window of the app did not answer"));
+                        return Ok(());
+                    }
+                    Some(tree)
+                }
                 Ok(tree) => {
                     self.failed_reads = 0;
                     Some(tree)

@@ -135,6 +135,10 @@ pub struct WinAx {
     /// None once a call did not come back: its thread still has it. The next
     /// read makes a new one; until then every element is stale.
     reader: Option<Reader>,
+    /// The windows of the last list, and whether the last read lacks one
+    /// ([`uia::listed_windows`]). Kept when a reader is left behind.
+    listed: Vec<isize>,
+    lacks: bool,
     /// The person's Stop (`Accessibility::watch_stop`).
     stop: StopFlag,
 }
@@ -144,6 +148,8 @@ impl WinAx {
         Ok(WinAx {
             background,
             reader: Some(Reader::new(background)?),
+            listed: Vec::new(),
+            lacks: false,
             stop: StopFlag::default(),
         })
     }
@@ -182,8 +188,14 @@ impl Accessibility for WinAx {
             Some(r) => r,
             None => Reader::new(self.background)?,
         };
-        self.on_thread(reader, target.pid, TREE_DEADLINE, move |r| r.tree(target, region, frame))
-            .unwrap_or_else(|why| Err(if why == Unanswered::Cancelled { STOPPED_BY_USER } else { NO_TREE }.into()))
+        self.lacks = false;
+        let tree = self
+            .on_thread(reader, target.pid, TREE_DEADLINE, move |r| r.tree(target, region, frame))
+            .unwrap_or_else(|why| Err(if why == Unanswered::Cancelled { STOPPED_BY_USER } else { NO_TREE }.into()))?;
+        if let Some(r) = &mut self.reader {
+            (self.listed, self.lacks) = uia::listed_windows(&self.listed, std::mem::take(&mut r.windows), &r.silent);
+        }
+        Ok(tree)
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -200,6 +212,10 @@ impl Accessibility for WinAx {
 
     fn cut(&self) -> bool {
         self.reader.as_ref().is_some_and(|r| r.cut)
+    }
+
+    fn missed_window(&self) -> bool {
+        self.lacks
     }
 
     fn watch_stop(&mut self, stop: StopFlag) {
@@ -225,6 +241,9 @@ struct Reader {
     /// The last read left elements out: past [`MAX_NODES`] or [`MAX_DEPTH`],
     /// or in a part of the app that could not be read.
     cut: bool,
+    /// The windows it read, and those that did not answer.
+    windows: Vec<isize>,
+    silent: Vec<isize>,
     /// [`MAX_NODES`]; a test sets its own.
     most: usize,
     limits: SearchLimits,
@@ -481,6 +500,8 @@ impl Reader {
                 store: Vec::new(),
                 last: Vec::new(),
                 cut: false,
+                windows: Vec::new(),
+                silent: Vec::new(),
                 most: MAX_NODES,
                 limits: uia::SEARCH_LIMITS,
                 now: Box::new(Instant::now),
@@ -649,6 +670,8 @@ impl Reader {
         self.store.clear();
         self.last.clear();
         self.cut = false;
+        self.windows.clear();
+        self.silent.clear();
         self.began = (self.now)();
         self.left = 0;
         #[cfg(test)]
@@ -680,6 +703,7 @@ impl Reader {
                 Err(_) if !unsafe { IsWindow(Some(probe::hwnd(root))) }.as_bool() => continue, // closed since the list
                 Err(e) => {
                     failed = Some(e);
+                    self.silent.push(hwnd);
                     continue;
                 }
             };
@@ -691,6 +715,7 @@ impl Reader {
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+            self.windows.push(hwnd);
         }
         if let Some(e) = failed {
             // Not one window read: that is no app without elements.

@@ -42,8 +42,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Monitors | `EnumDisplayMonitors`, `GetMonitorInfoW` (`MONITORINFOEXW`), `GetDpiForMonitor` (effective DPI), `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` (the monitor's name and device path) | `monitors.rs` (names, keys, ids that stay with each monitor, which streams a new layout closes), core `displays.rs` (the monitor under a point, the display rule) |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame; a stream that Windows closed, that fails or that nobody read for 5 s is opened again, and a graphics device that is gone (a GPU reset, a driver update) is replaced, so an old picture never stands for the screen | `frame.rs` (`stream_state`, crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame (a window that closed meanwhile, such as a menu, is left out); `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
+| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG; a stream with nothing new from Windows reuses its last frame; when the newest picture Windows queued is from before the look, a newer one is waited for up to 50 ms; the queue is emptied whenever a picture arrives, since Windows drops what comes while it is full, and a frame says when its pixels were taken; the JPEG is made only for a frame that is sent; a stream that Windows closed, that fails or that nobody read for 5 s is opened again, and a graphics device that is gone (a GPU reset, a driver update) is replaced, so an old picture never stands for the screen | `frame.rs` (`stream_state`, crop, downscale to 1920 wide), core `frame_gate.rs` (unchanged frames are not sent again) |
+| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window means no frame; a window that closed meanwhile, such as a menu, is left out; a dialog that Windows.Graphics.Capture refuses (Windows Server 2022 does, for windows with an owner) is printed with `PrintWindow`, which also gives its own pixels only, except one that is protected from capture, see-through or drawn at another scale than its monitor's; one that cannot be captured any more is black, a see-through one that never gave a picture is left out (told once in the log, tried again soon, then ever more rarely, at least every 5 s, and never told to the brain as a change of the screen); after a window changed size its first whole picture is waited for up to 200 ms; `Frame.owner` is the target. Who owns each window is checked on every look; the finished frame is used again only while everything that decides its pixels is the same | `frame.rs` (composite, `enough`, `Key`), `winlist.rs` (paint order, `Unseen`) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, each asked for `IsPassword` again right before (a field can turn into a password field after the tree was read, and one that cannot answer for itself, or whose search fails, counts as one), never for a password field or under one. An editable combo box answers with the text of the edit inside it and says itself that it is no password field, so everything inside a field is asked too, and one password field there makes the whole field count as one. A field is not searched when it holds more than 25 elements and the fields of that size searched in the read would together hold more than a tenth of the elements read (inside a searched field: when it holds more than 25), or when the read has already taken 4 s. Its value is then not requested, unless nothing at all is inside it, which one step shows (until the read has taken 6 s); that also goes for a field inside one that was not searched. Such a field is still listed, marked `unread` (the model sees `(text not read)`, so it does not look empty), and `type #N` on it still works. A combo box over the 25 with at most 25 elements beside its list, entries right under it included, is checked another way before the 4 s are over: the tree that was read must show no password field inside, and what is right under it is asked and searched now, except inside a list and its entries. `type #N` searches its one field whatever that holds, inside its 5 s limit, and makes the check last, right before it reads the current text. Limits: a field that changes in the instant between the check and the read is still asked (UI Automation has no call that does both), a password field inside the list part of a combo box over the 25 is missed when it appears or is masked after the tree was read, when only the raw view shows it, or when Windows left it out of the tree (see Known limit: many child windows, below), one the app does not report is not known, an element inside a field that cannot answer may be skipped by Windows during the search without an error, `type #N` does not ask the elements above the field again (the tree is read again right before it), and names and help texts are read for every control, so a secret an app puts there is seen. A field known to be a password field is never acted on by element. Typed keys are checked too, before they are posted, in Background and Drive (see Password fields and typed keys, below) | `uia.rs` (`reads_value`, `Time`, `look`, `field_answer`, `live_answer`, `password_now`, `checked_value`, `plan_act`), `win/ax.rs`, `secure.rs`, `win/input.rs` |
 | State for the brain | The app in front (`GetForegroundWindow`; behind SkyNet's own window, the one that gets the front back), the focused element (`GetFocusedElement` in Drive, the focused control of the target in Background: one element and its parents, no search of the window, on a thread of its own for at most 1 s; a dialog, a page or a failed read is "unknown") and, with a request only, the pointer and the app under it. The core decides what of it is sent (`privacy.rs`) | `win/focus.rs` |
@@ -239,6 +239,19 @@ monitor while the process runs (display 1 is the primary at startup; a
 monitor that comes back gets its old id, a new one the next), so a frame of
 a monitor that went away is never mapped onto another.
 
+SkyNet's own badge and drawings are kept out of its screenshots
+(`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version 2004 and later): the model sees
+the app under them, and the badge's way to a click is no change of the screen.
+Windows keeps them out of every capture, so other screen recorders and screen
+sharing (Teams, OBS, the Snipping Tool) do not show them either. On an older
+Windows they are in the pictures. Checked in the pixels of real captures on
+Windows Server 2022 (the CI job); on Windows 11 only that Windows takes the
+setting; on Windows 10 not at all.
+
+Once a minute, while a task runs, `app.log` gets a line on the looks at the
+screen: how many, how many found nothing new, and how long reading back,
+putting together and encoding took. Numbers only.
+
 Which monitor: the `skynet-windows` binary captures the primary monitor
 (display 1) on the whole screen; `--private APP` picks, at startup, the
 monitor showing the largest part of the app's topmost visible window and
@@ -301,6 +314,14 @@ the password field. Run it with:
 $env:SKYNET_WINDOWS_E2E='1'; $env:SKYNET_BRAIN_EXE='<path to skynet-brain.exe>'
 cargo test --locked --manifest-path clients/Cargo.toml -p skynet-windows --test e2e_background -- --test-threads=1
 ```
+
+`tests/capture_windows.rs` (same variables, same rules; it sends no input)
+reads the pixels of real captures: the badge and the drawings are on screen
+and in no frame, a Private frame holds the app alone at its place and is whole
+after the window grew, a window that never paints covers nothing and holds nothing
+up, no frame is older than it says, and an unchanged app is neither put
+together nor encoded again (with the times before and after). Run it with
+`--test capture_windows -- --test-threads=1 --nocapture`.
 
 See `docs/windows-verification.md` for what was checked and the known
 limits.

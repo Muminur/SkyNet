@@ -116,7 +116,7 @@ jobs:
       - name: Tests
         run: |
           read -ra packages <<< "$PACKAGES"
-          cargo test --locked "${packages[@]}" -- --show-output | tee "$RUNNER_TEMP/rust-tests.txt"
+          cargo test --locked --no-fail-fast "${packages[@]}" -- --show-output | tee "$RUNNER_TEMP/rust-tests.txt"
           # No test may skip or be ignored unless this script lists it.
           python ../scripts/ci/rust_skips.py "$RUNNER_TEMP/rust-tests.txt"
 
