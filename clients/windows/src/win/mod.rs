@@ -6,6 +6,7 @@ pub mod ax;
 pub mod capture;
 pub mod clipboard;
 pub mod desktop;
+pub mod focus;
 pub mod front;
 pub mod input;
 pub mod jpeg;

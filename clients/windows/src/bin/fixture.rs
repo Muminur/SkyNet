@@ -32,6 +32,14 @@
 //! - `--hang-uia`: the window does not answer an accessibility client (its
 //!   thread sleeps 20 s in WM_GETOBJECT): an app that is hung as far as UI
 //!   Automation can tell. Nothing else of it is changed.
+//! - `--focus=ID`: the control with this id takes the keyboard focus of the
+//!   fixture's thread (1 the Name field, 2 the Password field, 3 the button).
+//! - `--list`: a list box with two items (id 7), the first one selected.
+//! - WM_APP posted to it opens one more window with an OK button that takes the
+//!   focus, as an app does by itself (wParam 1: a dialog, 2: a window the main
+//!   one owns, 3: a top-level window of its own, 4: as 2, with a text field
+//!   instead), and prints `opened`. From 10 on it opens nothing: the control
+//!   with the id wParam - 10 of the main window takes the focus (`moved`).
 //! - `--dialog-keys`: Tab moves the focus to the next field, as in a
 //!   dialog or a login form (the message loop goes through
 //!   IsDialogMessage), so a Tab typed in the Name field lands the focus in
@@ -59,12 +67,13 @@ mod app {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE,
+        TranslateMessage, WINDOW_EX_STYLE, WM_APP, LB_ADDSTRING, LB_SETCURSEL, SendMessageW,
         WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
         WM_TIMER,
         WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_GROUP, WS_MAXIMIZE, WS_POPUP, WS_TABSTOP,
@@ -78,6 +87,7 @@ mod app {
     pub const GROUP_ID: i32 = 4;
     pub const RADIO_A_ID: i32 = 5;
     pub const RADIO_B_ID: i32 = 6;
+    pub const LIST_ID: i32 = 7;
     /// EN_CHANGE (CommCtrl.h): an edit control's text changed.
     const EN_CHANGE: u32 = 0x0300;
     const MK_LBUTTON: usize = 0x0001;
@@ -154,6 +164,23 @@ mod app {
                 // SAFETY: default handling, after the wait.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_APP if wparam.0 >= 10 => {
+                // SAFETY: a control of our own window.
+                unsafe {
+                    if let Ok(h) = GetDlgItem(Some(hwnd), wparam.0 as i32 - 10) {
+                        let _ = SetFocus(Some(h));
+                        say("moved");
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP => {
+                match open_window(hwnd, wparam.0) {
+                    Ok(()) => say("opened"),
+                    Err(e) => say(&format!("not opened: {e}")),
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 // SAFETY: our own window and timer.
                 unsafe {
@@ -169,6 +196,36 @@ mod app {
             }
             // SAFETY: default handling for everything else.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// The window WM_APP asks for (`kind`, see the module doc).
+    fn open_window(main: HWND, kind: usize) -> windows::core::Result<()> {
+        // SAFETY: a plain window of this thread, and its button.
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_TOPMOST,
+                if kind == 1 { w!("#32770") } else { w!("SkyNetFixture") },
+                w!("Delete everything?"),
+                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                200,
+                160,
+                260,
+                120,
+                matches!(kind, 2 | 4).then_some(main),
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?;
+            let at = [20, 40, 220, 34];
+            let part = if kind == 4 {
+                child(h, w!("EDIT"), w!(""), (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32, NAME_ID, at)?
+            } else {
+                child(h, w!("BUTTON"), w!("OK"), WS_TABSTOP.0 | BS_PUSHBUTTON as u32, BUTTON_ID, at)?
+            };
+            let _ = SetForegroundWindow(h);
+            let _ = SetFocus(Some(part));
+            Ok(())
         }
     }
 
@@ -266,6 +323,13 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
+            if flag("--list") {
+                let list = child(hwnd, w!("LISTBOX"), w!(""), (WS_BORDER | WS_TABSTOP).0, LIST_ID, [252, 92, 180, 100])?;
+                for item in [w!("hello world"), w!("hello there")] {
+                    SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(item.as_ptr() as isize)));
+                }
+                SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+            }
             if flag("--group") {
                 // Created first, so it sits above the radio buttons in the
                 // z-order, as a dialog that lists it first has it.
@@ -287,11 +351,10 @@ mod app {
                     [266, 150, 150, 24],
                 )?;
             }
-            let extra: i32 = std::env::args()
-                .skip(1)
-                .find_map(|a| a.strip_prefix("--controls=").and_then(|n| n.parse().ok()))
-                .unwrap_or(0);
-            for i in 0..extra.clamp(0, 5000) {
+            let number = |flag: &str| -> Option<i32> {
+                std::env::args().skip(1).find_map(|a| a.strip_prefix(flag).and_then(|n| n.parse().ok()))
+            };
+            for i in 0..number("--controls=").unwrap_or(0).clamp(0, 5000) {
                 child(hwnd, w!("STATIC"), w!("x"), 0, 1000 + i, [0, 400, 10, 10])?;
             }
             // From here on (the fields' initial text is no change to report).
@@ -304,6 +367,9 @@ mod app {
                 // Shown active, which uses up the right to take the
                 // foreground a new process has; given back at once.
                 let _ = SetForegroundWindow(front);
+            }
+            if let Some(id) = number("--focus=") {
+                let _ = SetFocus(Some(GetDlgItem(Some(hwnd), id)?));
             }
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());

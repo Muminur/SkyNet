@@ -189,7 +189,8 @@ mod win {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_SPACE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, SetTimer,
-        SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER,
     };
 
     use skynet_client_core::safety::EVENT_TAG;
@@ -205,6 +206,11 @@ mod win {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     /// How often the watch looks while recording.
     const WATCH_MS: u32 = 250;
+    /// Windows takes a hook away that once answered too late (a PC under
+    /// load, or just awake), and tells nobody: Ctrl+Space and this count of
+    /// Esc twice would be dead until the app starts again. So it is put in
+    /// anew this often.
+    const RENEW_MS: u32 = 15_000;
 
     fn now() -> f64 {
         CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -293,12 +299,19 @@ mod win {
                 // SAFETY: a hook with a message loop on this thread.
                 unsafe {
                     match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
-                        Ok(_h) => {
+                        Ok(mut h) => {
                             let _ = ready_tx.send(Ok(()));
+                            let renew = SetTimer(None, 0, RENEW_MS, None);
                             let mut m = MSG::default();
                             while GetMessageW(&mut m, None, 0, 0).as_bool() {
                                 if m.message == WM_TIMER && m.hwnd.is_invalid() {
-                                    on_watch();
+                                    if renew == 0 || m.wParam.0 != renew {
+                                        on_watch();
+                                    } else if let Ok(new) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
+                                        // No key comes in between: both would be called by this loop.
+                                        let _ = UnhookWindowsHookEx(h); // fails when it was taken away
+                                        h = new;
+                                    }
                                     continue;
                                 }
                                 let _ = TranslateMessage(&m);

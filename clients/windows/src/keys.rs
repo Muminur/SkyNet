@@ -293,6 +293,45 @@ fn pace_marked(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>, Vec<Op
     (out, gap, marks)
 }
 
+/// What comes after one of `drive`'s pauses between typed characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfterGap {
+    /// The next character is one that presses what has the focus.
+    pub presses: bool,
+    /// The one before it was a Tab or line break, which may have moved the
+    /// focus: what had it before says nothing here.
+    pub moved: bool,
+    /// How many characters of the line's text go before it.
+    pub typed: usize,
+    /// The pause, in milliseconds.
+    pub ms: u64,
+}
+
+/// One for each pause between characters ([`pace_typing`]), in order.
+pub fn after_gaps(events: &[PlannedEvent]) -> Vec<AfterGap> {
+    let (paced, gaps, _) = pace_marked(events);
+    let text = |e: &PlannedEvent| if let PlannedEvent::Unicode { text } = e { text.clone() } else { String::new() };
+    let all: Vec<char> = events.iter().map(text).collect::<String>().chars().collect();
+    let (mut out, mut typed) = (Vec::new(), 0);
+    for (i, e) in paced.iter().enumerate() {
+        match e {
+            PlannedEvent::Sleep { ms } if gaps[i] => {
+                let next = paced.get(i + 1).map(text).unwrap_or_default();
+                let presses = next.contains(|c: char| c.is_whitespace() && c != '\t');
+                let moved = typed > 0 && matches!(all.get(typed - 1), Some('\t' | '\r' | '\n'));
+                out.push(AfterGap { presses, moved, typed, ms: *ms });
+            }
+            PlannedEvent::Unicode { text } => {
+                // CR LF is one Return here and two characters of the line.
+                let crlf = all.get(typed) == Some(&'\r') && all.get(typed + 1) == Some(&'\n');
+                typed += if crlf { 2 } else { text.chars().count() };
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A line's events cut where its typed text is checked again
 /// ([`safety::segments`]): each part with how many characters of the
 /// line's text went before it. Events that are no text stay in the part
@@ -870,6 +909,24 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_after_each_pause_is_known() {
+        let gaps = |text: &str| -> Vec<(bool, bool, usize)> {
+            let events = [PlannedEvent::Unicode { text: text.into() }];
+            after_gaps(&events).into_iter().map(|g| (g.presses, g.moved, g.typed)).collect()
+        };
+        assert_eq!(gaps("a"), []);
+        assert_eq!(gaps("a b"), [(true, false, 1), (false, false, 2)]);
+        // After a Tab nothing is compared, up to the next part's own check.
+        assert_eq!(gaps("a\t\tb"), [(false, false, 1), (false, true, 2), (false, true, 3)]);
+        // CR LF is one key and two characters; an emoji is one character.
+        assert_eq!(gaps("a\r\nb"), [(true, false, 1), (false, true, 3)]);
+        assert_eq!(gaps("\u{1f600} b"), [(true, false, 1), (false, false, 2)]);
+        // One for each pause `drive` makes.
+        let events = [PlannedEvent::Unicode { text: "one\ttwo\r\n three".into() }];
+        assert_eq!(after_gaps(&events).len(), pace_typing(&events).1.iter().filter(|g| **g).count());
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {
