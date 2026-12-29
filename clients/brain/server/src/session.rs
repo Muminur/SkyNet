@@ -2047,10 +2047,13 @@ impl Session {
             agent.decided();
         }
         // A replacement may have started while the old backend was closing.
-        let st = self.lock();
+        let mut st = self.lock();
         if notify && st.live.is_none() && st.live_starting.is_none() {
             let mut data = json!({"on": false, "provider": agent.backend.name()});
             if let Some(why) = why {
+                // It ended by itself: what the client's microphone sent
+                // meanwhile was for Live, and is no push to talk.
+                drop_audio(&mut st);
                 data["error"] = json!(crate::redact::redact(why, &[]));
             }
             self.emit(ev::LIVE_STATE, data);
