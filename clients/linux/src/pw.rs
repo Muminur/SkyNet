@@ -6,8 +6,9 @@
 //! Only shared-memory buffers in 32-bit RGB layouts are asked for (no DMA-BUF
 //! modifiers), so the compositor falls back to buffers the CPU can read.
 //!
-//! Never run on real Linux by its author; it needs libpipewire-0.3 and clang
-//! to build, so it is compiled only where those exist (the Linux CI job).
+//! It needs libpipewire-0.3 and clang to build, so it is compiled only where
+//! those exist. The Linux CI job runs it on a headless Mutter
+//! (`tests/wayland_e2e.rs`); no real desktop has.
 
 use pipewire as pw;
 use pw::properties::properties;

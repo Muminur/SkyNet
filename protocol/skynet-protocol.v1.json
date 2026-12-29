@@ -265,7 +265,7 @@
         "ok": {"type": "boolean"},
         "at": {"type": "number", "description": "Client clock (the session ts clock) when the OS event was posted."},
         "error": {"type": "string"},
-        "observed": {"type": "object", "description": "What the client saw. With an error of the secure-field family or `bad_command: not a password field: ...` on a line that types: `typed`, the number of characters of the line's text, as the client parsed it, that were already sent (focus-moving keys included; 0 when nothing was sent). The text is never echoed."}
+        "observed": {"type": "object", "description": "What the client saw. With an error of the secure-field family or `bad_command: not a password field: ...` on a line that types: `typed`, the number of characters of the line's text, as the client parsed it, that were already sent (focus-moving keys included; 0 when nothing was sent). The text is never echoed. After a `scroll` longer than one line goes: `scroll_left`, the pixels not scrolled, `[across, down]` with the line's signs."}
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
     },

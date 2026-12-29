@@ -427,6 +427,7 @@ def test_a_dropped_call_gets_its_output_and_no_request_for_a_reply(backend):
 
     async def send(payload):
         sent.append(payload["type"])
+        return True
 
     b._send = send
     asyncio.run(b.send_tool_result("c1", "say", {"ok": False}, reply=False))
@@ -437,7 +438,7 @@ def test_a_dropped_call_gets_its_output_and_no_request_for_a_reply(backend):
 
 
 def test_gemini_gets_the_same_one_message_for_a_dropped_call():
-    b, sent = GeminiLiveBackend.__new__(GeminiLiveBackend), []
+    b, sent = GeminiLiveBackend(api_key="k"), []
 
     async def send_tool_response(responses):
         sent.append(responses)

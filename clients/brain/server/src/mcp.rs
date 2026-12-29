@@ -110,7 +110,7 @@ pub fn tools() -> Vec<Value> {
         t("skynet_observe", "Return the latest JPEG, frame sequence, mode, label and task states.", schema(json!({}), &[])),
         t(
             "skynet_run_task",
-            "Start a task in `mode`, or in the app's current mode (Background by default; dry-run without the app). \
+            "Start a task in `mode`, or in the app's current mode (dry-run on a new install, and without the app). \
              Poll skynet_task_status with task_id. Drive needs explicit app consent.",
             schema(
                 json!({"text": {"type": "string"}, "mode": mode_schema(), "provider": opt_str, "decider": opt_str}),

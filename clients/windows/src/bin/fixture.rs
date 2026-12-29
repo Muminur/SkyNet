@@ -11,6 +11,9 @@
 //!   Password field does, `clicked radio=a|b`, and the mouse messages its
 //!   own window gets as `mouse down|up|dblclk|drag X Y` (client pixels; its
 //!   class takes double clicks).
+//! - `--report-input`: also prints the keys and wheel messages its own window
+//!   gets, as `key down|up VK` and `wheel DELTA`.
+//! - `--close-on-tab`: a Tab that its own window gets closes it.
 //! - `--multiline`: the Name field is a multi-line edit (Return and Tab type
 //!   a line break and a tab).
 //! - `--group`: a group box with two radio buttons inside it, the group box
@@ -80,13 +83,14 @@ mod app {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
+        BN_CLICKED, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG,
         GetClientRect, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow, SetTimer, ShowWindow,
         TranslateMessage, WINDOW_EX_STYLE, WM_APP, LB_ADDSTRING, LB_SETCURSEL, SendMessageW,
-        WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL,
         WM_TIMER,
         WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_GROUP, WS_MAXIMIZE, WS_POPUP, WS_TABSTOP,
         WS_VISIBLE,
@@ -105,6 +109,9 @@ mod app {
     const MK_LBUTTON: usize = 0x0001;
     /// `--report`: say what changed and which mouse messages arrived.
     static REPORT: AtomicBool = AtomicBool::new(false);
+    /// `--report-input` and `--close-on-tab`.
+    static REPORT_INPUT: AtomicBool = AtomicBool::new(false);
+    static CLOSE_ON_TAB: AtomicBool = AtomicBool::new(false);
     /// `--hang-uia`: an accessibility client waits for the answer, in vain.
     static HANG_UIA: AtomicBool = AtomicBool::new(false);
     const HANG_UIA_MS: u64 = 20_000;
@@ -201,6 +208,22 @@ mod app {
             }
             WM_MOUSEMOVE if report && wparam.0 & MK_LBUTTON != 0 => {
                 say(&format!("mouse drag {x} {y}"));
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wparam.0 == 0x09 && CLOSE_ON_TAB.load(Ordering::Relaxed) => {
+                say("closed by a tab");
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_KEYUP if REPORT_INPUT.load(Ordering::Relaxed) => {
+                say(&format!("key {} {}", if msg == WM_KEYDOWN { "down" } else { "up" }, wparam.0));
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL if REPORT_INPUT.load(Ordering::Relaxed) => {
+                say(&format!("wheel {}", (wparam.0 >> 16) as u16 as i16));
                 LRESULT(0)
             }
             WM_GETOBJECT if HANG_UIA.load(Ordering::Relaxed) => {
@@ -423,6 +446,8 @@ mod app {
             }
             // From here on (the fields' initial text is no change to report).
             REPORT.store(report, Ordering::Relaxed);
+            REPORT_INPUT.store(flag("--report-input"), Ordering::Relaxed);
+            CLOSE_ON_TAB.store(flag("--close-on-tab"), Ordering::Relaxed);
             HANG_UIA.store(flag("--hang-uia"), Ordering::Relaxed);
             let front = GetForegroundWindow();
             let shown = if maximized.0 != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW };

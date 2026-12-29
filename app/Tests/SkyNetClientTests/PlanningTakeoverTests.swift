@@ -24,7 +24,8 @@ import Testing
 
     @MainActor @Test func takeoverUsesTheExistingInputThresholdAndStopsLateCommands() {
         var config = SessionConfig()
-        config.mode = .dryRun
+        config.mode = .drive
+        config.driveConsent = true
         let s = ClientSession(config: config)
         let tap = UserInputTap(clock: s.clock)
         tap.agentBusy = { s.acceptsTakeover }
@@ -46,14 +47,14 @@ import Testing
         #expect(s.acceptsTakeover)
     }
 
-    @MainActor @Test func typingDuringGuideBackgroundOrConfirmationDoesNotCancelTheTask() {
+    @MainActor @Test func onlyDriveCountsTheUsersInputAsATakeover() {
         for mode in InputMode.allCases {
             var config = SessionConfig()
             config.mode = mode
             let s = ClientSession(config: config)
             #expect(!s.acceptsTakeover)
             s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
-            #expect(s.acceptsTakeover == (mode == .dryRun || mode == .drive))
+            #expect(s.acceptsTakeover == (mode == .drive))
             s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": "Waiting for you"]))
             #expect(!s.acceptsTakeover)
             s.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Listening"]))

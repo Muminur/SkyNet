@@ -412,19 +412,55 @@ until the app's consent flow exists).
 
 `live.start` (optionally `{"provider": "...", "speak": true}`) connects one
 realtime model; `live.stop`, Esc twice (`computer.input.nack` with scope
-`escape`) or a provider disconnect end it, each with a `live.state`. The
+`escape`) or a connection that cannot be mended end it, each with a `live.state`. The
 model hears the microphone (media kind 2 goes to it while Live is on) and
 sees frames (at most its fps while the user talks or a tool runs, one per
 3 s otherwise, only when the picture changed), and acts through six tools:
 `act` (command lines; `@"target"` and find refs become coordinates, a raw
 coordinate is refused unless it lies within 16 px of something `find`
-returned), `find` (AX tree via `ax.query`, then a choice question to the
-decider, then the grounder if there is one, see `SKYNET_GROUNDER`), `check`
+returned; then it is what the tree has at that point, not what is near it), `find` (looks a target up, see below), `check`
 (a yes/no to the decider on a frame taken after the last action), `say`,
 `draw` and `task` (delegate/add/status/stop). A batch holds the one acting
 turn and goes through the gate, the mode and the acting lock like an
 Insert. A call the provider delivers again after a reconnect is answered
 from memory, never run twice.
+
+A target is looked up by name (`live_resolve.rs`), and in doubt nothing is
+clicked. Only the one element that goes by exactly that name is taken from the
+AX tree (`ax.query`), in any script and with or without its kind ("the Save
+button" is a button named "Save"; the `*` of a required field does not count), or
+one an ordinal picks. An ordinal counts only one clear group: elements of one kind
+(and of the name it gives), lined up in one column or one row, with fairly even
+gaps. "Second button" is never a link, and never a button of the title bar;
+rows are counted in a column only, and not their cells; two lists, two tab strips
+or an "Edit" elsewhere make it unclear. "Result", "item" and "one" are the rows,
+or the column of links, of the one list on the screen, unless a menu is open or
+pictures or choices stand beside it. Two ordinals ("second to last") are no place. Nothing is counted in a
+list as long as a client sends (150, on macOS 300), for it may have been cut. Of two with the same name the one in an open menu or dialog comes
+first; two equal ones are a tie. Anything less (names that only share words with
+it) is a choice question to the decider, and what the tree does not have goes to
+the grounder, if there is one (`SKYNET_GROUNDER`), with a picture from after the
+last action. When none of them is sure, the model gets what it could be, each
+with its name and a ref: `find` as `options`, `act` as its error. `act` also
+tells which elements it used (`targets`). A disabled control is named so, and not
+clicked. The roles of all three clients mean the same here (`kind_of`).
+
+An open menu lies over the window: when one of its items, or anything on a `layer`
+other than `dialog`, covers the point of a click, a drag or a double click and is
+not the target, nothing is done. The error names the item and gives its ref; `find`
+tells it as `covered_by`.
+
+A ref (`@t1`) is good until the next action of anybody, or until the pixels round
+it change; then the answer is `find it again`. The newest 64 are kept. A line
+is stamped with the picture its target was found in, so one that has changed there
+since is refused (`stale_target`).
+
+The safety gate hears what a Live line is about: the person's own last words
+(as the task), the element and its name also when no element table covers the
+point, the model's words for it when they are not that name, and Live's last four
+lines with their outcomes. So a click on "Delete" asks first. Of a long request it
+hears both ends. What was typed is left out of those lines and of the recap below:
+it can be a password.
 
 Calls run in order. The calls of one model turn (one Gemini message, one
 OpenAI or Qwen response) run one after another as the model gave them, and so
@@ -495,6 +531,7 @@ Limits:
   the stopped call and your text together: until a turn of the model has ended
   or 10 seconds have passed, its calls may still be about what you stopped.
   Type it again.
+- What you say while the connection is lost is not heard. Say it again.
 - "Stop" and another action in one Gemini message, while calls are refused:
   the stop runs and the action does not. Say it again.
 - Nothing here was tried with a real Live service or microphone.
@@ -521,9 +558,29 @@ there. OpenAI Realtime counts as on when
 it has taken the session, so a wrong key or no credit is a refusal with the
 provider's words. Audio and screenshots that wait longer than ten seconds
 for a slow connection are dropped, and nothing more goes out once Live is
-off. A dropped Gemini socket is resumed at most four times in a row (0, 0.5,
-1 and 2 s apart; a minute without a drop starts over); on a `goAway` the old
-socket stays in use until a new one works. When Live ends by itself, the
+off.
+
+A lost connection is tried again for a minute (at once, then after 0.5, 1, 2, 4
+and every 8 s); from the first failure on the client shows "Live lost its
+connection. Reconnecting…". Not when the provider says no (a wrong key, no
+credit, a close code of its own): then Live ends at once.
+
+- Gemini goes on from its newest resumption handle; without one that works it is
+  a new session. On a `goAway` the old socket stays in use until a new one works.
+- OpenAI and Qwen cannot resume (OpenAI ends a session after 60 minutes): it is a
+  new session, whose instructions end with a short recap in words: the last
+  request, the model's last answer, and the last lines that ran, "do not repeat
+  or continue any of it".
+- No old sound goes out on the new connection, and no old call runs. An answer
+  goes out (again) only if the model made that call before the state it goes on
+  from; a new session gets none.
+- Stopped stays stopped. When the model goes on from a state before the stop, or
+  before what the user said since, the user has to say it once more. Sound and words
+  from before a stop that have not gone out are dropped by it.
+- A model that goes on from before a click that ran is told that it ran.
+- A connection lost more than eight times in five minutes is given up.
+
+When Live ends by itself, the
 `error` of its `live.state` says why: `live session closed: <the provider's
 last error>`, or that nobody talked to it.
 
@@ -886,8 +943,9 @@ All offline; every URL is http://127.0.0.1.
   (`app_response_timeout_s`) comes only after a line that may have changed
   the app, and once for it. A line known to have posted nothing (refused by
   the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
-  any other failure does, `off_target_window` too (on Windows the app's window
-  can go away part way through a line). So does any refusal while a key or
+  any other failure does, a bare `off_target_window` too (from an older
+  Windows client, whose window can have gone away part way through a line;
+  today's says when nothing was sent). So does any refusal while a key or
   button is held: the client lets go of it when a line fails. Letting go
   (`release`) is waited for like an action. Then the picture has to rest for
   300 ms (longer than the 250 ms between two pictures of the macOS client), or

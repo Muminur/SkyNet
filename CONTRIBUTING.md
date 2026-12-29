@@ -30,8 +30,9 @@ on Linux. On Windows it runs clippy and the tests of the Windows app, client
 and Rust brain, with the end-to-end tests on the runner's desktop, and the
 Python tests again. The macOS job runs the Swift lint and tests and three
 Python test files, then builds and checks the DMG; the Linux job runs `make check-linux`,
-`make lint-linux` (clippy, with the Wayland capture), `make test-linux` and
-`make e2e-linux` (on a virtual screen), then builds and checks the AppImage.
+`make lint-linux` (clippy, with the Wayland capture), `make test-linux`,
+`make e2e-linux` (on a virtual X11 screen) and `make e2e-wayland` (on a virtual
+Wayland desktop), then builds and checks the AppImage.
 `cargo fmt --check` runs only in `make ci` on your machine. It stops at the
 first problem:
 

@@ -31,7 +31,7 @@ use skynet_client_core::backend::{AxAction, Backends, Focused};
 use skynet_client_core::lines::{self, Line};
 use skynet_client_core::plan::{self, Mapping};
 use skynet_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
-use skynet_client_core::protocol::{self, AxElement, Mode};
+use skynet_client_core::protocol::{self, AxElement, Mode, OFF_TARGET_UNSENT};
 use skynet_client_core::safety::{STOPPED_BY_USER, StopFlag};
 use skynet_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use skynet_client_core::{Client, ClientConfig};
@@ -966,6 +966,108 @@ fn double_click_selects_a_word_and_held_buttons_are_let_go() {
         "{late:?}"
     );
     watch.check(&[&fx], "mouse");
+}
+
+/// 5b. `hold KEY` is told as held, and a stop, `release all` and a line for
+/// another app let go of it: the app gets the key up.
+#[test]
+fn a_held_key_comes_up_when_it_is_let_go_of() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report-input", "--topmost", "--no-password"]);
+    helper.front();
+    assert_no_control_has_the_focus(&fx);
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    let up_after = |bg: &mut Bg, fx: &mut Fixture, what: &str, let_go: &dyn Fn(&mut Bg)| {
+        bg.ok("hold w");
+        fx.wait("the key down", |l| l == "key down 87");
+        assert_eq!(bg.b.input.held(), ["w"], "{what}");
+        assert!(!fx.drain(200).iter().any(|l| l.starts_with("key up")), "{what}: it stays down");
+        let_go(bg);
+        fx.wait("the key up", |l| l == "key up 87");
+        assert!(bg.b.input.held().is_empty(), "{what}");
+    };
+    // Stop, Esc twice, a takeover and a failed line all come to `let_go`.
+    up_after(&mut bg, &mut fx, "stop", &|bg| assert_eq!(bg.b.input.let_go().unwrap(), ["w"]));
+    up_after(&mut bg, &mut fx, "release all", &|bg| assert!(bg.run("release all").is_ok()));
+    up_after(&mut bg, &mut fx, "release w", &|bg| bg.ok("release w"));
+    up_after(&mut bg, &mut fx, "a line that fails", &|bg| assert_eq!(bg.run("press ctrl+a").unwrap_err(), MODIFIERS_REFUSED));
+    let late = fx.drain(200);
+    assert!(late.is_empty(), "one key up each: {late:?}");
+    watch.check(&[&fx], "held key");
+}
+
+/// 5c. The window closes on the Tab in the middle of a line: the line says
+/// that a part of it went out. One that finds no window says nothing did.
+#[test]
+fn a_line_whose_window_closes_part_way_says_so() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report-input", "--topmost", "--no-password", "--close-on-tab"]);
+    helper.front();
+    assert_no_control_has_the_focus(&fx);
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    let e = bg.run("type \"a\\tb\"").unwrap_err();
+    assert!(e.starts_with("input: post: only part of the line reached the app: "), "{e}");
+    fx.wait("the close", |l| l == "closed by a tab");
+    for line in ["type \"b\"", "press return"] {
+        assert_eq!(bg.run(line).unwrap_err(), OFF_TARGET_UNSENT, "{line}");
+    }
+    watch.check(&[&fx], "a window that closes");
+}
+
+/// 5d. A scroll of 100 notches arrives whole, and a stop part way ends it
+/// there. Prints what a notch costs.
+#[test]
+fn a_long_scroll_arrives_and_ends_at_a_stop() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let helper = Helper::new(HELPER_ASIDE);
+    let mut fx = Fixture::start(&["--report-input", "--topmost"]);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[&fx]);
+    let blank = px(inside(fx.hwnd, 0.06, 0.70));
+    let stop = StopFlag::default();
+    bg.b.input.watch_stop(stop.clone());
+    let notches = |fx: &Fixture, from: usize| fx.seen[from..].iter().filter(|l| *l == "wheel -120").count();
+
+    let begun = Instant::now();
+    bg.ok(&format!("scroll {blank} 0 12000"));
+    let whole = begun.elapsed();
+    fx.wait_n(0, 100, "100 notches", |l| l == "wheel -120");
+    // A line of one notch looks for the window twice: for the move and for the notch.
+    let begun = Instant::now();
+    (0..20).for_each(|_| bg.ok(&format!("scroll {blank} 0 120")));
+    let look = begun.elapsed() / 40;
+    eprintln!(
+        "100 notches took {whole:?}; one search for the window under a point {look:?}, so with one for each notch, as \
+         before, {:?}",
+        look * 101
+    );
+    fx.drain(300);
+    assert_eq!(notches(&fx, 0), 120);
+
+    let from = fx.seen.len();
+    let raise = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stop.raise();
+        })
+    };
+    let r = bg.run(&format!("scroll {blank} 0 12000"));
+    raise.join().unwrap();
+    assert_eq!(r, Err(STOPPED_BY_USER.into()));
+    fx.drain(500);
+    let got = notches(&fx, from);
+    eprintln!("stopped after 50 ms: {got} notches arrived");
+    assert!((1..100).contains(&got), "{got}");
+    watch.check(&[&fx], "scroll");
 }
 
 /// The fixture's children in z-order, topmost first.

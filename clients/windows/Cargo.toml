@@ -21,7 +21,8 @@ path = "src/bin/fixture.rs"
 skynet-client-core.workspace = true
 
 [dev-dependencies]
-# The key table is checked against protocol/key-names.v1.json.
+# The key table is checked against protocol/key-names.v1.json, and what the
+# client sends the brain in tests/e2e_background.rs.
 serde_json.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock

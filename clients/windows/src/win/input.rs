@@ -4,7 +4,8 @@
 //! another app covers them; or the focused control of the target window
 //! last clicked), checked against the target's pid and start time; the
 //! pointer never moves. Buttons a line leaves held are let go of by
-//! `release_all` and `let_go`.
+//! `release_all` and `let_go`; so are keys a line holds. What a line does when
+//! it is stopped or refused part way is decided in `background::post_line`.
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
@@ -29,14 +30,14 @@ use std::time::{Duration, Instant};
 use skynet_client_core::backend::{Focused, FrontApp, Input};
 use skynet_client_core::plan::{Held, PlannedEvent};
 use skynet_client_core::privacy::TargetBinding;
-use skynet_client_core::protocol::{FOCUS_CHANGED, FOCUS_MOVED, FocusKind, Mode};
+use skynet_client_core::protocol::{FOCUS_CHANGED, FOCUS_MOVED, FocusKind, Mode, OFF_TARGET};
 use skynet_client_core::safety;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Subtree, UIA_ControlTypePropertyId,
-    UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
+    UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId,
 };
 use windows::core::Interface;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow, PtInRect, ScreenToClient};
@@ -67,20 +68,15 @@ use crate::uia::control;
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
-/// skips it and `release_all` lets go of it. In background mode: the
-/// pointer the posted messages describe, the window a held button went
-/// down in, and the control the last click landed in (keys go there).
+/// skips it and `release_all` lets go of it. In background mode: what the
+/// posted messages left the target with ([`background::Posted`]).
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
     /// Windows blocked a release: what `held` still names is let go of on
     /// the next poll (`Input::retry_release`), and before the next line.
     stuck: bool,
-    pointer: background::Pointer,
-    grab: background::Grab,
-    clicked: Option<isize>,
-    /// When that click went out (keys right after it wait for the focus).
-    pressed: Option<Instant>,
+    posted: background::Posted,
     /// The target the last Background line went to (a stop lets go there).
     bound: Option<TargetBinding>,
     /// The user confirmed the line being posted as keys into a password
@@ -122,9 +118,8 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// How long keys after a click wait at most for the target to move its
-/// focus ([`focus_window`]), and how recent a click must be to wait at all.
+/// focus ([`focus_window`]).
 const FOCUS_SETTLE: Duration = Duration::from_millis(250);
-const JUST_CLICKED: Duration = Duration::from_secs(2);
 
 /// How often a wait inside a line looks whether the person stopped it.
 const STOP_POLL: Duration = Duration::from_millis(20);
@@ -237,7 +232,7 @@ pub(super) fn focus_window(target: TargetBinding, clicked: Option<isize>, just_c
         }
         let h = probe::hwnd(winlist::key_window(&candidates, top, clicked, window.0 as isize));
         if !owned_by(h, target) {
-            return Err("off_target_window".into());
+            return Err(OFF_TARGET.into());
         }
         Ok(h)
     }
@@ -368,21 +363,62 @@ fn any_password(h: HWND) -> secure::Scan {
     let Some((uia, window)) = uia_window(h) else {
         return Scan::Failed;
     };
-    match search_password(&uia, &window) {
-        Scan::NoneFound => {}
-        found_or_failed => return found_or_failed,
-    }
     // SAFETY: a plain query; a stale handle answers null.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
-    if root.0.is_null() {
-        return Scan::Failed;
-    }
     if root == h {
-        return Scan::NoneFound;
+        return search_password(&uia, &window);
     }
-    match uia_window(root) {
-        Some((uia, window)) => search_password(&uia, &window),
-        None => Scan::Failed,
+    // SAFETY: `root` is the window `h` sits in, or null (an error).
+    let top = unsafe { uia.ElementFromHandle(root) }.ok();
+    // The page a browser draws in a window of its own is most of the window
+    // around it: not searched twice.
+    if secure::web_class(&probe::class_name(h))
+        && let Some(top) = &top
+    {
+        return search_around(&uia, top, &window, h);
+    }
+    match (search_password(&uia, &window), top) {
+        (Scan::NoneFound, Some(top)) => search_password(&uia, &top),
+        (Scan::NoneFound, None) => Scan::Failed,
+        (found_or_failed, _) => found_or_failed,
+    }
+}
+
+/// [`search_password`] of `inner`, the element of window `h`, and of `top`,
+/// the window around it: in one search of `top` when that comes by `inner`,
+/// since then what is under `inner` is searched too. (A window may leave a
+/// child window out of its tree; then each is searched.)
+fn search_around(
+    uia: &IUIAutomation,
+    top: &IUIAutomationElement,
+    inner: &IUIAutomationElement,
+    h: HWND,
+) -> secure::Scan {
+    use secure::Scan;
+    // Whether `top` comes by `inner`; Err: a password field was met first.
+    // SAFETY: property reads and one search on elements UI Automation gave.
+    let passes = || unsafe {
+        let password = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))?;
+        let window = VARIANT::from(h.0 as isize as i32);
+        let window = uia.CreatePropertyCondition(UIA_NativeWindowHandlePropertyId, &window)?;
+        match top.FindFirst(TreeScope_Subtree, &uia.CreateOrCondition(&password, &window)?) {
+            Ok(e) if e.CurrentIsPassword()?.as_bool() => Ok(Err(Scan::Found)),
+            Ok(e) => Ok(Ok(uia.CompareElements(&e, inner)?.as_bool())),
+            Err(e) if nothing_found(&e) => Ok(Ok(false)),
+            Err(e) => Err(e),
+        }
+    };
+    // SAFETY: a property read.
+    let own = unsafe { inner.CurrentIsPassword() };
+    match (own, passes()) {
+        (Ok(own), _) if own.as_bool() => Scan::Found,
+        (Err(_), _) | (_, Err(_)) => Scan::Failed,
+        (_, Ok(Err(found))) => found,
+        (_, Ok(Ok(true))) => search_password(uia, top),
+        (_, Ok(Ok(false))) => match search_password(uia, inner) {
+            Scan::NoneFound => search_password(uia, top),
+            found_or_failed => found_or_failed,
+        },
     }
 }
 
@@ -716,7 +752,7 @@ fn window_at(screen: POINT, target: TargetBinding) -> Result<HWND, String> {
     }
     let hit = match winlist::hit_window(&chain, &owned) {
         winlist::Hit::Off => {
-            let top = top.ok_or("off_target_window")?;
+            let top = top.ok_or(OFF_TARGET)?;
             winlist::hit_window(&winlist::descend(top, &|h| children_at(h, screen)), &owned)
         }
         hit => hit,
@@ -725,7 +761,7 @@ fn window_at(screen: POINT, target: TargetBinding) -> Result<HWND, String> {
         winlist::Hit::Window(h) if !enabled(root_of(probe::hwnd(h))) => Err(winlist::BEHIND_DIALOG.into()),
         winlist::Hit::Window(h) => Ok(probe::hwnd(h)),
         winlist::Hit::Foreign => Err(FOREIGN.into()),
-        winlist::Hit::Off => Err("off_target_window".into()),
+        winlist::Hit::Off => Err(OFF_TARGET.into()),
     }
 }
 
@@ -797,14 +833,6 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn is_press(msg: u32) -> bool {
-    use background::*;
-    matches!(
-        msg,
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK
-    )
-}
-
 fn screen_point(x: f64, y: f64) -> POINT {
     POINT {
         x: x.floor() as i32,
@@ -818,178 +846,176 @@ impl WinInput {
         super::stop_watch(self.stop.clone())
     }
 
-    /// A Background click went out moments ago ([`JUST_CLICKED`]).
-    fn just_clicked(&self) -> bool {
-        self.pressed.is_some_and(|t| t.elapsed() < JUST_CLICKED)
-    }
-
-    /// Posts a line's messages. The pointer and the grab follow each message
-    /// as it is posted, never ahead of it: a line refused part way leaves
-    /// them as the target saw them (a press that went out stays held, so
-    /// `release_all`, which the session calls after a failed post, lets go
-    /// of it; a press that did not go out holds nothing).
+    /// Posts a line's messages ([`background::post_line`]).
     fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
         if self.bound != Some(target) {
             // Another target: what the last one holds is not this one's.
-            let _ = self.release_pointer(false);
+            let _ = self.release_posted(false);
             self.bound = Some(target);
         }
         // The line's messages, each later part of its typed text (after a
-        // Tab or line break) marked with how many characters went before it:
-        // the focus is found and checked again there.
+        // Tab or line break) marked with how many characters went before it.
         let mut msgs: Vec<(Msg, Option<usize>)> = Vec::new();
         for (before, part) in keys::typed_parts(events) {
             let start = msgs.len();
-            msgs.extend(background::messages_with(&part, &self.pointer)?.into_iter().map(|m| (m, None)));
+            msgs.extend(background::messages_with(&part, &self.posted.pointer)?.into_iter().map(|m| (m, None)));
             if before > 0
                 && let Some(first) = msgs.get_mut(start)
             {
                 first.1 = Some(before);
             }
         }
-        let clicks = msgs.iter().any(|(m, _)| matches!(*m, Msg::Mouse { msg, .. } if is_press(msg)));
+        let clicks = msgs.iter().any(|(m, _)| matches!(*m, Msg::Mouse { msg, .. } if background::is_press(msg)));
         let lock = if clicks { ForegroundLock::take() } else { ForegroundLock(false) };
-        let mut focus: Option<HWND> = None;
-        // The window keys were last checked against for a password field
-        // (again after every click: it may move the focus inside a window).
-        let mut checked: Option<HWND> = None;
-        // Characters of the line's text sent before the part being posted.
-        let mut sent = 0;
         let line_end = Instant::now() + keys::LINE_LIMIT;
-        let mut recheck = Recheck::new(recheck_budget(later_parts(events))).until(line_end);
-        let secure_ok = self.secure_ok;
         // Stop and Esc twice end the line between two messages.
         let stopped = self.stop_watch();
-        for (m, part) in msgs {
-            if stopped() && !background::completes(&m) {
-                return Err(safety::STOPPED_BY_USER.into());
-            }
-            if let Some(before) = part {
-                // The Tab or line break just posted may have moved the focus
-                // (to a password field): found and checked again, after a
-                // moment for the target to handle it.
-                sent = before;
-                let (clicked, just) = (self.clicked, self.just_clicked());
-                let mut found = None;
-                let kind = recheck.kind(|left| {
-                    let h = focus_window(target, clicked, just);
-                    let kind = match &h {
-                        Ok(h) => receiver_kind(*h, true, left, &stopped),
-                        Err(_) => FocusKind::Unknown,
-                    };
-                    found = Some(h);
-                    kind
-                });
-                // A stop ends the check early: it is a stop, not a focus that cannot be checked.
-                if stopped() && !background::completes(&m) {
-                    return Err(safety::STOPPED_BY_USER.into());
-                }
-                // Past the budget the focus was not asked about: still found, to post to.
-                let h = match found {
-                    Some(h) => h?,
-                    None => focus_window(target, clicked, just)?,
-                };
-                let there = || still_focused(&self.expected, Some(h), sent, &stopped);
-                if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
-                    self.typed = Some(sent);
-                    return Err(e);
-                }
-                focus = Some(h);
-                checked = Some(h);
-            }
-            if secure::enters(&m) {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
-                };
-                if checked != Some(h) {
-                    // Before anything is typed there: never into a password
-                    // field the user did not confirm this line for.
-                    let left = line_end.saturating_duration_since(Instant::now());
-                    let kind = receiver_kind(h, true, left, &stopped);
-                    if stopped() && !background::completes(&m) {
-                        return Err(safety::STOPPED_BY_USER.into());
-                    }
-                    let there = || still_focused(&self.expected, Some(h), sent, &stopped);
-                    if let Err(e) = safety::secure_entry(kind, secure_ok).and_then(|()| there()) {
-                        self.typed = Some(sent);
-                        return Err(e);
-                    }
-                    checked = Some(h);
-                }
-            }
-            match m {
-                Msg::Mouse { msg, x, y, wparam } => {
-                    let screen = screen_point(x, y);
-                    // While a button is held, the window it went down in
-                    // (mouse capture), else the target's control under the point.
-                    let mut grab = self.grab.clone();
-                    let under = || client_window_at(screen, target).map(|h| h.0 as isize);
-                    let h = probe::hwnd(grab.window(wparam, under)?);
-                    if !owned_by(h, target) {
-                        // The window the buttons went down in is gone: no
-                        // one is left to let go of them.
-                        self.grab.clear();
-                        self.pointer.buttons = 0;
-                        self.pointer.pressed_at = None;
-                        return Err("off_target_window".into());
-                    }
-                    let single = background::single_click(msg);
-                    let posted = if single != msg && !takes_double_clicks(h) {
-                        single
-                    } else {
-                        msg
-                    };
-                    post(h, posted, wparam, client_lparam(h, screen))?;
-                    self.grab = grab;
-                    self.pointer.posted(&m);
-                    if is_press(posted) {
-                        // Keys typed next go to the window clicked.
-                        self.clicked = Some(h.0 as isize);
-                        self.pressed = Some(Instant::now());
-                        focus = None;
-                        checked = None;
-                    }
-                }
-                Msg::Wheel { msg, x, y, delta } => {
-                    let screen = screen_point(x, y);
-                    let h = window_at(screen, target)?;
-                    post(h, msg, ((delta as u16) as usize) << 16, screen_lparam(h, screen))?;
-                }
-                Msg::Key { msg, vk } => {
-                    let h = match focus {
-                        Some(h) => h,
-                        None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
-                    };
-                    // SAFETY: a pure mapping call.
-                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                    let extended = keys::EXTENDED_VKS.contains(&vk);
-                    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
-                }
-                Msg::Char { unit } => {
-                    let h = match focus {
-                        Some(h) => h,
-                        None => *focus.insert(focus_window(target, self.clicked, self.just_clicked())?),
-                    };
-                    post(h, background::WM_CHAR, unit as usize, 1)?;
-                }
-                Msg::Sleep { ms } => {
-                    let end = Instant::now() + Duration::from_millis(ms);
-                    while !stopped() && Instant::now() < end {
-                        std::thread::sleep(STOP_POLL.min(end.saturating_duration_since(Instant::now())));
-                    }
-                }
-            }
-        }
+        let mut desk = Target {
+            target,
+            stopped: &stopped,
+            secure_ok: self.secure_ok,
+            expected: &self.expected,
+            line_end,
+            recheck: Recheck::new(recheck_budget(later_parts(events))).until(line_end),
+        };
+        background::post_line(&msgs, &mut self.posted, &mut desk).map_err(|refused| {
+            self.typed = refused.typed;
+            refused.error
+        })?;
         if lock.0 {
             // Kept until the target has handled the click: its focus has
             // settled (a control's SetFocus activates its window first).
             let start = Instant::now();
-            let _ = focus_window(target, self.clicked, true);
+            self.posted.settle(); // waited for here: a browser's not again
+            let _ = focus_window(target, self.posted.clicked, true);
             std::thread::sleep(LOCK_AT_LEAST.saturating_sub(start.elapsed()));
         }
         drop(lock);
         Ok("pid-events")
+    }
+}
+
+/// The target of a Background line, as [`background::post_line`] asks it.
+struct Target<'a> {
+    target: TargetBinding,
+    stopped: &'a dyn Fn() -> bool,
+    /// The user confirmed this line for a password field.
+    secure_ok: bool,
+    /// What must have the focus for this line.
+    expected: &'a Option<Focused>,
+    line_end: Instant,
+    recheck: Recheck,
+}
+
+impl Target<'_> {
+    /// Whether the line's keys may go to `h`, which is `kind`, after `sent`
+    /// characters: the password-field floor, then a fresh look at the focus
+    /// when the line counts on it.
+    fn refusal(&self, h: HWND, kind: FocusKind, sent: usize) -> Result<(), String> {
+        safety::secure_entry(kind, self.secure_ok)?;
+        still_focused(self.expected, Some(h), sent, self.stopped)
+    }
+}
+
+impl background::Desk for Target<'_> {
+    fn stopped(&self) -> bool {
+        (self.stopped)()
+    }
+
+    fn sleep(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while !self.stopped() && Instant::now() < end {
+            std::thread::sleep(STOP_POLL.min(end.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    fn focus(&mut self, clicked: Option<isize>, settle: bool) -> Result<isize, String> {
+        focus_window(self.target, clicked, settle).map(|h| h.0 as isize)
+    }
+
+    fn allow(&mut self, h: isize, sent: usize) -> Result<(), String> {
+        let h = probe::hwnd(h);
+        let left = self.line_end.saturating_duration_since(Instant::now());
+        self.refusal(h, receiver_kind(h, true, left, self.stopped), sent)
+    }
+
+    fn again(
+        &mut self,
+        clicked: Option<isize>,
+        settle: bool,
+        sent: usize,
+    ) -> Result<(isize, Result<(), String>), String> {
+        let (target, stopped) = (self.target, self.stopped);
+        let mut found = None;
+        let kind = self.recheck.kind(|left| {
+            let h = focus_window(target, clicked, settle);
+            let kind = match &h {
+                Ok(h) => receiver_kind(*h, true, left, stopped),
+                Err(_) => FocusKind::Unknown,
+            };
+            found = Some(h);
+            kind
+        });
+        // Past the budget the focus was not asked about: still found, to post to.
+        let h = match found {
+            Some(h) => h?,
+            None => focus_window(target, clicked, settle)?,
+        };
+        Ok((h.0 as isize, self.refusal(h, kind, sent)))
+    }
+
+    fn under(&mut self, x: f64, y: f64) -> Result<isize, String> {
+        client_window_at(screen_point(x, y), self.target).map(|h| h.0 as isize)
+    }
+
+    fn wheel_under(&mut self, x: f64, y: f64) -> Result<isize, String> {
+        window_at(screen_point(x, y), self.target).map(|h| h.0 as isize)
+    }
+
+    fn still_takes(&mut self, h: isize) -> Result<(), String> {
+        let w = probe::hwnd(h);
+        // SAFETY: a plain query; a stale handle answers false.
+        if !owned_by(w, self.target) || !unsafe { IsWindowVisible(w) }.as_bool() {
+            return Err(OFF_TARGET.into());
+        }
+        if key_state(root_of(w)) == winlist::KeyTop::Disabled {
+            return Err(winlist::BEHIND_DIALOG.into());
+        }
+        Ok(())
+    }
+
+    fn owned(&mut self, h: isize) -> bool {
+        owned_by(probe::hwnd(h), self.target)
+    }
+
+    fn takes_double_clicks(&mut self, h: isize) -> bool {
+        takes_double_clicks(probe::hwnd(h))
+    }
+
+    fn draws_itself(&mut self, h: isize) -> bool {
+        secure::web_class(&probe::class_name(probe::hwnd(h)))
+    }
+
+    fn post(&mut self, h: isize, m: &Msg) -> Result<(), String> {
+        post_msg(h, m)
+    }
+}
+
+/// Posts one message of [`background`] to a window that was checked to be the target's.
+fn post_msg(h: isize, m: &Msg) -> Result<(), String> {
+    let h = probe::hwnd(h);
+    match *m {
+        Msg::Mouse { msg, x, y, wparam } => post(h, msg, wparam, client_lparam(h, screen_point(x, y))),
+        Msg::Wheel { msg, x, y, delta } => {
+            post(h, msg, ((delta as u16) as usize) << 16, screen_lparam(h, screen_point(x, y)))
+        }
+        Msg::Key { msg, vk } => {
+            // SAFETY: a pure mapping call.
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+            post(h, msg, vk as usize, background::key_lparam(msg, scan, keys::EXTENDED_VKS.contains(&vk)))
+        }
+        Msg::Char { unit } => post(h, background::WM_CHAR, unit as usize, 1),
+        Msg::Sleep { .. } => Ok(()),
     }
 }
 
@@ -1074,10 +1100,15 @@ impl WinInput {
         )?;
         let mut cursor = POINT::default();
         // SAFETY: plain reads; results are checked before use.
-        let (cursor, in_front) = unsafe {
-            let _ = GetCursorPos(&mut cursor);
-            ((cursor.x as f64, cursor.y as f64), GetForegroundWindow())
-        };
+        let (read, in_front) = unsafe { (GetCursorPos(&mut cursor).is_ok(), GetForegroundWindow()) };
+        let cursor = (cursor.x as f64, cursor.y as f64);
+        if read {
+            // Where the pointer is, also when the user moved it since the last
+            // line: a button goes down there, and a drag starts there.
+            self.held.apply(&PlannedEvent::MouseMove { x: cursor.0, y: cursor.1 });
+        }
+        // Every point a drag passes is checked, not its two ends alone.
+        let steps = keys::steps(events, &self.held);
         // From before the first check: what the user does from here on, or
         // another window that comes to the front, stops the line.
         let user_input = monitor::user_input_count;
@@ -1106,29 +1137,42 @@ impl WinInput {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
             Some(target) => keys::require_on_target(
-                events,
+                &steps,
                 cursor,
                 &|x, y| in_app(window_there(x, y), target),
                 in_app(in_front, target),
             )?,
             // Full screen: any window but SkyNet's own.
             None => keys::refuse_own_windows(
-                events,
+                &steps,
                 cursor,
                 self.held.release_events().iter().any(|e| matches!(e, PlannedEvent::MouseUp { .. })),
                 &|x, y| front::is_own(window_there(x, y)),
                 front::is_own(in_front),
             )?,
         }
+        keys::refuse_shut_out(
+            events,
+            cursor,
+            &|x, y| probe::shuts_us_out(window_there(x, y)),
+            &|| probe::shuts_us_out(in_front),
+        )?;
         let (screen, layout) = screen_and_layout();
         let (stop, secure_ok) = (self.stop.clone(), self.secure_ok);
         let expected = self.expected.clone();
+        let enters = safety::enters_keys(events);
         // While text is typed: the focus is looked at again and again.
         let gaps = keys::after_gaps(events);
         let typing = RefCell::new(focus::Typing::new(&gaps, secure_ok, expected.clone()));
         let gap = Cell::new(0);
         let running = || if stop.raised() { Err(safety::STOPPED_BY_USER.to_string()) } else { Ok(()) };
         let stopped = self.stop_watch();
+        // Whether a drag or a scroll may go on at this point.
+        let may = |x: f64, y: f64| match target {
+            Some(t) if !in_app(window_there(x, y), t) => Err(OFF_TARGET.to_string()),
+            None if front::is_own(window_there(x, y)) => Err(keys::OWN_WINDOW_THERE.to_string()),
+            _ => Ok(()),
+        };
         let refused_at = Cell::new(None);
         // The outcome of a password check made after `sent` characters. A
         // stop ends the check early: it is a stop, and no refusal.
@@ -1141,7 +1185,7 @@ impl WinInput {
                 .and_then(|()| typing.borrow_mut().begin(&stopped))
                 .inspect_err(|_| refused_at.set(Some(sent)))
         };
-        if safety::enters_keys(events) {
+        if enters {
             // Keys go to whatever has the focus: never a password field the
             // user did not confirm this line for (nor a confirmed line to a
             // field that is not one). Checked before anything is sent. It may
@@ -1155,9 +1199,13 @@ impl WinInput {
                 return Err(e);
             }
         }
-        // Checked again before each typed character after the first (#939
-        // review): Esc, a takeover, a held modifier or another window in
-        // front stops the line within one pause.
+        if stopped() {
+            return Err(safety::STOPPED_BY_USER.into());
+        }
+        // Checked again before each step of a drag, each notch of a scroll and
+        // each typed character after the first (#939 review): Esc, a takeover,
+        // a held modifier or another window in front stops the line within one
+        // pause.
         let watch = RefCell::new(watch);
         // Typed text is checked again before each part after a Tab or line
         // break: it may have moved the system's focus to a password field.
@@ -1175,12 +1223,18 @@ impl WinInput {
                 if Instant::now() >= line_end {
                     return Err(keys::LINE_TOO_LONG.into());
                 }
+                if !enters {
+                    return watch.borrow().check_pointer(held, &may);
+                }
                 // Another window in front, or the user's own input, comes first.
                 watch.borrow_mut().check(held)?;
                 match gaps.get(gap.replace(gap.get() + 1)) {
-                    Some(next) if typing.borrow().due(next) => watch.borrow_mut().check_after(held, || {
-                        typing.borrow_mut().check(&stopped).inspect_err(|_| refused_at.set(Some(next.typed)))
-                    }),
+                    Some(next) if typing.borrow().due(next) => {
+                        watch.borrow_mut().check_after(held, || {
+                            typing.borrow_mut().check(&stopped).inspect_err(|_| refused_at.set(Some(next.typed)))
+                        })?;
+                        running() // the look took a while
+                    }
                     _ => Ok(()),
                 }
             },
@@ -1229,7 +1283,7 @@ impl Input for WinInput {
         }
         let stopped = self.stop_watch();
         match (mode, target) {
-            (Mode::Background, Some(target)) => match focus_window(target, self.clicked, self.just_clicked()) {
+            (Mode::Background, Some(target)) => match focus_window(target, self.posted.clicked, self.posted.settle()) {
                 Ok(h) => receiver_kind(h, true, SEARCH_DEADLINE, &stopped),
                 Err(_) => FocusKind::Unknown,
             },
@@ -1251,7 +1305,7 @@ impl Input for WinInput {
     }
 
     fn begin_focus_read(&mut self, mode: Mode, target: Option<TargetBinding>) {
-        self.focus_read = Some(focus::Read::begin(mode, target, self.clicked));
+        self.focus_read = Some(focus::Read::begin(mode, target, self.posted.clicked));
     }
 
     fn focus_read(&mut self) -> Option<Focused> {
@@ -1292,20 +1346,19 @@ impl Input for WinInput {
         posted
     }
 
-    /// Drive mode's held keys and buttons, then the buttons the Background
-    /// pointer holds.
+    /// Drive mode's held keys and buttons, then those Background lines hold.
     fn held(&self) -> Vec<String> {
         let mut names = self.held.names();
-        for b in background::button_names(self.pointer.buttons) {
-            if !names.iter().any(|n| n == b) {
-                names.push(b.to_string());
+        for name in self.posted.held() {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         names
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        let (mut names, posted) = self.release_pointer(false);
+        let (mut names, posted) = self.release_posted(false);
         names.extend(self.release_with(false)?);
         posted.map(|()| names)
     }
@@ -1317,49 +1370,23 @@ impl Input for WinInput {
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
-        let (mut names, posted) = self.release_pointer(true);
+        let (mut names, posted) = self.release_posted(true);
         names.extend(self.release_with(true)?);
         posted.map(|()| names)
     }
 }
 
 impl WinInput {
-    /// Lets go of the buttons the Background pointer holds: their button
-    /// ups ([`background::release_messages`]; for a stop, `back`, first a
-    /// move back to where they went down) posted to the window they went
-    /// down in, when that window is still the target's. The state is
-    /// cleared either way (a window that is gone needs no button up).
-    /// Returns the buttons' names and whether the posts went out.
-    fn release_pointer(&mut self, back: bool) -> (Vec<String>, Result<(), String>) {
-        let names: Vec<String> = background::button_names(self.pointer.buttons)
-            .into_iter()
-            .map(String::from)
-            .collect();
-        if names.is_empty() {
-            self.grab.clear();
-            return (names, Ok(()));
-        }
-        let msgs = background::release_messages(&self.pointer, back);
-        let window = self.grab.held().map(probe::hwnd);
-        self.grab.clear();
-        let mut posted = Ok(());
-        // The grabbed window was the target's when it was pressed; checked
+    /// Lets go of what Background lines hold ([`background::Posted::let_go`];
+    /// `back` for a stop). The names, and whether the posts went out.
+    fn release_posted(&mut self, back: bool) -> (Vec<String>, Result<(), String>) {
+        // The windows were the target's when they were pressed in; checked
         // again, as every post is (the app may have exited since).
-        if let (Some(h), Some(target)) = (window, self.bound)
-            && owned_by(h, target)
-        {
-            for m in &msgs {
-                if let Msg::Mouse { msg, x, y, wparam } = *m
-                    && post(h, msg, wparam, client_lparam(h, screen_point(x, y))).is_err()
-                {
-                    posted = Err(format!("input: Windows blocked releasing {}", names.join(", ")));
-                    break;
-                }
-                self.pointer.posted(m);
-            }
-        }
-        self.pointer.buttons = 0;
-        self.pointer.pressed_at = None;
+        let bound = self.bound;
+        let owned = |h: isize| bound.is_some_and(|t| owned_by(probe::hwnd(h), t));
+        let (names, all) = self.posted.let_go(back, &owned, &mut |h, m| post_msg(h, m).is_ok());
+        let blocked = || format!("input: Windows blocked releasing {}", names.join(", "));
+        let posted = if all { Ok(()) } else { Err(blocked()) };
         (names, posted)
     }
 
@@ -1468,6 +1495,71 @@ mod tests {
         assert_eq!(recheck_budget(300), RECHECK_BUDGET_CAP);
         assert_eq!(recheck_budget(usize::MAX), RECHECK_BUDGET_CAP);
         const { assert!(RECHECK_BUDGET_CAP.as_secs() == 20) };
+    }
+
+    /// One search of the whole window answers as the two do, of the control
+    /// and then of the window around it, wherever the password field is.
+    #[test]
+    fn one_search_finds_the_password_field_wherever_it_is() {
+        use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, SendMessageW, WM_CLOSE};
+        const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+        extern "system" fn collect(h: HWND, all: LPARAM) -> windows::core::BOOL {
+            // SAFETY: the Vec passed to EnumChildWindows below, alive for the call.
+            unsafe { &mut *(all.0 as *mut Vec<HWND>) }.push(h);
+            true.into()
+        }
+        let around = |h: HWND, root: HWND| {
+            let (uia, inner) = uia_window(h).unwrap();
+            // SAFETY: the test's own window.
+            search_around(&uia, &unsafe { uia.ElementFromHandle(root) }.unwrap(), &inner, h)
+        };
+        // The test's window without the password fields it comes with (another
+        // process cannot take that style away from one), `mask`ed anew.
+        let compare = |masked: Option<usize>| {
+            let window = super::super::ax::tests::TestWindow::open();
+            let root = probe::hwnd(window.top);
+            let inside = || {
+                let mut all = Vec::new();
+                // SAFETY: the callback only pushes into `all`.
+                unsafe {
+                    let _ = EnumChildWindows(Some(root), Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
+                }
+                all
+            };
+            let is_edit = |h: &HWND| secure::edit_class(&probe::class_name(*h));
+            // SAFETY (all three): queries of, and messages without pointers to, the test's own window.
+            let is_password = |h: &HWND| is_edit(h) && unsafe { GetWindowLongPtrW(*h, GWL_STYLE) } as u32 & 0x20 != 0;
+            for h in inside().iter().filter(|h| is_password(h)) {
+                let parent = unsafe { GetAncestor(*h, GA_PARENT) };
+                let whole = if parent == root { *h } else { parent }; // a combo box
+                unsafe { SendMessageW(whole, WM_CLOSE, None, None) };
+            }
+            let all: Vec<HWND> = std::iter::once(root).chain(inside()).collect();
+            let fields: Vec<HWND> = all.iter().copied().filter(is_edit).collect();
+            if let Some(i) = masked {
+                unsafe { SendMessageW(fields[i], EM_SETPASSWORDCHAR, Some(WPARAM('*' as usize)), None) };
+            }
+            let want = if masked.is_some() { secure::Scan::Found } else { secure::Scan::NoneFound };
+            let (mut one, mut two) = (Duration::ZERO, Duration::ZERO);
+            for h in &all {
+                let begun = Instant::now();
+                let before = any_password(*h);
+                two += begun.elapsed();
+                let begun = Instant::now();
+                let now = around(*h, root);
+                one += begun.elapsed();
+                assert_eq!((now, before), (want, want), "{masked:?}: {}", probe::class_name(*h));
+            }
+            println!("masked {masked:?}: {} windows, two searches {two:?}, one {one:?}", all.len());
+            fields.len()
+        };
+        let fields = compare(None);
+        assert!(fields > 4, "{fields}");
+        for i in 0..fields {
+            compare(Some(i));
+        }
+        // SAFETY: a query of a handle that is none.
+        assert_eq!(any_password(HWND(std::ptr::null_mut())), secure::Scan::Failed);
     }
 
     /// A focus that cannot be told about is never "plain": a null window,

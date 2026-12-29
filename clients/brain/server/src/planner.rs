@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use skynet_gate::Action;
 use skynet_gate::rules::{FOCUS_KEYS, MODIFIER_KEYS};
-use skynet_lines::commands::{Elements, LineParser};
+use skynet_lines::commands::{Elements, LineParser, quote};
 use skynet_lines::draw::{DrawBudget, feedback_line, is_any_draw_verb, is_legacy};
 use skynet_lines::elements::{ElementTable, clean_text};
 use skynet_lines::{Command, Parsed, parse_line};
@@ -36,6 +36,7 @@ use crate::instant::{self, Intent};
 use crate::decider::step_done as step_done_question;
 use crate::prompt::{Context, PromptOptions, build_context, mode_prompt};
 use crate::http::CallError;
+use crate::live_resolve::{Aim, LiveAct};
 use crate::provider::{Cut, Image, Message, Provider, Request, unreadable_reply};
 use crate::session::{Cancelled, Session, State};
 
@@ -200,9 +201,12 @@ fn recoverable(error: &str, mode: &str) -> Option<&'static str> {
     })
 }
 
+/// `off_target_window` with nothing after it comes from an older Windows
+/// client, which says it also when the window went away part way through a
+/// line. Today's says `OFF_TARGET_UNSENT`, or `input: post:` after a part.
 fn may_have_posted(error: &str) -> bool {
-    let error = error.trim_start();
-    MAY_HAVE_POSTED.iter().any(|start| error.starts_with(start))
+    let error = error.trim();
+    error == skynet_protocol::OFF_TARGET || MAY_HAVE_POSTED.iter().any(|start| error.starts_with(start))
 }
 
 /// Whether a routine step that failed with `error` hands the rest to the
@@ -215,13 +219,25 @@ fn hands_off(error: &str, mode: &str) -> bool {
 /// Whether the client gives this refusal before it posts anything, so that
 /// the screen has nothing to answer (`dispatch.posted_nothing`). Not every
 /// one that `hands_off`: `selection_unverified` (Cmd+A on macOS) comes after
-/// the client tried to select, and Windows Background says
-/// `off_target_window` also when the app's window went away part way through
-/// a line (a press that closed it, the text before a Tab). Nor is it so while
-/// a key or button is held (`Brain::holding`).
+/// the client tried to select, and `off_target_window` only counts from a
+/// client that says so itself (`OFF_TARGET_UNSENT`). Nor is it so while a key
+/// or button is held (`Brain::holding`).
 fn posted_nothing(error: &str, mode: &str) -> bool {
     let code = error.split(':').next().unwrap_or_default().trim();
-    hands_off(error, mode) && !matches!(code, "selection_unverified" | "off_target_window")
+    let unsure = matches!(code, "selection_unverified" | skynet_protocol::OFF_TARGET);
+    hands_off(error, mode) && (!unsure || error == skynet_protocol::OFF_TARGET_UNSENT)
+}
+
+/// What the model is told of a scroll that was longer than the client does in
+/// one line (`observed.scroll_left`: the pixels left, across and down), or None.
+fn scroll_left(line: &str, observed: &Value) -> Option<String> {
+    let left = observed.get("scroll_left")?.as_array()?;
+    let [dx, dy] = &left[..] else { return None };
+    let (dx, dy) = (dx.as_i64()?, dy.as_i64()?);
+    Some(format!(
+        "{line} went only part of the way, as far as one line scrolls: {dx} {dy} pixels are left. Look at the new \
+         screenshot, then scroll again if you still need to."
+    ))
 }
 
 /// The focused element the client told, while it counts: newer than the last
@@ -398,6 +414,8 @@ pub struct Plan {
 
 pub struct Brain {
     s: Arc<Session>,
+    /// Of a Live call: what its lines do not say.
+    about: Option<LiveAct>,
     cancel: Arc<AtomicBool>,
     provider: Option<Box<dyn Provider>>,
     decider: Box<dyn Decider>,
@@ -672,6 +690,7 @@ impl Brain {
             max_seconds,
             scripted,
             demo,
+            about: None,
             replaying: false,
             elements_on,
             confirmed: vec![],
@@ -973,8 +992,19 @@ impl Brain {
 
     // ---------------------------------------------------------------- focus
 
-    /// The smallest element of this turn's table under a point.
+    /// The smallest element of this turn's table under a point; without one,
+    /// the element Live found there.
     fn hit(&self, x: i64, y: i64) -> Option<Map<String, Value>> {
+        let found = || self.aim(x, y)?.element.clone().filter(|e| crate::live_resolve::covers(e, x as f64, y as f64));
+        self.in_table(x, y).or_else(found)
+    }
+
+    /// What Live said it means by this point of its line.
+    fn aim(&self, x: i64, y: i64) -> Option<&Aim> {
+        self.about.as_ref()?.aims.iter().find(|a| (a.x, a.y) == (x, y))
+    }
+
+    fn in_table(&self, x: i64, y: i64) -> Option<Map<String, Value>> {
         let t = self.table.as_ref()?;
         let n = |el: &Map<String, Value>, k: &str| el.get(k).and_then(Value::as_i64).unwrap_or(0);
         t.elements
@@ -984,11 +1014,43 @@ impl Brain {
             .map(|(_, el)| el.clone())
     }
 
+    /// What a click lands on, for the gate's name rule: with Live, also how its
+    /// model named that.
     fn under(&self, cmd: &Command) -> String {
-        if !matches!(cmd.verb.as_str(), "click" | "double") || !cmd.args.contains_key("x") {
-            return String::new();
+        let click = matches!(cmd.verb.as_str(), "click" | "double") && cmd.args.contains_key("x");
+        let (x, y) = match cmd.verb.as_str() {
+            "drag" if self.about.is_some() => (cmd.int("x2"), cmd.int("y2")),
+            _ if click => (cmd.int("x"), cmd.int("y")),
+            _ => return String::new(),
+        };
+        let mut text = if click { self.hit(x, y).map(|el| element_describe(&el)).unwrap_or_default() } else { String::new() };
+        let Some(aim) = self.aim(x, y) else { return text };
+        let found = aim.element.as_ref().map(element_describe).unwrap_or_default();
+        if !found.is_empty() && found != text {
+            text = if text.is_empty() { found } else { format!("{text} (found as {found})") };
         }
-        self.hit(cmd.int("x"), cmd.int("y")).map(|el| element_describe(&el)).unwrap_or_default()
+        if aim.asked.is_empty() {
+            return text;
+        }
+        let asked = quote(&one_line(&aim.asked));
+        if !text.is_empty() {
+            return format!("{text} (asked for as {asked})");
+        }
+        // No element: its words count when they ask for care. Else the gate is
+        // to know that it does not know the target (`gate_context` tells it).
+        if crate::risky::risky(&aim.asked) { format!("{asked} (as the Live model named it)") } else { String::new() }
+    }
+
+    /// What the risk check is told about the job around a line.
+    fn gate_context(&self) -> String {
+        let Some(about) = &self.about else {
+            return format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
+        };
+        let recent: Vec<String> = about.recent.iter().chain(&self.confirmed).map(|l| crate::live::without_text(l)).collect();
+        let named: Vec<String> =
+            about.aims.iter().filter(|a| a.element.is_none() && !a.asked.is_empty()).map(|a| quote(&one_line(&a.asked))).collect();
+        let target = if named.is_empty() { String::new() } else { format!("\nThe Live model names the target: {}", named.join(", ")) };
+        format!("Task: {}{target}\nRecent: {}", one_line(&about.task), last(&recent, 4).join("; "))
     }
 
     /// The focused element of the target as the client last reported it,
@@ -1479,7 +1541,7 @@ impl Brain {
 
         // The gate: rules and risk score, then the checks in command order.
         let under = self.under(cmd);
-        let context = format!("Task: {}\nRecent: {}", self.task, last(&self.confirmed, 4).join("; "));
+        let context = self.gate_context();
         let (platform, live, confirmations, held, reported, line) = {
             let st = s.lock();
             let reported: Option<Vec<String>> = match st.client_state.get("held") {
@@ -2189,6 +2251,7 @@ impl Brain {
         }
         if cmd.verb == "scroll" {
             s.lock().last_scroll = Some((s.now(), cmd.int("dx"), cmd.int("dy")));
+            self.feedback.extend(scroll_left(&cmd.raw, &reply["observed"]));
         }
         if cmd.verb == "open" {
             let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -2216,26 +2279,10 @@ impl Brain {
         if latest.seq == frame.seq || self.s.now() - frame.t <= 1.5 {
             return false;
         }
-        if (frame.width, frame.height, frame.display) != (latest.width, latest.height, latest.display) {
-            return true;
-        }
-        if frame.jpeg == latest.jpeg {
-            return false;
-        }
         let at = |v: &Value| v.as_i64().unwrap_or(0);
         let (x, y) = (at(&point["x"]), at(&point["y"]));
         let (u, v) = (cmd.args.get("x2").map_or(x, at), cmd.args.get("y2").map_or(y, at));
-        let pixels = |f: &Frame| {
-            let px = |v: i64| v.max(0) as u32;
-            crate::image::decode(&f.jpeg).map(|img| {
-                let (left, top) = (px(x.min(u) - 8).min(img.width), px(y.min(v) - 8).min(img.height));
-                img.crop(left, top, px(x.max(u) + 9), px(y.max(v) + 9))
-            })
-        };
-        match (pixels(frame), pixels(&latest)) {
-            (Ok(was), Ok(is)) => (was.width, was.height) != (is.width, is.height) || was.data != is.data,
-            _ => true,
-        }
+        changed_there(frame, &latest, (x, y), (u, v))
     }
 
     // ---------------------------------------------------------------- turns
@@ -3254,11 +3301,23 @@ impl Brain {
     /// Direct lines (instant commands, Insert): each through the gate and the
     /// client, stopping at the first refusal.
     pub fn raw(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
-        self.raw_on(lines, None)
+        self.raw_with(lines, None, None)
     }
 
     /// `raw` for lines planned on `seen` (their points are its pixels); None: the newest frame.
     pub fn raw_on(&mut self, lines: &[String], seen: Option<Frame>) -> Result<Vec<String>, String> {
+        self.raw_with(lines, seen, None)
+    }
+
+    /// `raw` for Live's lines: `about` is what the gate is to know of them, and
+    /// the frame their points are from.
+    pub fn raw_about(&mut self, lines: &[String], about: Option<LiveAct>) -> Result<Vec<String>, String> {
+        let seen = about.as_ref().and_then(|a| a.frame.clone());
+        self.raw_with(lines, seen, about)
+    }
+
+    fn raw_with(&mut self, lines: &[String], seen: Option<Frame>, about: Option<LiveAct>) -> Result<Vec<String>, String> {
+        self.about = about;
         let frame = seen.or_else(|| self.s.lock().ring.newest().cloned()).ok_or("need a frame and at least one command")?;
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
@@ -3275,7 +3334,7 @@ impl Brain {
                 _ => return Err("invalid command batch".into()),
             }
         }
-        self.task = "Direct commands".into();
+        self.task = self.about.as_ref().map_or("Direct commands".into(), |a| a.task.clone());
         self.direct = true;
         self.table = table;
         for cmd in cmds {
@@ -3604,6 +3663,43 @@ impl IfEmpty for String {
     fn if_empty(self, other: &str) -> String {
         if self.is_empty() { other.into() } else { self }
     }
+}
+
+/// Whether two frames differ round the points `a` and `b`. Pictures that
+/// cannot be compared count as different.
+pub(crate) fn changed_there(was: &Frame, is: &Frame, (x, y): (i64, i64), (u, v): (i64, i64)) -> bool {
+    if (was.width, was.height, was.display) != (is.width, is.height, is.display) {
+        return true;
+    }
+    if was.jpeg == is.jpeg {
+        return false;
+    }
+    let pixels = |f: &Frame| {
+        let px = |v: i64| v.max(0) as u32;
+        crate::image::decode(&f.jpeg).map(|img| {
+            let (left, top) = (px(x.min(u) - 8).min(img.width), px(y.min(v) - 8).min(img.height));
+            img.crop(left, top, px(x.max(u) + 9), px(y.max(v) + 9))
+        })
+    };
+    match (pixels(was), pixels(is)) {
+        (Ok(was), Ok(is)) => (was.width, was.height) != (is.width, is.height) || was.data != is.data,
+        _ => true,
+    }
+}
+
+/// Words from outside, as one line of the gate's context.
+/// The head and the tail of a long text ("... but do not send it"), and that
+/// there was more.
+pub(crate) fn one_line(text: &str) -> String {
+    const KEEP: usize = 300;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = text.chars().count();
+    if n <= 2 * KEEP {
+        return text;
+    }
+    let head: String = text.chars().take(KEEP).collect();
+    let tail: String = text.chars().skip(n - KEEP).collect();
+    format!("{head} [...] {tail}")
 }
 
 /// Seconds as milliseconds, one decimal.
@@ -4101,7 +4197,43 @@ mod tests {
         assert_eq!(recoverable("off_target_app", "drive"), None);
     }
 
+    use skynet_protocol::OFF_TARGET_UNSENT;
+
     const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
+
+    /// What the gate is told of a Live click with no element table: the element,
+    /// where it is, and the model's words; not what was typed before.
+    #[test]
+    fn the_gate_hears_what_a_live_line_means() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(crate::Config::default(), Arc::new(crate::session::Hub::default()), tx);
+        let decider = crate::decider::get_decider("fake", &crate::Config::default()).unwrap();
+        let mut b = Brain::new(s, None, decider, Arc::default());
+        let element = json!({"role": "button", "title": "Back", "x": 0, "y": 0, "w": 90, "h": 20}).as_object().cloned();
+        let aim = |x, y, element: &Option<Map<String, Value>>, asked: &str| Aim { x, y, element: element.clone(), asked: asked.into() };
+        b.about = Some(LiveAct {
+            task: "go back".into(),
+            aims: vec![
+                aim(45, 10, &element, "second button"),
+                aim(45, 25, &element, ""),
+                aim(300, 300, &None, "the delete icon"),
+                aim(400, 400, &None, "the blue arrow"),
+            ],
+            recent: vec!["type \"hunter2\" (ok)".into()],
+            ..LiveAct::default()
+        });
+        let click = |line: &str| match parse_line(line, None, None, 0, None, cfg!(windows)) {
+            Some(Parsed::Command(c)) => c,
+            _ => panic!("{line}"),
+        };
+        assert_eq!(b.under(&click("click 45 10")), "button \"Back\" (asked for as \"second button\")");
+        assert!(b.hit(45, 10).is_some() && b.hit(45, 25).is_none(), "only where it is");
+        assert_eq!(b.under(&click("click 300 300")), "\"the delete icon\" (as the Live model named it)");
+        assert_eq!(b.under(&click("click 400 400")), "", "the task decides");
+        let told = b.gate_context();
+        assert!(told.starts_with("Task: go back\nThe Live model names the target: ") && told.contains("the blue arrow"), "{told}");
+        assert!(told.ends_with("Recent: type [text not shown] (ok)"), "{told}");
+    }
 
     #[test]
     fn windows_background_refusals_get_a_hint_to_work_around_them() {
@@ -4167,7 +4299,8 @@ mod tests {
         for e in ["uia: act: The element is not available.", "input: post: Access is denied.", skynet_protocol::FOCUS_MOVED] {
             assert!(may_have_posted(e) && !hands_off(e, "background") && !posted_nothing(e, "background"), "{e}");
         }
-        for e in ["off_target_window", NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
+        assert!(may_have_posted("off_target_window"), "an older client does not say how far the line got");
+        for e in [OFF_TARGET_UNSENT, NO_MODIFIERS, "bad_command: element takes no text", "no_target_app", "background_focus: x"] {
             assert!(!may_have_posted(e), "{e}");
         }
         // The macOS client's Cmd+A in an app that does not answer.
@@ -4183,7 +4316,7 @@ mod tests {
     fn a_routine_hands_off_only_after_a_refusal_that_posted_nothing() {
         for e in [
             "stale_target",
-            "off_target_window",
+            OFF_TARGET_UNSENT,
             NO_MODIFIERS,
             "bad_command: element takes no text",
             "no_target_app",
@@ -4191,7 +4324,7 @@ mod tests {
             "off_target_app: Background acts only in Notepad.",
         ] {
             assert!(hands_off(e, "background"), "{e}");
-            assert_eq!(posted_nothing(e, "background"), e != "off_target_window", "{e}");
+            assert!(posted_nothing(e, "background"), "{e}");
         }
         assert!(!posted_nothing("selection_unverified", "background"));
         assert!(!posted_nothing("off_target_window: the target app is not in front", "background"));
@@ -4199,6 +4332,8 @@ mod tests {
         for e in [
             "uia: act: The element is not available.",
             "input: post: Access is denied.",
+            "input: post: only part of the line reached the app: the app's window there went away",
+            "off_target_window",
             "bad_command: stopped by the user",
             "uia: the target app exited",
             "",
@@ -4208,6 +4343,15 @@ mod tests {
         // A stale target is the same in every mode; the hints are Background's and Dry-run's.
         assert!(hands_off("stale_target", "drive"));
         assert!(!hands_off(NO_MODIFIERS, "drive"));
+    }
+
+    #[test]
+    fn a_scroll_that_was_cut_tells_what_is_left() {
+        let told = scroll_left("scroll 5 5 0 20000", &json!({"via": "pid-events", "scroll_left": [0, 8000]})).unwrap();
+        assert!(told.starts_with("scroll 5 5 0 20000 went only part of the way") && told.contains(": 0 8000 pixels"), "{told}");
+        for observed in [json!(null), json!({"via": "x"}), json!({"scroll_left": 5}), json!({"scroll_left": ["a", 1]}), json!({"scroll_left": [1]})] {
+            assert_eq!(scroll_left("scroll", &observed), None, "{observed}");
+        }
     }
 
     #[test]

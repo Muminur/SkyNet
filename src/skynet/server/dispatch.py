@@ -12,10 +12,20 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import COMMAND_REJECTED, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    element_describe,
+    parse_line,
+    quote,
+)
 from ..elements import _clean_text
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, risky
 from ..tasks.routines import Recording
 
 
@@ -66,6 +76,12 @@ def stale(cmd, frame, latest, now):
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False
+    x, y = point["x"], point["y"]
+    return changed_there(frame, latest, x, y, cmd.args.get("x2", x), cmd.args.get("y2", y))
+
+
+def changed_there(frame, latest, x, y, u, v):
+    """Whether two frames differ round the points (x, y) and (u, v)."""
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
         latest.height,
@@ -74,8 +90,6 @@ def stale(cmd, frame, latest, now):
         return True
     if frame.jpeg == latest.jpeg:
         return False
-    x, y = point["x"], point["y"]
-    u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
 
     def pixels(f):
@@ -83,6 +97,19 @@ def stale(cmd, frame, latest, now):
             return im.crop(box).tobytes()
 
     return pixels(frame) != pixels(latest)
+
+
+def _covers(el, x, y):
+    return el.get("x", 0) <= x < el.get("x", 0) + el.get("w", 1) and el.get("y", 0) <= y < el.get("y", 0) + el.get(
+        "h", 1
+    )
+
+
+def one_line(text: str, keep: int = 300) -> str:
+    """Words from outside, as one line of a model's context: the head and the
+    tail of a long one ("... but do not send it"), and that there was more."""
+    text = " ".join(text.split())
+    return text if len(text) <= 2 * keep else f"{text[:keep]} [...] {text[-keep:]}"
 
 
 def _reported_name(name: str) -> str:
@@ -239,6 +266,8 @@ class WireSink(Executor):
         self.holding = False
         # Letting go of a held mouse button (Brain._releasing).
         self.releasing = lambda: False
+        # Feedback for the planner's next turn (SessionBrain sets it).
+        self.told = lambda text: None
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -316,6 +345,8 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
+            if left := scroll_left(cmd.raw, reply.get("observed")):
+                self.told(left)
         at = reply.get("at")
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
@@ -351,6 +382,9 @@ RECOVERY_HINTS = {
     "selected: anything typed now could be added to the text instead of replacing it. Look at the new screenshot, "
     "then select again before you type, or say what is blocking you.",
 }
+# planner.rs OFF_TARGET_UNSENT: only this off_target_window says that no part of
+# the line went out (an older Windows client says the bare code part way too).
+OFF_TARGET_UNSENT = "off_target_window: nothing was sent to the app"
 STALE_HINT = "The screen changed at the target of that line, so it did not run. Re-check the screen before acting."
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 # This many lines in a row refused as stale_target end the task: what is drawn
@@ -387,7 +421,22 @@ def posted_nothing(error, mode, reply=None):
         return False  # part of the text went out first
     if error.split(":")[0].strip() == "selection_unverified":
         return False
+    if mode == "background" and error == OFF_TARGET_UNSENT:
+        return True
     return error == "stale_target" or recoverable(error, mode) is not None
+
+
+def scroll_left(line, observed):
+    """What the planner is told of a scroll that was longer than the client does
+    in one line (`observed.scroll_left`: the pixels left, across and down), else
+    None (planner.rs `scroll_left`)."""
+    left = observed.get("scroll_left") if isinstance(observed, dict) else None
+    if not isinstance(left, list) or len(left) != 2 or any(type(px) is not int for px in left):
+        return None
+    return (
+        f"{line} went only part of the way, as far as one line scrolls: {left[0]} {left[1]} pixels are left. Look at "
+        "the new screenshot, then scroll again if you still need to."
+    )
 
 
 def client_to_session(at, frame):
@@ -403,6 +452,7 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    about = None  # of a Live call: what its lines do not say (live.LiveAct)
     _stale_streak = 0  # lines in a row refused as stale_target
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
@@ -411,6 +461,7 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+            self.executor.told = lambda text: self.feedback.append(text)
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -592,15 +643,63 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
-        frame = self.ring.newest()
+    def _aim(self, x, y):
+        """What Live said it means by this point of its line (LiveAct)."""
+        return next((a for a in self.about.aims if (a.x, a.y) == (x, y)), None) if self.about else None
+
+    def _hit(self, x, y):
+        """No element table covers the point: the element Live found there."""
+        el = super()._hit(x, y)
+        aim = None if el else self._aim(x, y)
+        return aim.element if aim and aim.element and _covers(aim.element, x, y) else el
+
+    def _plan(self, cmd):
+        plan = super()._plan(cmd)
+        return {**plan, "under": self._under(cmd)} if self.about else plan
+
+    def _under(self, cmd):
+        """And how Live's model named what it clicks, for the gate's name rule."""
+        text, a = super()._under(cmd), cmd.args
+        ends = ("x2", "y2") if cmd.verb == "drag" else ("x", "y")
+        if cmd.verb not in ("click", "double", "drag") or ends[0] not in a:
+            return text
+        aim = self._aim(a[ends[0]], a[ends[1]])
+        if aim is None:
+            return text
+        found = element_describe(aim.element) if aim.element else ""
+        if found and found != text:
+            text = f"{text} (found as {found})" if text else found
+        if not aim.asked:
+            return text
+        asked = quote(one_line(aim.asked))
+        if text:
+            return f"{text} (asked for as {asked})"
+        # No element: its words count when they ask for care. Else the gate is to
+        # know that it does not know the target (`_gate_context` tells it).
+        return f"{asked} (as the Live model named it)" if risky(aim.asked) else ""
+
+    def _gate_context(self):
+        if self.about is None:
+            return super()._gate_context()
+        from ..live.agent import without_text
+
+        recent = [*self.executor.s.live_recent, *map(without_text, self.confirmed)][-4:]
+        named = [quote(one_line(a.asked)) for a in self.about.aims if a.asked and not a.element]
+        target = f"\nThe Live model names the target: {', '.join(named)}" if named else ""
+        return f"Task: {one_line(self.about.task)}{target}\nRecent: {'; '.join(recent)}"
+
+    async def raw(self, lines, about=None):
+        """`about`: what the gate is to know of a Live call (live.LiveAct)."""
+        self.about = about
+        frame = (about and about.frame) or self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
-        self.task = "Direct commands"
+        self.task = about.task if about else "Direct commands"
+        self.table = table  # the gate reads what a pixel line lands on
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):

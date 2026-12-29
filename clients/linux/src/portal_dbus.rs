@@ -2,10 +2,12 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on a real desktop by its author. The stop shortcut runs in CI
-//! against a stand-in portal (`tests/portal_e2e.rs`); the rest is only
-//! compiled. Needs a portal backend (GNOME, KDE, wlroots, Hyprland) and, for
-//! frames, the `pipewire` feature.
+//! Never run on a real desktop by its author. In CI a whole screen is shared
+//! from a headless Mutter (`tests/wayland_e2e.rs`), and the stop shortcut and the
+//! ScreenCast calls run against a stand-in portal (`tests/portal_e2e.rs`,
+//! `tests/screencast_bus_e2e.rs`); RemoteDesktop input is only compiled.
+//! Needs a portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames,
+//! the `pipewire` feature.
 
 use std::collections::HashMap;
 use std::pin::Pin;

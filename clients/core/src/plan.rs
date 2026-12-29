@@ -168,6 +168,13 @@ impl Held {
         let name = key_name(key);
         self.codes.iter().find(|(k, _)| *k == name).map(|(_, code)| *code)
     }
+    /// Where the last posted move went.
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        self.pointer
+    }
+    pub fn holds_button(&self) -> bool {
+        !self.buttons.is_empty()
+    }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
@@ -238,6 +245,17 @@ pub fn scroll_notches(lines: i64) -> i64 {
     // Thirds have no ties, so adding one before dividing rounds to the nearest.
     let n = (lines.unsigned_abs() + 1) / SCROLL_LINES_PER_NOTCH;
     lines.signum() * n.clamp(1, MAX_SCROLL_NOTCHES as u64) as i64
+}
+
+/// The pixels of a `scroll` line, across and down, that one command does not
+/// scroll ([`MAX_SCROLL_NOTCHES`]); None when it scrolls all of them.
+pub fn scroll_left(dx: i64, dy: i64) -> Option<[i64; 2]> {
+    const MOST: i64 = MAX_SCROLL_NOTCHES * SCROLL_LINES_PER_NOTCH as i64 * SCROLL_PX_PER_LINE;
+    let left = [dx, dy].map(|px| {
+        let cut = (scroll_lines(px).unsigned_abs() + 1) / SCROLL_LINES_PER_NOTCH > MAX_SCROLL_NOTCHES as u64;
+        if cut { px - px.signum() * MOST } else { 0 }
+    });
+    (left != [0, 0]).then_some(left)
 }
 
 /// Events for a pixel line, its keys by their one name ([`key_name`]).
@@ -402,6 +420,16 @@ mod tests {
             assert_eq!(scroll_notches(-lines), -notches, "-{lines}");
         }
         assert_eq!(scroll_notches(i64::MIN), -MAX_SCROLL_NOTCHES);
+    }
+
+    #[test]
+    fn what_one_scroll_does_not_reach_is_told() {
+        for px in [0, 1, -120, 12_000, -12_000] {
+            assert_eq!(scroll_left(px, px), None, "{px}");
+        }
+        assert_eq!(scroll_left(0, 12_120), Some([0, 120]));
+        assert_eq!(scroll_left(-20_000, 5), Some([-8_000, 0]));
+        assert_eq!(scroll_left(0, i32::MIN.into()), Some([0, i64::from(i32::MIN) + 12_000]));
     }
 
     #[test]
