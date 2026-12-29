@@ -1850,13 +1850,17 @@ impl Session {
             if self.closed.load(Ordering::SeqCst) {
                 return Err("the app went away".into());
             }
-            Ok(json!({"state": st.task_state(id).ok_or(UNKNOWN_TASK)?, "label": st.status}))
+            let said = st.task_state(id).ok_or(UNKNOWN_TASK)?;
+            // Its plan still runs, whatever the model called it.
+            let runs = st.current == Some(id) && st.job_running();
+            Ok(json!({"state": if runs { "active" } else { &said }, "label": st.status}))
         };
-        let told = self.wait_until(None, Duration::from_secs(seconds), |st| match stands(st) {
+        let caller = crate::cancel::current();
+        let told = self.wait_until(caller.as_deref(), Duration::from_secs(seconds), |st| match stands(st) {
             Ok(v) if v["state"] == "active" && v["label"] != "Waiting for you" => None,
             told => Some(told),
         });
-        told.ok().flatten().unwrap_or_else(|| stands(&self.lock()))
+        told.map_err(|_| crate::cancel::STOPPED.to_string())?.unwrap_or_else(|| stands(&self.lock()))
     }
 
     /// Control `act`: the lines through the gate as the session's job, so a

@@ -1759,6 +1759,8 @@ class Session:
                 if t is None:
                     raise ValueError(UNKNOWN_TASK)
                 state = "stopped" if t.id in self.stopped else t.status
+                if self.current == t.id and self.job is not None and not self.job.done():
+                    state = "active"  # its plan still runs, whatever the model called it
                 if state != "active" or self.status == "Waiting for you" or time.monotonic() >= end:
                     return dict(state=state, label=self.status)
                 await asyncio.sleep(0.05)

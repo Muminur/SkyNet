@@ -3343,12 +3343,18 @@ impl Brain {
         if lines.is_empty() {
             return Err("need a frame and at least one command".into());
         }
-        let table = self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned();
+        let table = match table_id {
+            None => self.s.lock().elements.for_frame(frame.width as i64, frame.height as i64).cloned(),
+            Some(_) => self.element_table(&frame).map_err(|_| "interrupted")?,
+        };
+        // The client reads the elements after it sent the picture: until they
+        // are here, nobody knows whether the numbers still hold.
+        let holds = |t: &ElementTable, id: &str| t.frame_seq >= frame.seq as i64 && self.s.element_table_id(t) == id;
+        let old = table_id.is_some_and(|id| !table.as_ref().is_some_and(|t| holds(t, id)));
         let elements = table.as_ref().map(|t| Elements {
             table: Value::String(t.table.clone()),
             items: t.elements.iter().map(|(n, el)| (*n, Value::Object(el.clone()))).collect(),
         });
-        let old = table_id.is_some_and(|id| table.as_ref().is_none_or(|t| self.s.element_table_id(t) != id));
         if old && lines.iter().any(|l| names_element(l)) {
             return Err(STALE_TABLE.into());
         }

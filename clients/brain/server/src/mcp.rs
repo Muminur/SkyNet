@@ -331,11 +331,44 @@ struct Line {
     stops: AtomicU64,
     /// A call that acts is on its way.
     acting: AtomicBool,
+    /// The waits that came and are not over, by the id of their message; the
+    /// flag says that the client took it back.
+    waits: Mutex<Vec<(Value, Arc<AtomicBool>)>>,
 }
 
 impl Line {
+    /// What is known of `msg` when it is read, long before its turn: a wait,
+    /// or that the client takes one back.
+    fn came(&self, msg: &Value) {
+        let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if tool_called(msg) == "skynet_wait" {
+            waits.push((msg["id"].clone(), Arc::new(AtomicBool::new(false))));
+        } else if msg["method"] == "notifications/cancelled" {
+            let id = &msg["params"]["requestId"];
+            waits.iter().filter(|(w, _)| w == id).for_each(|(_, flag)| flag.store(true, Ordering::SeqCst));
+        }
+    }
+
+    /// Answer a wait, unless the client takes it back before it is over.
+    fn wait(&self, msg: &Value) -> Option<Value> {
+        let waits = || self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = waits().iter().find(|(id, _)| *id == msg["id"]).map(|(_, f)| f.clone()).unwrap_or_default();
+        let taken_back = || flag.load(Ordering::SeqCst);
+        let reply = if taken_back() {
+            None
+        } else {
+            let _scope = crate::cancel::scope(flag.clone());
+            handle(&self.bridge, msg)
+        };
+        waits().retain(|(_, f)| !Arc::ptr_eq(f, &flag));
+        reply.filter(|_| !taken_back())
+    }
+
     /// Answer `msg`, which came after `stops` stops.
     fn work(&self, msg: &Value, stops: u64) -> Option<Value> {
+        if tool_called(msg) == "skynet_wait" {
+            return self.wait(msg);
+        }
         if !acts(msg) {
             return handle(&self.bridge, msg);
         }
@@ -391,7 +424,12 @@ fn say(reply: Option<Value>) {
 /// stdio: one message per line in, one per line out, until stdin closes and
 /// what came is answered.
 pub fn serve_stdio(cfg: Config) {
-    let line = Arc::new(Line { bridge: Bridge::new(cfg), stops: AtomicU64::new(0), acting: AtomicBool::new(false) });
+    let line = Arc::new(Line {
+        bridge: Bridge::new(cfg),
+        stops: AtomicU64::new(0),
+        acting: AtomicBool::new(false),
+        waits: Mutex::new(vec![]),
+    });
     // A line's messages, each with the stops that came before it, or with its
     // answer when it is a stop; and whether they came as a batch.
     type Came = (Value, Result<u64, Option<Value>>);
@@ -420,6 +458,7 @@ pub fn serve_stdio(cfg: Config) {
                 let batch = msg.is_array();
                 let msgs = if let Value::Array(all) = msg { all } else { vec![msg] };
                 let came = msgs.into_iter().map(|m| {
+                    line.came(&m);
                     // Done now; in a batch the answer comes with the others.
                     let stops = if tool_called(&m) == "skynet_stop" { Err(line.stop(&m)) } else { Ok(line.stops.load(Ordering::SeqCst)) };
                     (m, stops)
@@ -524,7 +563,10 @@ fn http_request(mut stream: TcpStream, bridge: &Bridge, expected: &str) {
     if reader.read_exact(&mut body).is_err() {
         return;
     }
-    match handle_text(bridge, &String::from_utf8_lossy(&body)) {
+    let body = String::from_utf8_lossy(&body);
+    let answer = || handle_text(bridge, &body);
+    // A wait is for its caller alone: it ends with them.
+    match if body.contains("skynet_wait") { crate::cancel::while_there(&stream, answer) } else { answer() } {
         Some(reply) => respond(&mut stream, "200 OK", &[("Content-Type", "application/json")], &reply.to_string()),
         None => respond(&mut stream, "202 Accepted", &[], ""),
     }
@@ -542,7 +584,8 @@ mod tests {
     #[test]
     fn a_stop_is_for_a_decide_too_and_never_claims_what_did_not_happen() {
         let call = |name: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}});
-        let line = Line { bridge: bridge(), stops: AtomicU64::new(1), acting: AtomicBool::new(false) };
+        let line =
+            Line { bridge: bridge(), stops: AtomicU64::new(1), acting: AtomicBool::new(false), waits: Mutex::new(vec![]) };
         let late = line.work(&call("skynet_decide"), 0).unwrap().to_string();
         assert!(late.contains("stopped before it began"), "{late}");
         assert_eq!(line.stop(&call("skynet_stop")).unwrap()["result"]["isError"], false);

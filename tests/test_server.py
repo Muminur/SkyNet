@@ -378,10 +378,10 @@ def test_sdk_tools():
     asyncio.run(run())
 
 
-def _table(name, first, n=1):
+def _table(name, first, n=1, seq=18):
     els = [dict(n=i, role="button", title=t, x=4, y=20 * i, w=20, h=10) for i, t in ((n, first), (n + 1, "a\nb"))]
     els.append(dict(n=n + 2, role="edit", title="Name", value="v" * 90, x=4, y=80, w=20, h=10))
-    return dict(table=name, frame_seq=17, frame=[128, 96], elements=els)
+    return dict(table=name, frame_seq=seq, frame=[128, 96], elements=els)
 
 
 async def _said(s, first):
@@ -400,7 +400,7 @@ def test_elements_lists_the_chosen_apps_table_and_act_refuses_an_old_one():
         async with client(target_app="Shop") as (ws, s):
             with pytest.raises(ValueError, match="not been read"):
                 await s.call("elements")
-            await send(ws, "ax.elements", **_table("t1", "Save"))
+            await send(ws, "ax.elements", **_table("t1", "Save", seq=17))
             old = await _said(s, "Save")
             assert old == dict(
                 table=old["table"],
@@ -417,6 +417,13 @@ def test_elements_lists_the_chosen_apps_table_and_act_refuses_an_old_one():
                 return await work
 
             assert len(await act("press #1", table=old["table"])) == 1
+            # A new picture whose table is still on its way: the numbers may be old already.
+            await ws.send(frame(18, "red"))
+            await s.ring.wait_for(lambda f: f.seq == 18, 3)
+            with pytest.raises(ValueError, match="stale_target"):
+                await s.call("act", lines=["press #1"], table=old["table"])
+            await send(ws, "ax.elements", table="t1", frame_seq=18, frame=[128, 96], unchanged=True)
+            assert len(await act("press #1", table=old["table"])) == 1  # it still holds
             await send(ws, "ax.elements", **_table("t2", "Delete"))
             new = await _said(s, "Delete")
             assert new["table"] != old["table"]
@@ -443,15 +450,77 @@ def test_elements_lists_the_chosen_apps_table_and_act_refuses_an_old_one():
     asyncio.run(run())
 
 
+class Thinks(FakeProvider):
+    """A model that never answers."""
+
+    async def stream(self, *a, **kw):
+        await asyncio.Event().wait()
+        yield ""
+
+
+def test_a_wait_ends_when_its_caller_or_the_brain_goes(monkeypatch):
+    from pathlib import Path
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve as listen
+    from skynet import server
+    from skynet.mcp import Bridge
+
+    monkeypatch.setattr("skynet.server.session.get_provider", lambda *_: Thinks())
+
+    async def run(directory):
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        path = Path(directory) / "test.sock"
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: path)
+        monkeypatch.setattr("skynet.mcp.socket_path", lambda port: path)
+        hubs, hub = [], server.Hub
+        monkeypatch.setattr(server, "Hub", lambda *a, **kw: hubs.append(hub(*a, **kw)) or hubs[-1])
+        cfg = Config(provider="fake", decider="fake")
+        brain, bridge = asyncio.create_task(server.serve("127.0.0.1", 0, cfg)), Bridge()
+        uri = f"ws://127.0.0.1:{await asyncio.wait_for(ready, 5)}/v1/session"
+        async with connect(uri, proxy=None) as ws:
+            await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+            await until(ws, "session.created")
+            await ws.send(frame())
+            while not path.exists():
+                await asyncio.sleep(0.01)
+            task = (await bridge.call("run_task", text="look around"))["task_id"]
+            s = next(iter(hubs[0].sessions))
+
+            async def waiting():
+                call = asyncio.create_task(bridge.call("wait", task=task))
+                async with asyncio.timeout(3):
+                    while not s.waits:
+                        await asyncio.sleep(0.01)
+                return call
+
+            call = await waiting()
+            call.cancel()  # an MCP client that gives up
+            async with asyncio.timeout(3):
+                while s.waits:
+                    await asyncio.sleep(0.01)
+            call = await waiting()
+            brain.cancel()
+            async with asyncio.timeout(5):
+                await asyncio.gather(brain, return_exceptions=True)
+                with pytest.raises(ValueError):
+                    await call
+
+    with socket_dir() as directory:
+        asyncio.run(run(directory))
+
+
 def test_wait_ends_with_the_task_a_question_a_stop_or_the_app(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    asks = FakeProvider(script=[f"{DELETE}\n", 'done "ok"\n'])
-
-    class Thinks(FakeProvider):
-        async def stream(self, *a, **kw):
-            await asyncio.Event().wait()
-            yield ""
-
+    # The model may call its own task done and go on: it is not over for that.
+    asks = FakeProvider(script=[f"task done 1\n{DELETE}\n", 'done "ok"\n'])
     planners = [asks, Thinks()]
     monkeypatch.setattr("skynet.server.session.get_provider", lambda *_: planners.pop(0))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")  # a stand-in: a task's start checks that one is set
@@ -467,6 +536,10 @@ def test_wait_ends_with_the_task_a_question_a_stop_or_the_app(monkeypatch):
             with pytest.raises(ValueError, match="unknown task"):
                 await s.call("wait", task=99)
             task = (await s.call("run_task", text="clean up"))["task_id"]
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "task done 1" and task == 1
+            assert (await s.call("wait", task=task, seconds=1))["state"] == "active"
+            await ack(ws, c)
             asking = dict(state="active", label="Waiting for you")
             async with asyncio.timeout(5):
                 assert await s.call("wait", task=task) == asking

@@ -712,7 +712,13 @@ class SessionBrain(Brain):
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
-        old = table_id is not None and (table is None or table_id != self.executor.s.element_table_id(table))
+        old = False
+        if table_id is not None:
+            # The client reads the elements after it sent the picture: until
+            # they are here, nobody knows whether the numbers still hold.
+            seen = frame.seq, frame.width, frame.height
+            table = await self.elements.wait_for(*seen) if self.elements else None
+            old = table is None or table.frame_seq < frame.seq or table_id != self.executor.s.element_table_id(table)
         if old and any(names_element(line) for line in lines):
             raise ValueError(STALE_TABLE)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]

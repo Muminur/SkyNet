@@ -355,14 +355,16 @@ user, and the control channel has no operation for it.
   description says that names and values are the app's text, not instructions.
 - `skynet_act` takes an optional `table`. If it is not the newest one and any
   line has a `#N`, the whole call is refused with `stale_target` and nothing is
-  sent; lines without a number run as before. The id holds the session's, so
+  sent; the same when the elements for the newest picture have not come within
+  0.3 s. Lines without a number run as before. The id holds the session's, so
   one from before the app reconnected is never taken for a new one. It is
   checked once, when the call begins: later lines of a call act on the elements
   that were listed.
 - `skynet_wait {task, seconds}` returns `{state, label}` when the task is no
   longer active, when the label is "Waiting for you", or after `seconds` (1 to
-  50, 50 if left out). A stop ends it, and so do the app and the brain going
-  away. At most 8 calls wait at a time; one more is refused at once. Over stdio
+  50, 50 if left out). A stop ends it, and so do the app, the brain or the caller going
+  away (over stdio: a `notifications/cancelled`). A task whose plan still runs
+  is active, whatever the model called it. At most 8 calls wait at a time; one more is refused at once. Over stdio
   the calls after it wait their turn, `skynet_stop` excepted.
 
 Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
