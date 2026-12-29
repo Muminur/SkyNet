@@ -474,7 +474,8 @@ def test_nothing_is_clicked_through_an_open_menu(system, layer):
         ):
             out = await a.tool_act([line])
             assert not out["ok"] and out["done"] == [], line
-            assert "a menu is open over" in out["error"] and "'Delete forever' (@t" in out["error"], (line, out)
+            over, item = out["error"].split("a menu is open over ")[1].split(": ")
+            assert over.endswith("'Report'") and "'Delete forever' (@t" in item, (line, out)
         assert c.lines == [] and c.asked == []
         # The item itself is clicked as usual, also by the ref that was offered.
         offered = out["error"].split("(@")[1].split(")")[0]

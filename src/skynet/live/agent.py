@@ -1231,7 +1231,9 @@ class LiveAgent:
                     meant = min(near, key=lambda f: abs(f.x - x) + abs(f.y - y))
                     there = await self.resolver.at(x, y, meant.element)
                     same = next((f for f in near if there and f.element == there.element), None)
-                    if there and same:
+                    if there and there.over:  # told of what was meant, not of the item
+                        there = replace(meant, x=x, y=y, over=there.over)
+                    elif there and same:
                         there = replace(there, asked=same.asked, frame=same.frame)
                 if there is None:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates', []

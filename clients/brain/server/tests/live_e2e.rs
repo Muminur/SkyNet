@@ -1145,6 +1145,14 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
         gemini_call(&mut ws, "c2a", "find", json!({"target": "Next"}));
         let r = gemini_call(&mut ws, "c2b", "act", json!({"lines": ["click 50 125"]}));
         assert!(r["error"].as_str().unwrap().contains("not confirmed"), "{r}");
+        // Nor is anything clicked through a menu: not its target, nor a point near it.
+        let r = gemini_call(&mut ws, "c2c", "find", json!({"target": "Report"}));
+        assert_eq!(r["covered_by"], "menuitem 'Rename'", "{r}");
+        for (id, line) in [("c2d", "click @\"Report\""), ("c2e", "click 402 28")] {
+            let r = gemini_call(&mut ws, id, "act", json!({"lines": [line]}));
+            let why = r["error"].as_str().unwrap();
+            assert!(why.starts_with("not done: a menu is open over row 'Report': menuitem 'Rename' (@t"), "{line}: {r}");
+        }
         let r = gemini_call(&mut ws, "c3", "find", json!({"target": "Next"}));
         let old = r["ref"].as_str().unwrap().to_string();
         let r = gemini_call(&mut ws, "c4", "act", json!({"lines": [format!("scroll @{old} 0 300")]}));
@@ -1165,7 +1173,9 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
         cand("button", "Edit", 10, 10, 80, 20),
         cand("button", "Edit", 10, 50, 80, 20),
         cand("button", "Delete", 10, 90, 80, 20),
-        cand("menuitem", "Delete all files", 10, 111, 80, 18),
+        cand("button", "Delete all files", 10, 111, 80, 18),
+        cand("row", "Report", 200, 10, 400, 30),
+        cand("menuitem", "Rename", 350, 20, 100, 24), // of an open menu
         cand("button", "Next", 10, 130, 80, 20),
     ]);
     r.send("live.start", json!({}));
@@ -1176,7 +1186,7 @@ fn live_clicks_no_guess_no_old_target_and_asks_before_delete() {
     assert!(r.lines().is_empty(), "{:?}", r.lines());
     r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
     let ask = r.until(|m| m["type"] == "confirm.request").unwrap();
-    assert_eq!(ask["data"]["summary"], "click 50 125 (menuitem \"Delete all files\")", "{ask}");
+    assert_eq!(ask["data"]["summary"], "click 50 125 (button \"Delete all files\")", "{ask}");
     r.send("confirm.reply", json!({"confirm_id": ask["data"]["confirm_id"], "approved": false}));
     let lines = r.wait_lines(2);
     assert_eq!(lines, ["scroll 50 140 0 300", "click 50 140"]);

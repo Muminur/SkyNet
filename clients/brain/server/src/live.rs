@@ -1698,8 +1698,10 @@ impl LiveAgent {
                             let far = |f: &Found| (f.x as f64 - x).abs() + (f.y as f64 - y).abs();
                             far(a).total_cmp(&far(b))
                         });
-                        let meant = meant.and_then(|f| f.element.as_ref());
-                        self.resolver.at(x as i64, y as i64, meant, Some(cancel)).map(|there| match near.iter().find(|f| f.element == there.element) {
+                        let element = meant.and_then(|f| f.element.as_ref());
+                        self.resolver.at(x as i64, y as i64, element, Some(cancel)).map(|there| match near.iter().find(|f| f.element == there.element) {
+                            // Told of what was meant, not of the item.
+                            _ if there.over.is_some() => Found { x: there.x, y: there.y, over: there.over, ..meant.unwrap_or(&near[0]).clone() },
                             Some(same) => Found { asked: same.asked.clone(), frame: same.frame.clone(), ..there },
                             None => there,
                         })
