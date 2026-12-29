@@ -118,10 +118,11 @@ pub(super) fn insert(
         return Err(REFUSED.into());
     }
     let limit = ask(h, EM_GETLIMITTEXT, 0, 0)?;
-    let before = ask(h, WM_GETTEXTLENGTH, 0, 0)?;
     if uia::password_now(false, password()) {
         return Err(SECURE_FIELD_ELEMENT.into());
     }
+    // After the check, which may take long: the field may grow meanwhile.
+    let before = ask(h, WM_GETTEXTLENGTH, 0, 0)?;
     ask(h, EM_SETSEL, before, before as isize)?;
     // All of that took the app's time: once more, with no message in between.
     takes_text(h, target, stopped)?;

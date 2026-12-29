@@ -941,7 +941,7 @@ pub(super) mod tests {
         CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
         DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetForegroundWindow, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
-        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETTEXTLENGTH, WS_CHILD, WS_EX_NOACTIVATE,
+        SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETTEXTLENGTH, WM_SETTEXT, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, w};
@@ -1570,7 +1570,7 @@ pub(super) mod tests {
         let nodes = window.read(&mut reader);
         let refused =
             |reader: &mut Reader, text: &str| type_listed(&window, reader, &nodes, PLAIN_ID, text).unwrap_err();
-        assert!(refused(&mut reader, "one\ntwo").starts_with("bad_command: element takes no text"));
+        assert_eq!(refused(&mut reader, "one\ntwo"), "bad_command: element takes no text");
         send(edit, EM_SETREADONLY, 1);
         assert_eq!(refused(&mut reader, "x"), "bad_command: the field is read-only");
         send(edit, EM_SETREADONLY, 0);
@@ -1611,6 +1611,31 @@ pub(super) mod tests {
         let typed = type_listed(&window, &mut reader, &nodes, OUTER_ID, "x");
         assert_eq!(typed, Err(SECURE_FIELD_ELEMENT.into()));
         assert_eq!(units(outer), 5);
+    }
+
+    #[test]
+    fn text_goes_to_the_end_of_a_field_that_grew_during_the_check() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let raw = window.control(PLAIN_ID).0 as isize;
+        reader.after_check = Some(Box::new(move || {
+            // SAFETY: a message whose text Windows copies to the test's own window.
+            unsafe {
+                let text = w!("iiiiiiiiiiiiiiiiiiiiii");
+                SendMessageW(probe::hwnd(raw), WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize)));
+            }
+        }));
+        assert_eq!(type_into(&window, &mut reader, PLAIN_ID, "!"), Ok("edit-message"));
+        assert_eq!(value_of(window.stored(&reader, PLAIN_ID).0).as_deref(), Some("iiiiiiiiiiiiiiiiiiiiii!"));
+    }
+
+    /// This edit does not scroll: as from the keyboard, only what fits goes in.
+    #[test]
+    fn a_field_that_does_not_scroll_says_that_it_may_be_full() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let e = type_into(&window, &mut reader, PLAIN_ID, &"W".repeat(60)).unwrap_err();
+        assert!(e.starts_with("uia: act: ") && e.contains("may be full"), "{e}");
     }
 
     #[test]

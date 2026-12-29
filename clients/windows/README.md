@@ -73,8 +73,10 @@ once more right before it.
   typed, so the line says that it may have taken effect, and it is not
   sent again.
 - The length afterwards shows whether all of it arrived. "The field took only
-  N of M characters" is said only when the field is full to its limit;
-  otherwise the app may have changed the text, and the line says so.
+  N of M characters" is said only when the field is full to its limit. A text
+  that came out shorter for another reason (a field that does not scroll takes
+  only what fits, an app may take out spaces or dashes) is reported as not
+  certain, and the model looks at the screen before it goes on.
 - A line break is sent as CR LF. A one-line field refuses one, and the model is
   told to click the field and type instead.
 - Limits: an app that listens for keys only does not notice such a text (nor

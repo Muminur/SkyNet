@@ -440,11 +440,10 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 
 /// `text` as a classic edit takes it in a message: a line break is CR LF
 /// there. A one-line field has none, and a zero would end the text early.
-/// (The start of the error is one the brain has a hint for: click the field
-/// and type there.)
+/// (The error is one the brain has a hint for: click the field and type there.)
 pub fn edit_text(text: &str, multiline: bool) -> Result<String, String> {
     if text.contains('\0') || (!multiline && text.contains(['\r', '\n'])) {
-        return Err("bad_command: element takes no text with a line break or a zero character".into());
+        return Err("bad_command: element takes no text".into());
     }
     Ok(text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"))
 }
@@ -467,9 +466,16 @@ pub struct EditCounts {
 pub fn all_taken(text: &str, counts: EditCounts) -> Result<(), String> {
     let EditCounts { before, after, limit, plain } = counts;
     let units = text.encode_utf16().count();
-    let breaks = if plain { 0 } else { text.matches("\r\n").count() };
     let grown = after.saturating_sub(before);
-    if grown >= units - breaks {
+    // Where the control may count otherwise, near its limit a count that fits
+    // could also be one that was cut. (`text.len()`: the most bytes it can be.)
+    let roomy = limit == 0 || before + text.len() <= limit;
+    let taken = if plain {
+        grown >= units
+    } else {
+        (grown >= units && (roomy || text.is_ascii())) || (roomy && grown >= units - text.matches("\r\n").count())
+    };
+    if taken {
         return Ok(());
     }
     // Characters and units are the same number only without these.
@@ -477,7 +483,7 @@ pub fn all_taken(text: &str, counts: EditCounts) -> Result<(), String> {
     if countable && limit > 0 && before + units > limit && after == before.max(limit) {
         return Err(format!("uia: act: the field took only {grown} of {units} characters: it is full"));
     }
-    Err("uia: act: the field did not take all of the text, or the app changed it".into())
+    Err("uia: act: the field did not take all of the text (it may be full), or the app changed it".into())
 }
 
 /// The windows a list was made of, after a read that got `read` and no answer
@@ -933,15 +939,15 @@ mod tests {
         assert_eq!(edit_text("a\nb\r\nc\rd", true).unwrap(), "a\r\nb\r\nc\r\nd");
         assert_eq!(edit_text("a\tb", false).unwrap(), "a\tb");
         for (text, multiline) in [("a\n", false), ("a\rb", false), ("a\0b", true)] {
-            let e = edit_text(text, multiline).unwrap_err();
-            assert!(e.starts_with("bad_command: element takes no text"), "the brain knows this start: {e}");
+            assert_eq!(edit_text(text, multiline), Err("bad_command: element takes no text".into()));
         }
     }
 
     #[test]
     fn how_much_a_field_took_is_told_only_when_it_is_certain() {
         let counts = |before, after, limit| EditCounts { before, after, limit, plain: true };
-        let unsure = Err("uia: act: the field did not take all of the text, or the app changed it".to_string());
+        let unsure =
+            Err("uia: act: the field did not take all of the text (it may be full), or the app changed it".to_string());
         let only = |n, of| Err(format!("uia: act: the field took only {n} of {of} characters: it is full"));
         assert_eq!(all_taken("abcdefgh", counts(0, 8, 30_000)), Ok(()));
         assert_eq!(all_taken("abcdefgh", counts(0, 10, 30_000)), Ok(()), "a mask added two");
@@ -965,6 +971,10 @@ mod tests {
         assert_eq!(all_taken("a\r\nb", rich(3, 30_000)), Ok(()));
         assert_eq!(all_taken("a\r\nb", rich(2, 30_000)), unsure);
         assert_eq!(all_taken("abcdefgh", rich(5, 5)), unsure);
+        assert_eq!(all_taken("a\r\nb", rich(3, 3)), unsure, "it may count the break as two and be full");
+        assert_eq!(all_taken("abc", rich(3, 3)), Ok(()));
+        // An ANSI edit counts bytes: three of the four of two characters.
+        assert_eq!(all_taken("\u{4e2d}\u{6587}", rich(3, 3)), unsure);
     }
 
     #[test]
