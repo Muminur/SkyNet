@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,8 +14,8 @@ use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetTimer, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -28,6 +29,12 @@ pub fn away() -> bool {
 }
 
 type Told = Box<dyn FnMut(bool)>;
+
+/// Windows cannot tell of a lock before its Remote Desktop Services run
+/// (WTSRegisterSessionNotification's documentation), which may be a while
+/// after sign-in: asked again this often, for a minute.
+const RETRY: Duration = Duration::from_secs(2);
+const RETRIES: u32 = 30;
 
 thread_local! {
     /// The window's state; its messages come on its own thread.
@@ -44,7 +51,23 @@ impl LockWatch {
     /// `told(true)` when the PC is locked, left or goes to sleep,
     /// `told(false)` when somebody is back. It runs on the watch's thread and
     /// must be quick: Windows waits for it before it sleeps.
-    pub fn start(told: impl FnMut(bool) + Send + 'static) -> Result<LockWatch, String> {
+    /// `failed` when Windows does not tell of a lock after all (it still
+    /// tells of sleep).
+    pub fn start(
+        told: impl FnMut(bool) + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<LockWatch, String> {
+        // SAFETY: the watch's own window, on its thread.
+        let register = |h| unsafe { WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION) };
+        LockWatch::with(told, failed, register, RETRY)
+    }
+
+    fn with(
+        told: impl FnMut(bool) + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
+        mut register: impl FnMut(HWND) -> windows::core::Result<()> + Send + 'static,
+        retry: Duration,
+    ) -> Result<LockWatch, String> {
         let (ready, made) = channel();
         let thread = std::thread::Builder::new()
             .name("skynet-lockwatch".into())
@@ -60,8 +83,29 @@ impl LockWatch {
                         }
                     };
                     let _ = ready.send(Ok(hwnd.0 as isize));
+                    let (mut failed, mut tries) = (Some(failed), 0);
+                    // Whether it is over: registered, or tried often enough.
+                    let mut done = || match register(hwnd) {
+                        Ok(()) => true,
+                        Err(e) if tries == RETRIES => {
+                            if let Some(failed) = failed.take() {
+                                failed(format!("lock watch: {e}"));
+                            }
+                            true
+                        }
+                        Err(_) => {
+                            tries += 1;
+                            false
+                        }
+                    };
+                    if !done() {
+                        SetTimer(Some(hwnd), 1, retry.as_millis() as u32, None);
+                    }
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        if msg.message == WM_TIMER && msg.hwnd == hwnd && done() {
+                            let _ = KillTimer(Some(hwnd), 1);
+                        }
                         DispatchMessageW(&msg);
                     }
                 }
@@ -104,7 +148,6 @@ unsafe fn window() -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )?;
-        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)?;
         Ok(hwnd)
     }
 }
@@ -143,7 +186,7 @@ mod tests {
     fn the_window_passes_a_lock_on() {
         assert_eq!((crate::away::SESSION_CHANGE, crate::away::POWER), (WM_WTSSESSION_CHANGE, WM_POWERBROADCAST));
         let (tx, rx) = channel();
-        let watch = LockWatch::start(move |away| tx.send(away).unwrap()).unwrap();
+        let watch = LockWatch::start(move |away| tx.send(away).unwrap(), |e| panic!("{e}")).unwrap();
         let post = |msg, wp: u32| {
             // SAFETY: a message to our own window.
             unsafe { PostMessageW(Some(HWND(watch.hwnd as *mut _)), msg, WPARAM(wp as usize), LPARAM(0)) }.unwrap()
@@ -157,5 +200,23 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         drop(watch);
         assert!(!away() && rx.recv().is_err(), "it ended");
+
+        // Windows is not ready at first: asked again until it is, and no more.
+        let not_yet = || Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_06A6u32 as i32)));
+        let begin = |ready_at: u32| {
+            let ((asked, tries), (failed, told)) = (channel(), channel());
+            let mut n = 0;
+            let register = move |_| {
+                n += 1;
+                asked.send(n).unwrap();
+                if n == ready_at { Ok(()) } else { not_yet() }
+            };
+            let watch = LockWatch::with(|_| (), move |e| failed.send(e).unwrap(), register, Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(watch.unwrap());
+            (tries.iter().count() as u32, told.iter().count())
+        };
+        assert_eq!(begin(3), (3, 0));
+        assert_eq!(begin(0), (RETRIES + 1, 1), "given up on, and told once");
     }
 }

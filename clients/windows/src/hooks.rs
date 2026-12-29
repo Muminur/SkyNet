@@ -9,6 +9,9 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
+use std::collections::VecDeque;
+use std::time::Duration;
+
 use skynet_client_core::safety::{UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -43,6 +46,94 @@ pub fn pumped(get_message: i32) -> Pumped {
         0 => Pumped::Quit,
         -1 => Pumped::Failed,
         _ => Pumped::Message,
+    }
+}
+
+/// A hook that is put in anew every so often. Windows takes one away that
+/// answered too late (a PC short of memory, or just awake) and tells nobody
+/// (LowLevelKeyboardProc's documentation), and then Esc twice would not be
+/// seen. The one before stays in for one more round: a key on its way to it
+/// when the new one is put in still arrives. Both see a key meanwhile
+/// ([`Once`]).
+///
+/// The app's talk key hook (`hotkey.rs`) follows the same rule.
+pub struct Renewed<H> {
+    now: H,
+    before: Option<H>,
+    failed: u32,
+}
+
+/// How often a hook is put in anew.
+pub const RENEW: Duration = Duration::from_secs(15);
+
+impl<H> Renewed<H> {
+    /// So many failures to renew it in a row count as a lost hook.
+    const MOST_FAILED: u32 = 3;
+
+    pub fn new(hook: H) -> Renewed<H> {
+        Renewed { now: hook, before: None, failed: 0 }
+    }
+
+    /// `set` puts a new hook in, `unset` takes one out. False: it has failed
+    /// too often, so the hook in place may be gone too.
+    pub fn renew(&mut self, set: impl FnOnce() -> Option<H>, unset: impl FnOnce(H)) -> bool {
+        let Some(new) = set() else {
+            self.failed += 1;
+            return self.failed < Self::MOST_FAILED;
+        };
+        self.failed = 0;
+        if let Some(old) = self.before.replace(std::mem::replace(&mut self.now, new)) {
+            unset(old);
+        }
+        true
+    }
+
+    /// The hooks that are in place.
+    pub fn end(self) -> impl Iterator<Item = H> {
+        std::iter::once(self.now).chain(self.before)
+    }
+}
+
+/// What a keyboard event says, for [`Once`]: its message; key, scan code, flags
+/// and time; tag.
+pub type KeyEvent = (usize, [u32; 4], usize);
+
+/// One event that passes two hooks of this thread counts once. The second
+/// usually gets it inside the first one's CallNextHookEx, but it may also come
+/// later, after other events, when a hook of another thread sits between the
+/// two and is slow. An event is told from others by all it says, its time
+/// included: a key does not go down twice in one tick of the clock. `A` is
+/// what the hook answered to it, which the second time is the same.
+#[derive(Debug, Default)]
+pub struct Once<E, A = ()>(VecDeque<(E, A)>);
+
+impl<E: PartialEq, A: Copy> Once<E, A> {
+    /// So many events are remembered.
+    const LAST: usize = 64;
+
+    pub const fn new() -> Once<E, A> {
+        Once(VecDeque::new())
+    }
+
+    /// What was answered to `event`; None: it is a new one.
+    pub fn answer(&self, event: &E) -> Option<A> {
+        self.0.iter().find(|(e, _)| e == event).map(|(_, a)| *a)
+    }
+
+    pub fn answered(&mut self, event: E, answer: A) {
+        self.0.truncate(Self::LAST - 1);
+        self.0.push_front((event, answer));
+    }
+}
+
+impl<E: PartialEq> Once<E> {
+    /// Whether `event` is a new one.
+    pub fn is_new(&mut self, event: E) -> bool {
+        let new = self.answer(&event).is_none();
+        if new {
+            self.answered(event, ());
+        }
+        new
     }
 }
 
@@ -128,6 +219,46 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+    }
+
+    #[test]
+    fn a_renewed_hook_is_never_out_and_one_that_cannot_be_renewed_is_lost() {
+        let mut inside = vec![0];
+        let mut hook = Renewed::new(0);
+        for new in 1..5 {
+            let mut out = None;
+            inside.push(new);
+            assert!(hook.renew(|| Some(new), |old| out = Some(old)));
+            inside.retain(|h| Some(*h) != out);
+            assert_eq!(inside, [new - 1, new], "the one before is still in");
+        }
+        let fail = |hook: &mut Renewed<i32>| hook.renew(|| None, |_| panic!("nothing is taken out"));
+        assert!(fail(&mut hook) && fail(&mut hook));
+        assert!(hook.renew(|| Some(5), |_| {}), "it works again, and counts anew");
+        assert!(fail(&mut hook) && fail(&mut hook) && !fail(&mut hook));
+        assert_eq!(hook.end().collect::<Vec<_>>(), [5, 4]);
+    }
+
+    #[test]
+    fn an_event_that_passes_two_hooks_counts_once() {
+        // What happened, and when. The older hook gets the first Esc only after
+        // it came up again, as a slow hook between the two lets it: it is no
+        // second press.
+        let (down, up) = (("esc down", 10), ("esc up", 90));
+        let mut once: Once<(&str, i32)> = Once::new();
+        let seen: Vec<_> = [down, up, up, down, ("esc down", 400), ("esc down", 400)]
+            .into_iter()
+            .filter(|e| once.is_new(*e))
+            .collect();
+        assert_eq!(seen, [down, up, ("esc down", 400)]);
+        for i in 0..1000 {
+            assert!(once.is_new(("move", i)));
+        }
+        assert!(once.0.len() <= Once::<(&str, i32)>::LAST);
+        // The talk key was kept from the app: the older hook keeps it too.
+        let mut once: Once<i32, bool> = Once::new();
+        once.answered(1, true);
+        assert_eq!((once.answer(&1), once.answer(&2)), (Some(true), None));
     }
 
     #[test]

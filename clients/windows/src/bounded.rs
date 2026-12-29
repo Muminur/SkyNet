@@ -125,8 +125,9 @@ pub fn later<T: Send + 'static>(
     if let Some(count) = slots.take(app) {
         // Not started: `tx` goes with the closure, and that is the answer.
         let _ = std::thread::Builder::new().name("skynet-uia".into()).spawn(move || {
-            let _count = count;
-            let _ = tx.send(work());
+            let answer = work();
+            drop(count); // first: whoever has the answer may ask this app again at once
+            let _ = tx.send(answer);
         });
     }
     Later { rx, end: Instant::now() + deadline }
@@ -196,6 +197,14 @@ mod tests {
         assert_eq!(SLOTS.running().len(), 1);
         drop(go);
         wait_for_none(&SLOTS);
+    }
+
+    /// Whoever has an answer can ask the same app the next thing at once.
+    #[test]
+    fn an_answer_gives_its_place_back_before_it_is_told() {
+        static SLOTS: Slots = Slots::new(1);
+        let refused = (0..5000).filter(|_| bounded(&SLOTS, APP, Duration::from_secs(10), &never, || 1) != Ok(1)).count();
+        assert_eq!(refused, 0, "of 5000 questions one after the other");
     }
 
     #[test]

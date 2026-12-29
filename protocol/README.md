@@ -131,6 +131,25 @@ fixed sentence or a known code, else as `bad_command` or `failed`
 (`safe_key_error`). The Windows app and `skynet-windows` implement this; the
 Linux client does not offer `focus.kind`.
 
+## Lines that went out in part
+
+A line can end part way: a press closes the window the rest was for, a dialog
+opens under a long scroll. A client that knows says so in `error`:
+
+- `input: post: ...` when part of the line may have reached the app. The brain
+  tells the model to look first and never plays the line again by itself.
+- `off_target_window: nothing was sent to the app` when the point, or every
+  window, was not the app's and nothing went out (`OFF_TARGET_UNSENT` in
+  `clients/protocol/src/lib.rs`). `off_target_window` with nothing after it
+  comes from older Windows clients, which also say it part way: the brain
+  takes it for a line that may have acted.
+
+A `scroll` longer than a client does in one line (100 notches, 12,000 pixels,
+on Windows and Linux) succeeds with `observed.scroll_left`, the pixels it left
+out as `[across, down]` with the line's signs. The brain tells the model. Both
+are additions: an older brain knows `input: post:` and the code
+`off_target_window`, and does not read `scroll_left`.
+
 ## The client's state and the pointer
 
 `client.state` tells the brain what is held, which app is in front and what has

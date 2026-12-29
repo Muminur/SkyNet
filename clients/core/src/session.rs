@@ -1417,7 +1417,15 @@ impl<T: Transport> Client<T> {
             self.typed = typed;
         }
         match posted {
-            Ok(via) => Ok(json!({ "via": via })),
+            Ok(via) => {
+                let mut observed = json!({ "via": via });
+                if let Line::Scroll { dx, dy, .. } = line
+                    && let Some(left) = plan::scroll_left(dx, dy)
+                {
+                    observed["scroll_left"] = json!(left);
+                }
+                Ok(observed)
+            }
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
                 // the agent still holds before reporting the failure.

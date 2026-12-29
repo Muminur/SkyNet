@@ -1217,6 +1217,16 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     assert!(h.held.borrow().is_empty());
 }
 
+/// A scroll longer than one line goes is no failure, and says what is left.
+#[test]
+fn a_scroll_that_is_cut_says_what_is_left() {
+    let (mut c, mut brain, _h) = drive_session();
+    for (line, left) in [("scroll 10 20 0 12000", json!(null)), ("scroll 10 20 -20000 300", json!([-8000, 0]))] {
+        let r = command(&mut brain, &mut c, json!([cmd("c1", line)]));
+        assert_eq!((r[0]["ok"].clone(), r[0]["observed"]["scroll_left"].clone()), (json!(true), left), "{line}");
+    }
+}
+
 fn open(name: &str, mode: Mode) -> Value {
     json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode.as_str()}])
 }

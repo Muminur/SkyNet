@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use skynet_client_core::lines::{Button, key_name};
-use skynet_client_core::plan::{Held, PlannedEvent, scroll_notches};
-use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
+use skynet_client_core::plan::{Held, PlannedEvent, SCROLL_LINES_PER_NOTCH, scroll_notches};
+use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT, OFF_TARGET};
 use skynet_client_core::safety;
 
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
@@ -124,6 +124,15 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     }
 }
 
+/// The name of a virtual key that [`virtual_key`] gave.
+pub fn vk_name(vk: u16) -> String {
+    match (NAMED.iter().find(|(_, code)| *code == vk), vk) {
+        (Some((name, _)), _) => name.to_string(),
+        (_, 0x70..=0x7B) => format!("f{}", vk - 0x70 + 1),
+        _ => char::from(vk as u8).to_ascii_lowercase().to_string(),
+    }
+}
+
 /// A key name that is not a Windows key (no part of it echoed).
 pub const UNKNOWN_KEY: &str = "bad_command: that key name is not a Windows key";
 
@@ -220,6 +229,14 @@ pub const TYPE_GAP_MS: u64 = 15;
 /// measured in Notepad yet.
 pub const TYPE_BUDGET_MS: u64 = 12_000;
 
+/// A drag in Drive: after the press and between its steps the target gets
+/// this long, so that it sees a button go down, then a pointer that travels
+/// (a drag that jumps to its end in one call is no drag to Explorer, a slider
+/// or a canvas). The numbers of the Python brain (`act/events.py`).
+const DRAG_PRESS_MS: u64 = 50;
+const DRAG_GAP_MS: u64 = 12;
+const DRAG_STEPS: usize = 8;
+
 /// The most one line may take in all, from its first check to its last key:
 /// the password check, the pauses and the checks again share it. The brain
 /// waits 30 s for a line's result, and part of that may go before the line
@@ -248,26 +265,85 @@ pub fn type_gap_ms(chars: usize) -> u64 {
 /// clusters of several characters (ZWJ emoji, flags, combining accents) do
 /// go out over several calls.
 pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
-    let (out, gap, _) = pace_marked(events);
+    let (out, gap, _) = pace_marked(events, &Held::default());
     (out, gap)
 }
 
-/// [`pace_typing`], and for each paced event whether it begins a later part
+/// Every event of a line as Drive sends it, so that what is checked before the
+/// first one (where a drag passes) is all of it.
+pub fn steps(events: &[PlannedEvent], held: &Held) -> Vec<PlannedEvent> {
+    pace_marked(events, held).0
+}
+
+/// [`pace_typing`], with the pointer paced as well: a move with a button down
+/// (in this line, or `held` from an earlier one) goes in [`DRAG_STEPS`] steps,
+/// a scroll one notch at a time. Each notch after the first, and the button up
+/// after steps, goes with a move back to its point, in one call: a mouse that
+/// was nudged meanwhile does not take it elsewhere. And for each paced event whether it begins a later part
 /// of typed text ([`safety::segments`]: after a Tab or line break, which
 /// may have moved the focus), with how many characters of the line's text
 /// went before it (CR LF counts two, as the line holds it).
-fn pace_marked(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>, Vec<Option<usize>>) {
+fn pace_marked(events: &[PlannedEvent], held: &Held) -> (Vec<PlannedEvent>, Vec<bool>, Vec<Option<usize>>) {
     let mut out = Vec::with_capacity(events.len());
     let mut gap = Vec::with_capacity(events.len());
     let mut marks = Vec::with_capacity(events.len());
     let mut typed = 0;
+    let (mut at, mut down) = (held.pointer(), held.holds_button());
+    let mut pressed = false; // the event before this one
+    let mut stepped = false; // the pointer travelled in this line
     for e in events {
         let PlannedEvent::Unicode { text } = e else {
-            out.push(e.clone());
-            gap.push(false);
-            marks.push(None);
+            let mut push = |e: PlannedEvent, pause: bool| {
+                out.push(e);
+                gap.push(pause);
+                marks.push(None);
+            };
+            let to = if let PlannedEvent::MouseMove { x, y } = *e { Some((x, y)) } else { None };
+            match (e, at, to) {
+                (_, Some(from), Some(to)) if down && from != to => {
+                    if pressed {
+                        push(PlannedEvent::Sleep { ms: DRAG_PRESS_MS }, true);
+                    }
+                    stepped = true;
+                    for i in 1..=DRAG_STEPS {
+                        let f = i as f64 / DRAG_STEPS as f64;
+                        let (x, y) = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+                        let (x, y) = if i == DRAG_STEPS { to } else { (x, y) };
+                        push(PlannedEvent::MouseMove { x, y }, false);
+                        push(PlannedEvent::Sleep { ms: DRAG_GAP_MS }, true);
+                    }
+                }
+                (PlannedEvent::Scroll { dx, dy }, ..) => {
+                    let one = |lines: i64| lines.signum() * SCROLL_LINES_PER_NOTCH as i64;
+                    let notches = |lines: i64| scroll_notches(lines).unsigned_abs() as usize;
+                    let up_down = std::iter::repeat_n(PlannedEvent::Scroll { dx: 0, dy: one(*dy) }, notches(*dy));
+                    let across = std::iter::repeat_n(PlannedEvent::Scroll { dx: one(*dx), dy: 0 }, notches(*dx));
+                    for (i, notch) in up_down.chain(across).enumerate() {
+                        if i > 0 {
+                            push(PlannedEvent::Sleep { ms: crate::background::WHEEL_GAP_MS }, true);
+                            if let Some((x, y)) = at {
+                                push(PlannedEvent::MouseMove { x, y }, false);
+                            }
+                        }
+                        push(notch, false);
+                    }
+                }
+                (PlannedEvent::MouseUp { .. }, Some((x, y)), _) if std::mem::take(&mut stepped) => {
+                    push(PlannedEvent::MouseMove { x, y }, false);
+                    push(e.clone(), false);
+                }
+                _ => push(e.clone(), false),
+            }
+            at = to.or(at);
+            pressed = matches!(e, PlannedEvent::MouseDown { .. });
+            match e {
+                PlannedEvent::MouseDown { .. } => down = true,
+                PlannedEvent::MouseUp { .. } => down = false,
+                _ => {}
+            }
             continue;
         };
+        pressed = false;
         let ms = type_gap_ms(text.replace("\r\n", "\n").chars().count());
         let mut first = true;
         for (k, part) in safety::segments(text).into_iter().enumerate() {
@@ -309,7 +385,7 @@ pub struct AfterGap {
 
 /// One for each pause between characters ([`pace_typing`]), in order.
 pub fn after_gaps(events: &[PlannedEvent]) -> Vec<AfterGap> {
-    let (paced, gaps, _) = pace_marked(events);
+    let (paced, gaps, _) = pace_marked(events, &Held::default());
     let text = |e: &PlannedEvent| if let PlannedEvent::Unicode { text } = e { text.clone() } else { String::new() };
     let all: Vec<char> = events.iter().map(text).collect::<String>().chars().collect();
     let (mut out, mut typed) = (Vec::new(), 0);
@@ -431,13 +507,7 @@ impl<'a> TypingWatch<'a> {
     /// front is taken at the first check, after the line's first character,
     /// so a click earlier in the same batch may still bring a window forward.
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
-        let input = (self.user_input)();
-        if input == u64::MAX {
-            return Err("interrupted: the input hooks are lost".into());
-        }
-        if input != self.input_at_start {
-            return Err("interrupted: user input while typing".into());
-        }
+        self.check_hand("interrupted: user input while typing")?;
         (self.modifiers)(held)?;
         let now = (self.front)();
         if !(self.on_target)(now) {
@@ -451,6 +521,22 @@ impl<'a> TypingWatch<'a> {
             Some(_) => {}
         }
         Ok(())
+    }
+
+    /// Ok while a drag or a scroll may go on: the user pressed nothing, and the
+    /// window at its point (`held`'s) may still be acted on (`may`, its
+    /// refusal). The window in front does not matter to it.
+    pub fn check_pointer(&self, held: &Held, may: &dyn Fn(f64, f64) -> Result<(), String>) -> Result<(), String> {
+        self.check_hand("interrupted: user input during a drag or a scroll")?;
+        held.pointer().map_or(Ok(()), |(x, y)| may(x, y))
+    }
+
+    fn check_hand(&self, touched: &str) -> Result<(), String> {
+        match (self.user_input)() {
+            u64::MAX => Err("interrupted: the input hooks are lost".into()),
+            n if n != self.input_at_start => Err(touched.into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -578,6 +664,46 @@ pub fn refuse_own_windows(
     Ok(())
 }
 
+/// The refusal of a line for a window Windows shuts this process out of.
+pub const SHUT_OUT: &str = "input: that window belongs to an app that runs as administrator, and Windows lets no \
+                            other app click or type there; nothing was sent. Do this step by hand, or start that \
+                            app without administrator rights";
+
+/// Windows drops input for a window of a higher integrity level (UIPI), and
+/// SendInput does not tell (its documentation: neither the return value nor
+/// GetLastError says so). So it is asked before anything is sent: `shut_at`
+/// for the window under a point that is pressed or scrolled at, `shut_front`
+/// for the one in front, which gets the keys unless the line clicks first.
+pub fn refuse_shut_out(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    shut_at: &dyn Fn(f64, f64) -> bool,
+    shut_front: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let (mut at, mut asked) = (cursor, false);
+    for e in events {
+        let shut = match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                false
+            }
+            PlannedEvent::MouseDown { .. } => {
+                asked = true;
+                shut_at(at.0, at.1)
+            }
+            PlannedEvent::Scroll { .. } => shut_at(at.0, at.1),
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } => {
+                !std::mem::replace(&mut asked, true) && shut_front()
+            }
+            _ => false,
+        };
+        if shut {
+            return Err(SHUT_OUT.into());
+        }
+    }
+    Ok(())
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -586,10 +712,13 @@ pub fn refuse_own_windows(
 /// everything the agent holds, including a key left down in the middle of
 /// an event (a Unicode character), and returns an error; what Windows does
 /// not let go either stays in `held` ([`let_go`]). Typed text goes one
-/// character per call (`pace_typing`, public #939). Each pause between typed
-/// characters goes through `pause`, which sleeps and then checks that typing
-/// may go on (`TypingWatch`); when it says no, everything held is let go and
-/// the error is returned, so a stop lands within one pause.
+/// character per call (`pace_typing`, public #939), a drag in steps and a scroll
+/// one notch per call (`pace_marked`). Each pause between those goes through
+/// `pause`, which sleeps and then checks that the line may go on
+/// (`TypingWatch`); when it says no, everything held is let go as a stop does
+/// (a held button first goes back to where it went down, so what it was
+/// dragged onto gets nothing) and the error is returned, so a stop lands
+/// within one pause.
 pub fn drive(
     events: &[PlannedEvent],
     screen: VirtualScreen,
@@ -620,7 +749,7 @@ pub fn drive_checked(
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
     check: &mut dyn FnMut(usize, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps, marks) = pace_marked(&plus_in_shortcuts(events, held));
+    let (paced, gaps, marks) = pace_marked(&plus_in_shortcuts(events, held), held);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
@@ -632,8 +761,8 @@ pub fn drive_checked(
             if !gaps[i] {
                 sleep(ms);
             } else if let Err(e) = pause(ms, held) {
-                let_go(held, Vec::new(), false, screen, layout, send);
-                return Err(e);
+                let_go(held, Vec::new(), true, screen, layout, send);
+                return Err(part_way(e, events, i));
             }
             i += 1;
             continue;
@@ -641,8 +770,8 @@ pub fn drive_checked(
         if let Some(typed) = marks[i]
             && let Err(e) = check(typed, held)
         {
-            let_go(held, Vec::new(), false, screen, layout, send);
-            return Err(e);
+            let_go(held, Vec::new(), true, screen, layout, send);
+            return Err(part_way(e, events, i));
         }
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
@@ -669,7 +798,7 @@ pub fn drive_checked(
             }
         }
         if sent < batch.len() {
-            return Err(if let_go(held, dangling, false, screen, layout, send) {
+            return Err(if let_go(held, dangling, true, screen, layout, send) {
                 "input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into()
             } else {
                 "input: SendInput was blocked part way (UIPI or a secure desktop); what is held is let go of as soon \
@@ -680,6 +809,22 @@ pub fn drive_checked(
         i = end;
     }
     Ok(())
+}
+
+/// An error that ended a line before event `i` of `events`, all before it sent.
+/// `off_target_window` alone would say that nothing was: another window came
+/// under the drag or scroll, or to the front of the typed text. As Background
+/// says it (`background::post_line`); any other error stays as it is.
+fn part_way(error: String, events: &[PlannedEvent], i: usize) -> String {
+    let Some(why) = error.strip_prefix(OFF_TARGET) else { return error };
+    let why = why.strip_prefix(": ").unwrap_or("another window is there now");
+    let notches = |e: &[PlannedEvent]| e.iter().filter(|e| matches!(e, PlannedEvent::Scroll { .. })).count();
+    let part = match notches(events) {
+        0 if safety::enters_keys(events) => "only part of the text went out".to_string(),
+        0 => "only part of the drag went out".to_string(),
+        all => format!("only part of the scroll went out, {} of {all} notches", notches(&events[..i])),
+    };
+    format!("input: post: {part}: {why}")
 }
 
 /// One event's records. A key the agent holds comes up as the key that went
@@ -1386,6 +1531,150 @@ mod tests {
         );
     }
 
+    /// Every call to SendInput, every pause, and how the line ended; it is
+    /// stopped at pause number `stop_at`.
+    fn paced(held: &mut Held, events: &[PlannedEvent], stop_at: usize) -> (Vec<Vec<Record>>, Vec<u64>, Result<(), String>) {
+        let (mut sent, mut pauses) = (Vec::new(), Vec::new());
+        let r = drive(
+            events,
+            SCREEN,
+            &no_layout,
+            held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| panic!("not the plan's own sleep"),
+            &mut |ms, _| {
+                pauses.push(ms);
+                if pauses.len() == stop_at { Err("stopped".into()) } else { Ok(()) }
+            },
+        );
+        (sent, pauses, r)
+    }
+
+    /// The points of the moves among these records, in pixels.
+    fn moves(sent: &[Vec<Record>]) -> Vec<(i32, i32)> {
+        let px = |v: i32, size: i64| (i64::from(v) * size / 65536) as i32;
+        sent.iter()
+            .flatten()
+            .filter_map(|r| match r {
+                Record::Mouse { dx, dy, flags, .. } if flags & MOUSEEVENTF_MOVE != 0 => {
+                    Some((px(*dx, SCREEN[2].into()), px(*dy, SCREEN[3].into())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_drive_drag_travels_in_steps_and_a_stop_takes_it_back() {
+        let to = |x, y| PlannedEvent::MouseMove { x, y };
+        let (down, up) = (PlannedEvent::MouseDown { button: Button::Left }, PlannedEvent::MouseUp { button: Button::Left });
+        let drag = [to(100.0, 100.0), down.clone(), to(260.0, 180.0), up.clone()];
+        let mut held = Held::default();
+        let (sent, pauses, r) = paced(&mut held, &drag, 0);
+        assert_eq!((r, held.is_empty()), (Ok(()), true));
+        assert_eq!(pauses, [&[50][..], &[12; 8]].concat());
+        assert_eq!(sent.len(), 10, "the press, eight steps, the release: a call each");
+        let steps: Vec<_> = (0..=8).map(|i| (100 + 20 * i, 100 + 10 * i)).collect();
+        let there = [&steps[..], &[(260, 180)]].concat();
+        assert_eq!(moves(&sent), there, "and the end once more, in one call with the button up");
+        assert_eq!(sent[9][1..], [Record::Mouse { dx: 0, dy: 0, data: 0, flags: 0x0004 }]);
+        // What is checked before anything goes out is the whole way.
+        let way: Vec<_> = super::steps(&drag, &held).into_iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).collect();
+        assert_eq!(way.len(), there.len());
+
+        // Stopped half way: back to where it went down, then up.
+        let (sent, _, r) = paced(&mut held, &drag, 5);
+        assert_eq!((r, held.is_empty()), (Err("stopped".into()), true));
+        assert_eq!(moves(&sent).last(), Some(&(100, 100)));
+        assert_eq!(sent.last().unwrap().last(), Some(&Record::Mouse { dx: 0, dy: 0, data: 0, flags: 0x0004 }));
+
+        // A button held by an earlier line; and a move without one goes at once.
+        paced(&mut held, &[to(0.0, 0.0), down], 0).2.unwrap();
+        let (sent, pauses, _) = paced(&mut held, &[to(80.0, 0.0)], 0);
+        assert_eq!((moves(&sent).len(), pauses), (8, vec![12; 8]));
+        paced(&mut held, &[up], 0).2.unwrap();
+        let (sent, pauses, _) = paced(&mut held, &[to(0.0, 0.0)], 0);
+        assert_eq!((moves(&sent).len(), pauses.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_drive_scroll_goes_one_notch_at_a_time_and_can_be_stopped() {
+        let scroll = [PlannedEvent::MouseMove { x: 5.0, y: 5.0 }, PlannedEvent::Scroll { dx: 6, dy: -900 }];
+        let mut held = Held::default();
+        let (sent, pauses, r) = paced(&mut held, &scroll, 0);
+        assert_eq!((sent.len(), pauses.len(), r), (102, 101, Ok(())));
+        let wheels = |r: &[Record]| r.iter().filter(|r| matches!(r, Record::Mouse { data, .. } if *data != 0)).cloned().collect::<Vec<_>>();
+        assert_eq!(wheels(&sent.concat()), wheels(&records(&scroll, SCREEN).unwrap()), "the same notches as in one call");
+        assert!(sent.iter().all(|b| b.len() == 2), "each with its point");
+        assert_eq!(moves(&sent), vec![(5, 5); 102]);
+        let (sent, _, r) = paced(&mut held, &scroll, 10);
+        assert_eq!((sent.len(), r), (10, Err("stopped".into())));
+    }
+
+    /// Never `off_target_window`, which the app and the brain take for "nothing was done".
+    #[test]
+    fn a_drive_line_that_another_window_ends_part_way_says_so() {
+        let to = |x| PlannedEvent::MouseMove { x, y: 5.0 };
+        let (down, up) = (PlannedEvent::MouseDown { button: Button::Left }, PlannedEvent::MouseUp { button: Button::Left });
+        let scroll = vec![to(5.0), PlannedEvent::Scroll { dx: 0, dy: -30 }];
+        let text = vec![PlannedEvent::Unicode { text: "a\tb".into() }];
+        let end = |events: &[PlannedEvent], error: &str| {
+            let mut pauses = 0;
+            let mut pause = |_, _: &Held| {
+                pauses += 1;
+                if pauses == 3 { Err(error.to_string()) } else { Ok(()) }
+            };
+            let mut check = |_, _: &Held| Err(error.to_string());
+            drive_checked(events, SCREEN, &no_layout, &mut Held::default(), &mut |b| b.len(), &mut |_| {}, &mut pause, &mut check)
+                .unwrap_err()
+        };
+        assert_eq!(
+            end(&scroll, OFF_TARGET),
+            "input: post: only part of the scroll went out, 3 of 10 notches: another window is there now"
+        );
+        assert_eq!(
+            end(&[to(5.0), down, to(500.0), up], OWN_WINDOW_THERE),
+            "input: post: only part of the drag went out: SkyNet's own window covers that point"
+        );
+        let front = "off_target_window: another window came to the front while typing";
+        assert_eq!(
+            end(&text, front),
+            "input: post: only part of the text went out: another window came to the front while typing"
+        );
+        for other in ["interrupted: x", safety::STOPPED_BY_USER, LINE_TOO_LONG] {
+            assert_eq!(end(&scroll, other), other);
+        }
+    }
+
+    #[test]
+    fn a_window_windows_shuts_us_out_of_is_refused_before_anything_is_sent() {
+        let elevated = |x: f64, _: f64| x >= 500.0;
+        let to = |x| PlannedEvent::MouseMove { x, y: 1.0 };
+        let (down, up) = (PlannedEvent::MouseDown { button: Button::Left }, PlannedEvent::MouseUp { button: Button::Left });
+        let text = PlannedEvent::Unicode { text: "x".into() };
+        let ask = |events: &[PlannedEvent], front: bool| refuse_shut_out(events, (900.0, 0.0), &elevated, &|| front);
+        let no = || Err(SHUT_OUT.to_string());
+        assert_eq!(ask(&[to(600.0), down.clone(), up.clone()], false), no());
+        assert_eq!(ask(std::slice::from_ref(&down), false), no(), "where the pointer is");
+        assert_eq!(ask(&[to(600.0), PlannedEvent::Scroll { dx: 0, dy: 3 }], false), no());
+        assert_eq!(ask(std::slice::from_ref(&text), true), no());
+        assert_eq!(ask(&[PlannedEvent::KeyDown { key: "a".into() }], true), no());
+        assert!(ask(std::slice::from_ref(&text), false).is_ok());
+        assert!(ask(&[to(100.0), down, up.clone(), text], true).is_ok(), "the click brings its window forward");
+        assert!(ask(&[to(600.0), up, PlannedEvent::KeyUp { key: "a".into() }], true).is_ok(), "letting go");
+    }
+
+    #[test]
+    fn a_virtual_key_has_the_name_it_was_pressed_by() {
+        for name in ["w", "7", "return", "up", "f1", "f12", "forwarddelete", "space"] {
+            let Ok(Vk::Code(vk)) = virtual_key(name) else { panic!("{name}") };
+            assert_eq!(vk_name(vk), name);
+        }
+    }
+
     #[test]
     fn typing_is_split_into_one_character_per_event() {
         let events = [
@@ -1551,8 +1840,21 @@ mod tests {
         assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
 
         reset();
+        let w = watch();
+        front.set(200); // a drag or a scroll does not go by the window in front
+        let mut at = Held::default();
+        at.apply(&PlannedEvent::MouseMove { x: 3.0, y: 4.0 });
+        // A window that came under its point stops it.
+        let may = |x: f64, y: f64| if (x, y) == (3.0, 4.0) { Err("off".to_string()) } else { Ok(()) };
+        assert_eq!(w.check_pointer(&at, &may), Err("off".into()));
+        assert!(w.check_pointer(&at, &|_, _| Ok(())).is_ok() && w.check_pointer(&held, &may).is_ok());
+        input.set(8);
+        assert!(w.check_pointer(&held, &may).unwrap_err().starts_with("interrupted"));
+
+        reset();
         let mut w = watch();
         input.set(u64::MAX); // the hooks are lost
+        assert!(w.check_pointer(&held, &may).unwrap_err().contains("hooks are lost"));
         assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
 
         reset();
@@ -1599,7 +1901,8 @@ mod tests {
             &mut |_| {},
             &mut |_, h| watch.check(h),
         );
-        assert!(r.unwrap_err().starts_with("off_target_window"));
+        let e = r.unwrap_err();
+        assert_eq!(e, "input: post: only part of the text went out: the target app is no longer in front");
         assert_eq!(typed, 3, "h, e, l; the rest never goes to the other app");
     }
 
