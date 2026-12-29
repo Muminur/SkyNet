@@ -422,7 +422,7 @@ fn say(reply: Option<Value>) {
 }
 
 /// stdio: one message per line in, one per line out, until stdin closes and
-/// what came is answered.
+/// what came is answered. A wait is not: its client is gone.
 pub fn serve_stdio(cfg: Config) {
     let line = Arc::new(Line {
         bridge: Bridge::new(cfg),
@@ -468,6 +468,9 @@ pub fn serve_stdio(cfg: Config) {
         }
     }
     drop(tx);
+    for (_, gone) in line.waits.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        gone.store(true, Ordering::SeqCst);
+    }
     let _ = work.join();
 }
 

@@ -1851,8 +1851,9 @@ impl Session {
                 return Err("the app went away".into());
             }
             let said = st.task_state(id).ok_or(UNKNOWN_TASK)?;
-            // Its plan still runs, whatever the model called it.
-            let runs = st.current == Some(id) && st.job_running();
+            // Its plan still runs, or a stop has yet to say that it is
+            // stopped, whatever the model called it.
+            let runs = st.current == Some(id) && (st.stopping || st.job_running());
             Ok(json!({"state": if runs { "active" } else { &said }, "label": st.status}))
         };
         let caller = crate::cancel::current();
@@ -2365,6 +2366,28 @@ mod tests {
         s.create(create).unwrap();
         assert_eq!(s.lock().owner, owner);
         (s, rx)
+    }
+
+    /// A stop on its way has taken the job but not yet said that the task is
+    /// stopped: a wait does not call it done meanwhile, as the model did.
+    #[test]
+    fn a_task_being_stopped_is_not_over_yet() {
+        let (s, _rx) = session("fake:x", None, false);
+        {
+            let mut st = s.lock();
+            st.tasks.add(1, "tidy up", true);
+            st.tasks.done(1);
+            (st.current, st.stopping) = (Some(1), true);
+        }
+        let args = json!({"task": 1, "seconds": 5});
+        let waiting = {
+            let (s, args) = (s.clone(), args.as_object().unwrap().clone());
+            std::thread::spawn(move || s.call("wait", &args))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        s.stop(true);
+        assert_eq!(waiting.join().unwrap(), Ok(json!({"state": "stopped", "label": "Paused"})));
     }
 
     /// A stop between the first look and the start of an instant command.

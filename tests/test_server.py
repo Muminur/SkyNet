@@ -517,6 +517,21 @@ def test_a_wait_ends_when_its_caller_or_the_brain_goes(monkeypatch):
         asyncio.run(run(directory))
 
 
+def test_a_task_being_stopped_is_not_over_yet():
+    async def run():
+        async with client() as (ws, s):
+            task = s.tasks.add("tidy up")
+            s.tasks.done(task.id)  # so the model called it, and went on
+            s.current, s.stopping = task.id, True  # a stop has cancelled the job, and waits for the rest
+            waiting = asyncio.create_task(s.call("wait", task=task.id, seconds=5))
+            await asyncio.sleep(0.2)
+            assert not waiting.done()
+            await s.stop()
+            assert await waiting == dict(state="stopped", label="Paused")
+
+    asyncio.run(run())
+
+
 def test_wait_ends_with_the_task_a_question_a_stop_or_the_app(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     # The model may call its own task done and go on: it is not over for that.

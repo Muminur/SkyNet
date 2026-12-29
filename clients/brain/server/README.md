@@ -363,7 +363,7 @@ user, and the control channel has no operation for it.
 - `skynet_wait {task, seconds}` returns `{state, label}` when the task is no
   longer active, when the label is "Waiting for you", or after `seconds` (1 to
   50, 50 if left out). A stop ends it, and so do the app, the brain or the caller going
-  away (over stdio: a `notifications/cancelled`). A task whose plan still runs
+  away (over stdio: a `notifications/cancelled`, or stdin closed). A task whose plan still runs
   is active, whatever the model called it. At most 8 calls wait at a time; one more is refused at once. Over stdio
   the calls after it wait their turn, `skynet_stop` excepted.
 

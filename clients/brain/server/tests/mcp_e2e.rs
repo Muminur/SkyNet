@@ -637,6 +637,30 @@ fn wait_returns_when_the_task_ends_and_a_stop_ends_it() {
     let next: Value = serde_json::from_str(&m.lines.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
     assert_eq!(next["id"], 213, "{next}");
 
+    // Nor does one that closes its stdin keep its waits: the process ends.
+    let mut left = cmd(&home)
+        .arg("mcp")
+        .env("SKYNET_PORT", port.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = left.stdin.take().unwrap();
+    for id in [221, 222] {
+        writeln!(stdin, "{}", call(id, "skynet_wait", json!({"task": task}))).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    drop(stdin);
+    let start = Instant::now();
+    while left.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = left.kill();
+            panic!("it still waits for a client that is gone");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     // HTTP callers that hang up leave their places to others.
     let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let token = "t0ken-for-tests-0123456789abcdef0123456789";
