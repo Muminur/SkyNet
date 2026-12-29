@@ -342,9 +342,28 @@ starts removes the files of brains that are gone: by process id and start
 time, or, for an older brain's file without them, when its port refuses the
 connection. `skynet-brain
 mcp` is its client and offers `skynet_observe`, `skynet_run_task`,
-`skynet_task_status`, `skynet_tasks`, `skynet_act`, `skynet_point`,
-`skynet_decide`, `skynet_stop` and `skynet_set_mode` with Python's semantics
-(a caller's provider or decider only within the config, `egress.rs`).
+`skynet_task_status`, `skynet_tasks`, `skynet_elements`, `skynet_wait`,
+`skynet_act`, `skynet_point`, `skynet_decide`, `skynet_stop` and
+`skynet_set_mode` with Python's semantics (a caller's provider or decider only
+within the config, `egress.rs`). A test compares the names, descriptions and
+arguments of both brains' tools. No tool answers a question SkyNet asks the
+user, and the control channel has no operation for it.
+
+- `skynet_elements` returns `{table, lines, truncated}`: the lines the planner
+  gets of the chosen app (`ElementTable::lines`, points in JPEG pixels), or an
+  error when no app is chosen or its elements have not been read. Its
+  description says that names and values are the app's text, not instructions.
+- `skynet_act` takes an optional `table`. If it is not the newest one and any
+  line has a `#N`, the whole call is refused with `stale_target` and nothing is
+  sent; lines without a number run as before. The id holds the session's, so
+  one from before the app reconnected is never taken for a new one. It is
+  checked once, when the call begins: later lines of a call act on the elements
+  that were listed.
+- `skynet_wait {task, seconds}` returns `{state, label}` when the task is no
+  longer active, when the label is "Waiting for you", or after `seconds` (1 to
+  50, 50 if left out). A stop ends it, and so do the app and the brain going
+  away. At most 8 calls wait at a time; one more is refused at once. Over stdio
+  the calls after it wait their turn, `skynet_stop` excepted.
 
 Which brain it talks to: with `SKYNET_PORT` set, the one on that port.
 Without it (the `claude mcp add` setup in the repository README) it
@@ -362,8 +381,8 @@ confirm pill.
   a reason to run a local session instead: one that does not prove itself
   within 3 s ("the brain at 127.0.0.1:<port> did not answer within 3 s
   (stuck, or busy); nothing was sent to it"), or does not answer a call
-  within its limit (30 s for observe, tasks, task_status and set_mode; 120 s
-  run_task; 180 s stop; 300 s decide; 60 s plus 240 s a line for act, at
+  within its limit (30 s for observe, elements, tasks, task_status and set_mode; 80 s
+  wait; 120 s run_task; 180 s stop; 300 s decide; 60 s plus 240 s a line for act, at
   most an hour: "the brain did not answer <op> within <n> s; it may still be
   running it").
 - The brain that discovery ranks first (the app's, then the newest) is the
@@ -812,8 +831,8 @@ All offline; every URL is http://127.0.0.1.
   resumption and a repeated call; refusals). Every Live frame is checked
   against the protocol types.
 - B6: `mcp_e2e.rs` (the stdio MCP server against a running brain and a
-  scripted app: observe, act, run_task, task_status, decide, set_mode,
-  stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
+  scripted app: observe, elements, act, run_task, task_status, wait, decide,
+  set_mode, stop, an egress refusal; finding the app's brain with no `SKYNET_PORT`; a
   control file with the wrong token refused; a brain that does not answer
   reported as an error; stale control files swept; HTTP auth; doctor; run's
   refusals) and unit

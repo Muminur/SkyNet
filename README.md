@@ -400,7 +400,9 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_observe` | Latest screen frame plus mode and tasks |
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
-| `skynet_act` | Send command lines, through the safety gate |
+| `skynet_elements` | What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave, `press #3` runs only while those numbers still hold; else nothing is sent |
+| `skynet_wait` | Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
 | `skynet_stop` | Stop the planner and cancel pending commands, at once even while another call still runs. Live stays on, but should do nothing more until you speak or type again ([rare exceptions](docs/release-notes/v0.3.1.md#known-limits); that page is about 0.3.1, where typing did not wake Live yet) |
@@ -534,7 +536,6 @@ The setups you build are in `clients\target\dist` (or `dist` under `CARGO_TARGET
 - [ ] Live with a real Gemini or OpenAI account, a Gemini `AQ.` key against Google, and password fields in browsers, UWP and WPF apps, checked on a real PC (see the not-verified list in [`docs/windows-verification.md`](docs/windows-verification.md))
 - [ ] Code-signed Windows setup, signed and notarized macOS app, and a public update key, so signed updates install in one click
 - [ ] `mistral:` tried with a real Mistral account, then offered in setup
-- [ ] More MCP tools
 
 ## 🤝 Contributing
 

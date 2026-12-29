@@ -601,7 +601,9 @@ fn request_as(endpoint: &Endpoint, owned: Owned, alive: bool, op: &str, args: &M
 fn answer_limit(op: &str, args: &Map<String, Value>) -> Duration {
     let secs = match op {
         // Instant, or (observe) up to 5 s for the first frame.
-        "observe" | "tasks" | "task_status" | "set_mode" => 30,
+        "observe" | "elements" | "tasks" | "task_status" | "set_mode" => 30,
+        // As long as the caller says, at most.
+        "wait" => crate::session::WAIT_MOST_S + 30,
         // Starts the task and returns.
         "run_task" => 120,
         // Cancels the task and waits for it to let go: mid-call, the model's own timeout.
