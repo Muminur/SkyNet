@@ -18,6 +18,34 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch(),
              history: HistoryStore(url: folder.appendingPathComponent("history.json"), now: now))
 }
 
+/// A new install only plans until the person picks another mode; finishing
+/// setup does not change that.
+@MainActor
+@Test func aNewInstallStartsInDryRunAndStaysThere() throws {
+    let suite = "skynet.tests.first-start.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let first = testAppState(store: store)
+    #expect(first.mode == .dryRun)
+    first.onboarded = true
+    let second = testAppState(store: store)
+    #expect(second.onboarded && second.mode == .dryRun)
+    #expect(second.savedDataNotice == nil)
+}
+
+/// The mode is saved only when it is changed. Someone who finished setup
+/// before new installs began in Dry-run, and never changed it, has worked in
+/// Background: an update does not switch it.
+@MainActor
+@Test func anInstallThatNeverPickedAModeKeepsBackground() throws {
+    let suite = "skynet.tests.update.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set(true, forKey: "onboarded")
+    #expect(testAppState(store: store).mode == .background)
+    #expect(store.string(forKey: "mode") == "background")
+}
+
 /// A choice that is saved and cannot be understood never becomes a less
 /// private or less careful one than the user may have picked.
 @MainActor
@@ -26,7 +54,7 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch(),
     let store = try #require(UserDefaults(suiteName: suite))
     defer { store.removePersistentDomain(forName: suite) }
     let fresh = testAppState(store: store)
-    #expect(fresh.mode == .background && fresh.captureMode == .screen && fresh.pointerTolerance == .standard)
+    #expect(fresh.mode == .dryRun && fresh.captureMode == .screen && fresh.pointerTolerance == .standard)
     #expect(!fresh.voiceLocal && fresh.speechModel.isEmpty && fresh.companion.memoryEnabled)
     #expect(fresh.savedDataNotice == nil)
 
