@@ -103,14 +103,18 @@ async def test_the_end_of_the_turn_that_called_is_not_the_end_of_the_work(st):
 
 @staged
 async def test_only_new_words_end_the_decision(st):
-    """The words of the request can come after its first step."""
+    """The words of the request can come after its first step, and the person
+    can still be saying them."""
     labels = drive(st)
+    st.hear(tone(0.04))
     await acts(st, "c1")
     labels.clear()
-    st.at(101.0)
+    st.at(100.2)
+    st.hear(tone(0.04))
     st.says(WORDS)
     await st.settle()
     assert labels == []
+    st.at(101.0)
     st.hear(tone(0.04))
     st.says(WORDS)
     await st.settle()
@@ -195,6 +199,9 @@ async def test_an_mcp_decide_leaves_the_label_of_live_alone(st):
         ('press enter (button "Cancel")', "press enter"),
         ("hold mouse right (x)", "hold mouse right"),
         ("hold shift, (x)", "hold shift"),
+        ('hold mouse left (button "Save + Close")', "hold mouse left"),
+        ("release shift (a+b)", "release shift"),
+        ("type hi (x).", 'type "hi (x)."'),
         # All of this is typed.
         ('type hi (button "Cancel")', r'type "hi (button \"Cancel\")"'),
         ('type "a (b)"', 'type "a (b)"'),

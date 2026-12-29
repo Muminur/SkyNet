@@ -193,9 +193,10 @@ def question_line(cmd: "Command") -> str:
     what SkyNet itself found there."""
     if cmd.verb in {"move", "double", "drag", "scroll", "inspect", "copy"}:
         return format_command(cmd)
-    if cmd.verb in {"type", "open"} and cmd.raw.endswith(")"):  # no note: all of it is typed
+    if cmd.verb in {"type", "open"}:  # no note: all of it is typed
         return f"{cmd.verb} {quote(cmd.args['text'])}"
-    if cmd.verb in {"press", "hold", "release"} and "+" not in cmd.raw:
+    # (A `press` with a `+` is all keys, or it is no line.)
+    if cmd.verb in {"hold", "release"} or cmd.verb == "press" and "+" not in cmd.raw:
         verb, *keys = [t for t in re.split(r"[\s,]+", cmd.raw) if t]
         return " ".join([verb, *keys[: 2 if keys[:1] and keys[0].lower() == "mouse" else 1]])
     return cmd.raw

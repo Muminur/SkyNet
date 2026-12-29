@@ -310,6 +310,8 @@ struct Halt {
     heard: bool,
     /// When it last did, before the stop too.
     voice_t: Option<f64>,
+    /// And since when, without a pause.
+    voice_from: Option<f64>,
     /// The user spoke when the stop came, and has not paused since: the rest
     /// of that sentence is no new voice.
     mid_voice: bool,
@@ -379,6 +381,9 @@ impl Halt {
         if self.waiting {
             self.mid_voice &= self.voice_t.is_some_and(|t| now - t < silence_s);
             self.heard |= !self.mid_voice;
+        }
+        if self.voice_t.is_none_or(|t| now - t >= silence_s) {
+            self.voice_from = Some(now);
         }
         self.voice_t = Some(now);
     }
@@ -1160,9 +1165,9 @@ impl LiveAgent {
                     false
                 }
                 LiveEvent::TranscriptIn { .. } => {
-                    // (Without a voice since: the words of the request, come late.)
+                    // (Without a new voice since: the words of the request, come late.)
                     let since = |t: f64| inner.deciding.is_some_and(|d| t > d);
-                    over = !inner.halt.tells_speech && inner.halt.voice_t.is_some_and(since);
+                    over = !inner.halt.tells_speech && inner.halt.voice_from.is_some_and(since);
                     false
                 }
                 _ => false,
@@ -3467,16 +3472,19 @@ mod tests {
         assert_eq!(st.labels(), ["Listening"]);
     }
 
-    /// The words of the request can come after its first step. New ones, with
-    /// a voice, are a new request.
+    /// The words of the request can come after its first step, and the person
+    /// can still be saying them. New ones, after a pause, are a new request.
     #[test]
     fn only_new_words_end_the_decision() {
         let st = stage_in("drive");
+        st.a.feed_audio(&loud());
         st.acts("c1");
-        st.a.s.clock.set(101.0);
+        st.a.s.clock.set(100.2);
+        st.a.feed_audio(&loud());
         st.words();
         st.step();
         assert_eq!(st.labels(), NONE);
+        st.a.s.clock.set(101.0);
         st.a.feed_audio(&loud());
         st.words();
         st.step();

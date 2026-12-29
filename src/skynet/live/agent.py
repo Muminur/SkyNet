@@ -390,6 +390,7 @@ class LiveAgent:
         self.waiting = False  # stopped, and the user has said nothing new since
         self.heard = False  # the microphone heard a voice since the stop
         self.voice_t: float | None = None  # when it last did, before the stop too
+        self.voice_from = 0.0  # and since when, without a pause
         # The user spoke when the stop came, and has not paused since: the rest
         # of that sentence is no new voice.
         self.mid_voice = False
@@ -531,8 +532,11 @@ class LiveAgent:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
         if voiced(pcm):
             now = self.s.clock.now()
+            anew = self.voice_t is None or now - self.voice_t >= self._silence_s()
+            if anew:
+                self.voice_from = now
             if self.waiting:
-                if self.voice_t is None or now - self.voice_t >= self._silence_s():
+                if anew:
                     self.mid_voice = False
                 self.heard = self.heard or not self.mid_voice
             self.voice_t = now
@@ -748,8 +752,8 @@ class LiveAgent:
                         self._note(call, {"ok": False, "error": "cancelled"}, dropped=True)
                 self._parked = [(t, call) for t, call in self._parked if call.call_id != cid_str]
         elif ev.kind == "transcript_in":
-            # (Without a voice since: the words of the request, come late.)
-            if self.deciding is not None and not self.tells_speech and (self.voice_t or 0) > self.deciding:
+            # (Without a new voice since: the words of the request, come late.)
+            if self.deciding is not None and not self.tells_speech and self.voice_from > self.deciding:
                 await self.decided()  # a new request
             if not self.waiting:
                 self.owed_t = now

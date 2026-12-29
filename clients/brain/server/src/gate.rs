@@ -134,10 +134,11 @@ pub fn question_line(cmd: &Command) -> String {
     match cmd.verb.as_str() {
         "move" | "double" | "drag" | "scroll" | "inspect" | "copy" => format_command(cmd),
         // No note: all of it is typed.
-        "type" | "open" if cmd.raw.ends_with(')') => {
+        "type" | "open" => {
             format!("{} {}", cmd.verb, quote(cmd.args.get("text").and_then(Value::as_str).unwrap_or_default()))
         }
-        "press" | "hold" | "release" if !cmd.raw.contains('+') => {
+        // (A `press` with a `+` is all keys, or it is no line.)
+        "press" | "hold" | "release" if cmd.verb != "press" || !cmd.raw.contains('+') => {
             let words: Vec<&str> = cmd.raw.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
             let mouse = words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("mouse"));
             words[..words.len().min(if mouse { 3 } else { 2 })].join(" ")
@@ -798,8 +799,11 @@ mod tests {
             ("press enter (button \"Cancel\")", "press enter"),
             ("hold mouse right (x)", "hold mouse right"),
             ("hold shift, (x)", "hold shift"),
+            ("hold mouse left (button \"Save + Close\")", "hold mouse left"),
+            ("release shift (a+b)", "release shift"),
             // All of this is typed.
             ("type hi (button \"Cancel\")", "type \"hi (button \\\"Cancel\\\")\""),
+            ("type hi (x).", "type \"hi (x).\""),
             ("type \"a (b)\"", "type \"a (b)\""),
             ("press ctrl + a", "press ctrl + a"),
             ("click 1 2 right", "click 1 2 right"),

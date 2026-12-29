@@ -2099,8 +2099,8 @@ impl Brain {
         // element may be a password field by now, which only the client tells when it acts.
         let line = match self.secure_lines.get(&cmd.raw) {
             _ if cmd.verb == "el_type" => crate::redact::masked_entry(cmd),
-            Some(masked) => masked.clone(),
-            None => crate::gate::question_line(cmd),
+            Some(masked) if masked != cmd.as_written() => masked.clone(),
+            _ => crate::gate::question_line(cmd), // nothing of it is text
         };
         let what = if !target.is_empty() {
             format!("{line} ({target})")
