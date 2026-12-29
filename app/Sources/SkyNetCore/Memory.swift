@@ -36,6 +36,8 @@ public final class MemoryStore {
     public private(set) var contents = Contents()
     /// Something recorded is not in the file yet.
     public private(set) var unsaved = false
+    /// When the person last cleared it: nothing from before then is merged back.
+    private var cleared: Date?
 
     public static var defaultDirectory: URL {
         (TestRun.folder ?? FileManager.default.homeDirectoryForCurrentUser).appendingPathComponent(".skynet")
@@ -53,41 +55,54 @@ public final class MemoryStore {
     /// before and can be now. What is not in the file yet is saved, or tried again.
     public func load() -> Contents {
         if file.forgotten, contents.isEmpty {
-            try? file.removeForgotten()  // the notice names what could not be deleted
-        } else if unsaved || file.forgotten {  // forgotten: what came back may be in the file's place
-            try? save()
-        } else {
-            try? readFile(late: true)
+            try? readFile(late: true)  // another program may have added something since
+            if contents.isEmpty {
+                try? file.removeForgotten()  // the notice names what could not be deleted
+                return contents
+            }
         }
+        if !unsaved, !file.forgotten { try? readFile(late: true) }
+        if unsaved || file.forgotten { try? save() }  // forgotten: what came back may be in the file's place
         return contents
     }
 
-    /// Quitting has something to do: save, or remove a cleared file that came back.
-    public var needsLoadAtQuit: Bool { unsaved || file.forgotten }
+    /// Quitting has something to do: save, merge what another program wrote,
+    /// or remove a cleared file that came back.
+    public var needsLoadAtQuit: Bool { unsaved || file.forgotten || file.changed }
 
-    /// Unless it is known: what the file holds goes below what this run
-    /// remembered. `late`: not at start, so the entries pass `clean` again
-    /// like everything this run added.
+    /// Unless it is known: what the file holds joins what this run remembered,
+    /// but for what was cleared. `late`: not at start, so the entries pass
+    /// `clean` again like everything this run added.
     private func readFile(late: Bool) throws {
         let read = try file.read { data -> Contents in
             try UserFile.refuseNewer(data, than: Contents().version)
             return try JSONDecoder.memory.decode(Contents.self, from: data)
         }
-        guard let older = read else { return }
-        contents.tasks = Self.merged(contents.tasks, older: older.tasks, late: late, cap: Self.maxTasks)
-        contents.preferences = Self.merged(contents.preferences, older: older.preferences, late: late, cap: Self.maxPreferences)
+        guard let held = read else { return }
+        func wanted(_ entries: [Entry]) -> [Entry] {
+            guard let cleared else { return entries }
+            return entries.filter { $0.at > cleared }
+        }
+        contents.tasks = Self.merged(contents.tasks, with: wanted(held.tasks), late: late, cap: Self.maxTasks)
+        contents.preferences = Self.merged(contents.preferences, with: wanted(held.preferences), late: late, cap: Self.maxPreferences)
+        // The file lacks something, or holds what it should not.
+        if late, !contents.isEmpty, contents.tasks.map(\.text) != held.tasks.map(\.text)
+            || contents.preferences.map(\.text) != held.preferences.map(\.text) { unsaved = true }
     }
 
-    /// `older` entries below `new`, without repeats.
-    private static func merged(_ new: [Entry], older: [Entry], late: Bool, cap: Int) -> [Entry] {
-        var all = new
-        for var e in older {
+    /// The newest of both, without repeats; at the same time, `ours` first.
+    private static func merged(_ ours: [Entry], with held: [Entry], late: Bool, cap: Int) -> [Entry] {
+        var both = ours
+        for var e in held {
             if late {
                 guard let t = clean(e.text) else { continue }
                 e.text = t
             }
-            if !all.contains(where: { $0.text.caseInsensitiveCompare(e.text) == .orderedSame }) { all.append(e) }
+            both.append(e)
         }
+        var all: [Entry] = []
+        for (_, e) in both.enumerated().sorted(by: { ($1.element.at, $0.offset) < ($0.element.at, $1.offset) })
+        where !all.contains(where: { $0.text.caseInsensitiveCompare(e.text) == .orderedSame }) { all.append(e) }
         return Array(all.prefix(cap))
     }
 
@@ -98,7 +113,12 @@ public final class MemoryStore {
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }
 
+    /// The file is there, and what it holds could not be read so far.
     public var unread: Bool { file.unread }
+    /// Cleared while the file was away: it goes when it comes back.
+    public var forgotten: Bool { file.forgotten }
+    /// Another program changed the file since.
+    public var changed: Bool { file.changed }
 
     /// The file, or a copy of it set aside, is there to be cleared.
     public var leftOnDisk: Bool { file.leftOnDisk }
@@ -120,6 +140,7 @@ public final class MemoryStore {
 
     /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
+        cleared = ([Date()] + (contents.tasks + contents.preferences).map(\.at)).max()
         contents = Contents()
         unsaved = false
         try file.remove()

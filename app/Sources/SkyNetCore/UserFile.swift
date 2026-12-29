@@ -31,6 +31,9 @@ public enum TestRun {
 
 /// A file the app loads, changes and writes back whole (History, Memory).
 ///
+/// One that another program changed since it was read or written here counts
+/// as unread again: its entries are merged before the next save.
+///
 /// Only a file that is not there counts as empty. One that is there and
 /// cannot be read (no permission, a sync tool, a disk error) may be a good
 /// one: it is never written over, and each save tries to read it again first.
@@ -45,6 +48,9 @@ public final class UserFile {
     /// Seconds, from the first try that finds an unread file missing.
     public static let goneAfter: TimeInterval = 5
 
+    /// The largest file, in bytes, that is tried again on a timer.
+    public static let retryLimit: Int64 = 8 << 20
+
     public let url: URL
     /// What the file holds is known: it was read, or written by this run.
     /// Until then nothing is written over it.
@@ -56,9 +62,31 @@ public final class UserFile {
     /// `remove` was asked for while the file was away: what comes back in
     /// this run is not wanted either.
     public private(set) var forgotten = false
-    /// Another program changed the file since this run read or wrote it.
-    public var changed: Bool { false }
+    /// The file as this run last read, wrote or removed it (nil: no file).
+    private var seen: Stamp?
     private let now: () -> TimeInterval
+
+    /// Which file it is and when it changed; never what it holds.
+    private struct Stamp: Equatable {
+        let device: dev_t, inode: ino_t, size: Int64, seconds: Int, nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard url.path.withCString({ stat($0, &info) }) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = Int64(info.st_size)
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    /// Another program changed the file since this run read, wrote or removed
+    /// it. One that it deleted does not count: the next save writes it again.
+    public var changed: Bool {
+        guard known, let there = Stamp(url) else { return false }
+        return there != seen
+    }
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
     private enum Topic { case read, save, delete, setAside }
@@ -83,8 +111,13 @@ public final class UserFile {
     /// more: one `decode` cannot understand is renamed here). An error means
     /// the file is there, or may be back in a moment, and must not be written.
     public func read<T>(_ decode: (Data) throws -> T) throws -> T? {
+        if changed {
+            NSLog("SkyNet: another program changed %@", shownPath)
+            known = false
+        }
         guard !known else { return nil }
         let data: Data
+        let there = Stamp(url)  // before the read: a change during it is found next time
         do {
             data = try Data(contentsOf: url)
             missingSince = nil
@@ -104,7 +137,7 @@ public final class UserFile {
             missingSince = nil
             trouble = tell(.read, "cannot read \(shownPath): \(error.localizedDescription)",
                            notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
-                               + "it is. SkyNet tries again whenever there is something new to save in it.")
+                               + "it is. SkyNet keeps trying while it runs.")
             throw UserFileError.unreadable
         }
         let value: T
@@ -116,7 +149,7 @@ public final class UserFile {
             return nil
         }
         if unread { NSLog("SkyNet: %@ can be read again", shownPath) }
-        known = true
+        (known, seen) = (true, there)
         (unread, trouble) = (false, nil)
         over(.read)
         return value
@@ -127,7 +160,7 @@ public final class UserFile {
     /// `replace` must use `put`.
     public func write(_ replace: () throws -> Void) throws {
         do {
-            guard known || (!unread && !Self.isThere(url)) else { throw UserFileError.notRead }
+            guard known ? !changed : !unread && !Self.isThere(url) else { throw UserFileError.notRead }
             do {
                 try replace()
             } catch where !known && Self.isThere(url) {
@@ -137,12 +170,12 @@ public final class UserFile {
             if !unread {  // else `read` said it
                 let why = error as? UserFileError == .notRead ? "it holds something SkyNet has not read" : error.localizedDescription
                 _ = tell(.save, "cannot save \(shownPath): \(why)",
-                         notice: "SkyNet cannot save \(shownPath) (\(why)). What is new is kept only until you quit. SkyNet tries again "
-                             + "whenever there is something new to save in it.")
+                         notice: "SkyNet cannot save \(shownPath) (\(why)). What is new is kept only until you quit. SkyNet keeps trying "
+                             + "while it runs.")
             }
             throw error
         }
-        known = true
+        (known, seen) = (true, Stamp(url))
         missingSince = nil
         logged = []
         over(.read, .save)
@@ -196,6 +229,7 @@ public final class UserFile {
             try? FileManager.default.removeItem(at: u)
             if Self.isThere(u) { left.append(u) }
         }
+        seen = Stamp(url)  // one that could not be deleted is not wanted either
         if away {
             logged = []
             _ = tell(.delete, "\(shownPath) is missing, so it was not deleted",
@@ -249,7 +283,13 @@ public final class UserFile {
         return url.path.withCString { lstat($0, &info) == 0 || errno != ENOENT }
     }
 
-    public static func canBeRead(_ url: URL) -> Bool { true }
+    /// For a file that was unread: is another `read` worth it? Slow when the
+    /// disk is, so never on the main thread. A missing file is: its time runs.
+    public static func canBeRead(_ url: URL) -> Bool {
+        guard isThere(url) else { return true }
+        guard let size = Stamp(url)?.size, size <= retryLimit else { return false }
+        return (try? Data(contentsOf: url)) != nil
+    }
 
     /// Without the account name: `~/.skynet/memory.json`.
     private static func shown(_ url: URL) -> String { (url.path as NSString).abbreviatingWithTildeInPath }

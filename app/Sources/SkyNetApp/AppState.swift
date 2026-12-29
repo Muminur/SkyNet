@@ -85,11 +85,24 @@ enum TaskBook {
         }
     }
 
-    /// `older`, what history.json held, goes below `tasks`: the file could
-    /// not be read until now.
-    static func merged(_ tasks: [TaskRecord], older: [TaskRecord], session: String?) -> [TaskRecord] {
-        let ids = Set(tasks.map(\.id))
-        return retainingHistory(tasks + older.filter { !ids.contains($0.id) }, session: session)
+    /// `tasks` with what history.json holds, newest first: the file could not
+    /// be read until now, or another program changed it. Of a task in both,
+    /// this session's own record stays, else the one that got further.
+    static func merged(_ tasks: [TaskRecord], older held: [TaskRecord], session: String?) -> [TaskRecord] {
+        let prefix = run(session: session, task: "")
+        let places = Dictionary(tasks.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func got(_ t: TaskRecord) -> (Int, Int) { (t.ended == nil ? 0 : 1, t.steps.count) }
+        var all = tasks
+        for t in held {
+            guard let i = places[t.id] else {
+                all.append(t)
+                continue
+            }
+            let own = all[i].run?.hasPrefix(prefix) ?? false
+            if !own, got(t) > got(all[i]) { all[i] = t }
+        }
+        let newestFirst = all.enumerated().sorted { ($1.element.started, $0.offset) < ($0.element.started, $1.offset) }
+        return retainingHistory(newestFirst.map(\.element), session: session)
     }
 
     /// The active task of this session (never a stale record from history).
@@ -1324,6 +1337,40 @@ final class AppState: ObservableObject {
         let all = [settingsNotice, history.notice, memory.notice].compactMap { $0 }
         let text = all.isEmpty ? nil : all.joined(separator: "\n")
         if text != savedDataNotice { savedDataNotice = text }
+        planFileRetry()
+    }
+
+    /// Seconds between two tries at a file there is trouble with.
+    static let fileRetryEvery: TimeInterval = 5
+    private var fileRetryPlanned = false
+
+    /// Tries again by itself, but only while a file could not be read or
+    /// saved, or was away when it was cleared.
+    private func planFileRetry() {
+        guard !fileRetryPlanned, history.unread || history.unsaved || history.forgotten
+            || memory.unread || memory.unsaved || memory.forgotten else { return }
+        fileRetryPlanned = true
+        scheduleFileRetry { [weak self] ready in
+            self?.fileRetryPlanned = false
+            self?.retryFiles(ready: ready)
+        }
+    }
+
+    /// Runs the retry after its delay with the unread files that can be read
+    /// now, found out off the main thread; replaced in tests.
+    lazy var scheduleFileRetry: (@escaping (Set<URL>) -> Void) -> Void = { [unowned self] work in
+        let unread = [self.history.unread ? self.history.url : nil, self.memory.unread ? self.memory.url : nil].compactMap { $0 }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + AppState.fileRetryEvery) {
+            let ready = Set(unread.filter(UserFile.canBeRead))
+            DispatchQueue.main.async { work(ready) }
+        }
+    }
+
+    /// One retry. `ready`: the unread files worth another read.
+    func retryFiles(ready: Set<URL>) {
+        if history.unread ? ready.contains(history.url) : history.unsaved || history.changed { saveHistory() }
+        if memory.unread ? ready.contains(memory.url) : memory.unsaved || memory.changed { _ = rememberedNow() }
+        tellAboutFiles()
     }
 
     /// "Dismiss" on that card: none of it is said again.
@@ -1341,7 +1388,7 @@ final class AppState: ObservableObject {
     /// The last chance for what could not be saved in this run. A file with
     /// nothing to add to is not touched: no one would see what came of it.
     func saveBeforeQuit() {
-        if history.unsaved { saveHistory() }
+        if history.unsaved || history.changed { saveHistory() }
         if memory.needsLoadAtQuit { _ = memory.load() }
     }
 
@@ -1352,17 +1399,31 @@ final class AppState: ObservableObject {
         tellAboutFiles()
     }
 
-    /// History opens: look again for a file that could not be read, or was not there.
+    /// History opens: look again for a file that could not be read, was not
+    /// there, or was changed by another program.
     func historyOpened() {
-        if !history.known { saveHistory() }
+        if !history.known || history.changed { saveHistory() }
     }
 
-    func clearHistory() {}
-    func retryFiles(ready: Set<URL>) {}
-    lazy var scheduleFileRetry: (@escaping (Set<URL>) -> Void) -> Void = { _ in }
+    /// Runs whose record was cleared: the brain may still have a note on one.
+    private var clearedRuns = Set<String>()
+
+    /// "Clear history", once confirmed: every task goes but the one that runs,
+    /// and the file with its renamed and half-written copies.
+    func clearHistory() {
+        let running = TaskBook.activeIndex(session: brainSession, in: tasks).map { tasks[$0] }
+        clearedRuns.formUnion(tasks.compactMap { $0.id == running?.id ? nil : $0.run })
+        try? history.clear(tasks)  // the notice names what could not be deleted
+        tasks = running.map { [$0] } ?? []
+        saveHistory()
+    }
 
     func taskUpdated(_ t: TaskUpdated) {
-        TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        let run = TaskBook.run(session: brainSession, task: t.task_id)
+        if t.state == "active" { clearedRuns.remove(run) }  // it runs (again)
+        if !clearedRuns.contains(run) {
+            TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {
@@ -1456,7 +1517,7 @@ final class HeardAudio: @unchecked Sendable {
 }
 
 /// history.json: a list of task records, newest first. Never written over
-/// while it holds something unread (`UserFile`).
+/// while it holds something unread (`UserFile`), also from another program.
 final class HistoryStore {
     /// Off for `--self-test`: its dry run never reads or joins the user's history.
     static var enabled = true
@@ -1473,8 +1534,15 @@ final class HistoryStore {
     var unread: Bool { file.unread }
     /// The file was read or written in this run.
     var known: Bool { file.known }
-    var url: URL { file.url }
+    /// Another program changed the file since.
     var changed: Bool { file.changed }
+    /// Cleared while the file was away: it goes when it comes back.
+    var forgotten: Bool { file.forgotten }
+    /// The file, or a copy of it set aside, is there to be cleared.
+    var leftOnDisk: Bool { on && file.leftOnDisk }
+    var url: URL { file.url }
+    /// When the person last cleared it: no task from before then is merged back.
+    private var cleared: Date?
     /// Why the tasks it held are not shown, while that is so.
     var trouble: String? { file.trouble }
     private var on: Bool { !isUsers || Self.enabled }
@@ -1504,17 +1572,33 @@ final class HistoryStore {
         return (try? read()) ?? []
     }
 
+    /// Forgets every task there is: the file goes, and any copy of it.
+    func clear(_ tasks: [TaskRecord]) throws {
+        guard on else { return }
+        cleared = ([Date()] + tasks.map(\.started)).max()
+        unsaved = false
+        try file.remove()
+    }
+
     /// Saves `tasks`. When the file could not be read before and can be now,
-    /// its tasks go below these, and the merged list is returned to show.
+    /// or another program changed it, its tasks are merged in, and the merged
+    /// list is returned to show.
     func save(_ tasks: [TaskRecord], session: String?) -> [TaskRecord]? {
         guard on else { return nil }
         var merged: [TaskRecord]?
         unsaved = !tasks.isEmpty
         do {
-            if let older = try read() { merged = TaskBook.merged(tasks, older: older, session: session) }
+            if var held = try read() {
+                if let cleared { held.removeAll { $0.started <= cleared } }
+                let all = TaskBook.merged(tasks, older: held, session: session)
+                (merged, unsaved) = (all, !all.isEmpty)
+            }
             // Never an empty file: one that is away for a moment would be
             // replaced by the next save when it is back.
-            guard !(merged ?? tasks).isEmpty else { return merged }
+            guard !(merged ?? tasks).isEmpty else {
+                try file.removeForgotten()
+                return merged
+            }
             try file.write {
                 let data = try JSONEncoder().encode(TaskBook.retainingHistory(merged ?? tasks, session: session))
                 try FileManager.default.createDirectory(at: file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1528,7 +1612,10 @@ final class HistoryStore {
                 }
             }
             unsaved = false
-        } catch {}  // the tasks stay in memory, the next save tries again, and `file` has a notice that says so
+        } catch {
+            // The tasks stay in memory, the next save tries again, and `file` has a notice that says so.
+            if (merged ?? tasks).isEmpty { try? file.removeForgotten() }  // also when it came back unreadable
+        }
         return merged
     }
 

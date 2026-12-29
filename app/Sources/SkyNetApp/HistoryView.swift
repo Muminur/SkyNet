@@ -7,6 +7,7 @@ struct HistoryView: View {
     @ObservedObject var state: AppState
     @ViewState var selection: String?
     @ViewState var query = ""
+    @ViewState var askClear = false
 
     var filtered: [TaskRecord] {
         Self.filter(state.tasks, matching: query)
@@ -26,7 +27,10 @@ struct HistoryView: View {
         searchTerm(query).isEmpty ? trouble ?? "No tasks yet" : "No tasks match your search"
     }
 
-    static let clearQuestion = ""
+    /// What "Clear history" is about to delete.
+    static let clearQuestion = "Every task SkyNet kept is deleted from this Mac, with its steps, and so are the copies of the history "
+        + "file that were set aside as damaged or left half written. Only a task that is running now stays. Memory is not "
+        + "changed. This cannot be undone."
 
     var groups: [(String, [TaskRecord])] {
         let cal = Calendar.current
@@ -55,6 +59,11 @@ struct HistoryView: View {
                 }
             }
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
+            .safeAreaInset(edge: .bottom) {
+                Button("Clear history…") { askClear = true }.buttonStyle(SecondaryButton())
+                    .disabled(state.tasks.isEmpty && !state.history.leftOnDisk)
+                    .padding(10)
+            }
             .navigationSplitViewColumnWidth(230)
         } detail: {
             if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
@@ -66,6 +75,12 @@ struct HistoryView: View {
         }
         .tint(P.canopy)
         .frame(width: 780, height: 520)
+        .confirmationDialog("Clear history?", isPresented: $askClear, titleVisibility: .visible) {
+            Button("Clear history", role: .destructive) { state.clearHistory() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Self.clearQuestion)
+        }
         .onAppear {
             state.historyOpened()
             if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }

@@ -436,24 +436,33 @@ Windows is the main platform. The other two are previews, built and checked on G
 - **macOS:** the original menu-bar app in Swift ([`app/`](app)), for macOS 14 or later on Apple silicon. [Download the DMG](#-download-for-macos-preview), or build the app with `make app` and the DMG with `make dmg`.
   History is `~/Library/Application Support/SkyNet/history.json` and Memory is
   `~/.skynet/memory.json`. SkyNet never writes over one it has not been able
-  to read: every save, also the one at quit for what is not saved yet, reads
-  the file again first and adds the new entries to it. If it stays unreadable
-  until you quit, the file is untouched and what you did in that run is lost.
+  to read. It tries again every 5 seconds (a file over 8 MB only when there is
+  something to save or you open History or Settings), at each save and at quit,
+  and then adds the new entries to it. If it stays unreadable until you quit,
+  the file is untouched and what you did in that run is lost.
   The same goes for an unreadable file that goes missing: it has 5 seconds to
   come back, from the first try that finds it missing, and quitting before that
   loses what is new. One that is away for longer, or was already away when
   SkyNet started, counts as gone: a new file is started, and if the old one
-  comes back later, the next save replaces it.
-  Once SkyNet has read the file, each save replaces it, also when another
-  program changed it since.
+  comes back while SkyNet runs, it is merged like any other change.
+  When another program changed the file since SkyNet read or wrote it, SkyNet
+  merges it before the next save, when you open History or Settings, and at
+  quit: the newest entries of both are kept (200 tasks, 12 remembered requests
+  and 12 preferences). So an entry you delete in the file by hand while SkyNet
+  runs comes back: quit SkyNet first. A change in the very instant of a save
+  can still be lost.
   A file that is damaged or from a newer SkyNet is renamed to
   `<file>.unreadable-<time>` in the same folder (the oldest and the newest four
   are kept) and a new one is started. The popover says so. **Clear memory** in
-  Settings deletes Memory's renamed copies too; delete History's by hand.
-  If SkyNet could not read the Memory file in this run and the file is
-  missing when you clear Memory, it is removed if it is back when you open
-  Settings or quit. If it comes back later, or SkyNet crashes before you
-  quit, delete it by hand.
+  Settings and **Clear history** in the History window delete the renamed and
+  half-written copies too. Clear history asks first and keeps only a task that
+  is running. Until you quit, nothing from before the clear is merged back from
+  a file that another program restores. If SkyNet could not read the file and
+  it is missing when you clear it, it is removed when it comes back while
+  SkyNet runs. A file that comes back after you quit is read again at the next
+  start: delete it by hand.
+  All this was tested on GitHub's Macs with changes made by the tests, never
+  with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.
 
 Both use the Python brain, which is inside the download, over the same loopback protocol as the Windows app. The speed changes and the password-field fix of 0.3.0 are in the Windows app and its Rust brain; the Linux client got only the parts in the shared client code. The Mac app also got the fix for history and memory files.
