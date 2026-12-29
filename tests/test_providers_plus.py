@@ -447,6 +447,8 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
     from skynet import cli
 
     monkeypatch.setenv("AI_GATEWAY_API_KEY", KEY)
+    monkeypatch.setenv("GROQ_API_KEY", KEY)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda *a, **k: (None, None))
 
@@ -464,12 +466,22 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "vercel" in out and "found in $AI_GATEWAY_API_KEY" in out and KEY not in out
     assert "Its key AI_GATEWAY_API_KEY is available here" in out
+    rows = [line.split(maxsplit=1) for line in out.splitlines()]
+    assert ["groq", "found in $GROQ_API_KEY"] in rows and ["mistral", "missing (MISTRAL_API_KEY)"] in rows
 
 
 def test_vercel_key_shape_is_redacted():
     from skynet.redact import redact
 
     assert redact("bad key vck_AbCdEf0123456789xyz here") == "bad key [redacted] here"
+
+
+def test_groq_key_shape_is_redacted_and_ordinary_words_are_not():
+    from skynet.redact import redact
+
+    assert redact(f"bad key gsk_{'x' * 52} here") == "bad key [redacted] here"
+    for text in ("gsk_ is how a Groq key starts", "gsk_short", "msgsk_" + "x" * 52, "gsk_name_of_a_long_setting_here"):
+        assert redact(text) == text
 
 
 def test_cache_dates_are_utc():

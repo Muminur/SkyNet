@@ -106,6 +106,15 @@ pub const KEYS: &[KeyKind] = &[
         hint: "Get one at console.groq.com/keys",
     },
     KeyKind {
+        label: "Mistral",
+        vendor: "mistral",
+        env: "MISTRAL_API_KEY",
+        also: &[],
+        prefixes: &[],
+        check: Some(("https://api.mistral.ai/v1/models", Auth::Bearer)),
+        hint: "Get one at console.mistral.ai/api-keys",
+    },
+    KeyKind {
         label: "Vercel AI Gateway",
         vendor: "vercel",
         env: "AI_GATEWAY_API_KEY",
@@ -204,7 +213,8 @@ const fn c(label: &'static str, spec: &'static str) -> Choice {
 /// brain): Groq's vision model, from console.groq.com/docs/vision.
 pub const GROQ_PLANNER: &str = "groq:qwen/qwen3.8-27b";
 
-/// Settings > Models > Planner.
+/// Settings > Models > Planner. `mistral:<model>` is typed under Custom: no
+/// real Mistral account has tried it yet.
 pub const PLANNERS: &[Choice] = &[
     c("OpenRouter", "openrouter:google/gemini-3.1-flash-lite"),
     c("OpenAI", "openai:gpt-6-luna"),
@@ -655,7 +665,9 @@ mod tests {
             ("whisper-local", None),
             ("lmstudio:x", None),
             ("", None),
-            ("mistral:x", None),
+            ("mistral:x", Some("MISTRAL_API_KEY")),
+            ("structured:mistral:x", Some("MISTRAL_API_KEY")),
+            ("unknown-lab:x", None),
         ] {
             assert_eq!(key_for(spec).map(|k| k.env), env, "{spec}");
         }
@@ -690,6 +702,7 @@ mod tests {
         assert_eq!(mask(groq, "gsk_xxxxxxx9876"), "••••••••9876", "the prefix only with 12 more after it");
         assert_eq!(mask(groq, "gsk_xxxxxxxx9876"), "gsk_••••••••9876");
         assert_eq!(mask(by_env("AI_GATEWAY_API_KEY"), "vck_xxxxxxxxxxxxxxxx1234"), "••••••••1234");
+        assert_eq!(mask(by_env("MISTRAL_API_KEY"), &"k3yF".repeat(8)), "••••••••k3yF");
         for k in KEYS {
             let shown = mask(Some(k), &fake_groq());
             assert!(shown.chars().filter(|c| c.is_ascii_alphanumeric()).count() <= 8, "{shown}");
@@ -894,6 +907,10 @@ mod tests {
         let v = test("ANTHROPIC_API_KEY", "sk-ant-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &a);
         assert!(!v.ok && v.text.contains("refused"));
         assert_eq!(a.1.borrow()[0].1[0].0, "x-api-key");
+        let mi = FakeProbe(Ok(200), RefCell::default());
+        assert!(test("MISTRAL_API_KEY", &"k3yF".repeat(8), &keys, &mi).ok);
+        assert_eq!(mi.1.borrow()[0].0, "https://api.mistral.ai/v1/models");
+        assert_eq!(mi.1.borrow()[0].1, [("Authorization", format!("Bearer {}", "k3yF".repeat(8)))]);
         let limited = FakeProbe(Ok(403), RefCell::default());
         let v = test("OPENAI_API_KEY", "sk-proj-xxxxxxxxxxxxxxxxxxxxxxxx", &keys, &limited);
         assert!(v.ok && v.text.contains("may not list models"), "{}", v.text);

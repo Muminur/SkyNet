@@ -35,6 +35,38 @@ def test_inspect_numbers_crops_after_the_actual_screen_frames(screens):
 
 
 @pytest.mark.parametrize(
+    ("limit", "screens", "sent", "kept"),
+    [(3, 1, 3, 2), (3, 3, 3, 2), (4, 3, 4, 3), (5, 3, 5, 3), (1, 1, 1, 0), (None, 3, 6, 3)],
+)
+def test_a_model_with_an_image_limit_always_gets_the_screenshot(limit, screens, sent, kept):
+    """Groq takes 3 images: with 3 zooms the screenshot was the one left out."""
+    lines = ["inspect 0 0 20 10", "inspect 30 0 20 10", "inspect 60 0 20 10"]
+    brain, _ = guide_brain(["\n".join(lines) + "\n", 'say "OK"\n'])
+    provider, seen = brain.provider, []
+    provider.max_images = limit
+    brain.cfg.frames_per_turn = 3
+    frame = brain.ring.newest()
+    for i in range(1, screens):
+        brain.ring.push(Frame(frame.jpeg, frame.width, frame.height, 0.1 + i))
+    stream = provider.stream
+    provider.stream = lambda messages, *, images=(), **kw: (
+        seen.append(list(images)) or stream(messages, images=images, **kw)
+    )
+    asyncio.run(brain.run("Explain the fields"))
+
+    context, images = provider.calls[1]["messages"][1].content, seen[1]
+    zooms = [f"inspect ({x}, 0, {x + 20}, 10)" for x in (0, 30, 60)]
+    assert len(images) == sent and [i.label for i in images[-kept:] if kept] == zooms[:kept]
+    screen = sent - kept
+    assert images[screen - 1] is brain.ring.latest()[0]  # the newest screenshot, where the text says it is
+    assert f"Use image {screen} for screen coordinates." in context
+    for i, zoom in enumerate(zooms):
+        assert (f"Image {screen + 1 + i} shows {zoom}" in context) == (i < kept)
+    left_out = f"Left out, since this model takes at most {limit} images: {', '.join(zooms[kept:])}."
+    assert (left_out in context) == (kept < 3) and ("Left out" in context) == (kept < 3)
+
+
+@pytest.mark.parametrize(
     ("region", "center"),
     [
         ("96 64 80 70", (112, 80)),  # clipped right and bottom
