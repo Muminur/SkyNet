@@ -283,6 +283,23 @@ fn run_without_a_client_says_what_an_installed_copy_can_do() {
     );
 }
 
+#[test]
+fn a_live_run_without_an_app_is_refused_before_anything_is_asked() {
+    let args = skynet_brain::cli::RunArgs {
+        text: "open the Downloads folder".into(),
+        live: true,
+        yes_live: false,
+        private: None,
+        client: None,
+        seconds: None,
+    };
+    let cfg = skynet_brain::Config { provider: "openai:gpt-test".into(), ..Default::default() };
+    let mut out = vec![];
+    let code = skynet_brain::cli::run(cfg, args, &mut "live\n".as_bytes(), &mut out);
+    let said = String::from_utf8(out).unwrap();
+    assert_eq!((code, said.trim()), (2, "--live is Background mode, which needs one app: add --private APP"));
+}
+
 // ------------------------------------------------------------ models
 
 fn json_reply(status: u16, body: &str) -> Reply {

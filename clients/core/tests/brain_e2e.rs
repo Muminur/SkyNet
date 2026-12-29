@@ -143,20 +143,21 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
 
 #[test]
 fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
-    use skynet_client_core::runner::{Args, parse_args, run};
+    use skynet_client_core::runner::{Args, Kind, parse_args, run};
 
     let Some(b) = brain() else { return };
     let mut args = parse_args(&["--fake".into(), "--brain".into(), b.url.clone()]).unwrap();
     let request = |args: &Args| run("skynet-test/0.1", args, fakes::backends(None).0);
-    args.seconds = 0;
+    args.seconds = Some(0);
     assert!(request(&args).is_ok());
     args.text = Some("show me a dry run".into());
-    assert_eq!(request(&args).unwrap_err(), "timed out before the task ended");
+    assert_eq!(request(&args).unwrap_err().why, "timed out before the task ended");
 
     // A typed click has no pointer. The brain stops this instant task before it can act.
     args.text = Some("click".into());
-    args.seconds = 5;
-    assert_eq!(request(&args).unwrap_err(), "task stopped");
+    args.seconds = Some(5);
+    let failure = request(&args).unwrap_err();
+    assert!(failure.kind == Kind::Stopped && failure.why.starts_with("task stopped"), "{failure:?}");
 }
 
 #[test]
@@ -168,7 +169,7 @@ fn runner_takes_the_largest_seconds_without_overflowing() {
         .map(|s| s.to_string())
         .collect();
     let mut a = skynet_client_core::runner::parse_args(&args).unwrap();
-    a.seconds = u64::MAX;
+    a.seconds = Some(u64::MAX);
     let out = skynet_client_core::runner::run("skynet-test/0.1", &a, fakes::backends(None).0).unwrap();
     assert!(out.iter().any(|l| l.starts_with("say: ")), "{out:?}");
 }
@@ -312,6 +313,7 @@ fn a_yes_runs_the_line_and_a_no_refuses_it() {
     let hooks = RunHooks::fake();
     let ran = run_asking("skynet-linux/0.1", &parse_args(&args).unwrap(), backends, hooks, Some(Box::new(confirmer)), |l| out.push(l));
     std::fs::remove_file(&script).unwrap();
+    assert_eq!(ran.as_ref().unwrap_err().kind, skynet_client_core::runner::Kind::Refused, "{ran:?}");
     let asked = asked.borrow();
     assert_eq!(asked.len(), 2, "{ran:?} {asked:?} {out:?}");
     assert!(asked[0].0.contains("button \"Send\""), "{asked:?}");

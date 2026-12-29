@@ -20,11 +20,13 @@ running instance of that app (pid plus process creation time). The client
 prints what it shares before the first frame, and Windows draws its yellow
 capture border around it while the run lasts. Esc twice stops everything.
 
-Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, or when there was no `--text`
-(a connection check); 1 when the brain stopped the task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
-`--text`. The Linux client (`skynet-linux`) shares this runner.
+Command results and replies go to stdout as they come. Without `--seconds` a
+run lasts until the task ends, and the brain's own limits are wide (400 turns
+and 400 hours): give a script `--seconds N`. Esc twice or Ctrl+C in the
+terminal stops a run. `--mode background` needs `--private`. The exit status
+tells how the run ended (0 only when the task is done; Esc twice is 3); the
+table is in [`clients/README.md`](../README.md#linux-client), for the Linux
+client (`skynet-linux`) shares this runner.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under

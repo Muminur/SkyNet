@@ -67,13 +67,13 @@ fn dry_run(real: Real, brain: &Brain, output: impl FnMut(String)) -> Result<(), 
         mode: Mode::DryRun,
         private: None,
         fake: false,
-        seconds: 20,
+        seconds: Some(20),
     };
     let hooks = RunHooks {
         target: FAKE_TARGET,
         user_events: user_monitor(require_monitor(Mode::DryRun, real.monitor)?),
     };
-    runner::run_with_output(CLIENT_NAME, &args, real.backends, hooks, output)
+    runner::run_with_output(CLIENT_NAME, &args, real.backends, hooks, output).map(|_| ()).map_err(|failure| failure.why)
 }
 
 /// One test: the end of it kills the desktop's portal.

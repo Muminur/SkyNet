@@ -385,6 +385,24 @@ fn an_answer_read_after_the_time_is_over_is_a_no() {
     assert!(s.screen.text().contains("no answer in time"), "{}", s.screen.text());
 }
 
+/// Without `--seconds` nothing but the person or the task ends the run: it says
+/// how to stop it, and Ctrl+C does so, also at a question.
+#[test]
+fn a_run_without_a_limit_says_how_to_stop_and_ctrl_c_does_it() {
+    use std::os::unix::process::ExitStatusExt;
+    let (url, reply) = asking_brain(60);
+    let mut args = flags(&url);
+    args.truncate(args.len() - 2); // --seconds 20
+    let mut s = Session::start(CLIENT, args, b"", None);
+    s.screen.shows("To stop: Ctrl+C in this terminal. The run lasts until the task ends");
+    s.answers(b"\x03");
+    let began = Instant::now();
+    let status = s.child.wait().unwrap();
+    assert_eq!(status.signal(), Some(2), "{status:?}: {}", s.screen.text());
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(reply.try_recv().is_err(), "no yes went out");
+}
+
 /// A shell that starts the client: what is typed at the question and not read
 /// must not become the shell's next command.
 #[test]

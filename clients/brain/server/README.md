@@ -324,7 +324,7 @@ skynet-brain doctor [--ping] [--ping-spec SPEC]...
 skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]   # replace without NEW removes the note OLD; an empty NEW is an error
 skynet-brain replay [RUN.jsonl | runs/]
 skynet-brain bench [--provider SPEC] [--provider-n N]
-skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH]   # needs the developer client skynet-windows.exe
+skynet-brain run --text TEXT [--live --private APP [--yes-live]] [--client PATH]   # needs the developer client skynet-windows.exe
 ```
 
 A serving brain writes `~/.skynet/control-<port>.json` (a loopback port, a

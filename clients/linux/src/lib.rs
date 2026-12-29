@@ -72,10 +72,28 @@ pub fn disclosure(a: &Args) -> String {
         None => "your full screen (display 1)".into(),
     };
     format!(
-        "SkyNet is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+        "SkyNet is sharing {what} with the brain at {} until this run ends.",
         a.brain
     )
+}
+
+/// Said once, before the first frame: how to stop the run, and that it has no
+/// limit of its own. `keys`: the keys that stop it anywhere, if there are any.
+pub fn how_to_stop(a: &Args, keys: Option<&str>) -> String {
+    let stop = match keys {
+        Some(keys) => format!("To stop: {keys}, or Ctrl+C in this terminal."),
+        None => "To stop: Ctrl+C in this terminal.".into(),
+    };
+    match (&a.text, a.seconds) {
+        (Some(_), None) => format!("{stop} The run lasts until the task ends (--seconds N limits it)."),
+        _ => stop,
+    }
+}
+
+/// The keys that stop a run anywhere: what a working monitor listens to.
+fn stop_keys(monitored: bool) -> Option<&'static str> {
+    let wayland = display::detect(&|k| std::env::var(k).ok()) == display::DisplayServer::Wayland;
+    monitored.then_some(if wayland { "the stop shortcut you confirmed" } else { "press Esc twice" })
 }
 
 /// The real backends for one run, with the app instance `--private` resolved
@@ -100,9 +118,11 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
 
 /// Run against the brain with the real Linux backends. `confirmer` answers
 /// what the brain asks; without one the answer is no.
-pub fn run_real(a: &Args, confirmer: Option<Confirmer>, output: impl FnMut(String)) -> Result<(), String> {
+pub fn run_real(a: &Args, confirmer: Option<Confirmer>, output: impl FnMut(String)) -> runner::Outcome {
     let real = real_backends(a.mode, a.private.as_deref())?;
+    let keys = stop_keys(real.monitor.is_some());
     let monitor = require_monitor(a.mode, real.monitor)?;
+    eprintln!("{}", how_to_stop(a, keys));
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
@@ -137,6 +157,7 @@ pub fn main() -> i32 {
     }
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+        eprintln!("{}", how_to_stop(&a, None));
         runner::run_asking(CLIENT_NAME, &a, backends, RunHooks::fake(), confirmer, print)
     } else {
         eprintln!("{}", disclosure(&a));
@@ -144,7 +165,12 @@ pub fn main() -> i32 {
     };
     ask::finish();
     let errors = std::io::stderr().is_terminal();
-    runner::exit_code(result.map_err(|e| if errors { ask::output_line(&e) } else { e }))
+    runner::exit_code(result.map_err(|mut failure| {
+        if errors {
+            failure.why = ask::output_line(&failure.why);
+        }
+        failure
+    }))
 }
 
 /// The Linux backends for this session.
@@ -308,7 +334,12 @@ mod tests {
     #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
-        assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
+        assert!(disclosure(&full).contains("full screen"));
+        let endless = runner::parse_args(&["--text".to_string(), "hi".to_string()]).unwrap();
+        assert_eq!(how_to_stop(&full, None), "To stop: Ctrl+C in this terminal.");
+        let said = how_to_stop(&endless, Some("press Esc twice"));
+        assert!(said.starts_with("To stop: press Esc twice, or Ctrl+C in this terminal. The run lasts until"), "{said}");
+        assert_eq!(stop_keys(false), None, "no monitor: no keys are promised");
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));

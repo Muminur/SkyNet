@@ -93,6 +93,26 @@ questions in a row without an answer every further one is refused, too. A
 waiting question does not use up `--seconds`. On a terminal the run's own output
 (`say:` lines and results) is cleaned the same way; a pipe gets it as it is.
 
+A run lasts until the task ends; `--seconds N` limits it. At the start the
+client says how to stop it: Ctrl+C in the terminal, Esc twice on X11, the stop
+shortcut on Wayland (the last two only when they work). `--mode background`
+needs `--private`. Results and `say:` lines are printed as they come, never
+between a question and its answer. The exit status, shared with
+`skynet-windows`, tells how a run ended; the reason of a failure is on stderr:
+
+| Status | The run |
+|---|---|
+| 0 | the task is done, or there was no `--text` (a connection check) |
+| 1 | failed: no brain, no picture of the screen, a lost connection, the app was closed, or the brain did not take the request (a missing key) |
+| 2 | bad arguments |
+| 3 | you stopped it with Esc twice or the stop shortcut |
+| 4 | the task stopped at a step that got no yes |
+| 5 | the brain stopped the task for another reason |
+| 6 | `--seconds` ran out |
+| 7 | nothing came from the brain for 10 minutes |
+
+Ctrl+C ends the program by its signal, which a shell reports as 130.
+
 While a task runs the client looks at the screen every 250 ms and right after
 each command: 50 ms after it, then every 80 ms until two looks are the same, for
 0.6 s at most (`core/src/looks.rs`). An unchanged picture is sent again only

@@ -12,7 +12,7 @@
 //! skynet-brain notes [--json] [list | add APP TEXT | replace APP OLD [NEW] | remove APP | clear]
 //! skynet-brain replay [RUN.jsonl | runs/]
 //! skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]
-//! skynet-brain run --text TEXT [--live [--yes-live] [--private APP]] [--client PATH] [--seconds N]
+//! skynet-brain run --text TEXT [--live --private APP [--yes-live]] [--client PATH] [--seconds N]
 //! ```
 //!
 //! Settings come from ~/.config/skynet/config.toml, ./skynet.toml (no keys,
@@ -47,7 +47,7 @@ const USAGE: &str = "usage: skynet-brain [--config PATH] [--host 127.0.0.1] [--p
                      \x20   (replace: without NEW the note OLD is removed; an empty NEW is an error)\n       \
                      skynet-brain replay [RUN.jsonl | runs/]\n       \
                      skynet-brain bench [capture|live] [--provider SPEC] [--provider-n N]\n       \
-                     skynet-brain run --text TEXT [--provider SPEC] [--decider SPEC] [--live [--yes-live] [--private APP]] \
+                     skynet-brain run --text TEXT [--provider SPEC] [--decider SPEC] [--live --private APP [--yes-live]] \
                      [--client PATH] [--seconds N]";
 
 fn main() {

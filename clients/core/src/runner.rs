@@ -19,7 +19,7 @@ use crate::backend::Backends;
 use crate::fakes;
 use crate::looks::Looks;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, Confirmer, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -31,7 +31,8 @@ pub struct Args {
     pub mode: Mode,
     pub private: Option<String>,
     pub fake: bool,
-    pub seconds: u64,
+    /// The most a run may take. None: it lasts until the task ends.
+    pub seconds: Option<u64>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -41,7 +42,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         mode: Mode::DryRun,
         private: None,
         fake: false,
-        seconds: 30,
+        seconds: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -51,7 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => a.seconds = Some(value()?.parse().map_err(|_| "seconds must be a number")?),
             "--fake" => a.fake = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -80,6 +81,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.mode == Mode::Drive {
         return Err("drive mode needs the consent the SkyNet app asks for; this headless client never asks".into());
     }
+    // Without an app of its own every step would be refused, one by one.
+    if a.mode == Mode::Background && a.private.is_none() {
+        return Err("Background needs one app: add --private NAME".into());
+    }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
@@ -96,16 +101,74 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 
-/// The binaries' exit code for a run: 0 when the task finished (or there was
-/// no task, only a connection check), 1 with the reason on stderr otherwise.
-/// Lines already went to stdout, so a failed task still shows its results.
-pub fn exit_code(result: Result<(), String>) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
+/// How a run ended that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The task is done, or there was none (a connection check).
+    Done,
+    /// The person stopped it (Esc twice, the stop shortcut).
+    ByPerson,
+}
+
+/// What kind of failure ended a run: each has its exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// No brain, no picture of the screen, a lost connection, the app of
+    /// Private mode closed, or the brain did not take the request.
+    Error,
+    /// The task stopped at a step that got no yes.
+    Refused,
+    /// The brain stopped the task for any other reason.
+    Stopped,
+    /// `--seconds` ran out.
+    TimeOver,
+    /// Nothing came from the brain for [`SILENT`].
+    Silent,
+}
+
+/// Why a run failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: Kind,
+    pub why: String,
+}
+
+impl Failure {
+    fn new(kind: Kind, why: impl Into<String>) -> Self {
+        Failure { kind, why: why.into() }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure::new(Kind::Error, why)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+pub type Outcome = Result<Ended, Failure>;
+
+/// The binaries' exit code for a run, with the reason of a failure on stderr.
+/// 2 is for bad arguments (the binaries' own). A documented contract
+/// (`clients/README.md`): scripts tell the ends apart by it.
+pub fn exit_code(outcome: Outcome) -> i32 {
+    let failure = match outcome {
+        Ok(Ended::Done) => return 0,
+        Ok(Ended::ByPerson) => return 3,
+        Err(failure) => failure,
+    };
+    eprintln!("error: {}", failure.why);
+    match failure.kind {
+        Kind::Error => 1,
+        Kind::Refused => 4,
+        Kind::Stopped => 5,
+        Kind::TimeOver => 6,
+        Kind::Silent => 7,
     }
 }
 
@@ -156,14 +219,14 @@ impl RunHooks {
 }
 
 /// Connect, send one request, answer the brain until the task ends or time is up.
-/// A timeout or a task the brain stopped is an error; its lines are dropped
-/// (the binaries use [`run_with_output`], which prints them first).
-pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String>, String> {
+/// A failure drops the lines (the binaries use [`run_with_output`], which
+/// prints each as it comes).
+pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String>, Failure> {
     run_with(client_name, a, backends, RunHooks::fake())
 }
 
 /// [`run`] with a real target and a user-input monitor.
-pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<Vec<String>, String> {
+pub fn run_with(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<Vec<String>, Failure> {
     let mut lines = Vec::new();
     run_with_output(client_name, a, backends, hooks, |line| lines.push(line))?;
     Ok(lines)
@@ -177,13 +240,14 @@ pub fn run_with_output(
     backends: Backends,
     hooks: RunHooks,
     output: impl FnMut(String),
-) -> Result<(), String> {
+) -> Outcome {
     run_asking(client_name, a, backends, hooks, None, output)
 }
 
 /// [`run_with_output`] with someone to ask: `confirmer` answers each step the
 /// brain wants a yes for (None: every one is refused). The time a question
-/// waits is the person's and does not count as the run's.
+/// waits is the person's and does not count as the run's. No line comes
+/// between a question and its answer: the thread that would print it asks.
 pub fn run_asking(
     client_name: &str,
     a: &Args,
@@ -191,16 +255,14 @@ pub fn run_asking(
     hooks: RunHooks,
     confirmer: Option<Confirmer>,
     mut output: impl FnMut(String),
-) -> Result<(), String> {
+) -> Outcome {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
-        return Err(TASK_TIMEOUT.into());
+    if a.text.is_some() && a.seconds == Some(0) {
+        return Err(Failure::new(Kind::TimeOver, TASK_TIMEOUT));
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
-    if confirmer.is_some() {
-        cfg.confirm = ConfirmPolicy::Ask;
-    }
+    cfg.confirm = ConfirmPolicy::Ask;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -222,38 +284,24 @@ pub fn run_asking(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
-    let waited = Rc::new(Cell::new(Duration::ZERO));
-    if let Some(mut confirmer) = confirmer {
-        let waited = waited.clone();
-        c.set_confirmer(Box::new(move |request, stop| {
-            let asked = Instant::now();
-            let approved = confirmer(request, stop);
-            waited.set(waited.get() + asked.elapsed());
-            approved
-        }));
-    }
+    let asked = Rc::new(Asked::default());
+    let (tally, mut confirmer) = (asked.clone(), confirmer);
+    c.set_confirmer(Box::new(move |request, stop| {
+        let began = Instant::now();
+        let approved = confirmer.as_mut().is_some_and(|ask| ask(request, stop));
+        tally.waited.set(tally.waited.get() + began.elapsed());
+        tally.refused.set(!approved);
+        approved
+    }));
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    let outcome = ask(&mut c, a.text.as_deref(), Duration::from_secs(a.seconds), &waited)?;
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
+    let budget = a.seconds.map_or(Duration::MAX, Duration::from_secs);
+    let mut lines = Lines::default();
+    let outcome = ask(&mut c, a.text.as_deref(), budget, &asked, &mut |c| lines.new_ones(c).into_iter().for_each(&mut output));
+    // Exit: let go of anything the agent still holds (the Drop does it too;
+    // this one reports what was released).
     let released = c.release_input();
-    // The session keeps the newest ones only.
-    let (results, said) = c.dropped();
-    if results > 0 || said > 0 {
-        output(format!("earlier output is not shown: {results} result(s), {said} sentence(s)"));
-    }
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
+    lines.new_ones(&c).into_iter().for_each(&mut output);
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
     }
@@ -263,45 +311,93 @@ pub fn run_asking(
     outcome
 }
 
-/// Send the request with the first picture, and wait for its task. The outer
-/// error: the request did not go out. `waited`: how long questions have waited
-/// for the person so far; it does not use up `budget`.
+/// What the brain's questions did to the run.
+#[derive(Default)]
+struct Asked {
+    /// How long they waited for the person so far.
+    waited: Cell<Duration>,
+    /// The last one got no yes.
+    refused: Cell<bool>,
+}
+
+/// Which results and sentences of the session were printed.
+#[derive(Default)]
+struct Lines {
+    results: usize,
+    said: usize,
+}
+
+impl Lines {
+    /// A line for each result and sentence since the last call. The session
+    /// keeps the newest ones only: what is gone already is counted.
+    fn new_ones<T: Transport>(&mut self, c: &Client<T>) -> Vec<String> {
+        let (results, said) = c.dropped();
+        let (lost_results, lost_said) = (results.saturating_sub(self.results), said.saturating_sub(self.said));
+        let mut out = Vec::new();
+        if lost_results > 0 || lost_said > 0 {
+            out.push(format!("earlier output is not shown: {lost_results} result(s), {lost_said} sentence(s)"));
+        }
+        let new = c.said.get(self.said.saturating_sub(said)..).unwrap_or_default();
+        out.extend(new.iter().map(|s| format!("say: {s}")));
+        let line = |r: &CommandResult| format!("{} ok={} {}", r.cmd_id, r.ok, r.error.as_deref().unwrap_or_default());
+        out.extend(c.results_since(self.results).iter().map(line));
+        (self.results, self.said) = (c.results_mark(), said + c.said.len());
+        out
+    }
+}
+
+/// Send the request with the first picture, and wait for its task. The time
+/// questions wait does not use up `budget`. `tell` is called after each
+/// message, to print what is new.
 fn ask<T: Transport>(
     c: &mut Client<T>,
     text: Option<&str>,
     budget: Duration,
-    waited: &Cell<Duration>,
-) -> Result<Result<(), String>, String> {
+    asked: &Asked,
+    tell: &mut dyn FnMut(&Client<T>),
+) -> Outcome {
     let start = Instant::now();
     first_frame(c, || start.elapsed())?;
     // A stop ends the look it falls into, which is no failure of the look.
     c.poll_user()?;
     match text {
-        None => Ok(Ok(())), // a connection check
-        Some(_) if c.stopped() => Ok(Ok(())), // Esc twice before the request went out
+        Some(_) if c.stopped() => Ok(Ended::ByPerson), // Esc twice before the request went out
+        None => Ok(Ended::Done), // a connection check
         Some(text) => {
             c.send_text(text)?;
-            let (start, before) = (Instant::now(), waited.get());
-            let ran = || start.elapsed().saturating_sub(waited.get().saturating_sub(before));
-            Ok(wait_for_task(c, budget, ran))
+            let (start, before) = (Instant::now(), asked.waited.get());
+            let ran = || start.elapsed().saturating_sub(asked.waited.get().saturating_sub(before));
+            wait_for_task(c, budget, asked, ran, tell)
         }
     }
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
-/// pressed Esc twice (their own stop, reported as a line); an error when the
-/// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`. When the app of Private mode
-/// exits, the task may have been to close it: the brain gets [`AFTER_CLOSE`]
-/// to say so, and nothing is looked at any more.
+/// pressed Esc twice. A failure when the brain stopped the task or did not
+/// take the request (an error and no word of a task), when it says nothing
+/// for [`SILENT`], or when `budget` ran out. Polls take the remaining budget,
+/// so a huge `--seconds` never overflows an `Instant`. When the app of Private
+/// mode exits, the task may have been to close it: the brain gets
+/// [`AFTER_CLOSE`] to say so, and nothing is looked at any more.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    asked: &Asked,
     mut elapsed: impl FnMut() -> Duration,
-) -> Result<(), String> {
+    tell: &mut dyn FnMut(&Client<T>),
+) -> Outcome {
     let mut captures = Captures::default();
     // When the app was found to have exited.
     let mut closed: Option<Duration> = None;
+    // When the brain last said something.
+    let mut heard = Duration::ZERO;
+    // It took the request: an error then comes with the end of the task.
+    let mut taken = false;
+    // When its first error came.
+    let mut failed_at: Option<Duration> = None;
+    let mut last_error: Option<String> = None;
+    // How many commands had run when a step was refused last.
+    let mut refused_at: Option<usize> = None;
     loop {
         let now = elapsed();
         if now >= budget {
@@ -309,23 +405,44 @@ fn wait_for_task<T: Transport>(
         }
         c.poll_user()?;
         if c.stopped() {
-            return Ok(());
+            return Ok(Ended::ByPerson);
         }
         let done = c.results_mark();
         let wait = if closed.is_some() { PUMP.min(budget - now) } else { captures.wait(now, budget) };
         let event = c.pump(wait)?;
+        tell(c);
         if c.stopped() {
-            return Ok(()); // Esc twice while a batch ran
+            return Ok(Ended::ByPerson); // Esc twice while a batch ran
         }
-        if let Some(BrainEvent::TaskUpdated(t)) = event {
-            match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
+        let answered = event.is_some();
+        match event {
+            Some(BrainEvent::TaskUpdated(t)) => {
+                taken = true;
+                match t.state.as_str() {
+                    "done" => return Ok(Ended::Done),
+                    "stopped" => {
+                        let refused = refused_at == Some(c.results_mark());
+                        let mut why = String::from(if refused { "task stopped: a step got no yes" } else { "task stopped" });
+                        if let Some(e) = last_error.filter(|_| !refused) {
+                            why = format!("{why}: {}", e.strip_prefix("Task stopped: ").unwrap_or(&e));
+                        }
+                        return Err(Failure::new(if refused { Kind::Refused } else { Kind::Stopped }, why));
+                    }
+                    _ => {}
+                }
             }
+            Some(BrainEvent::Error(e)) => {
+                failed_at.get_or_insert(now);
+                last_error = Some(e.message);
+            }
+            Some(BrainEvent::ConfirmRequest(_)) => refused_at = asked.refused.get().then(|| c.results_mark()),
+            _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
+        if answered {
+            heard = now;
+        }
         if now >= budget {
             break;
         }
@@ -334,6 +451,16 @@ fn wait_for_task<T: Transport>(
                 break;
             }
             continue;
+        }
+        if !taken
+            && let (Some(at), Some(why)) = (failed_at, &last_error)
+            && now.saturating_sub(at) >= TASK_FOLLOWS
+        {
+            return Err(Failure::new(Kind::Error, format!("the brain did not take the request: {why}")));
+        }
+        if now.saturating_sub(heard) >= SILENT {
+            let why = format!("the brain stopped answering: nothing came from it for {} minutes", SILENT.as_secs() / 60);
+            return Err(Failure::new(Kind::Silent, why));
         }
         if c.results_mark() > done {
             captures.looks.command_ran(now);
@@ -347,7 +474,7 @@ fn wait_for_task<T: Transport>(
             }
         }
     }
-    Err(if closed.is_some() { TARGET_CLOSED } else { TASK_TIMEOUT }.into())
+    Err(if closed.is_some() { TARGET_CLOSED.into() } else { Failure::new(Kind::TimeOver, TASK_TIMEOUT) })
 }
 
 /// The first picture, which the request goes with. A backend may not have one
@@ -374,6 +501,12 @@ fn first_frame<T: Transport>(c: &mut Client<T>, mut elapsed: impl FnMut() -> Dur
 
 /// One wait for the brain, so Esc twice is seen soon.
 const PUMP: Duration = Duration::from_millis(100);
+/// An error may come just before the word that its task began or stopped. With
+/// no such word after this long there is no task (a missing key, for one).
+const TASK_FOLLOWS: Duration = Duration::from_secs(2);
+/// A brain that says nothing for this long will not end the task any more: its
+/// own limits for one answer of the model are far shorter.
+pub const SILENT: Duration = Duration::from_secs(600);
 /// Captures may fail for this long before the run ends, and this often: a
 /// long command between two looks does not make two failures a lasting one.
 const FAILING_AT_MOST: Duration = Duration::from_secs(5);
@@ -475,6 +608,17 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    /// `wait_for_task` with nobody asked and nothing printed.
+    fn wait(c: &mut Client<MemTransport>, budget: Duration, clock: impl FnMut() -> Duration) -> Result<(), String> {
+        match wait_for_task(c, budget, &Asked::default(), clock, &mut |_| ()) {
+            Ok(ended) => {
+                assert_eq!(ended == Ended::ByPerson, c.stopped());
+                Ok(())
+            }
+            Err(failure) => Err(failure.why),
+        }
+    }
+
     #[test]
     fn refresh_only_while_the_task_is_pending() {
         let check = |states: &[&str], seconds, expected, frames| {
@@ -502,7 +646,7 @@ mod tests {
             // The first read passes the refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait(&mut c, budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -578,7 +722,7 @@ mod tests {
             task(&mut brain, state);
         }
         assert_eq!(
-            wait_for_task(&mut c, Duration::from_secs(60), ticking(300)),
+            wait(&mut c, Duration::from_secs(60), ticking(300)),
             Ok(())
         );
         assert!(*grabs.borrow() >= 2, "looked again after the failure");
@@ -588,7 +732,7 @@ mod tests {
     #[test]
     fn a_screen_that_stays_unreadable_ends_the_run_after_a_while() {
         let (mut c, _brain, grabs) = flaky(&["no window"; 1000]);
-        let e = wait_for_task(&mut c, Duration::from_secs(600), ticking(300)).unwrap_err();
+        let e = wait(&mut c, Duration::from_secs(600), ticking(300)).unwrap_err();
         assert!(e.contains("no window") && e.contains("5 s"), "{e}");
         assert!((2..=20).contains(&*grabs.borrow()), "{} tries", grabs.borrow());
     }
@@ -617,7 +761,7 @@ mod tests {
         let ended = format!("{SHARING_ENDED}: the portal restarted");
         let (mut c, _brain, grabs) = flaky(&[&ended]);
         assert_eq!(
-            wait_for_task(&mut c, Duration::from_secs(600), ticking(300)),
+            wait(&mut c, Duration::from_secs(600), ticking(300)),
             Err(ended),
             "with the reason"
         );
@@ -674,8 +818,8 @@ mod tests {
                 }
             });
             c.set_user_monitor(Box::new(move || std::mem::take(&mut *pressed.borrow_mut())));
-            let outcome = ask(&mut c, Some("open the file"), Duration::from_millis(1), &Cell::default()).unwrap();
-            assert_eq!(outcome, if stops { Ok(()) } else { Err(TASK_TIMEOUT.into()) });
+            let outcome = ask(&mut c, Some("open the file"), Duration::from_millis(1), &Asked::default(), &mut |_| ());
+            assert_eq!(outcome, if stops { Ok(Ended::ByPerson) } else { Err(Failure::new(Kind::TimeOver, TASK_TIMEOUT)) });
             assert_eq!(*h.grabs.borrow(), 1, "the stop came with the first look");
             assert_eq!(c.stopped(), stops);
             let mut asked = false;
@@ -695,7 +839,7 @@ mod tests {
             if exits {
                 h.alive.borrow_mut().clear();
             }
-            let ended = wait_for_task(&mut c, Duration::from_secs(30), ticking(300));
+            let ended = wait(&mut c, Duration::from_secs(30), ticking(300));
             assert_eq!(ended, Err(if exits { TARGET_CLOSED } else { TASK_TIMEOUT }.into()));
             assert_eq!(first_frame(&mut c, ticking(400)).is_err(), exits);
         }
@@ -724,7 +868,7 @@ mod tests {
             brain.send_text(encode(ev::COMMANDS, None, 1.0, 1, &cmd)).unwrap();
             h.alive.borrow_mut().clear();
             let mut now = Duration::ZERO;
-            let ended = wait_for_task(&mut c, Duration::from_secs(60), || {
+            let ended = wait(&mut c, Duration::from_secs(60), || {
                 now += Duration::from_millis(500);
                 if now == Duration::from_secs(3) {
                     match then {
@@ -819,7 +963,7 @@ mod tests {
         task(&mut brain, "done");
         // 60 ms pass between any two readings of the clock: without the
         // command the first look would come at 250 ms, after the task ended.
-        assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
+        assert_eq!(wait(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
         assert_eq!(c.results.len(), 1);
         assert_eq!(*grabs.borrow(), 2);
     }
@@ -840,7 +984,7 @@ mod tests {
         brain.send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 10, &cmds(1000, 1))).unwrap();
         task(&mut brain, "active");
         task(&mut brain, "done");
-        assert_eq!(wait_for_task(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
+        assert_eq!(wait(&mut c, Duration::from_secs(60), ticking(60)), Ok(()));
         assert_eq!((c.results.len(), c.dropped()), (1000, (1, 0)));
         assert_eq!(*grabs.borrow(), 2, "looked right after it");
     }
@@ -862,7 +1006,9 @@ mod tests {
                 let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                 if v["type"] == ev::INPUT_TEXT_APPEND {
                     let asked = json!({"confirm_id": "k", "cmd_id": "c_1", "summary": "click 1 1", "countdown_s": 60});
+                    say(&mut ws, ev::SAY, &json!({"text": "before"}));
                     say(&mut ws, ev::CONFIRM_REQUEST, &asked);
+                    say(&mut ws, ev::SAY, &json!({"text": "during"}));
                 } else if v["type"] == ev::CONFIRM_REPLY {
                     std::thread::sleep(Duration::from_millis(500));
                     say(&mut ws, ev::TASK_UPDATED, &json!({"task_id": 1, "state": "done", "title": "test"}));
@@ -889,9 +1035,163 @@ mod tests {
                 answer
             }))
         };
-        assert_eq!(run(slow(true)), (Ok(()), true));
-        assert_eq!(run(slow(false)), (Ok(()), false));
-        assert_eq!(run(None), (Ok(()), false), "nobody to ask: refused");
+        assert_eq!(run(slow(true)), (Ok(Ended::Done), true));
+        assert_eq!(run(slow(false)), (Ok(Ended::Done), false));
+        assert_eq!(run(None), (Ok(Ended::Done), false), "nobody to ask: refused");
+    }
+
+    fn failure(outcome: Outcome) -> (Kind, String) {
+        let f = outcome.unwrap_err();
+        (f.kind, f.why)
+    }
+
+    fn event(brain: &mut MemTransport, kind: &str, data: serde_json::Value) {
+        brain.send_text(encode(kind, Some("s_1"), 1.0, 50, &data)).unwrap();
+    }
+
+    fn until_the_end(c: &mut Client<MemTransport>, asked: &Asked, step: u64) -> Outcome {
+        wait_for_task(c, Duration::MAX, asked, ticking(step), &mut |_| ())
+    }
+
+    #[test]
+    fn without_seconds_a_run_lasts_until_the_task_ends() {
+        assert_eq!(parse_args(&s(&["--text", "hi"])).unwrap().seconds, None);
+        assert_eq!(parse_args(&s(&["--text", "hi", "--seconds", "7"])).unwrap().seconds, Some(7));
+        let (mut c, mut brain, _) = flaky(&[]);
+        // Hours of work: a word from the brain now and then, and the end.
+        for _ in 0..40 {
+            task(&mut brain, "active");
+        }
+        task(&mut brain, "done");
+        assert_eq!(until_the_end(&mut c, &Asked::default(), 200_000), Ok(Ended::Done));
+    }
+
+    #[test]
+    fn a_silent_brain_ends_a_run_without_a_cap() {
+        let (mut c, mut brain, _) = flaky(&[]);
+        task(&mut brain, "active");
+        let (kind, why) = failure(until_the_end(&mut c, &Asked::default(), 20_000));
+        assert_eq!((kind, why.contains("stopped answering"), why.contains("10 minutes")), (Kind::Silent, true, true), "{why}");
+        // The cap still comes first when it is shorter.
+        let short = wait_for_task(&mut c, Duration::from_secs(60), &Asked::default(), ticking(20_000), &mut |_| ());
+        assert_eq!(failure(short), (Kind::TimeOver, TASK_TIMEOUT.into()));
+    }
+
+    #[test]
+    fn an_error_before_any_task_ends_the_run_with_its_reason() {
+        let no_key = json!({"code": "missing_key", "message": "No key for OpenAI."});
+        let (mut c, mut brain, _) = flaky(&[]);
+        event(&mut brain, ev::ERROR, no_key.clone());
+        let ended = failure(until_the_end(&mut c, &Asked::default(), 500));
+        assert_eq!(ended, (Kind::Error, "the brain did not take the request: No key for OpenAI.".into()));
+        // With a task the error is news of that task: its end follows.
+        for (end, outcome) in [
+            ("done", Ok(Ended::Done)),
+            ("stopped", Err(Failure::new(Kind::Stopped, "task stopped: No key for OpenAI."))),
+        ] {
+            for error_first in [false, true] {
+                let (mut c, mut brain, _) = flaky(&[]);
+                if error_first {
+                    event(&mut brain, ev::ERROR, no_key.clone());
+                }
+                task(&mut brain, "active");
+                if !error_first {
+                    event(&mut brain, ev::ERROR, no_key.clone());
+                }
+                task(&mut brain, end);
+                assert_eq!(until_the_end(&mut c, &Asked::default(), 1000), outcome, "{error_first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_that_ends_at_a_refused_step_says_so() {
+        for (answer, more, kind) in [(false, false, Kind::Refused), (true, false, Kind::Stopped), (false, true, Kind::Stopped)] {
+            let (mut c, mut brain, _) = flaky(&[]);
+            c.capture_once().unwrap();
+            let asked = Asked::default();
+            asked.refused.set(!answer);
+            task(&mut brain, "active");
+            event(&mut brain, ev::CONFIRM_REQUEST, json!({"confirm_id": "k", "cmd_id": "c_1", "summary": "press #1", "countdown_s": 60}));
+            if more {
+                // It went on another way after the no.
+                event(&mut brain, ev::COMMANDS, json!({"cmds": [{"cmd_id": "c_2", "line": "click 10 10", "frame_seq": 1}]}));
+            }
+            event(&mut brain, ev::ERROR, json!({"code": "denied", "message": "Task stopped: command failed or denied"}));
+            task(&mut brain, "stopped");
+            let (ended, why) = failure(until_the_end(&mut c, &asked, 1));
+            assert_eq!(ended, kind, "{why}");
+            let says = if kind == Kind::Refused { "a step got no yes" } else { "task stopped: command failed or denied" };
+            assert!(why.ends_with(says), "{why}");
+        }
+    }
+
+    #[test]
+    fn each_end_has_its_exit_code() {
+        let failed = |kind| Err(Failure::new(kind, "why"));
+        assert_eq!(exit_code(Ok(Ended::Done)), 0);
+        assert_eq!(exit_code(failed(Kind::Error)), 1);
+        assert_eq!(exit_code(Ok(Ended::ByPerson)), 3); // 2: bad arguments
+        assert_eq!(exit_code(failed(Kind::Refused)), 4);
+        assert_eq!(exit_code(failed(Kind::Stopped)), 5);
+        assert_eq!(exit_code(failed(Kind::TimeOver)), 6);
+        assert_eq!(exit_code(failed(Kind::Silent)), 7);
+    }
+
+    #[test]
+    fn lines_are_printed_as_they_come() {
+        let (mut c, mut brain, _) = flaky(&[]);
+        c.capture_once().unwrap();
+        let cmd = |n: u32| json!({"cmds": [{"cmd_id": format!("c_{n}"), "line": "click 10 10", "frame_seq": 1}]});
+        event(&mut brain, ev::SAY, json!({"text": "one"}));
+        event(&mut brain, ev::COMMANDS, cmd(1));
+        event(&mut brain, ev::SAY, json!({"text": "two"}));
+        let (mut lines, mut calls) = (Lines::default(), Vec::new());
+        // The task has not ended: the time is over first.
+        let over = wait_for_task(&mut c, Duration::from_secs(3), &Asked::default(), ticking(100), &mut |c| {
+            let new = lines.new_ones(c);
+            if !new.is_empty() {
+                calls.push(new);
+            }
+        });
+        assert_eq!(failure(over).0, Kind::TimeOver);
+        assert_eq!(calls, [["say: one"], ["c_1 ok=true "], ["say: two"]], "one call each, in their order");
+        assert!(lines.new_ones(&c).is_empty(), "each once");
+        // More in one batch than the session keeps.
+        let many: Vec<_> = (0..1002).map(|i| json!({"cmd_id": format!("d_{i}"), "line": "click 10 10", "frame_seq": 1})).collect();
+        event(&mut brain, ev::COMMANDS, json!({"cmds": many}));
+        c.pump(Duration::from_secs(5)).unwrap();
+        let new = lines.new_ones(&c);
+        assert_eq!((new.len(), new[0].as_str()), (1001, "earlier output is not shown: 2 result(s), 0 sentence(s)"));
+    }
+
+    /// What came before a question is on the screen before it, and nothing
+    /// comes between it and its answer.
+    #[test]
+    fn no_line_is_printed_while_a_question_waits() {
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let (url, brain) = asking_brain();
+        let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi"])).unwrap();
+        let (asked, printed) = (order.clone(), order.clone());
+        let confirmer: Confirmer = Box::new(move |_, _| {
+            asked.borrow_mut().push("question".to_string());
+            std::thread::sleep(Duration::from_millis(500)); // "during" arrives meanwhile
+            asked.borrow_mut().push("answer".to_string());
+            true
+        });
+        let ran = run_asking("test", &a, fakes::backends(None).0, RunHooks::fake(), Some(confirmer), |l| printed.borrow_mut().push(l));
+        assert_eq!(ran, Ok(Ended::Done));
+        assert!(brain.join().unwrap());
+        assert_eq!(order.borrow()[1..], ["say: before", "question", "answer", "say: during"]);
+    }
+
+    #[test]
+    fn background_without_an_app_is_refused_at_start() {
+        let e = parse_args(&s(&["--mode", "background", "--text", "hi"])).unwrap_err();
+        assert_eq!(e, "Background needs one app: add --private NAME");
+        for mode in ["dry-run", "guide"] {
+            assert!(parse_args(&s(&["--mode", mode, "--text", "hi"])).is_ok());
+        }
     }
 
     #[test]

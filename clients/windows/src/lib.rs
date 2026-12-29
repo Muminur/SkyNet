@@ -57,7 +57,7 @@ pub fn disclosure(a: &Args) -> String {
         "SkyNet is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach SkyNet while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         click another window first, or press Ctrl+C in this terminal.",
         a.brain
     )
 }
@@ -85,7 +85,7 @@ pub fn main() -> i32 {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, output: impl FnMut(String)) -> runner::Outcome {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == skynet_client_core::protocol::Mode::Background)?;
@@ -100,7 +100,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(_: &Args, _: impl FnMut(String)) -> runner::Outcome {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -131,6 +131,7 @@ mod tests {
         assert!(
             real(&runner::parse_args(&[]).unwrap(), |_| {})
                 .unwrap_err()
+                .why
                 .contains("Windows only")
         );
     }
