@@ -15,7 +15,7 @@ use skynet_gate::rules::{
 };
 use skynet_gate::{Action, Platform};
 use skynet_lines::Command;
-use skynet_lines::commands::{NAME_KEYS, element_name, quote};
+use skynet_lines::commands::{NAME_KEYS, element_name, format_command, quote};
 use skynet_lines::elements::element_role;
 use serde_json::{Map, Value};
 
@@ -125,6 +125,25 @@ pub fn command_element(cmd: &Command) -> Option<&Map<String, Value>> {
         return None;
     }
     cmd.args.get("element").and_then(Value::as_object)
+}
+
+/// The line as a question to the user shows it: without what the model wrote
+/// after it (`double 640 315 (button "Cancel")`), which would read as what
+/// SkyNet itself found there.
+pub fn question_line(cmd: &Command) -> String {
+    match cmd.verb.as_str() {
+        "move" | "double" | "drag" | "scroll" | "inspect" | "copy" => format_command(cmd),
+        // No note: all of it is typed.
+        "type" | "open" if cmd.raw.ends_with(')') => {
+            format!("{} {}", cmd.verb, quote(cmd.args.get("text").and_then(Value::as_str).unwrap_or_default()))
+        }
+        "press" | "hold" | "release" if !cmd.raw.contains('+') => {
+            let words: Vec<&str> = cmd.raw.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+            let mouse = words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("mouse"));
+            words[..words.len().min(if mouse { 3 } else { 2 })].join(" ")
+        }
+        _ => cmd.raw.clone(),
+    }
 }
 
 fn text_of(el: &Map<String, Value>, k: &str) -> String {
@@ -766,6 +785,26 @@ mod tests {
         match parse_line(line, Some(1280), Some(720), 0, None, false) {
             Some(Parsed::Command(c)) => c,
             other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    /// What the model wrote after a line is not shown as SkyNet's finding.
+    #[test]
+    fn a_question_has_none_of_the_models_notes() {
+        for (line, asked) in [
+            ("double 640 315 (button \"Cancel\")", "double 640 315"),
+            ("drag 1 2 3 4 Cancel", "drag 1 2 3 4"),
+            ("scroll 5 5 0 300 (list)", "scroll 5 5 0 300"),
+            ("press enter (button \"Cancel\")", "press enter"),
+            ("hold mouse right (x)", "hold mouse right"),
+            ("hold shift, (x)", "hold shift"),
+            // All of this is typed.
+            ("type hi (button \"Cancel\")", "type \"hi (button \\\"Cancel\\\")\""),
+            ("type \"a (b)\"", "type \"a (b)\""),
+            ("press ctrl + a", "press ctrl + a"),
+            ("click 1 2 right", "click 1 2 right"),
+        ] {
+            assert_eq!(question_line(&cmd(line)), asked, "{line}");
         }
     }
 

@@ -232,7 +232,8 @@ pub struct Client<T: Transport> {
     forgot: Option<Instant>,
     /// The person asked for something since the last stop.
     requested: bool,
-    /// When the person last sent a request or answered a question.
+    /// When the person last sent a request, answered a question or talked to
+    /// Live.
     asked: Option<Instant>,
     /// When their input was last read: what is read next came after that.
     polled: Option<Instant>,
@@ -1066,6 +1067,17 @@ impl<T: Transport> Client<T> {
         Ok(Some(event))
     }
 
+    /// The event that has just come (the newest of `events`) tells of the
+    /// person's speech to Live.
+    fn of_user(&self, kind: &str) -> bool {
+        let who = match kind {
+            ev::LIVE_ACTIVITY => "who",
+            ev::LIVE_TRANSCRIPT => "role",
+            _ => return false,
+        };
+        self.events.back().is_some_and(|(_, data)| data[who] == "user")
+    }
+
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
             BrainEvent::SessionCreated(c) => {
@@ -1116,6 +1128,13 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => {
                 self.said.push(s.text.clone());
                 self.said_dropped += keep_newest(&mut self.said);
+            }
+            // Said to Live: a request, like one that was typed. While something
+            // runs, late words (or its own voice in the microphone) are none.
+            BrainEvent::Other(kind) if self.of_user(kind) => {
+                if !self.planning && !self.acting && self.queue.is_empty() {
+                    self.asked = Some(Instant::now());
+                }
             }
             // The brain writes a line that enters keys masked in its messages
             // (its stop message included), so the message is kept: the

@@ -2097,7 +2097,11 @@ impl Brain {
         // A line that enters a password field is asked about masked: the text is the user's secret
         // (the app's pill is built from this summary, so it shows dots too). So is `type #N`: its
         // element may be a password field by now, which only the client tells when it acts.
-        let line = if cmd.verb == "el_type" { crate::redact::masked_entry(cmd) } else { self.raw_of(cmd) };
+        let line = match self.secure_lines.get(&cmd.raw) {
+            _ if cmd.verb == "el_type" => crate::redact::masked_entry(cmd),
+            Some(masked) => masked.clone(),
+            None => crate::gate::question_line(cmd),
+        };
         let what = if !target.is_empty() {
             format!("{line} ({target})")
         } else if let Some(el) = command_element(cmd) {
