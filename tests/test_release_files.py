@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -271,6 +273,152 @@ def test_release_yml_uploads_only_what_the_smoke_test_ran():
         assert (": write" in job) == (name == "release"), name
     assert not re.search(r"cargo|make |\./\.github/actions", JOBS["release"])
     assert "secrets." not in WORKFLOW
+
+
+# ---------------------------------------------------------------- code signing on Windows
+WINDOWS = ROOT / "packaging" / "windows"
+SIGN = (WINDOWS / "sign.ps1").read_text(encoding="utf-8")
+
+
+def in_order(text: str, *steps: str) -> bool:
+    places = [text.index(step) for step in steps]
+    return places == sorted(places)
+
+
+def test_signing_order_is_exes_msi_engine_bundle():
+    """Each goes into the next one, and a signature covers what is inside."""
+    msi = (ROOT / "clients" / "scripts" / "build-msi.ps1").read_text(encoding="utf-8")
+    assert in_order(
+        msi,
+        "Copy-Item $brainExe (Join-Path $stage 'skynet-brain.exe')",
+        "& $sign -Mode $Signing -Files $appExe, (Join-Path $stage 'skynet-brain.exe')",
+        "if ($NoMsi) {\n    Write-Host",
+        "Invoke-Checked 'wix build' 'wix' $wixArgs",
+        "& $sign -Mode $Signing -Files $msi",
+        "$hash = (Get-FileHash -Algorithm SHA256 $msi).Hash",
+    )
+    setup = (WINDOWS / "build-setup.ps1").read_text(encoding="utf-8")
+    assert in_order(
+        setup,
+        "'-Speech', '-Signing', $Signing)",
+        "$code = Set-PackageCode $modelMsi",  # it writes to the file
+        "& $sign -Mode $Signing -Files $modelMsi",
+        'Invoke-Checked "wix build ($($variant.Name))"',
+        "& $sign -Mode $Signing -Bundle $exe",
+        "Copy-Item $exe (Join-Path $dist $variant.Name)",
+        "$all = @('skynet.exe', 'skynet-brain.exe'",
+        "& $sign -Mode $Signing -Check -Files $all",
+        "$sums = $built",
+    )
+    assert "+ @($appMsi, $modelMsi) + @($built | ForEach-Object { $_.FullName })" in setup
+    bundle = SIGN.split("function Add-BundleSignature {", 1)[1].split("\n}\n", 1)[0]
+    assert in_order(bundle, "wix burn detach", "Add-Signature $engine", "wix burn reattach", "Add-Signature $whole")
+    for script in (msi, setup):
+        assert "[ValidateSet('none', 'test')][string]$Signing = 'none'" in script
+
+
+def test_the_trial_checks_what_is_installed_and_what_windows_keeps():
+    smoke = (ROOT / "scripts" / "ci" / "smoke-setup.ps1").read_text(encoding="utf-8")
+    files = "$Setup, $Msi, $ModelMsi, $app, $brain, $kept, $keptMsi[0].FullName"
+    assert f"& $sign -Mode $Signing -Check -Files {files}" in smoke
+    assert smoke.count("Assert-Installed $Version\nAssert-SignedAlike\n") == 2  # a first install, and an upgrade
+
+
+def test_a_published_release_is_never_built_in_test_mode():
+    """Three locks: the workflow asks for it on a pull request only, sign.ps1
+    refuses every other run, and release.py refuses such a setup."""
+    assert WORKFLOW.count("&& 'test' ||") == 1
+    assert "      SIGNING: ${{ github.event_name == 'pull_request' && 'test' || 'none' }}\n" in JOBS["setup"]
+    assert "pull_request" not in PUBLISHES
+    assert JOBS["setup"].count("-Signing $env:SIGNING") == 2
+    tried = JOBS["setup"].split("-Mode test -SelfTest", 1)[0].rsplit("      - name:", 1)[1]
+    assert "        if: github.event_name == 'pull_request'\n" in tried and WORKFLOW.count("-Mode test") == 1
+    # Before a certificate is made, and no other line makes one.
+    assert SIGN.count("New-SelfSignedCertificate") == 1
+    assert in_order(SIGN, "    if ($Mode -eq 'test') {\n        Assert-DryRun\n", "New-SelfSignedCertificate")
+    release = (ROOT / "scripts" / "ci" / "release.py").read_text(encoding="utf-8")
+    name = re.search(r"^\$TestSigner = '(.+)'$", SIGN, re.M).group(1)
+    assert f'TEST_SIGNER = b"{name}"' in release
+
+
+def test_no_certificate_is_ever_trusted_or_left():
+    scripts = [*WINDOWS.glob("*.ps1"), *(ROOT / "scripts" / "ci").glob("*.ps1"), ROOT / "clients/scripts/build-msi.ps1"]
+    for path in scripts:
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(
+            r"Import-(Pfx)?Certificate|certutil|X509Store|(Trusted)?Root\b.*Cert|Cert:.*Root", text, re.I
+        )
+        assert not re.search(r"\bTrustedPublisher\b|AuthRoot|Export-PfxCertificate", text, re.I), path.name
+    assert re.findall(r"CertStoreLocation = '(.+)'", SIGN) == [r"Cert:\CurrentUser\My"]
+    after = SIGN[SIGN.index("$certificate = New-SelfSignedCertificate") :]
+    assert in_order(
+        after, "try {", "} finally {", "-DeleteKey", "Get-TestCertificate | Remove-Item", "is still in a store"
+    )
+
+
+on_windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell checks the signatures")
+
+
+def sign_ps1(arguments: str, **env: str) -> subprocess.CompletedProcess:
+    return powershell(f"& '{WINDOWS / 'sign.ps1'}' {arguments}", **env)
+
+
+def powershell(command: str, **env: str) -> subprocess.CompletedProcess:
+    # Not this run's own: on GitHub Actions this test may itself run for a pull request.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+    start = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command]
+    return subprocess.run(start, env=clean | env, capture_output=True, text=True, timeout=120)
+
+
+@on_windows
+def test_signing_on_and_an_unsigned_file_fails(tmp_path):
+    """Or off, and a signed one: a release is signed whole or not at all."""
+    unsigned = tmp_path / "unsigned.exe"
+    code = "class P { static void Main() {} }"
+    made = powershell(f"Add-Type -OutputAssembly '{unsigned}' -OutputType ConsoleApplication -TypeDefinition '{code}'")
+    assert unsigned.exists(), made.stderr
+    signed = tmp_path / "signed.dll"
+    shutil.copy(Path(sys.base_prefix) / "vcruntime140.dll", signed)  # by Microsoft
+
+    def check(mode: str, *files: Path) -> tuple[bool, str]:
+        done = sign_ps1(f"-Mode {mode} -Check -Files " + ", ".join(f"'{f}'" for f in files))
+        return done.returncode == 0, " ".join((done.stdout + done.stderr).split())
+
+    ok, said = check("none", unsigned)
+    assert ok, said
+    for mode, files, wrong in (
+        ("none", (unsigned, signed), "signed.dll"),
+        ("test", (unsigned,), "unsigned.exe"),
+        ("test", (signed,), "signed.dll"),  # not by the certificate of this mode
+        ("none", (unsigned, tmp_path / "gone.exe"), "gone.exe"),
+    ):
+        ok, said = check(mode, *files)
+        assert not ok and wrong in said.replace(" ", ""), (mode, said)
+
+
+@on_windows
+@pytest.mark.parametrize(
+    "event, ref, actions",
+    [
+        ("push", "refs/tags/v1.2.3", "true"),
+        ("push", "refs/heads/main", "true"),
+        ("workflow_dispatch", "refs/tags/v1.2.3", "true"),
+        ("workflow_dispatch", "refs/heads/work", "true"),
+        ("pull_request", "refs/tags/v1.2.3", "true"),
+        ("pull_request_target", "refs/pull/1/merge", "true"),
+        ("pull_request", "refs/pull/1/merge", ""),
+        ("", "", ""),  # somebody's own PC
+    ],
+)
+def test_the_test_certificate_is_refused_outside_a_pull_request(tmp_path, event, ref, actions):
+    file = tmp_path / "a.exe"
+    file.write_bytes(b"MZ, nothing more")
+    env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_ACTIONS": actions}
+    for arguments in (f"-Mode test -Files '{file}'", "-Mode test -SelfTest"):
+        done = sign_ps1(arguments, **env)
+        assert done.returncode != 0
+        assert "only for the dry run of a pull request" in " ".join(done.stderr.split())
+    assert file.read_bytes() == b"MZ, nothing more"
 
 
 def test_run_scripts_take_no_text_from_expressions():

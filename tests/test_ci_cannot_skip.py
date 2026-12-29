@@ -183,7 +183,7 @@ def job(name):
                 "cargo test --locked --release -p skynet-gate --test backtracking",
             ],
         ),
-        ("macos", ['SKYNET_REQUIRE_TESTS: "1"', "tests/test_voice_local.py"]),
+        ("macos", ['SKYNET_REQUIRE_TESTS: "1"', "tests/test_voice_local.py", "tests/test_update_key.py"]),
         ("linux", ["run: make lint-linux"]),
     ],
 )

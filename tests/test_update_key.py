@@ -142,6 +142,7 @@ def test_a_key_that_appears_meanwhile_is_not_overwritten(outside, keys, monkeypa
 def test_an_interrupted_new_leaves_no_half(outside, keys, monkeypatch, when):
     """Ctrl+C right before or right after the public key is listed."""
     before = keys.read_bytes()
+    before = json.loads(before)
     replace, calls = os.replace, []
 
     def stopped(src, dst):
@@ -154,9 +155,53 @@ def test_an_interrupted_new_leaves_no_half(outside, keys, monkeypatch, when):
     monkeypatch.setattr(tool.os, "replace", stopped)
     with pytest.raises(KeyboardInterrupt):
         new(outside / "keys", keys)
-    assert calls and keys.read_bytes() == before
+    assert calls and json.loads(keys.read_text()) == before
     assert list((outside / "keys").iterdir()) == []
     assert [p.name for p in keys.parent.iterdir()] == [keys.name]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_two_runs_at_once_do_not_drop_a_key(outside, keys, monkeypatch, fails):
+    """The other one lists its key while this one still makes its own."""
+    other = {"id": "2026-11", "ed25519": "A" * 43 + "="}
+    sign, replace = tool.sign, os.replace
+
+    def slow(data, key):
+        keys.write_text(json.dumps({"schema": 1, "keys": [other]}))
+        return sign(data, key)
+
+    def broken(src, dst):
+        raise OSError("no room")
+
+    monkeypatch.setattr(tool, "sign", slow)
+    monkeypatch.setattr(tool.os, "replace", broken if fails else replace)
+    assert new(outside / "keys", keys) == int(fails)
+    listed = json.loads(keys.read_text())["keys"]
+    assert listed[0] == other and [k["id"] for k in listed[1:]] == ([] if fails else ["2026-12"])
+
+
+@pytest.mark.parametrize(
+    "meanwhile, why",
+    [
+        ("<<<<<<< HEAD", "is not readable"),
+        (
+            json.dumps({"schema": 1, "keys": [{"id": "2026-12", "ed25519": "A" * 43 + "="}]}),
+            "has a key 2026-12 already",
+        ),
+    ],
+)
+def test_a_list_that_changed_meanwhile_leaves_no_key(outside, keys, monkeypatch, capsys, meanwhile, why):
+    sign = tool.sign
+
+    def slow(data, key):
+        keys.write_text(meanwhile)
+        return sign(data, key)
+
+    monkeypatch.setattr(tool, "sign", slow)
+    assert new(outside / "keys", keys) == 1
+    assert why in capsys.readouterr().err
+    assert keys.read_text() == meanwhile
+    assert list((outside / "keys").iterdir()) == []
 
 
 def test_a_key_that_is_not_listed_says_what_to_do(key, keys, capsys):
@@ -407,15 +452,17 @@ class FakeGh:
         self.runs = [f"https://github.com/{REPO}/actions/runs/77/attempts/1"]  # by the attestation
         self.jobs = [job(name, 1000 + i) for i, name in enumerate(sorted(tool.JOBS))]
         self.total: int | None = None
+        self.other_jobs: dict[str, list[dict]] = {}  # of more runs, by their number
         self.digests: dict[str, str] = {}
 
     def __call__(self, *args: str) -> str:
         self.calls.append(args)
         if args[0] == "api" and "--paginate" in args:
             assert args[1:3] == ("--paginate", "--slurp")
-            assert args[3] == f"repos/{REPO}/actions/runs/77/jobs?filter=all&per_page=100"
-            total = len(self.jobs) if self.total is None else self.total
-            return json.dumps([{"total_count": total, "jobs": part} for part in (self.jobs[:4], self.jobs[4:])])
+            run = args[3].removeprefix(f"repos/{REPO}/actions/runs/").removesuffix("/jobs?filter=all&per_page=100")
+            jobs = {"77": self.jobs, **self.other_jobs}[run]
+            total = len(jobs) if self.total is None else self.total
+            return json.dumps([{"total_count": total, "jobs": part} for part in (jobs[:4], jobs[4:])])
         if args[0] == "api":
             assert args[1:] == (f"repos/{REPO}/releases/tags/{TAG}",)
             assets = [
@@ -572,6 +619,22 @@ def test_the_commit_is_read_whatever_git_is_set_to_show(clone, monkeypatch):
         tool.tagged("v1.2.9")
 
 
+@pytest.mark.parametrize(
+    "subject, shown",
+    [
+        ("evil\x1b[2A\x1b[2Kcommit: good\rx\u202e", "evil?[2A?[2Kcommit: good?x?"),
+        ("Déjà vu 東京", "Déjà vu 東京"),
+        ("", "(no subject)"),
+    ],
+)
+def test_a_commit_subject_cannot_repaint_the_lines(clone, subject, shown):
+    git(clone, "commit", "-q", "--allow-empty", "--allow-empty-message", "--no-verify", "-m", subject)
+    git(clone, "tag", "v1.3.0")
+    commit, about = tool.tagged("v1.3.0")
+    assert commit == git(clone, "rev-parse", "HEAD").strip()
+    assert f"\n           {shown}\ndate: " in about
+
+
 def test_the_kind_of_tag_is_shown(clone):
     assert "annotated, not signed" in tool.tagged(TAG)[1]
     git(clone, "tag", "v1.2.4")
@@ -668,6 +731,23 @@ def test_a_release_whose_failed_jobs_were_run_again_is_signed(hub, sign_release,
     again = [j | {"run_attempt": 2, "runner_group_id": None} for j in good]
     hub.jobs = [j | {"run_attempt": 2} for j in rest] + again + never + good  # in any order
     assert sign_release() == 0
+
+
+def test_every_run_that_attested_the_manifest_is_checked(hub, sign_release, capsys):
+    """Two runs can make the same manifest; the installers may come from either."""
+    hub.runs.append(f"https://github.com/{REPO}/actions/runs/78/attempts/1")
+    hub.other_jobs["78"] = [dict(j) for j in hub.jobs]
+    hub.other_jobs["78"][3].update(SELF_HOSTED)
+    refused(hub, sign_release, capsys, "run 78, attempt 1")
+    hub.other_jobs["78"] = hub.jobs
+    assert sign_release() == 0
+
+
+@pytest.mark.parametrize("name", sorted(tool.JOBS))
+def test_a_job_that_failed_does_not_count_as_finished(hub, sign_release, capsys, name):
+    (it,) = [j for j in hub.jobs if j["name"] == name]
+    it["conclusion"] = "failure"
+    refused(hub, sign_release, capsys, f"has no finished job {name}")
 
 
 def test_every_page_and_every_job_must_be_there(hub, sign_release, capsys):

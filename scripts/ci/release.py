@@ -36,6 +36,9 @@ MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Publ
 UPLOADER = "github-actions[bot]"
 CI = ".github/workflows/ci.yml"
 SETUP = "SkyNet-Setup.exe"
+# In a setup that packaging/windows/sign.ps1 signed for a dry run. (Not to be
+# seen here for the files packed inside it: the Windows job checks those.)
+TEST_SIGNER = b"SkyNet CI test certificate"
 SIGNATURE = release_files.MANIFEST + ".sig"
 
 
@@ -231,6 +234,8 @@ def complete(release: dict, dist: Path) -> bool:
 def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
     """The tag's release if there is one, or Refused when it can neither take
     the files in dist nor has them already. `plan` has no files yet."""
+    if dist and TEST_SIGNER in (dist / SETUP).read_bytes():
+        raise Refused(f"{SETUP} is signed with the certificate of a dry run: it may never be published")
     found = [r for r in releases(repo) if r["tag_name"] == tag]
     if len(found) > 1:
         raise Refused(f"{tag} has {len(found)} releases or drafts: delete the wrong ones by hand first")

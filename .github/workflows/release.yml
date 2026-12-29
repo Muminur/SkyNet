@@ -117,6 +117,11 @@ jobs:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
       VERSION: ${{ needs.plan.outputs.version }}
+      # packaging/windows/sign.ps1. A release is not signed yet. A pull request
+      # tries the way with a certificate that lasts for one step and that no
+      # machine trusts; sign.ps1 refuses it in every other run, and release.py
+      # refuses to publish such a setup.
+      SIGNING: ${{ github.event_name == 'pull_request' && 'test' || 'none' }}
     defaults:
       run:
         shell: powershell
@@ -142,8 +147,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'installing WiX failed' }
           Join-Path $env:USERPROFILE '.dotnet\tools' | Out-File -Append -Encoding ascii $env:GITHUB_PATH
 
+      - name: Try the signing script
+        if: github.event_name == 'pull_request'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\sign.ps1 -Mode test -SelfTest
+
       - name: Build SkyNet-Setup.exe
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -OnlineOnly -Toolchain $env:RUST_TOOLCHAIN -Signing $env:SIGNING
 
       - name: Download the previous release's setup and check its SHA-256
         env:
@@ -165,6 +174,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\smoke-setup.ps1
           -Setup clients\target\dist\SkyNet-Setup.exe -Version $env:VERSION
           -Msi "clients\target\msi\SkyNet-$env:VERSION-x64.msi"
+          -ModelMsi clients\target\setup\model\SkyNet-SpeechModel.msi -Signing $env:SIGNING
           -PreviousSetup "$env:RUNNER_TEMP\previous\SkyNet-Setup.exe" -PreviousVersion $env:PREVIOUS
 
       - name: Keep the setup's logs when something failed
