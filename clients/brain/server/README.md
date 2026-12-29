@@ -76,7 +76,8 @@ default `gemini-computer-use:gemini-3.5-flash-lite`, empty for AX only; that
 vendor is not in the Rust brain yet, so by default Live resolves by
 accessibility only),
 `SKYNET_LIVE_SILENCE_MS` (300), `SKYNET_LIVE_IDLE_S` (600: Live turns itself
-off after that long with nobody talking and nothing done; 0 never),
+off after that long with nobody talking and nothing done; 0 never; the Python
+brain also reads `live_idle_s` from the config file),
 `SKYNET_ALLOWED_PROVIDERS` and
 `SKYNET_ALLOWED_DECIDERS` (comma-separated: more specs a client may pick),
 `SKYNET_OPENROUTER_PROVIDERS` (comma-separated; see OpenRouter provider order below),
@@ -902,6 +903,12 @@ All offline; every URL is http://127.0.0.1.
   answers per frame size) drop the frame and, once tripped, stop Live and
   the task. Like Python, only a bench installs one; the client's own window
   mask is what keeps Private mode private.
+- Live turning itself off (`SKYNET_LIVE_IDLE_S`): in both brains speech the
+  provider reports, words it hears, what the user types to wake Live, a call
+  that starts and a running task begin the wait again; a loud microphone and
+  refused calls do not. What the model itself says begins it again here unless
+  Live is stopped, and never in Python. A provider that takes noise for speech
+  keeps Live on in both.
 - Live: frames go whole (no changed-region crops for OpenAI Realtime) and
   the change gate compares bytes; no WebSocket proxy; Gemini's 1 fps cap uses wall time. On-device speech
   models install and check on every build, and transcribe in a build with
