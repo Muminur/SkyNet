@@ -287,7 +287,9 @@ Result: 13 tests passed, in three consecutive runs (on that earlier stage).
 Known limits found in this run:
 
 - `type #N` (UI Automation SetValue) brought the fixture's edit control to
-  the foreground in every run.
+  the foreground in every run. (Changed since: a classic edit control now gets
+  the text by window messages. The test requires the front window to stay; it
+  runs on GitHub's Windows Server 2022 runner, not on a real PC yet.)
 - A newly started app keeps the right to take the foreground until it is
   activated or the user next types or clicks. So the first Background click
   on an app SkyNet just opened can bring it to the front. SkyNet prevents
@@ -363,8 +365,8 @@ fails.
 
 Limits that stand after this run:
 
-- `type #N` can bring the target app to the front (see also the section
-  before this one).
+- `type #N` can bring the target app to the front (changed since for classic
+  edit controls, see the section before this one).
 - The check and the key are two steps. After a click, a Tab or a line break
   the check waits 100 ms for the focus to settle, which narrows the gap and
   does not close it. Since that run the same wait also follows an action by

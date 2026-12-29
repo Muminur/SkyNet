@@ -1179,31 +1179,86 @@ fn the_password_field_is_never_read_listed_or_acted_on() {
     let late = fx.drain(300);
     assert!(late.is_empty(), "the refused actions reached the fixture: {late:?}");
     watch.check(&[&fx], "password");
-    // The Name field, by its number, still takes text (the path is live).
-    // A documented limit of Background (uia.rs `plan_act`, the READMEs):
-    // UI Automation's ValuePattern.SetValue on a Win32 edit may bring the
-    // target to the front. Asserted as documented: afterwards the
-    // foreground is the person's window as before, or the fixture's own,
-    // never any other window this test started.
+    // The Name field, by its number, still takes text (the path is live),
+    // and the fixture stays where it is.
     assert_eq!(
         bg.b.ax.act(fx.target, fields[0], &AxAction::Insert("by element".into())).unwrap(),
-        "ax-value"
+        "edit-message"
     );
     fx.wait("the Name field's text", |l| l == "changed name=by element");
-    let now = foreground();
-    if now == watch.front {
-        eprintln!("type #N (UIA SetValue) left the foreground as it was");
-    } else if probe::pid_of(now) == fx.pid {
-        eprintln!("type #N (UIA SetValue) brought the fixture to the front (the documented limit): {}", describe(now));
-    } else {
-        foreground_moved("type #N", watch.front, now);
-    }
     fx.drain(300);
+    watch.check(&[&fx], "type #N");
     assert!(
         !fx.seen.iter().any(|l| l == "changed password"),
         "the password field changed: {:?}",
         fx.seen
     );
+}
+
+/// `type #N "text"` into the Name field of a fixture in the background; the
+/// person's window stays in front, whatever comes of it.
+fn type_by_number(fx: &mut Fixture, texts: &[&str]) -> Vec<Result<&'static str, String>> {
+    let helper = Helper::new(HELPER_ASIDE);
+    helper.front();
+    let mut bg = Bg::new(fx.target);
+    let watch = Watch::now(&[fx]);
+    let m = mapping();
+    let mut typed = Vec::new();
+    for text in texts {
+        let tree = bg.b.ax.tree(fx.target, m.region, m.frame).expect("tree");
+        let (table, _) = privacy::element_table(&tree, fx.target, m.frame);
+        let field = table.iter().find(|e| e.role == "field").expect("the Name field is listed");
+        // Also a window that is in front for a moment only.
+        let trace = FrontTrace::start();
+        typed.push(bg.b.ax.act(fx.target, field, &AxAction::Insert(text.to_string())));
+        fx.drain(300);
+        check_trace("type #N", watch.front, &trace.finish());
+        watch.check(&[fx], "type #N");
+    }
+    typed
+}
+
+/// 7a. `type #N` adds at the end, keeps line breaks, and leaves the
+/// foreground alone each time.
+#[test]
+fn typing_by_number_leaves_the_front_window_where_it_is() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost", "--multiline"]);
+    let typed = type_by_number(&mut fx, &["one", " two\nthree", "\u{1F600}"]);
+    assert_eq!(typed, [const { Ok("edit-message") }; 3]);
+    assert_eq!(text_of(fx.item(NAME_ID)), "one two\r\nthree\u{1F600}");
+}
+
+/// The app moves its own focus when the text changes, which activates its window.
+#[test]
+fn an_app_that_moves_its_focus_when_typed_into_by_number_stays_behind() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost", "--focus-on-change"]);
+    let typed = type_by_number(&mut fx, &["one", " two"]);
+    assert_eq!(typed, [const { Ok("edit-message") }; 2]);
+    assert_eq!(text_of(fx.item(NAME_ID)), "one two");
+}
+
+#[test]
+fn a_field_that_takes_only_part_of_the_text_says_so() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost", "--limit=5"]);
+    let typed = type_by_number(&mut fx, &["abcdefgh"]);
+    assert_eq!(typed, [Err("uia: act: the field took only 5 of 8 characters: it is full".to_string())]);
+    assert_eq!(text_of(fx.item(NAME_ID)), "abcde");
+}
+
+#[test]
+fn a_read_only_field_is_refused_by_number() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost", "--read-only"]);
+    let typed = type_by_number(&mut fx, &["x"]);
+    assert_eq!(typed, [Err("bad_command: the field is read-only".to_string())]);
+    assert_eq!(text_of(fx.item(NAME_ID)), "");
 }
 
 /// 7b. The password field clicked by its position (it has no number): the

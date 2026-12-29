@@ -166,6 +166,11 @@ const RECOVERY_MESSAGES: &[(&str, &str)] = &[
         "that element takes no typed text. Click the text field by its position, then write type \"...\" without #N.",
     ),
     (
+        "bad_command: the field takes digits only",
+        "that field takes digits only, so nothing was typed. Write type #N again with digits and nothing else, or ask \
+         the user for the number if you do not have it.",
+    ),
+    (
         "uia: act:",
         "the app reported an error for that element action, but the action may already have taken effect (its \
          dialog may have closed, or the call timed out). Look at the new screenshot first. Only if it shows the \
@@ -4334,6 +4339,7 @@ mod tests {
             OFF_TARGET_UNSENT,
             NO_MODIFIERS,
             "bad_command: element takes no text",
+            "bad_command: the field takes digits only",
             "no_target_app",
             "no_shortcut_key: Cmd or Control is held and a character of this text has no key of its own; nothing was typed",
             "off_target_app: Background acts only in Notepad.",

@@ -123,7 +123,8 @@ pub trait Accessibility {
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
     /// Act on an element without the pointer (invoke, focus, set value).
-    /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
+    /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value,
+    /// edit-message.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
     /// Whether the last `tree` left some of the app's elements out (more than
     /// the backend reads at once, or a part that could not be read): the
