@@ -1357,6 +1357,10 @@ final class AppState: ObservableObject {
         if !history.known { saveHistory() }
     }
 
+    func clearHistory() {}
+    func retryFiles(ready: Set<URL>) {}
+    lazy var scheduleFileRetry: (@escaping (Set<URL>) -> Void) -> Void = { _ in }
+
     func taskUpdated(_ t: TaskUpdated) {
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
@@ -1469,6 +1473,8 @@ final class HistoryStore {
     var unread: Bool { file.unread }
     /// The file was read or written in this run.
     var known: Bool { file.known }
+    var url: URL { file.url }
+    var changed: Bool { file.changed }
     /// Why the tasks it held are not shown, while that is so.
     var trouble: String? { file.trouble }
     private var on: Bool { !isUsers || Self.enabled }

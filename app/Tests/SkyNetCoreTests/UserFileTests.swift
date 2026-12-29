@@ -27,7 +27,7 @@ import Testing
     /// memory.json with these tasks (newest first) and preferences.
     func write(tasks: [String], preferences: [String] = [], in dir: URL) throws -> URL {
         var c = MemoryStore.Contents()
-        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
         c.tasks = tasks.map { .init(text: $0, at: at) }
         c.preferences = preferences.map { .init(text: $0, at: at) }
         let url = dir.appendingPathComponent("memory.json")
@@ -219,7 +219,100 @@ import Testing
         #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "old"])
     }
 
+    // MARK: Changed by another program
+
+    /// What another program does: a new file in the place of the old one.
+    func replace(_ url: URL, tasks: [(String, Date)]) throws {
+        var c = MemoryStore.Contents()
+        c.tasks = tasks.map { .init(text: $0.0, at: $0.1) }
+        try JSONEncoder.memory.encode(c).write(to: url, options: .atomic)
+    }
+
+    @Test func aMemoryChangedByAnotherProgramIsMergedNotReplaced() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), start = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "ours 1", at: start)
+        #expect(!m.needsLoadAtQuit)  // our own save is no change
+        try replace(m.url, tasks: [("theirs", start + 10), ("paste sk-proj-abcdefgh0123456789 here", start + 5)])
+        #expect(m.needsLoadAtQuit)
+        m.record(task: "ours 2", at: start + 20)
+        let want = ["ours 2", "theirs", "paste here", "ours 1"]
+        #expect(m.contents.tasks.map(\.text) == want)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == want)
+        #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("sk-proj"))
+        // With nothing new here: opening Settings, or quitting, merges and saves too.
+        try replace(m.url, tasks: [("theirs 2", start + 30)])
+        #expect(m.load().tasks.map(\.text) == ["theirs 2"] + want)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["theirs 2"] + want && !m.needsLoadAtQuit)
+    }
+
+    /// Both sides are full: the newest of either stay, whoever wrote them.
+    @Test func aMergeOfTwoFullMemoriesKeepsTheNewestOfBoth() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), start = Date(timeIntervalSinceNow: -1000)
+        for i in 0..<12 { m.record(task: "ours \(i)", at: start + Double(2 * i)) }
+        try replace(m.url, tasks: (0..<12).reversed().map { ("theirs \($0)", start + Double(2 * $0 + 1)) })
+        let want = (6..<12).reversed().flatMap { ["theirs \($0)", "ours \($0)"] }
+        #expect(m.load().tasks.map(\.text) == want)
+    }
+
+    @Test func whatClearMemoryRemovedIsNotMergedBack() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), old = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "secret plan", at: old)
+        try m.clear()
+        // A sync tool puts it back, with one entry from after the clear.
+        try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5)), ("secret plan", old), ("unknown here", old)])
+        #expect(m.load().tasks.map(\.text) == ["theirs"])
+        m.record(task: "new", at: Date(timeIntervalSinceNow: 6))
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "theirs"])
+        #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("secret plan"))
+    }
+
     // MARK: The file itself
+
+    @Test func aChangeByAnotherProgramIsSeenAndOurOwnSaveIsNot() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        let f = UserFile(url)
+        #expect(try f.read(bytes) == nil)
+        #expect(!f.changed)
+        try f.write { try Data("ours".utf8).write(to: url, options: .atomic) }
+        #expect(!f.changed)
+        #expect(try f.read(bytes) == nil)
+        // In place with the same length, a new file, and one with an older date.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: url.path)
+        #expect(f.changed)
+        #expect(throws: UserFileError.notRead) { try f.write { Issue.record("written over") } }
+        #expect(try f.read(bytes) == Data("ours".utf8))
+        #expect(!f.changed)
+        try Data("them".utf8).write(to: url, options: .atomic)
+        #expect(f.changed)
+        #expect(try f.read(bytes) == Data("them".utf8))
+        try fm.removeItem(at: url)
+        #expect(!f.changed)  // deleted: the next save writes it again
+        try f.write { try Data("ours".utf8).write(to: url, options: .atomic) }
+        #expect(try Data(contentsOf: url) == Data("ours".utf8))
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func onlyAFileThatIsReadableAndNotLargeIsTriedOnATimer() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        #expect(UserFile.canBeRead(url))  // missing: its five seconds run
+        try Data("x".utf8).write(to: url)
+        #expect(UserFile.canBeRead(url))
+        try chmod(0, url)
+        #expect(!UserFile.canBeRead(url))
+        try chmod(0o600, url)
+        try Data(count: (8 << 20) + 1).write(to: url)
+        #expect(!UserFile.canBeRead(url))
+    }
 
     @Test(.enabled(if: geteuid() != 0, "root renames in every folder"))
     func aDamagedFileThatCannotBeRenamedIsLeftAlone() throws {

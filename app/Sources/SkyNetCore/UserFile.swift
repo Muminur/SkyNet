@@ -56,6 +56,8 @@ public final class UserFile {
     /// `remove` was asked for while the file was away: what comes back in
     /// this run is not wanted either.
     public private(set) var forgotten = false
+    /// Another program changed the file since this run read or wrote it.
+    public var changed: Bool { false }
     private let now: () -> TimeInterval
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
@@ -246,6 +248,8 @@ public final class UserFile {
         var info = stat()
         return url.path.withCString { lstat($0, &info) == 0 || errno != ENOENT }
     }
+
+    public static func canBeRead(_ url: URL) -> Bool { true }
 
     /// Without the account name: `~/.skynet/memory.json`.
     private static func shown(_ url: URL) -> String { (url.path as NSString).abbreviatingWithTildeInPath }

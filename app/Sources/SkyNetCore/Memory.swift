@@ -98,6 +98,8 @@ public final class MemoryStore {
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }
 
+    public var unread: Bool { file.unread }
+
     /// The file, or a copy of it set aside, is there to be cleared.
     public var leftOnDisk: Bool { file.leftOnDisk }
 

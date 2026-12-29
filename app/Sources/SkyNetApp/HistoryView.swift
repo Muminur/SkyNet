@@ -26,6 +26,8 @@ struct HistoryView: View {
         searchTerm(query).isEmpty ? trouble ?? "No tasks yet" : "No tasks match your search"
     }
 
+    static let clearQuestion = ""
+
     var groups: [(String, [TaskRecord])] {
         let cal = Calendar.current
         var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []

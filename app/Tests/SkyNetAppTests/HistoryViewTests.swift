@@ -18,6 +18,13 @@ import Testing
     #expect(HistoryView.emptyText(query: "x", trouble: nil) == "No tasks match your search")
 }
 
+/// The question says what goes and what stays.
+@Test func clearHistoryAsksWithWhatGoes() {
+    for part in ["Every task", "steps", "damaged", "half written", "running now stays", "Memory is not", "cannot be undone"] {
+        #expect(HistoryView.clearQuestion.contains(part), "\(part)")
+    }
+}
+
 @Test func historySearchIgnoresLeadingAndTrailingWhitespace() {
     let date = Date(timeIntervalSince1970: 0)
     let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "dryRun")

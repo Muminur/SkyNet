@@ -368,6 +368,176 @@ import Testing
         #expect(MemoryStore(directory: dir.appendingPathComponent("memory")).contents.tasks.map(\.text) == ["new", "old"])
     }
 
+    // MARK: Tried again by itself
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aFileThatCanBeReadAgainIsReadWithoutASave() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        var sent: [String] = []
+        let state = app(dir) { sent.append($0) }
+        #expect(state.tasks.isEmpty && state.savedDataNotice != nil)
+        try chmod(0o600, files.history)
+        try chmod(0o600, files.memory)
+        state.retryFiles(ready: [])  // the look off the main thread found neither: not read here
+        #expect(state.tasks.isEmpty && state.history.unread && state.memory.unread)
+        state.retryFiles(ready: [files.history, files.memory])
+        #expect(state.tasks.map(\.title) == ["old"])
+        #expect(state.memory.contents.tasks.map(\.text) == ["old"] && sent.last == "Recent tasks (newest first): old")
+        #expect(state.savedDataNotice == nil)
+    }
+
+    /// One retry waits at a time, and none once everything is saved.
+    @Test(.enabled(if: geteuid() != 0, "root writes in every folder")) @MainActor
+    func theRetryRunsOnlyWhileThereIsTrouble() throws {
+        let dir = scratch()
+        defer {
+            try? chmod(0o700, dir)
+            try? fm.removeItem(at: dir)
+        }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let state = app(dir)
+        var waiting: [(Set<URL>) -> Void] = []
+        state.scheduleFileRetry = { waiting.append($0) }
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "a"))
+        #expect(waiting.isEmpty)
+        try chmod(0o500, dir)
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "b"))
+        state.taskUpdated(TaskUpdated(taskID: "3", state: "done", title: "c"))
+        #expect(waiting.count == 1 && state.history.unsaved)
+        waiting.first?([])
+        #expect(waiting.count == 2 && state.history.unsaved)  // still no: the next one
+        try chmod(0o700, dir)
+        waiting.last?([])
+        #expect(waiting.count == 2 && !state.history.unsaved && state.savedDataNotice == nil)
+        #expect(HistoryStore(url: dir.appendingPathComponent("history.json")).load().map(\.title) == ["c", "b", "a"])
+    }
+
+    // MARK: Clear history
+
+    @Test @MainActor func clearingHistoryDeletesTheCopiesToo() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        try Data("{nope".utf8).write(to: dir.appendingPathComponent("history.json.unreadable-1"))
+        try Data("half".utf8).write(to: dir.appendingPathComponent(".history.json.tmp"))
+        let mine = dir.appendingPathComponent("history.json.unreadable-note")
+        try Data("mine".utf8).write(to: mine)
+        let state = app(dir)
+        state.remember(task: "kept in Memory")
+        state.clearHistory()
+        #expect(state.tasks.isEmpty && state.savedDataNotice == nil)
+        #expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == [mine.lastPathComponent, "memory"])
+        #expect(state.memory.contents.tasks.map(\.text) == ["kept in Memory"])
+    }
+
+    @Test @MainActor func clearingHistoryKeepsTheRunningTask() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        // One that an earlier run left "active" does not run.
+        _ = HistoryStore(url: url).save([task("old"), task("stale", state: "active")], session: "old")
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "finished"))
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "queued", title: "next"))
+        state.taskUpdated(TaskUpdated(taskID: "3", state: "active", title: "running"))
+        state.clearHistory()
+        #expect(state.tasks.map(\.title) == ["running"])
+        #expect(HistoryStore(url: url).load().map(\.title) == ["running"])
+        // A late word on a cleared task does not bring it back; one that starts is new.
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "finished"))
+        state.taskUpdated(TaskUpdated(taskID: "3", state: "done", title: "running"))
+        #expect(state.tasks.map(\.title) == ["running"] && state.tasks.first?.state == "done")
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "active", title: "next"))
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "next"))
+        #expect(HistoryStore(url: url).load().map(\.title) == ["next", "running"])
+    }
+
+    /// Another program restores the file after the clear, with a task from
+    /// another Mac that is newer than the clear.
+    @Test @MainActor func whatClearHistoryRemovedIsNotMergedBack() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "running"))
+        let before = state.tasks
+        state.clearHistory()
+        var theirs = task("theirs", session: "mac2")
+        theirs.started = Date(timeIntervalSinceNow: 5)
+        try JSONEncoder().encode([theirs] + before + [task("unknown here")]).write(to: url, options: .atomic)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "running"))
+        #expect(state.tasks.map(\.title) == ["theirs", "running"])
+        #expect(HistoryStore(url: url).load().map(\.title) == ["theirs", "running"])
+    }
+
+    /// Unread and away while it is cleared: it goes when it is back.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aClearedHistoryThatComesBackIsDeleted() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        try move(files, away: true)
+        state.clearHistory()
+        #expect(state.savedDataNotice?.contains("comes back") == true)
+        try move(files, away: false)  // still unreadable
+        state.retryFiles(ready: [])
+        #expect(!fm.fileExists(atPath: files.history.path) && state.tasks.isEmpty)
+        #expect(fm.fileExists(atPath: files.memory.path))
+    }
+
+    // MARK: Changed by another program
+
+    @Test @MainActor func aFileChangedByAnotherProgramIsMergedNotReplaced() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "ours"))
+        #expect(!state.history.changed)
+        // Two full lists: theirs has a task newer than all of ours.
+        var newest = task("newest", session: "mac2")
+        newest.started = Date(timeIntervalSinceNow: 5)
+        try JSONEncoder().encode([newest] + (0..<199).map { task("\($0)", session: "mac2") }).write(to: url, options: .atomic)
+        #expect(state.history.changed)
+        state.saveBeforeQuit()
+        #expect(Array(state.tasks.map(\.title).prefix(3)) == ["newest", "ours", "old"])
+        #expect(state.tasks.count == 200 && !state.history.changed)
+        #expect(HistoryStore(url: url).load() == state.tasks)
+    }
+
+    @Test func ourOwnSaveIsNoChange() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        let h = HistoryStore(url: url)
+        #expect(h.save([task("a")], session: "old") == nil && !h.changed)
+        #expect(h.save([task("b")], session: "old") == nil && !h.changed)  // nothing merged
+        #expect(HistoryStore(url: url).load() == [task("b")])
+    }
+
+    /// Of a task on both sides, the record that got further stays.
+    @Test func aTaskOnBothSidesIsKeptOnce() {
+        var done = task("a", session: "mac2")
+        done.ended = Date(timeIntervalSince1970: 1010)
+        let open = task("a", session: "mac2", state: "active")
+        #expect(TaskBook.merged([open], older: [done], session: "new") == [done])
+        #expect(TaskBook.merged([done], older: [open], session: "new") == [done])
+        #expect(TaskBook.merged([open], older: [done], session: "mac2") == [open])  // it runs here
+    }
+
+    @Test @MainActor func aChangedFileThatIsDamagedIsSetAside() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "ours"))
+        try Data("{nope".utf8).write(to: url)
+        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "later"))
+        #expect(HistoryStore(url: url).load().map(\.title) == ["later", "ours"])
+        #expect(try copies(dir).map { try Data(contentsOf: $0) } == [Data("{nope".utf8)])
+        #expect(state.savedDataNotice?.contains("was kept as history.json.unreadable-") == true)
+    }
+
     /// The person sees it in the popover's card for it, and the old tasks come
     /// back into the list once the file can be read.
     @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
