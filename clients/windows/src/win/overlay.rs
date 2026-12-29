@@ -206,9 +206,22 @@ struct Layer {
     x: i32,
     y: i32,
     shown: bool,
+    /// Windows keeps it out of every picture of the screen.
+    unseen: bool,
 }
 
 impl Layer {
+    /// Not in any picture of the screen: the model must see the app under the
+    /// badge, and the badge's own way across the screen is no change of it.
+    /// Asked again until Windows takes it. Windows before 10 2004 never does:
+    /// the layer is then in the pictures, as it always was.
+    fn keep_out_of_pictures(&mut self) {
+        if !self.unseen {
+            // SAFETY: our own window.
+            self.unseen = unsafe { SetWindowDisplayAffinity(self.canvas.hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok();
+        }
+    }
+
     fn new(factory: &ID2D1Factory, x: i32, y: i32, w: i32, h: i32) -> WinResult<Layer> {
         // SAFETY: creating our own window, DC and bitmap; all released when
         // the canvas is dropped, on an error here too.
@@ -232,11 +245,6 @@ impl Layer {
                 None,
             )?;
             let mut canvas = Canvas { hwnd, ..Default::default() };
-            // Not in any picture of the screen: the model must see the app
-            // under the badge, and the badge's own way across the screen is
-            // no change of it. Windows before 10 2004 refuses this: the
-            // layer is then in the pictures, as it always was.
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let screen = GetDC(None);
             canvas.dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
@@ -256,7 +264,9 @@ impl Layer {
             canvas.bitmap = CreateDIBSection(Some(canvas.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             canvas.old = SelectObject(canvas.dc, canvas.bitmap.into());
             let rt = target_for(factory, canvas.dc, w, h)?;
-            Ok(Layer { rt, canvas, factory: factory.clone(), w, h, x, y, shown: false })
+            let mut layer = Layer { rt, canvas, factory: factory.clone(), w, h, x, y, shown: false, unseen: false };
+            layer.keep_out_of_pictures();
+            Ok(layer)
         }
     }
 
@@ -308,9 +318,11 @@ impl Layer {
             if put.is_err() {
                 return false;
             }
+            self.keep_out_of_pictures(); // before it is on screen, if Windows lets us
             if !self.shown {
                 let _ = ShowWindow(self.canvas.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
+                self.keep_out_of_pictures();
             }
             self.x = x;
             self.y = y;
@@ -797,9 +809,42 @@ mod tests {
         now
     }
 
+    /// TEMPORARY: what this Windows says, step by step.
+    #[test]
+    fn diagnose_the_affinity() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            LWA_ALPHA, SetLayeredWindowAttributes, WDA_MONITOR, WINDOW_EX_STYLE,
+        };
+        let set = |h, a| unsafe { SetWindowDisplayAffinity(h, a) }.map_err(|e| e.to_string());
+        let make = |ex| unsafe {
+            CreateWindowExW(ex, w!("STATIC"), w!("x"), WS_POPUP, 0, 0, 50, 50, None, None, None, None).unwrap()
+        };
+        let plain = make(WINDOW_EX_STYLE(0));
+        println!("DIAG plain hidden: exclude {:?} monitor {:?}", set(plain, WDA_EXCLUDEFROMCAPTURE), set(plain, WDA_MONITOR));
+        let layered = make(WS_EX_LAYERED);
+        println!("DIAG layered, no look: exclude {:?} monitor {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE), set(layered, WDA_MONITOR));
+        let _ = unsafe { SetLayeredWindowAttributes(layered, COLORREF(0), 255, LWA_ALPHA) };
+        println!("DIAG layered, attributes: exclude {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE));
+        let _ = unsafe { ShowWindow(layered, SW_SHOWNOACTIVATE) };
+        println!("DIAG layered, attributes, shown: exclude {:?}", set(layered, WDA_EXCLUDEFROMCAPTURE));
+        let mut p = Painter::new().unwrap();
+        let h = p.buddy.canvas.hwnd;
+        println!("DIAG badge, made: {} {:?}", affinity(h), set(h, WDA_EXCLUDEFROMCAPTURE));
+        println!("DIAG badge, painted {}", p.buddy.paint(10, 10, |_| {}));
+        println!("DIAG badge, shown: {} exclude {:?} monitor {:?}", affinity(h), set(h, WDA_EXCLUDEFROMCAPTURE), set(h, WDA_MONITOR));
+        std::thread::sleep(Duration::from_millis(500));
+        println!("DIAG badge, later: exclude {:?}", set(h, WDA_EXCLUDEFROMCAPTURE));
+        unsafe {
+            let _ = DestroyWindow(plain);
+            let _ = DestroyWindow(layered);
+        }
+    }
+
     #[test]
     fn neither_layer_is_in_pictures_of_the_screen() {
-        let p = Painter::new().unwrap();
+        let mut p = Painter::new().unwrap();
+        let [x, y, ..] = virtual_screen();
+        assert!(p.drawings.paint(x, y, |_| {}) && p.buddy.paint(x, y, |_| {}));
         for (what, layer) in [("the drawings", &p.drawings), ("the badge", &p.buddy)] {
             assert_eq!(
                 affinity(layer.canvas.hwnd),
