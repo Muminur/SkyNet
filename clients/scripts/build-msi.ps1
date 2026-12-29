@@ -7,7 +7,7 @@
     Builds the release programs with --locked, writes skynet.ico, stages
     everything in <target>\msi\stage and runs WiX (v4 or later, the `wix`
     command) on clients\app\installer\skynet.wxs. The version is the
-    workspace version from Cargo. Nothing is signed (see
+    workspace version from Cargo. Nothing is signed by default (see
     clients\app\installer\README.md) and nothing is installed.
 
     The brain comes from, in order: -Brain (a built skynet-brain.exe),
@@ -41,7 +41,9 @@ param(
     [switch]$Speech,
     # The rustup toolchain for both programs, such as
     # 1.98.1-x86_64-pc-windows-msvc (default: cargo's own; stable MSVC for the -Speech brain).
-    [string]$Toolchain
+    [string]$Toolchain,
+    # packaging\windows\sign.ps1: the two programs, then the MSI they go into.
+    [ValidateSet('none', 'test')][string]$Signing = 'none'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,6 +56,7 @@ $repo = Split-Path -Parent $clients
 $manifest = Join-Path $clients 'Cargo.toml'
 $wxs = Join-Path $clients 'app\installer\skynet.wxs'
 $license = Join-Path $repo 'LICENSE'
+$sign = Join-Path $repo 'packaging\windows\sign.ps1'
 
 function Invoke-Checked {
     param([string]$What, [string]$Exe, [string[]]$Arguments)
@@ -187,6 +190,8 @@ if ($needsCrt) {
     if ($null -eq $crt) { throw "no Visual C++ redistributable folder under $vs" }
     foreach ($dll in $CrtDlls) { Copy-Item (Join-Path $crt.FullName $dll) (Join-Path $stage $dll) }
 }
+# Before the MSI takes them in.
+& $sign -Mode $Signing -Files $appExe, (Join-Path $stage 'skynet-brain.exe')
 Get-ChildItem $stage | ForEach-Object { Write-Host ("  {0,-18} {1,12:N0} bytes" -f $_.Name, $_.Length) }
 
 if ($NoMsi) {
@@ -208,7 +213,8 @@ $wixArgs = @(
 if ($Speech) { $wixArgs += @('-d', "SpeechDir=$stage") }
 if ($needsCrt) { $wixArgs += @('-d', "CrtDir=$stage") }
 Invoke-Checked 'wix build' 'wix' $wixArgs
+& $sign -Mode $Signing -Files $msi
 $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash
 Write-Host "Built $msi"
 Write-Host "SHA-256 $hash"
-Write-Host 'Unsigned: see clients\app\installer\README.md to sign it.'
+Write-Host "Signing: $Signing (clients\app\installer\README.md)"

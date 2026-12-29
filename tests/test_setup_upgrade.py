@@ -90,7 +90,7 @@ def test_a_pull_request_that_touches_the_setup_tries_it():
 
 def test_the_setup_is_tried_over_the_previous_release():
     smoke = " ".join(WORKFLOW[WORKFLOW.index("-File scripts\\ci\\smoke-setup.ps1") :].split("\n\n", 1)[0].split())
-    for argument in ("-Setup ", "-Version ", "-Msi ", "-PreviousSetup ", "-PreviousVersion "):
+    for argument in ("-Setup ", "-Version ", "-Msi ", "-ModelMsi ", "-Signing ", "-PreviousSetup ", "-PreviousVersion "):
         assert argument in smoke, argument
     download = WORKFLOW.index('gh release download "v$env:PREVIOUS"')
     assert download < WORKFLOW.index("-ne $env:PREVIOUS_SHA256") < WORKFLOW.index("-File scripts\\ci\\smoke-setup.ps1")
