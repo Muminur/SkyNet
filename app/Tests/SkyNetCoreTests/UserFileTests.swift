@@ -27,7 +27,7 @@ import Testing
     /// memory.json with these tasks (newest first) and preferences.
     func write(tasks: [String], preferences: [String] = [], in dir: URL) throws -> URL {
         var c = MemoryStore.Contents()
-        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
         c.tasks = tasks.map { .init(text: $0, at: at) }
         c.preferences = preferences.map { .init(text: $0, at: at) }
         let url = dir.appendingPathComponent("memory.json")
@@ -219,7 +219,182 @@ import Testing
         #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "old"])
     }
 
+    // MARK: Changed by another program
+
+    /// What another program does: a new file in the place of the old one.
+    func replace(_ url: URL, tasks: [(String, Date)]) throws {
+        var c = MemoryStore.Contents()
+        c.tasks = tasks.map { .init(text: $0.0, at: $0.1) }
+        try JSONEncoder.memory.encode(c).write(to: url, options: .atomic)
+    }
+
+    @Test func aMemoryChangedByAnotherProgramIsMergedNotReplaced() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), start = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "ours 1", at: start)
+        #expect(!m.needsLoadAtQuit)  // our own save is no change
+        try replace(m.url, tasks: [("theirs", start + 10), ("paste sk-proj-abcdefgh0123456789 here", start + 5)])
+        #expect(m.needsLoadAtQuit)
+        m.record(task: "ours 2", at: start + 20)
+        let want = ["ours 2", "theirs", "paste here", "ours 1"]
+        #expect(m.contents.tasks.map(\.text) == want)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == want)
+        #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("sk-proj"))
+        // With nothing new here: opening Settings, or quitting, merges and saves too.
+        try replace(m.url, tasks: [("theirs 2", start + 30)])
+        #expect(m.load().tasks.map(\.text) == ["theirs 2"] + want)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["theirs 2"] + want && !m.needsLoadAtQuit)
+    }
+
+    /// Both sides are full: the newest of either stay, whoever wrote them.
+    @Test func aMergeOfTwoFullMemoriesKeepsTheNewestOfBoth() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), start = Date(timeIntervalSinceNow: -1000)
+        for i in 0..<12 { m.record(task: "ours \(i)", at: start + Double(2 * i)) }
+        try replace(m.url, tasks: (0..<12).reversed().map { ("theirs \($0)", start + Double(2 * $0 + 1)) })
+        let want = (6..<12).reversed().flatMap { ["theirs \($0)", "ours \($0)"] }
+        #expect(m.load().tasks.map(\.text) == want)
+    }
+
+    @Test func whatClearMemoryRemovedIsNotMergedBack() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), old = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "secret plan", at: old)
+        try m.clear()
+        // A sync tool puts it back, with one entry from after the clear and an
+        // older one that was not here: both are merged.
+        try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5)), ("secret plan", old), ("unknown here", old)])
+        #expect(m.load().tasks.map(\.text) == ["theirs", "unknown here"] && m.notice == nil)
+        m.record(task: "new", at: Date(timeIntervalSinceNow: 6))
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["new", "theirs", "unknown here"])
+        #expect(try !String(contentsOf: m.url, encoding: .utf8).contains("secret plan"))
+    }
+
+    /// Damaged, or from a newer SkyNet: what is remembered is written anew.
+    @Test func aMemoryReplacedByADamagedOneIsNotLost() throws {
+        for quits in [false, true] {
+            let dir = try scratch()
+            defer { try? fm.removeItem(at: dir) }
+            var time: TimeInterval = 100
+            let m = MemoryStore(directory: dir, now: { time })
+            m.record(task: "ours")
+            try Data(#"{"version": 2, "tasks": []}"#.utf8).write(to: m.url)
+            if quits {
+                #expect(m.needsLoadAtQuit)
+                m.loadAtQuit()
+            } else {
+                #expect(m.load().tasks.map(\.text) == ["ours"] && m.unread)  // it may be half written
+                #expect(try copies(dir).isEmpty)
+                time += UserFile.goneAfter
+                _ = m.load()
+            }
+            #expect(try copies(dir).count == 1)
+            #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["ours"])
+        }
+    }
+
+    /// What was cleared includes what another program had just added.
+    /// Nothing else to save: it is gone at the next start too.
+    @Test func aRestoredMemoryWithOnlyClearedEntriesIsDeleted() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), ahead = Date(timeIntervalSinceNow: 86_400)
+        m.record(task: "ours")
+        let held = [("from a clock that is ahead", ahead), ("old", Date(timeIntervalSinceNow: -1000))]
+        try replace(m.url, tasks: held)
+        try m.clear()
+        try replace(m.url, tasks: held)
+        #expect(m.load().isEmpty)
+        #expect(!fm.fileExists(atPath: m.url.path))
+        let said = try #require(m.takeNotice())
+        #expect(said.contains("memory.json") && said.contains("only what you cleared") && said.contains("while SkyNet is closed"))
+        #expect(m.load().isEmpty && m.notice == nil)  // once
+        // Only in this run: after the next start a backup is read normally.
+        try replace(m.url, tasks: held)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == held.map(\.0))
+        // That clock does not hide what is new since.
+        try replace(m.url, tasks: [("theirs", Date(timeIntervalSinceNow: 5))])
+        #expect(m.load().tasks.map(\.text) == ["theirs"])
+    }
+
+    /// Cleared, asked for again, then the old file comes back: it is deleted,
+    /// and the new entry, with the same text, is written.
+    @Test func aRequestRepeatedAfterAClearIsNotLost() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), old = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "I use Arc", at: old)
+        let before = try Data(contentsOf: m.url)
+        try m.clear()
+        m.record(task: "I use Arc")
+        try before.write(to: m.url, options: .atomic)
+        #expect(m.load().tasks.map(\.text) == ["I use Arc"])
+        #expect(m.notice?.contains("only what you cleared") == true)
+        let saved = MemoryStore(directory: dir).contents
+        #expect(saved.tasks.map(\.text) == ["I use Arc"] && saved.preferences.map(\.text) == ["I use Arc"])
+        #expect(saved.tasks.allSatisfy { $0.at > old + 500 })
+    }
+
+    /// Our own new file, only touched, is no old one that came back; also
+    /// when its entry is from the second of the clear.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func aNewFileThatIsOnlyTouchedAfterAClearStays() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        try chmod(0, try write(tasks: ["old"], in: dir))
+        let m = MemoryStore(directory: dir)
+        try m.clear()
+        m.record(task: "I use Arc")
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -50)], ofItemAtPath: m.url.path)
+        #expect(m.changed)
+        #expect(m.load().tasks.map(\.text) == ["I use Arc"] && m.notice == nil)
+        #expect(MemoryStore(directory: dir).contents.tasks.map(\.text) == ["I use Arc"])
+    }
+
     // MARK: The file itself
+
+    @Test func aChangeByAnotherProgramIsSeenAndOurOwnSaveIsNot() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        let f = UserFile(url)
+        #expect(try f.read(bytes) == nil)
+        #expect(!f.changed)
+        try f.write { try Data("ours".utf8).write(to: url, options: .atomic) }
+        #expect(!f.changed)
+        #expect(try f.read(bytes) == nil)
+        // In place with the same length, a new file, and one with an older date.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: url.path)
+        #expect(f.changed)
+        #expect(throws: UserFileError.notRead) { try f.write { Issue.record("written over") } }
+        #expect(try f.read(bytes) == Data("ours".utf8))
+        #expect(!f.changed)
+        try Data("them".utf8).write(to: url, options: .atomic)
+        #expect(f.changed)
+        #expect(try f.read(bytes) == Data("them".utf8))
+        try fm.removeItem(at: url)
+        #expect(!f.changed)  // deleted: the next save writes it again
+        try f.write { try Data("ours".utf8).write(to: url, options: .atomic) }
+        #expect(try Data(contentsOf: url) == Data("ours".utf8))
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root reads every file"))
+    func onlyAFileThatIsReadableAndNotLargeIsTriedOnATimer() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.json")
+        #expect(UserFile.canBeRead(url))  // missing: its five seconds run
+        try Data("x".utf8).write(to: url)
+        #expect(UserFile.canBeRead(url))
+        try chmod(0, url)
+        #expect(!UserFile.canBeRead(url))
+        try chmod(0o600, url)
+        try Data(count: (8 << 20) + 1).write(to: url)
+        #expect(!UserFile.canBeRead(url))
+    }
 
     @Test(.enabled(if: geteuid() != 0, "root renames in every folder"))
     func aDamagedFileThatCannotBeRenamedIsLeftAlone() throws {
@@ -345,7 +520,7 @@ import Testing
         #expect(m.load().isEmpty)
         try fm.moveItem(at: away, to: url)
         #expect(m.load().isEmpty)
-        #expect(!fm.fileExists(atPath: url.path) && m.notice == nil)
+        #expect(!fm.fileExists(atPath: url.path) && m.notice?.contains("nothing newer than the clear") == true)
         #expect(MemoryStore(directory: dir).contents.isEmpty)
     }
 
