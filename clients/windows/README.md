@@ -94,7 +94,9 @@ an app, WinForms, Notepad of Windows 11.
   brought the app to the front within 25 ms in `tests/real_apps`, with Edge and
   with a WPF window, on GitHub's Windows Server 2022 runner; the window in front
   belonged to the test, which also made the calls. It was the same with another
-  program's window in front.
+  program's window in front. Locking the foreground around the call, as is done
+  for a click, did not help: Windows granted the lock, and the app came to the
+  front all the same (8 of 8 times, 4 for each app, within 18 ms).
 
 **Password fields and typed keys** (`secure.rs`, `win/input.rs`). In
 Background and Drive, keys and typed text never go to a password field, or
@@ -241,7 +243,13 @@ table less long when a large app changes all the time), so a model may think
 for long on a screen that never stands still. A position on a frame more than
 16 frames old whose region has moved since gets `stale_target`, and so does an
 element number from more than 8 tables ago when the app has several elements
-of that name. Keys and text need no position, only a frame from the last two
+of that name. An element is read again right before a line acts on it. It must
+still be there with the same role, name and place, in the same window, and in a
+dialog also with the same title and text around it (only a percentage or a
+countdown may go on, and not one in a question): an "OK" in the next dialog is not the one the safety check
+judged. Any other change of a dialog's text gives `stale_target` too, also a
+harmless one such as the file name in a progress line, except for a "Cancel";
+the line can be written again for the new table. Keys and text need no position, only a frame from the last two
 minutes (or the newest one sent).
 
 Windows takes a low-level hook away when it once answers too late, and tells

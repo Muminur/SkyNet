@@ -9,6 +9,7 @@ from io import BytesIO
 
 import pytest
 from PIL import Image
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from brain_host import as_brain_host
@@ -515,6 +516,35 @@ def test_a_wait_ends_when_its_caller_or_the_brain_goes(monkeypatch):
 
     with socket_dir() as directory:
         asyncio.run(run(directory))
+
+
+def test_the_wait_tool_takes_whole_numbers_only():
+    """What reaches the session is what the caller wrote, not what it could be read as."""
+    asked = []
+
+    class Bridge:
+        async def call(self, op, **args):
+            asked.append(args)
+            return await Session(Config(provider="fake:demo", decider="local")).call(op, **args)
+
+    async def run():
+        m = build(Bridge())
+        tool = next(t for t in await m.list_tools() if t.name == "skynet_wait")
+        p = tool.inputSchema["properties"]
+        assert (p["task"]["type"], p["seconds"]["type"]) == ("integer", "integer")
+        assert (p["seconds"]["minimum"], p["seconds"]["maximum"], p["seconds"]["default"]) == (1, 50, 50)
+        assert tool.inputSchema["required"] == ["task"]
+        for bad in ("2", True, 2.0, 0, 51):
+            with pytest.raises(ToolError, match="seconds must be 1 to 50"):
+                await m.call_tool("skynet_wait", {"task": 1, "seconds": bad})
+            assert repr(asked[-1]["seconds"]) == repr(bad)
+        for bad in ("1", True, 1.0):
+            with pytest.raises(ToolError, match="invalid task"):
+                await m.call_tool("skynet_wait", {"task": bad})
+        with pytest.raises(ToolError, match="unknown task"):
+            await m.call_tool("skynet_wait", {"task": 99, "seconds": 2})
+
+    asyncio.run(run())
 
 
 def test_a_task_being_stopped_is_not_over_yet():

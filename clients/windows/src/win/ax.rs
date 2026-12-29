@@ -36,18 +36,20 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
     UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsWindow, IsWindowVisible};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::core::BSTR;
 
 use super::input::{self, nothing_found};
 use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
+use crate::winlist::DIALOG_CLASS;
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
 use crate::winlist;
 
@@ -545,6 +547,10 @@ impl Reader {
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
             }
+            // The dialogs in a page. (An older Windows may not know the first.)
+            for id in [UIA_IsDialogPropertyId, UIA_AriaRolePropertyId] {
+                let _ = cache.AddProperty(id);
+            }
             cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
             cache
                 .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
@@ -638,8 +644,17 @@ impl Reader {
                 ..Default::default()
             };
             self.store.push(e.clone());
+            let h = e.CachedNativeWindowHandle().unwrap_or_default();
+            if !h.0.is_null() && input::root_of(h) == h.0 as isize {
+                out.window = h.0 as isize;
+                // A window with an owner is a dialog when the owner waits for it
+                // (a palette has one too, and an app's main window can have a hidden one).
+                let waits = |o: HWND| IsWindowVisible(o).as_bool() && !IsWindowEnabled(o).as_bool();
+                out.dialog = probe::class_name(h) == DIALOG_CLASS || GetWindow(h, GW_OWNER).is_ok_and(waits);
+            }
+            out.dialog |= e.GetCachedPropertyValue(UIA_IsDialogPropertyId).is_ok_and(|v| bool::try_from(&v).unwrap_or(false))
+                || e.CachedAriaRole().is_ok_and(|r| r.to_string().to_ascii_lowercase().contains("dialog"));
             if self.login.is_some() {
-                let h = e.CachedNativeWindowHandle().unwrap_or_default();
                 out.login = uia::nearest_window(self.login, h.0 as isize, input::root_of(h), out.rect);
             }
             let around = std::mem::replace(&mut self.login, out.login);
@@ -827,6 +842,9 @@ impl Reader {
             };
             self.hidden = false;
             let mut e = self.read(&root, false, Above::NoField, 0)?;
+            if e.window == 0 {
+                e.window = hwnd; // a Store app is read from a window inside the listed one
+            }
             map_rects(&mut e, region, frame);
             self.last.push(e);
             self.windows.push(hwnd);
@@ -1633,6 +1651,37 @@ pub(super) mod tests {
         };
         assert!(handle.0.is_null() && !offscreen, "the case this is about");
         assert_eq!(button.login, Some([-30000, -30000, 400, 300]));
+    }
+
+    /// Two dialogs with the same title and the same controls in the same place.
+    #[test]
+    fn each_dialog_is_told_from_the_next() {
+        fn dialogs(n: &AxNode, out: &mut Vec<Option<u64>>) {
+            if n.dialog {
+                out.push(n.window);
+            }
+            n.children.iter().for_each(|c| dialogs(c, out));
+        }
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        let open = |reader: &mut Reader| {
+            let mut found = Vec::new();
+            window.read(reader).iter().for_each(|n| dialogs(n, &mut found));
+            found.sort();
+            found.dedup(); // (each is listed twice)
+            found
+        };
+        assert_eq!(open(&mut reader), [], "the window itself is no dialog");
+        let end = Instant::now() + Duration::from_secs(5);
+        for n in 1..=2 {
+            // SAFETY: a posted message without pointers to the test's own window.
+            unsafe { PostMessageW(Some(probe::hwnd(window.top)), DIALOG, WPARAM(0), LPARAM(0)) }.unwrap();
+            while open(&mut reader).len() < n {
+                assert!(Instant::now() < end, "{n} dialogs are not listed");
+            }
+        }
+        let both = open(&mut reader);
+        assert!(both.len() == 2 && both.iter().all(Option::is_some), "{both:?}");
     }
 
     /// UI Automation lists a dialog by itself and once more inside the window

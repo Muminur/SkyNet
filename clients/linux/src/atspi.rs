@@ -78,6 +78,8 @@ pub struct Accessible {
     pub enabled: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// It is a window or a dialog: which one ([`window_id`]).
+    pub window: Option<u64>,
     pub children: Vec<Accessible>,
 }
 
@@ -98,12 +100,27 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         secure,
         owner: Some(app),
         rect: a.rect,
+        window: a.window,
+        dialog: is_dialog(&a.role_name),
         children: if secure {
             Vec::new()
         } else {
             a.children.iter().map(|c| to_ax(c, app)).collect()
         },
     }
+}
+
+/// Whether a button in it does what its title and text say.
+fn is_dialog(role_name: &str) -> bool {
+    matches!(role_name, "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser")
+}
+
+/// One object told from another, while the app has it.
+fn window_id(obj: &ObjRef) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    obj.hash(&mut h);
+    h.finish()
 }
 
 fn some(s: &str) -> Option<String> {
@@ -482,6 +499,8 @@ impl Walk<'_> {
         };
         let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
         let mut a = Accessible {
+            // (An "alert" in a page is no window, but a part of what is around it.)
+            window: (norm == "window" || (depth == 1 && is_dialog(&role_name))).then(|| window_id(obj)),
             role_name,
             name: info.name.clone(),
             description: info.description.clone(),
@@ -640,6 +659,17 @@ pub mod tests {
         assert_eq!(names, ["User", "Log in"]);
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
+    }
+
+    #[test]
+    fn a_dialog_is_told_from_an_ordinary_window() {
+        let app = TargetBinding { pid: 3, start_time: 4 };
+        for (role_name, dialog) in [("dialog", true), ("alert", true), ("file chooser", true), ("frame", false), ("panel", false)] {
+            assert_eq!(to_ax(&Accessible { role_name: role_name.into(), ..Default::default() }, app).dialog, dialog, "{role_name}");
+        }
+        let at = |path: &str| window_id(&ObjRef { bus: ":1.2".into(), path: path.into() });
+        assert_eq!(at("/a/1"), at("/a/1"));
+        assert_ne!(at("/a/1"), at("/a/2"));
     }
 
     /// A scripted AT-SPI bus: two applications, one of them the target.

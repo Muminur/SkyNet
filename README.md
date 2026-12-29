@@ -197,6 +197,16 @@ Then type a request and press Enter. Dry-run is the default, so the first thing 
   Escape and the arrows work. Clicks by position do not reach a window's title
   bar, menu bar or scroll bars, or a window waiting behind its own dialog, and
   SkyNet says so instead of clicking.
+- When SkyNet uses a button or field by its number, it reads it again right
+  before. It must still be there with the same name and place, in the same
+  window, and in a dialog also with the same title and text around it: an "OK"
+  in the next dialog is not the one the safety check looked at. Else nothing is
+  pressed and the model looks again. So in a dialog whose text keeps changing
+  (more than a percentage or a countdown, for example the name of each copied
+  file) only "Cancel" can be pressed by number, and after five such refusals in
+  a row the task ends. A dialog that a web page draws without saying that it is
+  one is not recognised, and on Linux a text that an app reports without a name
+  is not compared.
 - Typing into a **password field** always asks first. Before SkyNet types or
   presses a key, it checks where the keys would go: a classic Windows text
   box says for itself whether it is a password field, and any other control
@@ -401,7 +411,7 @@ HTTP: set `SKYNET_MCP_TOKEN` to a random secret of 32 or more characters, run `s
 | `skynet_run_task` | Start a task; returns a task id |
 | `skynet_task_status`, `skynet_tasks` | Follow one task or list them |
 | `skynet_elements` | (after version 0.3.1) What is in the app you chose in SkyNet, as numbered lines (`#3 button "Save" @120,40`): the same list the model gets, without password fields. No app chosen, no list |
-| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call |
+| `skynet_act` | Send command lines, through the safety gate. With the `table` that `skynet_elements` gave (after version 0.3.1), lines such as `press #3` are sent only if those numbers still hold when the call begins; else nothing is sent. That is checked once, not again before each line of the call; each `#N` is still used only in the same window and dialog |
 | `skynet_wait` | (after version 0.3.1) Wait up to 50 seconds until a task ends or SkyNet asks you something ("Waiting for you"). The other program is told that you are asked; only you can answer, in SkyNet |
 | `skynet_decide` | Ask the decision model typed questions about the frame |
 | `skynet_point` | Hand one pointer step to the optional pointer lane |
