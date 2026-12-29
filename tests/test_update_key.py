@@ -260,6 +260,7 @@ class FakeGh:
         self.release: dict = {"draft": False}
         self.calls: list[tuple[str, ...]] = []
         self.attested = True
+        self.commit = ""  # what GitHub Actions built
         self.digests: dict[str, str] = {}
 
     def __call__(self, *args: str) -> str:
@@ -284,6 +285,8 @@ class FakeGh:
         if args[:2] == ("attestation", "verify"):
             if not self.attested:
                 raise tool.Refused("gh attestation verify failed: no attestations found")
+            if args[args.index("--source-digest") + 1] != self.commit:
+                raise tool.Refused("gh attestation verify failed: another commit")
             assert Path(args[2]).read_bytes() == self.files[tool.MANIFEST]
             return ""
         assert args[:3] == ("release", "upload", TAG) and "--clobber" not in args
@@ -296,8 +299,36 @@ class FakeGh:
 
 
 @pytest.fixture
-def hub(dist, monkeypatch):
+def clone(tmp_path, monkeypatch):
+    """The owner's clone. TAG is its first commit; its branch moved on."""
+    root = tmp_path / "clone"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "commit", "-qm", "the release", "--allow-empty", "--no-verify")
+    git(root, "tag", "-a", TAG, "-m", TAG)
+    git(root, "commit", "-qm", "later", "--allow-empty", "--no-verify")
+    monkeypatch.setattr(tool, "ROOT", root)
+    return root
+
+
+def git(root: Path, *args: str) -> str:
+    who = (
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+    )
+    return subprocess.run(["git", "-C", str(root), *who, *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def hub(dist, clone, monkeypatch):
     fake = FakeGh(dist)
+    fake.commit = git(clone, "rev-parse", f"{TAG}^{{commit}}").strip()
     monkeypatch.setattr(tool, "gh", fake)
     return fake
 
@@ -320,6 +351,7 @@ def test_sign_release_checks_signs_and_uploads_only_the_signature(hub, sign_rele
         ("--repo", REPO),
         ("--signer-workflow", f"{REPO}/.github/workflows/release.yml"),
         ("--source-ref", f"refs/tags/{TAG}"),
+        ("--source-digest", hub.commit),
     ):
         assert proof[proof.index(option) + 1] == value
 
@@ -355,6 +387,16 @@ def test_sign_release_stops_when_github_shows_no_hash(hub, sign_release, capsys)
 def test_sign_release_stops_without_an_attestation(hub, sign_release, capsys):
     hub.attested = False
     refused(hub, sign_release, capsys, "no attestations found")
+
+
+def test_sign_release_stops_when_github_built_another_commit_than_the_tag_here(hub, clone, sign_release, capsys):
+    """Whoever took over the account can move the tag there, not in this clone."""
+    hub.commit = git(clone, "rev-parse", "HEAD").strip()
+    refused(hub, sign_release, capsys, "another commit")
+    git(clone, "tag", "-d", TAG)
+    hub.calls.clear()
+    refused(hub, sign_release, capsys, f"this clone has no tag {TAG}")
+    assert hub.calls == []
 
 
 @pytest.mark.parametrize(

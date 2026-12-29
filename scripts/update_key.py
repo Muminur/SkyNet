@@ -31,9 +31,10 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from skynet import update  # the formats, exactly as the app and the brain read them
 
+ROOT = Path(__file__).resolve().parents[1]
 # The files of a release (scripts/ci/release_files.py) by the platform they are for.
 FILES = {
     "windows-x64": "SkyNet-Setup.exe",
@@ -61,7 +62,7 @@ def programs(name: str) -> list[str]:
     folders = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p and Path(p).is_absolute()]
     if WINDOWS:
         base = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        folders += [base / "Git" / "usr" / "bin", base / "Git" / "mingw64" / "bin", base / "GitHub CLI"]
+        folders += [base / "Git" / "usr" / "bin", base / "Git" / "cmd", base / "GitHub CLI"]
         name += ".exe"
     else:
         folders += [Path("/opt/homebrew/opt/openssl@3/bin"), Path("/usr/local/opt/openssl@3/bin")]
@@ -94,6 +95,23 @@ def gh(*args: str) -> str:
     if done.returncode != 0:
         raise Refused(f"gh {' '.join(args[:2])} failed: {done.stderr.strip()}")
     return done.stdout
+
+
+def tagged(tag: str) -> tuple[str, str]:
+    """The commit that `tag` names in this clone, and its first line. Not asked
+    of GitHub: whoever took over the account could have moved the tag there."""
+    found = programs("git")
+    if not found:
+        raise Refused("git was not found")
+    command = [found[0], "-C", str(ROOT), "show", "--no-patch", "--format=%H%n%s", f"refs/tags/{tag}^{{commit}}"]
+    done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode != 0:
+        raise Refused(
+            f"this clone has no tag {tag}. Run `git fetch origin tag {tag}`, look at the commit "
+            f"(`git show {tag}`), and sign only if it is the one you released."
+        )
+    commit, _, subject = done.stdout.strip().partition("\n")
+    return commit, subject
 
 
 # ---------------------------------------------------------------- only the owner can read it
@@ -284,6 +302,8 @@ def sign_release(tag: str, key: Path, keys_file: Path) -> str:
         raise Refused(f"{tag!r} is not a tag like v1.2.3")
     if public_key(key) not in update.load_keys(keys_file):
         raise Refused(f"the public half of {key} is not in {keys_file}, so no SkyNet would accept its signature")
+    commit, subject = tagged(tag)
+    print(f"{tag} is {commit} ({subject})")
     repo = update.FEED_REPO
     release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
     if release["draft"]:
@@ -297,8 +317,10 @@ def sign_release(tag: str, key: Path, keys_file: Path) -> str:
         wanted = [MANIFEST, SUMS] + ([SIGNATURE] if SIGNATURE in up else [])
         patterns = [arg for name in wanted for arg in ("--pattern", name)]
         gh("release", "download", tag, "--repo", repo, "--dir", str(folder), *patterns)
-        # From this repository's release workflow, for this tag, on GitHub's own machine.
+        # From this repository's release workflow, for this tag and this very
+        # commit, on GitHub's own machine.
         proof = ["--signer-workflow", f"{repo}/.github/workflows/release.yml", "--source-ref", f"refs/tags/{tag}"]
+        proof += ["--source-digest", commit]
         gh("attestation", "verify", str(folder / MANIFEST), "--repo", repo, "--deny-self-hosted-runners", *proof)
 
         raw = (folder / MANIFEST).read_bytes()

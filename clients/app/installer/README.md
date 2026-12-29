@@ -302,3 +302,60 @@ Apps & features shows no verified publisher. To sign a release:
    Use the timestamp server of the certificate's authority
    (`http://timestamp.digicert.com`, `http://timestamp.sectigo.com`,
    `http://timestamp.globalsign.com/tsa/r6advanced1`, ...).
+
+## The update key
+
+SkyNet installs an update from Settings only when the release's
+`skynet-update.json` is signed with a key that is **not on GitHub**: somebody
+who takes over the GitHub account can publish files, but no SkyNet offers them
+as an update. This is not the Windows code signature above; it needs no
+certificate and costs nothing. `src/skynet/update_keys.json` holds the public
+keys that a build trusts. It is empty today, so no build can update itself yet.
+
+[`scripts/update_key.py`](../../../scripts/update_key.py) makes the key and
+signs with it. It needs Python 3.11 or later and OpenSSL 3 or later (it finds
+the one in Git for Windows), and `gh`, signed in, to sign a release.
+
+**Once:**
+
+1. In the repository's settings on GitHub, check that **immutable releases**
+   is off. The signature is uploaded after the release is public, and an
+   immutable release takes no more files.
+2. `python scripts\update_key.py new` writes the private key to
+   `%USERPROFILE%\.skynet-release\update-key-<year-month>.pem`, in a folder
+   that only your Windows account can open, and adds the public key to
+   `src/skynet/update_keys.json`. It prints the path and the public key only.
+3. Copy the `.pem` file to an offline place, such as a USB stick in a drawer.
+   The file has no password: whoever has it can sign updates. Never commit it,
+   send it or put it in a GitHub secret.
+4. Open a pull request with the changed `src/skynet/update_keys.json`. The key
+   works from the first release built with it. Older versions have no key, so
+   people install that release by hand.
+
+**For each release,** once `release.yml` has published it:
+
+```
+python scripts\update_key.py sign-release vX.Y.Z --key %USERPROFILE%\.skynet-release\update-key-<year-month>.pem
+```
+
+(In PowerShell write `$env:USERPROFILE`.) Run it in the clone where you made
+the tag: it shows the commit the tag names there, and signs only what was built
+from that commit, so a tag that somebody moved on GitHub does not pass. It
+downloads the manifest and `SHA256SUMS.txt`, checks with `gh attestation
+verify` that this repository's release workflow built the manifest for that tag
+and commit, and compares the manifest
+with `SHA256SUMS.txt` and with the hashes GitHub shows for the three
+downloads. Only then does it sign, check the signature against
+`update_keys.json`, and upload `skynet-update.json.sig`. If anything differs
+it says what, and uploads nothing. Until the signature is there, SkyNet names
+the new release with its link and does not offer to install it.
+
+**A new key:** run `new` again (`--id 2027-01-2` for a second one in a month).
+A build trusts every key in the list, so ship the new public key in a release
+signed with the old key first, and sign with the new one after that. **A lost
+key:** make a new one; everybody then installs the next release by hand. **A
+stolen key:** remove its public key in the next release and tell people to
+install that one by hand: builds that are already out keep trusting it.
+
+`sign FILE --key PATH` and `verify FILE --sig FILE.sig` do single steps, for a
+look by hand.
