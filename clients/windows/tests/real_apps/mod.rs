@@ -326,7 +326,13 @@ impl Login {
             .iter()
             .find(|e| e.role == "button" && e.title.as_deref() == Some("Show or hide"))
             .unwrap_or_else(|| panic!("{}: no button in {table:?}", self.what));
+        let trace = FrontTrace::start();
         let via = bg.b.ax.act(self.target, button, &AxAction::Press);
+        pump(300);
+        // Told, not required: whether the press brings the app forward.
+        let front: Vec<String> =
+            trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
+        eprintln!("{}: press #N: {via:?}; in front meanwhile: {front:?}", self.what);
         assert_eq!(via, Ok("ax-press"), "{}", self.what);
         self.wait(state);
         pump(200); // the accessibility tree follows the page
@@ -477,6 +483,15 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
         assert_eq!(root(window_at(p)), helper.hwnd, "{} is not covered", login.what);
     }
     login.check_masked(&mut bg);
+    for line in ["type \"x\"", "press a"] {
+        let r = bg.run(line);
+        eprintln!("{}, behind: {line}: {r:?}", login.what);
+        assert!(r == secure_refusal() || r == unchecked(), "{}, behind: {line}: {r:?}", login.what);
+    }
+    login.check_session(Mode::Background, true);
+    assert_eq!(login.length(), length, "something was typed");
+
+    // (Last here: filling a field may move the app's focus to it.)
     let user = |bg: &mut Bg| {
         let (_, table) = login.read(bg);
         let user = table.into_iter().find(|e| e.value.as_deref().is_some_and(|v| v.starts_with("someone")));
@@ -491,13 +506,7 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     eprintln!("{}: type #N into the covered user name: {typed:?}; in front meanwhile: {front:?}", login.what);
     assert_eq!(typed, Ok("ax-value"), "{}", login.what);
     assert_eq!(user(&mut bg).value.as_deref(), Some("someone else"), "{}", login.what);
-    for line in ["type \"x\"", "press a"] {
-        let r = bg.run(line);
-        eprintln!("{}, behind: {line}: {r:?}", login.what);
-        assert!(r == secure_refusal() || r == unchecked(), "{}, behind: {line}: {r:?}", login.what);
-    }
-    login.check_session(Mode::Background, true);
-    assert_eq!(login.length(), length, "something was typed");
+    login.behind(&helper);
 
     // "Show password": text on the screen, so an ordinary field.
     login.show_or_hide(&mut bg, "text ");
