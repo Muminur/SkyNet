@@ -284,6 +284,7 @@ class Session:
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
+        self.live_recent: list[str] = []  # the newest lines of this Live, with their outcomes
         self.held = set()
         # Text typed since the last Return, for the whole session: every task,
         # MCP act and Live act gets a fresh gate, and a command typed in one
@@ -1453,6 +1454,7 @@ class Session:
                     await backend.close()
             await self._live_failed(backend.name if backend is not None else spec, exc)
         self.live_early.clear()
+        self.live_recent = []
         self.live_starting = asyncio.create_task(self._live_connect(agent), name=backend.name)
         self._track_live(self.live_starting)
         try:
@@ -1577,8 +1579,9 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines):
+    async def live_act(self, lines, about=None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
+        `about`: what the gate cannot read from the lines (live.LiveAct).
 
         Takes the one acting turn before the first await. Otherwise a typed
         task, an instant command, or `task` delegate can start while this
@@ -1592,10 +1595,16 @@ class Session:
             if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
             await self.fresh()
+            b = self.brain()
             try:
-                return await self.brain().raw(lines)
+                return await b.raw(lines, about)
             finally:
-                await self.label("Listening")
+                if about is not None:
+                    from ..live.agent import without_text
+
+                    self.live_recent = [*self.live_recent, *map(without_text, b.confirmed)][-4:]
+                if about is None or not about.more:
+                    await self.label("Listening")
 
     async def insert_answer(self, text):
         """Type an answer SkyNet gave into the focused field: one `type`

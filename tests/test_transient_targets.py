@@ -8,7 +8,7 @@ from skynet.brain.prompt import system_prompt
 from skynet.commands import parse_line
 from skynet.decide.fake import FakeDecider
 from skynet.elements import parse_table
-from skynet.live.resolve import match_ax
+from skynet.live.resolve import look, match_ax
 from skynet.safety.gate import SafetyGate
 
 from brain_host import as_brain_host
@@ -47,10 +47,11 @@ def test_duplicate_labels_resolve_to_the_open_popover():
     assert found is not None and found[0]["id"] == "popover-archive"
 
 
-def test_without_an_open_container_the_higher_one_still_wins():
+def test_without_an_open_container_neither_of_two_equal_names_is_picked():
     plain = [{k: v for k, v in e.items() if k != "layer"} for e in POPOVER]
-    found = match_ax("archive", plain)
-    assert found is not None and found[0]["id"] == "window-archive"
+    assert match_ax("archive", plain) is None
+    seen = look("archive", plain)
+    assert seen.tie and [plain[i]["id"] for i in seen.options] == ["window-archive", "popover-archive"]
 
 
 def test_a_better_match_behind_still_wins_over_a_weaker_one_on_top():
