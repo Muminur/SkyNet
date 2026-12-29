@@ -650,6 +650,19 @@ def test_only_an_exact_public_match_counts_as_complete(hub, lost, refused, chang
     refused("already has files")
 
 
+def test_a_setup_signed_for_a_dry_run_is_never_published(hub, run, dist, capsys):
+    """Not even attested: `ready` comes before that."""
+    signed = b"MZ..." + release.TEST_SIGNER + b"..."
+    (dist / "SkyNet-Setup.exe").write_bytes(signed)
+    sums = "".join(f"{files.sha256(dist / n)}  {n}\n" for n in files.INSTALLERS)
+    (dist / files.SUMS).write_text(sums, newline="\n")
+    remanifest(dist)
+    for command in (lambda: release.main(["ready", str(dist)]), run):
+        assert command() == 1
+        assert "signed with the certificate of a dry run" in capsys.readouterr().out
+    assert hub.releases == []
+
+
 def test_two_releases_for_one_tag_are_refused(hub, run):
     hub.add(draft=True)
     hub.add()

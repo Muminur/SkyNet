@@ -25,7 +25,7 @@
         dotnet tool install --global wix --version 5.0.2
         wix extension add -g WixToolset.Bal.wixext/5.0.2
         wix extension add -g WixToolset.Util.wixext/5.0.2
-    Nothing is signed (clients\app\installer\README.md) and nothing is
+    Nothing is signed by default (clients\app\installer\README.md) and nothing is
     installed or published.
 
 .EXAMPLE
@@ -51,7 +51,9 @@ param(
     # The setup window's logo, a 64 x 64 PNG (default: assets\brand\setup-logo-64.png).
     [string]$LogoPng,
     # The setup's icon (default: assets\brand\skynet.ico).
-    [string]$IconIco
+    [string]$IconIco,
+    # sign.ps1: the programs, both MSIs and the setups, all of them or none.
+    [ValidateSet('none', 'test')][string]$Signing = 'none'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +64,7 @@ $repo = Split-Path -Parent (Split-Path -Parent $here)
 $clients = Join-Path $repo 'clients'
 $manifest = Join-Path $clients 'Cargo.toml'
 $speechRs = Join-Path $clients 'brain\server\src\local_speech.rs'
+$sign = Join-Path $here 'sign.ps1'
 $WixVersion = '5.0.2'
 
 function Invoke-Checked {
@@ -112,7 +115,7 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
 $version = ($meta.packages | Where-Object { $_.name -eq 'skynet-app' }).version
 $target = $meta.target_directory
 if (-not $NoAppBuild) {
-    $msiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $clients 'scripts\build-msi.ps1'), '-Speech')
+    $msiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $clients 'scripts\build-msi.ps1'), '-Speech', '-Signing', $Signing)
     if ($Jobs -gt 0) { $msiArgs += @('-Jobs', "$Jobs") }
     if ($Toolchain) { $msiArgs += @('-Toolchain', $Toolchain) }
     Invoke-Checked 'build-msi.ps1 -Speech' 'powershell' $msiArgs
@@ -236,6 +239,8 @@ function Set-PackageCode {
     return $code
 }
 $code = Set-PackageCode $modelMsi (Join-Path $here 'speech-model.wxs') @($files | ForEach-Object { $_.Sha })
+# After the package code: writing that changes the file.
+& $sign -Mode $Signing -Files $modelMsi
 Write-Host "Speech model MSI, package code $code"
 
 # The bundles.
@@ -262,12 +267,17 @@ foreach ($variant in $variants) {
     $exe = Join-Path $out $variant.Name
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Checked "wix build ($($variant.Name))" 'wix' ($common + $variant.Args + @('-o', $exe))
+    & $sign -Mode $Signing -Bundle $exe
     # The online bundle's model files are laid out beside it by WiX; only the .exe ships.
     Copy-Item $exe (Join-Path $dist $variant.Name) -Force
     Remove-Item -Recurse -Force $out
     Write-Host ("Built {0} in {1:N0} s" -f $variant.Name, $sw.Elapsed.TotalSeconds)
     $built += Get-Item (Join-Path $dist $variant.Name)
 }
+
+# All of it once more: with -NoAppBuild the programs and their MSI are older.
+$all = @('skynet.exe', 'skynet-brain.exe' | ForEach-Object { Join-Path $stage $_ }) + @($appMsi, $modelMsi) + @($built | ForEach-Object { $_.FullName })
+& $sign -Mode $Signing -Check -Files $all
 
 # LF line ends: sha256sum -c reads a CR as part of the file name.
 $sums = $built | ForEach-Object { "{0}  {1}`n" -f (Get-Sha256 $_.FullName), $_.Name }
@@ -277,4 +287,4 @@ Write-Host "SkyNet $version setup, in ${dist}:"
 foreach ($b in $built) {
     Write-Host ("  {0,-26} {1,15:N0} bytes ({2:N1} MB)  SHA-256 {3}" -f $b.Name, $b.Length, ($b.Length / 1MB), (Get-Sha256 $b.FullName))
 }
-Write-Host 'Unsigned: see clients\app\installer\README.md to sign them.'
+Write-Host "Signing: $Signing (clients\app\installer\README.md)"
