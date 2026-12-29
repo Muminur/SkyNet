@@ -196,10 +196,6 @@ jobs:
             libpipewire-0.3-dev clang libclang-dev pkg-config \
             sway xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber
 
-      # Throwaway: fails early, before any build.
-      - name: The virtual Wayland desktop starts
-        run: clients/linux/scripts/e2e-wayland.sh --check
-
       - name: Type-check the Linux client
         run: make check-linux
 

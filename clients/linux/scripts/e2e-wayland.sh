@@ -38,7 +38,20 @@ if [ -z "${SKYNET_WAYLAND_INNER:-}" ]; then
   fi
   # A socket's path may have 107 characters, so not below the checkout.
   RUN=$(mktemp -d /tmp/skynet-wl.XXXXXXXX)
-  trap 'rm -rf -- "$RUN"' EXIT
+  remove_folders() {
+    local result=$?
+    trap - EXIT
+    # The document portal, which the bus starts, mounts a folder here. It ends
+    # with the bus, a moment later.
+    for _ in $(seq 30); do
+      fusermount3 -uzq "$RUN/run/doc" 2>/dev/null || true
+      rm -rf --one-file-system -- "$RUN" 2>/dev/null && exit "$result"
+      sleep 0.1
+    done
+    echo "could not remove $RUN" >&2
+    exit "$result"
+  }
+  trap remove_folders EXIT
   mkdir -m 700 "$RUN/run"
   mkdir "$RUN/config" "$RUN/data" "$RUN/state" "$RUN/cache" "$RUN/log"
   # `timeout` ends its whole process group: nothing outlives the limit.
