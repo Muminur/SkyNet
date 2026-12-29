@@ -52,7 +52,12 @@ if ($answer -cne 'yes') {
 if (Test-Locked) { throw 'The desktop is locked. Unlock it and start this again.' }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust is missing: see "Build from source" in README.md.' }
 
+# Whole paths: cargo starts the tests in another folder, and .NET keeps its own.
+function Get-WholePath([string]$path) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path) }
+$Out = Get-WholePath $Out
 if (-not $Python) { $Python = Join-Path $root '.venv\Scripts\python.exe' }
+$Python = Get-WholePath $Python
+if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Get-WholePath $env:CARGO_TARGET_DIR }
 $hasPython = Test-Path -LiteralPath $Python
 
 # cargo writes its progress to the error output, which is no error here.

@@ -29,7 +29,8 @@ def test_the_download_section_names_the_version_in_pyproject():
 
 
 def test_nothing_that_is_released_is_called_newer_than_a_release():
-    for name, text in (("README.md", README), ("docs/llms.txt", LLMS)):
+    owner = OWNER.read_text(encoding="utf-8")
+    for name, text in (("README.md", README), ("docs/llms.txt", LLMS), ("docs/owner-checks.md", owner)):
         named = set(re.findall(r"\b[Aa]fter version (\d+\.\d+\.\d+)", text))
         assert named <= {VERSION}, f"{name}: that has been released since"
 
@@ -132,6 +133,9 @@ def test_the_desktop_script_warns_and_asks_before_it_does_anything():
     for acts in ("& cargo", "Start-Process", "SKYNET_WINDOWS_E2E"):
         assert acts not in code[:asks], acts
     assert "SKYNET_WINDOWS_E2E" in code[asks:]
+    # cargo runs the tests in another folder: no path may stay relative.
+    for path in ("$Out", "$Python", "$env:CARGO_TARGET_DIR"):
+        assert code.index(f"{path} = Get-WholePath {path}") < code.index("& cargo"), path
     # The installed SkyNet and the person's settings are not its business.
     for path in (r"Programs\SkyNet", "APPDATA", ".config", "USERPROFILE", "USERNAME"):
         assert path not in code, path
