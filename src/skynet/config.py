@@ -103,6 +103,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # and sends screen crops to the grounder.
         "live_provider",
         "grounder",
+        # A cloned repo must not keep a forgotten microphone open.
+        "live_idle_s",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
         "data_dir",
@@ -260,6 +262,9 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Live turns itself off after this long with nobody talking and nothing
+    # done (SKYNET_LIVE_IDLE_S); 0: never.
+    live_idle_s: float = 600.0
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
@@ -475,7 +480,7 @@ def _check_times(cfg: Config, files: list[Path]) -> None:
     compared (below 0 is as 0, and has always been taken), but nan and inf are
     no numbers there."""
     waits = ("risk_timeout_s", "app_response_timeout_s")
-    for name in (*waits, "partial_every_s", "pointer_max_seconds", "max_seconds"):
+    for name in (*waits, "partial_every_s", "pointer_max_seconds", "max_seconds", "live_idle_s"):
         value = getattr(cfg, name)
         if not math.isfinite(value) or (name in waits and not 0 <= value < 1e18):
             where = "".join(f" or {f}" for f in files)
