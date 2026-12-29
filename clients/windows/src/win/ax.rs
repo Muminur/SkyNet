@@ -939,7 +939,7 @@ pub(super) mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_OWNERDRAWFIXED, CBS_SIMPLE, CreateWindowExW,
-        DispatchMessageW, ES_PASSWORD, FindWindowExW, GetDlgItem, GetForegroundWindow, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
+        DispatchMessageW, ES_NUMBER, ES_PASSWORD, FindWindowExW, GetDlgItem, GetForegroundWindow, GetMessageW, HMENU, HWND_BOTTOM, IsWindow, MSG, PostMessageW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetParent, SetWindowPos,
         SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETTEXTLENGTH, WM_SETTEXT, WS_CHILD, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
@@ -966,6 +966,8 @@ pub(super) mod tests {
     /// Combo boxes with LONG choices: one with an edit, and one without.
     const LONG_COMBO_ID: i32 = 10;
     const LONG_LIST_ID: i32 = 11;
+    /// An edit control for digits.
+    const DIGITS_ID: i32 = 12;
     const LONG: usize = 40;
     /// EM_SETPASSWORDCHAR (Winuser.h).
     const EM_SETPASSWORDCHAR: u32 = 0x00CC;
@@ -1018,6 +1020,7 @@ pub(super) mod tests {
                 (LIST_COMBO_ID, w!("COMBOBOX"), "", CBS_SIMPLE | CBS_OWNERDRAWFIXED),
                 (LONG_COMBO_ID, w!("COMBOBOX"), "", CBS_SIMPLE),
                 (LONG_LIST_ID, w!("COMBOBOX"), "", CBS_DROPDOWNLIST),
+                (DIGITS_ID, w!("EDIT"), "", ES_NUMBER),
             ] {
                 let (parent, x, y, width) = if id == INNER_ID {
                     (GetDlgItem(Some(top), OUTER_ID).unwrap(), 100, 0, 80)
@@ -1614,6 +1617,16 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_field_for_digits_gets_no_letters() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        assert_eq!(type_into(&window, &mut reader, DIGITS_ID, "12"), Ok("edit-message"));
+        let refused = type_into(&window, &mut reader, DIGITS_ID, "12 pcs");
+        assert_eq!(refused, Err("bad_command: the field takes digits only".into()));
+        assert_eq!(units(window.control(DIGITS_ID)), 2);
+    }
+
+    #[test]
     fn text_goes_to_the_end_of_a_field_that_grew_during_the_check() {
         let window = TestWindow::open();
         let mut reader = Reader::new(true).unwrap();
@@ -2044,9 +2057,9 @@ pub(super) mod tests {
         let (fields, searches, _) = read_at(3_999);
         assert_eq!(fields, [READ; 5]);
         assert!(searches > 0);
-        // PLAIN, TURNS, INNER and the edits of three combo boxes have nothing inside.
-        assert_eq!(read_at(4_000), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
-        assert_eq!(read_at(5_999), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 6));
+        // PLAIN, TURNS, INNER, DIGITS and the edits of three combo boxes have nothing inside.
+        assert_eq!(read_at(4_000), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 7));
+        assert_eq!(read_at(5_999), ([READ, READ, UNREAD, UNREAD, UNREAD], 0, 7));
         assert_eq!(read_at(6_000), ([UNREAD; 5], 0, 0));
     }
 

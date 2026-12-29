@@ -18,6 +18,8 @@
 //!   a line break and a tab).
 //! - `--read-only`: the Name field is read-only.
 //! - `--limit=N`: the Name field holds at most N characters.
+//! - `--focus-on-change`: the button takes the focus whenever the Name field's
+//!   text changes, as a form does that goes on to the next field by itself.
 //! - `--group`: a group box with two radio buttons inside it, the group box
 //!   above them in the z-order (as a dialog lists it first).
 //! - `--maximized`: shown maximized (so minimizing it later keeps
@@ -115,6 +117,7 @@ mod app {
     /// `--report-input` and `--close-on-tab`.
     static REPORT_INPUT: AtomicBool = AtomicBool::new(false);
     static CLOSE_ON_TAB: AtomicBool = AtomicBool::new(false);
+    static FOCUS_ON_CHANGE: AtomicBool = AtomicBool::new(false);
     /// `--hang-uia`: an accessibility client waits for the answer, in vain.
     static HANG_UIA: AtomicBool = AtomicBool::new(false);
     const HANG_UIA_MS: u64 = 20_000;
@@ -190,6 +193,12 @@ mod app {
             }
             WM_COMMAND if report && id == NAME_ID && code == EN_CHANGE => {
                 say(&format!("changed name={}", escaped(&text(hwnd, NAME_ID))));
+                if FOCUS_ON_CHANGE.load(Ordering::Relaxed) {
+                    // SAFETY: a control of our own window.
+                    unsafe {
+                        let _ = GetDlgItem(Some(hwnd), BUTTON_ID).and_then(|h| SetFocus(Some(h)));
+                    }
+                }
                 LRESULT(0)
             }
             WM_COMMAND if report && id == PASSWORD_ID && code == EN_CHANGE => {
@@ -456,6 +465,7 @@ mod app {
             REPORT_INPUT.store(flag("--report-input"), Ordering::Relaxed);
             CLOSE_ON_TAB.store(flag("--close-on-tab"), Ordering::Relaxed);
             HANG_UIA.store(flag("--hang-uia"), Ordering::Relaxed);
+            FOCUS_ON_CHANGE.store(flag("--focus-on-change"), Ordering::Relaxed);
             let front = GetForegroundWindow();
             let shown = if maximized.0 != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW };
             let _ = ShowWindow(hwnd, shown);

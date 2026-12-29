@@ -1208,8 +1208,11 @@ fn type_by_number(fx: &mut Fixture, texts: &[&str]) -> Vec<Result<&'static str, 
         let tree = bg.b.ax.tree(fx.target, m.region, m.frame).expect("tree");
         let (table, _) = privacy::element_table(&tree, fx.target, m.frame);
         let field = table.iter().find(|e| e.role == "field").expect("the Name field is listed");
+        // Also a window that is in front for a moment only.
+        let trace = FrontTrace::start();
         typed.push(bg.b.ax.act(fx.target, field, &AxAction::Insert(text.to_string())));
         fx.drain(300);
+        check_trace("type #N", watch.front, &trace.finish());
         watch.check(&[fx], "type #N");
     }
     typed
@@ -1225,6 +1228,17 @@ fn typing_by_number_leaves_the_front_window_where_it_is() {
     let typed = type_by_number(&mut fx, &["one", " two\nthree", "\u{1F600}"]);
     assert_eq!(typed, [const { Ok("edit-message") }; 3]);
     assert_eq!(text_of(fx.item(NAME_ID)), "one two\r\nthree\u{1F600}");
+}
+
+/// The app moves its own focus when the text changes, which activates its window.
+#[test]
+fn an_app_that_moves_its_focus_when_typed_into_by_number_stays_behind() {
+    let Some(_desktop) = enabled() else { return };
+    desktop();
+    let mut fx = Fixture::start(&["--report", "--topmost", "--focus-on-change"]);
+    let typed = type_by_number(&mut fx, &["one", " two"]);
+    assert_eq!(typed, [const { Ok("edit-message") }; 2]);
+    assert_eq!(text_of(fx.item(NAME_ID)), "one two");
 }
 
 #[test]

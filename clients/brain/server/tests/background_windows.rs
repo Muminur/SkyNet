@@ -367,6 +367,7 @@ fn a_line_the_windows_executor_refuses_is_fed_back_and_the_task_goes_on() {
         ),
         ("click 500 500", OFF_TARGET_UNSENT, "off_target_window", "that point is outside the target app's window"),
         ("type #1 \"x\"", "bad_command: element takes no text", "bad_command", "that element takes no typed text"),
+        ("type #1 \"x\"", "bad_command: the field takes digits only", "bad_command", "that field takes digits only"),
     ] {
         let (m, _b, mut raw) = start(
             vec![chat(&format!("{line}\n")), chat("say \"I need Drive mode for that.\"\ndone \"told the user\"\n")],
