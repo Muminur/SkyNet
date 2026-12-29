@@ -12,6 +12,7 @@ make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make lint-linux         # Linux only: clippy, with Wayland capture (libpipewire-0.3-dev and clang)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
+make e2e-wayland        # Linux only: the shared screen of a headless Mutter, with the desktop portal and PipeWire
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (publishes nothing)
 make build-clients      # release binaries
 ```
@@ -95,9 +96,18 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. Of the Wayland
-  portals only the stop shortcut runs there, against a stand-in portal
-  (`linux/tests/portal_e2e.rs`); the AppImage script has run there (see the PR).
+  passes; the AppImage script has run there (see the PR). Two parts of the
+  portal code run there against a stand-in portal: the stop shortcut
+  (`linux/tests/portal_e2e.rs`) and asking to share a screen, with a refusal,
+  a wrong pick and the end of the sharing (`linux/tests/screencast_bus_e2e.rs`).
+- Wayland (Ubuntu 24.04 on GitHub's machine): `scripts/e2e-wayland.sh` shares
+  the virtual screen of a headless Mutter (GNOME's compositor) through the
+  real xdg-desktop-portal and PipeWire, does a dry run against the brain, and
+  checks that the run ends when the portal goes away
+  (`linux/tests/wayland_e2e.rs`). Only the dialog is a stand-in, which always
+  says yes (`linux/fixtures/portal_backend.py`). Not run at all: GNOME's own
+  dialog, KDE, wlroots desktops, Private mode on Wayland, a stop shortcut
+  bound by a real desktop, and Drive's RemoteDesktop input.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 

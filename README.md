@@ -115,7 +115,7 @@ SKYNET_PROVIDER=fake:demo SKYNET_DECIDER=local ./SkyNet-linux-x86_64.AppImage --
 
 This runs the scripted Demo model, which needs no key and clicks nothing. Dry-run is the default. Without FUSE, put `APPIMAGE_EXTRACT_AND_RUN=1` in front of the command. Options and limits: [`clients/README.md`](clients/README.md#linux-client).
 
-On Wayland, your desktop first asks to share the screen. That path has never been run, so it may fail; an X11 session is the one that was tested, on a virtual screen.
+On Wayland, your desktop first asks to share the screen. Sharing the whole screen is tested in Dry-run on a virtual screen of Mutter, GNOME's compositor, on GitHub's machine, with a stand-in for the dialog that asks you. A full GNOME, KDE or wlroots desktop has not been run, nor has `--private` on Wayland. X11 is tested more widely, also on a virtual screen.
 
 The client shares your whole screen with the model you set, unless you name one app with `--private NAME`. It cannot ask you anything: a step that needs your yes is refused. A run stops after 30 seconds unless you add `--seconds N`.
 
