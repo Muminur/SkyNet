@@ -235,7 +235,7 @@ final class AppState: ObservableObject {
     @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
-    /// How much pointer motion counts as "you took control" in Drive and Dry-run.
+    /// How much pointer motion counts as "you took control" in Drive.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
             defaults.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
@@ -425,7 +425,15 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = AppState.saved("mode", in: d, absent: .background, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
+        // A new install starts in Dry-run and stays there until the person picks
+        // another mode. Older builds started in Background and saved the mode
+        // only on a change: whoever finished setup without one keeps Background.
+        // Written now, as finishing setup would make a new install look like an old one.
+        if d.object(forKey: "mode") == nil {
+            let first: InputMode = d.bool(forKey: "onboarded") ? .background : .dryRun
+            d.set(first.rawValue, forKey: "mode")
+        }
+        mode = AppState.saved("mode", in: d, absent: .dryRun, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
         brainURL = d.string(forKey: "brainURL") ?? SkyNet.defaultBrainURL
         provider = d.string(forKey: "provider") ?? "OpenAI"
         model = d.string(forKey: "model") ?? "gpt-6-luna"
