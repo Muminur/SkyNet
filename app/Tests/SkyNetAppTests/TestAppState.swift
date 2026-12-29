@@ -1,4 +1,5 @@
 import Foundation
+import SkyNetClient
 import SkyNetCore
 import Testing
 @testable import SkyNetApp
@@ -56,9 +57,53 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch(),
 /// A dry run did nothing, so its steps never say that it did.
 @Test func dryRunStepsReadAsPlans() {
     let lines = ["click 712 116": "Would click", "type \"Jev\"": "Would type \"Jev\"", "press cmd+space": "Would press cmd+space",
-                 "open Safari": "Would open Safari", "done \"Found it\"": "Planned: Found it", "say \"Hi\"": "Said \"Hi\""]
+                 "open Safari": "Would open Safari", "wait 500": "Wait 500 ms", "done \"Found it\"": "Planned: Found it", "say \"Hi\"": "Said \"Hi\""]
     for (line, words) in lines { #expect(Step.words(for: line, planned: true) == words) }
     #expect(Step.words(for: "click 712 116") == "Clicked")
+}
+
+/// The saved step follows the mode its command ran in.
+@MainActor
+@Test func aFinishedCommandIsSavedAsPlannedOrDone() throws {
+    let suite = "skynet.tests.steps.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let s = testAppState(store: store)
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "a task"))
+    s.commandDone(WireCommand(cmdID: "c1", line: "click 1 2", mode: "dry-run"), ExecOutcome(ok: true, via: "dry-run"))
+    s.commandDone(WireCommand(cmdID: "c2", line: "click 1 2", mode: "background"), ExecOutcome(ok: true, via: "ax-press"))
+    let steps = try #require(s.tasks.first).steps
+    #expect(steps.map(\.text) == ["Would click", "Clicked"])
+    #expect(steps.map(\.spokenStatus) == ["planned", "done"])
+}
+
+/// Taking Drive back never leaves the person in an acting mode they did not pick.
+@MainActor
+@Test func turningDriveOffFallsBackToDryRun() throws {
+    let suite = "skynet.tests.drive.\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    let s = testAppState(store: store)
+    s.driveConsent = true
+    s.mode = .drive
+    s.driveConsent = false
+    #expect(s.mode == .dryRun && store.string(forKey: "mode") == "dry-run")
+}
+
+/// Another mode picked while the setup's dry run is going ends that dry run;
+/// later sessions run in the picked mode.
+@MainActor
+@Test func pickingAModeDuringTheSetupsDryRunAppliesIt() {
+    let state = onboardingState()
+    state.autoStartBrain = true
+    state.brainURL = "ws://127.0.0.1:8765/v1/session"
+    state.ensureBrain = { _, _ in }  // still starting: nothing connects
+    state.runInstantDemo()
+    #expect(state.demo == .running && state.effectiveMode == .dryRun)
+    state.session = ClientSession(config: SessionConfig())  // as once the brain is up
+    state.mode = .background
+    #expect(state.session == nil && state.forcedMode == nil && state.effectiveMode == .background)
+    #expect(state.demo == .failed("Stopped: you picked another mode.") && state.pendingText.isEmpty)
 }
 
 /// A choice that is saved and cannot be understood never becomes a less

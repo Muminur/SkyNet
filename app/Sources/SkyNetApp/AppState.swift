@@ -16,6 +16,8 @@ struct Step: Identifiable, Codable, Equatable {
     var via = ""
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
+    /// The status in words for VoiceOver: a dry run's action was planned, not done.
+    var spokenStatus: String { status == .done && via == "dry-run" ? "planned" : status.rawValue }
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
 }
 
@@ -151,6 +153,8 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                // The setup's dry run went with it: from now on the picked mode applies.
+                if demo == .running { failPending("Stopped: you picked another mode.") }
                 // Live sends no request that would reconnect: without a new
                 // session its open mic would stream to nothing.
                 if live { connect() }
@@ -160,7 +164,7 @@ final class AppState: ObservableObject {
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
-    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
+    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .dryRun } } }
     /// Ask before sending, deleting, paying or entering credentials (default
     /// on). Off: SkyNet never asks. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
@@ -1378,7 +1382,7 @@ extension Step {
         case .scroll: return "Would scroll"
         case .drag: return "Would drag"
         case .move: return "Would move"
-        case .wait(let ms): return "Would wait \(ms) ms"
+        case .wait(let ms): return "Wait \(ms) ms"  // a dry run really waits
         case .done(let t): return t.isEmpty ? "Planned" : "Planned: \(t)"
         case .pressElement: return "Would press"
         case .focusElement: return "Would focus"
