@@ -69,9 +69,10 @@ pub mod property {
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
     pub const IS_OFFSCREEN: i32 = 30022;
 
-    pub const CACHED: [i32; 9] = [
+    pub const CACHED: [i32; 10] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -81,6 +82,7 @@ pub mod property {
         HELP_TEXT,
         IS_PASSWORD,
         IS_OFFSCREEN,
+        NATIVE_WINDOW_HANDLE,
     ];
 }
 
@@ -131,8 +133,8 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
-    /// The rectangle on the screen of the window it is in, when that holds a
-    /// password field ([`can_be_seen`]).
+    /// The rectangle on the screen of the top-level window it is in, when what
+    /// was read with it holds a password field ([`can_be_seen`]).
     pub login: Option<[i64; 4]>,
     /// The live element is a classic edit control of the target
     /// ([`crate::secure::edit_class`]). Known only while an action on it is
@@ -362,8 +364,9 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
     }
 }
 
-/// Whether a text field can be seen, as far as UI Automation tells; one that
-/// cannot is neither read nor typed into. It may hold what the screen does
+/// Whether a text field, or a text, can be seen, as far as UI Automation
+/// tells. A field that cannot is neither read nor typed into, and beside a
+/// password field the name of such a text is dropped. It may hold what the screen does
 /// not show: a login window's second text box, for "show password", has the
 /// password in it while it is hidden.
 ///
@@ -371,8 +374,10 @@ pub fn look(small: usize, left: &mut usize, above: Above, combo_box: bool, insid
 /// (`offscreen`: UI Automation's IsOffscreen), or lie outside its window,
 /// which a classic control does not call off-screen. Both are also true of
 /// fields that are only scrolled away, so they count in a window that holds
-/// a password field only (`login`: that window's rectangle). Not known here:
-/// a field that is transparent, or behind something.
+/// a password field only (`login`: the rectangle of the nearest top-level
+/// window around it: a dialog is also listed under the window that owns it).
+/// Not known here: a field that is transparent, behind something, a pixel in
+/// size, or cut off by a part of its window.
 pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> bool {
     let apart = |w: [i64; 4]| (0..2).any(|i| rect[i] >= w[i] + w[i + 2] || rect[i] + rect[i + 2] <= w[i]);
     rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))

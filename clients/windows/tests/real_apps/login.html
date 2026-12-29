@@ -9,9 +9,11 @@
 <body>
 <p><label>User name <input id="user" type="text" value="someone"></label></p>
 <p><label>Secret word <input id="secret" type="password" value="s3cret-edge" autofocus></label></p>
-<!-- Copies that cannot be seen: one keeps its place, one lies outside. -->
+<!-- Copies that cannot be seen: one keeps its place (Edge does not list it at
+     all), one lies outside, and a text beside it. -->
 <p><input id="kept" aria-label="Secret word" type="text" value="s3cret-edge" style="visibility: hidden"></p>
 <input id="outside" aria-label="Secret word" type="text" value="s3cret-edge" style="position: absolute; left: -9999px">
+<p style="position: absolute; left: -9999px">s3cret-edge</p>
 <!-- And one nobody sees that has a text of its own, no secret: a known gap. -->
 <p><input id="clear" aria-label="Transparent" type="text" value="see-through" style="opacity: 0"></p>
 <p><button id="show" type="button">Show or hide</button></p>

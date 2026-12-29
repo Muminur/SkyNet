@@ -38,14 +38,14 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
     UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::BSTR;
 
-use super::input::nothing_found;
+use super::input::{self, nothing_found};
 use super::{edit, probe};
 use crate::bounded::{Claim, Slots, Unanswered, bounded};
 use crate::uia::{self, Above, Look, Patterns, SearchLimits, Time, UiaAct, UiaElement, control, property};
@@ -62,6 +62,7 @@ const _: () = {
     assert!(UIA_HelpTextPropertyId.0 == property::HELP_TEXT);
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
     assert!(UIA_IsOffscreenPropertyId.0 == property::IS_OFFSCREEN);
+    assert!(UIA_NativeWindowHandlePropertyId.0 == property::NATIVE_WINDOW_HANDLE);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session. What is past
@@ -264,6 +265,8 @@ struct Reader {
     left: usize,
     /// The rectangle of the window being read, when it holds a password field.
     login: Option<[i64; 4]>,
+    /// Inside a text field that cannot be seen.
+    hidden: bool,
     /// Handles of the fields searched for a password field inside.
     #[cfg(test)]
     searches: Vec<usize>,
@@ -572,6 +575,7 @@ impl Reader {
                 began: Instant::now(),
                 left: 0,
                 login: None,
+                hidden: false,
                 #[cfg(test)]
                 searches: Vec::new(),
                 #[cfg(test)]
@@ -634,6 +638,20 @@ impl Reader {
                 ..Default::default()
             };
             self.store.push(e.clone());
+            if self.login.is_some() && e.CachedNativeWindowHandle().is_ok_and(|h| input::root_of(h) == h.0 as isize) {
+                // A dialog, in the tree of the window that owns it.
+                out.login = Some(out.rect);
+            }
+            let around = std::mem::replace(&mut self.login, out.login);
+            let offscreen = e.CachedIsOffscreen().map_or(true, |b| b.as_bool());
+            let seen = uia::can_be_seen(out.rect, offscreen, out.login);
+            // What such a field holds, and a text nobody sees beside a password
+            // field, may be the password: neither is told by its name.
+            if self.hidden || (control_type == control::TEXT && out.login.is_some() && !seen) {
+                out.name.clear();
+                out.help_text.clear();
+            }
+            let mut unseen_field = false;
             if uia::reads_value(control_type, is_password, under_password) {
                 let inside = match above {
                     Above::NoField => self.count_inside(e, self.limits.small.max(self.left)),
@@ -642,8 +660,10 @@ impl Reader {
                 };
                 let time = Time::after((self.now)() - self.began, SEARCH_UNTIL, STEP_UNTIL);
                 let combo_box = control_type == control::COMBO_BOX;
-                let offscreen = e.CachedIsOffscreen().map_or(true, |b| b.as_bool());
-                let look = if uia::can_be_seen(out.rect, offscreen, self.login) {
+                // (One that is hidden between the read of the tree and this is
+                // still read: its text was on the screen a moment ago.)
+                unseen_field = !seen;
+                let look = if seen && !self.hidden {
                     uia::look(self.limits.small, &mut self.left, above, combo_box, inside, time)
                 } else {
                     Look::Withhold
@@ -682,6 +702,8 @@ impl Reader {
                 };
                 out.unread = look == Look::Withhold && !out.is_password;
             }
+            let hidden = self.hidden;
+            self.hidden |= unseen_field;
             match found(e.GetCachedChildren()) {
                 Ok(None) => {}
                 Err(_) => self.cut = true,
@@ -704,6 +726,7 @@ impl Reader {
                     }
                 }
             }
+            (self.hidden, self.login) = (hidden, around);
             Ok(out)
         }
     }
@@ -802,6 +825,7 @@ impl Reader {
                 (password || self.cached_password_inside(&root))
                     .then(|| [r.left, r.top, r.right - r.left, r.bottom - r.top].map(i64::from))
             };
+            self.hidden = false;
             let mut e = self.read(&root, false, Above::NoField, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
@@ -999,11 +1023,21 @@ pub(super) mod tests {
     const LONG_LIST_ID: i32 = 11;
     /// An edit control for digits.
     const DIGITS_ID: i32 = 12;
+    /// A text, no field.
+    const LABEL_ID: i32 = 13;
+    const LABEL: &str = "label-secret-31c7";
     const LONG: usize = 40;
     /// EM_SETPASSWORDCHAR (Winuser.h).
     const EM_SETPASSWORDCHAR: u32 = 0x00CC;
     /// To the test window (WM_APP): handles nothing for that many ms.
     const HANG: u32 = 0x8000;
+    /// Opens a dialog beside the window, which owns it, with a text field, a
+    /// password field, and one more that has the password: outside the dialog,
+    /// where the window is.
+    const DIALOG: u32 = 0x8001;
+    const DIALOG_TEXT_ID: i32 = 21;
+    const DIALOG_PASSWORD_ID: i32 = 22;
+    const DIALOG_PARKED_ID: i32 = 23;
     /// Tells `window_process` that `TestWindow::open` started it.
     /// Its value: how many more plain edit controls the window has.
     const WINDOW_ENV: &str = "SKYNET_TEST_AX_WINDOW";
@@ -1055,6 +1089,7 @@ pub(super) mod tests {
                 (LONG_COMBO_ID, w!("COMBOBOX"), "", CBS_SIMPLE),
                 (LONG_LIST_ID, w!("COMBOBOX"), "", CBS_DROPDOWNLIST),
                 (DIGITS_ID, w!("EDIT"), "", ES_NUMBER),
+                (LABEL_ID, w!("STATIC"), LABEL, 0),
             ] {
                 let (parent, x, y, width) = if id == INNER_ID {
                     (GetDlgItem(Some(top), OUTER_ID).unwrap(), 100, 0, 80)
@@ -1126,7 +1161,33 @@ pub(super) mod tests {
                 if msg.message == HANG {
                     std::thread::sleep(Duration::from_millis(msg.wParam.0 as u64));
                 }
+                if msg.message == DIALOG {
+                    open_dialog(top);
+                }
                 DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// [`DIALOG`], in the window's own process.
+    fn open_dialog(owner: HWND) {
+        // SAFETY: windows of this thread, of classes Windows registers.
+        unsafe {
+            let style = WS_POPUP | WS_VISIBLE;
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let at = [-29500, -29900, 200, 150];
+            let dialog =
+                CreateWindowExW(ex, w!("#32770"), w!("sign in"), style, at[0], at[1], at[2], at[3], Some(owner), None, None, None)
+                    .unwrap();
+            for (id, text, style, x, y) in [
+                (DIALOG_TEXT_ID, "dialog text", 0, 10, 10),
+                (DIALOG_PASSWORD_ID, SECRET, ES_PASSWORD, 10, 40),
+                (DIALOG_PARKED_ID, SECRET, 0, -400, 10),
+            ] {
+                let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32);
+                let id = Some(HMENU(id as isize as *mut _));
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &HSTRING::from(text), style, x, y, 150, 24, Some(dialog), id, None, None)
+                    .unwrap();
             }
         }
     }
@@ -1521,6 +1582,71 @@ pub(super) mod tests {
                 assert_eq!(units(edit), before, "something was typed");
             }
         }
+    }
+
+    #[test]
+    fn beside_a_password_field_a_text_that_cannot_be_seen_is_not_told() {
+        for told in [false, true] {
+            let window = if told { TestWindow::without_passwords() } else { TestWindow::open() };
+            let mut reader = Reader::new(true).unwrap();
+            let name = |reader: &Reader, id| window.stored(reader, id).1.name.clone();
+            window.read(&mut reader);
+            assert_eq!(name(&reader, LABEL_ID), LABEL, "it is on the screen");
+            move_away(window.control(LABEL_ID));
+            let nodes = window.read(&mut reader);
+            assert_eq!(name(&reader, LABEL_ID), if told { LABEL } else { "" });
+            assert_eq!(format!("{nodes:?}").contains(LABEL), told);
+        }
+    }
+
+    /// The button keeps its name but inside a field that is held back.
+    #[test]
+    fn nothing_inside_a_field_that_cannot_be_seen_is_told_or_read() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        // SAFETY: windows of the test's own process.
+        unsafe { SetParent(window.control(BUTTON_ID), Some(window.control(OUTER_ID))) }.unwrap();
+        window.read(&mut reader);
+        assert_eq!(window.stored(&reader, BUTTON_ID).1.name, "Button");
+        move_away(window.control(OUTER_ID));
+        window.read(&mut reader);
+        assert_eq!(window.stored(&reader, BUTTON_ID).1.name, "");
+        let inner = window.stored(&reader, INNER_ID).1;
+        assert!(inner.value.is_none() && inner.unread && !reader.asked.contains(&inner.handle));
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
+    }
+
+    /// UI Automation lists a dialog by itself and once more inside the window
+    /// that owns it: both times its fields are measured against the dialog.
+    #[test]
+    fn a_field_of_a_dialog_is_measured_against_the_dialog() {
+        let window = TestWindow::open();
+        // SAFETY: a posted message without pointers to the test's own window.
+        unsafe { PostMessageW(Some(probe::hwnd(window.top)), DIALOG, WPARAM(0), LPARAM(0)) }.unwrap();
+        let mut reader = Reader::new(true).unwrap();
+        fn all<'a>(e: &'a UiaElement, id: &str, out: &mut Vec<&'a UiaElement>) {
+            if e.automation_id == id {
+                out.push(e);
+            }
+            e.children.iter().for_each(|c| all(c, id, out));
+        }
+        let find = |reader: &Reader, id: i32| {
+            let mut found = Vec::new();
+            reader.last.iter().for_each(|e| all(e, &id.to_string(), &mut found));
+            found.into_iter().cloned().collect::<Vec<_>>()
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while find(&reader, DIALOG_PARKED_ID).is_empty() {
+            assert!(Instant::now() < end, "the dialog did not open");
+            window.read(&mut reader);
+        }
+        let texts = find(&reader, DIALOG_TEXT_ID);
+        eprintln!("the dialog is listed {} times", texts.len());
+        assert!(texts.iter().all(|e| e.value.as_deref() == Some("dialog text") && !e.unread), "{texts:?}");
+        for e in find(&reader, DIALOG_PARKED_ID) {
+            assert!(e.value.is_none() && e.unread && !reader.asked.contains(&e.handle), "{e:?}");
+        }
+        assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the owner's own is read");
     }
 
     #[test]

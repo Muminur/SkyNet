@@ -84,7 +84,7 @@ features = [
 ]
 
 # Only the tests: the job that ends an app a test started with all its
-# processes (tests/real_apps).
+# processes, which it joins before it runs (tests/real_apps).
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "=0.62.2"
-features = ["Win32_Security", "Win32_System_JobObjects"]
+features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"]

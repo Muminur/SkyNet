@@ -13,6 +13,10 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
@@ -22,7 +26,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_ValueValuePropertyId,
+    UIA_TextControlTypeId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SW_SHOWNOACTIVATE};
 use windows::core::BSTR;
@@ -30,14 +34,19 @@ use windows::core::BSTR;
 /// How long an app may take until its window, and then its page, is there.
 const START: Duration = Duration::from_secs(30);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const NOT_SEEN: &str = "bad_command: the field is not on the screen";
 
 /// A process and all that it starts: ended together, also when a test panics
 /// or this process dies.
 struct Job(HANDLE);
 
 impl Job {
+    /// `child` was started suspended: it is in the job before it can start
+    /// anything itself, and runs from here on.
     fn of(child: &Child) -> Job {
-        // SAFETY: a new job of this process, its limits, and a child it holds.
+        // SAFETY: a new job of this process, its limits, and a child it holds;
+        // the threads of that child, each handle closed once.
         unsafe {
             let job = Job(CreateJobObjectW(None, None).expect("a job"));
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -46,6 +55,21 @@ impl Job {
             SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size)
                 .expect("the job's limits");
             AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).expect("the app in its job");
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).expect("the threads");
+            let mut t = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut resumed = 0;
+            let mut more = Thread32First(all, &mut t);
+            while more.is_ok() {
+                if t.th32OwnerProcessID == child.id() {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, false, t.th32ThreadID).expect("its thread");
+                    assert_ne!(ResumeThread(thread), u32::MAX, "it runs");
+                    let _ = CloseHandle(thread);
+                    resumed += 1;
+                }
+                more = Thread32Next(all, &mut t);
+            }
+            let _ = CloseHandle(all);
+            assert!(resumed > 0, "the app has no thread");
             job
         }
     }
@@ -112,6 +136,9 @@ struct Login {
     secret: &'static str,
     /// The text field that shows it after "show password", by its id.
     shown: &'static str,
+    /// What has the secret while nobody can see it, as [`Login::asked_directly`]
+    /// names it.
+    copies: &'static [&'static str],
     hwnd: HWND,
     target: TargetBinding,
 }
@@ -121,6 +148,7 @@ impl Login {
         what: &'static str,
         secret: &'static str,
         shown: &'static str,
+        copies: &'static [&'static str],
         mut command: Command,
         folder: Option<Folder>,
     ) -> Login {
@@ -129,6 +157,8 @@ impl Login {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // (Edge ignores the first: it has no console.)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()
             .unwrap_or_else(|e| panic!("start {what}: {e}"));
         let pid = child.id();
@@ -144,7 +174,7 @@ impl Login {
         };
         let target = TargetBinding { pid, start_time: probe::start_time(pid).expect("it runs") };
         eprintln!("{what}: its window {} is there after {:?}", describe(hwnd), begun.elapsed());
-        Login { job, _proc: proc, _folder: folder, what, secret, shown, hwnd, target }
+        Login { job, _proc: proc, _folder: folder, what, secret, shown, copies, hwnd, target }
     }
 
     /// Waits for the title to say `state`.
@@ -194,7 +224,7 @@ impl Login {
         loop {
             let (tree, table) = self.read(bg);
             self.clean("the elements", &format!("{tree:?} {table:?}"));
-            if table.iter().any(|e| e.value.as_deref() == Some("someone")) {
+            if table.iter().any(|e| e.value.as_deref().is_some_and(|v| v.starts_with("someone"))) {
                 eprintln!("{}: its elements are there after {:?}: {table:?}", self.what, begun.elapsed());
                 return (tree, table);
             }
@@ -221,20 +251,23 @@ impl Login {
             assert!(e.value.is_none() && e.unread == Some(true), "it is listed with its text: {e:?}");
             let typed = bg.b.ax.act(self.target, e, &AxAction::Insert("x".into()));
             eprintln!("{}: {:?} is listed at {:?} without its text; type #N: {typed:?}", self.what, e.id, [e.x, e.y, e.w, e.h]);
-            assert_eq!(typed, Err("bad_command: the field is not on the screen".to_string()));
+            assert_eq!(typed, Err(NOT_SEEN.to_string()));
         }
         secure[0].rect
     }
 
-    /// What the app itself answers about its fields, asked the way SkyNet
-    /// asked every plain one until this check was made: id, value, place and
-    /// whether it is called off-screen.
+    /// What the app itself answers about its fields (id and value), asked the
+    /// way SkyNet asked every plain one until this check was made, and about its
+    /// texts ("text" and the name), with the place of each and whether it is
+    /// called off-screen.
     fn asked_directly(&self) -> Vec<(String, String, [i32; 4], bool)> {
         // SAFETY: a client of UI Automation of this thread, and property reads.
         unsafe {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
             let edit = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).unwrap();
-            let fields = uia.ElementFromHandle(self.hwnd).unwrap().FindAll(TreeScope_Descendants, &edit).unwrap();
+            let text = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0)).unwrap();
+            let either = uia.CreateOrCondition(&edit, &text).unwrap();
+            let fields = uia.ElementFromHandle(self.hwnd).unwrap().FindAll(TreeScope_Descendants, &either).unwrap();
             let fields = (0..fields.Length().unwrap()).map(|i| fields.GetElement(i).unwrap());
             fields
                 .filter(|e| !e.CurrentIsPassword().map_or(true, |b| b.as_bool()))
@@ -242,7 +275,11 @@ impl Login {
                     let value = e.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok();
                     let value = value.and_then(|v| BSTR::try_from(&v).ok()).unwrap_or_default().to_string();
                     let r = e.CurrentBoundingRectangle().unwrap_or_default();
-                    let id = e.CurrentAutomationId().unwrap_or_default().to_string();
+                    let (id, value) = if e.CurrentControlType().is_ok_and(|t| t == UIA_TextControlTypeId) {
+                        ("text".to_string(), e.CurrentName().unwrap_or_default().to_string())
+                    } else {
+                        (e.CurrentAutomationId().unwrap_or_default().to_string(), value)
+                    };
                     let place = [r.left, r.top, r.right - r.left, r.bottom - r.top];
                     (id, value, place, e.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()))
                 })
@@ -395,11 +432,13 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     let asked = Instant::now();
     let fields = loop {
         let fields = login.asked_directly();
-        if fields.iter().any(|(_, value, ..)| value.contains(login.secret)) {
+        // Each hidden copy, and a hidden text.
+        let has = |copy: &&str| fields.iter().any(|(id, value, ..)| id == copy && value.contains(login.secret));
+        if login.copies.iter().all(has) {
             break fields;
         }
         let late = asked.elapsed() > Duration::from_secs(10);
-        assert!(!late, "{}: no other field has the password, so this proves nothing: {fields:?}", login.what);
+        assert!(!late, "{}: not all of {:?} have the password, so this proves nothing: {fields:?}", login.what, login.copies);
         pump(100);
     };
     eprintln!("{}: its fields that are no password fields, as it reports them: {fields:?}", login.what);
@@ -430,9 +469,28 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     assert_eq!(bg.run("type \"y\""), secure_refusal(), "{}: that yes was for one line", login.what);
 
     // Behind another window: its focus may not be known, and that asks too.
-    let helper = Helper::new([600, 420, 220, 120]);
+    // Wholly under it: what it covers is still read and typed into.
+    let r = rect_of(login.hwnd);
+    let helper = Helper::new([r.left - 10, r.top - 10, r.right - r.left + 20, r.bottom - r.top + 20]);
     login.behind(&helper);
+    for p in [inside(login.hwnd, 0.05, 0.1), center(login.hwnd), inside(login.hwnd, 0.95, 0.9)] {
+        assert_eq!(root(window_at(p)), helper.hwnd, "{} is not covered", login.what);
+    }
     login.check_masked(&mut bg);
+    let user = |bg: &mut Bg| {
+        let (_, table) = login.read(bg);
+        let user = table.into_iter().find(|e| e.value.as_deref().is_some_and(|v| v.starts_with("someone")));
+        user.unwrap_or_else(|| panic!("{}: covered, the user name is not read", login.what))
+    };
+    let covered = user(&mut bg);
+    let trace = FrontTrace::start();
+    let typed = bg.b.ax.act(login.target, &covered, &AxAction::Insert(" else".into()));
+    pump(300);
+    let front: Vec<String> =
+        trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
+    eprintln!("{}: type #N into the covered user name: {typed:?}; in front meanwhile: {front:?}", login.what);
+    assert_eq!(typed, Ok("ax-value"), "{}", login.what);
+    assert_eq!(user(&mut bg).value.as_deref(), Some("someone else"), "{}", login.what);
     for line in ["type \"x\"", "press a"] {
         let r = bg.run(line);
         eprintln!("{}, behind: {line}: {r:?}", login.what);
@@ -464,7 +522,8 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     // The element of the last read, taken while it was shown.
     let typed = bg.b.ax.act(login.target, &shown, &AxAction::Insert("x".into()));
     eprintln!("{}: type #N once masked again: {typed:?}", login.what);
-    let refused = [Err(SECURE_FIELD_ELEMENT.to_string()), Err("stale_target".to_string())];
+    // (In the WPF window another field takes its place.)
+    let refused = [SECURE_FIELD_ELEMENT, "stale_target", NOT_SEEN].map(|e| Err(e.to_string()));
     assert!(refused.contains(&typed), "{}: {typed:?}", login.what);
     let place = login.check_masked(&mut bg);
     // The button that was pressed may have the focus, not the password field.
@@ -509,7 +568,7 @@ fn a_password_input_in_edge_is_never_read_and_keys_ask_first() {
         .args(["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=127.0.0.1:9"])
         .args(["--disable-background-networking", "--disable-component-update"])
         .args(["--window-position=60,60", "--window-size=520,420"]);
-    let login = Login::start("Edge", "s3cret-edge", "secret", command, Some(profile));
+    let login = Login::start("Edge", "s3cret-edge", "secret", &["outside", "text"], command, Some(profile));
     a_password_is_never_read_and_keys_ask_first(&login);
 }
 
@@ -520,8 +579,7 @@ fn a_password_box_in_a_wpf_window_is_never_read_and_keys_ask_first() {
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
-        .arg(page("wpf-login.ps1"))
-        .creation_flags(CREATE_NO_WINDOW);
-    let login = Login::start("the WPF window", "s3cret-wpf", "Shown", command, None);
+        .arg(page("wpf-login.ps1"));
+    let login = Login::start("the WPF window", "s3cret-wpf", "Shown", &["Shown", "Kept", "text"], command, None);
     a_password_is_never_read_and_keys_ask_first(&login);
 }
