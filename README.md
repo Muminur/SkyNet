@@ -448,7 +448,8 @@ Windows is the main platform. The other two are previews, built and checked on G
   When another program changed the file since SkyNet read or wrote it, SkyNet
   merges it before the next save, when you open History or Settings, and at
   quit: the newest entries of both are kept (200 tasks, 12 remembered requests
-  and 12 preferences). So an entry you delete in the file by hand while SkyNet
+  and 12 preferences). "Newest" goes by the clock of the Mac that wrote the
+  entry, so a wrong clock can push out or keep the wrong ones. An entry you delete in the file by hand while SkyNet
   runs comes back: quit SkyNet first. A change in the very instant of a save
   can still be lost. A changed file that SkyNet cannot understand may be half
   written: it counts as damaged once it has stayed the same for 5 seconds, or
@@ -462,10 +463,12 @@ Windows is the main platform. The other two are previews, built and checked on G
   deleted as well, if it holds only what you cleared, and the popover says so.
   To restore a backup, put it back while SkyNet is closed: it is read normally
   at the next start. If the copy also holds something else, older or newer,
-  that is merged, and what you cleared stays gone. If SkyNet could not read the
-  file when you cleared it, only the dates tell: everything up to the clear
+  that is merged, and what you cleared stays gone. Clearing on one of two Macs
+  that sync the file does not clear the other: do it on both. If SkyNet had not
+  been able to read the file before you cleared it, only the dates tell: everything up to the clear
   counts as cleared, and if the file was missing then and cannot be read when it
-  comes back, it is deleted unread.
+  comes back, it is deleted unread, unless SkyNet has saved something new in
+  its place since.
   All this was tested on GitHub's Macs with changes made by the tests, never
   with a real sync tool.
 - **Linux:** a command-line client in Rust, for X11 and Wayland ([`clients/README.md`](clients/README.md)). [Download the AppImage](#-download-for-linux-preview), or build it with `make appimage-linux`.

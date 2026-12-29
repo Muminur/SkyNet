@@ -615,6 +615,148 @@ import Testing
         #expect(testAppState(store: store, in: dir).savedDataNotice == nil)
     }
 
+    /// Never read, then missing for so long that it counts as gone. Cleared
+    /// then, at once or after a new file was started, nothing of it returns.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aFileThatWasNeverReadIsClearedAlsoOnceItCountsAsGone() throws {
+        for startsNew in [false, true] {
+            let dir = scratch()
+            defer { try? fm.removeItem(at: dir) }
+            let files = try unreadable(in: dir)
+            var time: TimeInterval = 100
+            let state = app(dir, now: { time })
+            try move(files, away: true)
+            state.retryFiles(ready: [files.history, files.memory])
+            time += UserFile.goneAfter
+            state.retryFiles(ready: [files.history, files.memory])
+            #expect(!state.history.unread && !state.memory.unread)
+            if startsNew {
+                state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+                state.remember(task: "new")
+                #expect(fm.fileExists(atPath: files.history.path) && fm.fileExists(atPath: files.memory.path))
+            }
+            state.clearHistory()
+            state.clearMemory()
+            try move(files, away: false)
+            try chmod(0o600, files.history)
+            try chmod(0o600, files.memory)
+            state.historyOpened()
+            #expect(state.tasks.isEmpty && state.rememberedNow().isEmpty, "\(startsNew)")
+            #expect(!fm.fileExists(atPath: files.history.path) && !fm.fileExists(atPath: files.memory.path), "\(startsNew)")
+        }
+    }
+
+    /// Set aside as damaged and then cleared: nobody read what it held.
+    @Test @MainActor func aFileSetAsideBeforeAClearDoesNotReturn() throws {
+        let dir = scratch(), url = dir.appendingPathComponent("history.json")
+        defer { try? fm.removeItem(at: dir) }
+        _ = HistoryStore(url: url).save([task("old")], session: "old")
+        let good = try Data(contentsOf: url)
+        try good.prefix(20).write(to: url)
+        let state = app(dir)
+        #expect(try copies(dir).count == 1)
+        state.clearHistory()
+        try good.write(to: url)  // the sync tool brings the whole one
+        state.historyOpened()
+        #expect(state.tasks.isEmpty && !fm.fileExists(atPath: url.path))
+        #expect(try copies(dir).isEmpty)
+    }
+
+    /// Cleared while away, then something new was saved: what comes next is
+    /// maybe another Mac's, so it is waited for, never deleted unread.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aSaveAfterTheClearEndsTheDeletingUnread() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let files = try unreadable(in: dir)
+        let state = app(dir)
+        try move(files, away: true)
+        state.clearHistory()
+        #expect(state.savedDataNotice?.contains("delete it by hand") == true)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "new"))
+        #expect(!state.history.forgotten && state.savedDataNotice?.contains("delete it by hand") != true)
+
+        var theirs = task("theirs", session: "mac2")
+        theirs.started = Date(timeIntervalSinceNow: 5)
+        try JSONEncoder().encode([theirs]).write(to: files.history, options: .atomic)
+        try chmod(0, files.history)
+        state.historyOpened()
+        #expect(state.history.unread && fm.fileExists(atPath: files.history.path))
+        try chmod(0o600, files.history)
+        state.retryFiles(ready: [files.history])
+        #expect(state.tasks.map(\.title) == ["theirs", "new"])
+        #expect(HistoryStore(url: files.history).load() == state.tasks)
+    }
+
+    /// The save of the running task does not hide that a copy is still there.
+    @Test(.enabled(if: geteuid() != 0, "root deletes everything")) @MainActor
+    func aCopyThatCannotBeDeletedIsStillSaidAfterTheNextSave() throws {
+        let dir = scratch(), copy = dir.appendingPathComponent("history.json.unreadable-1")
+        defer {
+            try? chmod(0o700, copy)
+            try? fm.removeItem(at: dir)
+        }
+        try fm.createDirectory(at: copy, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: copy.appendingPathComponent("x"))
+        try chmod(0o500, copy)
+        let state = app(dir)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "running"))
+        state.clearHistory()
+        #expect(!state.history.unsaved && state.tasks.map(\.title) == ["running"])
+        #expect(state.savedDataNotice?.contains("could not delete") == true && state.savedDataNotice?.contains("unreadable-1") == true)
+    }
+
+    /// Back only half written when SkyNet quits, with no task to save. One
+    /// that was away at the clear is deleted, another is set aside; both are
+    /// said at the next start, once each, until dismissed.
+    @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
+    func aClearedFileThatIsHalfWrittenAtQuitIsNotLeft() throws {
+        for wasAway in [true, false] {
+            let dir = scratch(), suite = "skynet.tests.half.\(UUID().uuidString)"
+            let store = try #require(UserDefaults(suiteName: suite))
+            defer {
+                store.removePersistentDomain(forName: suite)
+                try? fm.removeItem(at: dir)
+            }
+            let files = try unreadable(in: dir)
+            if !wasAway { try chmod(0o600, files.history) }
+            let state = testAppState(store: store, in: dir)
+            if wasAway { try move(files, away: true) }
+            state.clearHistory()
+            #expect(state.history.forgotten == wasAway)
+            try Data("[{".utf8).write(to: files.history)
+            state.historyOpened()
+            #expect(state.history.unread && state.tasks.isEmpty)
+            state.saveBeforeQuit()
+            #expect(!fm.fileExists(atPath: files.history.path))
+            #expect(try copies(dir).count == (wasAway ? 0 : 1))
+            let said = wasAway ? "SkyNet could not read it, so SkyNet deleted it" : "was kept as history.json.unreadable-"
+            for _ in 0..<2 {
+                let next = testAppState(store: store, in: dir)
+                #expect(next.savedDataNotice?.components(separatedBy: said).count == 2, "\(wasAway)")
+                next.saveBeforeQuit()  // not dismissed
+            }
+            testAppState(store: store, in: dir).dismissSavedDataNotice()
+            #expect(testAppState(store: store, in: dir).savedDataNotice?.contains(said) != true)
+        }
+    }
+
+    /// Settings, when it is open, hears of what a retry merged.
+    @Test @MainActor func aMergeIntoMemoryIsAnnounced() throws {
+        let dir = scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let state = app(dir)
+        state.remember(task: "ours")
+        let count = state.memoryChanges
+        let other = MemoryStore(directory: dir.appendingPathComponent("other"))
+        other.record(task: "theirs", at: Date(timeIntervalSinceNow: 5))
+        try Data(contentsOf: other.url).write(to: state.memory.url, options: .atomic)
+        state.retryFiles(ready: [])
+        #expect(state.memoryChanges == count + 1 && state.memory.contents.tasks.map(\.text) == ["theirs", "ours"])
+        state.retryFiles(ready: [])
+        #expect(state.memoryChanges == count + 1)
+    }
+
     /// Cleared while away, back and still unreadable, with a new task to save.
     @Test(.enabled(if: geteuid() != 0, "root reads every file")) @MainActor
     func aClearedHistoryThatComesBackUnreadableIsReplaced() throws {

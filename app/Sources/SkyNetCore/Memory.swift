@@ -80,7 +80,8 @@ public final class MemoryStore {
 
     /// Quitting has something to do: save, merge what another program wrote,
     /// or remove a cleared file that came back.
-    public var needsLoadAtQuit: Bool { unsaved || file.forgotten || file.changed || file.unread && !contents.isEmpty }
+    public var needsLoadAtQuit: Bool { unsaved || file.forgotten || file.changed || file.unread && !contents.isEmpty
+        || file.unreadSinceChange }
 
     /// `load` for the last time, before SkyNet quits.
     public func loadAtQuit() {
@@ -96,9 +97,12 @@ public final class MemoryStore {
         var wanted = held
         wanted.tasks.removeAll(where: isCleared)
         wanted.preferences.removeAll(where: isCleared)
-        if wanted.isEmpty, !held.isEmpty { file.discard(clearedUnread == nil ? .onlyCleared : .nothingNewer) }
+        let discarded = wanted.isEmpty && !held.isEmpty
+        if discarded { file.discard(clearedUnread == nil ? .onlyCleared : .nothingNewer) }
         contents.tasks = Self.merged(contents.tasks, with: wanted.tasks, late: late, cap: Self.maxTasks)
         contents.preferences = Self.merged(contents.preferences, with: wanted.preferences, late: late, cap: Self.maxPreferences)
+        // There is no file any more, whatever it held.
+        if discarded { unsaved = !contents.isEmpty }
         // The file lacks something, or holds what it should not.
         if late, !contents.isEmpty, contents.tasks.map(\.text) != held.tasks.map(\.text)
             || contents.preferences.map(\.text) != held.preferences.map(\.text) { unsaved = true }
@@ -141,7 +145,7 @@ public final class MemoryStore {
     /// What the person should be told about the file, once.
     public func takeNotice() -> String? { file.takeNotice() }
     public var notice: String? { file.notice }
-    public var cameBackNotice: String? { file.cameBackNotice }
+    public var lastingNotices: [String] { file.lastingNotices }
 
     /// Why what the file held is not in `contents`, while that is so.
     public var trouble: String? { file.trouble }
@@ -173,12 +177,10 @@ public final class MemoryStore {
 
     /// Forget everything: the file goes, and any copy of it set aside.
     public func clear() throws {
-        var unsure = file.unread
-        do {  // another program may have added something: that goes too
-            if let held = try readHeld() { cleared += held.tasks + held.preferences }
-        } catch { unsure = true }
+        // Another program may have added something: that goes too.
+        if let held = try? readHeld() { cleared += held.tasks + held.preferences }
         clearedAt = Date()
-        if unsure { clearedUnread = clearedAt }
+        if file.missed { clearedUnread = clearedAt }
         cleared += contents.tasks + contents.preferences
         contents = Contents()
         unsaved = false

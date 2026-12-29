@@ -495,6 +495,11 @@ struct SettingsView: View {
                 }
         }
         .onAppear { refreshMemory() }
+        // Something was remembered, or merged from the file, while this is open.
+        .onReceive(state.$memoryChanges) { _ in
+            memoryContents = state.memory.contents
+            memoryOnDisk = state.memory.leftOnDisk
+        }
     }
 
     /// Per-app notes (#143): the brain keeps them and sends an app's notes

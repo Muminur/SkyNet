@@ -57,6 +57,9 @@ public final class UserFile {
     public private(set) var known = false
     /// It is there (or was, a moment ago), and what it holds could not be read so far.
     public private(set) var unread = false
+    /// This run met a file here that it never read, also one that is gone or
+    /// was set aside since: nobody knows what it holds, should it come back.
+    public private(set) var missed = false
     /// When a try first found it missing after it was unread, until it is seen again.
     private var missingSince: TimeInterval?
     /// `remove` was asked for while the file was away: what comes back in
@@ -68,13 +71,17 @@ public final class UserFile {
     /// half written. What it was then, and when that was first seen.
     private var half: (stamp: Stamp?, since: TimeInterval)?
     private var rewritten = false
+    /// It cannot be read since another program changed it.
+    public var unreadSinceChange: Bool { unread && rewritten }
     /// SkyNet quits: there is no time to wait for the other half.
     public var quitting = false
     private let now: () -> TimeInterval
 
     /// Which file it is and when it changed; never what it holds.
     private struct Stamp: Equatable {
-        let device: dev_t, inode: ino_t, size: Int64, seconds: Int, nanoseconds: Int
+        let device: dev_t, inode: ino_t, size: Int64
+        /// Written, and changed in any way: a tool can set the first one back.
+        let seconds: Int, nanoseconds: Int, changedSeconds: Int, changedNanoseconds: Int
 
         init?(_ url: URL) {
             var info = stat()
@@ -84,6 +91,8 @@ public final class UserFile {
             size = Int64(info.st_size)
             seconds = info.st_mtimespec.tv_sec
             nanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
         }
     }
 
@@ -95,7 +104,8 @@ public final class UserFile {
     }
     /// Why what the file held is not shown, while that is so.
     public private(set) var trouble: String?
-    private enum Topic { case read, save, delete, setAside, cameBack }
+    /// `own`: the file itself could not be deleted. `delete`: something else could not.
+    private enum Topic { case read, save, own, delete, setAside, cameBack }
     /// What the person should be told, until it is taken or no longer true.
     private var notices: [(topic: Topic, text: String)] = []
     /// What was logged since the last save that worked: each cause once.
@@ -165,20 +175,20 @@ public final class UserFile {
             return nil
         }
         if unread { NSLog("SkyNet: %@ can be read again", shownPath) }
-        (known, seen) = (true, there)
+        (known, seen, missed) = (true, there, false)
         (unread, trouble) = (false, nil)
         (rewritten, half) = (false, nil)
         over(.read)
         if forgotten {  // back: the caller drops what was cleared
             forgotten = false
-            over(.delete)
+            over(.own)
         }
         return value
     }
 
     /// The file is there: it is left alone and tried again.
     private func cannotRead(_ why: String) throws -> Never {
-        unread = true
+        (unread, missed) = (true, true)
         missingSince = nil
         trouble = tell(.read, "cannot read \(shownPath): \(why)",
                        notice: "SkyNet cannot read \(shownPath) right now, so what it holds is not shown. The file is left as "
@@ -205,7 +215,7 @@ public final class UserFile {
         (known, seen) = (true, Stamp(url))  // one that cannot be deleted is replaced by the next save
         (unread, trouble, missingSince, forgotten) = (false, nil, nil, false)
         (rewritten, half) = (false, nil)
-        over(.read, .save, .delete, .cameBack)
+        over(.read, .save, .own, .cameBack)
         logged = []
         guard Self.isThere(url) else {
             let what = switch held {
@@ -218,7 +228,7 @@ public final class UserFile {
                          + "back while SkyNet is closed.")
             return
         }
-        _ = tell(.delete, "cannot delete \(shownPath)",
+        _ = tell(.own, "cannot delete \(shownPath)",
                  notice: "SkyNet could not delete \(shownPath). It is still on disk: delete it by hand.")
     }
 
@@ -245,8 +255,9 @@ public final class UserFile {
         (known, seen) = (true, Stamp(url))
         missingSince = nil
         (rewritten, half) = (false, nil)
+        forgotten = false  // from now on what is in its place may be new: it is read, not deleted
         logged = []
-        over(.read, .save)
+        over(.read, .save, .own)
         for u in leftovers { try? FileManager.default.removeItem(at: u) }  // from a run that ended while it wrote
     }
 
@@ -284,7 +295,7 @@ public final class UserFile {
         if away { forgotten = true }
         known = true  // what it held is not wanted back, even when it cannot be removed now
         (unread, trouble, missingSince) = (false, nil, nil)
-        over(.read, .save, .delete)
+        over(.read, .save, .own, .delete)
         let folder = url.deletingLastPathComponent()
         var all = [url] + leftovers
         var left: [URL] = []
@@ -301,7 +312,7 @@ public final class UserFile {
         (rewritten, half) = (false, nil)
         if away {
             logged = []
-            _ = tell(.delete, "\(shownPath) is missing, so it was not deleted",
+            _ = tell(.own, "\(shownPath) is missing, so it was not deleted",
                      notice: "SkyNet cannot find \(shownPath) right now, so there was nothing to delete. SkyNet removes it if it "
                          + "comes back before you quit. If it comes back later, delete it by hand.")
         }
@@ -309,9 +320,12 @@ public final class UserFile {
             over(.setAside)  // the copies it names are gone too
             return
         }
-        let names = left.map(Self.shown).joined(separator: ", ")
         logged = []  // said each time the person asks
-        _ = tell(.delete, "cannot delete \(names)", notice: "SkyNet could not delete \(names). It is still on disk: delete it by hand.")
+        // Two notices: a later save replaces the file, but not what else is left.
+        for (topic, urls) in [(Topic.own, left.filter { $0 == url }), (Topic.delete, left.filter { $0 != url })] where !urls.isEmpty {
+            let names = urls.map(Self.shown).joined(separator: ", ")
+            _ = tell(topic, "cannot delete \(names)", notice: "SkyNet could not delete \(names). It is still on disk: delete it by hand.")
+        }
         throw UserFileError.notRemoved
     }
 
@@ -330,8 +344,8 @@ public final class UserFile {
     /// read or saved goes away once that works; the rest stays until taken.
     public var notice: String? { notices.isEmpty ? nil : notices.map { $0.text }.joined(separator: "\n") }
 
-    /// The part of `notice` about a file that `discard` deleted.
-    public var cameBackNotice: String? { notices.first { $0.topic == .cameBack }?.text }
+    /// What of `notice` is still true once SkyNet has quit.
+    public var lastingNotices: [String] { notices.filter { $0.topic != .read && $0.topic != .save }.map { $0.text } }
 
     /// `notice`, which is then not given again.
     public func takeNotice() -> String? {
@@ -405,7 +419,7 @@ public final class UserFile {
                                + "nothing new is saved in it until that works.")
             throw UserFileError.notSetAside
         }
-        unread = false
+        (unread, missed) = (false, true)
         (rewritten, half) = (false, nil)
         over(.read)
         trouble = tell(.setAside, "\(shownPath) renamed to \(copy.lastPathComponent): \(why)",

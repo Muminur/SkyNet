@@ -320,6 +320,24 @@ import Testing
         #expect(m.load().tasks.map(\.text) == ["theirs"])
     }
 
+    /// Cleared, asked for again, then the old file comes back: it is deleted,
+    /// and the new entry, with the same text, is written.
+    @Test func aRequestRepeatedAfterAClearIsNotLost() throws {
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let m = MemoryStore(directory: dir), old = Date(timeIntervalSinceNow: -1000)
+        m.record(task: "I use Arc", at: old)
+        let before = try Data(contentsOf: m.url)
+        try m.clear()
+        m.record(task: "I use Arc")
+        try before.write(to: m.url, options: .atomic)
+        #expect(m.load().tasks.map(\.text) == ["I use Arc"])
+        #expect(m.notice?.contains("only what you cleared") == true)
+        let saved = MemoryStore(directory: dir).contents
+        #expect(saved.tasks.map(\.text) == ["I use Arc"] && saved.preferences.map(\.text) == ["I use Arc"])
+        #expect(saved.tasks.allSatisfy { $0.at > old + 500 })
+    }
+
     // MARK: The file itself
 
     @Test func aChangeByAnotherProgramIsSeenAndOurOwnSaveIsNot() throws {

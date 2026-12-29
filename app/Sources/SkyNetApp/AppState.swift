@@ -1302,8 +1302,12 @@ final class AppState: ObservableObject {
     /// Task ids of this session already in memory (ids restart per brain session).
     var rememberedTaskIDs = Set<String>()
 
+    /// Counts changes of what is remembered; Settings lists it anew then.
+    @Published private(set) var memoryChanges = 0
+
     func remember(task: String) {
         memory.record(task: task)
+        memoryChanges += 1
         sendMemory()  // also when it could not be saved
         tellAboutFiles()
     }
@@ -1330,7 +1334,10 @@ final class AppState: ObservableObject {
     func rememberedNow() -> MemoryStore.Contents {
         let before = memory.contents
         let contents = memory.load()
-        if contents != before { sendMemory() }
+        if contents != before {
+            sendMemory()
+            memoryChanges += 1
+        }
         tellAboutFiles()
         return contents
     }
@@ -1338,15 +1345,17 @@ final class AppState: ObservableObject {
     /// Shows what there is to say about the saved data now, in its own card.
     /// (The log has it too.)
     func tellAboutFiles() {
-        let all = [settingsNotice, defaults.string(forKey: Self.deletedKey), history.notice, memory.notice].compactMap { $0 }
+        let now = [settingsNotice, history.notice, memory.notice].compactMap { $0 }
+        let earlier = (defaults.stringArray(forKey: Self.earlierKey) ?? []).filter { line in !now.contains { $0.contains(line) } }
+        let all = earlier + now
         let text = all.isEmpty ? nil : all.joined(separator: "\n")
         if text != savedDataNotice { savedDataNotice = text }
         planFileRetry()
     }
 
-    /// A file that came back after a clear was deleted while SkyNet quit, or
-    /// the card was still up then: said at the next start, until dismissed.
-    private static let deletedKey = "clearedFileDeletedUnseen"
+    /// What happened to a file while SkyNet quit, or was still on the card
+    /// then: said at the next start, until dismissed.
+    private static let earlierKey = "savedDataUnseen"
 
     /// Seconds between two tries at a file there is trouble with.
     static let fileRetryEvery: TimeInterval = 5
@@ -1388,7 +1397,7 @@ final class AppState: ObservableObject {
             defaults.removeObject(forKey: "unknownSettingsUnseen")
         }
         settingsNotice = nil
-        defaults.removeObject(forKey: Self.deletedKey)
+        defaults.removeObject(forKey: Self.earlierKey)
         _ = history.takeNotice()
         _ = memory.takeNotice()
         tellAboutFiles()
@@ -1398,10 +1407,11 @@ final class AppState: ObservableObject {
     /// nothing to add to is not touched: no one would see what came of it.
     func saveBeforeQuit() {
         history.quitting()
-        if history.unsaved || history.changed { saveHistory() }
+        if history.unsaved || history.changed || history.forgotten || history.unreadSinceChange { saveHistory() }
         if memory.needsLoadAtQuit { memory.loadAtQuit() }
-        let deleted = [defaults.string(forKey: Self.deletedKey), history.cameBackNotice, memory.cameBackNotice].compactMap { $0 }
-        if !deleted.isEmpty { defaults.set(deleted.joined(separator: "\n"), forKey: Self.deletedKey) }
+        var lines = defaults.stringArray(forKey: Self.earlierKey) ?? []
+        for line in history.lastingNotices + memory.lastingNotices where !lines.contains(line) { lines.append(line) }
+        if !lines.isEmpty { defaults.set(lines, forKey: Self.earlierKey) }
     }
 
     // MARK: - Task bookkeeping
@@ -1550,6 +1560,8 @@ final class HistoryStore {
     var changed: Bool { file.changed }
     /// Cleared while the file was away: it goes when it comes back.
     var forgotten: Bool { file.forgotten }
+    /// It cannot be read since another program changed it.
+    var unreadSinceChange: Bool { file.unreadSinceChange }
     /// The file, or a copy of it set aside, is there to be cleared.
     var leftOnDisk: Bool { on && file.leftOnDisk }
     var url: URL { file.url }
@@ -1592,11 +1604,9 @@ final class HistoryStore {
     /// Forgets every task there is but `running`: the file goes, and any copy of it.
     func clear(_ tasks: [TaskRecord], keeping running: TaskRecord?) throws {
         guard on else { return }
-        var unsure = file.unread
-        do {  // another program may have added something: that goes too
-            cleared.formUnion((try read() ?? []).map(TaskBook.key))
-        } catch { unsure = true }
-        if unsure { clearedUnread = Date() }
+        // Another program may have added something: that goes too.
+        if let held = try? read() { cleared.formUnion(held.map(TaskBook.key)) }
+        if file.missed { clearedUnread = Date() }
         cleared.formUnion(tasks.map(TaskBook.key))
         if let running { cleared.remove(TaskBook.key(running)) }
         unsaved = false
@@ -1646,7 +1656,7 @@ final class HistoryStore {
     /// What the person should be told about the file, once.
     func takeNotice() -> String? { file.takeNotice() }
     var notice: String? { file.notice }
-    var cameBackNotice: String? { file.cameBackNotice }
+    var lastingNotices: [String] { file.lastingNotices }
 }
 
 /// Permission checks; none of these prompt.
