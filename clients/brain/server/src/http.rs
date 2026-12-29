@@ -196,6 +196,19 @@ fn io_err(e: std::io::Error) -> String {
     if is_timeout(&e) { TIMED_OUT.into() } else { format!("network error ({})", e.kind()) }
 }
 
+/// Why there is no reply.
+struct Failed {
+    text: String,
+    /// The server had the request and its whole time, and did not answer.
+    silent: bool,
+}
+
+impl From<String> for Failed {
+    fn from(text: String) -> Failed {
+        Failed { text, silent: false }
+    }
+}
+
 fn is_timeout(e: &std::io::Error) -> bool {
     // ureq wraps its own timeouts of a body read in an error of no kind.
     #[cfg(feature = "tls")]
@@ -315,7 +328,7 @@ fn request(
         return request_relayed(method, url, headers, body, Some(first), then);
     }
     if crate::cancel::current().is_none() && crate::cancel::left().is_none() {
-        return request_here(method, url, headers, body, timeout);
+        return request_here(method, url, headers, body, timeout).map_err(|e| e.text);
     }
     request_relayed(method, url, headers, body, timeout, None)
 }
@@ -326,7 +339,7 @@ type Head = (u16, Vec<(String, String)>, String);
 /// What the helper thread hands over: the head, then the body piece by piece
 /// (an empty one: the end).
 enum Piece {
-    Head(Result<Head, String>),
+    Head(Result<Head, Failed>),
     Body(std::io::Result<Vec<u8>>),
 }
 
@@ -352,7 +365,7 @@ fn request_relayed(
     // When nobody waits any more, for whatever reason, the helper's connection
     // is shut down, and it does not send again.
     let gone = Gone(Default::default());
-    let (call, service, t0) = (gone.0.clone(), url.clone(), std::time::Instant::now());
+    let (call, service) = (gone.0.clone(), url.clone());
     std::thread::Builder::new()
         .name("skynet-http".into())
         .spawn(move || {
@@ -398,11 +411,13 @@ fn request_relayed(
             let body = Relayed { rx, stop, service, then, late, begun: false, have: vec![], at: 0, ended: false, _gone: gone };
             Ok(Response { status, headers, host, body: Box::new(BufReader::new(body)) })
         }
-        Ok(Some(Piece::Head(Err(e)))) if e == TIMED_OUT && then.is_some() && timeout.is_some_and(|t| t0.elapsed() >= t) => {
+        // Which limit ran out says so, not a clock of our own: a wait may end a
+        // hair before its time.
+        Ok(Some(Piece::Head(Err(e)))) if e.silent && then.is_some() => {
             let host = parse_url(&service).map_or_else(|_| "the server".into(), |u| u.host);
             Err(format!("{host} {NOT_BEGUN}"))
         }
-        Ok(Some(Piece::Head(Err(e)))) => Err(e),
+        Ok(Some(Piece::Head(Err(e)))) => Err(e.text),
         Ok(None) => {
             gave_up(&service);
             Err(crate::cancel::STOPPED.into())
@@ -501,13 +516,18 @@ fn request_here(
     headers: &[(&str, String)],
     body: Option<&[u8]>,
     timeout: Option<Duration>,
-) -> Result<Response, String> {
+) -> Result<Response, Failed> {
     let u = parse_url(url).map_err(|_| BAD_URL.to_string())?;
     match u.scheme.as_str() {
         "http" => plain_request(method, url, headers, body, timeout, u),
         "https" => tls_request(method, url, headers, body, timeout, &u.host),
-        _ => Err(BAD_SCHEME.into()),
+        _ => Err(BAD_SCHEME.to_string().into()),
     }
+}
+
+#[cfg(not(feature = "tls"))]
+fn no_answer(e: std::io::Error) -> Failed {
+    Failed { silent: is_timeout(&e), text: io_err(e) }
 }
 
 /// One `http://` request on a connection of its own: a build without the
@@ -520,7 +540,7 @@ fn plain_request(
     body: Option<&[u8]>,
     timeout: Option<Duration>,
     u: crate::config::Url,
-) -> Result<Response, String> {
+) -> Result<Response, Failed> {
     let addrs: Vec<_> = (u.host.as_str(), u.port)
         .to_socket_addrs()
         .map_err(|_| format!("cannot resolve {}", u.host))?
@@ -553,7 +573,7 @@ fn plain_request(
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).map_err(io_err)?;
+    reader.read_line(&mut status_line).map_err(no_answer)?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -563,10 +583,10 @@ fn plain_request(
     let mut total = 0;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(io_err)?;
+        let n = reader.read_line(&mut line).map_err(no_answer)?;
         total += n;
         if n == 0 || total > MAX_HEADER_BYTES {
-            return Err(format!("bad reply headers from {}", u.host));
+            return Err(format!("bad reply headers from {}", u.host).into());
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -606,7 +626,7 @@ fn plain_request(
     body: Option<&[u8]>,
     timeout: Option<Duration>,
     u: crate::config::Url,
-) -> Result<Response, String> {
+) -> Result<Response, Failed> {
     agent_request(method, url, headers, body, timeout, &u.host, &format!("{}:{}", u.host, u.port), None)
 }
 
@@ -618,8 +638,8 @@ fn tls_request(
     _body: Option<&[u8]>,
     _timeout: Option<Duration>,
     _host: &str,
-) -> Result<Response, String> {
-    Err(NO_TLS.into())
+) -> Result<Response, Failed> {
+    Err(NO_TLS.to_string().into())
 }
 
 /// One HTTPS request through ureq (rustls on ring, Mozilla's roots), through
@@ -632,7 +652,7 @@ fn tls_request(
     body: Option<&[u8]>,
     timeout: Option<Duration>,
     host: &str,
-) -> Result<Response, String> {
+) -> Result<Response, Failed> {
     agent_request(method, url, headers, body, timeout, host, host, ureq::Proxy::try_from_env())
 }
 
@@ -674,21 +694,25 @@ fn agent_request(
     host: &str,
     place: &str,
     proxy: Option<ureq::Proxy>,
-) -> Result<Response, String> {
+) -> Result<Response, Failed> {
     use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
     let agent = crate::keepalive::agent();
-    let map = |e: ureq::Error| match e {
+    let text = |e: ureq::Error| match e {
         ureq::Error::ConnectionFailed | ureq::Error::Timeout(ureq::Timeout::Connect) => format!("no server answered at {place}"),
         ureq::Error::Io(e)
             if [ConnectionRefused, HostUnreachable, NetworkUnreachable, NetworkDown, AddrNotAvailable].contains(&e.kind()) =>
         {
             format!("no server answered at {place}")
         }
-        ureq::Error::Timeout(_) => "timed out".to_string(),
+        ureq::Error::Timeout(_) => TIMED_OUT.to_string(),
         ureq::Error::Io(e) => io_err(e),
         ureq::Error::HostNotFound => format!("cannot resolve {host}"),
         ureq::Error::Protocol(_) => format!("{host} did not answer with HTTP"),
         other => format!("network error ({})", crate::redact::redact(&other.to_string(), &[])),
+    };
+    let map = |e: ureq::Error| Failed {
+        silent: matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::PerRead)),
+        text: text(e),
     };
     let resp = match method {
         "GET" => crate::keepalive::send(url, |idle| {
