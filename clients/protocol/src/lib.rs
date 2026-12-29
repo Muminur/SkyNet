@@ -558,6 +558,12 @@ const SAFE_ERROR_CODES: [&str; 12] = [
     "uia",
 ];
 
+/// The point, or the window keys would go to, is not the target app's. Bare,
+/// from an older Windows client, it may also come part way through a line.
+pub const OFF_TARGET: &str = "off_target_window";
+/// [`OFF_TARGET`] from a client that knows no part of the line went out.
+pub const OFF_TARGET_UNSENT: &str = "off_target_window: nothing was sent to the app";
+
 /// A client error as it may be shown or kept for a line that enters keys or
 /// text: a fixed sentence or a known code's message as it is, else only
 /// `bad_command`, else `failed`. Never the typed text.
@@ -900,6 +906,8 @@ mod tests {
             "no_frame_mapping",
             "no_target_app",
             "off_target_window: the target app is no longer in front",
+            OFF_TARGET_UNSENT,
+            "input: post: only part of the line reached the app: the app's window there went away",
             "off_target_app: Background acts only in Notepad. Use Drive.",
             "off_target_element",
             "element_disabled",

@@ -19,6 +19,7 @@ use common::{Mock, Reply, serve, sse};
 use serde_json::{Value, json};
 use skynet_brain::Config;
 use skynet_brain::session::{Hub, Session};
+use skynet_protocol::OFF_TARGET_UNSENT;
 use tungstenite::{Message, WebSocket};
 
 const NO_MODIFIERS: &str = "bad_command: shortcuts with modifiers need drive mode on Windows";
@@ -364,7 +365,7 @@ fn a_line_the_windows_executor_refuses_is_fed_back_and_the_task_goes_on() {
             "bad_command",
             "Background cannot press shortcuts with ctrl/alt/shift/win on Windows",
         ),
-        ("click 500 500", "off_target_window", "off_target_window", "that point is outside the target app's window"),
+        ("click 500 500", OFF_TARGET_UNSENT, "off_target_window", "that point is outside the target app's window"),
         ("type #1 \"x\"", "bad_command: element takes no text", "bad_command", "that element takes no typed text"),
     ] {
         let (m, _b, mut raw) = start(
@@ -453,6 +454,9 @@ fn a_routine_step_that_may_have_reached_the_app_is_not_handed_to_the_planner() {
     for (error, handed_off) in [
         ("uia: act: The element is not available.", false),
         ("input: post: Access is denied.", false),
+        // An older Windows client: also when the first press of a line closed the window.
+        ("off_target_window", false),
+        (OFF_TARGET_UNSENT, true),
         ("element_disabled", true),
     ] {
         let mut data = session_data("background", "windows");
@@ -954,12 +958,14 @@ fn a_line_that_was_never_posted_does_not_wait_for_the_screen() {
         println!("{line} ({error}): {} ms for the task", start.elapsed().as_millis());
         start.elapsed()
     };
-    for (line, error) in [("press control+z", NO_MODIFIERS), ("click 500 500", "no_target_app")] {
+    for (line, error) in
+        [("press control+z", NO_MODIFIERS), ("click 500 500", "no_target_app"), ("click 500 500", OFF_TARGET_UNSENT)]
+    {
         let t = took(line, error);
         assert!(t < Duration::from_millis(1200), "{line}: {t:?}");
     }
     // The macOS client's Cmd+A may have set the selection before it could not confirm it, and the
-    // Windows client says `off_target_window` also when the window went away part way through a line.
+    // older Windows client says `off_target_window` also when the window went away part way through a line.
     for error in ["uia: act: The element is not available.", "input: post: Access is denied.", "selection_unverified", "off_target_window"] {
         let t = took("click 500 500", error);
         assert!(t >= Duration::from_millis(1500), "{error}: {t:?}");

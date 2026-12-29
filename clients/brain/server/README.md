@@ -886,8 +886,9 @@ All offline; every URL is http://127.0.0.1.
   (`app_response_timeout_s`) comes only after a line that may have changed
   the app, and once for it. A line known to have posted nothing (refused by
   the brain, `stale_target`, a refusal with a hint) and `copy` do not wait;
-  any other failure does, `off_target_window` too (on Windows the app's window
-  can go away part way through a line). So does any refusal while a key or
+  any other failure does, a bare `off_target_window` too (from an older
+  Windows client, whose window can have gone away part way through a line;
+  today's says when nothing was sent). So does any refusal while a key or
   button is held: the client lets go of it when a line fails. Letting go
   (`release`) is waited for like an action. Then the picture has to rest for
   300 ms (longer than the 250 ms between two pictures of the macOS client), or
