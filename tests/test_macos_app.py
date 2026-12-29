@@ -88,6 +88,23 @@ def test_an_entry_that_could_land_elsewhere_stops_it(tmp_path, capsys, bad, why)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["x.tar"]
 
 
+def test_a_link_that_leads_through_another_one_is_refused(tmp_path, capsys):
+    """As text M ends in the app. On disk L is the app, so M is two folders above it."""
+    folders = [("SkyNet.app", DIR), ("SkyNet.app/x", DIR), ("SkyNet.app/x/y", DIR), ("SkyNet.app/x/y/z", DIR)]
+    inner = ("SkyNet.app/x/y/z/L", LINK, "../../..")
+    for outer, why in (("x/y/z/L/../..", "link leads out"), ("x/y/z/L/x", "through another link")):
+        assert unpack(tmp_path, *folders, ("SkyNet.app/M", LINK, outer), inner) == 1
+        assert why in capsys.readouterr().out and not (tmp_path / "stage").exists()
+
+
+def test_two_names_that_are_one_file_on_a_mac_are_refused(tmp_path, capsys):
+    one, two = "SkyNet.app/\u00e9", "SkyNet.app/e\u0301"
+    assert unpack(tmp_path, *GOOD, (one, LINK, "Contents"), (two, DIR)) == 1
+    assert "there twice" in capsys.readouterr().out
+    assert unpack(tmp_path, *GOOD, (one, LINK, "Contents"), (f"{two}/x", FILE)) == 1
+    assert "not inside a folder" in capsys.readouterr().out and not (tmp_path / "stage").exists()
+
+
 def test_nothing_is_written_through_a_link(tmp_path, capsys):
     """Harmless on its own, but the next entry would land where it points."""
     link = ("SkyNet.app/Contents/l", LINK, "../Contents")
@@ -95,10 +112,13 @@ def test_nothing_is_written_through_a_link(tmp_path, capsys):
     assert "not inside a folder" in capsys.readouterr().out and not (tmp_path / "stage").exists()
 
 
+UP = ("SkyNet.app/Contents/up", LINK, "../Contents/program")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_links_inside_the_app_stay(tmp_path):
     """The bundled Python has them."""
-    assert unpack(tmp_path, *GOOD, ("SkyNet.app/Contents/python3", LINK, "program")) == 0
+    assert unpack(tmp_path, *GOOD, ("SkyNet.app/Contents/python3", LINK, "program"), UP) == 0
     assert os.readlink(tmp_path / "stage" / "SkyNet.app" / "Contents" / "python3") == "program"
 
 

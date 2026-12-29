@@ -116,6 +116,8 @@ jobs:
     needs: plan
     runs-on: windows-2022
     timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.sum.outputs.sha256 }}
     env:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUST_TOOLCHAIN: 1.98.1-x86_64-pc-windows-msvc
@@ -179,6 +181,12 @@ jobs:
           -Msi "clients\target\msi\SkyNet-$env:VERSION-x64.msi"
           -ModelMsi clients\target\setup\model\SkyNet-SpeechModel.msi -Signing $env:SIGNING
           -PreviousSetup "$env:RUNNER_TEMP\previous\SkyNet-Setup.exe" -PreviousVersion $env:PREVIOUS
+
+      - name: Tell the gather job which file this is
+        id: sum
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 clients\target\dist\SkyNet-Setup.exe).Hash.ToLowerInvariant()
+          "sha256=$hash" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
 
       - name: Keep the setup's logs when something failed
         if: failure()
@@ -362,6 +370,8 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.appimage.outputs.sha256 }}
     env:
       # The Makefile's RUST_TOOLCHAIN (tests/test_ci_gate.py checks it).
       RUSTUP_TOOLCHAIN: 1.98.1
@@ -372,6 +382,7 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/linux-appimage # zizmor: ignore[self-repository]
+        id: appimage
 
   gather:
     name: Gather all three files and their checksums
@@ -404,10 +415,17 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           TEAM_ID: ${{ needs.macos.outputs.team_id }} # empty: not signed
+          SETUP_SHA256: ${{ needs.setup.outputs.sha256 }}
           DMG_SHA256: ${{ needs.macos.outputs.sha256 }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.sha256 }}
         run: |
-          # The one that was signed: the job that ran it afterwards gave nothing back.
-          echo "$DMG_SHA256  parts/macos/SkyNet-macOS.dmg" | sha256sum --check --strict
+          # The files those three jobs made. Artifacts have only a name, and the
+          # other jobs of the run, which start downloaded code, can write some too.
+          sha256sum --check --strict <<EOF
+          $SETUP_SHA256  parts/setup/SkyNet-Setup.exe
+          $DMG_SHA256  parts/macos/SkyNet-macOS.dmg
+          $APPIMAGE_SHA256  parts/linux/SkyNet-linux-x86_64.AppImage
+          EOF
           published=$(TZ=UTC git show --no-patch --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
           python3 scripts/ci/release_files.py gather parts dist --tag "v$VERSION" --published "$published" --team-id "$TEAM_ID"
           cat dist/SHA256SUMS.txt dist/skynet-update.json

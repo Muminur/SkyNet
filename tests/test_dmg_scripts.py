@@ -274,8 +274,10 @@ def signed(tree) -> Tree:
     app = "build/dmg/mnt/SkyNet.app"
     tree.write("dist/SkyNet.dmg", "image\n")
     tree.write(f"{app}/Contents/Resources/brain/python/bin/python3", "#!/bin/sh\necho skynet 1.2.3\n")
-    tree.write(f"{app}/Contents/MacOS/SkyNet", "the app's program\n")
-    tree.write(f"{app}/Contents/Resources/brain/python/lib/x.so", "a library\n")
+    thin, universal = b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
+    for name, magic in (("MacOS/SkyNet", thin), ("Resources/brain/python/lib/x.so", universal)):
+        tree.write(f"{app}/Contents/{name}", "")
+        (tree.root / app / "Contents" / name).write_bytes(magic + b" and more")
     tree.write(f"{app}/Contents/Resources/read me.txt", "text\n")
     accepted = "accepted\nsource=Notarized Developer ID"
     ours = "Timestamp=1 Jan 2027 at 10:00:00\nTeamIdentifier=TESTTEAM01"
@@ -319,7 +321,7 @@ NEXT = "== no build paths inside the app"  # what the check does after the signa
 def test_the_check_accepts_a_signed_and_notarized_app(signed):
     done = signed.run("check_dmg.sh", **DEVELOPER_ID)
     assert "notarized: the app and the DMG" in done.stdout and NEXT in done.stdout, done.stderr
-    assert "3 programs and libraries, each signed by TESTTEAM01" in done.stdout and "NOT CHECKED" not in done.stdout
+    assert "2 programs and libraries, each signed by TESTTEAM01" in done.stdout and "NOT CHECKED" not in done.stdout
     assert [line.split()[:2] for line in signed.lines("xcrun")] == [["stapler", "validate"]] * 2
 
 
@@ -333,18 +335,16 @@ def test_the_check_accepts_a_signed_and_notarized_app(signed):
         ("spctl-dmg", "source=Notarized Developer ID", "source=Developer ID", "the DMG as notarized"),
         ("no-ticket-app", "", "", "the app has no notarization ticket"),
         ("no-ticket-dmg", "", "", "the DMG has no notarization ticket"),
-        ("broken-dmg", "", "", "the signature of the DMG does not verify"),
+        ("broken-dmg", "", "", "the signature of the DMG does not verify as one of TESTTEAM01"),
         ("app", "(runtime)", "(none)", "without the hardened runtime"),
         ("app", "Timestamp=", "Signed Time=", "no secure timestamp"),
         ("dmg", "Timestamp=", "Signed Time=", "the signature of the DMG has no secure timestamp"),
         # Inside the app: the bundled Python and its libraries.
-        ("python", "TESTTEAM01", "OTHERTEAM1", "the team of Contents/Resources/brain/python/bin/python3 is not"),
+        ("app", "flags=0x10000(runtime)", "flags=0x0(none)", "the app is signed without the hardened runtime"),
         ("library", "TESTTEAM01", "OTHERTEAM1", "the team of Contents/Resources/brain/python/lib/x.so is not"),
         ("library", "TeamIdentifier=TESTTEAM01", "Signature=adhoc", "the team of Contents/Resources"),
         ("library", "Timestamp=", "Signed Time=", "lib/x.so has no secure timestamp"),
-        ("python", "(runtime)", "(none)", "bin/python3 is signed without the hardened runtime"),
-        ("broken-library", "", "", "lib/x.so does not verify"),
-        ("broken-python", "", "", "bin/python3 does not verify"),
+        ("broken-library", "", "", "lib/x.so does not verify as one of TESTTEAM01"),
         ("status", "assessments enabled", "no answer", "cannot tell whether Gatekeeper is on"),
         ("app", "TeamIdentifier=TESTTEAM01", "TeamIdentifier=OTHERTEAM1", "the team of the app is not"),
         ("dmg", "TeamIdentifier=TESTTEAM01", "TeamIdentifier=not set", "the team of the DMG is not"),
@@ -361,6 +361,36 @@ def test_the_check_refuses_an_unnotarized_signed_app(signed, file, old, new, why
     done = signed.run("check_dmg.sh", **DEVELOPER_ID)
     assert done.returncode == 1 and "FAIL: " in done.stderr and why in done.stderr, done.stdout + done.stderr
     assert NEXT not in done.stdout
+
+
+def test_every_verification_asks_for_apples_word_on_the_team(signed):
+    """`codesign` alone accepts any certificate, also a self-made one with our team's name."""
+    fake = (signed.root / "tools/codesign").read_text(encoding="utf-8")
+    signed.write("tools/codesign", fake.replace("#!/bin/sh\n", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG/codesign"\n'))
+    assert NEXT in signed.run("check_dmg.sh", **DEVELOPER_ID).stdout
+    checks = [c for c in signed.lines("codesign") if c.startswith("--verify") and "--deep" not in c]
+    rule = (
+        "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+        ' and certificate leaf[subject.OU] = "TESTTEAM01"'
+    )
+    assert len(checks) == 4 and all(rule in c for c in checks)  # the app, its two files, the DMG
+    done = signed.run("check_dmg.sh", **DEVELOPER_ID | {"SKYNET_EXPECT_TEAM": 'X" or true'})
+    assert done.returncode == 1 and "not a team id" in done.stderr
+
+
+def test_a_program_is_known_by_its_bytes_not_by_what_it_is_called(signed):
+    """`file` may fail or say something else: then it is checked like a program."""
+    signed.write("tools/file", "#!/bin/sh\necho data\n")
+    done = signed.run("check_dmg.sh", **DEVELOPER_ID)
+    assert done.returncode == 1 and "lib/x.so is signed without the hardened runtime" in done.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_a_name_that_would_be_read_as_two_files_is_refused(signed):
+    app = signed.root / "build/dmg/mnt/SkyNet.app/Contents"
+    (app / "a\nb.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+    done = signed.run("check_dmg.sh", **DEVELOPER_ID)
+    assert done.returncode == 1 and "control characters in its name" in done.stderr
 
 
 def test_a_gatekeeper_that_is_off_proves_nothing_and_the_check_says_so(signed):

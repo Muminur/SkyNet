@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -356,3 +357,36 @@ def test_on_a_real_mac_a_wrong_password_stops_the_build(tmp_path, real, monkeypa
     assert tool.main(["run", "--", "/usr/bin/touch", str(tmp_path / "built")]) == 1
     assert "did not get into the keychain" in capsys.readouterr().out
     assert not (tmp_path / "built").exists() and tool.keychains() == before
+
+
+def rule(team: str) -> str:
+    """The requirement as scripts/check_dmg.sh writes it."""
+    text = (ROOT / "scripts" / "check_dmg.sh").read_text(encoding="utf-8")
+    (line,) = [line for line in text.splitlines() if line.startswith("  RULE=")]
+    return line.removeprefix('  RULE="').removesuffix('"').replace('\\"', '"').replace("$SKYNET_EXPECT_TEAM", team)
+
+
+def satisfies(path: Path, team: str) -> bool:
+    command = ["codesign", "--verify", "--strict", f"-R={rule(team)}", str(path)]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+@on_a_mac
+@on_githubs_mac
+def test_on_a_real_mac_the_check_tells_a_developer_id_from_a_self_made_one(tmp_path, real):
+    """A real Developer ID passes for its own team only. The self-made certificate
+    has the right name, and is refused."""
+    program = tmp_path / "program"
+    shutil.copy("/bin/ls", program)
+    sign = 'codesign --force --timestamp=none --sign "$SKYNET_SIGN_ID" "$1"'
+    assert tool.main(["run", "--", "/bin/sh", "-c", sign, "sh", str(program)]) == 0
+    assert subprocess.run(["codesign", "--verify", "--strict", str(program)]).returncode == 0
+    assert not satisfies(program, TEAM)
+    # A program of somebody else on GitHub's machine, whoever that is.
+    for app in sorted(Path("/Applications").glob("*.app")):
+        shown = subprocess.run(["codesign", "-dvv", str(app)], capture_output=True, text=True).stderr
+        name = re.search(r"^Authority=Developer ID Application: .*\(([A-Z0-9]{10})\)$", shown, re.M)
+        if name and satisfies(app, name.group(1)):
+            assert not satisfies(app, TEAM)
+            return
+    pytest.fail("no app with a Developer ID here to try the rule on")

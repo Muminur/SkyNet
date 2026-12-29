@@ -16,9 +16,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import posixpath
 import sys
 import tarfile
+import unicodedata
 from pathlib import Path
 
 APP = "SkyNet.app"
@@ -41,6 +41,11 @@ def pack(app: Path, archive: Path) -> str:
     return sha256(archive)
 
 
+def same_file(name: str) -> str:
+    """Names that macOS takes for one file: case and accents do not count."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
 def problem(entry: tarfile.TarInfo, seen: dict[str, tarfile.TarInfo]) -> str | None:
     """Why this entry may not be unpacked after the ones in `seen`."""
     parts = entry.name.split("/")
@@ -50,18 +55,36 @@ def problem(entry: tarfile.TarInfo, seen: dict[str, tarfile.TarInfo]) -> str | N
         return "its name has control characters"
     if not (entry.isreg() or entry.isdir() or entry.issym()):
         return "it is not a file, a folder or a symbolic link"
-    # macOS takes names that differ only in case for one file.
-    if entry.name.casefold() in seen:
+    if same_file(entry.name) in seen:
         return "it is there twice"
     for n in range(1, len(parts)):
-        parent = seen.get("/".join(parts[:n]).casefold())
+        parent = seen.get(same_file("/".join(parts[:n])))
         if parent is None or not parent.isdir():
             return "it is not inside a folder of the archive"
-    if entry.issym():
-        to = posixpath.normpath(posixpath.join(posixpath.dirname(entry.name), entry.linkname))
-        if entry.linkname.startswith("/") or "\\" in entry.linkname or to.split("/")[0] != APP:
-            return "its link leads out of the app"
+    if entry.issym() and target(entry) is None:
+        return "its link leads out of the app"
     return None
+
+
+def target(link: tarfile.TarInfo) -> list[str] | None:
+    """Where the link points, as a path in the archive. Only `..` at its start,
+    so that the text says what the system will do; None for anything else."""
+    parts, at = link.linkname.split("/"), link.name.split("/")[:-1]
+    while parts and parts[0] == "..":
+        parts, at = parts[1:], at[:-1]
+        if not at:
+            return None  # above the app
+    if "\\" in link.linkname or not link.linkname.isprintable() or {"", ".", ".."} & set(parts):
+        return None
+    return at + parts
+
+
+def through_a_link(link: tarfile.TarInfo, seen: dict[str, tarfile.TarInfo]) -> bool:
+    """Whether another link lies on the way to its target: then the text does
+    not say where it ends."""
+    to = target(link) or []
+    on_the_way = (seen.get(same_file("/".join(to[:n]))) for n in range(1, len(to)))
+    return any(entry is not None and entry.issym() for entry in on_the_way)
 
 
 def unpack(archive: Path, folder: Path, want: str) -> None:
@@ -74,8 +97,11 @@ def unpack(archive: Path, folder: Path, want: str) -> None:
         for entry in tar:
             if why := problem(entry, seen):
                 raise Refused(f"{entry.name!r} in {archive.name}: {why}")
-            seen[entry.name.casefold()] = entry
-        if APP.casefold() not in seen:
+            seen[same_file(entry.name)] = entry
+        for entry in seen.values():
+            if entry.issym() and through_a_link(entry, seen):
+                raise Refused(f"{entry.name!r} in {archive.name}: its link leads through another link")
+        if same_file(APP) not in seen:
             raise Refused(f"{archive.name} has no {APP}")
         folder.mkdir(parents=True)
         # Python's own checks once more, and no owner, device or special mode bits.

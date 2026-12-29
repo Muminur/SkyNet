@@ -37,6 +37,7 @@ MACOS_ONLY = {
     "needs macOS security and codesign": [
         "test_macos_signing.py::test_on_a_real_mac_the_build_can_sign_and_nothing_is_left",
         "test_macos_signing.py::test_on_a_real_mac_a_wrong_password_stops_the_build",
+        "test_macos_signing.py::test_on_a_real_mac_the_check_tells_a_developer_id_from_a_self_made_one",
     ],
     "needs macOS say and afconvert": [
         "test_voice_local.py::test_voice_file_with_whisper_local_runs_offline",
@@ -56,6 +57,7 @@ SKIPS: dict[str, dict[str, list[str]]] = {
             "test_app_notes.py::test_the_notes_file_is_owner_only",
             "test_macos_signing.py::test_the_files_are_for_this_user_only",
             "test_macos_app.py::test_links_inside_the_app_stay",
+            "test_dmg_scripts.py::test_a_name_that_would_be_read_as_two_files_is_refused",
         ],
         "pseudo-terminals are POSIX": [
             "test_confirm_typeahead.py::test_a_yes_typed_before_the_prompt_opens_does_not_approve",

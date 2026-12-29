@@ -33,7 +33,8 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 EXPECT="${SKYNET_EXPECT_SIGNATURE-any}"
 case "$EXPECT" in
   any|adhoc) ;;
-  developer-id) [ -n "${SKYNET_EXPECT_TEAM:-}" ] || fail "SKYNET_EXPECT_TEAM is not set" ;;
+  developer-id)
+    printf '%s' "${SKYNET_EXPECT_TEAM:-}" | grep -q -E '^[A-Z0-9]{10}$' || fail "SKYNET_EXPECT_TEAM is not set, or not a team id" ;;
   *) fail "SKYNET_EXPECT_SIGNATURE is '$EXPECT', not adhoc or developer-id" ;;
 esac
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
@@ -84,8 +85,12 @@ if [ "$EXPECT" = developer-id ]; then
     esac
   }
   has "$SIGNATURE" "^Authority=Developer ID Application: .* \\($SKYNET_EXPECT_TEAM\\)\$" || fail "the app is not signed with a Developer ID of $SKYNET_EXPECT_TEAM"
+  # "Developer ID Application of this team", by Apple's word: the team's name in a
+  # signature alone proves nothing, any self-made certificate can carry it. The
+  # app's updater asks for the same (UpdateInstall.swift).
+  RULE="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$SKYNET_EXPECT_TEAM\""
   signed_by_us() { # what, file
-    codesign --verify --strict "$2" || fail "the signature of $1 does not verify"
+    codesign --verify --strict -R="$RULE" "$2" || fail "the signature of $1 does not verify as one of $SKYNET_EXPECT_TEAM"
     DETAILS="$(codesign -dvv "$2" 2>&1 || true)"
     has "$DETAILS" "^TeamIdentifier=$SKYNET_EXPECT_TEAM\$" || fail "the team of $1 is not $SKYNET_EXPECT_TEAM"
     has "$DETAILS" '^Timestamp=' || fail "the signature of $1 has no secure timestamp"
@@ -95,14 +100,21 @@ if [ "$EXPECT" = developer-id ]; then
   hardened "the app"
   # Every program and library inside, also those of the bundled Python: --deep
   # above does not look everywhere, and says nothing about whose they are.
+  # A name with a line end would be read as two files, and neither is there.
+  [ -z "$(LC_ALL=C find "$APP" -name '*[[:cntrl:]]*' | head -1)" ] || fail "a file in the app has control characters in its name"
   find "$APP" -type f > "$OUT/files"
   COUNT=0
   while IFS= read -r f; do
-    KIND="$(file -b "$f")"
-    case "$KIND" in *Mach-O*) ;; *) continue ;; esac
+    [ -r "$f" ] || fail "cannot read ${f#"$APP"/}"
+    # By its first bytes: Mach-O, 32 and 64 bit, and universal, either way round.
+    case "$(od -An -tx1 -N4 "$f" | tr -d ' ')" in
+      cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|cafebabf|bebafeca|bfbafeca) ;;
+      *) continue ;;
+    esac
     COUNT=$((COUNT + 1))
     signed_by_us "${f#"$APP"/}" "$f"
-    case "$KIND" in *executable*) hardened "${f#"$APP"/}" ;; esac
+    # What is not surely a library counts as a program.
+    case "$(file -b "$f")" in *executable*) hardened "${f#"$APP"/}" ;; *library*|*bundle*) ;; *) hardened "${f#"$APP"/}" ;; esac
   done < "$OUT/files"
   [ "$COUNT" -gt 1 ] || fail "found $COUNT programs and libraries in the app: there must be more"
   echo "   $COUNT programs and libraries, each signed by $SKYNET_EXPECT_TEAM with a timestamp"

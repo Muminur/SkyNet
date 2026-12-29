@@ -339,8 +339,20 @@ def test_signing_is_all_or_nothing():
     # The check runs the app. So what is released is what was signed, not what the check has.
     assert "sha256: ${{ steps.name.outputs.sha256 }}" in sign and "SHA256: ${{ needs.macos.outputs.sha256 }}" in check
     assert "DMG_SHA256: ${{ needs.macos.outputs.sha256 }}" in gather
-    assert '"$DMG_SHA256  parts/macos/SkyNet-macOS.dmg" | sha256sum --check --strict' in gather
     assert re.findall(r"name: (macos[\w-]*)\n          path", check) == ["macos", "macos-logs"]
+
+
+def test_each_download_is_the_file_that_its_own_job_made():
+    """Any job of a run can write an artifact, also one that starts downloaded code."""
+    gather = JOBS["gather"]
+    for build, name in release_files.BUILDS.items():
+        given = rf"^          (\w+): \$\{{\{{ needs\.{build}\.outputs\.sha256 \}}\}}$"
+        (variable,) = re.findall(given, gather, re.M)
+        assert f"\n          ${variable}  parts/{build}/{name}\n" in gather
+        assert "      sha256: ${{ steps." in JOBS[build], build
+    assert gather.index("sha256sum --check --strict") < gather.index("release_files.py gather")
+    action = (ROOT / ".github/actions/linux-appimage/action.yml").read_text(encoding="utf-8")
+    assert "value: ${{ steps.name.outputs.sha256 }}" in action and "\n      id: name\n" in action
 
 
 UNSIGNED = {"docs/install.sh": "is an unsigned preview", "README.md": "The app is unsigned"}
