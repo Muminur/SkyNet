@@ -53,6 +53,14 @@ pub fn confirmer() -> Confirmer {
     }
 }
 
+/// Call it when the run is over: an answer that came too late for the last
+/// question must not reach the shell, which would run it as a command (there
+/// is one called `yes`). Without such a question it does nothing.
+pub fn finish() {
+    #[cfg(target_os = "linux")]
+    tty::finish();
+}
+
 /// Whether a typed line is a yes. None: there was no whole line.
 pub fn answer(line: Option<&str>) -> bool {
     line.is_some_and(|l| matches!(l.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
@@ -92,7 +100,9 @@ fn secure(r: &ConfirmRequest) -> Option<&'static str> {
 }
 
 /// `summary` without the text it would type. What the brain wrote after the
-/// text (the field, the keys held) stays when the end of the text is clear.
+/// text (the field, the keys held) stays only for `type #N`, whose text is
+/// always quoted, and when the end of the text is clear: a plain `type` may
+/// have no quotes, and then a note at its end is the model's own text.
 fn without_text(summary: &str) -> String {
     let summary = summary.trim();
     let line = summary.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
@@ -105,16 +115,23 @@ fn without_text(summary: &str) -> String {
     let digits = rest.strip_prefix('#').map_or(0, |n| n.chars().take_while(char::is_ascii_digit).count());
     let (element, text) = if digits > 0 { rest.split_at(1 + digits) } else { ("", rest) };
     let text = text.trim_start();
-    // The last quote with a note after it is never before the text's own end.
-    let note = text
-        .chars()
-        .next()
-        .filter(|q| matches!(q, '"' | '\'') && text.ends_with(')'))
-        .and_then(|q| text.rfind(&format!("{q} (")))
-        .filter(|at| *at > 0)
-        .map_or("", |at| &text[at + 1..]);
+    let note = if element.is_empty() { None } else { closing_quote(text) }.map_or("", |at| &text[at + 1..]);
     let gap = if element.is_empty() { "" } else { " " };
     format!("type{gap}{element} [text not shown]{note}")
+}
+
+/// Where the quoted text that `text` begins with ends, if a note follows it
+/// and no other quote could be that end (the model may leave the quotes in
+/// its text unescaped).
+fn closing_quote(text: &str) -> Option<usize> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    let (at, _) = text.char_indices().skip(1).find(|(_, c)| {
+        let end = !escaped && *c == quote;
+        escaped = !escaped && *c == '\\';
+        end
+    })?;
+    (text.ends_with(')') && text.rfind(&format!("{quote} (")) == Some(at)).then_some(at)
 }
 
 /// `text` cut to [`SHOWN`] characters, which it says, and without anything
@@ -184,6 +201,7 @@ pub mod tty {
     use std::io::{Write, stderr, stdin};
     use std::os::fd::{AsFd, BorrowedFd};
     use std::os::linux::fs::MetadataExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -202,6 +220,9 @@ pub mod tty {
     /// The longest line a terminal hands over at once.
     const LINE: usize = 4096;
 
+    /// The last question ended without an answer, which may still come.
+    static UNANSWERED: AtomicBool = AtomicBool::new(false);
+
     /// The same terminal takes the keys and shows the question, and this
     /// process is in its foreground: one in the background would be stopped
     /// by the terminal when it reads.
@@ -218,9 +239,22 @@ pub mod tty {
         tcgetpgrp(stdin()).is_ok_and(|group| group == getpgrp())
     }
 
+    /// Whether the terminal would not stop this process for a call on `fd`:
+    /// it is in the foreground, or `fd` is not its own terminal.
+    fn foreground_of(fd: BorrowedFd) -> bool {
+        tcgetpgrp(fd).map_or(true, |group| group == getpgrp())
+    }
+
     /// The [`super::confirmer`]: standard input and the error output.
     pub fn ask(r: &ConfirmRequest, stop: &mut dyn FnMut() -> bool) -> bool {
         usable() && ask_on(stdin().as_fd(), &mut stderr(), r, &mut || stop() || !foreground())
+    }
+
+    /// [`super::finish`].
+    pub fn finish() {
+        if UNANSWERED.swap(false, Ordering::Relaxed) && usable() {
+            let _ = tcflush(stdin(), QueueSelector::IFlush);
+        }
     }
 
     enum Outcome {
@@ -242,8 +276,14 @@ pub mod tty {
             Outcome::Stopped => "stopped: refused",
             Outcome::Failed => "the terminal cannot ask: refused",
         };
+        let answered = matches!(outcome, Outcome::Yes | Outcome::No);
+        UNANSWERED.store(!answered, Ordering::Relaxed);
+        if matches!(outcome, Outcome::Late | Outcome::Stopped) && foreground_of(input) {
+            // What was typed of the answer is for nobody else.
+            let _ = tcflush(input, QueueSelector::IFlush);
+        }
         // An answer that is only half typed ends in the middle of the line.
-        let gap = if matches!(outcome, Outcome::Yes | Outcome::No) { "" } else { "\n" };
+        let gap = if answered { "" } else { "\n" };
         let _ = writeln!(out, "{gap}[confirm] {said}");
         matches!(outcome, Outcome::Yes)
     }
@@ -366,6 +406,13 @@ mod tests {
             ("type #3 \"a\\\" (hunter2)\"", "type #3 [text not shown]"),
             ("type #3 hunter2 (hunter2)", "type #3 [text not shown]"),
             ("type \"hunter2\"", "type [text not shown]"),
+            // Written by the model: the first three are plain text to the
+            // brain, the others have quotes inside the text.
+            ("type \"x\" (field \"Search\")", "type [text not shown]"),
+            ("type \"abc\" (hunter2)", "type [text not shown]"),
+            ("type 'x' (held: shift)", "type [text not shown]"),
+            ("type #3 \"a\" (hunter2)\" (field \"X\")", "type #3 [text not shown]"),
+            ("type #3 \"a\"hunter2\" (field \"X\")", "type #3 [text not shown]"),
             ("type hunter2", "type [text not shown]"),
             ("  WRITE: \"hunter2\"", "type [text not shown]"),
             ("- type(\"hunter2\")", "type [text not shown]"),

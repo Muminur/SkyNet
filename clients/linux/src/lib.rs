@@ -138,6 +138,7 @@ pub fn main() -> i32 {
         eprintln!("{}", disclosure(&a));
         run_real(&a, confirmer, print)
     };
+    ask::finish();
     runner::exit_code(result)
 }
 

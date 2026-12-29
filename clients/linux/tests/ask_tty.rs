@@ -195,6 +195,20 @@ fn a_terminal_that_fails_is_a_no() {
     assert!(!ask_on(program.as_fd(), &mut Broken, &request(60.0), &mut || false));
 }
 
+/// A late answer must not be left for the shell: `yes` is a command.
+#[test]
+fn a_half_typed_answer_is_not_left_in_the_terminal() {
+    let (person, program) = terminal();
+    let mut screen = Screen::default();
+    let typed = type_after(&screen, person, b"ye");
+    assert!(!ask_on(program.as_fd(), &mut screen, &request(1.5), &mut || false));
+    let mut person = typed.join().unwrap();
+    person.write_all(b"x\n").unwrap();
+    let mut line = [0u8; 16];
+    let read = File::from(program).read(&mut line).unwrap();
+    assert_eq!(&line[..read], b"x\n");
+}
+
 /// A brain that asks about one step of the first request. Its address, and
 /// the client's answer; the task then ends.
 fn asking_brain() -> (String, Receiver<bool>) {
