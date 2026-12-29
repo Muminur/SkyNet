@@ -664,7 +664,144 @@ cands = [
 ]
 targets = ["search field", "the Search button", "second result", "last result", "first jev", "ok", "settings link",
            "results", "nothing like this", "third item in the list", "Search", "jevs"]
-out["live_match"] = {"candidates": cands, "cases": [[t, (lambda m: [cands.index(m[0]), m[1]] if m else None)(LR.match_ax(t, cands))] for t in targets]}
+cands += [
+    {"role": "AXButton", "title": "Create account", "x": 10, "y": 200, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Don\u2019t Save", "x": 10, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Save", "x": 110, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "\u4fdd\u5b58", "x": 210, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "\u0423\u0434\u0430\u043b\u0438\u0442\u044c", "x": 310, "y": 240, "w": 90, "h": 30},
+    {"role": "AXButton", "title": "Edit", "x": 10, "y": 280, "w": 60, "h": 30},
+    {"role": "AXButton", "title": "Edit", "x": 10, "y": 320, "w": 60, "h": 30},
+    {"role": "AXCell", "title": "Report", "x": 10, "y": 360, "w": 300, "h": 40},
+    {"role": "AXLink", "title": "Report", "x": 20, "y": 370, "w": 60, "h": 20},
+    {"role": "AXButton", "label": "+", "x": 500, "y": 10, "w": 30, "h": 30},
+    {"role": "AXCheckBox", "title": "Remember me", "x": 10, "y": 410, "w": 100, "h": 20},
+]
+targets += ["delete account button", "\u4fdd\u5b58 button", "\u4fdd\u5b58", "\u524a\u9664 button", "Save", "the Save button",
+            "don't save", "save changes", "\u0423\u0414\u0410\u041b\u0418\u0422\u042c", "edit", "second edit button", "last edit", "Report", "+",
+            "click the + button on the page, please", "the button", "the checkbox", "remember", "create an account", "", "\u4fdd"]
+
+
+cands += [
+    {"role": "AXTextField", "label": f"{n} name *", "x": 700, "y": 40 * i, "w": 200, "h": 30}
+    for i, n in enumerate(["First", "Last", "Company"])
+] + [{"role": "AXLink", "title": f"Article {i}", "x": 1000, "y": 30 * i, "w": 80, "h": 20} for i in (1, 2, 3)]
+targets += ["last name field", "First name:", "last name", "company name field", "first save", "second save button", "second button",
+            "last button", "the radio button", "second radio button", "the menu bar", "second edit link", "second save field",
+            "the button in the second row", "second row", "second link", "last article", "third row", "second report", "submit"]
+cands.append({"role": "AXButton", "title": "Submit", "enabled": False, "x": 700, "y": 200, "w": 80, "h": 30})
+# The same screen as the Windows and Linux clients tell it.
+cands += [{"role": "AXRow", "title": f"Order {i}", "x": 0, "y": 500 + 40 * i, "w": 600, "h": 36} for i in (1, 2, 3)] + [
+    {"role": "AXCell", "title": f"Order {i} part {j}", "x": 10 + 100 * j, "y": 502 + 40 * i, "w": 90, "h": 30}
+    for i in (1, 2, 3) for j in (1, 2)
+]
+cands += [{"role": "AXButton", "title": "Row actions", "x": 1200, "y": 40 * i, "w": 60, "h": 20} for i in (1, 2)]
+targets += ["second row actions button", "the edit menu button", "last cell", "second order", "last order", "third row", "second part"]
+OTHER = {"AXRow": "row", "AXSearchField": "field", "AXTextField": "field", "AXButton": "button", "AXStaticText": "text", "AXCell": "cell",
+         "AXLink": "link", "AXCheckBox": "checkbox"}
+windows = [{**c, "role": OTHER[c["role"]]} for c in cands]
+
+
+def _look(t, cands):
+    m = LR.look(t, cands)
+    return {"target": t, "found": m.found, "score": m.score, "options": m.options, "tie": m.tie}
+
+
+OTHER |= {"AXImage": "image", "AXTab": "tab", "AXRadioButton": "radio", "AXMenuItem": "menuitem"}
+
+
+def _several(role, names, x, y, dx, dy, w, h):
+    return [{"role": role, "title": n, "x": x + dx * i, "y": y + dy * i, "w": w, "h": h} for i, n in enumerate(names)]
+
+
+# What an ordinal counts, screen by screen: one clear group, or nothing.
+_bar = _several("AXButton", ["Minimize", "Maximize", "Close"], 300, 0, 30, 0, 30, 30)
+_asks = _several("AXButton", ["Keep", "Discard"], 200, 200, 100, 0, 80, 20)
+_folders = _several("AXRow", ["Inbox", "Sent", "Spam"], 0, 0, 0, 30, 300, 30)
+_mails = _several("AXRow", ["a", "b", "c", "d", "e"], 0, 300, 0, 30, 300, 30)
+_tabs = _several("AXTab", ["Home", "Insert", "View"], 0, 0, 90, 0, 80, 20)
+_edits = _several("AXButton", ["Edit", "Edit"], 300, 0, 0, 30, 60, 20)
+_links = _several("AXLink", ["Python docs", "Learn Python", "PEP 8"], 0, 100, 0, 60, 300, 20)
+_menu = _several("AXLink", ["Home", "News", "About"], 0, 0, 90, 0, 80, 20)
+_buttons = ["the first button", "second button", "third button", "last button", "close button"]
+_rows = ["second row", "fourth row", "last row", "second result", "the last one"]
+_tab = ["the third tab", "fifth tab", "last tab"]
+_screens = [
+    (_bar + _asks, _buttons),
+    ([_bar[2]] + _asks, _buttons),
+    (_bar, _buttons),
+    ([{**b, "title": f"b{i}", "id": b["title"]} for i, b in enumerate(_bar)] + _asks, _buttons),
+    (_several("AXButton", ["Retry", "Ignore", "Close"], 0, 0, 90, 0, 80, 20), _buttons),
+    (_folders + _mails, _rows),
+    (_folders + _several("AXRow", ["a", "b"], 0, 90, 0, 30, 500, 30), _rows),
+    (_folders + _several("AXRow", ["a", "b"], 400, 0, 0, 30, 300, 30), _rows),
+    (_mails, _rows),
+    (_tabs + _several("AXTab", ["Code", "Issues", "Pulls"], 0, 120, 90, 0, 80, 20), _tab),
+    (_tabs + _several("AXRadioButton", ["Dark", "Light", "Auto"], 0, 400, 90, 0, 80, 20), _tab),
+    (_several("AXRadioButton", ["Dark", "Light", "Auto"], 0, 400, 90, 0, 80, 20), _tab),
+    (_edits, ["second edit button", "last edit"]),
+    (_edits + _several("AXButton", ["Edit"], 700, 0, 0, 0, 60, 20), ["second edit button", "last edit"]),
+    ([_edits[0], {**_edits[1], "y": 600}], ["second edit button", "last edit"]),
+    (_links, ["second link", "open the second result", "second item in the list", "the second one"]),
+    (_menu, ["second link", "second result"]),
+    (_menu + _links, ["second link", "second result"]),
+    (_several("AXButton", ["Minimise", "Maximise", "Close"], 900, 0, 30, 0, 30, 30)
+     + _several("AXButton", ["Help", "Save", "Cancel"], 0, 200, 100, 0, 80, 20), _buttons),
+    (_bar + _several("AXButton", ["Retry", "Ignore", "Close"], 0, 200, 90, 0, 80, 20), _buttons),
+    (_several("AXButton", ["Minimieren", "Maximieren", "Schlie\u00dfen"], 900, 0, 30, 0, 30, 30), _buttons),
+    (_several("AXTab", ["System", "Display", "Sound"], 0, 0, 90, 0, 80, 20), _tab + ["first tab"]),
+    (_mails, ["the second to last item", "second to last row", "the first item on the second page"]),
+    (_mails + _several("AXMenuItem", ["Open", "Rename", "Delete"], 400, 0, 0, 30, 90, 30), _rows + ["second item"]),
+    (_mails + _several("AXMenuItem", ["File", "Edit"], 0, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_mails + _several("AXImage", ["a.png", "b.png"], 400, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_mails + _several("AXButton", ["New", "Sort"], 400, 0, 90, 0, 80, 20), _rows + ["second item"]),
+    (_links + _several("AXLink", ["More results"], 0, 280, 0, 0, 300, 20), ["last result", "second result"]),
+    (_links + _several("AXLink", ["More results"], 0, 290, 0, 0, 300, 20), ["last result", "second result"]),
+    (_several("AXRow", [f"r{i}" for i in range(20)], 0, 0, 0, 30, 300, 30) + _menu[:1], ["last result", "tenth result"]),
+]
+_all = [(cands, targets), (windows, targets)] + _screens
+_all += [([{**c, "role": OTHER[c["role"]]} for c in s], t) for s, t in _screens]
+out["live_match"] = [
+    {"candidates": c, "cases": [_look(t, c) for t in ts], "labels": [LR.describe(x) for x in c]} for c, ts in _all
+]
+
+# What an open menu has over the middle of each element, and over a point beside
+# the first: with a layer (macOS) and without, straddling the row and inside it.
+_rows3 = _several("AXRow", ["Report", "Photos", "Music"], 0, 100, 0, 30, 400, 30)
+
+
+def _menu_at(x, y, h=24, **more):
+    items = _several("AXMenuItem", ["Delete forever", "Rename"], x, y, 0, h, 120, h)
+    return [{**i, **more} for i in items]
+
+
+_covered = [
+    _rows3 + _menu_at(150, 112),
+    _rows3 + _menu_at(150, 112, layer="menu"),
+    _rows3 + _menu_at(500, 112),
+    _rows3 + _menu_at(500, 112, layer="menu"),
+    _rows3 + _menu_at(150, 105, 20),
+    _menu_at(0, 0) + [{"role": "AXStaticText", "title": "Rename", "x": 10, "y": 26, "w": 60, "h": 18},
+                      {"role": "AXLink", "title": "Home", "x": 30, "y": 4, "w": 40, "h": 14}],
+    [{"role": "AXButton", "title": "Send", "x": 10, "y": 10, "w": 80, "h": 20, "layer": "popover"},
+     {"role": "AXStaticText", "title": "Hi", "x": 5, "y": 5, "w": 90, "h": 40, "layer": "popover"},
+     {"role": "AXButton", "title": "Under", "x": 0, "y": 0, "w": 100, "h": 50}],
+    [{"role": "AXButton", "title": "Save", "x": 0, "y": 0, "w": 80, "h": 30, "layer": "dialog"},
+     {"role": "AXButton", "title": "Share", "x": 30, "y": 5, "w": 20, "h": 20}],
+]
+_covered += [[{**c, "role": OTHER[c["role"]]} for c in s] for s in _covered]
+
+
+def _over(s, i, x, y):
+    o = LR.over(s[i], s, x, y)
+    return [i, x, y, None if o is None else next(n for n, c in enumerate(s) if c is o)]
+
+
+out["live_over"] = [
+    {"candidates": s, "cases": [_over(s, i, int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)) for i, c in enumerate(s)]
+     + [_over(s, 0, 160, 128), _over(s, 0, 20, 5)]}
+    for s in _covered
+]
 
 # Gemini Live: the setup message and socket URL.
 for _name in ("certifi", "websockets", "websockets.asyncio", "websockets.asyncio.client", "websockets.exceptions"):
