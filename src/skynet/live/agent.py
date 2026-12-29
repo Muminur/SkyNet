@@ -156,6 +156,10 @@ MAX_REFUSED = 20
 WENT_ON = (
     "it went on calling tools after your stop, so it was turned off. Your microphone and screen are no longer shared."
 )
+# Nobody has talked to Live for `Config.live_idle_s`: a forgotten one streams a
+# room and a screen.
+NOBODY = "nobody talked to it for {time}, so it turned itself off. Your microphone and screen are no longer shared."
+IDLE_LOOK_S = 0.5  # how often `_idle` looks whether it is so
 # How much of a session's history is kept (a Live can stay on for days).
 KEEP = 2000
 KEEP_TEXT = 4000
@@ -368,6 +372,7 @@ class LiveAgent:
         self.speak = speak
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
+        self.last_used_t = 0.0  # when somebody last talked to it, or it last did something
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}  # the newest (MAX_REFS)
@@ -453,12 +458,13 @@ class LiveAgent:
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
-        self.metrics.started_t = self.s.clock.now()
+        self.metrics.started_t = self.last_used_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
             asyncio.create_task(self._read()),
+            asyncio.create_task(self._idle()),
         ]
 
     async def close(self) -> None:
@@ -637,7 +643,40 @@ class LiveAgent:
     async def _read(self) -> None:
         """Note when each event arrived, whatever the one before it waits for."""
         async for ev in self.backend.events():
+            if self._is_talk(ev):
+                self._used()
             self.inbox.put_nowait((self.stops, ev))
+
+    def _is_talk(self, ev: LiveEvent) -> bool:
+        """Whether this says that somebody talks to Live. A loud room does not,
+        nor does what the model says: neither keeps a forgotten Live on. (The
+        calls it makes: _call.)"""
+        if ev.kind == "interrupted":  # by a voice, unless a stop cut it off
+            return not self._shut()
+        return ev.kind in ("activity", "transcript_in")
+
+    def _used(self) -> None:
+        self.last_used_t = self.s.clock.now()
+
+    def _idle_too_long(self) -> str | None:
+        """Nobody has talked to Live for `Config.live_idle_s`, and nothing runs:
+        why it turns off."""
+        limit = self.s.cfg.live_idle_s
+        if limit <= 0 or self.s.clock.now() - self.last_used_t < limit:
+            return None
+        if self._runs or (self.s.job is not None and not self.s.job.done()):
+            self._used()  # the wait starts over when the task ends
+            return None
+        return NOBODY.format(time=f"{limit:.0f} seconds" if limit < 90 else f"{limit / 60:.0f} minutes")
+
+    async def _idle(self) -> None:
+        """A task of its own: `_events` waits for the model's next word."""
+        while True:
+            await asyncio.sleep(IDLE_LOOK_S)
+            why = self._idle_too_long()
+            if why and self.s.live is self:
+                await self.s.live_stop(why=why)
+                return
 
     async def _next(self) -> tuple[int, LiveEvent] | None:
         """What the backend said next; None: nothing for `look_s`, and calls
@@ -883,6 +922,7 @@ class LiveAgent:
         except Exception as exc:
             _keep(self.metrics.errors, f"typed: {exc}"[:200])
             return stops != self.stops
+        self._used()
         if not getattr(self.backend, "response_ids", False):  # else they tell which calls are the reply's
             self.inbox.put_nowait((stops, LiveEvent("typed")))
         self._hear(text, True)
@@ -960,6 +1000,7 @@ class LiveAgent:
             return
         if not (stops and self._shut()):  # that opens nothing
             self.refused = 0
+            self._used()
         task = asyncio.create_task(self._tool(ev))
         self._runs[task] = _Run(ev.seq, ev.batch, ordered=ev.name in ORDERED, stops=stops)
         self.tasks.add(task)
