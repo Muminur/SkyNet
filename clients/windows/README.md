@@ -90,8 +90,10 @@ an app, WinForms, Notepad of Windows 11.
   takes the whole text back. A field of an app that is not Unicode can turn
   characters its code page lacks into "?", which the length does not show. Other
   controls (a browser, WPF, a Store app, a
-  combo box) still go through `SetValue`; none was seen to take the front, and
-  few were tried.
+  combo box) still go through `SetValue`, and buttons through `Invoke`. Both
+  brought the app to the front within 25 ms in `tests/real_apps`, with Edge and
+  with a WPF window, on GitHub's Windows Server 2022 runner; the window in front
+  belonged to the test, which also made the calls.
 
 **Password fields and typed keys** (`secure.rs`, `win/input.rs`). In
 Background and Drive, keys and typed text never go to a password field, or

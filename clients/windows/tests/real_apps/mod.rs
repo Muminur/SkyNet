@@ -329,7 +329,8 @@ impl Login {
         let trace = FrontTrace::start();
         let via = bg.b.ax.act(self.target, button, &AxAction::Press);
         pump(300);
-        // Told, not required: whether the press brings the app forward.
+        // Told, not required: the press can bring the app forward, as filling a
+        // field through UI Automation can.
         let front: Vec<String> =
             trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
         eprintln!("{}: press #N: {via:?}; in front meanwhile: {front:?}", self.what);
@@ -506,7 +507,26 @@ fn a_password_is_never_read_and_keys_ask_first(login: &Login) {
     eprintln!("{}: type #N into the covered user name: {typed:?}; in front meanwhile: {front:?}", login.what);
     assert_eq!(typed, Ok("ax-value"), "{}", login.what);
     assert_eq!(user(&mut bg).value.as_deref(), Some("someone else"), "{}", login.what);
+    // That was behind a window of this process, which is also the one that asks
+    // UI Automation, and may give the front away. For a person it is another
+    // program's window: once more so, for the record.
     login.behind(&helper);
+    let other = Fixture::shown(&[]);
+    pump(300);
+    eprintln!("{}: another program is in front: {}", login.what, root(foreground()) == other.hwnd);
+    let covered = user(&mut bg);
+    let trace = FrontTrace::start();
+    let typed = bg.b.ax.act(login.target, &covered, &AxAction::Insert(" too".into()));
+    pump(300);
+    let front: Vec<String> =
+        trace.finish().iter().map(|(at, h)| format!("{at:?} {}", describe(probe::hwnd(*h)))).collect();
+    eprintln!("{}: type #N behind another program: {typed:?}; in front meanwhile: {front:?}", login.what);
+    assert_eq!(typed, Ok("ax-value"), "{}", login.what);
+    login.behind(&helper);
+    // SAFETY: a plain call, from the process that is in front, on its fixture.
+    let _ = unsafe { SetForegroundWindow(other.hwnd) };
+    pump(300);
+    eprintln!("{}: another program is in front: {}", login.what, root(foreground()) == other.hwnd);
 
     // "Show password": text on the screen, so an ordinary field.
     login.show_or_hide(&mut bg, "text ");

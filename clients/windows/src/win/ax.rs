@@ -638,9 +638,9 @@ impl Reader {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if self.login.is_some() && e.CachedNativeWindowHandle().is_ok_and(|h| input::root_of(h) == h.0 as isize) {
-                // A dialog, in the tree of the window that owns it.
-                out.login = Some(out.rect);
+            if self.login.is_some() {
+                let h = e.CachedNativeWindowHandle().unwrap_or_default();
+                out.login = uia::nearest_window(self.login, h.0 as isize, input::root_of(h), out.rect);
             }
             let around = std::mem::replace(&mut self.login, out.login);
             let offscreen = e.CachedIsOffscreen().map_or(true, |b| b.as_bool());
@@ -1616,6 +1616,25 @@ pub(super) mod tests {
         assert_eq!(window.stored(&reader, PLAIN_ID).1.value.as_deref(), Some(PLAIN), "the others are read");
     }
 
+    /// The button of a combo box has no window of its own, as everything in a
+    /// browser or a WPF window.
+    #[test]
+    fn an_element_without_a_window_of_its_own_is_measured_against_the_window_it_is_in() {
+        let window = TestWindow::open();
+        let mut reader = Reader::new(true).unwrap();
+        move_away(window.control(COMBO_ID));
+        window.read(&mut reader);
+        let combo = window.stored(&reader, COMBO_ID).1;
+        let button = combo.children.iter().find(|c| c.automation_id == "DropDown").expect("its button");
+        // SAFETY: property reads on a live element of the test's window.
+        let (handle, offscreen) = unsafe {
+            let live = &reader.store[button.handle];
+            (live.CurrentNativeWindowHandle().unwrap(), live.CurrentIsOffscreen().unwrap().as_bool())
+        };
+        assert!(handle.0.is_null() && !offscreen, "the case this is about");
+        assert_eq!(button.login, Some([-30000, -30000, 400, 300]));
+    }
+
     /// UI Automation lists a dialog by itself and once more inside the window
     /// that owns it: both times its fields are measured against the dialog.
     #[test]
@@ -1636,12 +1655,13 @@ pub(super) mod tests {
             found.into_iter().cloned().collect::<Vec<_>>()
         };
         let end = Instant::now() + Duration::from_secs(5);
-        while find(&reader, DIALOG_PARKED_ID).is_empty() {
-            assert!(Instant::now() < end, "the dialog did not open");
+        while find(&reader, DIALOG_PARKED_ID).len() < 2 {
+            assert!(Instant::now() < end, "the dialog is not listed twice");
             window.read(&mut reader);
         }
         let texts = find(&reader, DIALOG_TEXT_ID);
-        eprintln!("the dialog is listed {} times", texts.len());
+        // Both times, or this says nothing about the owner's copy.
+        assert_eq!((texts.len(), find(&reader, DIALOG_PARKED_ID).len()), (2, 2));
         assert!(texts.iter().all(|e| e.value.as_deref() == Some("dialog text") && !e.unread), "{texts:?}");
         for e in find(&reader, DIALOG_PARKED_ID) {
             assert!(e.value.is_none() && e.unread && !reader.asked.contains(&e.handle), "{e:?}");

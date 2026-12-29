@@ -383,6 +383,15 @@ pub fn can_be_seen(rect: [i64; 4], offscreen: bool, login: Option<[i64; 4]>) -> 
     rect[2] > 0 && rect[3] > 0 && !login.is_some_and(|window| offscreen || apart(window))
 }
 
+/// The window rectangle an element is measured against ([`can_be_seen`]):
+/// `around`, that of the element it is in, unless the element is a top-level
+/// window itself, as a dialog in the tree of its owner. `handle`: its own
+/// window, 0 when it has none (all that an app draws itself), `root`: the
+/// top-level window that one is in.
+pub fn nearest_window(around: Option<[i64; 4]>, handle: isize, root: isize, rect: [i64; 4]) -> Option<[i64; 4]> {
+    if handle != 0 && handle == root { around.map(|_| rect) } else { around }
+}
+
 /// Whether the element picked from the table is a password field now: it was
 /// when the tree was read (`cached`), or its IsPassword, read just before it
 /// is acted on (`live`), says so. A field can turn into one after the read
@@ -874,6 +883,16 @@ mod tests {
             assert!(!can_be_seen(rect, false, Some(window)), "outside: {rect:?}");
             assert!(can_be_seen(rect, false, None));
         }
+    }
+
+    #[test]
+    fn an_element_is_measured_against_the_top_level_window_around_it() {
+        let (window, own) = ([0, 0, 400, 300], [500, 10, 50, 20]);
+        assert_eq!(nearest_window(Some(window), 7, 7, own), Some(own), "a dialog");
+        assert_eq!(nearest_window(Some(window), 8, 7, own), Some(window), "a control in it");
+        assert_eq!(nearest_window(Some(window), 0, 0, own), Some(window), "no window of its own");
+        assert!(!can_be_seen(own, false, nearest_window(Some(window), 0, 0, own)), "so it lies outside");
+        assert_eq!(nearest_window(None, 7, 7, own), None, "no password field there");
     }
 
     #[test]
