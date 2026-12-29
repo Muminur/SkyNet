@@ -511,11 +511,13 @@ message. It is also the one
 call that runs while the others are refused, and they still are after it.
 
 In Drive the person's own input is such a stop between two of Live's steps
-too. The client goes by the label, so once an `act` or `draw` is over the brain
-says Listening (the client lets go of held keys) and then Thinking, before the
-model has its answer. Listening comes again when the model's turn ends or is cut
+too. The client goes by the label, so once an `act` or `draw` is over, and a line
+of this turn has acted (click, type, press, move ...), the brain says Listening
+(the client lets go of held keys) and then Thinking, before the model has its
+answer. A turn that only drew stays at Listening: the person may click what a
+drawing shows. Listening comes again when the model's turn ends or is cut
 off, when the person says something new (with Gemini, when it does not report
-the start of speech: words after a pause; a noise can count as that), when Live ends, or after 10
+the start of speech: words after a pause; a noise can count as that), when the connection is a new one, when Live ends, or after 10
 seconds without a word or call of the model. The label of a stop (Paused) or of a
 task is never replaced, and a silent model does not keep Live on. In the other
 modes the label stays Listening. While Live is on, `skynet_decide` over MCP does

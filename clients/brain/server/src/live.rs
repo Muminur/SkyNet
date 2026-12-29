@@ -196,6 +196,11 @@ const KEYS: &[&str] = &[
 ];
 const CHORDS: &[&str] = &["ctrl", "control", "cmd", "command", "win", "windows", "super", "meta"];
 
+/// The line uses the mouse or the keyboard, or changes something.
+fn acts(verb: &str) -> bool {
+    crate::routines::MUTATING.contains(&verb) || ["move", "release"].contains(&verb)
+}
+
 /// The key of this line types a character, by itself or with shift or alt.
 fn types(done: &str) -> bool {
     let Some(verb) = verb_re().find(done) else { return true };
@@ -513,6 +518,8 @@ struct Inner {
     /// when, and when it last gave a sign of life.
     deciding: Option<f64>,
     sign_t: f64,
+    /// A line of this turn has acted (`acts`).
+    acted: bool,
     /// The provider's last error: why Live ended, when it did.
     last_error: Option<String>,
     /// What `find` returned, by its number (`@t<n>`): the newest `MAX_REFS`.
@@ -821,6 +828,9 @@ impl LiveAgent {
                 }
             }
         }
+        if before.is_none() {
+            inner.acted = false; // also when a line has ended since the stop
+        }
         // Closing: the model is gone, and there is nobody to answer.
         let dropped = match self.stop.load(Ordering::SeqCst) {
             true => {
@@ -845,7 +855,7 @@ impl LiveAgent {
             let now = self.s.now();
             let mut inner = self.inner();
             inner.halt.stop(now, self.silence_s());
-            inner.deciding = None; // the stop has a label of its own
+            (inner.deciding, inner.acted) = (None, false); // the stop has a label of its own
             self.backend.mark_stop(inner.halt.stops);
         }
         self.cancel_tools(None)
@@ -1091,10 +1101,11 @@ impl LiveAgent {
         self.inner().last_used_t = now;
     }
 
-    /// An action is over and the model decides what comes next. In Drive the
-    /// label says so: input of the person then stops Live, as it does between
-    /// two steps of a task (the client goes by the label). Never over the
-    /// label of a stop or of a task.
+    /// A step is over and the model decides what comes next. In Drive the label
+    /// says so once the turn has acted: input of the person then stops Live, as
+    /// it does between two steps of a task (the client goes by the label). Not
+    /// in a turn that only drew: the person may click what a drawing shows.
+    /// Never over the label of a stop or of a task.
     fn decides(&self, cancel: &AtomicBool) {
         let now = self.s.now();
         let mut st = self.s.lock();
@@ -1105,7 +1116,7 @@ impl LiveAgent {
         {
             // Under the lock a stop takes: after one, no next step comes.
             let mut inner = self.inner();
-            if cancel.load(Ordering::SeqCst) || self.stop.load(Ordering::SeqCst) {
+            if !inner.acted || cancel.load(Ordering::SeqCst) || self.stop.load(Ordering::SeqCst) {
                 return;
             }
             (inner.deciding, inner.sign_t) = (Some(now), now);
@@ -1114,10 +1125,15 @@ impl LiveAgent {
     }
 
     /// No next step comes: the model's turn is over, the person asks for
-    /// something new, the model is silent, or Live ends.
+    /// something new, the model is silent, its connection is a new one, or Live
+    /// ends.
     pub fn decided(&self) {
         let mut st = self.s.lock();
-        let was = self.inner().deciding.take();
+        let was = {
+            let mut inner = self.inner();
+            inner.acted = false;
+            inner.deciding.take()
+        };
         if was.is_some() && st.status == "Thinking" && !st.job_running() {
             self.s.label_in(&mut st, "Listening");
         }
@@ -1315,6 +1331,7 @@ impl LiveAgent {
 
     /// The model is on a new connection.
     fn moved(self: &Arc<Self>, m: &Moved, now: f64) {
+        self.decided(); // no next step comes from the old turn
         let (told, dropped, ran) = {
             let mut inner = self.inner();
             inner.halt.moved(m, now);
@@ -1865,6 +1882,9 @@ impl LiveAgent {
             let now = self.s.now();
             let mut inner = self.inner();
             inner.last_act_t = Some(now);
+            // (An error can come after a part of it was done.)
+            let ran = !act_failed(&status) || trailing_group(&status).is_some_and(|o| o.starts_with("error"));
+            inner.acted |= ran && acts(&verb) && !cancel.load(Ordering::SeqCst);
             if act_failed(&status) {
                 return result(false, &done, &targets, Some(&status));
             }
@@ -3399,8 +3419,12 @@ mod tests {
         /// The model's call `id` presses Tab, the client does it, and the
         /// answer goes back: the labels meanwhile.
         fn acts(&self, id: &str) -> Vec<String> {
+            self.runs(id, "act", "press tab")
+        }
+
+        fn runs(&self, id: &str, tool: &str, line: &str) -> Vec<String> {
             self.answers();
-            self.call(id, "act", json!({"lines": ["press tab"]}));
+            self.call(id, tool, json!({"lines": [line]}));
             self.hand_over();
             let mut labels = vec![];
             let end = Instant::now() + LONG;
@@ -3412,7 +3436,7 @@ mod tests {
                     "computer.label.updated" => {
                         labels.push(m["data"]["label"].as_str().unwrap().to_string());
                         // Not only once the picture for the model has come.
-                        assert!(labels.last().unwrap() != "Thinking" || lock(&self.m.answers).is_empty(), "{:?}", self.m.answers);
+                        assert!(labels.last().unwrap() != "Thinking" || tool != "act" || lock(&self.m.answers).is_empty(), "{:?}", self.m.answers);
                         continue;
                     }
                     "computer.commands" => {
@@ -3455,6 +3479,38 @@ mod tests {
         let st = stage_in("drive");
         st.acts("c1");
         st.a.s.live_stop(true);
+        assert_eq!(st.labels(), ["Listening"]);
+    }
+
+    /// Live draws a circle round Save and the person clicks Save: that must not
+    /// cut off its answer. Once the turn has acted, a drawing is one step of it.
+    #[test]
+    fn a_turn_that_only_drew_leaves_the_mouse_to_the_person() {
+        let st = stage_in("drive");
+        let thinks = |labels: Vec<String>| labels.last().is_some_and(|l| l == "Thinking");
+        assert!(!thinks(st.runs("d1", "draw", "circle 50 50 20")));
+        assert!(!thinks(st.runs("d2", "act", "say \"here\"")));
+        assert!(thinks(st.acts("c1")));
+        assert!(thinks(st.runs("d3", "draw", "clear")));
+        st.say(LiveEvent::AudioOut(vec![0, 0]));
+        st.say(LiveEvent::TurnComplete);
+        st.step();
+        assert_eq!(st.labels(), ["Listening"]);
+        assert!(!thinks(st.runs("d4", "draw", "clear")));
+        assert!(thinks(st.acts("c2")));
+        st.a.s.stop(true);
+        st.say(LiveEvent::Activity(true));
+        st.step();
+        assert!(!thinks(st.runs("d5", "draw", "clear")));
+    }
+
+    /// No next step can come from the turn on the old one.
+    #[test]
+    fn a_new_connection_ends_the_label() {
+        let st = stage_in("drive");
+        st.acts("c1");
+        st.say(LiveEvent::Moved(Moved { dropped: true, state_age: Some(Duration::from_secs(1)), typed: 0 }));
+        st.step();
         assert_eq!(st.labels(), ["Listening"]);
     }
 

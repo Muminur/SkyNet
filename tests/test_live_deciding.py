@@ -8,8 +8,11 @@ import pytest
 
 from skynet.commands import Command, describe_command, parse_line, question_line
 from skynet.config import Config
+from skynet.decide.base import Answer
+from skynet.decide.local import LocalDecider
 from skynet.live import agent as live_agent
 from skynet.live.base import LiveEvent
+from skynet.safety.gate import SafetyGate
 from skynet.server.session import Session
 from test_live import tone
 from test_live_stop import SPEECH, WORDS, Stage, staged
@@ -50,9 +53,9 @@ def drive(st: Stage, mode: str = "drive") -> list[str]:
     return labels
 
 
-async def acts(st: Stage, cid: str) -> None:
+async def acts(st: Stage, cid: str, name: str = "act", line: str = "press tab") -> None:
     st.answers.clear()
-    st.says(act(cid))
+    st.says(LiveEvent("tool_call", call_id=cid, name=name, args={"lines": [line]}))
     while not st.answers:
         await asyncio.sleep(0.01)
     await st.settle()
@@ -77,6 +80,164 @@ def test_in_drive_the_label_says_thinking_while_the_model_decides_its_next_step(
         assert labels == ["Listening"]
 
     go()
+
+
+@staged
+async def test_a_turn_that_only_drew_leaves_the_mouse_to_the_person(st):
+    """Live draws a circle round Save and the person clicks Save: that must
+    not cut off its answer. Once the turn has acted, a drawing is one step of it."""
+    labels = drive(st)
+    await acts(st, "d1", "draw", "circle 50 50 20")
+    await acts(st, "d2", line='say "here"')
+    assert "Thinking" not in labels
+    await acts(st, "c1")
+    await acts(st, "d3", "draw", "clear")
+    assert labels[-2:] == ["Listening", "Thinking"]
+    st.says(LiveEvent("audio_out", audio=b"\0\0"), DONE)
+    await st.settle()
+    await acts(st, "d4", "draw", "clear")
+    assert labels[-1] == "Listening"
+    await acts(st, "c2")
+    await st.s.stop()
+    st.at(100.5)
+    st.hear(tone(0.04))
+    st.says(DONE, WORDS)
+    await st.settle()
+    labels.clear()
+    await acts(st, "d5", "draw", "clear")
+    assert "Thinking" not in labels
+
+
+@staged
+async def test_a_new_connection_ends_the_label(st):
+    labels = drive(st)
+    await acts(st, "c1")
+    labels.clear()
+    st.says(LiveEvent("moved", state_age=0.0))
+    await st.settle()
+    assert labels == ["Listening"]
+
+
+@staged
+async def test_the_label_of_a_running_task_is_left_alone(st):
+    labels = drive(st)
+    await acts(st, "c1")
+    st.s.job = asyncio.create_task(asyncio.sleep(60))  # delegated: it thinks now
+    labels.clear()
+    st.says(LiveEvent("audio_out", audio=b"\0\0"), DONE)
+    await st.settle()
+    assert labels == [] and st.s.status == "Thinking"
+    st.agent.acted = True
+    st.s.status = "Listening"
+    await st.agent._decides()
+    assert labels == [] and st.agent.deciding is None
+    st.s.job.cancel()
+
+
+@pytest.mark.parametrize("over", ["Paused", "Working", "Waiting for you"])
+def test_no_other_label_is_replaced(over):
+    @staged
+    async def go(st):
+        labels = drive(st)
+        st.agent.acted, st.s.status = True, over
+        await st.agent._decides()
+        assert labels == [] and st.agent.deciding is None
+        st.agent.deciding = 100.0
+        await st.agent.decided()
+        assert labels == [] and st.s.status == over
+
+    go()
+
+
+@pytest.mark.parametrize("when", ["closed", "stopping"])
+def test_no_thinking_while_live_closes_or_stops(when):
+    @staged
+    async def go(st):
+        labels = drive(st)
+        st.agent.acted = True
+        owner = st.agent if when == "closed" else st.s
+        setattr(owner, when, True)
+        await st.agent._decides()
+        setattr(owner, when, False)
+        assert labels == [] and st.agent.deciding is None
+
+    go()
+
+
+@staged
+async def test_after_a_stop_nothing_of_the_decision_is_left(st):
+    """Else the end of the old turn would take the label of what runs next."""
+    labels = drive(st)
+    await acts(st, "c1")
+    await st.s.stop()
+    assert st.agent.deciding is None and not st.agent.acted
+    st.s.status = "Thinking"  # another program's question, say
+    labels.clear()
+    st.says(DONE)
+    st.at(111.0)
+    await st.settle()
+    assert labels == [] and st.s.status == "Thinking"
+
+
+@staged
+async def test_a_call_that_runs_holds_the_quiet_end(st):
+    """SkyNet is at work then, however long the model says nothing."""
+    labels, go_on = drive(st), asyncio.Event()
+
+    async def tool_find(target=""):
+        await go_on.wait()
+        return {"ok": True, "found": False}
+
+    st.agent.tool_find = tool_find
+    await acts(st, "c1")
+    labels.clear()
+    st.says(LiveEvent("tool_call", call_id="c2", name="find", args={"target": "Save"}))
+    for t in (101.0, 112.0):
+        st.at(t)
+        for _ in range(20):
+            await asyncio.sleep(0)
+    assert labels == [] and st.agent.tasks
+    go_on.set()
+    await st.settle()
+    assert labels == []  # its answer starts the wait again
+    st.at(122.1)
+    await st.settle()
+    assert labels == ["Listening"]
+
+
+class Hears(LocalDecider):
+    """Finds nothing risky, and keeps what it was asked."""
+
+    name = "hears"
+
+    def __init__(self):
+        self.texts: list[str] = []
+
+    async def decide(self, questions, *, text="", images=(), state=None):
+        self.texts.append(text)
+        return [Answer(q.name, q.kind, score=0.0) for q in questions]
+
+
+@pytest.mark.parametrize(
+    "line, told, action",
+    [
+        ('double 640 315 (button "Cancel", harmless)', "double 640 315", "allow"),
+        ("drag 1 2 3 4 (harmless)", "drag 1 2 3 4", "allow"),
+        ("press x (harmless)", "press x", "allow"),
+        ("hold x (harmless)", "hold x", "allow"),
+        ("hold mouse left (harmless)", "hold mouse left", "allow"),
+        # A note can still make the gate ask.
+        ('double 640 315 (button "Delete")', "double 640 315", "confirm"),
+        # This is no note: the decider has seen all of it.
+        ("open Delete Pro", 'open "Delete Pro"', "allow"),
+    ],
+)
+def test_the_risk_check_does_not_hear_the_models_note(line, told, action):
+    cmd = parse_line(line, width=1280, height=720)
+    assert isinstance(cmd, Command)
+    decider = Hears()
+    verdict = asyncio.run(SafetyGate(decider, mode="mutating").assess(cmd))
+    assert decider.texts == [f"Proposed action: {told}"] and verdict.action == action
 
 
 @staged

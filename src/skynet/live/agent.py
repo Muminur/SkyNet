@@ -163,6 +163,7 @@ IDLE_LOOK_S = 0.5  # how often `_idle` looks whether it is so
 # How much of a session's history is kept (a Live can stay on for days).
 KEEP = 2000
 KEEP_TEXT = 4000
+ACTS = MUTATING | {"move", "release"}  # they use the mouse or the keyboard, or change something
 ORDERED = {"act", "draw", "check"}  # one at a time, across the model's turns too
 
 
@@ -418,6 +419,7 @@ class LiveAgent:
         # In Drive the model decides its next step (_decides): since when, and
         # when it last gave a sign of life.
         self.deciding: float | None = None
+        self.acted = False  # a line of this turn has acted
         self.sign_t = 0.0
         self.refused = 0  # calls refused since the stop
         # The calls that have their task, by it: `_waits` puts them in order.
@@ -496,7 +498,7 @@ class LiveAgent:
             self.waiting, self.heard = True, False
             self.mid_voice = self.voice_t is not None and now - self.voice_t < self._silence_s()
             self.typing, self.more, self.refused, self.typed_texts = None, 0, 0, []
-            self.deciding = None  # the stop has a label of its own
+            self.deciding, self.acted = None, False  # the stop has a label of its own
             mark = getattr(self.backend, "mark_stop", None)
             if mark is not None:
                 mark(self.stops)
@@ -858,6 +860,7 @@ class LiveAgent:
         """The model is on a new connection: the turn on the old one has no end.
         It may go on from a state before the last stop, or before the user's
         words since: what it calls then is no new request."""
+        await self.decided()  # no next step comes from the old turn
         now = self.s.clock.now()
         if self.stops and ev.state_age is not None and now - ev.state_age <= max(self.stopped_t, self.opened_t):
             self.waiting, self.heard = True, False
@@ -959,12 +962,13 @@ class LiveAgent:
         return self.s.job is not None and not self.s.job.done()
 
     async def _decides(self) -> None:
-        """An action is over and the model decides what comes next. In Drive
-        the label says so: input of the person then stops Live, as it does
-        between two steps of a task (the client goes by the label). Never over
-        the label of a stop or of a task."""
+        """A step is over and the model decides what comes next. In Drive the
+        label says so once the turn has acted: input of the person then stops
+        Live, as it does between two steps of a task (the client goes by the
+        label). Not in a turn that only drew: the person may click what a
+        drawing shows. Never over the label of a stop or of a task."""
         s = self.s
-        busy = self.closed or s.stopping or self._task_runs()
+        busy = not self.acted or self.closed or s.stopping or self._task_runs()
         if s.mode != "drive" or busy or s.status not in ("Listening", "Thinking"):
             return
         self.deciding = self.sign_t = s.clock.now()
@@ -973,8 +977,9 @@ class LiveAgent:
 
     async def decided(self) -> None:
         """No next step comes: the model's turn is over, the person asks for
-        something new, the model is silent, or Live ends."""
-        deciding, self.deciding = self.deciding, None
+        something new, the model is silent, its connection is a new one, or
+        Live ends."""
+        deciding, self.deciding, self.acted = self.deciding, None, False
         if deciding is not None and self.s.status == "Thinking" and not self._task_runs():
             await self.s.label("Listening")
 
@@ -1386,6 +1391,9 @@ class LiveAgent:
                         targets += [f.label for _, _, f in used]
                         done.append(status)
                         self.last_act_t = self.s.clock.now()
+                        # (An error can come after a part of it was done.)
+                        if not act_failed(status) or (_trailing_group(status) or "").startswith("error"):
+                            self.acted = self.acted or _verb(resolved or "") in ACTS
                         if act_failed(status):
                             return out_of(ok=False, done=done, error=status)
                         if _verb(resolved or "") in MUTATING:

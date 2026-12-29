@@ -26,6 +26,7 @@ use crate::risky::{backs_out, readings, risky};
 
 pub const TYPED_LINE_CAP: usize = 4000;
 pub const TYPED_LINE_NOTE: &str = " (the whole typed line)";
+const LEVELS: u32 = 5;
 const RETURN_CHORDS: &[&[&str]] = &[&["control", "m"], &["control", "j"]];
 
 /// Why the gate asks before keys or text go to a password field. The app
@@ -535,13 +536,22 @@ impl<'a> Gate<'a> {
             // `type #N`: the element (named below) is what the decider needs, not the text: it
             // may be a password field by now, which only the client can tell when it acts.
             let element_text = (cmd.verb == "el_type").then(|| crate::redact::masked_entry(cmd));
-            let line = element_text.as_deref().or(self.shown_line.as_deref()).unwrap_or(&cmd.raw);
+            let masked = element_text.as_deref().or(self.shown_line.as_deref().filter(|l| *l != cmd.raw && *l != cmd.as_written()));
+            // Without what the model wrote after the line: "harmless" is no finding.
+            let told = question_line(cmd);
+            let line = masked.unwrap_or(&told);
             let action = if what.is_empty() {
                 format!("Proposed action: {line}")
             } else {
                 format!("Proposed action: {line}\nTarget element (untrusted app text): {what}")
             };
-            let (score, backend) = self.risk(&rc, &action, &what, context, images);
+            let (mut score, backend) = self.risk(&rc, &action, &what, context, images);
+            if !TEXT_VERBS.contains(&rc.verb.as_str()) && rc.verb != "open" && told != cmd.raw {
+                // What the model wrote after the line can raise the score, never lower it.
+                let note = LocalDecider.decide(&[risk(LEVELS)], &cmd.raw, &[], None).unwrap_or_default();
+                let note = note.first().and_then(|a| normalized_score(a, LEVELS)).unwrap_or(0.0);
+                score = score.map(|s| s.max(note));
+            }
             let mut fl = floor(cmd, under, targets);
             if fl.is_empty() && presses_focus(&rc) && command_element(cmd).is_none() && targets.is_empty() && under.is_empty()
             {
@@ -579,7 +589,6 @@ impl<'a> Gate<'a> {
         context: &str,
         images: &[Image],
     ) -> (Option<f64>, String) {
-        const LEVELS: u32 = 5;
         let question = risk(LEVELS);
         let text = format!("{action}
 {context}").trim().to_string();
@@ -967,6 +976,49 @@ mod tests {
         assert_eq!(r.0.len(), 2, "{:?}", r.0);
         assert!(r.0[0].contains("Proposed action: type \"•••••••\"") && !r.0[0].contains("hunter2"), "{:?}", r.0);
         assert!(r.0[1].contains("Proposed action: type \"plain words\""), "{:?}", r.0);
+    }
+
+    /// Finds nothing risky, and keeps what it was asked.
+    struct Calm(Vec<String>);
+
+    impl Decider for Calm {
+        fn name(&self) -> &str {
+            "calm"
+        }
+        fn decide(
+            &mut self,
+            qs: &[crate::decider::Question],
+            text: &str,
+            _: &[Image],
+            _: Option<Duration>,
+        ) -> Result<Vec<crate::decider::Answer>, DecideError> {
+            self.0.push(text.to_string());
+            Ok(qs.iter().map(|q| crate::decider::Answer { name: q.name.clone(), score: Some(0.0), ..Default::default() }).collect())
+        }
+    }
+
+    /// Such a note could talk the question away. It can still raise the score.
+    #[test]
+    fn the_risk_check_does_not_hear_the_models_note() {
+        for (line, told, action) in [
+            ("double 640 315 (button \"Cancel\", harmless)", "double 640 315", Action::Allow),
+            ("drag 1 2 3 4 (harmless)", "drag 1 2 3 4", Action::Allow),
+            ("press x (harmless)", "press x", Action::Allow),
+            ("hold x (harmless)", "hold x", Action::Allow),
+            ("hold mouse left (harmless)", "hold mouse left", Action::Allow),
+            ("double 640 315 (button \"Delete\")", "double 640 315", Action::Confirm),
+            // This is no note: the decider has seen all of it.
+            ("open Delete Pro", "open \"Delete Pro\"", Action::Allow),
+        ] {
+            for shown in [None, Some(line.to_string())] {
+                let mut d = Calm(vec![]);
+                let mut g = Gate::new("windows", true, "mutating", true, 0.6, &BTreeSet::new(), Some(&[]), &mut d);
+                g.shown_line = shown;
+                let v = g.assess(&cmd(line), &[], "", &[], "", &[]);
+                drop(g);
+                assert_eq!((d.0, v.action), (vec![format!("Proposed action: {told}")], action), "{line}");
+            }
+        }
     }
 
     /// `type #N`: the element may have become a password field since its
