@@ -305,19 +305,25 @@ def new(key_id: str, folder: Path, keys_file: Path) -> Path:
             os.close(fd)
         public = public_key(key)
         sign(b"SkyNet", key)  # it works before anybody relies on it
-        entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}
         now = read_list(keys_file)  # again: another `new` may have added its key
         if key_id in [k.get("id") for k in now["keys"]]:
             raise Refused(f"{keys_file} has a key {key_id} already: choose another with --id")
+        entry = {"id": key_id, "ed25519": base64.b64encode(public).decode()}  # from here on it may be listed
         replace(keys_file, now | {"keys": [*now["keys"], entry]})
     except BaseException:
-        # In this order: never a listed key whose private half is gone.
-        try:
-            now = read_list(keys_file)
-            if entry in now["keys"]:
-                replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
-        finally:
-            key.unlink()
+        # Never a listed key whose private half is gone: the file goes only once
+        # the list is known not to have it.
+        if entry:
+            try:
+                now = read_list(keys_file)
+                if entry in now["keys"]:
+                    replace(keys_file, now | {"keys": [k for k in now["keys"] if k != entry]})
+            except BaseException as why:
+                raise Refused(
+                    f"stopped, and {keys_file} may have the new key ({why!r}). So {key} is kept. Look for "
+                    f"{key_id} in the list: keep both, or remove it there first and then delete the file."
+                ) from why
+        key.unlink()
         raise
     return key
 

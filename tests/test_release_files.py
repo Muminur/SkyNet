@@ -339,6 +339,9 @@ def test_a_published_release_is_never_built_in_test_mode():
     release = (ROOT / "scripts" / "ci" / "release.py").read_text(encoding="utf-8")
     name = re.search(r"^\$TestSigner = '(.+)'$", SIGN, re.M).group(1)
     assert f'TEST_SIGNER = b"{name}"' in release
+    # The trial looks for the same name in a setup that was really signed.
+    smoke = (ROOT / "scripts" / "ci" / "smoke-setup.ps1").read_text(encoding="utf-8")
+    assert "'(?m)^TEST_SIGNER = b\"(.+)\"'" in smoke and "Assert-NameInSetup\n" in smoke
 
 
 def test_no_certificate_is_ever_trusted_or_left():
@@ -351,12 +354,22 @@ def test_no_certificate_is_ever_trusted_or_left():
         assert not re.search(r"\bTrustedPublisher\b|AuthRoot|Export-PfxCertificate", text, re.I), path.name
     assert re.findall(r"CertStoreLocation = '(.+)'", SIGN) == [r"Cert:\CurrentUser\My"]
     after = SIGN[SIGN.index("$certificate = New-SelfSignedCertificate") :]
-    assert in_order(
-        after, "try {", "} finally {", "-DeleteKey", "Get-TestCertificate | Remove-Item", "is still in a store"
-    )
+    steps = ("try {", "} finally {", "try {", "-DeleteKey", "} finally {", "Get-TestCertificate | Remove-Item")
+    at = 0
+    for step in (*steps, "is still in a store"):
+        at = after.index(step, at) + len(step)
+    # Its private key cannot be taken off the machine while it exists.
+    assert re.findall(r"KeyExportPolicy = '(.+)'", SIGN) == ["NonExportable"] and "$env:RUNNER_ENVIRONMENT" in SIGN
 
 
 on_windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell checks the signatures")
+
+
+# So that a broken guard can never make a certificate on somebody's PC.
+on_githubs_windows = pytest.mark.skipif(
+    sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") != "true",
+    reason="starts sign.ps1 in test mode: only on GitHub's machines",
+)
 
 
 def sign_ps1(arguments: str, **env: str) -> subprocess.CompletedProcess:
@@ -370,50 +383,63 @@ def powershell(command: str, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(start, env=clean | env, capture_output=True, text=True, timeout=120)
 
 
-@on_windows
-def test_signing_on_and_an_unsigned_file_fails(tmp_path):
-    """Or off, and a signed one: a release is signed whole or not at all."""
+@pytest.fixture
+def two_files(tmp_path):
+    """A program that nobody signed, and a DLL that Microsoft did."""
     unsigned = tmp_path / "unsigned.exe"
     code = "class P { static void Main() {} }"
     made = powershell(f"Add-Type -OutputAssembly '{unsigned}' -OutputType ConsoleApplication -TypeDefinition '{code}'")
     assert unsigned.exists(), made.stderr
     signed = tmp_path / "signed.dll"
-    shutil.copy(Path(sys.base_prefix) / "vcruntime140.dll", signed)  # by Microsoft
+    shutil.copy(Path(sys.base_prefix) / "vcruntime140.dll", signed)
+    return unsigned, signed
 
-    def check(mode: str, *files: Path) -> tuple[bool, str]:
-        done = sign_ps1(f"-Mode {mode} -Check -Files " + ", ".join(f"'{f}'" for f in files))
-        return done.returncode == 0, " ".join((done.stdout + done.stderr).split())
 
-    ok, said = check("none", unsigned)
-    assert ok, said
-    for mode, files, wrong in (
-        ("none", (unsigned, signed), "signed.dll"),
-        ("test", (unsigned,), "unsigned.exe"),
-        ("test", (signed,), "signed.dll"),  # not by the certificate of this mode
-        ("none", (unsigned, tmp_path / "gone.exe"), "gone.exe"),
-    ):
-        ok, said = check(mode, *files)
-        assert not ok and wrong in said.replace(" ", ""), (mode, said)
+def check_signed(mode: str, *files: Path) -> tuple[bool, str]:
+    done = sign_ps1(f"-Mode {mode} -Check -Files " + ", ".join(f"'{f}'" for f in files))
+    return done.returncode == 0, "".join((done.stdout + done.stderr).split())
 
 
 @on_windows
+def test_signing_off_and_a_signed_file_fails(two_files, tmp_path):
+    """A release is signed whole or not at all."""
+    unsigned, signed = two_files
+    ok, said = check_signed("none", unsigned)
+    assert ok, said
+    for files, wrong in (((unsigned, signed), "signed.dll"), ((unsigned, tmp_path / "gone.exe"), "gone.exe")):
+        ok, said = check_signed("none", *files)
+        assert not ok and wrong in said, said
+
+
+@on_windows
+@on_githubs_windows
+def test_signing_on_and_an_unsigned_file_fails(two_files):
+    for file in two_files:  # the second one: not by the certificate of this mode
+        ok, said = check_signed("test", file)
+        assert not ok and file.name in said, said
+
+
+@on_windows
+@on_githubs_windows
 @pytest.mark.parametrize(
-    "event, ref, actions",
+    "event, ref, actions, machine",
     [
-        ("push", "refs/tags/v1.2.3", "true"),
-        ("push", "refs/heads/main", "true"),
-        ("workflow_dispatch", "refs/tags/v1.2.3", "true"),
-        ("workflow_dispatch", "refs/heads/work", "true"),
-        ("pull_request", "refs/tags/v1.2.3", "true"),
-        ("pull_request_target", "refs/pull/1/merge", "true"),
-        ("pull_request", "refs/pull/1/merge", ""),
-        ("", "", ""),  # somebody's own PC
+        ("push", "refs/tags/v1.2.3", "true", "github-hosted"),
+        ("push", "refs/heads/main", "true", "github-hosted"),
+        ("workflow_dispatch", "refs/tags/v1.2.3", "true", "github-hosted"),
+        ("workflow_dispatch", "refs/heads/work", "true", "github-hosted"),
+        ("pull_request", "refs/tags/v1.2.3", "true", "github-hosted"),
+        ("pull_request_target", "refs/pull/1/merge", "true", "github-hosted"),
+        ("pull_request", "refs/pull/1/merge", "", "github-hosted"),
+        ("pull_request", "refs/pull/1/merge", "true", "self-hosted"),
+        ("pull_request", "refs/pull/1/merge", "true", ""),
+        ("", "", "", ""),  # somebody's own PC
     ],
 )
-def test_the_test_certificate_is_refused_outside_a_pull_request(tmp_path, event, ref, actions):
+def test_the_test_certificate_is_refused_outside_a_pull_request(tmp_path, event, ref, actions, machine):
     file = tmp_path / "a.exe"
     file.write_bytes(b"MZ, nothing more")
-    env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_ACTIONS": actions}
+    env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_ACTIONS": actions, "RUNNER_ENVIRONMENT": machine}
     for arguments in (f"-Mode test -Files '{file}'", "-Mode test -SelfTest"):
         done = sign_ps1(arguments, **env)
         assert done.returncode != 0

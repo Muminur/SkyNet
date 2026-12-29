@@ -148,6 +148,16 @@ function Assert-SignedAlike {
     & $sign -Mode $Signing -Check -Files $Setup, $Msi, $ModelMsi, $app, $brain, $kept, $keptMsi[0].FullName
 }
 
+# release.py refuses to publish a setup in which it finds the name of the test
+# certificate. So that name must be readable in a setup that has the signature.
+function Assert-NameInSetup {
+    $name = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'release.py')), '(?m)^TEST_SIGNER = b"(.+)"').Groups[1].Value
+    if (-not $name) { throw 'release.py has no TEST_SIGNER' }
+    $there = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Setup)).Contains($name)
+    if ($there -ne ($Signing -eq 'test')) { throw "signing mode '$Signing', and '$name' in the setup: $there" }
+    Write-Host "release.py would $(if ($there) { 'refuse to publish this setup: it names the test certificate' } else { 'not see a test certificate' })"
+}
+
 function Uninstall-Setup {
     param([string]$Name, [string[]]$Options = @())
     $log = Join-Path $work "$Name.log"
@@ -246,6 +256,8 @@ function Invoke-DryRun {
 }
 
 if ((Test-Path $installed) -or @(Get-AppEntry).Count -ne 0) { throw 'SkyNet is already installed here' }
+
+Assert-NameInSetup
 
 Write-Host '== 1. The MSI removes an older SkyNet inside its transaction'
 Assert-RemovalInTransaction $Msi

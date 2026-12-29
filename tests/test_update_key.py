@@ -163,7 +163,7 @@ def test_an_interrupted_new_leaves_no_half(outside, keys, monkeypatch, when):
 @pytest.mark.parametrize("fails", [False, True])
 def test_two_runs_at_once_do_not_drop_a_key(outside, keys, monkeypatch, fails):
     """The other one lists its key while this one still makes its own."""
-    other = {"id": "2026-11", "ed25519": "A" * 43 + "="}
+    other = OTHER
     sign, replace = tool.sign, os.replace
 
     def slow(data, key):
@@ -202,6 +202,51 @@ def test_a_list_that_changed_meanwhile_leaves_no_key(outside, keys, monkeypatch,
     assert why in capsys.readouterr().err
     assert keys.read_text() == meanwhile
     assert list((outside / "keys").iterdir()) == []
+
+
+OTHER = {"id": "2026-11", "ed25519": "A" * 43 + "="}
+
+
+def test_the_undo_keeps_a_key_that_was_listed_before(outside, keys, monkeypatch):
+    keys.write_text(json.dumps({"schema": 1, "keys": [OTHER]}))
+    replace, calls = os.replace, []
+
+    def stopped(src, dst):
+        replace(src, dst)
+        calls.append(json.loads(keys.read_text())["keys"])
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(tool.os, "replace", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        new(outside / "keys", keys)
+    assert [k["id"] for k in calls[0]] == ["2026-11", "2026-12"] and calls[1] == [OTHER]
+    assert json.loads(keys.read_text())["keys"] == [OTHER]
+    assert list((outside / "keys").iterdir()) == []
+
+
+@pytest.mark.parametrize("trouble", ["a second Ctrl+C", "the list is locked", "the list is damaged"])
+def test_an_undo_that_fails_keeps_the_private_key(outside, keys, monkeypatch, capsys, trouble):
+    """Its public half is listed, or nobody can tell: never delete the only private half."""
+    replace, calls = os.replace, []
+
+    def stopped(src, dst):
+        calls.append(dst)
+        if len(calls) == 1:
+            replace(src, dst)
+            if trouble == "the list is damaged":
+                keys.write_text("<<<<<<< HEAD")
+            raise KeyboardInterrupt
+        raise KeyboardInterrupt if "Ctrl" in trouble else PermissionError("in use")
+
+    monkeypatch.setattr(tool.os, "replace", stopped)
+    assert new(outside / "keys", keys) == 1
+    (kept,) = (outside / "keys").iterdir()
+    said = capsys.readouterr().err
+    assert kept.read_text().startswith("-----BEGIN PRIVATE KEY-----")
+    assert f"{kept} is kept" in said and str(keys) in said
+    if trouble != "the list is damaged":
+        assert update.load_keys(keys) == [tool.public_key(kept)]
 
 
 def test_a_key_that_is_not_listed_says_what_to_do(key, keys, capsys):

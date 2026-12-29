@@ -97,6 +97,7 @@ SKIPS: dict[str, dict[str, list[str]]] = {
             "test_windows_input.py::test_backend_factory_selects_by_platform",
         ],
         "Windows PowerShell checks the signatures": [
+            "test_release_files.py::test_signing_off_and_a_signed_file_fails",
             "test_release_files.py::test_signing_on_and_an_unsigned_file_fails",
             "test_release_files.py::test_the_test_certificate_is_refused_outside_a_pull_request",
         ],
