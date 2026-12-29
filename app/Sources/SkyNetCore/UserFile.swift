@@ -286,7 +286,7 @@ public final class UserFile {
     private func tellOld() {
         over(.old)
         _ = tell(.old, "the old \(shownPath) was missing when it was cleared",
-                 notice: "The old \(shownPath) was missing when you cleared it. If it comes back after you quit, delete it by hand.",
+                 notice: "The old \(shownPath) was missing when you cleared it. If you see old entries, clear it again.",
                  later: wasMissingAtClear)
     }
 
