@@ -427,10 +427,13 @@ final class AppState: ObservableObject {
         }
         // A new install starts in Dry-run and stays there until the person picks
         // another mode. Older builds started in Background and saved the mode
-        // only on a change: whoever finished setup without one keeps Background.
-        // Written now, as finishing setup would make a new install look like an old one.
+        // only on a change: whoever used one without a change (finished setup, or
+        // accepted what is shared and closed setup) keeps Background. Written
+        // now: later a new install would look like an old one.
         if d.object(forKey: "mode") == nil {
-            let first: InputMode = d.bool(forKey: "onboarded") ? .background : .dryRun
+            let used = d.bool(forKey: "onboarded") || d.object(forKey: "disclosureRecipients") != nil
+                || d.bool(forKey: "disclosureAccepted")
+            let first: InputMode = used ? .background : .dryRun
             d.set(first.rawValue, forKey: "mode")
         }
         mode = AppState.saved("mode", in: d, absent: .dryRun, unknown: .dryRun, as: .init(name: "Mode", now: "Dry run"), fallbacks: &fallbacks)
@@ -1319,7 +1322,7 @@ final class AppState: ObservableObject {
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line, planned: c.mode == InputMode.dryRun.rawValue), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
     }
@@ -1338,8 +1341,10 @@ final class AppState: ObservableObject {
 
 extension Step {
     /// Plain words for a command line ("click 712 116" -> "Clicked").
-    static func words(for line: String) -> String {
+    /// `planned`: a dry run did none of it ("Would click"), as on Windows.
+    static func words(for line: String, planned: Bool = false) -> String {
         guard let c = CommandParser.parse(line)?.command else { return line }
+        if planned, let would = plannedWords(c) { return would }
         switch c {
         case .type(let t): return "Typed \"\(t)\""
         case .click: return "Clicked"
@@ -1360,6 +1365,25 @@ extension Step {
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return "Cleared the drawings"
         default: return line
+        }
+    }
+
+    /// Nil for what happens in a dry run too: speech, a closer look, drawings.
+    private static func plannedWords(_ c: Command) -> String? {
+        switch c {
+        case .type(let t), .typeElement(_, let t): return "Would type \"\(t)\""
+        case .click: return "Would click"
+        case .double: return "Would double-click"
+        case .press(let k): return "Would press \(k.joined(separator: "+"))"
+        case .scroll: return "Would scroll"
+        case .drag: return "Would drag"
+        case .move: return "Would move"
+        case .wait(let ms): return "Would wait \(ms) ms"
+        case .done(let t): return t.isEmpty ? "Planned" : "Planned: \(t)"
+        case .pressElement: return "Would press"
+        case .focusElement: return "Would focus"
+        case .open(let name): return "Would open \(name)"
+        default: return nil
         }
     }
 }

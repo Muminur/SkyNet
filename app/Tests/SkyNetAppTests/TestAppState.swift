@@ -44,6 +44,21 @@ func testAppState(store: UserDefaults, in folder: URL = testScratch(),
     store.set(true, forKey: "onboarded")
     #expect(testAppState(store: store).mode == .background)
     #expect(store.string(forKey: "mode") == "background")
+
+    // The same for one who accepted what is shared, then closed setup early.
+    for (key, value) in [("disclosureRecipients", ["OpenAI"] as Any), ("disclosureAccepted", true as Any)] {
+        store.removePersistentDomain(forName: suite)
+        store.set(value, forKey: key)
+        #expect(testAppState(store: store).mode == .background, "\(key)")
+    }
+}
+
+/// A dry run did nothing, so its steps never say that it did.
+@Test func dryRunStepsReadAsPlans() {
+    let lines = ["click 712 116": "Would click", "type \"Jev\"": "Would type \"Jev\"", "press cmd+space": "Would press cmd+space",
+                 "open Safari": "Would open Safari", "done \"Found it\"": "Planned: Found it", "say \"Hi\"": "Said \"Hi\""]
+    for (line, words) in lines { #expect(Step.words(for: line, planned: true) == words) }
+    #expect(Step.words(for: "click 712 116") == "Clicked")
 }
 
 /// A choice that is saved and cannot be understood never becomes a less
