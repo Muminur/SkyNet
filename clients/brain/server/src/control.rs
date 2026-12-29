@@ -154,14 +154,14 @@ fn handle(mut stream: TcpStream, hub: &Hub, token: &str, me: &Identity) {
     let mut line = String::new();
     let read = stream.try_clone().map(|r| BufReader::new(r).take(256 << 10).read_line(&mut line));
     let result = match read {
-        Ok(Ok(_)) => answer(&line, hub, token, me),
+        Ok(Ok(_)) => answer(&line, hub, token, me, &stream),
         _ => json!({"error": "control request failed"}),
     };
     let _ = stream.write_all(format!("{result}\n").as_bytes());
     let _ = stream.flush();
 }
 
-fn answer(line: &str, hub: &Hub, token: &str, me: &Identity) -> Value {
+fn answer(line: &str, hub: &Hub, token: &str, me: &Identity, caller: &TcpStream) -> Value {
     let Ok(Value::Object(mut req)) = serde_json::from_str::<Value>(line) else {
         return json!({"error": "control request failed"});
     };
@@ -184,7 +184,9 @@ fn answer(line: &str, hub: &Hub, token: &str, me: &Identity) -> Value {
         [] => json!({"offline": true}),
         [s] => {
             let op = req.remove("op").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            match s.call(&op, &req) {
+            let call = || s.call(&op, &req);
+            // A wait is for its caller alone: it ends with them.
+            match if op == "wait" { crate::cancel::while_there(caller, call) } else { call() } {
                 Ok(v) => json!({ "value": v }),
                 Err(e) => json!({ "error": e }),
             }
@@ -317,6 +319,8 @@ enum NoLine {
     Late,
     /// The peer closed or reset first, or sent more than allowed.
     Closed,
+    /// Nobody waits for it any more (`cancel::scope`).
+    Unwanted,
 }
 
 /// The line (without its newline; at most `max` bytes) that arrives on
@@ -326,10 +330,17 @@ enum NoLine {
 fn read_line_by(stream: &mut TcpStream, deadline: Instant, max: usize) -> Result<Vec<u8>, NoLine> {
     let mut line = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
+    let flag = crate::cancel::current();
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        if crate::cancel::is_set(&flag) {
+            return Err(NoLine::Unwanted);
+        }
+        let mut left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(NoLine::Late);
+        }
+        if flag.is_some() {
+            left = left.min(Duration::from_millis(50));
         }
         stream.set_read_timeout(Some(left)).map_err(|_| NoLine::Closed)?;
         match stream.read(&mut chunk) {
@@ -346,7 +357,8 @@ fn read_line_by(stream: &mut TcpStream, deadline: Instant, max: usize) -> Result
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Err(NoLine::Late),
+            // Late only when the time is up, above: a part of it with a flag to look at.
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
             Err(_) => return Err(NoLine::Closed),
         }
     }
@@ -363,7 +375,7 @@ fn challenge(ep: &Endpoint) -> Result<Identity, Unproven> {
         .write_all(format!("{}\n", json!({"op": "hello", "nonce": nonce})).as_bytes())
         .map_err(|_| Unproven::Wrong)?;
     let line = read_line_by(&mut stream, Instant::now() + HELLO_WAIT, 64 << 10).map_err(|e| match e {
-        NoLine::Late => Unproven::Silent,
+        NoLine::Late | NoLine::Unwanted => Unproven::Silent,
         NoLine::Closed => Unproven::Wrong,
     })?;
     (|| {
@@ -601,7 +613,9 @@ fn request_as(endpoint: &Endpoint, owned: Owned, alive: bool, op: &str, args: &M
 fn answer_limit(op: &str, args: &Map<String, Value>) -> Duration {
     let secs = match op {
         // Instant, or (observe) up to 5 s for the first frame.
-        "observe" | "tasks" | "task_status" | "set_mode" => 30,
+        "observe" | "elements" | "tasks" | "task_status" | "set_mode" => 30,
+        // As long as the caller says, at most.
+        "wait" => crate::session::WAIT_MOST_S + 30,
         // Starts the task and returns.
         "run_task" => 120,
         // Cancels the task and waits for it to let go: mid-call, the model's own timeout.
@@ -663,6 +677,7 @@ fn request_within(ep: &Endpoint, op: &str, args: &Map<String, Value>, limit: Dur
             limit.as_secs()
         )})),
         Err(NoLine::Closed) => Some(closed()),
+        Err(NoLine::Unwanted) => Some(json!({"error": crate::cancel::STOPPED})),
     }
 }
 

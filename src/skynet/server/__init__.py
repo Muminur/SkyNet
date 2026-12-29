@@ -101,6 +101,20 @@ class Hub:
             self.sessions.discard(s)
             await s.close()
 
+    @staticmethod
+    async def _while_there(reader, call):
+        """`call`, ended early when its caller hangs up: nobody waits for it."""
+        call, gone = asyncio.ensure_future(call), asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait({call, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not call.done() and (gone.exception() or not gone.result()):
+                raise ValueError("the caller went away")
+            return await call
+        finally:
+            for t in (call, gone):
+                t.cancel()
+            await asyncio.gather(call, gone, return_exceptions=True)
+
     async def control(self, reader, writer, *, token=None):
         try:
             async with asyncio.timeout(5):
@@ -115,7 +129,10 @@ class Hub:
             elif len(self.sessions) > 1:
                 raise ValueError("connect only one app for MCP control")
             else:
-                result = {"value": await next(iter(self.sessions)).call(**req)}
+                call = next(iter(self.sessions)).call(**req)
+                if isinstance(req, dict) and req.get("op") == "wait":
+                    call = self._while_there(reader, call)
+                result = {"value": await call}
         except ValueError as exc:
             result = {"error": str(exc)}
         except Exception:
@@ -196,4 +213,9 @@ async def serve(host, port, cfg):
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
-            await asyncio.Future()
+            try:
+                await asyncio.Future()
+            finally:
+                # The control channel closes first, and waits for its calls.
+                for s in hub.sessions:
+                    s.closed = True

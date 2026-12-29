@@ -901,6 +901,17 @@ out["chatgpt"] = {
         ("[]", 2), ("[]", 0), ('[{"name": "a"}, {"name": "b-c_1"}]', 0), ('[{"name": ""}]', 0)]],
 }
 
+# The MCP tools (mcp/__init__.py), read from the source: their names, what a
+# caller is told of them, their arguments and whether each may be left out.
+import ast as _mcp_ast  # noqa: E402
+
+out["mcp_tools"] = [
+    [fn.name, " ".join(_mcp_ast.get_docstring(fn).split()),
+     [[a.arg, i >= len(fn.args.args) - len(fn.args.defaults)] for i, a in enumerate(fn.args.args)]]
+    for fn in _mcp_ast.walk(_mcp_ast.parse((SRC / "skynet" / "mcp" / "__init__.py").read_text(encoding="utf-8")))
+    if isinstance(fn, _mcp_ast.AsyncFunctionDef) and fn.decorator_list and fn.name.startswith("skynet_")
+]
+
 # Vercel AI Gateway (providers/vercel.py): tool calls as command lines, and
 # the request body (Chat Completions, no extras).
 from skynet.providers import vercel as VC  # noqa: E402
