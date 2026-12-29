@@ -92,6 +92,6 @@ sleep 0.5
 export SKYNET_LINUX_E2E=1
 export SKYNET_FIXTURE_STATUS="$SCRATCH/target.json"
 export SKYNET_OTHER_STATUS="$SCRATCH/other.json"
-cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p skynet-linux --test xvfb_e2e --test portal_e2e -- --nocapture
+cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p skynet-linux --test xvfb_e2e --test portal_e2e --test screencast_bus_e2e -- --nocapture
 # On a bus of its own: a stand-in takes the accessibility bus's name there.
 dbus-run-session -- cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p skynet-linux --test atspi_bus_e2e -- --nocapture
