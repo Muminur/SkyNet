@@ -261,6 +261,57 @@ def test_a_running_task_holds_the_wait(what):
     run()
 
 
+@pytest.mark.parametrize("what", ["call", "task", "short task"])
+def test_work_that_ends_starts_the_wait_again(what):
+    """The wait starts when the work ends, not when it was asked for."""
+
+    @staged
+    async def run(st):
+        over = asyncio.Event()
+
+        async def tool_say(text=""):
+            await over.wait()
+            return {"ok": True}
+
+        st.agent.tool_say = tool_say
+        if what == "call":
+            st.says(say("c1"))
+        elif what == "task":
+            st.s.job = asyncio.create_task(over.wait())
+        assert await st.is_on()
+        st.after(LIMIT - 5)
+        if what == "short task":  # nobody saw it run
+            st.s.job = asyncio.get_running_loop().create_future()
+            st.s.job.set_result(None)
+        assert await st.is_on()
+        over.set()
+        await st.settle()
+        st.after(2 * LIMIT - 6)
+        assert await st.is_on()
+        st.after(2 * LIMIT - 5)
+        assert not await st.is_on()
+
+    run()
+
+
+@staged
+async def test_the_models_own_task_stop_is_no_work(st):
+    over = asyncio.Event()
+
+    async def tool_task(**_):
+        await over.wait()
+        return {"ok": True}
+
+    st.agent.tool_task = tool_task
+    await st.s.stop()
+    st.says(LiveEvent("tool_call", call_id="c1", name="task", args={"op": "stop"}))
+    assert await st.is_on()
+    st.after(LIMIT)
+    assert await st.is_on()  # it is let finish
+    over.set()
+    assert not await st.is_on()
+
+
 @pytest.mark.parametrize("limit", [0.0, -1.0])
 def test_zero_turns_the_rule_off(limit):
     @staged
