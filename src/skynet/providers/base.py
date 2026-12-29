@@ -84,6 +84,8 @@ RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 _NAMED_STATUSES = {
     "rate_limit_error": 429,
     "rate_limit_exceeded": 429,
+    "rate_limited": 429,  # Mistral
+    "backend_out_of_capacity": 429,  # Mistral
     "resource_exhausted": 429,
     "api_error": 500,
     "server_error": 500,
@@ -92,6 +94,7 @@ _NAMED_STATUSES = {
     "internal": 500,
     "unavailable": 503,
     "service_unavailable": 503,
+    "unreachable_backend": 503,  # Mistral
     "timeout_error": 504,
     "deadline_exceeded": 504,
     "overloaded_error": 529,
@@ -104,11 +107,11 @@ def status_of(err: object) -> int | None:
     number, else what its name means."""
     if not isinstance(err, dict):
         return None
-    code = err.get("code")
-    if isinstance(code, str) and code.isascii() and code.isdigit():
-        code = int(code)
-    if isinstance(code, int) and 400 <= code < 600:
-        return code
+    for code in (err.get("code"), err.get("raw_status_code")):  # the second is Mistral's
+        if isinstance(code, str) and code.isascii() and code.isdigit():
+            code = int(code)
+        if isinstance(code, int) and 400 <= code < 600:
+            return code
     names = (str(err.get(k) or "").lower() for k in ("code", "status", "type"))
     return next((_NAMED_STATUSES[n] for n in names if n in _NAMED_STATUSES), None)
 
@@ -161,7 +164,9 @@ def unreadable_reply(exc: BaseException) -> bool:
 # Why a reply ended before the model was done with it, by the finish reason of
 # any service: at the token limit, by its content filter, or it gave up.
 CUT_REASONS = {
-    **dict.fromkeys(("length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"), "length"),
+    **dict.fromkeys(
+        ("length", "max_tokens", "max_output_tokens", "model_length", "model_context_window_exceeded"), "length"
+    ),
     **dict.fromkeys(
         (
             "content_filter",

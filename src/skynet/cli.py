@@ -22,6 +22,8 @@ DEFAULT_PING_MODELS = {
     "gemini": "gemini:gemini-3.1-flash-lite",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
     "deepseek": "deepseek:deepseek-flash",
+    "groq": "groq:qwen/qwen3.8-27b",
+    "mistral": "mistral:mistral-small-latest",
 }
 
 
@@ -273,6 +275,8 @@ KEY_ENV_FOR = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
 }
 
@@ -632,6 +636,8 @@ def cmd_doctor(args) -> int:
         "gemini",
         "openrouter",
         "deepseek",
+        "groq",
+        "mistral",
         "vercel",
         "openai-compatible",
         "typesafe",
