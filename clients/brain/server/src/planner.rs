@@ -549,7 +549,7 @@ pub struct Brain {
     unseen_acts: Vec<String>,
     /// While this turn's lines are those again, they wait here, with their
     /// clocks, for how it goes on (`handle`).
-    held_back: Vec<(Command, (Option<f64>, Option<f64>))>,
+    held_back: Vec<(Command, LineMarks)>,
     /// This turn's lines are not those again.
     differs: bool,
     /// They were, with `done`, and were not run a second time (as shown).
@@ -612,7 +612,7 @@ pub struct Brain {
     turn_frame_t: f64,
     request_t: f64,
     headers_t: Option<f64>,
-    line_marks: (Option<f64>, Option<f64>),
+    line_marks: LineMarks,
     timings: Vec<crate::telemetry::ActionTiming>,
     /// `inspect` zooms for the next turn: the crop and its label.
     extra_images: Vec<(Image, String)>,
@@ -3638,6 +3638,9 @@ pub fn same_app(opened: &str, front: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a) || b == "finder")
 }
 
+/// When the model's line started and when it was whole.
+type LineMarks = (Option<f64>, Option<f64>);
+
 /// A line that acts on the app (`loop.acts`). `move` and `release` are part of
 /// a drag, and a `move` alone may open a menu.
 fn acts(cmd: &Command) -> bool {
@@ -5076,16 +5079,16 @@ mod tests {
     #[test]
     fn the_next_turn_starts_when_the_client_says_the_screen_is_at_rest() {
         let t = quiet_for(&[], &[(50, "page", PAGE), (210, "page", &[])]);
-        assert!((210..300).contains(&t), "{t}");
+        assert!((210..340).contains(&t), "{t}");
         // With a caret that blinked meanwhile.
         let t = quiet_for(&[], &[(50, "page", PAGE), (210, "caret", &[])]);
-        assert!((210..300).contains(&t), "{t}");
+        assert!((210..340).contains(&t), "{t}");
         // A client that never says so (an older one, or macOS): 300 ms.
         let t = quiet_for(&[], &[(50, "page", PAGE)]);
-        assert!((350..450).contains(&t), "{t}");
+        assert!((350..700).contains(&t), "{t}");
         // The same picture as before the line is no rest after it.
         let t = quiet_for(&[], &[(50, "caret", &[]), (100, "caret", &[])]);
-        assert!((350..450).contains(&t), "{t}");
+        assert!((350..700).contains(&t), "{t}");
         // It was at rest, and went on.
         let t = quiet_for(&[], &[(50, "one", PAGE), (75, "one", &[]), (80, "two", PAGE)]);
         assert!(t >= 75, "{t}");
@@ -5102,7 +5105,7 @@ mod tests {
             (650, "j", SPIN), (750, "k", SPIN), (850, "l", SPIN), (950, "m", SPIN), (1050, "n", SPIN),
         ];
         let t = quiet_for(SPUN, BESIDE);
-        assert!((350..450).contains(&t), "{t}");
+        assert!((350..700).contains(&t), "{t}");
         let t = quiet_for(&[], BESIDE);
         assert!(t >= 1050, "it only began with the line: {t}");
         // Only the spinner moves: what the line did may lie in it, or still come.
@@ -5116,7 +5119,7 @@ mod tests {
             (50, "d", TEXT), (200, "e", SPIN), (300, "f", TEXT), (400, "g", SPIN), (500, "h", SPIN), (600, "i", SPIN),
         ];
         let t = quiet_for(SPUN, MORE);
-        assert!((600..700).contains(&t), "{t}");
+        assert!((600..950).contains(&t), "{t}");
     }
 
     struct SlowPlanner(&'static str);

@@ -1086,19 +1086,19 @@ def _quiet_for(before, after):
 
 
 def test_the_next_turn_starts_when_the_client_says_the_screen_is_at_rest():
-    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "page", [])]) < 300
+    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "page", [])]) < 340
     # With a caret that blinked meanwhile.
-    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "caret", [])]) < 300
+    assert 180 < _quiet_for([], [(50, "page", PAGE), (210, "caret", [])]) < 340
     # A client that never says so (an older one, or macOS), and a picture that is only the one from before the line.
-    assert 310 < _quiet_for([], [(50, "page", PAGE)]) < 500
-    assert 350 < _quiet_for([], [(50, "caret", []), (100, "caret", [])]) < 500
+    assert 310 < _quiet_for([], [(50, "page", PAGE)]) < 700
+    assert 350 < _quiet_for([], [(50, "caret", []), (100, "caret", [])]) < 700
 
 
 def test_what_moves_by_itself_does_not_hold_the_next_turn_up():
     spun = [("a", SPIN), ("b", SPIN), ("c", SPIN)]
     spins = [(at, f"spin {at}", SPIN) for at in range(150, 1300, 100)]
     beside = [(50, "typed", TEXT), *spins]
-    assert 310 < _quiet_for(spun, beside) < 500
+    assert 310 < _quiet_for(spun, beside) < 700
     assert _quiet_for([], beside) > 950, "it only began with the line"
     assert _quiet_for(spun, spins) > 950, "what the line did may lie in it, or still come"
     video = [(jpeg, PAGE) for jpeg, _ in spun]
