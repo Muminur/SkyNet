@@ -1,19 +1,21 @@
 """Collect and check the files of a release before anything is attested or
 uploaded. Stdlib only.
 
-    python3 scripts/ci/release_files.py gather <parts-dir> <dist-dir>
+    python3 scripts/ci/release_files.py gather <parts-dir> <dist-dir> --tag vX.Y.Z --published <time>
     python3 scripts/ci/release_files.py check <dist-dir>
 
 A release carries exactly the files below: the Windows setup, the macOS DMG,
-the Linux AppImage, and one checksum file for the three.
+the Linux AppImage, one checksum file for the three, and skynet-update.json,
+the manifest that the built-in updates read. The manifest is not signed here:
+the owner signs it on their own PC afterwards (scripts/update_key.py).
 
 gather: each build left its file and its own SHA256SUMS.txt in
 <parts-dir>/<build>. Check each against its checksum, copy the three into the
-new folder <dist-dir>, and write the one SHA256SUMS.txt.
+new folder <dist-dir>, and write the one SHA256SUMS.txt and the manifest.
 
-check: fails when the folder misses one of the three, holds any other file or
-a subfolder, or SHA256SUMS.txt does not list exactly the three with their
-SHA-256. So nothing else (README images, logs, build leftovers) can reach a
+check: fails when the folder misses one of these files, holds any other file or
+a subfolder, SHA256SUMS.txt does not list exactly the three with their
+SHA-256, or the manifest does not say the same as the files. So nothing else (README images, logs, build leftovers) can reach a
 release, and neither can a release with a platform missing.
 """
 
@@ -26,6 +28,9 @@ import sys
 from collections.abc import Collection
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import update_key
+
 # The build (its artifact in release.yml) and the file it makes. docs/install.sh
 # downloads these names.
 BUILDS = {
@@ -34,8 +39,9 @@ BUILDS = {
     "linux": "SkyNet-linux-x86_64.AppImage",
 }
 INSTALLERS = tuple(BUILDS.values())
-SUMS = "SHA256SUMS.txt"
-ALLOWED = frozenset((*INSTALLERS, SUMS))
+SUMS = update_key.SUMS
+MANIFEST = update_key.MANIFEST
+ALLOWED = frozenset((*INSTALLERS, SUMS, MANIFEST))
 
 
 def sha256(path: Path) -> str:
@@ -46,21 +52,33 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def problems(dist: Path, installers: Collection[str] = INSTALLERS) -> list[str]:
+def problems(dist: Path) -> list[str]:
+    """What is wrong with the files of a release."""
+    out = unlisted(dist, INSTALLERS, (SUMS, MANIFEST))
+    if out:
+        return out
+    raw = (dist / MANIFEST).read_bytes()
+    try:
+        said = update_key.update.parse_manifest(raw)
+        same = raw == update_key.manifest(said.tag, said.published, dist)
+    except (update_key.Refused, update_key.update.UpdateError) as why:
+        return [f"{MANIFEST}: {why}"]
+    return [] if same else [f"{MANIFEST} does not say the same as the files"]
+
+
+def unlisted(dist: Path, installers: Collection[str], others: Collection[str] = (SUMS,)) -> list[str]:
+    """Files too many or too few, and every file that SHA256SUMS.txt has wrong."""
     if not dist.is_dir():
         return [f"{dist} is not a folder"]
     found = sorted(dist.iterdir())
-    allowed = {*installers, SUMS}
+    allowed = {*installers, *others}
     out = [f"not a release file: {p.name}" for p in found if p.name not in allowed or not p.is_file()]
     names = {p.name for p in found if p.is_file()}
-    out += [f"{name} is missing" for name in (*installers, SUMS) if name not in names]
+    out += [f"{name} is missing" for name in (*installers, *others) if name not in names]
     if SUMS not in names:
         return out
-    listed: dict[str, str] = {}
-    for line in (dist / SUMS).read_text(encoding="utf-8").splitlines():
-        digest, _, name = line.strip().partition(" ")
-        listed[name.strip().lstrip("*")] = digest
-    for name in sorted((names - {SUMS}) | set(listed)):
+    listed = update_key.read_sums(dist / SUMS)
+    for name in sorted((names - {*others}) | set(listed)):
         if name not in listed:
             out.append(f"{SUMS} does not list {name}")
         elif name not in names:
@@ -70,8 +88,8 @@ def problems(dist: Path, installers: Collection[str] = INSTALLERS) -> list[str]:
     return out
 
 
-def gather(parts: Path, dist: Path) -> list[str]:
-    out = [f"{build}: {p}" for build, name in BUILDS.items() for p in problems(parts / build, (name,))]
+def gather(parts: Path, dist: Path, tag: str, published: str) -> list[str]:
+    out = [f"{build}: {p}" for build, name in BUILDS.items() for p in unlisted(parts / build, (name,))]
     if out:
         return out
     dist.mkdir(parents=True)  # a new folder: nothing left over from before
@@ -79,6 +97,7 @@ def gather(parts: Path, dist: Path) -> list[str]:
         shutil.copyfile(parts / build / name, dist / name)
     lines = [f"{sha256(dist / name)}  {name}\n" for name in INSTALLERS]
     (dist / SUMS).write_text("".join(lines), encoding="utf-8", newline="\n")
+    (dist / MANIFEST).write_bytes(update_key.manifest(tag, published, dist))
     return problems(dist)
 
 
@@ -88,10 +107,15 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("gather")
     g.add_argument("parts", type=Path)
     g.add_argument("dist", type=Path)
+    g.add_argument("--tag", required=True)
+    g.add_argument("--published", required=True, help="the time of the tag's commit, like 2026-12-20T10:00:00Z")
     c = sub.add_parser("check")
     c.add_argument("dist", type=Path)
     args = ap.parse_args(argv)
-    found = gather(args.parts, args.dist) if args.cmd == "gather" else problems(args.dist)
+    if args.cmd == "gather":
+        found = gather(args.parts, args.dist, args.tag, args.published)
+    else:
+        found = problems(args.dist)
     for p in found:
         print(f"::error::{p}")
     if found:

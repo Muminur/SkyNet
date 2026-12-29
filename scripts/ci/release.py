@@ -36,6 +36,7 @@ MARK = re.compile(r"<!-- Hidden by release\.yml until every file is up\.(?: Publ
 UPLOADER = "github-actions[bot]"
 CI = ".github/workflows/ci.yml"
 SETUP = "SkyNet-Setup.exe"
+SIGNATURE = release_files.MANIFEST + ".sig"
 
 
 class Refused(Exception):
@@ -211,12 +212,20 @@ def check_leftovers(release: dict) -> None:
 
 
 # ---------------------------------------------------------------- publish
+def owners_signature(asset: dict) -> bool:
+    """The signature of the update manifest, which the owner makes and uploads
+    after the release is public (scripts/update_key.py). This workflow has no
+    key and never uploads one."""
+    return asset["name"] == SIGNATURE and (asset.get("uploader") or {}).get("login") not in (None, UPLOADER)
+
+
 def complete(release: dict, dist: Path) -> bool:
-    """Public with exactly the files in dist: an earlier run did it all, even if
-    it never got GitHub's last answer."""
-    up = sorted((a["name"], a["digest"]) for a in release["assets"] if a["digest"])
+    """Public with exactly the files in dist, and perhaps the owner's signature:
+    an earlier run did it all, even if it never got GitHub's last answer."""
+    assets = [a for a in release["assets"] if not owners_signature(a)]
+    up = sorted((a["name"], a["digest"]) for a in assets if a["digest"])
     mine = sorted((f.name, f"sha256:{release_files.sha256(f)}") for f in dist.iterdir())
-    return not release["draft"] and len(up) == len(release["assets"]) and up == mine
+    return not release["draft"] and len(up) == len(assets) and up == mine
 
 
 def ready(repo: str, tag: str, dist: Path | None = None) -> dict | None:
