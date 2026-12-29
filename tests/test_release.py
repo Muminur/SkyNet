@@ -384,7 +384,12 @@ def dist(tmp_path):
         (folder / name).write_bytes(name.encode())
     sums = "".join(f"{files.sha256(folder / n)}  {n}\n" for n in files.INSTALLERS)
     (folder / files.SUMS).write_text(sums, newline="\n")
+    remanifest(folder)
     return folder
+
+
+def remanifest(folder: Path) -> None:
+    (folder / files.MANIFEST).write_bytes(files.update_key.manifest(TAG, "2026-12-20T10:00:00Z", folder))
 
 
 @pytest.fixture
@@ -520,6 +525,7 @@ def test_a_full_rebuild_replaces_what_the_failed_run_left(hub, half, dist, run):
     (dist / "SkyNet-Setup.exe").write_bytes(b"built again")
     sums = "".join(f"{files.sha256(dist / n)}  {n}\n" for n in files.INSTALLERS)
     (dist / files.SUMS).write_text(sums, newline="\n")
+    remanifest(dist)
     assert run() == 0
     assert_public(hub, NOTES)
 
@@ -586,11 +592,48 @@ def test_a_release_that_is_already_complete_is_green(hub, lost, dist, run):
     assert json.dumps(lost) == before
 
 
+OWNER = {"uploader": {"login": "the-owner"}}
+
+
+def test_the_owners_signature_is_no_leftover(hub, lost, dist, run):
+    """The owner signs the manifest once the release is public."""
+    hub.attach(lost, release.SIGNATURE, b"signed")
+    lost["assets"][-1].update(OWNER)
+    before = json.dumps(lost)
+    assert release.main(["ready", str(dist)]) == 0
+    assert run() == 0
+    assert json.dumps(lost) == before
+
+
+@pytest.mark.parametrize(
+    "name, uploader",
+    [
+        ("skynet-update.json.sig2", OWNER),
+        ("Skynet-Update.json.sig", OWNER),
+        ("SkyNet-extra.zip", OWNER),
+        ("skynet-update.json.sig", {}),  # by this workflow, which has no key
+        ("skynet-update.json.sig", {"uploader": None}),
+    ],
+)
+def test_any_other_later_file_is_still_refused(hub, lost, refused, name, uploader):
+    hub.attach(lost, name, b"x")
+    lost["assets"][-1].update(uploader)
+    refused("already has files")
+
+
+def test_a_signature_on_a_hidden_draft_is_left_alone(hub, half, refused):
+    """Somebody has the files that it signs, so a rebuild may not replace them."""
+    hub.attach(half, release.SIGNATURE, b"signed")
+    half["assets"][-1].update(OWNER)
+    refused("files that are not the release's: skynet-update.json.sig")
+
+
 def test_a_public_file_that_differs_by_one_byte_is_red(lost, dist, refused):
     with (dist / "SkyNet-Setup.exe").open("r+b") as f:
         f.write(b"s")  # the same size
     sums = "".join(f"{files.sha256(dist / n)}  {n}\n" for n in files.INSTALLERS)
     (dist / files.SUMS).write_text(sums, newline="\n")
+    remanifest(dist)
     refused("already has files")
 
 
