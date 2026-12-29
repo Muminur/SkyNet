@@ -323,7 +323,7 @@ fn clean(dir: &Path) {
     }
 }
 
-/// Wire Settings > Updates: "Check now", "Install and restart", the daily
+/// Wire Settings > Updates: "Check now", "Install update", the daily
 /// toggle, and the daily check itself. `busy` says whether a task runs.
 /// Keep the returned timer alive for as long as the app runs.
 pub fn attach(
@@ -503,10 +503,48 @@ mod tests {
     }
 
     #[test]
-    fn with_no_key_shipped_this_build_asks_nothing() {
-        let t = shipped_trust();
+    fn with_no_key_shipped_a_build_asks_nothing() {
+        struct NoNetwork;
+        impl Http for NoNetwork {
+            fn get(&self, url: &str, _: &str) -> Result<Answer, NetError> {
+                panic!("asked for {url}");
+            }
+        }
+        // An empty list, not the shipped one: that one gets a key some day.
+        let t = Trust { keys: vec![], ..shipped_trust() };
         assert!(t.ed25519.is_some());
-        assert_eq!(t.unverifiable(), Some(update::NO_KEY), "update_keys.json has no key yet");
+        let r = update::check(&NoNetwork, &Feed::default(), &t, "0.2.0", false);
+        assert_eq!(r, Ok(Outcome::Unverifiable(update::NO_KEY.into())));
+    }
+
+    /// With the real Ed25519, on a file as `scripts/update_key.py sign` writes it.
+    #[test]
+    fn a_manifest_signed_by_a_trusted_key_is_accepted_and_others_are_refused() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let base64 = |b: &[u8]| -> String {
+            const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            b.chunks(3)
+                .map(|c| {
+                    let n = (0..3).fold(0u32, |n, i| n << 8 | u32::from(*c.get(i).unwrap_or(&0)));
+                    let digit = |i: usize| if i <= c.len() { ABC[(n >> (18 - 6 * i)) as usize & 63] } else { b'=' };
+                    String::from_utf8((0..4).map(digit).collect()).unwrap()
+                })
+                .collect()
+        };
+        let (trusted, other) = (SigningKey::from_bytes(&[7; 32]), SigningKey::from_bytes(&[8; 32]));
+        let shipped = format!(
+            r#"{{"schema": 1, "keys": [{{"id": "2026-12", "ed25519": "{}"}}]}}"#,
+            base64(trusted.verifying_key().as_bytes())
+        );
+        let trust = Trust { keys: update::parse_keys(&shipped).unwrap(), ed25519: Some(Box::new(Dalek)) };
+        let manifest = b"{\"schema\": 1}\n";
+        let sig = |key: &SigningKey| base64(&key.sign(manifest).to_bytes()) + "\n";
+        let verify = |m: &[u8], s: &str| update::verify_signature(m, s.as_bytes(), &trust);
+
+        assert_eq!(verify(manifest, &sig(&trusted)), Ok(()));
+        assert!(verify(manifest, &sig(&other)).is_err(), "another key");
+        assert!(verify(b"{\"schema\": 2}\n", &sig(&trusted)).is_err(), "one changed byte");
+        assert!(verify(manifest, "").is_err(), "unsigned");
     }
 
     fn bytes<const N: usize>(hex: &str) -> [u8; N] {

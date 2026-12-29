@@ -93,7 +93,7 @@ enum OnboardingRender {
         s.speechModel = ""
         s.captureMode = .screen
         s.privateApp = ""
-        s.mode = .background
+        s.mode = .dryRun
         s.voiceOn = false
         s.voiceEngine = .system
         s.voiceLocal = false

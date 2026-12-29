@@ -9,7 +9,7 @@
 //!
 //! Nothing here runs on its own: a check happens when the user clicks
 //! "Check now" or, once they turn it on, at most once a day; an install only
-//! when they click "Install and restart". What a check sends: GETs to GitHub
+//! when they click "Install update". What a check sends: GETs to GitHub
 //! over HTTPS with two headers of our own, `Accept` and
 //! `User-Agent: SkyNet-update-check`; no cookies, no auth, no id.
 //!
@@ -886,7 +886,7 @@ impl Updates {
         self.unsaved = result.err().map(|e| what(&e)).unwrap_or_default();
     }
 
-    /// "Install and restart": the offer to download and install, unless a
+    /// "Install update": the offer to download and install, unless a
     /// task is running (installing quits SkyNet).
     pub fn begin_install(&mut self, task_running: bool) -> Option<Offer> {
         let Phase::Available(o) = &self.phase else { return None };
