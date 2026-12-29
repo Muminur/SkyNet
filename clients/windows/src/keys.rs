@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use skynet_client_core::lines::{Button, key_name};
 use skynet_client_core::plan::{Held, PlannedEvent, SCROLL_LINES_PER_NOTCH, scroll_notches};
-use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT};
+use skynet_client_core::protocol::{KEY_NEEDS_LAYOUT, KEY_NEEDS_MODIFIER, KEY_NOT_ON_LAYOUT, OFF_TARGET};
 use skynet_client_core::safety;
 
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
@@ -762,7 +762,7 @@ pub fn drive_checked(
                 sleep(ms);
             } else if let Err(e) = pause(ms, held) {
                 let_go(held, Vec::new(), true, screen, layout, send);
-                return Err(e);
+                return Err(part_way(e, events, i));
             }
             i += 1;
             continue;
@@ -771,7 +771,7 @@ pub fn drive_checked(
             && let Err(e) = check(typed, held)
         {
             let_go(held, Vec::new(), true, screen, layout, send);
-            return Err(e);
+            return Err(part_way(e, events, i));
         }
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
@@ -809,6 +809,22 @@ pub fn drive_checked(
         i = end;
     }
     Ok(())
+}
+
+/// An error that ended a line before event `i` of `events`, all before it sent.
+/// `off_target_window` alone would say that nothing was: another window came
+/// under the drag or scroll, or to the front of the typed text. As Background
+/// says it (`background::post_line`); any other error stays as it is.
+fn part_way(error: String, events: &[PlannedEvent], i: usize) -> String {
+    let Some(why) = error.strip_prefix(OFF_TARGET) else { return error };
+    let why = why.strip_prefix(": ").unwrap_or("another window is there now");
+    let notches = |e: &[PlannedEvent]| e.iter().filter(|e| matches!(e, PlannedEvent::Scroll { .. })).count();
+    let part = match notches(events) {
+        0 if safety::enters_keys(events) => "only part of the text went out".to_string(),
+        0 => "only part of the drag went out".to_string(),
+        all => format!("only part of the scroll went out, {} of {all} notches", notches(&events[..i])),
+    };
+    format!("input: post: {part}: {why}")
 }
 
 /// One event's records. A key the agent holds comes up as the key that went
@@ -1598,6 +1614,41 @@ mod tests {
         assert_eq!((sent.len(), r), (10, Err("stopped".into())));
     }
 
+    /// Never `off_target_window`, which the app and the brain take for "nothing was done".
+    #[test]
+    fn a_drive_line_that_another_window_ends_part_way_says_so() {
+        let to = |x| PlannedEvent::MouseMove { x, y: 5.0 };
+        let (down, up) = (PlannedEvent::MouseDown { button: Button::Left }, PlannedEvent::MouseUp { button: Button::Left });
+        let scroll = vec![to(5.0), PlannedEvent::Scroll { dx: 0, dy: -30 }];
+        let text = vec![PlannedEvent::Unicode { text: "a\tb".into() }];
+        let end = |events: &[PlannedEvent], error: &str| {
+            let mut pauses = 0;
+            let mut pause = |_, _: &Held| {
+                pauses += 1;
+                if pauses == 3 { Err(error.to_string()) } else { Ok(()) }
+            };
+            let mut check = |_, _: &Held| Err(error.to_string());
+            drive_checked(events, SCREEN, &no_layout, &mut Held::default(), &mut |b| b.len(), &mut |_| {}, &mut pause, &mut check)
+                .unwrap_err()
+        };
+        assert_eq!(
+            end(&scroll, OFF_TARGET),
+            "input: post: only part of the scroll went out, 3 of 10 notches: another window is there now"
+        );
+        assert_eq!(
+            end(&[to(5.0), down, to(500.0), up], OWN_WINDOW_THERE),
+            "input: post: only part of the drag went out: SkyNet's own window covers that point"
+        );
+        let front = "off_target_window: another window came to the front while typing";
+        assert_eq!(
+            end(&text, front),
+            "input: post: only part of the text went out: another window came to the front while typing"
+        );
+        for other in ["interrupted: x", safety::STOPPED_BY_USER, LINE_TOO_LONG] {
+            assert_eq!(end(&scroll, other), other);
+        }
+    }
+
     #[test]
     fn a_window_windows_shuts_us_out_of_is_refused_before_anything_is_sent() {
         let elevated = |x: f64, _: f64| x >= 500.0;
@@ -1850,7 +1901,8 @@ mod tests {
             &mut |_| {},
             &mut |_, h| watch.check(h),
         );
-        assert!(r.unwrap_err().starts_with("off_target_window"));
+        let e = r.unwrap_err();
+        assert_eq!(e, "input: post: only part of the text went out: the target app is no longer in front");
         assert_eq!(typed, 3, "h, e, l; the rest never goes to the other app");
     }
 

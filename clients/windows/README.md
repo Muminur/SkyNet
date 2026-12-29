@@ -151,7 +151,9 @@ A drag in Drive waits 50 ms after the press and then travels in 8 steps of
 12 ms, as in the Python brain; Stop or your own input takes it back to where it
 began and lets go there. Every point it passes has to be on the app (Private
 mode) and not on SkyNet's own windows, checked before the press and again at
-each step; so is the point of a scroll at each notch.
+each step; so is the point of a scroll at each notch. Another window that comes
+under a drag or scroll, or to the front of typed text, ends the line with
+`input: post: only part of the ... went out: ...` as in Background.
 
 **Where input is refused.** In Background a window that its app's own modal
 dialog disabled gets no click and no key: keys go to the topmost window that
