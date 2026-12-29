@@ -374,6 +374,7 @@ class LiveAgent:
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.last_used_t = 0.0  # when somebody last talked to it, or it last did something
+        self._last_job: Any = None  # the session's job when `_idle` last looked
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}  # the newest (MAX_REFS)
@@ -673,10 +674,18 @@ class LiveAgent:
         """Nobody has talked to Live for `Config.live_idle_s`, and nothing runs:
         why it turns off."""
         limit = self.s.cfg.live_idle_s
-        if limit <= 0 or self.s.clock.now() - self.last_used_t < limit:
+        if limit <= 0:
             return None
-        if self._runs or (self.s.job is not None and not self.s.job.done()):
-            self._used()  # the wait starts over when the task ends
+        job, before = self.s.job, self._last_job
+        self._last_job = job
+        # Work keeps it on, and the wait starts when it ends: also when a task
+        # was so short that no look saw it run. The model's own `task stop` is
+        # no work, and only let finish.
+        begun = job is not None and job is not before
+        if begun or self._task_runs() or any(not r.stops for r in self._runs.values()):
+            self._used()
+            return None
+        if self._runs or self.s.clock.now() - self.last_used_t < limit:
             return None
         return NOBODY.format(time=f"{limit:.0f} seconds" if limit < 90 else f"{limit / 60:.0f} minutes")
 

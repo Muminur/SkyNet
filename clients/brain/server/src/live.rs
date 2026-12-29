@@ -514,6 +514,8 @@ struct Inner {
     last_act_t: Option<f64>,
     /// When somebody last talked or the model last did something.
     last_used_t: f64,
+    /// The session's job when `idle_too_long` last looked.
+    last_job: Option<ThreadId>,
     /// In Drive the model decides its next step (`LiveAgent::decides`): since
     /// when, and when it last gave a sign of life.
     deciding: Option<f64>,
@@ -1048,8 +1050,11 @@ impl LiveAgent {
             let ev = self.backend.next_event(Duration::from_millis(100));
             let (quiet, closed) = (ev.is_none(), ev == Some(LiveEvent::Closed));
             self.turn(ev);
+            // (Each time, so that it sees what runs. Off only once all that
+            // was said is handled.)
+            let idle = self.idle_too_long();
             if quiet {
-                if let Some(why) = self.idle_too_long() {
+                if let Some(why) = idle {
                     return self.s.live_ended(&self, &why);
                 }
             } else if closed {
@@ -1085,12 +1090,26 @@ impl LiveAgent {
     /// why it turns off (a forgotten Live streams a room and a screen).
     fn idle_too_long(&self) -> Option<String> {
         let limit = self.s.cfg.live_idle_s;
-        if limit <= 0.0 || self.s.now() - self.inner().last_used_t < limit {
+        if limit <= 0.0 {
             return None;
         }
-        if self.s.lock().job_running() || !self.inner().runs.is_empty() {
-            self.used(); // the wait starts over when the task ends
-            return None;
+        {
+            let now = self.s.now();
+            let st = self.s.lock();
+            let mut inner = self.inner();
+            let job = st.job.as_ref().map(|j| j.handle.thread().id());
+            // Work keeps it on, and the wait starts when it ends: also when a
+            // task was so short that no look saw it run. The model's own `task
+            // stop` is no work, and only let finish.
+            let begun = job.is_some() && job != inner.last_job;
+            inner.last_job = job;
+            if begun || st.job_running() || inner.runs.values().any(|r| !r.stops) {
+                inner.last_used_t = now;
+                return None;
+            }
+            if !inner.runs.is_empty() || now - inner.last_used_t < limit {
+                return None;
+            }
         }
         let time = if limit < 90.0 { format!("{limit:.0} seconds") } else { format!("{:.0} minutes", limit / 60.0) };
         Some(format!("nobody talked to it for {time}, so it turned itself off. Your microphone and screen are no longer shared."))
@@ -1147,10 +1166,11 @@ impl LiveAgent {
         let s = &self.s;
         let now = s.now();
         let t = (now * 1000.0).round() / 1000.0;
-        // What the model does while no call may start is no use of Live: one
-        // that goes on by itself does not keep it on.
         let mut over = false;
-        let idles = {
+        // Whether this says that somebody talks to Live. A loud room does not,
+        // nor does what the model says: neither keeps a forgotten Live on. (The
+        // calls it makes: `take_call`.)
+        let talk = {
             let mut inner = self.inner();
             if matches!(ev, LiveEvent::TranscriptOut(_) | LiveEvent::AudioOut(_) | LiveEvent::ToolCall { .. }) {
                 inner.sign_t = now;
@@ -1159,32 +1179,32 @@ impl LiveAgent {
             match ev {
                 LiveEvent::TranscriptOut(_) => {
                     inner.halt.cut = false;
-                    shut
+                    false
                 }
                 LiveEvent::AudioOut(_) => {
                     inner.halt.output(false, now);
-                    shut
+                    false
                 }
                 LiveEvent::ToolCall { .. } => {
                     inner.halt.output(true, now);
-                    shut
+                    false
                 }
                 LiveEvent::TurnComplete | LiveEvent::Interrupted => {
                     let open = inner.runs.values().any(|r| !r.watches)
                         || !inner.parked.is_empty()
                         || inner.halt.owed_t.is_some_and(|t| now - t < HEARD_S);
                     over = !inner.halt.turn_end(ev == LiveEvent::Interrupted, open);
-                    shut
+                    ev == LiveEvent::Interrupted && !shut // by a voice, unless a stop cut it off
                 }
                 LiveEvent::Activity(active) => {
                     over = active; // a new request
-                    false
+                    true
                 }
                 LiveEvent::TranscriptIn { .. } => {
                     // (Without a new voice since: the words of the request, come late.)
                     let since = |t: f64| inner.deciding.is_some_and(|d| t > d);
                     over = !inner.halt.tells_speech && inner.halt.voice_from.is_some_and(since);
-                    false
+                    true
                 }
                 _ => false,
             }
@@ -1192,18 +1212,7 @@ impl LiveAgent {
         if over {
             self.decided();
         }
-        if !idles && !matches!(
-            ev,
-            LiveEvent::Usage(_)
-                | LiveEvent::Error(_)
-                | LiveEvent::Closed
-                | LiveEvent::ToolCall { .. } // only one that starts: `take_call`
-                | LiveEvent::ToolCancel(_)
-                | LiveEvent::StopMark(_)
-                | LiveEvent::Typed(_)
-                | LiveEvent::Reconnecting
-                | LiveEvent::Moved(_)
-        ) {
+        if talk {
             self.used();
         }
         match ev {
@@ -2450,6 +2459,8 @@ mod tests {
         sound: Mutex<Vec<Vec<u8>>>,
         /// Its rate cap takes no frame now.
         capped: AtomicBool,
+        /// What happens while it closes.
+        closing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl LiveBackend for Model {
@@ -2498,7 +2509,11 @@ mod tests {
         fn next_event(&self, _timeout: Duration) -> Option<LiveEvent> {
             lock(&self.said).pop_front()
         }
-        fn close(&self) {}
+        fn close(&self) {
+            if let Some(hook) = { lock(&self.closing).take() } {
+                hook();
+            }
+        }
         fn mark_stop(&self, n: u64) {
             self.say(LiveEvent::StopMark(n));
         }
@@ -3007,6 +3022,123 @@ mod tests {
         assert_eq!(st.ran(), ["c2"]);
         assert_eq!(lock(&st.m.quiet).len(), 3, "a call that ran is answered as ever");
         assert!(st.a.idle_too_long().is_none());
+    }
+
+    /// What the model itself says is no use of Live, and what a person says is.
+    #[test]
+    fn only_a_person_starts_the_idle_wait_again() {
+        let spoken = |text: &str| LiveEvent::TranscriptIn { text: text.into(), last: true };
+        for (ev, counts) in [
+            (LiveEvent::TranscriptOut("Still here".into()), false),
+            (LiveEvent::AudioOut(vec![0, 0]), false),
+            (LiveEvent::TurnComplete, false),
+            (LiveEvent::Error("busy".into()), false),
+            (LiveEvent::Reconnecting, false),
+            (LiveEvent::Activity(true), true),
+            (LiveEvent::Activity(false), true),
+            (spoken("click send"), true),
+            (LiveEvent::Interrupted, true),
+        ] {
+            let st = Stage::new();
+            let limit = st.a.s.cfg.live_idle_s;
+            st.a.s.clock.set(limit - 1.0);
+            let said = format!("{ev:?}");
+            st.say(ev);
+            st.step();
+            st.a.s.clock.set(limit);
+            assert_eq!(st.a.idle_too_long().is_none(), counts, "{said}");
+        }
+        // A reply that a stop cut off is no voice.
+        let st = Stage::new();
+        st.a.s.stop(true);
+        st.a.s.clock.set(st.a.s.cfg.live_idle_s - 1.0);
+        st.say(LiveEvent::Interrupted);
+        st.step();
+        st.a.s.clock.set(st.a.s.cfg.live_idle_s);
+        assert!(st.a.idle_too_long().is_some());
+    }
+
+    /// The wait starts when the work ends, not when it was asked for.
+    #[test]
+    fn work_that_ends_starts_the_idle_wait_again() {
+        let job = |st: &Stage| {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ = ended.recv();
+            });
+            st.a.s.lock().job = Some(crate::session::Job { handle, cancel: Arc::new(AtomicBool::new(false)) });
+            end
+        };
+        let ended = |st: &Stage| {
+            let t0 = Instant::now();
+            while st.a.s.lock().job_running() {
+                assert!(t0.elapsed() < LONG);
+                std::thread::yield_now();
+            }
+        };
+        let is_on = |st: &Stage, t: f64| {
+            st.a.s.clock.set(t);
+            st.a.idle_too_long().is_none()
+        };
+        // A long task, over before the time is up.
+        let st = Stage::new();
+        let limit = st.a.s.cfg.live_idle_s;
+        let end = job(&st);
+        assert!(is_on(&st, limit - 5.0));
+        drop(end);
+        ended(&st);
+        assert!(is_on(&st, limit + 1.0));
+        assert!(is_on(&st, 2.0 * limit - 6.0));
+        assert!(!is_on(&st, 2.0 * limit - 5.0), "a task that is over goes on counting");
+        // One so short that nobody saw it run.
+        let st = Stage::new();
+        assert!(is_on(&st, limit - 5.0));
+        drop(job(&st));
+        ended(&st);
+        assert!(is_on(&st, limit - 4.0));
+        assert!(is_on(&st, limit + 1.0));
+        assert!(!is_on(&st, 2.0 * limit - 4.0));
+        // A call.
+        let st = Stage::new();
+        st.call("c1", "act", json!({"lines": ["press enter"]}));
+        st.hand_over();
+        while message(st.rx.recv_timeout(LONG).unwrap()).is_none_or(|m| m["type"] != "computer.commands") {}
+        assert!(is_on(&st, limit - 5.0));
+        st.a.s.stop(true);
+        st.step();
+        assert!(is_on(&st, limit + 1.0));
+        assert!(!is_on(&st, 2.0 * limit - 5.0));
+        // The model's own `task stop` is no work, and is let finish.
+        let st = Stage::new();
+        let (cancel, thread) = (Arc::new(AtomicBool::new(false)), std::thread::current().id());
+        let run = ToolRun { seq: 1, batch: 1, ordered: false, stops: true, watches: false, call_id: String::new(), cancel, thread, handle: None };
+        st.a.inner().runs.insert(1, run);
+        assert!(is_on(&st, limit));
+        st.a.inner().runs.clear();
+        assert!(!is_on(&st, limit));
+    }
+
+    /// The client streams its microphone until it hears that Live is off.
+    #[test]
+    fn the_room_is_not_in_the_next_push_to_talk() {
+        for by_itself in [true, false] {
+            let st = Stage::new();
+            let s = st.a.s.clone();
+            *lock(&st.m.closing) = Some(Box::new(move || {
+                let mut media = vec![2u8];
+                media.extend([0u8; 12]);
+                media.extend(loud());
+                s.receive_binary(&media).unwrap();
+            }));
+            if by_itself {
+                st.a.s.live_ended(&st.a, "nobody talked to it");
+            } else {
+                st.a.s.live_stop(true); // the client knows: this is a push to talk
+            }
+            assert!(st.told().iter().any(|m| m["type"] == "live.state" && m["data"]["on"] == false));
+            let state = st.a.s.lock();
+            assert_eq!((state.audio.is_empty(), state.early.is_none() || !by_itself), (by_itself, true));
+        }
     }
 
     fn type_text(st: &Stage, text: &str) {
